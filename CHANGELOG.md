@@ -142,6 +142,17 @@ Alpha — APIs may change before `v1.0`.
   "When you do not need this" list replaces the guide's older one, which said
   a database that settles concurrent writes is enough. The new list asks that
   every writer carries the version it read. The README links to the section.
+- **The docs say what the HTTP effect fence compares.** The README and the
+  guide said `POST /hooks/effect-fence` gives the same verdict as `gate()` and
+  `swg_gate`. It does not read the file. It compares the `content_hash` the
+  caller sends with the coordinator's record, so a change made outside the
+  coordinator gets `proceed` unless the caller hashes the file again just
+  before the call. `gate()` and `swg_gate` read the file and hold that change
+  as `split_pair`. The README's feature list, tool table and "Three surfaces,
+  one rule" note, and the guide's tool table, "Foreign-edit guards" and
+  "Effect fence over HTTP" sections, now say so. The guide's "Capturing the
+  comparands" tells an HTTP client to hash the file again just before the
+  call when such a change should hold the effect.
 
 ### Fixed
 

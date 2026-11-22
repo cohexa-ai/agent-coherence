@@ -2877,7 +2877,7 @@ outside that same window. They raise `StaleView` whose `reason` is
 `split_pair`, so a caller can tell this refusal from every other stale view by
 value; `swg_read` answers it as a `stale_view` deny. With
 `on_stale_read="raise"`, `read()` raises the same refusal for the same answer,
-and the effect fence holds it as `split_pair` (see
+and `gate()` and `swg_gate`, which read the file, hold it as `split_pair` (see
 [Hold reasons](#hold-reasons--the-published-vocabulary)).
 
 These guards are **content-hash checks at the volume boundary** — best-effort
@@ -3602,7 +3602,8 @@ tracked file answers:
 ```
 
 Send `version` as `expected_version`, `owner_generation` as
-`expected_generation`, and the same hash as `content_hash`. Where the pair sits
+`expected_generation`, and the same hash as `content_hash`, or one you take
+again just before the call (see the first item below). Where the pair sits
 depends on the answer. Check the first two rows before the others: a degraded
 answer and a strict-mode deny look like the fresh and stale answers below them.
 
@@ -3618,6 +3619,14 @@ Without `want_owner_generation`, no answer carries `owner_generation`. A stale
 answer carries `summary.current_version` and `owner_generation` from one
 snapshot, so the pair always describes the same state.
 
+- **Hash the file again just before the fence call** if a change made outside
+  the coordinator should hold the effect. The route never reads the file. It
+  compares the `content_hash` you send with the coordinator's record. After an
+  editor, a script or a person changes the file without a commit through the
+  coordinator, the hash from your read still matches that record, and the
+  fence answers `proceed`. Read the file again just before the call, hash
+  those bytes, and send that hash as `content_hash`. `gate()` and `swg_gate`
+  read the file themselves and hold such a change as `split_pair`.
 - **Use one identity for a capture and its fence**: the same `session_id` on
   both calls, and the same `agent_id` if you send one. Grant standing belongs to
   that identity, so a fence call under another one answers about a grant you do
@@ -3754,13 +3763,20 @@ an implementation that reorders them answers a different question.
 | MCP | `swg_gate` | any MCP client; holds come back as a typed deny |
 | HTTP | `POST /hooks/effect-fence` | any client at all — no Python, no MCP |
 
-All three ask one classification, so a reason means the same thing on each. One
-leg is not the same on each, and it matters: **only the HTTP route can answer
-`content_claim_absent`.** The Python and MCP surfaces read a *comparison* from
-the coordinator rather than its recorded hash, so "the claim matches" and
-"there is no claim at all" arrive there as one value, and they assume a claim
-exists. If your effect matters enough to fence, that is the leg to ask for over
-HTTP.
+All three ask one classification, so a reason means the same thing on each.
+They do not look at the same inputs. `gate()` and `swg_gate` read the file at
+the effect boundary, so a change made outside the coordinator holds there as
+`split_pair`. `POST /hooks/effect-fence` never reads the file. It compares the
+`content_hash` you send with the coordinator's record, so the same change gets
+`proceed` unless you hash the file again just before the call and send that
+hash (see [Capturing the comparands](#capturing-the-comparands)).
+
+One leg is not the same on each, and it matters: **only the HTTP route can
+answer `content_claim_absent`.** The Python and MCP surfaces read a
+*comparison* from the coordinator rather than its recorded hash, so "the claim
+matches" and "there is no claim at all" arrive there as one value, and they
+assume a claim exists. If your effect matters enough to fence, that is the leg
+to ask for over HTTP, with a hash you take again just before the call.
 
 The coordinator keeps advisory counts of how many fence calls it answered and
 how many of those held, as instrumentation for whoever runs it. They are
@@ -3773,6 +3789,9 @@ The fence *orders* an effect; it never rolls one back. It answers before the
 effect fires and does not undo it afterwards, so for an escaping effect there
 is a residual check→fire window it narrows but cannot close. Single host,
 single coordinator, and cooperative — an effect that never asks is never held.
+Over HTTP the fence checks only what the caller sends. The route never reads
+the file, so a change made outside the coordinator holds there only when the
+caller hashes the file again just before the call.
 
 **A narrower gate this vocabulary does not govern.** The coordinator also
 offers a session-based gate in Python — `CoordinatorService.effect_gate`, which
@@ -6582,7 +6601,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
-| `POST /hooks/effect-fence` | **Not a tool — the HTTP sibling of `swg_gate`.** The coordinator answers the same fence verdict to any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. See [Effect fence over HTTP](#effect-fence-over-http) |
+| `POST /hooks/effect-fence` | **Not a tool — the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator gets `proceed` unless you hash the file again just before the call. See [Effect fence over HTTP](#effect-fence-over-http) |
 
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
