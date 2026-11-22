@@ -146,13 +146,14 @@ Alpha — APIs may change before `v1.0`.
   guide said `POST /hooks/effect-fence` gives the same verdict as `gate()` and
   `swg_gate`. It does not read the file. It compares the `content_hash` the
   caller sends with the coordinator's record, so a change made outside the
-  coordinator gets `proceed` unless the caller hashes the file again just
-  before the call. `gate()` and `swg_gate` read the file and hold that change
-  as `split_pair`. The README's feature list, tool table and "Three surfaces,
-  one rule" note, and the guide's tool table, "Foreign-edit guards" and
-  "Effect fence over HTTP" sections, now say so. The guide's "Capturing the
-  comparands" tells an HTTP client to hash the file again just before the
-  call when such a change should hold the effect.
+  coordinator after the caller's read gets `proceed`. `gate()` and `swg_gate`
+  read the file and hold that change. The README's feature list, tool table
+  and "Three surfaces, one rule" note, and the guide's limits table, tool
+  table, "Foreign-edit guards" and "Effect fence over HTTP" sections, now
+  say so. The guide's "Capturing the comparands" tells an HTTP client to hash
+  the file again just before the call, compare that hash with the hash of the
+  bytes it decided from, and not fire if they differ. The client keeps
+  sending the hash of the bytes it decided from as `content_hash`.
 
 ### Fixed
 

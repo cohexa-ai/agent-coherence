@@ -681,7 +681,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | The case | What happens | Holds when |
 |---|---|---|
 | A stalled worker is retried, the retry commits, then the first worker wakes up and writes. | `CoherentVolume.write()` raises `StaleView` and the MCP `swg_write` answers `stale_view`. Nothing is written. By default the Claude Code hooks admit the late edit. They deny it only in strict mode, on the files you opt in. | The file is a managed path. The stalled worker read it through the coordinator before it stalled, both workers write through the coordinator, and the retry runs under its own identity: its own `CoherentVolume` or its own MCP server process. `write()` and `swg_write` admit a write to a file the worker never read. |
-| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator gets `proceed` unless the caller hashes the file again just before the call ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
+| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator since the read still gets `proceed`. The caller catches it by hashing the file again just before the call and comparing that hash with the one it read ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
@@ -3602,8 +3602,8 @@ tracked file answers:
 ```
 
 Send `version` as `expected_version`, `owner_generation` as
-`expected_generation`, and the same hash as `content_hash`, or one you take
-again just before the call (see the first item below). Where the pair sits
+`expected_generation`, and the same hash as `content_hash` (see the first
+item below). Where the pair sits
 depends on the answer. Check the first two rows before the others: a degraded
 answer and a strict-mode deny look like the fresh and stale answers below them.
 
@@ -3619,14 +3619,19 @@ Without `want_owner_generation`, no answer carries `owner_generation`. A stale
 answer carries `summary.current_version` and `owner_generation` from one
 snapshot, so the pair always describes the same state.
 
-- **Hash the file again just before the fence call** if a change made outside
-  the coordinator should hold the effect. The route never reads the file. It
-  compares the `content_hash` you send with the coordinator's record. After an
-  editor, a script or a person changes the file without a commit through the
+- **Check the file yourself just before the fence call.** Hash the file just
+  before the call and compare that hash with the hash of the bytes you decided
+  from. If they differ, the file changed after your read: do not fire, read it
+  again and re-decide. The route never reads the file. It compares the
+  `content_hash` you send with the coordinator's record. After an editor, a
+  script or a person changes the file without a commit through the
   coordinator, the hash from your read still matches that record, and the
-  fence answers `proceed`. Read the file again just before the call, hash
-  those bytes, and send that hash as `content_hash`. `gate()` and `swg_gate`
-  read the file themselves and hold such a change as `split_pair`.
+  fence answers `proceed`. Keep the hash of the bytes you decided from as
+  `content_hash`, not the new one. If you read the file between a peer's
+  commit and that commit's disk write, the hash of the bytes you decided from
+  is what makes the fence hold, and a hash of the bytes that landed later
+  would get `proceed`. `gate()` and `swg_gate` read the file themselves and
+  hold such a change.
 - **Use one identity for a capture and its fence**: the same `session_id` on
   both calls, and the same `agent_id` if you send one. Grant standing belongs to
   that identity, so a fence call under another one answers about a grant you do
@@ -3765,18 +3770,20 @@ an implementation that reorders them answers a different question.
 
 All three ask one classification, so a reason means the same thing on each.
 They do not look at the same inputs. `gate()` and `swg_gate` read the file at
-the effect boundary, so a change made outside the coordinator holds there as
-`split_pair`. `POST /hooks/effect-fence` never reads the file. It compares the
-`content_hash` you send with the coordinator's record, so the same change gets
-`proceed` unless you hash the file again just before the call and send that
-hash (see [Capturing the comparands](#capturing-the-comparands)).
+the effect boundary, so they hold a change made outside the coordinator, as
+`split_pair` on a managed (strict-mode) file. `POST /hooks/effect-fence` never
+reads the file. It compares the `content_hash` you send with the
+coordinator's record, so a change made outside the coordinator since your
+read still gets `proceed`. To catch it, hash the file again just before the
+call and compare that hash with the one you read (see
+[Capturing the comparands](#capturing-the-comparands)).
 
 One leg is not the same on each, and it matters: **only the HTTP route can
 answer `content_claim_absent`.** The Python and MCP surfaces read a
 *comparison* from the coordinator rather than its recorded hash, so "the claim
 matches" and "there is no claim at all" arrive there as one value, and they
 assume a claim exists. If your effect matters enough to fence, that is the leg
-to ask for over HTTP, with a hash you take again just before the call.
+to ask for over HTTP, together with the re-hash check above.
 
 The coordinator keeps advisory counts of how many fence calls it answered and
 how many of those held, as instrumentation for whoever runs it. They are
@@ -3789,9 +3796,11 @@ The fence *orders* an effect; it never rolls one back. It answers before the
 effect fires and does not undo it afterwards, so for an escaping effect there
 is a residual check→fire window it narrows but cannot close. Single host,
 single coordinator, and cooperative — an effect that never asks is never held.
-Over HTTP the fence checks only what the caller sends. The route never reads
-the file, so a change made outside the coordinator holds there only when the
-caller hashes the file again just before the call.
+Over HTTP the fence knows the file's bytes only through the hash the caller
+sends. The route never reads the file, so it does not see a change made
+outside the coordinator since the caller's read. The caller catches that
+change by hashing the file again just before the call and comparing that
+hash with the one it read.
 
 **A narrower gate this vocabulary does not govern.** The coordinator also
 offers a session-based gate in Python — `CoordinatorService.effect_gate`, which
@@ -6601,7 +6610,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
-| `POST /hooks/effect-fence` | **Not a tool — the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator gets `proceed` unless you hash the file again just before the call. See [Effect fence over HTTP](#effect-fence-over-http) |
+| `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
 
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying

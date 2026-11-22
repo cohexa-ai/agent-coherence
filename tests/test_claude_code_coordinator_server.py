@@ -10310,6 +10310,16 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "`summary.current_version` and `owner_generation`",
     ),
     (
+        "an HTTP client hashes the file again before the fence call and does not fire on a mismatch",
+        "Hash the file just before the call and compare that hash with the hash of the bytes you "
+        "decided from. If they differ, the file changed after your read: do not fire, read it "
+        "again and re-decide.",
+    ),
+    (
+        "the second hash does not replace the hash the decision was made from",
+        "Keep the hash of the bytes you decided from as `content_hash`, not the new one.",
+    ),
+    (
         "a read does not record a missing content claim",
         "A later read does not record a claim, even one that sends the hash",
     ),
@@ -10467,6 +10477,68 @@ def _commit_over_http(client: _Client, session_id: str, path: str, content_hash:
     assert client.post("/hooks/post-edit", {
         "session_id": session_id, "path": path, "content_hash": content_hash, "success": True,
     })[1].get("ok") is True
+
+
+def test_the_http_fence_does_not_see_a_change_made_outside_the_coordinator_after_the_capture(
+    coordinator, client: _Client,
+) -> None:
+    """Why the guide tells an HTTP client to hash the file again just before
+    the call. The route never reads the file. After a change made outside the
+    coordinator, the hash the reader decided from still matches the
+    coordinator's record and the fence answers proceed. Only the client's own
+    second hash of the file shows the change. Fails if the route starts
+    holding on the file's bytes, which would make the guide wrong the other
+    way."""
+    reader = str(uuid.uuid4())
+    plan = coordinator.coordinator_root / "plan.md"
+    plan.write_bytes(b"v1\n")
+    decided_from = hashlib.sha256(plan.read_bytes()).hexdigest()
+    status, answer = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": decided_from,
+        "want_owner_generation": True,
+    })
+    assert status == 200 and answer["status"] == "fresh", answer
+    version, generation = _captured_over_http(answer)
+
+    plan.write_bytes(b"edited outside the coordinator\n")
+
+    fence = _u4_body(reader, "plan.md", version=version, generation=generation,
+                     content_hash=decided_from)
+    assert client.post(_U4_ROUTE, fence) == (200, {"verdict": "proceed"})
+    assert hashlib.sha256(plan.read_bytes()).hexdigest() != decided_from
+
+
+def test_the_http_fence_holds_on_the_hash_decided_from_not_on_a_later_one(
+    coordinator, client: _Client,
+) -> None:
+    """Why the guide tells an HTTP client to keep the hash of the bytes it
+    decided from as content_hash. A reader that reads between a peer's commit
+    and that commit's disk write decides from the old bytes, and its capture
+    is a stale-read warning whose pair names the peer's version. The fence
+    holds on the old hash. A hash of the bytes that landed afterwards matches
+    the coordinator's record and would answer proceed for a decision made from
+    superseded bytes."""
+    reader, writer = str(uuid.uuid4()), str(uuid.uuid4())
+    assert client.post("/hooks/pre-read", {
+        "session_id": writer, "path": "plan.md", "content_hash": _hash("v1"),
+    })[0] == 200
+    _commit_over_http(client, writer, "plan.md", _hash("v2"))
+
+    status, answer = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": _hash("v1"),
+        "want_owner_generation": True,
+    })
+    assert status == 200 and answer["status"] == "stale", answer
+    assert answer["summary"]["hash_differs"] is True, answer
+    version, generation = _captured_over_http(answer)
+
+    def fence(content_hash: str) -> tuple[int, dict]:
+        return client.post(_U4_ROUTE, _u4_body(
+            reader, "plan.md", version=version, generation=generation, content_hash=content_hash,
+        ))
+
+    assert fence(_hash("v1")) == (200, {"verdict": "hold", "reason": "generation_unconfirmed"})
+    assert fence(_hash("v2")) == (200, {"verdict": "proceed"})
 
 
 def test_the_documented_capture_recovers_from_a_strict_deny_under_a_new_agent_id(
