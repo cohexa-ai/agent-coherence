@@ -582,9 +582,9 @@ directory.
 
 The copy holds everything `state.db` holds: the caller principal and mint
 nonce of each session that claimed one, any
-[effect-outcome records](#effect-outcome-records) with their settle evidence
-verbatim, and, with [retention](#durable-version-retention-opt-in) on, version
-bodies. Treat it like `state.db`. A check that ends without returning, because it was killed
+[effect-outcome records](#effect-outcome-records) with their evidence digests
+and settler ids, and, with [retention](#durable-version-retention-opt-in) on,
+version bodies. Treat it like `state.db`. A check that ends without returning, because it was killed
 (`kill`, which sends `SIGTERM`, or `SIGKILL`, for example from a host's
 timeout), leaves the directory behind; one stopped with Ctrl-C does not. When
 you purge a store's content, also remove any `ccs-store-check-*` directory left
@@ -619,18 +619,26 @@ tool reads or writes one.
 
 | File | Path | Mode | Holds |
 |---|---|---|---|
-| Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, and the settle evidence verbatim with its SHA-256 |
+| Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key and its SHA-256, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, the id of the identity that settled the key, and the evidence digest it passed (never the evidence) |
 
 What this means for sensitive content:
 
-- **Evidence is stored verbatim.** The store keeps settle evidence byte for
-  byte, and `get_effect_record` returns it. Evidence should carry references,
-  such as a provider's charge, deployment or message id, never credentials,
-  tokens or personal data. No refusal and no exception carries evidence, and a
-  record's `repr` leaves it out, but a record read back and pickled carries it.
-- **Keys, owner ids and basis paths are stored as given.** A key or a basis
-  path that names a person or holds a secret puts it in the store, so choose
-  keys that do neither.
+- **No raw evidence and no secret.** A settle passes only `evidence_digest`,
+  the SHA-256 the settler computed over its own proof of the outcome; the
+  store keeps that digest and the settler's id, never the proof. No caller
+  principal's mint nonce or other secret is stored with a record, so a refusal
+  carries the stored record whole.
+- **Keys, owner and settler ids and basis paths are stored as given.** A key
+  or a basis path that names a person or holds a secret puts it in the store,
+  so choose keys that do neither. The key's SHA-256, stored beside it, names
+  the key without hiding it.
+- **Who may settle.** A coordinator that names a reconciler
+  (`CoordinatorService(..., effect_reconciler=...)`) lets only that identity
+  settle, for every key; every other settle, the owner's included, is refused
+  `effect_reconciler_only`. With none named, only the identity that began a
+  key may settle it. Either way the identities are UUIDs compared in constant
+  time, and a settle is only as trustworthy as the way the caller's identity
+  was established.
 - **No retention and no purge.** This release keeps every record for as long
   as the store exists: there is no retention bound, no expiry and no way to
   delete one record. To remove records, remove the store together with its

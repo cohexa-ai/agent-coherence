@@ -45,8 +45,8 @@ from ccs.core.types import (
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
-    check_effect_evidence,
     check_effect_key,
+    check_evidence_digest,
     check_payload_digest,
     check_settled_as,
 )
@@ -78,7 +78,7 @@ from .registry_protocol import (
     acquire_by_deadline,
     basis_comparands,
     check_effect_basis_members,
-    check_effect_owner,
+    check_effect_identity,
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
@@ -1574,7 +1574,7 @@ class ArtifactRegistry:
             check_effect_key(key)
             check_payload_digest(payload_digest)
             basis = check_effect_basis_members(basis_members)
-            check_effect_owner(owner)
+            check_effect_identity(owner, "owner")
             refused = decide_effect_begin(self._effect_records.get(key), payload_digest)
             if refused is not None:
                 return refused
@@ -1593,26 +1593,30 @@ class ArtifactRegistry:
         self,
         key: str,
         *,
-        owner: UUID,
+        settler: UUID,
         settled_as: str,
-        evidence: str,
+        evidence_digest: str,
         settled_at: float,
+        reconciler: UUID | None = None,
     ) -> EffectSettled | EffectSettleRefused:
-        """Record the outcome the caller reconciled for ``key``; see
+        """Record the outcome reconciled for ``key``; see
         :meth:`EffectRecordStore.effect_settle
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
         The record is read and replaced in one hold, so two settles never both
-        land. A refusal writes nothing and never carries the evidence."""
+        land. A refusal writes nothing."""
         with self._lock:
             check_effect_key(key)
-            check_effect_owner(owner)
+            check_effect_identity(settler, "settler")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
             check_settled_as(settled_as)
-            check_effect_evidence(evidence)
+            check_evidence_digest(evidence_digest)
             answer = decide_effect_settle(
                 self._effect_records.get(key),
-                owner=owner,
+                settler=settler,
+                reconciler=reconciler,
                 settled_as=settled_as,
-                evidence=evidence,
+                evidence_digest=evidence_digest,
                 settled_at=settled_at,
             )
             if isinstance(answer, EffectSettled):
@@ -1620,8 +1624,7 @@ class ArtifactRegistry:
             return answer
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
-        """The record for ``key``, evidence included, or ``None`` for a key
-        never begun here."""
+        """The record for ``key``, or ``None`` for a key never begun here."""
         with self._lock:
             return self._effect_records.get(key)
 

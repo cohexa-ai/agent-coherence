@@ -45,9 +45,12 @@ from tests.coordinator.test_checkpoint_registration_schema import _revert_to_v9_
 _FROZEN_SCHEMA_OLDER = "schema_older"
 
 #: The stored shape of one effect record: every field of the record, with the
-#: basis as canonical JSON beside its digest. The payload is never a column.
+#: key beside its digest and the basis as canonical JSON beside its digest. A
+#: settle stores the settler and an evidence digest. Neither the payload nor
+#: any raw settle evidence is a column.
 _EFFECT_COLUMNS = {
     "key",
+    "key_sha256",
     "payload_digest",
     "state",
     "owner",
@@ -55,8 +58,8 @@ _EFFECT_COLUMNS = {
     "basis_digest",
     "begun_at",
     "settled_at",
-    "evidence",
-    "evidence_sha256",
+    "settled_by",
+    "evidence_digest",
 }
 
 
@@ -151,7 +154,9 @@ def test_a_fresh_store_has_the_effect_table_at_the_v11_stamp(tmp_path: Path) -> 
     assert SCHEMA_USER_VERSION == 11
     assert _user_version(db) == 11
     columns, foreign_keys = _effect_table_shape(db)
-    assert {column[1] for column in columns} == _EFFECT_COLUMNS
+    names = {column[1] for column in columns}
+    assert names == _EFFECT_COLUMNS
+    assert not {"evidence", "evidence_sha256"} & names
     assert [column[1] for column in columns if column[5]] == ["key"]
     assert foreign_keys == []
 

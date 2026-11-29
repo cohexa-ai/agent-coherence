@@ -158,8 +158,8 @@ from ccs.core.types import (
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
-    check_effect_evidence,
     check_effect_key,
+    check_evidence_digest,
     check_payload_digest,
     check_settled_as,
 )
@@ -209,7 +209,7 @@ from .registry_protocol import (
     acquire_by_deadline,
     basis_comparands,
     check_effect_basis_members,
-    check_effect_owner,
+    check_effect_identity,
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
@@ -327,9 +327,10 @@ constant while it was the final step and now stamps its own literal 9.
 FORWARD-ONLY: once a store opens at v10, an earlier build refuses it.
 
 **v10 -> v11** (the effect-outcome record) adds the ``effect_records`` table:
-one row per caller-owned effect key, holding the payload digest (never the
-payload), the state, the owner, the basis as canonical JSON beside its digest,
-the begin and settle timestamps, and the settle evidence beside its SHA-256.
+one row per caller-owned effect key, holding the key's SHA-256, the payload
+digest (never the payload), the state, the owner, the basis as canonical JSON
+beside its digest, the begin and settle timestamps, the settler and the
+evidence digest the settler computed (never raw evidence).
 Keyed on the effect key across the whole store, with no foreign key and so no
 cascade: deleting an artifact never deletes an effect record. Additive-only.
 The step carries the ``_V10_USER_VERSION`` literal conversion (the re-stamp
@@ -635,17 +636,21 @@ CREATE TABLE transfer_records (
 # ``remove_artifact`` never cascades into this table (a child table of basis
 # members keyed to artifacts would). ``basis`` is the ordered member list as
 # canonical JSON (each member's wire form, ``sort_keys`` and compact
-# separators) and ``basis_digest`` the SHA-256 hex of that text. ``owner`` is
-# the beginning caller principal as UUID hex, the way ``agent_states`` stores
-# ids. The payload itself is never stored, only ``payload_digest``.
-# ``evidence`` is the settle evidence verbatim and ``evidence_sha256`` its
-# digest; both, and ``settled_at``, stay NULL while the state is ``unknown``.
-# No CHECK constraints (house style): the state vocabulary (EFFECT_STATES,
-# never ``not_attempted``) and every bound are validated in Python before a
-# row is written. Timestamps are wall-clock unix seconds.
+# separators) and ``basis_digest`` the SHA-256 hex of that text. ``key_sha256``
+# is the SHA-256 hex of the key's UTF-8 bytes, so a log entry can name the key
+# by its digest alone. ``owner`` is the beginning caller principal as UUID hex,
+# the way ``agent_states`` stores ids. The payload itself is never stored, only
+# ``payload_digest``. ``settled_by`` is the settling identity as UUID hex (the
+# owner, or a named reconciler) and ``evidence_digest`` the SHA-256 hex the
+# settler computed over its own proof; no raw evidence is ever stored. Both,
+# and ``settled_at``, stay NULL while the state is ``unknown``. No CHECK
+# constraints (house style): the state vocabulary (EFFECT_STATES, never
+# ``not_attempted``) and every bound are validated in Python before a row is
+# written. Timestamps are wall-clock unix seconds.
 _EFFECT_RECORDS_DDL = """
 CREATE TABLE effect_records (
     key             TEXT PRIMARY KEY,
+    key_sha256      TEXT NOT NULL,
     payload_digest  TEXT NOT NULL,
     state           TEXT NOT NULL,
     owner           TEXT NOT NULL,
@@ -653,8 +658,8 @@ CREATE TABLE effect_records (
     basis_digest    TEXT NOT NULL,
     begun_at        REAL NOT NULL,
     settled_at      REAL,
-    evidence        TEXT,
-    evidence_sha256 TEXT
+    settled_by      TEXT,
+    evidence_digest TEXT
 )
 """
 
@@ -663,19 +668,20 @@ CREATE TABLE effect_records (
 # IGNORE``: only the key conflict is the refusal; a NOT NULL violation still
 # raises.
 _EFFECT_BEGIN_SQL = (
-    "INSERT INTO effect_records (key, payload_digest, state, owner, basis, "
-    "basis_digest, begun_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
+    "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, basis, "
+    "basis_digest, begun_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
 )
 # The settle, fenced on the record still being unknown: a settled record never
 # changes again.
 _EFFECT_SETTLE_SQL = (
-    "UPDATE effect_records SET state = ?, settled_at = ?, evidence = ?, "
-    "evidence_sha256 = ? WHERE key = ? AND state = ?"
+    "UPDATE effect_records SET state = ?, settled_at = ?, settled_by = ?, "
+    "evidence_digest = ? WHERE key = ? AND state = ?"
 )
-# Column order is ``_effect_record_from_row``'s contract.
+# Column order is ``_effect_record_from_row``'s contract. ``key_sha256`` is not
+# read back: the record derives it from the key.
 _EFFECT_READ_SQL = (
     "SELECT key, payload_digest, state, owner, basis, begun_at, settled_at, "
-    "evidence, evidence_sha256 FROM effect_records WHERE key = ?"
+    "settled_by, evidence_digest FROM effect_records WHERE key = ?"
 )
 
 # The durable transaction's settings as literal statements: a PRAGMA takes no
@@ -700,7 +706,7 @@ def _effect_basis_text(basis: tuple[EffectBasisMember, ...]) -> str:
 
 
 def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
-    key, payload_digest, state, owner, basis, begun_at, settled_at, evidence, evidence_sha256 = row
+    key, payload_digest, state, owner, basis, begun_at, settled_at, settled_by, evidence_digest = row
     return EffectRecord(
         key=key,
         payload_digest=payload_digest,
@@ -709,8 +715,8 @@ def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
         basis=tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis)),
         begun_at=begun_at,
         settled_at=settled_at,
-        evidence_sha256=evidence_sha256,
-        evidence=evidence,
+        settled_by=None if settled_by is None else UUID(hex=settled_by),
+        evidence_digest=evidence_digest,
     )
 
 
@@ -4155,14 +4161,23 @@ class SqliteArtifactRegistry:
             check_effect_key(key)
             check_payload_digest(payload_digest)
             basis = check_effect_basis_members(basis_members)
-            check_effect_owner(owner)
+            check_effect_identity(owner, "owner")
             basis_text = _effect_basis_text(basis)
             basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
+            record = EffectRecord(
+                key=key,
+                payload_digest=payload_digest,
+                state=EFFECT_STATE_UNKNOWN,
+                owner=owner,
+                basis=basis,
+                begun_at=begun_at,
+            )
             with self._durable_txn():
                 inserted = self._conn.execute(
                     _EFFECT_BEGIN_SQL,
                     (
                         key,
+                        record.key_sha256,
                         payload_digest,
                         EFFECT_STATE_UNKNOWN,
                         owner.hex,
@@ -4172,14 +4187,6 @@ class SqliteArtifactRegistry:
                     ),
                 ).rowcount
                 if inserted == 1:
-                    record = EffectRecord(
-                        key=key,
-                        payload_digest=payload_digest,
-                        state=EFFECT_STATE_UNKNOWN,
-                        owner=owner,
-                        basis=basis,
-                        begun_at=begun_at,
-                    )
                     return EffectBeginAdmitted(record, durable=True)
                 refused = decide_effect_begin(self._read_effect_record(key), payload_digest)
         if refused is None:
@@ -4190,29 +4197,33 @@ class SqliteArtifactRegistry:
         self,
         key: str,
         *,
-        owner: UUID,
+        settler: UUID,
         settled_as: str,
-        evidence: str,
+        evidence_digest: str,
         settled_at: float,
+        reconciler: UUID | None = None,
     ) -> EffectSettled | EffectSettleRefused:
-        """Record the outcome the caller reconciled for ``key``; see
+        """Record the outcome reconciled for ``key``; see
         :meth:`EffectRecordStore.effect_settle
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
         The record is read, decided and written in one durable transaction,
         and the write is fenced on the record still being ``unknown``. A
-        refusal writes nothing and never carries the evidence."""
+        refusal writes nothing."""
         self._guard_writable()
         with self._lock:
             check_effect_key(key)
-            check_effect_owner(owner)
+            check_effect_identity(settler, "settler")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
             check_settled_as(settled_as)
-            check_effect_evidence(evidence)
+            check_evidence_digest(evidence_digest)
             with self._durable_txn():
                 answer = decide_effect_settle(
                     self._read_effect_record(key),
-                    owner=owner,
+                    settler=settler,
+                    reconciler=reconciler,
                     settled_as=settled_as,
-                    evidence=evidence,
+                    evidence_digest=evidence_digest,
                     settled_at=settled_at,
                 )
                 if isinstance(answer, EffectSettled):
@@ -4222,8 +4233,8 @@ class SqliteArtifactRegistry:
                         (
                             settled.state,
                             settled.settled_at,
-                            settled.evidence,
-                            settled.evidence_sha256,
+                            settler.hex,
+                            settled.evidence_digest,
                             key,
                             EFFECT_STATE_UNKNOWN,
                         ),
@@ -4235,8 +4246,8 @@ class SqliteArtifactRegistry:
         return answer
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
-        """The record for ``key``, evidence included, or ``None`` for a key
-        never begun. A plain read, so it serves a read-only open too."""
+        """The record for ``key``, or ``None`` for a key never begun. A plain
+        read, so it serves a read-only open too."""
         with self._lock:
             return self._read_effect_record(key)
 

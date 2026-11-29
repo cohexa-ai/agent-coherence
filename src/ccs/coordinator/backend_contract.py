@@ -924,12 +924,13 @@ _EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
         "effect_settle",
         MemberClass.INDEPENDENT,
         "effect",
-        "Records the outcome the caller reconciled for a key it began, after "
-        "the effect: moves the record from unknown to confirmed or rejected "
-        "and keeps the evidence verbatim, with refusals decided by "
-        "decide_effect_settle in order (not found, not owner, already "
-        "settled). A backend must make the read and the write one atomic step "
-        "fenced on the record still being unknown, so two settles never both "
+        "Records the outcome reconciled for a key, after the effect: moves "
+        "the record from unknown to confirmed or rejected and keeps the "
+        "settler and the evidence digest, never the evidence, with refusals "
+        "decided by decide_effect_settle in order (not found, reconciler "
+        "only or not owner, already settled). A backend must make the read "
+        "and the write one atomic step fenced on the record still being "
+        "unknown, so two settles never both "
         "land and a settled record never changes again. The only member that "
         "produces confirmed or rejected; no other member writes an effect "
         "record. Outside the single-writer step, and never held across the "
@@ -939,8 +940,8 @@ _EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
         "get_effect_record",
         MemberClass.READ_ONLY,
         "effect",
-        "Reads one effect record by key, evidence included, or nothing for a "
-        "key never begun. Non-mutating.",
+        "Reads one effect record by key, evidence digest included, or "
+        "nothing for a key never begun. Non-mutating.",
     ),
 )
 

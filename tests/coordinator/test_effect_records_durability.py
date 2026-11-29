@@ -19,8 +19,10 @@ here:
 - the durable transaction refuses to run inside one already open: it would
   neither change the level nor own its commit;
 - a read-only open reads a record and refuses the begin and the settle;
+- a settle with no evidence digest runs no statement at all;
 - killed right after it acknowledges a begin, or a settle, the store answers
-  the next caller from the acknowledged record;
+  the next caller from the acknowledged record, and a named reconciler settles
+  the key the dead owner began;
 - the named divergence: a fresh in-memory registry admits the same key again,
   where a reopened SQLite store refuses it.
 """
@@ -46,6 +48,8 @@ from ccs.core.exceptions import (
     EFFECT_ALREADY_SETTLED_REASON,
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
+    EffectInputInvalid,
 )
 from ccs.core.types import (
     EFFECT_STATE_CONFIRMED,
@@ -61,11 +65,12 @@ _KEY = "deploy-release-9"
 _DIGEST = hashlib.sha256(b"deploy release 9 to production").hexdigest()
 _OWNER = UUID(int=71)
 _OTHER_OWNER = UUID(int=72)
+_RECONCILER = UUID(int=73)
 _BASIS = (EffectBasisMember("release/9.json", 4, owner_generation=1),)
 _BEGUN_AT = 1_700_000_100.0
 _SETTLED_AT = 1_700_000_160.5
-_EVIDENCE = '{"deployment": "d-9", "status": "live"}'
-_EVIDENCE_SHA256 = hashlib.sha256(_EVIDENCE.encode("utf-8")).hexdigest()
+_EVIDENCE_DIGEST = hashlib.sha256(b'{"deployment": "d-9", "status": "live"}').hexdigest()
+_KEY_SHA256 = hashlib.sha256(_KEY.encode("utf-8")).hexdigest()
 
 _WRITE_PREFIX = {"begin": "INSERT INTO effect_records", "settle": "UPDATE effect_records"}
 
@@ -85,12 +90,18 @@ def _begin(registry: Any, *, owner: UUID = _OWNER) -> EffectBeginAdmitted | Effe
 def _settle(
     registry: Any,
     *,
-    owner: UUID = _OWNER,
+    settler: UUID = _OWNER,
+    reconciler: UUID | None = None,
     settled_as: str = EFFECT_STATE_CONFIRMED,
-    evidence: str = _EVIDENCE,
+    evidence_digest: object = _EVIDENCE_DIGEST,
 ) -> EffectSettled | EffectSettleRefused:
     return registry.effect_settle(
-        _KEY, owner=owner, settled_as=settled_as, evidence=evidence, settled_at=_SETTLED_AT
+        _KEY,
+        settler=settler,
+        settled_as=settled_as,
+        evidence_digest=evidence_digest,
+        settled_at=_SETTLED_AT,
+        reconciler=reconciler,
     )
 
 
@@ -206,9 +217,9 @@ def test_a_body_that_raises_is_rolled_back_and_the_level_comes_back(tmp_path: Pa
         with pytest.raises(_Boom):
             with registry._durable_txn():  # noqa: SLF001 -- the seam under test
                 registry._conn.execute(  # noqa: SLF001
-                    "INSERT INTO effect_records (key, payload_digest, state, owner, basis, "
-                    "basis_digest, begun_at) VALUES (?, ?, 'unknown', ?, '[]', ?, 1.0)",
-                    (_KEY, _DIGEST, _OWNER.hex, _DIGEST),
+                    "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, "
+                    "basis, basis_digest, begun_at) VALUES (?, ?, ?, 'unknown', ?, '[]', ?, 1.0)",
+                    (_KEY, _KEY_SHA256, _DIGEST, _OWNER.hex, _DIGEST),
                 )
                 raise _Boom
 
@@ -250,9 +261,9 @@ def test_the_durable_transaction_refuses_to_join_one_already_open(tmp_path: Path
         statements: list[str] = []
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            "INSERT INTO effect_records (key, payload_digest, state, owner, basis, "
-            "basis_digest, begun_at) VALUES ('outer', ?, 'unknown', ?, '[]', ?, 1.0)",
-            (_DIGEST, _OWNER.hex, _DIGEST),
+            "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, basis, "
+            "basis_digest, begun_at) VALUES ('outer', ?, ?, 'unknown', ?, '[]', ?, 1.0)",
+            (hashlib.sha256(b"outer").hexdigest(), _DIGEST, _OWNER.hex, _DIGEST),
         )
         conn.set_trace_callback(statements.append)
         try:
@@ -286,6 +297,26 @@ def test_a_read_only_open_reads_a_record_and_refuses_the_writers(tmp_path: Path)
         assert read_only.get_effect_record(_KEY) == stored
 
 
+@pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
+@pytest.mark.parametrize("evidence_digest", [None, "", _EVIDENCE_DIGEST.upper(), _EVIDENCE_DIGEST[:-1]])
+def test_a_settle_without_an_evidence_digest_runs_no_statement(
+    tmp_path: Path, settled_as: str, evidence_digest: object
+) -> None:
+    """Refused before any SQL: no transaction is opened, no level is raised and
+    no row is read or written."""
+    with SqliteArtifactRegistry(tmp_path / "no-digest.db") as registry:
+        _begin(registry)
+        stored = registry.get_effect_record(_KEY)
+
+        with _watched(registry) as (statements, _probe):
+            with pytest.raises(EffectInputInvalid) as caught:
+                _settle(registry, settled_as=settled_as, evidence_digest=evidence_digest)
+
+        assert caught.value.input_name == "evidence_digest"
+        assert statements == []
+        assert registry.get_effect_record(_KEY) == stored
+
+
 # ---------------------------------------------------------------------------
 # Killed after the acknowledgement
 # ---------------------------------------------------------------------------
@@ -312,9 +343,13 @@ def _begin_settle_and_ack(ctx: Any, db_path: str) -> None:
 # Kills and reopens real processes: serial, so they run with -n 0 (tests/conftest.py).
 @pytest.mark.serial
 @_NEEDS_SIGKILL
-def test_a_begin_killed_after_its_acknowledgement_is_refused_on_retry(tmp_path: Path) -> None:
+def test_a_begin_killed_after_its_acknowledgement_is_settled_by_the_reconciler(
+    tmp_path: Path,
+) -> None:
     """The acknowledged begin's record is the one the restarted store answers
-    from: one row, the retry refused as possibly fired, only the owner settles."""
+    from: one row, and the retry refused as possibly fired. The owner's
+    process is dead, so a named reconciler settles its key from this one; the
+    owner and anyone else are refused while it is named."""
     db = tmp_path / "killed-begin.db"
 
     acked = run_kill_after_ack(ContenderSpec(fn=_begin_and_ack, args=(str(db),)))
@@ -326,13 +361,27 @@ def test_a_begin_killed_after_its_acknowledgement_is_refused_on_retry(tmp_path: 
         assert isinstance(retry, EffectBeginRefused)
         assert retry.reason == EFFECT_OUTCOME_UNKNOWN_REASON
         assert (retry.record.payload_digest, retry.record.owner) == (_DIGEST, _OWNER)
-        foreign = _settle(reopened, owner=_OTHER_OWNER)
+        foreign = _settle(reopened, settler=_OTHER_OWNER)
         assert isinstance(foreign, EffectSettleRefused)
         assert foreign.reason == EFFECT_NOT_OWNER_REASON
-        settled = _settle(reopened)
+        for settler in (_OWNER, _OTHER_OWNER):
+            refused = _settle(reopened, settler=settler, reconciler=_RECONCILER)
+            assert isinstance(refused, EffectSettleRefused)
+            assert refused.reason == EFFECT_RECONCILER_ONLY_REASON
+        settled = _settle(
+            reopened, settler=_RECONCILER, reconciler=_RECONCILER, settled_as=EFFECT_STATE_REJECTED
+        )
         assert isinstance(settled, EffectSettled)
-        assert settled.record.state == EFFECT_STATE_CONFIRMED
+        assert settled.record.state == EFFECT_STATE_REJECTED
+        assert (settled.record.owner, settled.record.settled_by) == (_OWNER, _RECONCILER)
         assert _row_count(reopened) == 1
+    with SqliteArtifactRegistry(db) as again:
+        stored = again.get_effect_record(_KEY)
+        assert (stored.state, stored.settled_by, stored.evidence_digest) == (
+            EFFECT_STATE_REJECTED,
+            _RECONCILER,
+            _EVIDENCE_DIGEST,
+        )
 
 
 @pytest.mark.serial
@@ -346,13 +395,19 @@ def test_a_settle_killed_after_its_acknowledgement_is_already_settled_on_retry(
 
     assert acked == {"settled": True}
     with SqliteArtifactRegistry(db) as reopened:
-        retry = _settle(reopened, settled_as=EFFECT_STATE_REJECTED, evidence='{"retry": 1}')
+        retry = _settle(
+            reopened,
+            settled_as=EFFECT_STATE_REJECTED,
+            evidence_digest=hashlib.sha256(b"retry").hexdigest(),
+        )
         assert isinstance(retry, EffectSettleRefused)
         assert retry.reason == EFFECT_ALREADY_SETTLED_REASON
-        assert retry.record.state == EFFECT_STATE_CONFIRMED
-        assert retry.record.evidence_sha256 == _EVIDENCE_SHA256
-        assert retry.record.evidence is None
-        assert reopened.get_effect_record(_KEY).evidence == _EVIDENCE
+        assert (retry.record.state, retry.record.settled_by, retry.record.evidence_digest) == (
+            EFFECT_STATE_CONFIRMED,
+            _OWNER,
+            _EVIDENCE_DIGEST,
+        )
+        assert reopened.get_effect_record(_KEY) == retry.record
 
 
 # ---------------------------------------------------------------------------

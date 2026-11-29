@@ -639,8 +639,9 @@ protocol corpus's coverage check, matches against."""
 # reconciles the outcome. A begin on a key that is already recorded is refused,
 # never admitted again: that refusal is what stops a blind second fire.
 # Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` or by membership,
-# never by a substring of a message; add, never rename. No refusal and no
-# exception below carries the settle evidence.
+# never by a substring of a message; add, never rename. The library never
+# receives settle evidence, only a digest the caller computed over its own
+# proof, so a refusal carries the stored record whole.
 EFFECT_OUTCOME_UNKNOWN_REASON = "effect_outcome_unknown"
 """A begin on a key whose record is still ``unknown``, whatever the payload
 digest: the first attempt may already have fired. The refusal carries the
@@ -665,19 +666,26 @@ EFFECT_NOT_FOUND_REASON = "effect_not_found"
 """A settle of a key that has no record. Checked first; nothing was written."""
 
 EFFECT_NOT_OWNER_REASON = "effect_not_owner"
-"""A settle by an identity other than the one that began the key. Checked after
-:data:`EFFECT_NOT_FOUND_REASON`; the refusal carries the record without its
-evidence, and nothing was written."""
+"""A settle, while the coordinator names no reconciler, by an identity other
+than the one that began the key. Checked after :data:`EFFECT_NOT_FOUND_REASON`;
+the refusal carries the record, and nothing was written."""
+
+EFFECT_RECONCILER_ONLY_REASON = "effect_reconciler_only"
+"""A settle by an identity other than the reconciler the coordinator names,
+while it names one. Only that reconciler may then settle any key, from any
+process, so the identity that began the key is refused too. Checked after
+:data:`EFFECT_NOT_FOUND_REASON`, in place of :data:`EFFECT_NOT_OWNER_REASON`;
+the refusal carries the record, and nothing was written."""
 
 EFFECT_ALREADY_SETTLED_REASON = "effect_already_settled"
 """A settle of a key that is already ``confirmed`` or ``rejected``. Checked
-last; the refusal carries the stored state and the SHA-256 of the stored
-evidence, never the evidence, and nothing was written."""
+last; the refusal carries the stored record, with its state, settler and
+evidence digest, and nothing was written."""
 
 EFFECT_INPUT_INVALID_REASON = "effect_input_invalid"
 """The class reason of :class:`EffectInputInvalid`: a key, payload digest,
-settled state or evidence outside its bounds, refused before anything is
-stored."""
+identity, settled state or evidence digest outside its bounds, refused before
+anything is stored."""
 
 EFFECT_RECORD_UNSUPPORTED_REASON = "effect_record_unsupported"
 """The class reason of :class:`EffectRecordUnsupported`: the registry in use
@@ -698,11 +706,13 @@ EFFECT_SETTLE_REFUSAL_REASONS: frozenset[str] = frozenset(
     {
         EFFECT_NOT_FOUND_REASON,
         EFFECT_NOT_OWNER_REASON,
+        EFFECT_RECONCILER_ONLY_REASON,
         EFFECT_ALREADY_SETTLED_REASON,
     }
 )
-"""The reasons a refused settle carries, checked in this order: not found, not
-owner, already settled. A refused settle changed nothing."""
+"""The reasons a refused settle carries, checked in this order: not found; then
+the settle authority, reconciler only while a reconciler is named and not owner
+while none is; then already settled. A refused settle changed nothing."""
 
 EFFECT_REASONS: frozenset[str] = (
     EFFECT_BEGIN_REFUSAL_REASONS
@@ -1764,12 +1774,13 @@ class EffectRecordUnsupported(CoherenceError):
 
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
-    digest, the settled state or the evidence. Raised before anything is
-    stored, so nothing changed.
+    digest, an identity, the settled state or the evidence digest. Raised
+    before anything is stored, so nothing changed.
 
     ``input_name`` names the refused input. The message describes the bound and
-    never echoes the value, so evidence passed in any argument cannot reach a
-    log through it. A ``ValueError`` as well, as other refused inputs are.
+    never echoes the value, so a value passed in the wrong argument cannot
+    reach a log through it. A ``ValueError`` as well, as other refused inputs
+    are.
     Carries :data:`EFFECT_INPUT_INVALID_REASON` and rebuilds from its two
     fields, so it pickles whole across a process boundary.
     """

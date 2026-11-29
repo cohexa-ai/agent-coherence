@@ -5,14 +5,18 @@
 
 The service adds no decision of its own. Each verb takes the caller principal's
 session-level identity as ``caller``, hands it to the registry as the record's
-owner, and returns the registry's answer as the registry built it. A registry
-that keeps no effect records is refused with a typed error before anything
-reaches it, and the service never keeps a record in its own process instead.
+owner (a begin) or as the settler (a settle), and returns the registry's answer
+as the registry built it. A coordinator may name a reconciler when it builds
+the service; the service hands it to the registry on every settle, so while one
+is named only it settles. A registry that keeps no effect records is refused
+with a typed error before anything reaches it, and the service never keeps a
+record in its own process instead.
 
 Scenarios that need a real store run on the shared ``registry`` fixture, so
 both registries answer them:
 
 - each verb's answer, admitted or refused, is the object the registry returned;
+- the named reconciler, or none, reaches the registry on every settle;
 - a begin whose watchdog fired while it waited for the registry lock writes no
   record, and a settle under an aborted guard leaves the record ``unknown``;
 - a backend with the whole coordination surface and no effect records is
@@ -37,6 +41,7 @@ from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
     EFFECT_RECORD_UNSUPPORTED_REASON,
     EffectRecordUnsupported,
     WatchdogAbandoned,
@@ -55,11 +60,11 @@ _KEY = "deploy-release-9"
 _DIGEST = hashlib.sha256(b"deploy release 9 to prod").hexdigest()
 _CALLER = UUID(int=91)
 _OTHER_CALLER = UUID(int=92)
+_RECONCILER = UUID(int=93)
 _BASIS = (EffectBasisMember("release/9.json", 4, owner_generation=1),)
 _BEGUN_AT = 1_700_000_100.5
 _SETTLED_AT = 1_700_000_103.75
-# Odd spacing: the store keeps evidence byte for byte.
-_EVIDENCE = '{"deploy_id":  "d-9", "status": "live"}'
+_EVIDENCE_DIGEST = hashlib.sha256(b'{"deploy_id": "d-9", "status": "live"}').hexdigest()
 _JOIN_TIMEOUT = 10.0
 
 
@@ -95,7 +100,7 @@ def _settle(
         _KEY,
         caller=caller,
         settled_as=EFFECT_STATE_CONFIRMED,
-        evidence=_EVIDENCE,
+        evidence_digest=_EVIDENCE_DIGEST,
         settled_at=_SETTLED_AT,
         abort=abort,
     )
@@ -105,12 +110,17 @@ def _read(service: CoordinatorService) -> Any:
     return service.get_effect_record(_KEY)
 
 
-def _spy(monkeypatch: pytest.MonkeyPatch, registry: Any, verb: str) -> list[object]:
-    """Wrap ``registry``'s ``verb`` so every answer it returns is kept, in order."""
+def _spy(
+    monkeypatch: pytest.MonkeyPatch, registry: Any, verb: str, calls: list[dict[str, Any]] | None = None
+) -> list[object]:
+    """Wrap ``registry``'s ``verb`` so every answer it returns is kept, in
+    order, and every call's keyword arguments in ``calls`` when given."""
     answers: list[object] = []
     real = getattr(registry, verb)
 
     def spy(*args: Any, **kwargs: Any) -> object:
+        if calls is not None:
+            calls.append(kwargs)
         answer = real(*args, **kwargs)
         answers.append(answer)
         return answer
@@ -165,7 +175,7 @@ def test_a_settle_is_the_registry_answer_itself(service: CoordinatorService, mon
     assert outcome is answers[0]
     assert isinstance(outcome, EffectSettled)
     assert outcome.record.state == EFFECT_STATE_CONFIRMED
-    assert outcome.record.evidence == _EVIDENCE
+    assert (outcome.record.settled_by, outcome.record.evidence_digest) == (_CALLER, _EVIDENCE_DIGEST)
     assert outcome.record.settled_at == _SETTLED_AT
 
 
@@ -195,11 +205,59 @@ def test_a_read_is_the_registry_answer_itself(service: CoordinatorService, monke
 
     assert len(answers) == 1
     assert record is answers[0]
-    assert record.evidence == _EVIDENCE
+    assert record.evidence_digest == _EVIDENCE_DIGEST
 
 
 def test_a_read_of_a_key_never_begun_is_none(service: CoordinatorService) -> None:
     assert _read(service) is None
+
+
+# ---------------------------------------------------------------------------
+# The reconciler
+# ---------------------------------------------------------------------------
+
+
+def test_a_service_names_no_reconciler_unless_built_with_one(service: CoordinatorService) -> None:
+    named = CoordinatorService(service.registry, effect_reconciler=_RECONCILER)
+
+    assert service.effect_reconciler is None
+    assert named.effect_reconciler == _RECONCILER
+
+
+@pytest.mark.parametrize("reconciler", [None, _RECONCILER], ids=["none-named", "reconciler-named"])
+def test_every_settle_hands_the_registry_the_caller_and_the_named_reconciler(
+    service: CoordinatorService, monkeypatch: pytest.MonkeyPatch, reconciler: UUID | None
+) -> None:
+    named = CoordinatorService(service.registry, effect_reconciler=reconciler)
+    _begin(named)
+    calls: list[dict[str, Any]] = []
+    _spy(monkeypatch, service.registry, "effect_settle", calls)
+
+    _settle(named, caller=_OTHER_CALLER)
+    _settle(named)
+
+    assert [(call["settler"], call["reconciler"]) for call in calls] == [
+        (_OTHER_CALLER, reconciler),
+        (_CALLER, reconciler),
+    ]
+    assert all(call["evidence_digest"] == _EVIDENCE_DIGEST for call in calls)
+
+
+def test_with_a_reconciler_named_only_it_settles_through_the_service(service: CoordinatorService) -> None:
+    """The caller that began the key is refused like any other; the reconciler
+    settles it through a service built with it."""
+    _begin(service)
+    reconciling = CoordinatorService(service.registry, effect_reconciler=_RECONCILER)
+
+    refused = [_settle(reconciling, caller=caller) for caller in (_CALLER, _OTHER_CALLER)]
+    settled = _settle(reconciling, caller=_RECONCILER)
+
+    assert [(type(r), r.reason) for r in refused] == [
+        (EffectSettleRefused, EFFECT_RECONCILER_ONLY_REASON),
+        (EffectSettleRefused, EFFECT_RECONCILER_ONLY_REASON),
+    ]
+    assert isinstance(settled, EffectSettled)
+    assert (settled.record.owner, settled.record.settled_by) == (_CALLER, _RECONCILER)
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +303,7 @@ def test_a_settle_under_an_aborted_guard_leaves_the_record_unknown(
         _settle(service, abort=abort)
 
     record = _read(service)
-    assert (record.state, record.evidence) == (EFFECT_STATE_UNKNOWN, None)
+    assert (record.state, record.settled_by, record.evidence_digest) == (EFFECT_STATE_UNKNOWN, None, None)
 
 
 # ---------------------------------------------------------------------------

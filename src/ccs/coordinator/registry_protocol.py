@@ -62,6 +62,7 @@ from ccs.core.exceptions import (
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
     EFFECT_PAYLOAD_MISMATCH_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_HELD_REASON,
@@ -97,6 +98,7 @@ from ccs.core.types import (
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_evidence_digest,
     check_settled_as,
 )
 
@@ -949,7 +951,7 @@ def forget_refusal(agent_id: UUID, artifact_id: UUID) -> ForgetRefused:
 # they hold for a key, inside the hold or transaction that applies the answer,
 # so the begin and settle rules cannot drift between them. The two input checks
 # below are shared the same way: both registries refuse the same basis and the
-# same owner before anything is stored.
+# same identities before anything is stored.
 # ---------------------------------------------------------------------------
 
 
@@ -972,11 +974,12 @@ def check_effect_basis_members(basis_members: object) -> tuple[EffectBasisMember
     return members
 
 
-def check_effect_owner(owner: object) -> None:
-    """Raise :class:`EffectInputInvalid` unless ``owner`` is a UUID: the caller
-    principal's identity, which only a settle by the same identity matches."""
-    if not isinstance(owner, UUID):
-        raise EffectInputInvalid("owner", "the owner must be the caller principal's identity UUID")
+def check_effect_identity(identity: object, input_name: str) -> None:
+    """Raise :class:`EffectInputInvalid`, naming ``input_name``, unless
+    ``identity`` is a UUID: a caller principal's identity, the only form a
+    settle compares (the owner, the settler and a named reconciler)."""
+    if not isinstance(identity, UUID):
+        raise EffectInputInvalid(input_name, f"{input_name} must be a caller principal's identity UUID")
 
 
 def decide_effect_begin(
@@ -986,7 +989,7 @@ def decide_effect_begin(
 
     ``None`` admits, and only when ``stored`` is ``None``: the registry then
     inserts the ``unknown`` record. Any stored record refuses, carrying that
-    record without its evidence, so the caller sees the stored digest:
+    record, so the caller sees the stored digest:
 
     - stored ``unknown``, whatever ``payload_digest`` is:
       ``effect_outcome_unknown``. The first attempt may already have fired, and
@@ -1013,33 +1016,42 @@ def decide_effect_begin(
 def decide_effect_settle(
     stored: EffectRecord | None,
     *,
-    owner: UUID,
+    settler: UUID,
+    reconciler: UUID | None,
     settled_as: str,
-    evidence: str,
+    evidence_digest: str,
     settled_at: float,
 ) -> EffectSettled | EffectSettleRefused:
     """Decide a settle of a key from the record stored for it. Pure.
 
-    ``settled_as`` must be ``confirmed`` or ``rejected``
+    ``settled_as`` must be ``confirmed`` or ``rejected``, and
+    ``evidence_digest`` a lowercase SHA-256 hex digest for either
     (:class:`~ccs.core.exceptions.EffectInputInvalid` otherwise, before
-    anything else is read), so a settle never produces any other state. Then,
-    in order:
+    anything else is read), so a settle never produces any other state and
+    never a settled record without its proof's digest. Then, in order:
 
     - no stored record: ``effect_not_found``, carrying no record;
-    - ``owner`` is not the identity that began the key: ``effect_not_owner``.
-      The owners are compared in constant time on their bytes;
+    - the settle authority. While a ``reconciler`` is named, ``settler`` must
+      be it, else ``effect_reconciler_only``: the owner is then refused like
+      any other identity. With none named, ``settler`` must be the identity
+      that began the key, else ``effect_not_owner``. Either comparison is
+      constant-time on the UUIDs' bytes;
     - the stored record is not ``unknown``: ``effect_already_settled``,
-      carrying the stored state and evidence digest.
+      carrying the stored state, settler and evidence digest.
 
-    Every refusal carries the stored record without its evidence. Otherwise
-    the answer is :class:`EffectSettled` with the record to write: the stored
-    one moved to ``settled_as`` at ``settled_at``, ``evidence`` kept verbatim
-    with its SHA-256, and everything the begin recorded unchanged.
+    Every refusal carries the stored record. Otherwise the answer is
+    :class:`EffectSettled` with the record to write: the stored one moved to
+    ``settled_as`` at ``settled_at``, settled by ``settler`` with
+    ``evidence_digest``, and everything the begin recorded unchanged.
     """
     check_settled_as(settled_as)
+    check_evidence_digest(evidence_digest)
     if stored is None:
         return EffectSettleRefused(EFFECT_NOT_FOUND_REASON)
-    if not hmac.compare_digest(stored.owner.bytes, owner.bytes):
+    if reconciler is not None:
+        if not hmac.compare_digest(reconciler.bytes, settler.bytes):
+            return EffectSettleRefused(EFFECT_RECONCILER_ONLY_REASON, stored)
+    elif not hmac.compare_digest(stored.owner.bytes, settler.bytes):
         return EffectSettleRefused(EFFECT_NOT_OWNER_REASON, stored)
     if stored.state != EFFECT_STATE_UNKNOWN:
         return EffectSettleRefused(EFFECT_ALREADY_SETTLED_REASON, stored)
@@ -1048,8 +1060,8 @@ def decide_effect_settle(
             stored,
             state=settled_as,
             settled_at=settled_at,
-            evidence=evidence,
-            evidence_sha256=None,
+            settled_by=settler,
+            evidence_digest=evidence_digest,
         )
     )
 
@@ -1627,9 +1639,13 @@ class EffectRecordStore(Protocol):
     transaction spans the effect itself: a begin commits before the effect
     runs, and a settle is fenced after it.
 
-    The key, the payload digest, the settled state and the evidence are
-    strings side by side, so every argument after ``key`` is keyword-only: a
-    positional swap would store one as another.
+    The key, the payload digest, the settled state and the evidence digest
+    are strings side by side, so every argument after ``key`` is
+    keyword-only: a positional swap would store one as another.
+
+    Every record stores the SHA-256 of its key beside the key. No record holds
+    raw settle evidence: a settle carries only the digest the caller computed
+    over its own proof.
     """
 
     def effect_begin(
@@ -1662,25 +1678,30 @@ class EffectRecordStore(Protocol):
         self,
         key: str,
         *,
-        owner: UUID,
+        settler: UUID,
         settled_as: str,
-        evidence: str,
+        evidence_digest: str,
         settled_at: float,
+        reconciler: UUID | None = None,
     ) -> EffectSettled | EffectSettleRefused:
-        """Record the outcome the caller reconciled for ``key``, after the
-        effect: move its ``unknown`` record to ``settled_as`` (``confirmed``
-        or ``rejected``) at ``settled_at``, keeping ``evidence`` byte-verbatim.
+        """Record the outcome reconciled for ``key``, after the effect: move
+        its ``unknown`` record to ``settled_as`` (``confirmed`` or
+        ``rejected``) at ``settled_at``, storing ``settler`` and
+        ``evidence_digest`` (the lowercase SHA-256 hex digest the settler
+        computed over its own proof; required for either outcome).
 
-        Decided by :func:`decide_effect_settle` from the record read in the
-        same atomic step that writes it, and the write is fenced on the record
-        still being ``unknown``, so two settles never both land and a settled
-        record never changes again. A refusal writes nothing and never carries
-        the evidence."""
+        ``reconciler`` is the identity the coordinator names as the one
+        settler of every key, passed on each call, or ``None`` when it names
+        none: then only the key's owner settles it. Decided by
+        :func:`decide_effect_settle` from the record read in the same atomic
+        step that writes it, and the write is fenced on the record still
+        being ``unknown``, so two settles never both land and a settled
+        record never changes again. A refusal writes nothing."""
         ...
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
-        """Return the record for ``key``, evidence included, or ``None`` for a
-        key never begun (``not_attempted`` is never stored). A plain read."""
+        """Return the record for ``key``, or ``None`` for a key never begun
+        (``not_attempted`` is never stored). A plain read."""
         ...
 
 

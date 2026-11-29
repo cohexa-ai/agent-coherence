@@ -4677,18 +4677,19 @@ by the in-memory `ArtifactRegistry`. There is no HTTP route or MCP tool for it.
 
 The states describe an object outside the library: the charge at a payment
 provider, the deployment, the sent message. The library cannot see that
-object. It stores what the caller reports, and the evidence the caller passes,
-and **never verifies either**: `confirmed` means the owner settled the key as
-confirmed, not that the library saw the effect happen. Only `effect_settle`
-moves a record out of `unknown`, and a settled record never changes again. The
-state names are constants in `ccs.core.types`, collected in `EFFECT_STATES`.
+object. It stores what the settler reports, and the digest of the evidence the
+settler holds, and **never verifies either**: `confirmed` means the key was
+settled as confirmed, not that the library saw the effect happen. Only
+`effect_settle` moves a record out of `unknown`, and a settled record never
+changes again. The state names are constants in `ccs.core.types`, collected in
+`EFFECT_STATES`.
 
 ### Begin, settle and read
 
 | Call | Returns |
 |---|---|
 | `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record)` |
-| `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
+| `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence_digest, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
 | `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key never begun |
 
 The outcome and record types are in `ccs.core.types`. `abort` is a server
@@ -4720,8 +4721,10 @@ if not begun.durable:
 
 # A timeout or a crash from here on leaves the key unknown: reconcile, then settle.
 charge = provider.charge(payload, idempotency_key=key)
+proof = json.dumps({"charge_id": charge.id, "status": charge.status}, sort_keys=True)
+store_proof(key, proof)  # your own record of the outcome; the library never sees it
 service.effect_settle(key, caller=INVOICER, settled_as="confirmed",
-                      evidence=json.dumps({"charge_id": charge.id}),
+                      evidence_digest=hashlib.sha256(proof.encode("utf-8")).hexdigest(),
                       settled_at=time.time())
 
 record = service.get_effect_record(key)  # None for a key never begun
@@ -4731,7 +4734,8 @@ record = service.get_effect_record(key)  # None for a key never begun
 record, in one step: of two begins racing on one key exactly one is admitted,
 and the record is committed before the call returns. The record holds:
 
-- `key`, the caller's name for the effect;
+- `key`, the caller's name for the effect, and beside it `key_sha256`, the
+  SHA-256 of the key's UTF-8 bytes, derived from the key;
 - `payload_digest`, the SHA-256 of the payload as 64 lowercase hex digits. The
   payload itself is never stored, so digest the same form of it every time;
 - `basis`, every input the decision read, in order, each an
@@ -4743,8 +4747,8 @@ and the record is committed before the call returns. The record holds:
   generation. The basis is stored as given and never compared with the store:
   it records why the effect was decided. To learn whether those inputs are
   still current before you fire, use the [basis check](#basis-check);
-- `owner`, the `caller` UUID: only a settle that passes the same UUID can
-  settle the key;
+- `owner`, the `caller` UUID: while no reconciler is named, only a settle
+  that passes the same UUID can settle the key;
 - `begun_at`, wall-clock epoch seconds.
 
 **Branch on the outcome's type, never on `record.state`.** An admission and an
@@ -4754,17 +4758,21 @@ digest; nothing was written, and the effect must not run on that answer.
 
 **Settle.** Once you know the effect's outcome, `effect_settle` moves the
 `unknown` record to `settled_as`, `"confirmed"` or `"rejected"`, at
-`settled_at` (wall-clock epoch seconds), keeping `evidence` byte for byte with
-its SHA-256 in `evidence_sha256`. Its refusals are checked in this order and
-write nothing: `effect_not_found`, `effect_not_owner`,
-`effect_already_settled`. Two settles of one key never both land.
+`settled_at` (wall-clock epoch seconds). It stores `caller` as `settled_by`
+and `evidence_digest`, a SHA-256 you compute over your own proof of the
+outcome (see [Evidence](#evidence)). Both outcomes need one: for `rejected` it
+is the digest of your proof that the effect was not applied. Who may settle is
+set by the coordinator: while it names a reconciler, only the reconciler may
+(see [Naming a reconciler](#naming-a-reconciler)); while it names none, only
+the key's owner may. Its refusals are checked in this order and write
+nothing: `effect_not_found`; then `effect_reconciler_only` while a reconciler
+is named, or `effect_not_owner` while none is; then `effect_already_settled`.
+Two settles of one key never both land.
 
-**Read.** `get_effect_record(key)` returns the record with its evidence, or
-`None` for a key never begun: `not_attempted` is never stored. On SQLite it
-also works on a read-only open. A record's `repr` leaves the evidence out, and
-every record a refusal carries has its evidence dropped and `evidence_sha256`
-kept, so logging a refusal logs no evidence. A record you read and pickle
-carries its evidence.
+**Read.** `get_effect_record(key)` returns the record, or `None` for a key
+never begun: `not_attempted` is never stored. On SQLite it also works on a
+read-only open. A record holds no raw evidence and no secret, so a refusal
+carries the stored record whole.
 
 ### Refusals and what to do
 
@@ -4778,34 +4786,57 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner: `confirmed` if it happened, `rejected` if it did not |
-| `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; read the record for its evidence |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` if it did not |
+| `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys |
-| `effect_not_owner` | settle | `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
-| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state` and `record.evidence_sha256` with what you sent. The stored evidence is never in the refusal |
+| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
+| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
 | `effect_input_invalid` | raised by begin or settle | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
-**A stuck `unknown` key.** A key stays `unknown` until its owner settles it.
-Nothing times it out, and this release has no call that lists or releases such
-keys. Reconcile it: learn from the provider whether the effect happened. If it
-did, settle `confirmed`. If it did not, settle `rejected`, and begin the next
-attempt under a new key.
+**A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
+owner, or by the reconciler while one is named. Nothing times it out, and this
+release has no call that lists or releases such keys. Reconcile it: learn from
+the provider whether the effect happened. If it did, settle `confirmed`. If it
+did not, settle `rejected`, and begin the next attempt under a new key.
 
 ### The owner must outlive the caller's process
 
-Only the identity that began a key can settle it. Pass as `caller` an identity
-the caller can present again after its own restart: derive it from a name the
-caller keeps, such as `uuid.uuid5(namespace, name)`, or
-`session_to_agent_id(session_id)` (see
+While no reconciler is named, only the identity that began a key can settle
+it. Pass as `caller` an identity the caller can present again after its own
+restart: derive it from a name the caller keeps, such as
+`uuid.uuid5(namespace, name)`, or `session_to_agent_id(session_id)` (see
 [Naming the successor](#naming-the-successor)) for a session id that outlives
 the restart, or read back one it stored. Never mint one per process with
 `uuid.uuid4()`. A caller that does cannot settle, after a crash, the keys its
-earlier process began, and since this release has no way to release them,
-those keys stay `unknown` for good. Only the UUID is stored, and a settle
-compares it in constant time.
+earlier process began. To settle the keys of a worker that died, name a
+reconciler (see [Naming a reconciler](#naming-a-reconciler)): it settles any
+key, whoever began it. Without one, since this release has no way to release
+them, those keys stay `unknown` for good. Only UUIDs are stored, and a settle
+compares them in constant time.
+
+### Naming a reconciler
+
+A coordinator may name one identity as the settler of every key:
+
+```python
+RECONCILER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/reconciler")
+service = CoordinatorService(registry, effect_reconciler=RECONCILER)
+```
+
+While a reconciler is named, a settle is taken only when its `caller` is that
+identity, for any key, whoever began it. Every other settle is refused
+`effect_reconciler_only`, the key's owner included, so an agent session can no
+longer mark its own effect `confirmed` or `rejected`. The reconciler, a
+process you run apart from the workers, looks each `unknown` key up with the
+provider and settles it, including the keys of workers that died before they
+settled. While none is named, each key's owner settles it. The service holds
+the reconciler from the moment it is built and passes it to the registry on
+every settle; this release reads it from no configuration file, environment
+variable or route.
 
 ### Durable and in-memory admissions
 
@@ -4832,13 +4863,19 @@ it is deleted or restored from an older copy.
 
 ### Evidence
 
-Settle evidence is kept verbatim in the store and returned by
-`get_effect_record`. Make it references: the provider's charge, deployment or
-message id, a status, a time. Never put credentials, tokens or personal data in
-it, and keep them out of keys too: the store keeps keys, payload digests,
-owner ids, basis paths and evidence with no retention bound and no way to
-delete one record (see
-[security.md](security.md#effect-outcome-records)).
+A settle never hands the library its evidence. You keep the proof of the
+outcome, such as the provider's record of the charge, deployment or message,
+and pass `evidence_digest`, the SHA-256 you compute over it as 64 lowercase
+hex digits. For `rejected`, the proof is a positive answer that the effect was
+not applied, such as the provider reporting no charge under your key, never
+the absence of an answer. The store keeps the digest and the identity that
+settled (`settled_by`), never the proof, and never checks one against the
+other: keep the proof where you can produce it again, and its digest in the
+record tells you whether a proof you hold is the one the settle named. Keep
+credentials, tokens and personal data out of keys and basis paths: the store
+keeps keys and their digests, payload digests, owner and settler ids, basis
+paths and evidence digests with no retention bound and no way to delete one
+record (see [security.md](security.md#effect-outcome-records)).
 
 ### Input bounds
 
@@ -4852,15 +4889,15 @@ raises `EffectInputInvalid`:
 | `basis_members` | 1 to 64 `EffectBasisMember`s (`BASIS_MAX_MEMBERS`), naming each path and each registration once |
 | `caller` | a `uuid.UUID` |
 | `settled_as` | `"confirmed"` or `"rejected"` |
-| `evidence` | one JSON text of 1 to 4,096 UTF-8 bytes (`EFFECT_EVIDENCE_MAX_BYTES`); `NaN` and `Infinity` are refused |
+| `evidence_digest` | 64 lowercase hex digits: a SHA-256, for `"confirmed"` and `"rejected"` alike |
 
-`EFFECT_KEY_MAX_BYTES` and `EFFECT_EVIDENCE_MAX_BYTES` are in
-`ccs.core.types`, and `BASIS_MAX_MEMBERS` is in `ccs.core.basis`.
+`EFFECT_KEY_MAX_BYTES` is in `ccs.core.types`, and `BASIS_MAX_MEMBERS` is in
+`ccs.core.basis`.
 
 ### What the record does not do
 
-- **It never verifies.** The states and the evidence are what the caller
-  reported.
+- **It never verifies.** The states and the evidence digests are what the
+  settler reported.
 - **It fires, retries and reconciles nothing.** It records the intent and the
   outcome; the caller fires the effect, reconciles it with the provider and
   settles the key.
@@ -4870,7 +4907,8 @@ raises `EffectInputInvalid`:
   that store (see [Durability](#durability)); the in-memory registry forgets
   every record when its process ends.
 - **No listing and no release.** No call lists the keys stuck in `unknown` or
-  releases one: only its owner's settle moves a key.
+  releases one: only a settle, by the key's owner or by the named reconciler,
+  moves a key.
 - **In process only.** No HTTP route or MCP tool serves the record.
 
 ### Upgrading

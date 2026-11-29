@@ -155,14 +155,23 @@ Alpha — APIs may change before `v1.0`.
   `effect_already_confirmed` or `effect_key_rejected` for the same digest on a
   settled record; `effect_payload_mismatch` for another digest on one. A
   caller branches on the outcome's type, never on the record's state.
-  `effect_settle(key, *, caller, settled_as, evidence, settled_at)` moves an
-  `unknown` record to `confirmed` or `rejected` and keeps the evidence, one
-  JSON text of up to 4,096 UTF-8 bytes, verbatim. It refuses, in this order,
-  `effect_not_found`, `effect_not_owner` and `effect_already_settled`, which
-  reports the stored state and the evidence's SHA-256, never the evidence.
+  `effect_settle(key, *, caller, settled_as, evidence_digest, settled_at)`
+  moves an `unknown` record to `confirmed` or `rejected` and stores the
+  settler's identity and `evidence_digest`, the SHA-256 the caller computed
+  over its own proof of the outcome; the library never receives the evidence
+  itself. Both outcomes need a digest: for `rejected` it is the proof that the
+  effect was not applied. A coordinator may name a reconciler,
+  `CoordinatorService(registry, effect_reconciler=...)`: while one is named,
+  only it may settle any key, so it can settle a key whose worker died, and
+  every other settler, the key's owner included, is refused
+  `effect_reconciler_only`. With none named, the identity that began the key
+  settles it. A settle refuses, in this order, `effect_not_found`, then
+  `effect_reconciler_only` or `effect_not_owner`, then
+  `effect_already_settled`, which carries the stored state, settler and
+  evidence digest. Every record also stores the SHA-256 of its key.
   `get_effect_record(key)` reads a record back, or `None` for a key never
   begun. The states describe the effect, which lives outside the library: the
-  store keeps what the caller reports and never verifies it. On
+  store keeps what the settler reports and never verifies it. On
   `SqliteArtifactRegistry` a begin or settle that returned has been synced at
   `synchronous=FULL`, on macOS under `fullfsync` too, and an admission says
   `durable=True`; the in-memory registry keeps records for the life of its

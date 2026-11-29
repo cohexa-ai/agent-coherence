@@ -8,6 +8,11 @@ before the effect runs, a settle records the outcome the caller reconciled,
 and a read returns the record. A begin on a recorded key is refused, never
 admitted again: that refusal is what stops a blind second fire.
 
+A settle stores the settler's identity and the evidence digest the caller
+computed over its own proof; the library never receives the proof itself.
+While a reconciler is named, only it may settle; with none named, the owner
+settles.
+
 Every test runs on the shared ``registry`` fixture, so both registries answer
 the same scenarios.
 
@@ -24,11 +29,9 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-import pickle
 import sys
 import threading
 import warnings
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -47,11 +50,11 @@ from ccs.core.exceptions import (
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
     EFFECT_PAYLOAD_MISMATCH_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
     EffectInputInvalid,
 )
 from ccs.core.states import MESIState
 from ccs.core.types import (
-    EFFECT_EVIDENCE_MAX_BYTES,
     EFFECT_KEY_MAX_BYTES,
     EFFECT_STATE_CONFIRMED,
     EFFECT_STATE_REJECTED,
@@ -70,17 +73,17 @@ _DIGEST = hashlib.sha256(b"charge order 17: 12 EUR").hexdigest()
 _OTHER_DIGEST = hashlib.sha256(b"charge order 17: 13 EUR").hexdigest()
 _OWNER = UUID(int=42)
 _OTHER_OWNER = UUID(int=43)
+_RECONCILER = UUID(int=44)
 _BASIS = (
     EffectBasisMember("orders/17.json", 3, owner_generation=2),
     EffectBasisMember("budget.md", 7, registration=str(UUID(int=7))),
 )
 _BEGUN_AT = 1_700_000_000.5
 _SETTLED_AT = 1_700_000_004.25
-_MARKER = "EVIDENCE-MARKER-c41e"
-# Odd spacing and a non-ASCII character: the store keeps evidence byte for
-# byte, never a re-serialized JSON value.
-_EVIDENCE = '{"receipt":  "r-17", "amount": 12, "note": "café"}'
-_EVIDENCE_SHA256 = hashlib.sha256(_EVIDENCE.encode("utf-8")).hexdigest()
+# The digest the caller computed over its own proof; the proof never reaches
+# the library.
+_EVIDENCE_DIGEST = hashlib.sha256(b'{"receipt": "r-17", "amount": 12}').hexdigest()
+_OTHER_EVIDENCE_DIGEST = hashlib.sha256(b'{"receipt": "r-18"}').hexdigest()
 
 EFFECT_VERBS = frozenset({"effect_begin", "effect_settle", "get_effect_record"})
 
@@ -105,12 +108,18 @@ def _settle(
     registry: Any,
     key: object = _KEY,
     *,
-    owner: object = _OWNER,
+    settler: object = _OWNER,
+    reconciler: object = None,
     settled_as: object = EFFECT_STATE_CONFIRMED,
-    evidence: object = _EVIDENCE,
+    evidence_digest: object = _EVIDENCE_DIGEST,
 ) -> EffectSettled | EffectSettleRefused:
     return registry.effect_settle(
-        key, owner=owner, settled_as=settled_as, evidence=evidence, settled_at=_SETTLED_AT
+        key,
+        settler=settler,
+        settled_as=settled_as,
+        evidence_digest=evidence_digest,
+        settled_at=_SETTLED_AT,
+        reconciler=reconciler,
     )
 
 
@@ -129,18 +138,6 @@ def _settled(registry: Any, settled_as: str, key: str = _KEY) -> EffectRecord:
 
 def _members(count: int) -> tuple[EffectBasisMember, ...]:
     return tuple(EffectBasisMember(f"inputs/{index}.md", index + 1) for index in range(count))
-
-
-def _exception_chain(error: BaseException) -> Iterator[BaseException]:
-    seen: set[int] = set()
-    pending: list[BaseException] = [error]
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        yield current
-        pending.extend(e for e in (current.__cause__, current.__context__) if e is not None)
 
 
 def _race_two_begins(
@@ -224,22 +221,31 @@ _BAD_BEGIN_IDS = [
 # Inputs a settle refuses before anything is read or written.
 _BAD_SETTLE_INPUTS: list[tuple[str, dict[str, object]]] = [
     ("key", {"key": "k" * (EFFECT_KEY_MAX_BYTES + 1)}),
-    ("owner", {"owner": str(_OWNER)}),
+    ("settler", {"settler": str(_OWNER)}),
+    ("settler", {"settler": None}),
+    ("reconciler", {"reconciler": str(_RECONCILER)}),
     ("settled_as", {"settled_as": EFFECT_STATE_UNKNOWN}),
     ("settled_as", {"settled_as": "not_attempted"}),
     ("settled_as", {"settled_as": "CONFIRMED"}),
-    ("evidence", {"evidence": ""}),
-    ("evidence", {"evidence": '"' + "a" * (EFFECT_EVIDENCE_MAX_BYTES - 1) + '"'}),
-    ("evidence", {"evidence": "{"}),
-    ("evidence", {"evidence": "{} {}"}),
-    ("evidence", {"evidence": "NaN"}),
-    ("evidence", {"evidence": b"{}"}),
+    ("evidence_digest", {"evidence_digest": "g" * 64}),
+    ("evidence_digest", {"evidence_digest": _EVIDENCE_DIGEST.encode()}),
 ]
 _BAD_SETTLE_IDS = [
-    "key-one-past", "owner-string", "settled-as-unknown", "settled-as-not-attempted",
-    "settled-as-uppercase", "evidence-empty", "evidence-one-past", "evidence-malformed",
-    "evidence-two-texts", "evidence-nan", "evidence-bytes",
+    "key-one-past", "settler-string", "settler-none", "reconciler-string",
+    "settled-as-unknown", "settled-as-not-attempted", "settled-as-uppercase",
+    "evidence-digest-not-hex", "evidence-digest-bytes",
 ]
+
+# A settle with no evidence digest, for either outcome: a ``rejected`` settle
+# needs its proof that the effect was not applied.
+_MISSING_EVIDENCE_DIGESTS = [
+    None,
+    "",
+    _EVIDENCE_DIGEST.upper(),
+    _EVIDENCE_DIGEST[:-1],
+    _EVIDENCE_DIGEST + "0",
+]
+_MISSING_EVIDENCE_DIGEST_IDS = ["none", "empty", "uppercase", "short", "long"]
 
 
 class TestEffectRecordContract:
@@ -296,8 +302,8 @@ class TestEffectRecordContract:
 
         assert isinstance(outcome, EffectBeginRefused)
         assert outcome.reason == reason
-        assert outcome.record == stored.without_evidence()
-        assert outcome.record.evidence_sha256 == _EVIDENCE_SHA256
+        assert outcome.record == stored
+        assert (outcome.record.settled_by, outcome.record.evidence_digest) == (_OWNER, _EVIDENCE_DIGEST)
         assert registry.get_effect_record(_KEY) == stored
 
     @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
@@ -310,8 +316,8 @@ class TestEffectRecordContract:
 
         assert isinstance(outcome, EffectBeginRefused)
         assert outcome.reason == EFFECT_PAYLOAD_MISMATCH_REASON
+        assert outcome.record == stored
         assert outcome.record.payload_digest == _DIGEST
-        assert outcome.record.evidence is None
         assert registry.get_effect_record(_KEY) == stored
 
     @pytest.mark.parametrize("same_digest", [True, False], ids=["same-digest", "other-digest"])
@@ -345,10 +351,10 @@ class TestEffectRecordContract:
                 stacklevel=1,
             )
 
-    # -- settle --------------------------------------------------------------
+    # -- settle, with no reconciler named -----------------------------------
 
     @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
-    def test_the_owner_settles_an_unknown_record_keeping_the_evidence_verbatim(
+    def test_the_owner_settles_an_unknown_record_storing_itself_and_the_evidence_digest(
         self, registry, settled_as
     ) -> None:
         begun = _admitted(registry)
@@ -358,17 +364,16 @@ class TestEffectRecordContract:
         assert isinstance(outcome, EffectSettled)
         assert outcome.record.state == settled_as
         assert outcome.record.settled_at == _SETTLED_AT
-        assert outcome.record.evidence == _EVIDENCE
-        assert outcome.record.evidence_sha256 == _EVIDENCE_SHA256
+        assert outcome.record.settled_by == _OWNER
+        assert outcome.record.evidence_digest == _EVIDENCE_DIGEST
         assert (outcome.record.key, outcome.record.payload_digest, outcome.record.owner) == (
             begun.key,
             begun.payload_digest,
             begun.owner,
         )
         assert (outcome.record.basis, outcome.record.begun_at) == (begun.basis, begun.begun_at)
-        stored = registry.get_effect_record(_KEY)
-        assert stored == outcome.record
-        assert stored.evidence.encode("utf-8") == _EVIDENCE.encode("utf-8")
+        assert outcome.record.key_sha256 == begun.key_sha256
+        assert registry.get_effect_record(_KEY) == outcome.record
 
     def test_a_settle_of_an_absent_key_is_not_found_and_writes_nothing(self, registry) -> None:
         outcome = _settle(registry)
@@ -378,10 +383,10 @@ class TestEffectRecordContract:
         assert outcome.record is None
         assert registry.get_effect_record(_KEY) is None
 
-    def test_a_settle_by_another_owner_is_refused_and_writes_nothing(self, registry) -> None:
+    def test_a_settle_by_another_settler_is_not_owner_and_writes_nothing(self, registry) -> None:
         stored = _admitted(registry)
 
-        outcome = _settle(registry, owner=_OTHER_OWNER)
+        outcome = _settle(registry, settler=_OTHER_OWNER)
 
         assert isinstance(outcome, EffectSettleRefused)
         assert outcome.reason == EFFECT_NOT_OWNER_REASON
@@ -389,35 +394,106 @@ class TestEffectRecordContract:
         assert registry.get_effect_record(_KEY) == stored
 
     @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
-    def test_another_owner_on_a_settled_record_is_not_owner_before_already_settled(
+    def test_another_settler_on_a_settled_record_is_not_owner_before_already_settled(
         self, registry, settled_as
     ) -> None:
         stored = _settled(registry, settled_as)
 
-        outcome = _settle(registry, owner=_OTHER_OWNER)
+        outcome = _settle(registry, settler=_OTHER_OWNER)
 
         assert isinstance(outcome, EffectSettleRefused)
         assert outcome.reason == EFFECT_NOT_OWNER_REASON
-        assert outcome.record.evidence is None
+        assert outcome.record == stored
         assert registry.get_effect_record(_KEY) == stored
 
     @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
-    def test_the_owners_retry_is_already_settled_with_the_state_and_evidence_hash(
+    def test_the_owners_retry_is_already_settled_with_the_stored_state_settler_and_digest(
         self, registry, settled_as
     ) -> None:
         stored = _settled(registry, settled_as)
         flipped = EFFECT_STATE_REJECTED if settled_as == EFFECT_STATE_CONFIRMED else EFFECT_STATE_CONFIRMED
 
-        outcome = _settle(
-            registry, settled_as=flipped, evidence='{"receipt": "' + _MARKER + '"}'
-        )
+        outcome = _settle(registry, settled_as=flipped, evidence_digest=_OTHER_EVIDENCE_DIGEST)
 
         assert isinstance(outcome, EffectSettleRefused)
         assert outcome.reason == EFFECT_ALREADY_SETTLED_REASON
+        assert outcome.record == stored
+        assert (outcome.record.state, outcome.record.settled_by, outcome.record.evidence_digest) == (
+            settled_as,
+            _OWNER,
+            _EVIDENCE_DIGEST,
+        )
+        assert registry.get_effect_record(_KEY) == stored
+
+    # -- settle, with a reconciler named -------------------------------------
+
+    @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
+    def test_a_named_reconciler_settles_a_key_another_identity_began(
+        self, registry, settled_as
+    ) -> None:
+        begun = _admitted(registry)
+
+        outcome = _settle(
+            registry, settler=_RECONCILER, reconciler=_RECONCILER, settled_as=settled_as
+        )
+
+        assert isinstance(outcome, EffectSettled)
         assert outcome.record.state == settled_as
-        assert outcome.record.evidence_sha256 == _EVIDENCE_SHA256
-        assert outcome.record.evidence is None
-        assert _MARKER not in repr(outcome)
+        assert (outcome.record.settled_by, outcome.record.evidence_digest) == (
+            _RECONCILER,
+            _EVIDENCE_DIGEST,
+        )
+        assert outcome.record.owner == begun.owner == _OWNER
+        assert registry.get_effect_record(_KEY) == outcome.record
+
+    @pytest.mark.parametrize("settler", [_OWNER, _OTHER_OWNER], ids=["owner", "other"])
+    def test_while_a_reconciler_is_named_any_other_settler_is_reconciler_only(
+        self, registry, settler
+    ) -> None:
+        """The owner included: while a reconciler is named, an agent session
+        can no longer mark its own effect settled."""
+        stored = _admitted(registry)
+
+        outcome = _settle(registry, settler=settler, reconciler=_RECONCILER)
+
+        assert isinstance(outcome, EffectSettleRefused)
+        assert outcome.reason == EFFECT_RECONCILER_ONLY_REASON
+        assert outcome.record == stored
+        assert registry.get_effect_record(_KEY) == stored
+
+    @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
+    def test_the_reconcilers_retry_is_already_settled_and_the_owner_reconciler_only(
+        self, registry, settled_as
+    ) -> None:
+        _admitted(registry)
+        _settle(registry, settler=_RECONCILER, reconciler=_RECONCILER, settled_as=settled_as)
+        stored = registry.get_effect_record(_KEY)
+
+        retry = _settle(registry, settler=_RECONCILER, reconciler=_RECONCILER)
+        owner = _settle(registry, settler=_OWNER, reconciler=_RECONCILER)
+
+        assert isinstance(retry, EffectSettleRefused)
+        assert retry.reason == EFFECT_ALREADY_SETTLED_REASON
+        assert retry.record == stored
+        assert isinstance(owner, EffectSettleRefused)
+        assert owner.reason == EFFECT_RECONCILER_ONLY_REASON
+        assert registry.get_effect_record(_KEY) == stored
+
+    # -- the evidence digest -------------------------------------------------
+
+    @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
+    @pytest.mark.parametrize(
+        "evidence_digest", _MISSING_EVIDENCE_DIGESTS, ids=_MISSING_EVIDENCE_DIGEST_IDS
+    )
+    def test_either_outcome_without_an_evidence_digest_is_refused_and_writes_nothing(
+        self, registry, evidence_digest, settled_as
+    ) -> None:
+        stored = _admitted(registry)
+
+        with pytest.raises(EffectInputInvalid) as caught:
+            _settle(registry, settled_as=settled_as, evidence_digest=evidence_digest)
+
+        assert caught.value.input_name == "evidence_digest"
         assert registry.get_effect_record(_KEY) == stored
 
     # -- read ----------------------------------------------------------------
@@ -470,6 +546,13 @@ class TestEffectRecordContract:
         assert _admitted(registry, key).key == key
         assert registry.get_effect_record(key).key == key
 
+    @pytest.mark.parametrize("key", [_KEY, "billing/café/charge"], ids=["ascii", "non-ascii"])
+    def test_every_record_carries_the_sha256_of_its_keys_utf8_bytes(self, registry, key) -> None:
+        expected = hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+        assert _admitted(registry, key).key_sha256 == expected
+        assert registry.get_effect_record(key).key_sha256 == expected
+
     @pytest.mark.parametrize(("refused", "arguments"), _BAD_BEGIN_INPUTS, ids=_BAD_BEGIN_IDS)
     def test_a_begin_outside_the_bounds_is_refused_typed(self, registry, refused, arguments) -> None:
         with pytest.raises(EffectInputInvalid) as caught:
@@ -478,16 +561,6 @@ class TestEffectRecordContract:
         assert caught.value.input_name == refused
         if refused != "key":
             assert registry.get_effect_record(_KEY) is None
-
-    def test_evidence_at_its_bound_is_kept(self, registry) -> None:
-        evidence = '"' + "é" * ((EFFECT_EVIDENCE_MAX_BYTES - 2) // 2) + '"'
-        assert len(evidence.encode("utf-8")) == EFFECT_EVIDENCE_MAX_BYTES
-        _admitted(registry)
-
-        outcome = _settle(registry, evidence=evidence)
-
-        assert isinstance(outcome, EffectSettled)
-        assert registry.get_effect_record(_KEY).evidence == evidence
 
     @pytest.mark.parametrize(("refused", "arguments"), _BAD_SETTLE_INPUTS, ids=_BAD_SETTLE_IDS)
     def test_a_settle_outside_the_bounds_is_refused_typed_and_writes_nothing(
@@ -499,28 +572,6 @@ class TestEffectRecordContract:
             _settle(registry, **arguments)
 
         assert caught.value.input_name == refused
-        assert registry.get_effect_record(_KEY) == stored
-
-    @pytest.mark.parametrize(
-        "evidence",
-        ['{"receipt": "' + _MARKER + '", ', '{"receipt": "' + _MARKER + '\ud800"}'],
-        ids=["malformed-json", "lone-surrogate"],
-    )
-    def test_refused_evidence_reaches_no_error_on_the_chain(self, registry, evidence) -> None:
-        """A decoder's own error holds the whole input, and an error raised
-        while handling it keeps it on ``__context__``. Nothing the settle
-        raises may hold the evidence, wherever it is read from."""
-        stored = _admitted(registry)
-
-        with pytest.raises(EffectInputInvalid) as caught:
-            _settle(registry, evidence=evidence)
-
-        assert _MARKER.encode() not in pickle.dumps(caught.value)
-        for error in _exception_chain(caught.value):
-            assert _MARKER not in str(error)
-            assert _MARKER not in repr(error)
-            assert _MARKER not in repr(error.args)
-            assert _MARKER not in repr(vars(error))
         assert registry.get_effect_record(_KEY) == stored
 
 
@@ -536,6 +587,23 @@ def _effect_row_count(registry: Any) -> int:
     return registry._conn.execute("SELECT COUNT(*) FROM effect_records").fetchone()[0]  # noqa: SLF001
 
 
+def _stored_settle_fields(registry: Any, key: str) -> dict[str, object]:
+    """What the store itself holds for ``key``: the settler, the evidence
+    digest and the key digest, read past the verbs."""
+    if isinstance(registry, ArtifactRegistry):
+        stored = registry._effect_records[key]  # noqa: SLF001 -- the store under test
+        return {
+            "settled_by": stored.settled_by,
+            "evidence_digest": stored.evidence_digest,
+            "key_sha256": stored.key_sha256,
+        }
+    conn = registry._conn  # noqa: SLF001
+    row = conn.execute(
+        "SELECT settled_by, evidence_digest, key_sha256 FROM effect_records WHERE key = ?", (key,)
+    ).fetchone()
+    return {"settled_by": UUID(hex=row[0]), "evidence_digest": row[1], "key_sha256": row[2]}
+
+
 def test_the_registry_is_an_effect_record_store_with_the_protocols_parameters(registry) -> None:
     assert isinstance(registry, EffectRecordStore)
     for name in sorted(EFFECT_VERBS):
@@ -544,6 +612,26 @@ def test_the_registry_is_an_effect_record_store_with_the_protocols_parameters(re
         assert [(p.name, p.kind, p.default) for p in hosted] == [
             (p.name, p.kind, p.default) for p in declared
         ], name
+
+
+@pytest.mark.parametrize("reconciler", [None, _RECONCILER], ids=["owner", "reconciler"])
+def test_the_store_holds_the_settler_the_evidence_digest_and_the_key_digest(
+    registry, reconciler
+) -> None:
+    _admitted(registry)
+    settler = reconciler or _OWNER
+
+    _settle(registry, settler=settler, reconciler=reconciler)
+
+    assert _stored_settle_fields(registry, _KEY) == {
+        "settled_by": settler,
+        "evidence_digest": _EVIDENCE_DIGEST,
+        "key_sha256": hashlib.sha256(_KEY.encode("utf-8")).hexdigest(),
+    }
+    if isinstance(registry, SqliteArtifactRegistry):
+        columns = {row[1] for row in registry._conn.execute("PRAGMA table_info(effect_records)")}  # noqa: SLF001
+        assert {"settled_by", "evidence_digest", "key_sha256"} <= columns
+        assert not {"evidence", "evidence_sha256"} & columns
 
 
 def test_the_admission_says_whether_the_record_survives_a_restart(registry) -> None:
@@ -629,7 +717,8 @@ def test_effect_verbs_write_no_state_log_entry_and_keep_the_sequence(
 
         _admitted(registry)
         _begin(registry)
-        _settle(registry, owner=_OTHER_OWNER)
+        _settle(registry, settler=_OTHER_OWNER)
+        _settle(registry, reconciler=_RECONCILER)
         _settle(registry)
         _settle(registry)
         registry.get_effect_record(_KEY)

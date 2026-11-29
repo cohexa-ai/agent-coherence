@@ -627,8 +627,16 @@ class CoordinatorService:
         registry: RegistryBase,
         *,
         session_caps: SessionCapsConfig | None = None,
+        effect_reconciler: UUID | None = None,
     ):
         self.registry = registry
+        # The one identity that settles effect-outcome records, or ``None``.
+        # While one is named, only it may settle any key, from any process that
+        # builds its service with it, and every other settler, the key's owner
+        # included, is refused; with none named, a key's owner settles it.
+        # Passed to the registry on every settle rather than stored there, so
+        # the registry keeps no settle authority of its own.
+        self.effect_reconciler = effect_reconciler
         # Snapshot session resource bounds (SB-17 / TX-1, Unit 7 / R14). Defaults
         # to the security-calibrated :class:`SessionCapsConfig` (max_sessions,
         # max_read_set_cardinality, absolute_age_ticks); a deployment or test may
@@ -4184,9 +4192,10 @@ class CoordinatorService:
         """Record the intent to run the effect named by ``key``, before it runs.
 
         ``caller`` is the caller principal's session-level identity, as the
-        transfer verbs take it. It becomes the record's owner, the one
-        identity that may settle the key. ``begun_at`` is wall-clock epoch
-        seconds. The answer is the registry's, as it built it: see
+        transfer verbs take it. It becomes the record's owner, the identity
+        that may settle the key while no reconciler is named (see
+        :meth:`effect_settle`). ``begun_at`` is wall-clock epoch seconds. The
+        answer is the registry's, as it built it: see
         :meth:`EffectRecordStore.effect_begin
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
         Branch on its type, never on ``record.state``.
@@ -4215,15 +4224,22 @@ class CoordinatorService:
         *,
         caller: UUID,
         settled_as: str,
-        evidence: str,
+        evidence_digest: str,
         settled_at: float,
         abort: threading.Event | None = None,
     ) -> EffectSettled | EffectSettleRefused:
         """Record the outcome ``caller`` reconciled for ``key``, after the
         effect: ``settled_as`` (``confirmed`` or ``rejected``) at
-        ``settled_at`` (wall-clock epoch seconds), with ``evidence`` kept
-        verbatim. ``caller`` is compared with the identity that began the
-        key. The answer is the registry's, as it built it: see
+        ``settled_at`` (wall-clock epoch seconds), with ``evidence_digest``,
+        the lowercase SHA-256 hex digest ``caller`` computed over its own
+        proof that the effect was applied or, for ``rejected``, was not. The
+        proof itself never reaches the library.
+
+        ``caller`` is the settler, stored on the record. While
+        :attr:`effect_reconciler` is named, only it may settle
+        (``effect_reconciler_only`` otherwise); with none named, only the
+        identity that began the key may (``effect_not_owner`` otherwise). The
+        answer is the registry's, as it built it: see
         :meth:`EffectRecordStore.effect_settle
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
         ``abort`` as for :meth:`effect_begin`: set before the lock is won,
@@ -4236,17 +4252,18 @@ class CoordinatorService:
         with self.registry.abort_guard(abort):
             return store.effect_settle(
                 key,
-                owner=caller,
+                settler=caller,
                 settled_as=settled_as,
-                evidence=evidence,
+                evidence_digest=evidence_digest,
                 settled_at=settled_at,
+                reconciler=self.effect_reconciler,
             )
 
     def get_effect_record(
         self, key: str, *, abort: threading.Event | None = None
     ) -> EffectRecord | None:
-        """The record for ``key``, evidence included, or ``None`` for a key
-        never begun, as the registry returned it. Read-only. ``abort`` as for
+        """The record for ``key``, or ``None`` for a key never begun, as the
+        registry returned it. Read-only. ``abort`` as for
         :meth:`effect_begin`.
 
         Raises:
