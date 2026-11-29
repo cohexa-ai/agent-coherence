@@ -28,7 +28,7 @@ from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
 )
-from ccs.core.states import MESIState
+from ccs.core.states import MESIState, TransientState
 from tests.conformance import pg_spike_sql
 
 _GOLDEN = Path(__file__).resolve().parents[1] / "fixtures" / "postgres_provisioning" / "ccs_spike.sql"
@@ -88,10 +88,22 @@ _TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE")
 
 # The binding stores a content hash and a version, never the content itself.
 _FROZEN_COLUMNS = {
-    "artifacts": {"tenant_id", "artifact_id", "version", "owner_generation", "content_hash", "commit_token"},
-    "agent_states": {"tenant_id", "artifact_id", "agent", "state", "read_generation"},
+    "artifacts": {
+        "tenant_id", "artifact_id", "name", "version", "owner_generation", "content_hash", "commit_token",
+        "size_tokens", "last_writer_id", "updated_at",
+    },
+    "agent_states": {
+        "tenant_id", "artifact_id", "agent", "state", "read_generation", "transient_state", "transient_tick",
+        "granted_at_tick", "last_reclaim_trigger", "last_reclaim_tick", "last_observed_version",
+    },
     "anchor": {"tenant_id", "artifact_id", "forced_writes"},
+    "session_pins": {"tenant_id", "session_token", "artifact_id", "version"},
+    "session_meta": {"tenant_id", "session_token", "owner", "created_at_tick"},
 }
+# What the role may read: every table but the anchor, written out here rather
+# than taken from src.
+_READABLE = ("agent_states", "artifacts", "session_meta", "session_pins")
+_PRIVATE_CODES = {"CC001", "CC002"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 
@@ -148,17 +160,23 @@ def _header(script: str) -> str:
     return "\n".join(line for line in lines[: next(i for i, line in enumerate(lines) if not line.startswith("--"))])
 
 
-def _signatures(schema: str) -> tuple[str, str]:
-    """Both functions' signatures, as the script's privilege statements name them."""
+def _signatures(schema: str) -> tuple[str, ...]:
+    """Every function's signature, as the script's privilege statements name them."""
     return (
         f"{schema}.commit_cas(text, text, text, bigint, text, text)",
         f"{schema}.grant_transition(text, text, text, text, bigint)",
+        f"{schema}.schema_version()",
     )
 
 
 def _unqualified_references(statements: list[str], schema: str) -> list[str]:
     """Each top-level mention of a table or function not qualified by ``schema``."""
-    names = (*_FROZEN_COLUMNS, provisioning.ARBITRATION_FUNCTION, provisioning.GRANT_TRANSITION_FUNCTION)
+    names = (
+        *_FROZEN_COLUMNS,
+        provisioning.ARBITRATION_FUNCTION,
+        provisioning.GRANT_TRANSITION_FUNCTION,
+        provisioning.SCHEMA_VERSION_FUNCTION,
+    )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
     return [m.group(0) for s in statements for m in pattern.finditer(s) if m.group(1) != schema]
 
@@ -252,6 +270,11 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     # inside the functions' pinned search_path.
     assert [s for s in statements if " ON SCHEMA " in s] == [f'GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO "{_IT_APP}"']
     assert statements[-1].startswith("GRANT USAGE ON SCHEMA ")
+    # Read only, and only the tables a binding reads: no write privilege, and
+    # nothing on the anchor.
+    table_grants = [s for s in statements if s.startswith("GRANT ") and " ON FUNCTION " not in s and " ON SCHEMA " not in s]
+    readable = ", ".join(f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "session_pins", "session_meta"))
+    assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
 
     assert "no parameters" in _header(script)
     assert _unqualified_references(statements, _IT_SCHEMA) == []
@@ -278,6 +301,27 @@ def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
     check = re.search(r"CHECK \(state IN \((.*?)\)\)", script)
     assert check is not None
     assert check.group(1).split(", ") == [f"'{state.name}'" for state in MESIState]
+    transient = re.search(r"CHECK \(transient_state IN \((.*?)\)\)", script)
+    assert transient is not None
+    assert transient.group(1).split(", ") == [f"'{state.name}'" for state in TransientState]
+
+
+def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
+    """Every RAISE in the rendered functions names a private SQLSTATE that
+    Postgres never raises itself, and schema_version() returns the module's
+    constant."""
+    script = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    raises = re.findall(r"RAISE EXCEPTION '[^']*'[^;]*;", script)
+    assert raises, "no RAISE in the rendered functions"
+    codes = set()
+    for statement in raises:
+        found = re.search(r"USING ERRCODE = '(\w+)'", statement)
+        assert found is not None, statement
+        codes.add(found.group(1))
+    assert codes == _PRIVATE_CODES == {provisioning.MISSING_ARTIFACT_SQLSTATE, provisioning.NULL_COMPARAND_SQLSTATE}
+    assert all(code.startswith("CC") for code in codes)
+    body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
+    assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 1
 
 
 def test_rendered_sentinel_insert_sits_inside_the_script() -> None:
@@ -406,11 +450,12 @@ def _provision(dsn: str) -> None:
 
 
 def _seed_artifact(cur, tenant: str, artifact: str, owner_generation: int = 0) -> None:
-    """One artifact at version 1 and its anchor row, written directly in one tenant."""
+    """One artifact at version 1, named for its id, and its anchor row, written
+    directly in one tenant."""
     cur.execute(
-        f"INSERT INTO {_IT_SCHEMA}.artifacts (tenant_id, artifact_id, version, owner_generation) "
-        "VALUES (%s, %s, 1, %s)",
-        (tenant, artifact, owner_generation),
+        f"INSERT INTO {_IT_SCHEMA}.artifacts (tenant_id, artifact_id, name, version, owner_generation) "
+        "VALUES (%s, %s, %s, 1, %s)",
+        (tenant, artifact, artifact, owner_generation),
     )
     cur.execute(f"INSERT INTO {_IT_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", (tenant, artifact))
 
@@ -518,7 +563,8 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
 def _assert_tenant_leads_the_catalog(cur) -> None:
     cur.execute(
         "SELECT p.proname, p.proargnames[1], format_type(p.proargtypes[0], NULL) "
-        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = %s ORDER BY 1",
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+        "WHERE n.nspname = %s AND p.pronargs > 0 ORDER BY 1",
         (_IT_SCHEMA,),
     )
     assert cur.fetchall() == [
@@ -558,7 +604,9 @@ def test_function_hardening_search_path_pinned_and_no_public_execute(pg_dsn) -> 
             pytest.skip("CCS_TEST_PG_DSN cannot create and SET ROLE; the role arm needs a DSN that can")
         cur.execute(f"SET ROLE {_IT_OWNER}")
         cur.execute(provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP))
-        cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, version) VALUES ('t', 'a1', 1)")
+        cur.execute(
+            f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) VALUES ('t', 'a1', 'a1', 1)"
+        )
         cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
         cur.execute("RESET ROLE")
 
@@ -568,15 +616,15 @@ def test_function_hardening_search_path_pinned_and_no_public_execute(pg_dsn) -> 
 
 
 def _assert_functions_hardened(cur, schema: str) -> None:
-    """Exactly the two functions, each a definer with a pinned search_path and
-    no EXECUTE for PUBLIC."""
+    """Exactly the rendered functions, each a definer with a pinned search_path
+    and no EXECUTE for PUBLIC."""
     cur.execute(
         "SELECT proname, prosecdef, proconfig, proacl::text[] FROM pg_proc "
         "WHERE pronamespace = %s::regnamespace ORDER BY 1",
         (schema,),
     )
     rows = cur.fetchall()
-    assert [row[0] for row in rows] == ["commit_cas", "grant_transition"]
+    assert [row[0] for row in rows] == ["commit_cas", "grant_transition", "schema_version"]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
         assert config == [f"search_path={schema}, pg_temp"], f"{name} search_path not pinned: {config}"
@@ -624,8 +672,9 @@ def _acl_grantees(cur, catalog_query: str, schema: str) -> list[str]:
 
 
 def _assert_role_grants(cur, schema: str) -> None:
-    """The owner and the named role are the only grantees, the role holds no
-    table privilege, and it may use the schema but not create in it."""
+    """The owner and the named role are the only grantees, the role may read
+    every table but the anchor and write none, and it may use the schema but
+    not create in it."""
     expected = sorted((_IT_OWNER, _IT_APP))
     on_functions = (
         "SELECT DISTINCT a.grantee::regrole::text FROM pg_proc p, aclexplode(p.proacl) a "
@@ -637,11 +686,15 @@ def _assert_role_grants(cur, schema: str) -> None:
     )
     assert _acl_grantees(cur, on_functions, schema) == expected
     assert _acl_grantees(cur, on_schema, schema) == expected
-    cur.execute(
-        "SELECT relname, relacl FROM pg_class WHERE relnamespace = %s::regnamespace AND relkind = 'r' ORDER BY 1",
-        (schema,),
-    )
-    assert cur.fetchall() == [(table, None) for table in sorted(_FROZEN_COLUMNS)]
+    for table in sorted(_FROZEN_COLUMNS):
+        qualified = f"{schema}.{table}"
+        cur.execute(
+            "SELECT has_table_privilege(%s, %s, 'SELECT'), has_table_privilege(%s, %s, 'INSERT, UPDATE, DELETE')",
+            (_IT_APP, qualified, _IT_APP, qualified),
+        )
+        assert cur.fetchone() == (table in _READABLE, False), table
+    cur.execute("SELECT relacl FROM pg_class WHERE oid = %s::regclass", (f"{schema}.anchor",))
+    assert cur.fetchone() == (None,)
     cur.execute(
         "SELECT has_schema_privilege(%s, %s, 'USAGE'), has_schema_privilege(%s, %s, 'CREATE')",
         (_IT_APP, schema, _IT_APP, schema),
@@ -650,16 +703,28 @@ def _assert_role_grants(cur, schema: str) -> None:
 
 
 def _assert_role_boundaries(cur, schema: str) -> None:
-    """The named role calls the functions but cannot read a table; a role the
-    script did not name cannot call them even with USAGE on the schema."""
+    """The named role calls the functions and reads the tables but cannot
+    write a row; a role the script did not name cannot call them even with
+    USAGE on the schema."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     cur.execute(f"SET ROLE {_IT_APP}")
+    cur.execute(f"SELECT {schema}.schema_version()")
+    assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
     cur.execute(f"SELECT {schema}.grant_transition('t', 'a1', 'w', 'SHARED', 0)")
     cur.execute(f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
     assert cur.fetchone() == ("win", 2)
-    with pytest.raises(psycopg.errors.InsufficientPrivilege):
-        cur.execute(f"SELECT * FROM {schema}.agent_states")
+    cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
+    assert cur.fetchone() == (2,)
+    for write in (
+        f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
+        f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
+        f"DELETE FROM {schema}.session_meta",
+        f"INSERT INTO {schema}.anchor (tenant_id, artifact_id) VALUES ('t', 'a2')",
+        f"SELECT * FROM {schema}.anchor",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cur.execute(write)
     cur.execute("RESET ROLE")
     cur.execute(f"SELECT agent, state FROM {schema}.agent_states WHERE tenant_id = 't'")
     assert cur.fetchall() == [("w", "MODIFIED")]
@@ -669,6 +734,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     for call in (
         f"SELECT {schema}.grant_transition('t', 'a1', 'x', 'SHARED', 0)",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
+        f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(call)
@@ -771,11 +837,12 @@ def _assert_faults_stay_loud(cur) -> None:
 
     _seed_artifact(cur, _TENANT_A, "unversioned")
     before = _tenant_snapshot(cur, _TENANT_A)
-    with pytest.raises(psycopg.errors.RaiseException, match="no expected version"):
+    with pytest.raises(psycopg.DatabaseError) as raised:
         cur.execute(
             f"SELECT * FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}(%s, 'unversioned', 'w', NULL, 'h', 'k')",
             (_TENANT_A,),
         )
+    assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
     assert _tenant_snapshot(cur, _TENANT_A) == before
 
 
@@ -830,21 +897,28 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     """The freshly provisioned tables hold the sentinel rows and nothing else.
     Returns the minted id."""
     cur.execute(
-        f"SELECT tenant_id, artifact_id, version, owner_generation, content_hash, commit_token "
+        f"SELECT tenant_id, artifact_id, name, version, owner_generation, content_hash, commit_token "
         f"FROM {_IT_SCHEMA}.artifacts"
     )
-    [(tenant, artifact, version, owner_generation, content_hash, token)] = cur.fetchall()
-    assert (tenant, artifact, version, owner_generation, content_hash) == (*_SENTINEL_KEY, 0, 0, None)
+    [(tenant, artifact, name, version, owner_generation, content_hash, token)] = cur.fetchall()
+    assert (tenant, artifact, name, version, owner_generation, content_hash) == (
+        *_SENTINEL_KEY,
+        _SENTINEL_KEY[1],
+        0,
+        0,
+        None,
+    )
     assert str(uuid.UUID(token)) == token
     cur.execute(f"SELECT tenant_id, artifact_id, agent, state, read_generation FROM {_IT_SCHEMA}.agent_states")
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
-    cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.anchor")
-    assert cur.fetchone() == (0,)
+    for table in ("anchor", "session_pins", "session_meta"):
+        cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
+        assert cur.fetchone() == (0,), table
     return token
 
 
 def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
-    """No anchor row can exist in the reserved tenant, so both functions raise
+    """No anchor row can exist in the reserved tenant, so every function raises
     at the sentinel key and cannot change its rows."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
@@ -852,8 +926,40 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     with pytest.raises(psycopg.errors.CheckViolation):
         cur.execute(f"INSERT INTO {_IT_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", _SENTINEL_KEY)
     before = _tenant_snapshot(cur, tenant)
-    with pytest.raises(psycopg.errors.RaiseException, match="no anchor row"):
-        _commit(cur, tenant, artifact, "intruder")
-    with pytest.raises(psycopg.errors.RaiseException, match="no anchor row"):
-        _grant(cur, tenant, artifact, ("intruder", "EXCLUSIVE", 0))
+    calls = (
+        lambda: _commit(cur, tenant, artifact, "intruder"),
+        lambda: _grant(cur, tenant, artifact, ("intruder", "EXCLUSIVE", 0)),
+    )
+    for call in calls:
+        with pytest.raises(psycopg.DatabaseError) as raised:
+            call()
+        assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
     assert _tenant_snapshot(cur, tenant) == before
+
+
+@pytest.mark.real_substrate
+def test_names_and_transients_are_constrained(pg_dsn) -> None:
+    """An artifact name is unique within a tenant but not across tenants, and
+    a transient state outside the six names is refused."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _seed_artifact(cur, _TENANT_A, "named")
+        _seed_artifact(cur, _TENANT_B, "named")
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            cur.execute(
+                f"INSERT INTO {_IT_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) "
+                "VALUES (%s, 'other', 'named', 1)",
+                (_TENANT_A,),
+            )
+
+        insert_transient = (
+            f"INSERT INTO {_IT_SCHEMA}.agent_states (tenant_id, artifact_id, agent, state, transient_state) "
+            "VALUES (%s, 'named', %s, 'INVALID', %s)"
+        )
+        for number, transient in enumerate(TransientState):
+            cur.execute(insert_transient, (_TENANT_A, f"agent{number}", transient.name))
+        for bad in ("XYZ", "isg", "MODIFIED"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                cur.execute(insert_transient, (_TENANT_A, f"bad-{bad}", bad))

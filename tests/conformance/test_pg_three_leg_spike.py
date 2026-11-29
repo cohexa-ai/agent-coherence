@@ -35,6 +35,7 @@ import warnings
 
 import pytest
 
+from ccs.coordinator.postgres.provisioning import MISSING_ARTIFACT_SQLSTATE
 from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness
 from tests.conformance.pg_spike_sql import (
     ARBITRATE_SQL,
@@ -320,9 +321,11 @@ def test_pair_read_returns_both_halves_from_one_statement(conn) -> None:
 def test_missing_artifact_is_a_loud_error_not_a_typed_outcome(conn) -> None:
     import psycopg  # noqa: PLC0415
 
-    # No anchor row: the lock-chain entry itself refuses, loudly.
-    with pytest.raises(psycopg.errors.RaiseException):
+    # No anchor row: the lock-chain entry itself refuses, loudly, with the
+    # library's private missing-artifact code.
+    with pytest.raises(psycopg.DatabaseError) as raised:
         _arbitrate(conn, agent=_AGENT_A, expected_version=1)
+    assert raised.value.sqlstate == MISSING_ARTIFACT_SQLSTATE
 
     # Anchor present but artifact row missing: the STRICT pair-read refuses.
     with conn.cursor() as cur:

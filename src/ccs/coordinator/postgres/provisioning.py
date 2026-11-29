@@ -35,9 +35,12 @@ other behavior under those levels is unmeasured.
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
-the two functions and USAGE on the schema, nothing more: no table privilege,
-and no CREATE in the schema, which would let it shadow a table inside the
-functions' pinned ``search_path``. EXECUTE is the only authorization. The
+the functions, SELECT on the store's tables and USAGE on the schema, nothing
+more: no write privilege on any table, so every change goes through a
+function, and no CREATE in the schema, which would let it shadow a table
+inside the functions' pinned ``search_path``. EXECUTE is the only
+authorization for a change, and reading needs no more than the functions
+already reveal. The
 tenant, agent and state a caller passes are taken as given, never checked
 against the caller, so grant EXECUTE only to the coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
@@ -76,9 +79,18 @@ at the reserved key (:data:`SENTINEL_TENANT_ID`,
 :data:`STORE_INCARNATION_ARTIFACT_ID`): version 0, no content hash, state
 INVALID. Both carry one id the server mints while provisioning, as the
 artifacts row's ``commit_token`` and the agent_states row's ``agent``. A CHECK
-refuses any anchor row in the reserved tenant, so both functions raise on the
-key and cannot change these rows. A different id means the store was wiped or provisioned again; the same
-id proves nothing more, since a copy of the database carries it too.
+refuses any anchor row in the reserved tenant, so every function the script
+renders raises on the key and cannot change these rows. A different id means
+the store was wiped or provisioned again; the same id proves nothing more,
+since a copy of the database carries it too.
+
+Errors and version. A function's own refusal of malformed input carries a
+private SQLSTATE that Postgres never raises itself:
+:data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row, and
+:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version. A caller
+matches the code, never the message. ``schema_version()`` returns
+:data:`SCHEMA_VERSION`, so a binding can refuse a store rendered by another
+version of this module.
 
 What this does not do. Nothing in the library applies the script or calls the
 functions yet, it is not a supported backend, and the schema may change
@@ -101,11 +113,15 @@ from ccs.core.exceptions import (
 __all__ = [
     "ARBITRATION_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
+    "MISSING_ARTIFACT_SQLSTATE",
+    "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_CORRUPTION",
     "OUTCOME_OTHER_HOLDER",
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
+    "SCHEMA_VERSION",
+    "SCHEMA_VERSION_FUNCTION",
     "SENTINEL_TENANT_ID",
     "STORE_INCARNATION_ARTIFACT_ID",
     "render_provisioning_sql",
@@ -175,6 +191,16 @@ _OUTCOME_FIELDS = {
 # resets its privileges to PUBLIC.
 ARBITRATION_FUNCTION = "commit_cas"
 GRANT_TRANSITION_FUNCTION = "grant_transition"
+SCHEMA_VERSION_FUNCTION = "schema_version"
+
+# What schema_version() returns. Raise it whenever a change to the rendered
+# script would break a binding written against the previous one.
+SCHEMA_VERSION = 1
+
+# The private SQLSTATEs of the functions' own refusals. Class CC is not one
+# Postgres uses, so no server error can be mistaken for one of these.
+MISSING_ARTIFACT_SQLSTATE = "CC001"
+NULL_COMPARAND_SQLSTATE = "CC002"
 
 # The reserved key of the store-incarnation sentinel rows. No anchor row is
 # ever written for it, so neither function can reach these rows.
@@ -194,6 +220,13 @@ _HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
 # The four stable state names, as the sqlite registry stores them.
 _STATES_SQL = "('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')"
 
+# The six transient state names, as the sqlite registry stores them.
+_TRANSIENT_STATES_SQL = "('ISG', 'IED', 'EIA', 'SIA', 'MWB', 'MSA')"
+
+# The tables the role may read. It writes none of them.
+_READABLE_TABLES = ("artifacts", "agent_states", "session_pins", "session_meta")
+_SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
+
 _SCHEMA_DDL = """\
 CREATE SCHEMA {sch};
 
@@ -201,27 +234,42 @@ CREATE SCHEMA {sch};
 -- tenant the caller names; nothing here checks it against the caller.
 -- version and owner_generation sit on one row, so the arbitration function
 -- reads both in one single-row SELECT that cannot return a torn pair.
--- commit_token travels in the same atomic step as the version it names.
+-- commit_token travels in the same atomic step as the version it names. An
+-- artifact's name is unique within its tenant.
 CREATE TABLE {sch}.artifacts (
     tenant_id        text NOT NULL,
     artifact_id      text NOT NULL,
+    name             text NOT NULL,
     version          bigint NOT NULL,
     owner_generation bigint NOT NULL DEFAULT 0,
     content_hash     text,
     commit_token     text,
-    PRIMARY KEY (tenant_id, artifact_id)
+    size_tokens      bigint,
+    last_writer_id   text,
+    updated_at       timestamptz,
+    PRIMARY KEY (tenant_id, artifact_id),
+    UNIQUE (tenant_id, name)
 );
 
 -- state holds one of the four stable state names, so a short code such as
--- 'M' fails loudly instead of slipping past the index below.
+-- 'M' fails loudly instead of slipping past the index below; transient_state,
+-- when set, one of the six transient names. A grant into MODIFIED or
+-- EXCLUSIVE records its tick; a sweep reclaim records its cause beside it.
 CREATE TABLE {sch}.agent_states (
-    tenant_id       text NOT NULL,
-    artifact_id     text NOT NULL,
-    agent           text NOT NULL,
-    state           text NOT NULL,
-    read_generation bigint,
+    tenant_id             text NOT NULL,
+    artifact_id           text NOT NULL,
+    agent                 text NOT NULL,
+    state                 text NOT NULL,
+    read_generation       bigint,
+    transient_state       text,
+    transient_tick        bigint,
+    granted_at_tick       bigint,
+    last_reclaim_trigger  text,
+    last_reclaim_tick     bigint,
+    last_observed_version bigint,
     PRIMARY KEY (tenant_id, artifact_id, agent),
-    CHECK (state IN {states})
+    CHECK (state IN {states}),
+    CHECK (transient_state IN {transient_states})
 );
 
 -- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
@@ -240,6 +288,24 @@ CREATE TABLE {sch}.anchor (
     forced_writes bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, artifact_id),
     CHECK (tenant_id <> '{sentinel_tenant}')
+);
+
+-- A session's pinned cut: one row per artifact it read, written together
+-- with the session's owner binding below.
+CREATE TABLE {sch}.session_pins (
+    tenant_id     text NOT NULL,
+    session_token text NOT NULL,
+    artifact_id   text NOT NULL,
+    version       bigint NOT NULL,
+    PRIMARY KEY (tenant_id, session_token, artifact_id)
+);
+
+CREATE TABLE {sch}.session_meta (
+    tenant_id       text NOT NULL,
+    session_token   text NOT NULL,
+    owner           text NOT NULL,
+    created_at_tick bigint NOT NULL,
+    PRIMARY KEY (tenant_id, session_token)
 );"""
 
 _GRANT_LEG_SQL = f"""\
@@ -293,7 +359,8 @@ BEGIN
     -- A comparison with NULL is never true, so a missing expected version
     -- would pass both version checks below; refuse it before any write.
     IF p_expected_version IS NULL THEN
-        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id
+            USING ERRCODE = '{null_comparand}';
     END IF;
 
     -- Lock chain first: a forced write on this artifact's anchor row
@@ -304,7 +371,8 @@ BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = '{missing_artifact}';
     END IF;
 
     -- Version and owner_generation from one single-row read. STRICT: a
@@ -389,7 +457,8 @@ BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = '{missing_artifact}';
     END IF;
     -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
     -- only those pay for the block, which Postgres runs as a subtransaction.
@@ -411,10 +480,21 @@ BEGIN
 END;
 $ccs$;
 
+-- The version of this script, so a binding can refuse a store it was not
+-- written for.
+CREATE FUNCTION {version_sig}
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$ SELECT {schema_version} $ccs$;
+
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
-REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;"""
+REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;
+REVOKE ALL ON FUNCTION {version_sig} FROM PUBLIC;"""
 
 # The server mints the id once, so the two rows can be compared and the
 # rendered script stays the same on every call.
@@ -422,9 +502,9 @@ _SENTINEL_DDL = """\
 -- The store-incarnation sentinel: one id, minted by the server, on an
 -- artifacts row and an agent_states row at a reserved key. A wiped or
 -- re-provisioned store carries a different id. The key has no anchor row, so
--- neither function can change these rows.
-INSERT INTO {sch}.artifacts (tenant_id, artifact_id, version, owner_generation, content_hash, commit_token)
-    VALUES ('{tenant}', '{artifact}', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
+-- no function can change these rows.
+INSERT INTO {sch}.artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, commit_token)
+    VALUES ('{tenant}', '{artifact}', '{artifact}', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
 INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_generation)
     SELECT tenant_id, artifact_id, commit_token, 'INVALID', NULL
     FROM {sch}.artifacts
@@ -433,6 +513,8 @@ INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_gener
 _GRANTS_DDL = """\
 GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO {role};
 GRANT EXECUTE ON FUNCTION {transition_sig} TO {role};
+GRANT EXECUTE ON FUNCTION {version_sig} TO {role};
+GRANT SELECT ON {readable_tables} TO {role};
 GRANT USAGE ON SCHEMA {sch} TO {role};"""
 
 _HEADER = """\
@@ -457,7 +539,13 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     _validate_identifier(fn_name)
     deny = f"outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;"
     return _ARBITRATION_FN_DDL.format(
-        sch=sch, fn_name=fn_name, grant_leg=grant_leg, trap=_one_writer_trap(deny, 4), **_OUTCOME_FIELDS
+        sch=sch,
+        fn_name=fn_name,
+        grant_leg=grant_leg,
+        trap=_one_writer_trap(deny, 4),
+        missing_artifact=MISSING_ARTIFACT_SQLSTATE,
+        null_comparand=NULL_COMPARAND_SQLSTATE,
+        **_OUTCOME_FIELDS,
     )
 
 
@@ -468,6 +556,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     signatures = {
         "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
         "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
+        "version_sig": _SCHEMA_VERSION_SIG.format(sch=sch),
     }
     functions = _FUNCTIONS_DDL.format(
         sch=sch,
@@ -476,15 +565,19 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         transition_trap=_one_writer_trap(f"RETURN '{OUTCOME_OTHER_HOLDER}';", 8),
         holder_states=_HOLDER_STATES_SQL,
         win=OUTCOME_WIN,
+        missing_artifact=MISSING_ARTIFACT_SQLSTATE,
+        schema_version=SCHEMA_VERSION,
         **signatures,
     )
     tables = _SCHEMA_DDL.format(
         sch=sch,
         states=_STATES_SQL,
+        transient_states=_TRANSIENT_STATES_SQL,
         one_writer_index=_ONE_WRITER_INDEX,
         holder_states=_HOLDER_STATES_SQL,
         sentinel_tenant=SENTINEL_TENANT_ID,
     )
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
-    grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)
+    readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
+    grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), readable_tables=readable, **signatures)
     return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"

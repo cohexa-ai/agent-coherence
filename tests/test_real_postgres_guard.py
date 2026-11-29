@@ -52,6 +52,7 @@ MUST_PASS = frozenset(
         (_PROV, "test_function_hardening_search_path_pinned_and_no_public_execute"),
         (_PROV, "test_schema_forbids_two_me_holders"),
         (_PROV, "test_sentinel_rows_present_after_provision"),
+        (_PROV, "test_names_and_transients_are_constrained"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -146,18 +147,17 @@ def _node(key: tuple[str, str]) -> str:
     return f"{key[0]}::{key[1]}"
 
 
-def test_the_tables_are_the_pinned_twelve_and_two(guard):
-    assert len(guard.MUST_PASS) == 12
-    assert len(guard.ALLOWED_SKIP) == 2
+def test_the_tables_are_the_pinned_literal_copies(guard):
     assert guard.MUST_PASS == MUST_PASS
     assert dict(guard.ALLOWED_SKIP) == ALLOWED_SKIP
+    assert len(guard.ALLOWED_SKIP) == 2
 
 
-def test_twelve_passes_and_two_expected_skips_pass(judge):
+def test_every_gated_pass_and_the_expected_skips_pass(judge):
     exit_code, lines = judge(_healthy())
     assert exit_code == 0
     assert lines[0].startswith("PASS")
-    assert "12 passed" in lines[0]
+    assert f"{len(MUST_PASS)} passed" in lines[0]
     assert "2 skipped" in lines[0]
 
 

@@ -12,27 +12,42 @@ CREATE SCHEMA ccs_spike;
 -- tenant the caller names; nothing here checks it against the caller.
 -- version and owner_generation sit on one row, so the arbitration function
 -- reads both in one single-row SELECT that cannot return a torn pair.
--- commit_token travels in the same atomic step as the version it names.
+-- commit_token travels in the same atomic step as the version it names. An
+-- artifact's name is unique within its tenant.
 CREATE TABLE ccs_spike.artifacts (
     tenant_id        text NOT NULL,
     artifact_id      text NOT NULL,
+    name             text NOT NULL,
     version          bigint NOT NULL,
     owner_generation bigint NOT NULL DEFAULT 0,
     content_hash     text,
     commit_token     text,
-    PRIMARY KEY (tenant_id, artifact_id)
+    size_tokens      bigint,
+    last_writer_id   text,
+    updated_at       timestamptz,
+    PRIMARY KEY (tenant_id, artifact_id),
+    UNIQUE (tenant_id, name)
 );
 
 -- state holds one of the four stable state names, so a short code such as
--- 'M' fails loudly instead of slipping past the index below.
+-- 'M' fails loudly instead of slipping past the index below; transient_state,
+-- when set, one of the six transient names. A grant into MODIFIED or
+-- EXCLUSIVE records its tick; a sweep reclaim records its cause beside it.
 CREATE TABLE ccs_spike.agent_states (
-    tenant_id       text NOT NULL,
-    artifact_id     text NOT NULL,
-    agent           text NOT NULL,
-    state           text NOT NULL,
-    read_generation bigint,
+    tenant_id             text NOT NULL,
+    artifact_id           text NOT NULL,
+    agent                 text NOT NULL,
+    state                 text NOT NULL,
+    read_generation       bigint,
+    transient_state       text,
+    transient_tick        bigint,
+    granted_at_tick       bigint,
+    last_reclaim_trigger  text,
+    last_reclaim_tick     bigint,
+    last_observed_version bigint,
     PRIMARY KEY (tenant_id, artifact_id, agent),
-    CHECK (state IN ('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID'))
+    CHECK (state IN ('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')),
+    CHECK (transient_state IN ('ISG', 'IED', 'EIA', 'SIA', 'MWB', 'MSA'))
 );
 
 -- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
@@ -51,6 +66,24 @@ CREATE TABLE ccs_spike.anchor (
     forced_writes bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (tenant_id, artifact_id),
     CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- A session's pinned cut: one row per artifact it read, written together
+-- with the session's owner binding below.
+CREATE TABLE ccs_spike.session_pins (
+    tenant_id     text NOT NULL,
+    session_token text NOT NULL,
+    artifact_id   text NOT NULL,
+    version       bigint NOT NULL,
+    PRIMARY KEY (tenant_id, session_token, artifact_id)
+);
+
+CREATE TABLE ccs_spike.session_meta (
+    tenant_id       text NOT NULL,
+    session_token   text NOT NULL,
+    owner           text NOT NULL,
+    created_at_tick bigint NOT NULL,
+    PRIMARY KEY (tenant_id, session_token)
 );
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
@@ -81,7 +114,8 @@ BEGIN
     -- A comparison with NULL is never true, so a missing expected version
     -- would pass both version checks below; refuse it before any write.
     IF p_expected_version IS NULL THEN
-        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id
+            USING ERRCODE = 'CC002';
     END IF;
 
     -- Lock chain first: a forced write on this artifact's anchor row
@@ -92,7 +126,8 @@ BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
     END IF;
 
     -- Version and owner_generation from one single-row read. STRICT: a
@@ -186,7 +221,8 @@ BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
     END IF;
     -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
     -- only those pay for the block, which Postgres runs as a subtransaction.
@@ -213,17 +249,28 @@ BEGIN
 END;
 $ccs$;
 
+-- The version of this script, so a binding can refuse a store it was not
+-- written for.
+CREATE FUNCTION ccs_spike.schema_version()
+RETURNS integer
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$ SELECT 1 $ccs$;
+
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
 -- artifacts row and an agent_states row at a reserved key. A wiped or
 -- re-provisioned store carries a different id. The key has no anchor row, so
--- neither function can change these rows.
-INSERT INTO ccs_spike.artifacts (tenant_id, artifact_id, version, owner_generation, content_hash, commit_token)
-    VALUES ('__ccs_store__', '__ccs_store_incarnation__', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
+-- no function can change these rows.
+INSERT INTO ccs_spike.artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, commit_token)
+    VALUES ('__ccs_store__', '__ccs_store_incarnation__', '__ccs_store_incarnation__', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
 INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_generation)
     SELECT tenant_id, artifact_id, commit_token, 'INVALID', NULL
     FROM ccs_spike.artifacts
@@ -231,4 +278,6 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
 
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

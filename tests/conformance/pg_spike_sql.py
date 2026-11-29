@@ -163,10 +163,10 @@ LOCK_ARTIFACT_ROW_SQL = (
 
 # --- seeding / inspection scaffolding (single-threaded, pre-barrier — KTD4) --
 
-# (artifact_id, version, owner_generation)
+# (artifact_id, version, owner_generation). The artifact is named for its id.
 INSERT_ARTIFACT_SQL = (
-    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (tenant_id, artifact_id, version, owner_generation) "
-    f"VALUES ('{SPIKE_TENANT}', %s, %s, %s)"
+    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version, owner_generation) "
+    f"SELECT '{SPIKE_TENANT}', s.a, s.a, s.v, s.g FROM (VALUES (%s, %s::bigint, %s::bigint)) AS s(a, v, g)"
 )
 
 # (artifact)

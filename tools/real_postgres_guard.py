@@ -67,6 +67,7 @@ MUST_PASS = frozenset(
         (_PROV, "test_function_hardening_search_path_pinned_and_no_public_execute"),
         (_PROV, "test_schema_forbids_two_me_holders"),
         (_PROV, "test_sentinel_rows_present_after_provision"),
+        (_PROV, "test_names_and_transients_are_constrained"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose
