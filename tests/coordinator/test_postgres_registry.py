@@ -14,6 +14,7 @@ races two processes opens its registries inside each child.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import os
 import re
@@ -22,6 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -155,6 +157,53 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
         assert re.search(r"\btenant_id = %s", sql), name
     for name, sql in calls.items():
         assert re.search(r"FROM \{sch\}\.\w+\(%s,", sql) or re.search(r"SELECT \{sch\}\.\w+\(%s,", sql), name
+
+
+_DIRECT_WRITE = re.compile(r"\b(?:INSERT\s+INTO|DELETE\s+FROM|TRUNCATE|MERGE\s+INTO|COPY\s+\S+\s+FROM|UPDATE\s+\S+\s+SET)\b")
+_PROTECTED_ASSIGNMENT = re.compile(
+    r"\bSET\s+(?:\w+\s*=\s*[^,]+,\s*)*(?:version|owner_generation|commit_token|state|read_generation)\s*="
+)
+
+
+def _string_text(node: ast.AST) -> str | None:
+    """A string literal's text; an f-string's, with each field read as ``{}``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(part.value if isinstance(part, ast.Constant) else "{}" for part in node.values)
+    return None
+
+
+def _direct_writes(source: str) -> list[str]:
+    """Every string in ``source`` that writes a table or assigns a protected
+    column itself, rather than calling one of the store's functions."""
+    texts = (_string_text(node) for node in ast.walk(ast.parse(source)))
+    return [text for text in texts if text and (_DIRECT_WRITE.search(text) or _PROTECTED_ASSIGNMENT.search(text))]
+
+
+def test_no_direct_protected_column_mutation() -> None:
+    """The binding changes the store only by calling the provisioning script's
+    functions: no string it holds writes a table or assigns a version, owner
+    generation, commit token, state or claim. The live half is the privilege
+    arm in the provisioning tests, where the calling role cannot write."""
+    assert _direct_writes(Path(inspect.getfile(pg_registry)).read_text()) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '_SQL = "UPDATE {sch}.artifacts SET version = version + 1 WHERE tenant_id = %s"',
+        "_SQL = \"UPDATE {sch}.agent_states SET granted_at_tick = 0, state = 'MODIFIED'\"",
+        '_SQL = "INSERT INTO {sch}.session_pins VALUES (%s, %s, %s, %s)"',
+        '_SQL = "DELETE FROM {sch}.anchor WHERE tenant_id = %s"',
+        '_SQL = "SET commit_token = %s"',
+        '_SET = "SET granted_at_tick = 0, version = %s"',
+        'sql = f"UPDATE {schema}.{table} SET {column} = %s"',
+        '_SQL = (\n    "UPDATE {sch}.artifacts "\n    "SET owner_generation = 0"\n)',
+    ],
+)
+def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
+    assert _direct_writes(source)
 
 
 @pytest.mark.parametrize("member", sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"}))
