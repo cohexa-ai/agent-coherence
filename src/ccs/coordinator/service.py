@@ -4035,6 +4035,9 @@ class CoordinatorService:
         admitted, and whether one that would have refused ``identity`` was
         lifted by the bound alone. Changes nothing. Caller holds the abort
         guard."""
+        # Most writes meet no mark at all: skip the fold-bucket query then.
+        if not self._commit_landing_marks:
+            return _LandingCheck()
         now = time.monotonic()
         # Read at check time, so the bound has one home.
         bound = commit_landing.COMMIT_LANDING_TTL_SEC
