@@ -502,8 +502,8 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         assert _commit(cur, _TENANT_A, "a1", "w") == ("win", 2)
         # Another tenant's superseded read is not this agent's read here.
         assert _commit(cur, _TENANT_A, "a2", "w") == ("win", 2)
-        # The same agent name in two tenants is two agents.
-        # Nor is the other tenant's holder a holder here, for a grant.
+        # The same agent name in two tenants is two agents: the other tenant's
+        # holder holds nothing here, for a grant or a commit.
         assert _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE", 0)) == "win"
         assert _commit(cur, _TENANT_A, "a3", "n") == ("win", 2)
 

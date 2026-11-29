@@ -122,9 +122,12 @@ _PROVISIONING_ROLE = "CURRENT_USER"
 def _validate_identifier(name: str) -> str:
     """Refuse any identifier that could smuggle SQL into the emitted DDL or
     name a system object."""
-    if not isinstance(name, str) or not _IDENTIFIER_RE.fullmatch(name):
-        raise ValueError(f"unsafe SQL identifier: {name!r}")
-    if len(name) > _MAX_IDENTIFIER_BYTES or name.startswith("pg_"):
+    if (
+        not isinstance(name, str)
+        or not _IDENTIFIER_RE.fullmatch(name)
+        or len(name) > _MAX_IDENTIFIER_BYTES
+        or name.startswith("pg_")
+    ):
         raise ValueError(f"unsafe SQL identifier: {name!r}")
     return name
 
@@ -171,9 +174,11 @@ GRANT_TRANSITION_FUNCTION = "grant_transition"
 SENTINEL_TENANT_ID = "__ccs_store__"
 STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
 
-# The partial unique index that admits at most one MODIFIED or EXCLUSIVE holder
-# per artifact.
 _ONE_WRITER_INDEX = "agent_states_one_me_holder"
+
+# The argument types that name each function in REVOKE and GRANT.
+_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text"
+_TRANSITION_ARG_TYPES = "text, text, text, text, bigint"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
 # whether another agent holds the artifact for writing.
@@ -410,9 +415,6 @@ INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_gener
     FROM {sch}.artifacts
     WHERE tenant_id = '{tenant}' AND artifact_id = '{artifact}';"""
 
-# The role gets EXECUTE on the two functions and USAGE on the schema, nothing
-# else. USAGE comes last, so even a split apply lets no other role reach a
-# function before its REVOKE.
 _GRANTS_DDL = """\
 GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO {role};
 GRANT EXECUTE ON FUNCTION {transition_sig} TO {role};
@@ -449,8 +451,8 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     script. Raises ValueError on an unsafe schema or role name."""
     sch = _validate_schema(schema)
     signatures = {
-        "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}(text, text, text, bigint, text, text)",
-        "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}(text, text, text, text, bigint)",
+        "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
+        "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
     }
     functions = _FUNCTIONS_DDL.format(
         sch=sch,

@@ -36,6 +36,7 @@ collection never requires the ``coherent-row`` extra.
 from __future__ import annotations
 
 from ccs.coordinator.postgres.provisioning import (
+    _ARBITRATION_ARG_TYPES,
     _HOLDER_STATES_SQL,
     _PROVISIONING_ROLE,
     ARBITRATION_FUNCTION,
@@ -103,7 +104,7 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
     from the same template as the real function so the two can never drift."""
     sch = _validate_identifier(schema)
     mutant_leg = "-- MUTANT: the grant-arbitration leg is deliberately removed."
-    sig = f"{sch}.{MUTANT_FN_NAME}(text, text, text, bigint, text, text)"
+    sig = f"{sch}.{MUTANT_FN_NAME}({_ARBITRATION_ARG_TYPES})"
     return (
         f"{_arbitration_fn_ddl(sch, MUTANT_FN_NAME, mutant_leg)}\n\n"
         f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;\n"
