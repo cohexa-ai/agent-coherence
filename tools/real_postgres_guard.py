@@ -151,6 +151,11 @@ MUST_PASS = frozenset(
         (_REG, "test_a_string_that_equals_a_handle_releases_nothing"),
         (_REG, "test_the_session_count_and_enumeration_stay_inside_the_tenant"),
         (_REG, "test_no_token_reaches_the_store"),
+        (_REG, "test_independent_member_is_one_transaction"),
+        (_REG, "test_a_duplicate_checkpoint_or_member_path_is_refused_whole"),
+        (_REG, "test_a_registration_claim_waits_for_a_rival_and_answers_its_holder"),
+        (_REG, "test_checkpoints_and_members_list_in_binary_order"),
+        (_REG, "test_checkpoints_stay_inside_the_tenant"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

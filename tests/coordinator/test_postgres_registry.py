@@ -2095,3 +2095,145 @@ def test_a_bind_blocked_by_a_locked_table_times_out_as_retryable(store) -> None:
     assert outcome[0].cause == "bind"
     # Well under the 3.5 s statement timeout: the 300 ms lock timeout decided it.
     assert elapsed < 2, elapsed
+
+
+# --- checkpoint manifests ---------------------------------------------------------
+
+
+def _manifest(checkpoint_id: str = "cp-1", created_at: float = 100.0, **header: object):
+    from ccs.coordinator.registry_protocol import CheckpointMember, CheckpointRecord  # noqa: PLC0415
+
+    record = CheckpointRecord(
+        checkpoint_id=checkpoint_id,
+        name="pre-refactor",
+        owner=header.pop("owner", uuid4()),
+        created_at=created_at,
+        created_at_tick=7,
+        window_min=10.0,
+        window_max=10.5,
+        **header,
+    )
+    members = [
+        CheckpointMember(member_path=path, artifact_id=None, native_token=None, fingerprint=None, captured_at=10.1)
+        for path in ("a.md", "b.md", "boom.md")
+    ]
+    return record, members
+
+
+def _checkpoint_rows(cur, tenant: str = _TENANT) -> tuple[int, int]:
+    counts = []
+    for table in ("workspace_checkpoints", "workspace_checkpoint_members"):
+        cur.execute(f"SELECT count(*) FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
+        counts.append(cur.fetchone()[0])
+    return tuple(counts)
+
+
+def test_create_checkpoint_refuses_an_ownerless_or_registered_header_before_sending() -> None:
+    reg = _unbound()
+    record, members = _manifest()
+    from dataclasses import replace  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="requires an owner"):
+        reg.create_checkpoint(replace(record, owner=None), members)
+    with pytest.raises(ValueError, match="already registered"):
+        reg.create_checkpoint(replace(record, registered_by=uuid4()), members)
+
+
+@pytest.mark.real_substrate
+def test_independent_member_is_one_transaction(store) -> None:
+    """create_checkpoint writes its header and every member in one
+    transaction: an abort at the third member insert leaves no row."""
+    with store.owner() as conn:
+        conn.execute(
+            f"CREATE FUNCTION {_SCHEMA}.ccs_test_abort() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN IF NEW.member_path = 'boom.md' THEN RAISE EXCEPTION 'forced abort'; END IF; RETURN NEW; END $$"
+        )
+        conn.execute(
+            f"CREATE TRIGGER ccs_test_abort BEFORE INSERT ON {_SCHEMA}.workspace_checkpoint_members "
+            f"FOR EACH ROW EXECUTE FUNCTION {_SCHEMA}.ccs_test_abort()"
+        )
+    reg = store.registry()
+    with pytest.raises(pg_registry.PostgresBindingError):
+        reg.create_checkpoint(*_manifest())
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _checkpoint_rows(cur) == (0, 0)
+    assert reg.get_checkpoint("cp-1") is None
+
+
+@pytest.mark.real_substrate
+def test_a_duplicate_checkpoint_or_member_path_is_refused_whole(store) -> None:
+    reg = store.registry()
+    record, members = _manifest()
+    reg.create_checkpoint(record, members)
+    with pytest.raises(ValueError, match="duplicate"):
+        reg.create_checkpoint(record, members)
+    with pytest.raises(ValueError, match="duplicate"):
+        reg.create_checkpoint(_manifest("cp-2")[0], [*members, members[0]])
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _checkpoint_rows(cur) == (1, 3)
+
+
+@pytest.mark.real_substrate
+def test_a_registration_claim_waits_for_a_rival_and_answers_its_holder(store) -> None:
+    """Two controllers claim at once: the one whose claim commits first wins,
+    and the other, which waited on it, is told who holds the checkpoint."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    reg = store.registry()
+    reg.create_checkpoint(*_manifest())
+    first, second = uuid4(), uuid4()
+    results: list = []
+    with psycopg.connect(store.dsn) as rival:
+        rival.execute(
+            f"UPDATE {_SCHEMA}.workspace_checkpoints SET registered_by = %s "
+            "WHERE tenant_id = %s AND checkpoint_id = 'cp-1'",
+            (first.hex, _TENANT),
+        )
+        thread = _in_thread(results, lambda: reg.claim_checkpoint_registration("cp-1", second))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        rival.commit()
+        thread.join(10)
+    assert results == [(first, False)]
+    assert reg.claim_checkpoint_registration("cp-1", second) == (first, False)
+    with pytest.raises(KeyError):
+        reg.claim_checkpoint_registration("cp-unknown", second)
+
+
+@pytest.mark.real_substrate
+def test_checkpoints_and_members_list_in_binary_order(store) -> None:
+    from ccs.coordinator.registry_protocol import CheckpointMember  # noqa: PLC0415
+
+    reg = store.registry()
+    members = [
+        CheckpointMember(member_path=path, artifact_id=None, native_token=None, fingerprint=None, captured_at=1.0)
+        for path in ("a.md", "Z.md")
+    ]
+    for checkpoint_id in ("a", "B"):
+        reg.create_checkpoint(_manifest(checkpoint_id, created_at=5.0)[0], members)
+    assert [record.checkpoint_id for record in reg.list_checkpoints()] == ["B", "a"]
+    assert [member.member_path for member in reg.get_checkpoint_members("a")] == ["Z.md", "a.md"]
+
+
+@pytest.mark.real_substrate
+def test_checkpoints_stay_inside_the_tenant(store) -> None:
+    reg = store.registry()
+    reg.create_checkpoint(*_manifest())
+    other = store.registry(_OTHER_TENANT)
+    assert (other.get_checkpoint("cp-1"), other.list_checkpoints(), other.get_checkpoint_members("cp-1")) == (
+        None,
+        [],
+        [],
+    )
+    for write in (
+        lambda: other.claim_checkpoint_registration("cp-1", uuid4()),
+        lambda: other.adjust_checkpoint_pin_refcount("cp-1", 1),
+        lambda: other.set_checkpoint_restore_status("cp-1", "running", updated_at=1.0),
+        lambda: other.set_checkpoint_member_pin("cp-1", "a.md", pin_state="pinned"),
+        lambda: other.set_checkpoint_member_restore("cp-1", "a.md", restore_outcome="restored"),
+    ):
+        with pytest.raises(KeyError):
+            write()
+    other.create_checkpoint(*_manifest())
+    assert reg.get_checkpoint("cp-1").registered_by is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert (_checkpoint_rows(cur), _checkpoint_rows(cur, _OTHER_TENANT)) == ((1, 3), (1, 3))

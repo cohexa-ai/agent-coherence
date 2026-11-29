@@ -85,7 +85,7 @@ _TRANSACTION_CONTROL_RE = re.compile(
 )
 _INTERNAL_LABEL_RE = re.compile(r"\b(S\d+-\d+|RD-\d+|FR-\d+)\b")
 _CREATE_TABLE_RE = re.compile(r"CREATE TABLE \w+\.(\w+) \((.*?)\n\);", re.DOTALL)
-_TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE")
+_TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN")
 
 # The binding stores a content hash and a version, never the content itself.
 _FROZEN_COLUMNS = {
@@ -101,16 +101,29 @@ _FROZEN_COLUMNS = {
     "session_pins": {"tenant_id", "session_key", "artifact_id", "version", "reap_handle"},
     "session_meta": {"tenant_id", "session_key", "owner", "created_at_tick", "reap_handle"},
     "commit_tokens": {"tenant_id", "artifact_id", "commit_token", "won_version"},
+    "workspace_checkpoints": {
+        "tenant_id", "checkpoint_id", "name", "owner", "created_at", "created_at_tick", "window_min", "window_max",
+        "restore_status", "restore_updated_at", "pin_refcount", "receiver", "registered_by",
+    },
+    "workspace_checkpoint_members": {
+        "tenant_id", "checkpoint_id", "member_path", "artifact_id", "native_token", "fingerprint", "captured_at",
+        "absent", "dirty_during_window", "arbitration_tier", "restore_tier", "pin_state", "restore_outcome",
+        "deleted_at_restore",
+    },
 }
 # What the role may read: every table but the anchor, written out here rather
 # than taken from src.
-_READABLE = ("agent_states", "artifacts", "commit_tokens")
-_PRIVATE_CODES = {"CC001", "CC002", "CC003"}
+_READABLE = ("agent_states", "artifacts", "commit_tokens", "workspace_checkpoint_members", "workspace_checkpoints")
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
 _KEY = hashlib.sha256(b"s1").hexdigest()
 _HANDLE = hashlib.sha256(bytes.fromhex(_KEY)).hexdigest()
+_CHECKPOINT_HEADER = (
+    '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
+    '"window_min": 1.0, "window_max": 1.0, "restore_status": "none", "pin_refcount": 0}'
+)
 
 
 def _top_level_sql(script: str) -> str:
@@ -179,6 +192,12 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.session_handles(text)",
         f"{schema}.session_total(text)",
         f"{schema}.release_session(text, text)",
+        f"{schema}.create_checkpoint(text, jsonb, jsonb)",
+        f"{schema}.set_checkpoint_restore_status(text, text, text, double precision)",
+        f"{schema}.set_checkpoint_member_restore(text, text, text, text, double precision)",
+        f"{schema}.set_checkpoint_member_pin(text, text, text, text, text)",
+        f"{schema}.adjust_checkpoint_pin_refcount(text, text, bigint)",
+        f"{schema}.claim_checkpoint_registration(text, text, text)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
         f"{schema}.clear_agent_transient(text, text, text)",
         f"{schema}.schema_version()",
@@ -200,6 +219,12 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "session_handles",
         "session_total",
         "release_session",
+        "create_checkpoint",
+        "set_checkpoint_restore_status",
+        "set_checkpoint_member_restore",
+        "set_checkpoint_member_pin",
+        "adjust_checkpoint_pin_refcount",
+        "claim_checkpoint_registration",
         "set_agent_transient",
         "clear_agent_transient",
         provisioning.SCHEMA_VERSION_FUNCTION,
@@ -300,7 +325,10 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     # Read only, and only the tables a binding reads: no write privilege, and
     # nothing on the anchor.
     table_grants = [s for s in statements if s.startswith("GRANT ") and " ON FUNCTION " not in s and " ON SCHEMA " not in s]
-    readable = ", ".join(f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "commit_tokens"))
+    readable = ", ".join(
+        f"{_IT_SCHEMA}.{table}"
+        for table in ("artifacts", "agent_states", "commit_tokens", "workspace_checkpoints", "workspace_checkpoint_members")
+    )
     assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
 
     assert "no parameters" in _header(script)
@@ -351,6 +379,7 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.MISSING_ARTIFACT_SQLSTATE,
         provisioning.NULL_COMPARAND_SQLSTATE,
         provisioning.DUPLICATE_MEMBER_SQLSTATE,
+        provisioning.DUPLICATE_CHECKPOINT_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
@@ -390,6 +419,12 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "session_handles",
         "session_total",
         "release_session",
+        "create_checkpoint",
+        "set_checkpoint_restore_status",
+        "set_checkpoint_member_restore",
+        "set_checkpoint_member_pin",
+        "adjust_checkpoint_pin_refcount",
+        "claim_checkpoint_registration",
         "set_agent_transient",
         "clear_agent_transient",
     ):
@@ -625,9 +660,11 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
+            "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
+            "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
             "release_session", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
-            "set_agent_transient", "set_artifact_and_content",
+            "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
+            "set_checkpoint_member_restore", "set_checkpoint_restore_status",
         )
     ]
     cur.execute(
@@ -684,9 +721,11 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
+        "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
+        "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
         "release_session", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
-        "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+        "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
+        "set_checkpoint_member_restore", "set_checkpoint_restore_status",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -793,11 +832,19 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.release_session('t', %s)", (_HANDLE,))
     cur.execute(f"SELECT {schema}.session_total('t')")
     assert cur.fetchone() == (0,)
+    # A checkpoint is written by its functions and read from its table.
+    cur.execute(f"SELECT {schema}.create_checkpoint('t', %s, '[]')", (_CHECKPOINT_HEADER,))
+    cur.execute(f"SELECT * FROM {schema}.claim_checkpoint_registration('t', 'c1', 'w')")
+    assert cur.fetchone() == ("w", True)
+    cur.execute(f"SELECT checkpoint_id, registered_by FROM {schema}.workspace_checkpoints WHERE tenant_id = 't'")
+    assert cur.fetchall() == [("c1", "w")]
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
         f"DELETE FROM {schema}.session_meta",
         f"INSERT INTO {schema}.commit_tokens VALUES ('t', 'a1', 'forged', 9)",
+        f"UPDATE {schema}.workspace_checkpoints SET pin_refcount = 9",
+        f"DELETE FROM {schema}.workspace_checkpoint_members",
         f"INSERT INTO {schema}.anchor (tenant_id, artifact_id) VALUES ('t', 'a2')",
         f"SELECT * FROM {schema}.anchor",
         f"SELECT session_key FROM {schema}.session_pins",
@@ -826,6 +873,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT * FROM {schema}.session_handles('t')",
         f"SELECT {schema}.session_total('t')",
         f"SELECT {schema}.release_session('t', 'h')",
+        f"SELECT {schema}.create_checkpoint('t', '{{}}', '[]')",
+        f"SELECT * FROM {schema}.claim_checkpoint_registration('t', 'c', 'x')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
     ):
