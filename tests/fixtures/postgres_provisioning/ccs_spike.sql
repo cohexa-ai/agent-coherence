@@ -210,6 +210,17 @@ $ccs$;
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
 
+-- The store-incarnation sentinel: one id, minted by the server, on an
+-- artifacts row and an agent_states row at a reserved key. A wiped or
+-- re-provisioned store carries a different id. The key has no anchor row, so
+-- neither function can change these rows.
+INSERT INTO ccs_spike.artifacts (tenant_id, artifact_id, version, owner_generation, content_hash, commit_token)
+    VALUES ('__ccs_store__', '__ccs_store_incarnation__', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
+INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_generation)
+    SELECT tenant_id, artifact_id, commit_token, 'INVALID', NULL
+    FROM ccs_spike.artifacts
+    WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
+
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

@@ -15,6 +15,7 @@ from __future__ import annotations
 import itertools
 import os
 import re
+import uuid
 from pathlib import Path
 
 import pytest
@@ -69,6 +70,9 @@ _MUTANT_LEG = "-- MUTANT: the grant-arbitration leg is deliberately removed."
 # to the shared fragment shows up as a difference.
 _FROZEN_HOLDER_STATES = "('MODIFIED', 'EXCLUSIVE')"
 _ONE_WRITER_INDEX = "agent_states_one_me_holder"
+_SENTINEL_KEY = ("__ccs_store__", "__ccs_store_incarnation__")
+_SENTINEL_INSERT = f"INSERT INTO {_IT_SCHEMA}.artifacts"
+_UUID_LITERAL_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 
 _DOLLAR_BODY_RE = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
@@ -122,9 +126,9 @@ def _splice_after_first_function(script: str, statement: str) -> str:
     return f"{script[: first.end()]}\n{statement}\n{script[first.end() :]}"
 
 
-def _splice_before_schema_grant(script: str, statement: str) -> str:
-    """``statement`` inserted right before ``GRANT USAGE ON SCHEMA``."""
-    at = script.index("GRANT USAGE ON SCHEMA")
+def _splice_before(script: str, marker: str, statement: str) -> str:
+    """``statement`` inserted right before the first ``marker``."""
+    at = script.index(marker)
     return f"{script[:at]}{statement}\n{script[at:]}"
 
 
@@ -271,6 +275,24 @@ def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
     assert check.group(1).split(", ") == [f"'{state.name}'" for state in MESIState]
 
 
+def test_rendered_sentinel_insert_sits_inside_the_script() -> None:
+    """The sentinel rows are written after the REVOKEs and before any GRANT,
+    by schema-qualified INSERTs, with an id the server mints once."""
+    script = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+    inserts = [n for n, s in enumerate(statements) if s.startswith("INSERT INTO ")]
+    revokes = [n for n, s in enumerate(statements) if s.startswith("REVOKE ")]
+    grants = [n for n, s in enumerate(statements) if s.startswith("GRANT ")]
+
+    assert len(inserts) == 2 and revokes and grants
+    assert max(revokes) < min(inserts) and max(inserts) < min(grants)
+    assert statements[inserts[0]].startswith(f"INSERT INTO {_IT_SCHEMA}.artifacts ")
+    assert statements[inserts[1]].startswith(f"INSERT INTO {_IT_SCHEMA}.agent_states ")
+    assert script.count("pg_catalog.gen_random_uuid()") == 1
+    assert _UUID_LITERAL_RE.search(script) is None
+    assert (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID) == _SENTINEL_KEY
+
+
 def test_rendered_functions_lead_with_tenant_id() -> None:
     rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
 
@@ -349,14 +371,15 @@ def _provisioner_script(schema: str = _IT_SCHEMA) -> str:
 def test_provisioning_is_one_transaction(pg_dsn) -> None:
     """A statement that fails partway leaves nothing behind when the script is
     sent as one execute on an autocommit connection: a grant to a role that
-    does not exist, a failure after the first function, or one just before the
-    schema grant."""
+    does not exist, a failure after the first function, one just before the
+    sentinel rows, or one just before the schema grant."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     failing = (
         (provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_MISSING), psycopg.errors.UndefinedObject),
         (_splice_after_first_function(_provisioner_script(), "SELECT 1/0;"), psycopg.errors.DivisionByZero),
-        (_splice_before_schema_grant(_provisioner_script(), "SELECT 1/0;"), psycopg.errors.DivisionByZero),
+        (_splice_before(_provisioner_script(), _SENTINEL_INSERT, "SELECT 1/0;"), psycopg.errors.DivisionByZero),
+        (_splice_before(_provisioner_script(), "GRANT USAGE ON SCHEMA", "SELECT 1/0;"), psycopg.errors.DivisionByZero),
     )
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM pg_roles WHERE rolname = %s", (_IT_MISSING,))
@@ -631,7 +654,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         cur.execute(f"SELECT * FROM {schema}.agent_states")
     cur.execute("RESET ROLE")
-    cur.execute(f"SELECT agent, state FROM {schema}.agent_states")
+    cur.execute(f"SELECT agent, state FROM {schema}.agent_states WHERE tenant_id = 't'")
     assert cur.fetchall() == [("w", "SHARED")]
 
     cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {_IT_OTHER}")
@@ -762,3 +785,51 @@ def _assert_index_is_what_refuses(dsn: str) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s", (_IT_SCHEMA,))
             assert (_ONE_WRITER_INDEX,) in cur.fetchall()
+
+
+@pytest.mark.real_substrate
+def test_sentinel_rows_present_after_provision(pg_dsn) -> None:
+    """Provisioning leaves exactly the two sentinel rows, sharing one id the
+    server minted. Neither function can touch them, and provisioning again
+    mints a different id."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        first = _assert_only_the_sentinel_rows(cur)
+        _assert_sentinel_out_of_the_functions_reach(cur)
+        cur.execute(f"DROP SCHEMA {_IT_SCHEMA} CASCADE")
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        second = _assert_only_the_sentinel_rows(cur)
+    assert first != second
+
+
+def _assert_only_the_sentinel_rows(cur) -> str:
+    """The freshly provisioned tables hold the sentinel rows and nothing else.
+    Returns the minted id."""
+    cur.execute(
+        f"SELECT tenant_id, artifact_id, version, owner_generation, content_hash, commit_token "
+        f"FROM {_IT_SCHEMA}.artifacts"
+    )
+    [(tenant, artifact, version, owner_generation, content_hash, token)] = cur.fetchall()
+    assert (tenant, artifact, version, owner_generation, content_hash) == (*_SENTINEL_KEY, 0, 0, None)
+    assert str(uuid.UUID(token)) == token
+    cur.execute(f"SELECT tenant_id, artifact_id, agent, state, read_generation FROM {_IT_SCHEMA}.agent_states")
+    assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
+    cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.anchor")
+    assert cur.fetchone() == (0,)
+    return token
+
+
+def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
+    """With no anchor row at the sentinel key, both functions raise there."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    tenant, artifact = _SENTINEL_KEY
+    before = _tenant_snapshot(cur, tenant)
+    with pytest.raises(psycopg.errors.RaiseException, match="no anchor row"):
+        _commit(cur, tenant, artifact, "intruder")
+    with pytest.raises(psycopg.errors.RaiseException, match="no anchor row"):
+        _grant(cur, tenant, artifact, ("intruder", "EXCLUSIVE", 0))
+    assert _tenant_snapshot(cur, tenant) == before

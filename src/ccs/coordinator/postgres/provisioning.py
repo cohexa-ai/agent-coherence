@@ -63,6 +63,15 @@ two; one to SHARED or INVALID skips it. On Postgres 17 the block added about
 50 to 70 microseconds of server time to a win, within the noise of a client
 round trip. The effect of the extra transaction IDs under load is
 unmeasured.
+
+Store incarnation. The script seeds an artifacts row and an agent_states row
+at the reserved key (:data:`SENTINEL_TENANT_ID`,
+:data:`STORE_INCARNATION_ARTIFACT_ID`): version 0, no content hash, state
+INVALID. Both carry one id the server mints while provisioning, as the
+artifacts row's ``commit_token`` and the agent_states row's ``agent``. The key
+has no anchor row, so both functions raise on it and cannot change these
+rows. A different id means the store was wiped or provisioned again; the same
+id proves nothing more, since a copy of the database carries it too.
 """
 
 from __future__ import annotations
@@ -83,6 +92,8 @@ __all__ = [
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
+    "SENTINEL_TENANT_ID",
+    "STORE_INCARNATION_ARTIFACT_ID",
     "render_provisioning_sql",
 ]
 
@@ -147,6 +158,11 @@ _OUTCOME_FIELDS = {
 # resets its privileges to PUBLIC.
 ARBITRATION_FUNCTION = "commit_cas"
 GRANT_TRANSITION_FUNCTION = "grant_transition"
+
+# The reserved key of the store-incarnation sentinel rows. No anchor row is
+# ever written for it, so neither function can reach these rows.
+SENTINEL_TENANT_ID = "__ccs_store__"
+STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
 
 # The partial unique index that admits at most one MODIFIED or EXCLUSIVE holder
 # per artifact.
@@ -373,6 +389,20 @@ $ccs$;
 REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
 REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;"""
 
+# The server mints the id once, so the two rows can be compared and the
+# rendered script stays the same on every call.
+_SENTINEL_DDL = """\
+-- The store-incarnation sentinel: one id, minted by the server, on an
+-- artifacts row and an agent_states row at a reserved key. A wiped or
+-- re-provisioned store carries a different id. The key has no anchor row, so
+-- neither function can change these rows.
+INSERT INTO {sch}.artifacts (tenant_id, artifact_id, version, owner_generation, content_hash, commit_token)
+    VALUES ('{tenant}', '{artifact}', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
+INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_generation)
+    SELECT tenant_id, artifact_id, commit_token, 'INVALID', NULL
+    FROM {sch}.artifacts
+    WHERE tenant_id = '{tenant}' AND artifact_id = '{artifact}';"""
+
 # The role gets EXECUTE on the two functions and USAGE on the schema, nothing
 # else. USAGE comes last, so even a split apply lets no other role reach a
 # function before its REVOKE.
@@ -427,5 +457,6 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     tables = _SCHEMA_DDL.format(
         sch=sch, states=_STATES_SQL, one_writer_index=_ONE_WRITER_INDEX, holder_states=_HOLDER_STATES_SQL
     )
+    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)
-    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{grants}"
+    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"
