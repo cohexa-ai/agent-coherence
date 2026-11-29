@@ -16,8 +16,7 @@ emits structured findings for breaches of the four v1 invariants:
   latest committed version, with AMBIGUOUS carve-out for same-tick
   collisions (intra-tick ordering undetermined per §5.2).
 - ``lost-write`` — plain writer commits whose ``from_state`` is not in
-  ``{MODIFIED, EXCLUSIVE}``. An optimistic win commits from ``SHARED`` or
-  ``INVALID`` by design, so the owner rule does not apply to it.
+  ``{MODIFIED, EXCLUSIVE}``.
 
 SKIPPED dispatch (§5.3): each predicate declares its
 ``required_streams``; predicates whose requirements aren't satisfied by
@@ -34,12 +33,7 @@ Two folds shared across predicates keep the walk to a single pass:
   writer's pre-commit state from each surviving commit entry's
   ``from_state``.
 - ``per_artifact_latest_committed_version`` — updated only from writer
-  commits: a plain commit's writer row (``trigger="commit"``, ending
-  ``MODIFIED`` or ``EXCLUSIVE``) and an optimistic win's committer row
-  (``commit_cas`` or ``commit_all``, ending ``SHARED``). Each kind's
-  peer-invalidation rows carry the same trigger but end ``INVALID``;
-  counting them as commits would flood every clean trace with N
-  false-positive findings per commit.
+  commits, plain and optimistic (see ``_is_writer_commit``).
 
 The stale-read predicate compares ``tick`` fields directly (not merge
 order) when deciding AMBIGUOUS vs CONFIRMED — the merge rule places
@@ -291,10 +285,6 @@ class MonotonicVersionPredicate(Predicate):
 
     Only inspects writer commits (:func:`_is_writer_commit`): a plain
     commit's writer row and an optimistic win's committer row.
-    Peer-invalidation rows carry the same trigger but reach
-    ``to_state=INVALID`` and do not introduce a new version; treating them
-    as commits would spuriously fire the predicate when a peer is
-    invalidated at the same version.
 
     Delegates the comparison to
     :func:`ccs.core.invariants.check_monotonic_version`. Note that
