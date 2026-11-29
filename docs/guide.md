@@ -7836,6 +7836,11 @@ Node coordinator from the plugin release after 0.6.0: `/status` reports it in
 Policy line with `, N rejected`. If you see that, rewrite the files in
 `.coherence/` as above and restart the coordinator.
 
+The Python coordinator also refuses, as not valid YAML, a policy file whose
+lists or mappings nest more than 64 levels deep, or where an alias (`*name`)
+points to a list or mapping, before its parser runs. A policy file is a flat
+list, so a valid one never comes near either.
+
 **Escaping.** Every string these commands print from a coordinator answer
 (paths, session names, states, reclaim triggers, handoff statuses, counter
 values, error text) has each non-printable character written the way Python's
