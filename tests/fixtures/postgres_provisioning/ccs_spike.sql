@@ -4,7 +4,7 @@
 -- A connection with autocommit off must commit afterwards. Preconditions: the
 -- schema does not exist, the role exists, the provisioning user holds CREATE
 -- on the database, and no default privileges or event triggers grant on the
--- tables or functions it creates.
+-- schema, tables or functions it creates.
 
 CREATE SCHEMA ccs_spike;
 
@@ -43,12 +43,14 @@ CREATE UNIQUE INDEX agent_states_one_me_holder ON ccs_spike.agent_states (tenant
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
--- lock whichever agent_states rows they touch.
+-- lock whichever agent_states rows they touch. The reserved sentinel tenant
+-- may hold no anchor row, so neither function can ever reach its rows.
 CREATE TABLE ccs_spike.anchor (
     tenant_id     text NOT NULL,
     artifact_id   text NOT NULL,
     forced_writes bigint NOT NULL DEFAULT 0,
-    PRIMARY KEY (tenant_id, artifact_id)
+    PRIMARY KEY (tenant_id, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__')
 );
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
@@ -76,6 +78,12 @@ DECLARE
     v_read_generation bigint;
     v_constraint text;
 BEGIN
+    -- A comparison with NULL is never true, so a missing expected version
+    -- would pass both version checks below; refuse it before any write.
+    IF p_expected_version IS NULL THEN
+        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id;
+    END IF;
+
     -- Lock chain first: a forced write on this artifact's anchor row
     -- serializes this call against every concurrent grant transition,
     -- including inserts of new agent_states rows that no lock on existing

@@ -24,8 +24,13 @@ a split apply lets no other role reach a function before its ``REVOKE``.
 
 Preconditions: the schema does not exist, the role exists, the provisioning
 user holds CREATE on the database, and no default privileges or event
-triggers grant on the new tables or functions. ``REVOKE ... FROM PUBLIC`` does
-not remove a grant made that way.
+triggers grant on the new schema, tables or functions. ``REVOKE ... FROM
+PUBLIC`` does not remove a grant made that way.
+
+The functions are written for READ COMMITTED, Postgres's default. Under
+REPEATABLE READ or SERIALIZABLE, a call that waits on another call's anchor
+update fails with a serialization error instead of returning an outcome;
+other behavior under those levels is unmeasured.
 
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
@@ -51,9 +56,11 @@ schema is left bare, so each function's pinned setting reads exactly
 One writer. A partial unique index admits at most one MODIFIED or EXCLUSIVE
 holder per tenant and artifact, and a CHECK admits only the four state names.
 Both functions turn a violation of that index into ``other_holder`` and leave
-the artifact and the grants as they were; any other error is raised. The
-grant transition returns ``win`` or ``other_holder`` and never demotes a
-holder, so a caller must read its result.
+the artifact and the grants as they were; any other error is raised.
+``commit_cas`` refuses a missing expected version with an error rather than
+skipping the version check. The grant transition returns ``win`` or
+``other_holder`` and never demotes a holder, so a caller must read its
+result.
 
 Cost. ``commit_cas`` makes its two winning writes in an exception block, which
 Postgres runs as a subtransaction, so a winning call uses a second
@@ -68,9 +75,9 @@ Store incarnation. The script seeds an artifacts row and an agent_states row
 at the reserved key (:data:`SENTINEL_TENANT_ID`,
 :data:`STORE_INCARNATION_ARTIFACT_ID`): version 0, no content hash, state
 INVALID. Both carry one id the server mints while provisioning, as the
-artifacts row's ``commit_token`` and the agent_states row's ``agent``. The key
-has no anchor row, so both functions raise on it and cannot change these
-rows. A different id means the store was wiped or provisioned again; the same
+artifacts row's ``commit_token`` and the agent_states row's ``agent``. A CHECK
+refuses any anchor row in the reserved tenant, so both functions raise on the
+key and cannot change these rows. A different id means the store was wiped or provisioned again; the same
 id proves nothing more, since a copy of the database carries it too.
 
 What this does not do. Nothing in the library applies the script or calls the
@@ -225,12 +232,14 @@ CREATE UNIQUE INDEX {one_writer_index} ON {sch}.agent_states (tenant_id, artifac
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
--- lock whichever agent_states rows they touch.
+-- lock whichever agent_states rows they touch. The reserved sentinel tenant
+-- may hold no anchor row, so neither function can ever reach its rows.
 CREATE TABLE {sch}.anchor (
     tenant_id     text NOT NULL,
     artifact_id   text NOT NULL,
     forced_writes bigint NOT NULL DEFAULT 0,
-    PRIMARY KEY (tenant_id, artifact_id)
+    PRIMARY KEY (tenant_id, artifact_id),
+    CHECK (tenant_id <> '{sentinel_tenant}')
 );"""
 
 _GRANT_LEG_SQL = f"""\
@@ -281,6 +290,12 @@ DECLARE
     v_read_generation bigint;
     v_constraint text;
 BEGIN
+    -- A comparison with NULL is never true, so a missing expected version
+    -- would pass both version checks below; refuse it before any write.
+    IF p_expected_version IS NULL THEN
+        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id;
+    END IF;
+
     -- Lock chain first: a forced write on this artifact's anchor row
     -- serializes this call against every concurrent grant transition,
     -- including inserts of new agent_states rows that no lock on existing
@@ -427,7 +442,7 @@ _HEADER = """\
 -- A connection with autocommit off must commit afterwards. Preconditions: the
 -- schema does not exist, the role exists, the provisioning user holds CREATE
 -- on the database, and no default privileges or event triggers grant on the
--- tables or functions it creates."""
+-- schema, tables or functions it creates."""
 
 
 def _one_writer_trap(deny: str, indent: int) -> str:
@@ -464,7 +479,11 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         **signatures,
     )
     tables = _SCHEMA_DDL.format(
-        sch=sch, states=_STATES_SQL, one_writer_index=_ONE_WRITER_INDEX, holder_states=_HOLDER_STATES_SQL
+        sch=sch,
+        states=_STATES_SQL,
+        one_writer_index=_ONE_WRITER_INDEX,
+        holder_states=_HOLDER_STATES_SQL,
+        sentinel_tenant=SENTINEL_TENANT_ID,
     )
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)

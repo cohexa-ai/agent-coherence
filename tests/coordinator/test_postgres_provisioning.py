@@ -7,7 +7,9 @@ Module-level tests run in the default suite: they read only the rendered text,
 so they need no driver. Each test that needs a live Postgres carries its own
 ``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN`` names an owner
 DSN and the ``coherent-row`` extra (psycopg) is installed. The live tests use
-their own ``ccs_prov_it`` schema, dropped before and after each test.
+their own ``ccs_prov_it`` schemas and three cluster-wide ``ccs_prov_it_*``
+roles, dropped before and after each test, so run them one at a time
+(``-n 0``) against a server no other run is using.
 """
 
 from __future__ import annotations
@@ -76,7 +78,10 @@ _UUID_LITERAL_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 
 _DOLLAR_BODY_RE = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
-_TRANSACTION_CONTROL_RE = re.compile(r"\b(BEGIN|COMMIT|SAVEPOINT|CONCURRENTLY)\b", re.IGNORECASE)
+_TRANSACTION_CONTROL_RE = re.compile(
+    r"\b(BEGIN|START\s+TRANSACTION|COMMIT|END|ROLLBACK|ABORT|SAVEPOINT|RELEASE|PREPARE\s+TRANSACTION|CONCURRENTLY)\b",
+    re.IGNORECASE,
+)
 _INTERNAL_LABEL_RE = re.compile(r"\b(S\d+-\d+|RD-\d+|FR-\d+)\b")
 _CREATE_TABLE_RE = re.compile(r"CREATE TABLE \w+\.(\w+) \((.*?)\n\);", re.DOTALL)
 _TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE")
@@ -651,11 +656,13 @@ def _assert_role_boundaries(cur, schema: str) -> None:
 
     cur.execute(f"SET ROLE {_IT_APP}")
     cur.execute(f"SELECT {schema}.grant_transition('t', 'a1', 'w', 'SHARED', 0)")
+    cur.execute(f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
+    assert cur.fetchone() == ("win", 2)
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         cur.execute(f"SELECT * FROM {schema}.agent_states")
     cur.execute("RESET ROLE")
     cur.execute(f"SELECT agent, state FROM {schema}.agent_states WHERE tenant_id = 't'")
-    assert cur.fetchall() == [("w", "SHARED")]
+    assert cur.fetchall() == [("w", "MODIFIED")]
 
     cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {_IT_OTHER}")
     cur.execute(f"SET ROLE {_IT_OTHER}")
@@ -746,8 +753,11 @@ def _assert_mutant_commit_refused_by_the_index(cur) -> None:
 
 
 def _assert_faults_stay_loud(cur) -> None:
-    """Only the one-writer index turns into other_holder. A missing state, a
-    missing agent inside the guarded block, and a short state code all raise."""
+    """A missing state, a missing agent inside the guarded block, a short state
+    code and a missing expected version all raise rather than becoming a typed
+    outcome, and the failed call leaves the tenant's rows as they were. None of
+    these reaches the trap's constraint-name check: through these functions only
+    the one-writer index raises a unique violation inside the guarded block."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     _seed_artifact(cur, _TENANT_A, "faults")
@@ -759,6 +769,15 @@ def _assert_faults_stay_loud(cur) -> None:
     with pytest.raises(psycopg.errors.CheckViolation):
         _grant(cur, _TENANT_A, "faults", ("n", "M", 0))
 
+    _seed_artifact(cur, _TENANT_A, "unversioned")
+    before = _tenant_snapshot(cur, _TENANT_A)
+    with pytest.raises(psycopg.errors.RaiseException, match="no expected version"):
+        cur.execute(
+            f"SELECT * FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}(%s, 'unversioned', 'w', NULL, 'h', 'k')",
+            (_TENANT_A,),
+        )
+    assert _tenant_snapshot(cur, _TENANT_A) == before
+
 
 def _assert_holder_keeps_its_own_upgrades(cur) -> None:
     _seed_artifact(cur, _TENANT_A, "own")
@@ -769,7 +788,8 @@ def _assert_holder_keeps_its_own_upgrades(cur) -> None:
 
 def _assert_index_is_what_refuses(dsn: str) -> None:
     """With the index dropped inside one transaction, a second holder writes
-    straight in and the grant-leg-free commit wins. The rollback restores it."""
+    straight in, the real commit still denies from its grant leg alone, and the
+    grant-leg-free commit wins. The rollback restores the index."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(dsn, autocommit=False) as conn:
@@ -779,6 +799,7 @@ def _assert_index_is_what_refuses(dsn: str) -> None:
                 _seed_state(cur, _TENANT_B, "control", ("h", "EXCLUSIVE", 0))
                 cur.execute(f"DROP INDEX {_IT_SCHEMA}.{_ONE_WRITER_INDEX}")
                 _seed_state(cur, _TENANT_B, "control", ("i", "EXCLUSIVE", 0))
+                assert _commit(cur, _TENANT_B, "control", "w") == ("other_holder", 1)
                 assert _mutant_commit(cur, (_TENANT_B, "control"), "w") == ("win", 2)
         finally:
             conn.rollback()
@@ -823,10 +844,13 @@ def _assert_only_the_sentinel_rows(cur) -> str:
 
 
 def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
-    """With no anchor row at the sentinel key, both functions raise there."""
+    """No anchor row can exist in the reserved tenant, so both functions raise
+    at the sentinel key and cannot change its rows."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     tenant, artifact = _SENTINEL_KEY
+    with pytest.raises(psycopg.errors.CheckViolation):
+        cur.execute(f"INSERT INTO {_IT_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", _SENTINEL_KEY)
     before = _tenant_snapshot(cur, tenant)
     with pytest.raises(psycopg.errors.RaiseException, match="no anchor row"):
         _commit(cur, tenant, artifact, "intruder")
