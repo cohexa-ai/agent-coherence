@@ -1,0 +1,410 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""The Postgres registry: the coordinator's atomic members on a shared store.
+
+Module-level tests run in the default suite and need no driver. Each test that
+needs a live Postgres carries its own ``real_substrate`` mark and skips unless
+``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra (psycopg)
+is installed. The live tests provision their own ``ccs_reg_it`` schema, seed
+rows through the owner connection, and drop the schema afterwards, so run them
+one at a time (``-n 0``) against a server no other run is using. A test that
+races two processes opens its registries inside each child.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+import pytest
+
+from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.postgres import provisioning
+from ccs.coordinator.postgres import registry as pg_registry
+from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
+from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
+from ccs.core.exceptions import CasIndeterminate, CasRetryable, RegistryLockTimeout, WatchdogAbandoned
+from ccs.core.states import MESIState, TransientState
+from tests.test_registry_lock_coverage import _assert_member_holds_lock, _public_members
+
+_SCHEMA = "ccs_reg_it"
+_TENANT = "tenant_one"
+_OTHER_TENANT = "tenant_two"
+_FAKE_DSN = "postgresql://ccs:s3cret-password@127.0.0.1:1/ccs"
+
+
+def _config(dsn: str = _FAKE_DSN, tenant: str = _TENANT, **extra: object) -> PostgresRegistryConfig:
+    return PostgresRegistryConfig(dsn=dsn, schema=_SCHEMA, tenant=tenant, **extra)
+
+
+def _unbound() -> PostgresArtifactRegistry:
+    """An instance that never connected: enough for structural checks."""
+    return object.__new__(PostgresArtifactRegistry)
+
+
+def _base_members() -> set[str]:
+    return {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
+
+
+# --- structure and inputs (default suite) ---------------------------------------
+
+
+def test_module_imports_without_the_driver_and_names_the_extra(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    with pytest.raises(ImportError, match="coherent-row"):
+        PostgresArtifactRegistry(_config())
+
+
+def test_class_defines_every_base_member_and_declares_itself_incomplete() -> None:
+    reg = _unbound()
+    assert PostgresArtifactRegistry.complete is False
+    for name in _base_members():
+        assert hasattr(PostgresArtifactRegistry, name), name
+    assert isinstance(reg, RegistryBase)
+    assert not isinstance(reg, SqliteExtended)
+    assert not isinstance(reg, ForeignWriteDetection)
+
+
+def test_unhosted_members_raise_naming_themselves() -> None:
+    reg = _unbound()
+    unhosted = _base_members() - pg_registry.HOSTED_MEMBERS
+    assert unhosted, "every member is hosted: flip complete and retire this test"
+    for name in sorted(unhosted):
+        with pytest.raises(NotImplementedError, match=rf"\b{name}\b"):
+            getattr(reg, name)(uuid4(), uuid4())
+
+
+def test_hosted_members_are_real_base_members() -> None:
+    assert pg_registry.HOSTED_MEMBERS <= _base_members()
+    for name in pg_registry.HOSTED_MEMBERS:
+        assert "Not hosted yet" not in (inspect.getdoc(getattr(PostgresArtifactRegistry, name)) or ""), name
+
+
+@pytest.mark.parametrize("schema", ["public", "PUBLIC", "pg_x", "a;b", "", "a" * 64])
+def test_config_refuses_an_unsafe_schema_before_connecting(schema: str) -> None:
+    with pytest.raises(ValueError):
+        PostgresRegistryConfig(dsn=_FAKE_DSN, schema=schema, tenant=_TENANT)
+
+
+@pytest.mark.parametrize("tenant", ["", provisioning.SENTINEL_TENANT_ID, "a\x00b", None, 7])
+def test_config_refuses_an_unusable_tenant_before_connecting(tenant: object) -> None:
+    with pytest.raises(ValueError):
+        PostgresRegistryConfig(dsn=_FAKE_DSN, schema=_SCHEMA, tenant=tenant)
+
+
+def test_config_repr_hides_the_dsn() -> None:
+    text = repr(_config())
+    assert "s3cret-password" not in text
+    assert _SCHEMA in text and _TENANT in text
+
+
+@pytest.mark.parametrize("value", [True, False, None, 1.0, "1", 2**63, -(2**63) - 1])
+def test_int_check_refuses_bools_nulls_and_out_of_range(value: object) -> None:
+    with pytest.raises(ValueError):
+        pg_registry._require_int("expected_version", value)
+
+
+@pytest.mark.parametrize("value", [0, 1, 2**63 - 1, -(2**63)])
+def test_int_check_accepts_the_bigint_range(value: int) -> None:
+    assert pg_registry._require_int("tick", value) == value
+
+
+def test_keys_are_hex_whatever_the_spelling() -> None:
+    artifact = uuid4()
+    assert pg_registry._key(artifact) == artifact.hex
+    assert pg_registry._key(str(artifact)) == artifact.hex
+    assert pg_registry._key(str(artifact).upper()) == artifact.hex
+    with pytest.raises(ValueError):
+        pg_registry._key("not-a-uuid")
+
+
+def test_every_select_is_scoped_to_the_tenant() -> None:
+    """Every statement the module sends names the binding's tenant, except the
+    bind check, which reads the sentinel's reserved tenant."""
+    statements = {name: value for name, value in vars(pg_registry).items() if name.startswith("_SQL_")}
+    assert statements, "no SQL constants found"
+    for name, sql in statements.items():
+        if name == "_SQL_BIND_CHECK":
+            assert "tenant_id = %s" in sql
+            continue
+        assert re.search(r"\btenant_id = %s", sql), name
+
+
+@pytest.mark.parametrize("member", sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"}))
+def test_hosted_members_take_the_registry_lock(member: str) -> None:
+    reg = _unbound()
+    reg._conn = _FailingConnection()  # noqa: SLF001 - the probe drives the body, not the store
+    reg._config = _config()  # noqa: SLF001
+    reg._incarnation = UUID(int=1).hex  # noqa: SLF001
+    reg._pg = None  # noqa: SLF001
+    _assert_member_holds_lock(reg, member, _public_members(PostgresArtifactRegistry)[member])
+
+
+class _FailingConnection:
+    closed = False
+
+    def cursor(self):
+        raise RuntimeError("no store in the lock probe")
+
+
+# --- live -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Store:
+    dsn: str
+
+    def owner(self):
+        import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+        return psycopg.connect(self.dsn, autocommit=True)
+
+    def registry(self, tenant: str = _TENANT, **extra: object) -> PostgresArtifactRegistry:
+        return PostgresArtifactRegistry(_config(self.dsn, tenant, **extra))
+
+
+@pytest.fixture
+def store() -> Iterator[_Store]:
+    """A freshly provisioned ``ccs_reg_it`` schema, dropped afterwards."""
+    dsn = os.environ.get("CCS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the Postgres registry tests")
+    psycopg = pytest.importorskip("psycopg", reason="the live registry tests need the coherent-row extra")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
+    with psycopg.connect(dsn, autocommit=False) as conn:
+        conn.execute(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+        conn.commit()
+    try:
+        yield _Store(dsn)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
+
+
+def _seed(cur, artifact: UUID, *, tenant: str = _TENANT, version: int = 1, owner_generation: int = 0) -> None:
+    """One artifact and its anchor row, keyed as the registry keys them."""
+    cur.execute(
+        f"INSERT INTO {_SCHEMA}.artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash) "
+        "VALUES (%s, %s, %s, %s, %s, 'h0')",
+        (tenant, artifact.hex, f"{artifact.hex}.md", version, owner_generation),
+    )
+    cur.execute(f"INSERT INTO {_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", (tenant, artifact.hex))
+
+
+def _seed_state(cur, artifact: UUID, agent: UUID, columns: dict[str, object], tenant: str = _TENANT) -> None:
+    names = ", ".join(columns)
+    marks = ", ".join(["%s"] * len(columns))
+    cur.execute(
+        f"INSERT INTO {_SCHEMA}.agent_states (tenant_id, artifact_id, agent, {names}) VALUES (%s, %s, %s, {marks})",
+        (tenant, artifact.hex, agent.hex, *columns.values()),
+    )
+
+
+def _backend_pid(reg: PostgresArtifactRegistry) -> int:
+    return reg._conn.info.backend_pid  # noqa: SLF001 - the test terminates exactly this backend
+
+
+@pytest.mark.real_substrate
+def test_bind_refuses_a_session_not_at_read_committed(store) -> None:
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+
+    sep = "&" if "?" in store.dsn else "?"
+    repeatable = f"{store.dsn}{sep}options=-c%20default_transaction_isolation%3Drepeatable%5C%20read"
+    with pytest.raises(PostgresBindingError, match="READ COMMITTED"):
+        PostgresArtifactRegistry(_config(repeatable))
+
+
+@pytest.mark.real_substrate
+def test_bind_refuses_a_schema_of_another_version(store) -> None:
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+
+    with store.owner() as conn:
+        conn.execute(f"CREATE OR REPLACE FUNCTION {_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT 99'")
+    with pytest.raises(PostgresBindingError, match="schema version"):
+        store.registry()
+
+
+@pytest.mark.real_substrate
+def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+
+    reg = store.registry()
+    first = reg.coordinator_epoch
+    assert UUID(first).hex == first
+    with store.owner() as conn:
+        conn.execute("SELECT pg_terminate_backend(%s)", (_backend_pid(reg),))
+        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
+        conn.execute(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+    with pytest.raises(CasRetryable):
+        reg.get_state_map(uuid4())
+    with pytest.raises(PostgresBindingError, match="incarnation"):
+        reg.get_state_map(uuid4())
+    assert reg.coordinator_epoch == first
+
+
+@pytest.mark.real_substrate
+def test_reads_return_the_rows_keyed_by_uuid(store) -> None:
+    artifact, holder, reader = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=3, owner_generation=2)
+        _seed_state(cur, artifact, holder, {
+            "state": "EXCLUSIVE", "read_generation": 2, "granted_at_tick": 7, "last_observed_version": 3,
+        })
+        _seed_state(cur, artifact, reader, {
+            "state": "INVALID", "transient_state": "ISG", "transient_tick": 9,
+            "last_reclaim_trigger": "reclaim_heartbeat", "last_reclaim_tick": 5,
+        })
+    reg = store.registry()
+
+    assert reg.get_state_map(artifact) == {holder: MESIState.EXCLUSIVE, reader: MESIState.INVALID}
+    assert reg.get_state_map(str(artifact)) == reg.get_state_map(artifact)
+    assert reg.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
+    assert reg.get_agent_state(artifact, uuid4()) is None
+    assert reg.get_agent_transient(artifact, reader) is TransientState.ISG
+    assert reg.get_agent_transient(artifact, holder) is None
+    assert reg.get_transient_map(artifact) == {reader: TransientState.ISG}
+    assert reg.get_transient_tick(artifact, reader) == 9
+    assert reg.get_read_generation(artifact, holder) == 2
+    assert reg.get_read_generation(artifact, reader) is None
+    assert reg.get_owner_generation(artifact) == 2
+    assert reg.granted_at_tick(holder, artifact) == 7
+    assert reg.last_observed_version_for(artifact, holder) == 3
+    assert reg.get_last_reclamation(reader, artifact) == ("reclaim_heartbeat", 5)
+    assert reg.get_last_reclamation(holder, artifact) is None
+
+    got = reg.get_artifact(artifact)
+    assert (got.id, got.name, got.version, got.content_hash, got.size_tokens) == (
+        artifact, f"{artifact.hex}.md", 3, "h0", None,
+    )
+    assert reg.get_artifact_and_generation(artifact) == (got, 2)
+    assert reg.get_artifact(uuid4()) is None
+    assert reg.get_artifact_and_generation(uuid4()) is None
+    with pytest.raises(KeyError):
+        reg.get_owner_generation(uuid4())
+    assert reg.retention_meta() == (False, None)
+
+
+@pytest.mark.real_substrate
+def test_reads_stay_inside_the_tenant(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, tenant=_OTHER_TENANT)
+        _seed_state(cur, artifact, agent, {"state": "MODIFIED", "read_generation": 0}, tenant=_OTHER_TENANT)
+    reg = store.registry()
+    assert reg.get_artifact(artifact) is None
+    assert reg.get_state_map(artifact) == {}
+    assert reg.get_agent_state(artifact, agent) is None
+    with pytest.raises(KeyError):
+        reg.get_owner_generation(artifact)
+
+
+@pytest.mark.real_substrate
+def test_abort_guard_bounds_its_wait_and_honours_the_abort(store) -> None:
+    reg = store.registry()
+    held, release = threading.Event(), threading.Event()
+
+    def _hold() -> None:
+        with reg.abort_guard():
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=_hold)
+    holder.start()
+    assert held.wait(5)
+    try:
+        with pytest.raises(RegistryLockTimeout):
+            with reg.abort_guard(deadline=time.monotonic() + 0.05):
+                pytest.fail("the guard ran its body without the lock")
+    finally:
+        release.set()
+        holder.join(5)
+    aborted = threading.Event()
+    aborted.set()
+    with pytest.raises(WatchdogAbandoned):
+        with reg.abort_guard(aborted):
+            pytest.fail("the guard ran its body after the abort was set")
+    with reg.abort_guard():
+        assert reg.get_state_map(uuid4()) == {}
+
+
+@pytest.mark.real_substrate
+def test_a_connect_failure_is_retryable(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(store.dsn) as conn:
+        host, port = conn.info.host, conn.info.port
+    with pytest.raises(CasRetryable) as raised:
+        PostgresArtifactRegistry(_config(f"postgresql://postgres@{host}:1/postgres", connect_timeout_s=2))
+    assert raised.value.cause == "connect"
+    assert str(port) not in str(raised.value)
+
+
+@pytest.mark.real_substrate
+def test_a_lost_connection_during_a_read_is_retryable_then_reconnects(store) -> None:
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    pid = _backend_pid(reg)
+    with store.owner() as conn:
+        conn.execute("SELECT pg_terminate_backend(%s)", (pid,))
+    with pytest.raises(CasRetryable):
+        reg.get_artifact(artifact)
+    assert reg.get_artifact(artifact).version == 1
+    assert _backend_pid(reg) != pid
+
+
+@pytest.mark.real_substrate
+def test_classifier_maps_real_driver_errors(store) -> None:
+    """Errors raised by a real server reach their typed outcome, and none
+    carries the driver's message, the DSN, or a chained driver error."""
+    import traceback  # noqa: PLC0415
+
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    cases = {
+        "40001": CasRetryable, "40P01": CasRetryable, "57014": CasRetryable, "55P03": CasRetryable,
+        provisioning.MISSING_ARTIFACT_SQLSTATE: KeyError, "P0002": KeyError,
+        provisioning.NULL_COMPARAND_SQLSTATE: ValueError,
+        "22012": pg_registry.PostgresBindingError, "42883": pg_registry.PostgresBindingError,
+        # A server-side failure on a live connection: answered, so known.
+        "53100": pg_registry.PostgresBindingError,
+    }
+    marker = "driver-text-must-not-leak"
+    with store.owner() as conn:
+        for code, expected in cases.items():
+            for kind in (pg_registry._Kind.READ, pg_registry._Kind.MUTATE):
+                with pytest.raises(psycopg.Error) as raised:
+                    conn.execute(f"DO $$BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '{code}'; END$$")
+                call = pg_registry._Call(kind, "artifact-x", "SELECT 1", ())
+                typed = pg_registry._classify(raised.value, call, False)
+                assert isinstance(typed, expected), (code, kind, typed)
+                assert marker not in str(typed)
+    lost = psycopg.OperationalError("server closed the connection unexpectedly")
+    shutdown = psycopg.errors.AdminShutdown("terminating connection due to administrator command")
+    for exc in (lost, shutdown):
+        for kind, expected in ((pg_registry._Kind.READ, CasRetryable), (pg_registry._Kind.MUTATE, CasIndeterminate)):
+            typed = pg_registry._classify(exc, pg_registry._Call(kind, "artifact-x", "SELECT 1", ()), True)
+            assert isinstance(typed, expected), (exc, kind)
+            assert "closed" not in str(typed) and "administrator" not in str(typed)
+
+    reg = store.registry()
+    reg._conn.close()  # noqa: SLF001 - a closed handle reconnects before it sends
+    try:
+        reg._run(pg_registry._Call(pg_registry._Kind.READ, "x", "SELECT 1/0", ()))  # noqa: SLF001
+    except pg_registry.PostgresBindingError as exc:
+        formatted = "".join(traceback.format_exception(exc))
+        assert "division by zero" not in formatted
+        assert "s3cret" not in formatted and store.dsn not in formatted
+        assert exc.__cause__ is None and exc.__suppress_context__
+    else:
+        pytest.fail("a server error was not raised")

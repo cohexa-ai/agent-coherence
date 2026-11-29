@@ -47,12 +47,14 @@ from typing import NamedTuple
 EXIT_PASS = 0
 EXIT_FAIL = 1
 EXIT_CANNOT_TELL = 2
-# Enough to start debugging; a report from the wrong run can name many tests.
-MAX_NAMED = 20
+# Above the must-pass table, so a run without a database names every gated
+# test, yet bounded: a report from the wrong run can name many more.
+MAX_NAMED = 100
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
 _PROV = "tests.coordinator.test_postgres_provisioning"
+_REG = "tests.coordinator.test_postgres_registry"
 MUST_PASS = frozenset(
     {
         (_ROW, "test_it_concurrent_lost_update_one_winner_then_converge"),
@@ -68,6 +70,15 @@ MUST_PASS = frozenset(
         (_PROV, "test_schema_forbids_two_me_holders"),
         (_PROV, "test_sentinel_rows_present_after_provision"),
         (_PROV, "test_names_and_transients_are_constrained"),
+        (_REG, "test_bind_refuses_a_session_not_at_read_committed"),
+        (_REG, "test_bind_refuses_a_schema_of_another_version"),
+        (_REG, "test_reconnect_refuses_a_different_store_incarnation"),
+        (_REG, "test_reads_return_the_rows_keyed_by_uuid"),
+        (_REG, "test_reads_stay_inside_the_tenant"),
+        (_REG, "test_abort_guard_bounds_its_wait_and_honours_the_abort"),
+        (_REG, "test_a_connect_failure_is_retryable"),
+        (_REG, "test_a_lost_connection_during_a_read_is_retryable_then_reconnects"),
+        (_REG, "test_classifier_maps_real_driver_errors"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

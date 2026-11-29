@@ -1,0 +1,481 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""A registry on a shared Postgres store, for coordinators on several hosts.
+
+:class:`PostgresArtifactRegistry` hosts the coordinator's atomic members on the
+schema :func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql`
+renders. Every change is one call to one of that schema's ``SECURITY DEFINER``
+functions, sent as its own autocommit statement. Each function takes the
+anchor row of every artifact it changes before it reads that artifact, and
+re-checks everything it decides on under that lock, so writers in different
+processes or hosts are arbitrated by the store, not by a lock in any one
+process. Reads are single tenant-scoped statements.
+
+Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
+paths need are hosted (:data:`HOSTED_MEMBERS`), and every other member raises
+``NotImplementedError`` naming itself. Nothing in the library selects this
+registry yet, and it is not a supported backend.
+
+The read-generation fence, stated exactly: An ABSENT read-generation is
+ADMITTED (version-CAS arbitrates it -- a plain OCC writer that never
+established a fence claim). A PRESENT read-generation equal to the owner
+generation WINS. Only a PRESENT and superseded read-generation is REJECTED. A
+reclaim-zombie is never absent, so admit-on-absent removes no coverage.
+
+Across hosts, each call is atomic, not each sequence of calls. The
+coordinator's own multi-call paths (write, fetch, invalidate, release, and
+the not-held refusal's generation pair) were atomic only because one process
+held its registry lock across them. ``abort_guard`` still takes this
+registry's in-process lock, with its deadline and abort semantics, but a
+writer on another host does not wait for it. The store keeps the single
+writer and refuses a stale persist; what remains is reported, not silently
+lost:
+
+- A persist can land and a later call in the same commit (the peer
+  invalidation, or the committer's promotion) then fail on a timeout or a
+  lost connection; the version has moved and the error describes only the
+  call that raised it.
+- Two writers on two hosts can both pass a write's holder check; the second
+  revokes the first's fresh grant, and the first writer's later persist or
+  commit is refused.
+- A grant refused with ``OtherHolder`` leaves the path's earlier writes
+  (transients, peers moved to INVALID) for the transient sweep to clear.
+- A sweep re-reads and then reclaims in separate calls, so a grant renewed in
+  between can be reclaimed; the fence then refuses the victim's next commit.
+
+Errors. The store's answer, never its message, decides what a failed call
+raises. A connection lost after a call was sent raises
+:class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state
+and :class:`~ccs.core.exceptions.CasRetryable` for a read, and the next call
+reconnects. A server that answered with an error on a live connection rolled
+the statement back, so the outcome is known: a serialization failure, a
+deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
+landed), as does a connection that could not be opened; a missing artifact
+raises ``KeyError``; a missing comparand raises ``ValueError``; any other
+error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
+raised error carries the driver's message or chains the driver's exception.
+
+Binding. The constructor refuses, before connecting, an unsafe schema name
+and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
+then refuses, at bind and on every reconnect, a session that is not at READ
+COMMITTED, a schema whose ``schema_version()`` is not the one this module was
+written for, and, after the first bind, a store whose incarnation id has
+changed. The session's ``lock_timeout`` and ``statement_timeout`` are set at
+bind. Keys are ``UUID.hex``, as the SQLite registry stores them, and states
+are stored by name.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Any, Optional
+from uuid import UUID
+
+from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.postgres import provisioning as _prov
+from ccs.coordinator.registry_protocol import (
+    ReclamationSlot,
+    RetentionPolicy,
+    acquire_by_deadline,
+    note_guard_won,
+)
+from ccs.core.exceptions import CasIndeterminate, CasRetryable, WatchdogAbandoned
+from ccs.core.states import MESIState, TransientState
+from ccs.core.types import Artifact
+
+if TYPE_CHECKING:
+    from threading import Event
+
+__all__ = ["HOSTED_MEMBERS", "PostgresArtifactRegistry", "PostgresBindingError", "PostgresRegistryConfig"]
+
+logger = logging.getLogger(__name__)
+
+_BIGINT_MIN = -(2**63)
+_BIGINT_MAX = 2**63 - 1
+
+# The SQLSTATEs that prove the server rolled the statement back: a
+# serialization failure, a deadlock, a statement timeout, a lock timeout.
+_RETRYABLE_SQLSTATES = frozenset({"40001", "40P01", "57014", "55P03"})
+_MISSING_SQLSTATES = frozenset({_prov.MISSING_ARTIFACT_SQLSTATE, "P0002"})
+
+# Every statement the module sends. Each one names the binding's tenant; the
+# bind check alone reads the reserved sentinel tenant.
+_SQL_BIND_CHECK = (
+    "SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false), "
+    "current_setting('transaction_isolation'), {sch}.schema_version(), "
+    "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s)"
+)
+_SQL_ARTIFACT = (
+    "SELECT name, version, content_hash, size_tokens, owner_generation "
+    "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
+)
+_SQL_AGENT_ROW = (
+    "SELECT state, transient_state, transient_tick, read_generation, granted_at_tick, "
+    "last_reclaim_trigger, last_reclaim_tick, last_observed_version "
+    "FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s AND agent = %s"
+)
+_SQL_AGENT_ROWS = (
+    "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
+)
+
+
+class PostgresBindingError(RuntimeError):
+    """The store refused to bind, or refused a call for a reason that is not
+    an arbitration outcome: a session not at READ COMMITTED, a schema of
+    another version, a store whose incarnation changed, or a server error the
+    binding has no typed outcome for. ``sqlstate`` names the server's code
+    when there was one; the driver's message is never included."""
+
+    def __init__(self, message: str, sqlstate: str | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+@dataclass(frozen=True)
+class PostgresRegistryConfig:
+    """Where the registry's store is and how long a call may wait. The DSN is
+    left out of the repr, since it can carry a password."""
+
+    dsn: str = field(repr=False)
+    schema: str
+    tenant: str
+    lock_timeout_ms: int = 1500
+    statement_timeout_ms: int = 3500
+    connect_timeout_s: int = 5
+
+    def __post_init__(self) -> None:
+        _prov._validate_schema(self.schema)  # noqa: SLF001 - one validator for the schema name
+        _require_tenant(self.tenant)
+        for name in ("lock_timeout_ms", "statement_timeout_ms", "connect_timeout_s"):
+            if _require_int(name, getattr(self, name)) <= 0:
+                raise ValueError(f"{name} must be positive")
+
+
+class _Kind(Enum):
+    """Whether a call only reads, which decides what a lost answer means."""
+
+    READ = "read"
+    MUTATE = "mutate"
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One statement: what it is about (for the error), and how to send it."""
+
+    kind: _Kind
+    about: object
+    sql: str
+    params: tuple[object, ...]
+
+
+def _require_int(name: str, value: object) -> int:
+    """An int in bigint range; a bool, a None or a float is refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or not _BIGINT_MIN <= value <= _BIGINT_MAX:
+        raise ValueError(f"{name} must be an int in bigint range, not {value!r}")
+    return value
+
+
+def _require_tenant(tenant: object) -> str:
+    if not isinstance(tenant, str) or not tenant or "\x00" in tenant or tenant == _prov.SENTINEL_TENANT_ID:
+        raise ValueError(f"unusable tenant: {tenant!r}")
+    return tenant
+
+
+def _key(value: UUID | str) -> str:
+    """The stored key of an artifact or agent id: its 32-digit hex form,
+    whatever spelling the caller passed."""
+    return (value if isinstance(value, UUID) else UUID(str(value))).hex
+
+
+def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
+    """The typed outcome of a driver error, decided by whether the connection
+    survived it, its SQLSTATE and the call's kind, never by its message.
+
+    A server that answered with an error on a live connection rolled the
+    statement back, so that outcome is known. Only a connection lost after
+    the call was sent leaves a change's outcome unknown."""
+    state = getattr(exc, "sqlstate", None)
+    if lost:
+        cause = state or "connection_lost"
+        return CasRetryable(call.about, cause) if call.kind is _Kind.READ else CasIndeterminate(call.about, cause)
+    if state in _RETRYABLE_SQLSTATES:
+        return CasRetryable(call.about, state)
+    if state in _MISSING_SQLSTATES:
+        return KeyError(f"artifact {call.about} not in registry")
+    if state == _prov.NULL_COMPARAND_SQLSTATE:
+        return ValueError(f"missing comparand for artifact {call.about}")
+    return PostgresBindingError(f"the store refused the call (sqlstate {state})", state)
+
+
+class PostgresArtifactRegistry:
+    """The coordinator's registry on a shared Postgres store. See the module
+    docstring for what it hosts, what it refuses at bind, and what a failed
+    call raises."""
+
+    complete = False
+
+    def __init__(self, config: PostgresRegistryConfig) -> None:
+        try:
+            import psycopg  # noqa: PLC0415 - deferred so the module imports without the extra
+        except ImportError as exc:
+            raise ImportError(
+                "the Postgres registry needs the coherent-row extra: pip install 'agent-coherence[coherent-row]'"
+            ) from exc
+        self._pg: Any = psycopg
+        self._config = config
+        self._lock = threading.RLock()
+        self._incarnation: str | None = None
+        self._conn: Any = None
+        with self._lock:
+            self._conn = self._connect()
+
+    # -- connection -------------------------------------------------------------
+
+    def _sql(self, template: str) -> str:
+        return template.format(sch=self._config.schema)
+
+    def _connect(self) -> Any:
+        """A new autocommit connection that passed the bind checks."""
+        cfg = self._config
+        try:
+            conn = self._pg.connect(
+                cfg.dsn, autocommit=True, connect_timeout=cfg.connect_timeout_s, keepalives=1, keepalives_idle=30
+            )
+        except self._pg.Error:
+            raise CasRetryable(None, "connect") from None
+        try:
+            self._check_session(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _check_session(self, conn: Any) -> None:
+        """Set the timeouts and refuse a session or schema this registry was
+        not written for, in one statement."""
+        cfg = self._config
+        params = (
+            f"{cfg.lock_timeout_ms}ms",
+            f"{cfg.statement_timeout_ms}ms",
+            _prov.SENTINEL_TENANT_ID,
+            _prov.STORE_INCARNATION_ARTIFACT_ID,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(self._sql(_SQL_BIND_CHECK), params)
+                _, _, isolation, version, token = cur.fetchone()
+        except self._pg.Error as exc:
+            raise PostgresBindingError(
+                f"the store failed the bind check (sqlstate {exc.sqlstate})", exc.sqlstate
+            ) from None
+        self._accept_session(isolation, version, token)
+
+    def _accept_session(self, isolation: str, version: int, token: str | None) -> None:
+        if isolation != "read committed":
+            raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
+        if version != _prov.SCHEMA_VERSION:
+            raise PostgresBindingError(f"schema version {version}, this registry needs {_prov.SCHEMA_VERSION}")
+        if token is None:
+            raise PostgresBindingError("the store has no incarnation id")
+        incarnation = UUID(token).hex
+        if self._incarnation is not None and incarnation != self._incarnation:
+            raise PostgresBindingError("the store's incarnation changed since this registry bound to it")
+        self._incarnation = incarnation
+
+    def _live_connection(self) -> Any:
+        if self._conn is None or self._conn.closed:
+            self._conn = self._connect()
+        return self._conn
+
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except self._pg.Error:
+                logger.debug("closing a lost Postgres connection failed", exc_info=True)
+
+    def _run(self, call: _Call) -> list[tuple[Any, ...]]:
+        """Send one statement on this registry's connection and return its
+        rows, raising the typed outcome of any failure."""
+        with self._lock:
+            conn = self._live_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(call.sql, call.params)
+                    return cur.fetchall() if cur.description else []
+            except self._pg.Error as exc:
+                # The driver marks a connection it lost as closed, and the
+                # next call reconnects through _live_connection.
+                lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
+                raise _classify(exc, call, lost) from None
+
+    def _read(self, template: str, *params: object) -> list[tuple[Any, ...]]:
+        about = params[0] if params else None
+        return self._run(_Call(_Kind.READ, about, self._sql(template), (self._config.tenant, *params)))
+
+    def close(self) -> None:
+        """Close the connection. A later call reconnects."""
+        with self._lock:
+            self._drop_connection()
+
+    # -- guard ------------------------------------------------------------------
+
+    @contextmanager
+    def abort_guard(self, abort: "Event | None" = None, *, deadline: float | None = None) -> Iterator[None]:
+        """Hold this registry's lock across the caller's sequence, as the
+        shipped registries do: bounded by ``deadline``, and refusing with
+        ``WatchdogAbandoned`` when ``abort`` is set once the lock is won. The
+        lock serializes this process's calls only; see the module docstring."""
+        acquire_by_deadline(self._lock, deadline)
+        try:
+            if abort is not None and abort.is_set():
+                raise WatchdogAbandoned(
+                    "handler watchdog timed out while this mutation was blocked "
+                    "on the registry lock; aborting before it lands."
+                )
+            note_guard_won(abort)
+            yield
+        finally:
+            self._lock.release()
+
+    # -- reads ------------------------------------------------------------------
+
+    @property
+    def coordinator_epoch(self) -> str:
+        """The store's incarnation id, read at bind: the same for every
+        registry bound to the same store, different after a re-provision."""
+        return self._incarnation or ""
+
+    def retention_meta(self) -> tuple[bool, RetentionPolicy | None]:
+        """Hash-only: the store keeps no artifact bodies, so no retention."""
+        return (False, None)
+
+    def _artifact_row(self, artifact_id: UUID) -> Optional[tuple[Any, ...]]:
+        rows = self._read(_SQL_ARTIFACT, _key(artifact_id))
+        return rows[0] if rows else None
+
+    def _agent_row(self, artifact_id: UUID, agent_id: UUID) -> Optional[tuple[Any, ...]]:
+        rows = self._read(_SQL_AGENT_ROW, _key(artifact_id), _key(agent_id))
+        return rows[0] if rows else None
+
+    def get_artifact(self, artifact_id: UUID) -> Optional[Artifact]:
+        """The artifact's metadata, or None when this tenant has no such artifact."""
+        found = self.get_artifact_and_generation(artifact_id)
+        return found[0] if found else None
+
+    def get_artifact_and_generation(self, artifact_id: UUID) -> Optional[tuple[Artifact, int]]:
+        """The artifact and its owner generation from one row read, or None."""
+        row = self._artifact_row(artifact_id)
+        if row is None:
+            return None
+        name, version, content_hash, size_tokens, owner_generation = row
+        artifact = Artifact(
+            id=UUID(_key(artifact_id)),
+            name=name,
+            version=version,
+            content_hash=content_hash or None,
+            size_tokens=size_tokens,
+        )
+        return artifact, owner_generation
+
+    def get_owner_generation(self, artifact_id: UUID) -> int:
+        """The artifact's owner generation; KeyError when it does not exist."""
+        row = self._artifact_row(artifact_id)
+        if row is None:
+            raise KeyError(f"artifact {artifact_id} not in registry")
+        return row[4]
+
+    def get_state_map(self, artifact_id: UUID) -> dict[UUID, MESIState]:
+        """Every agent's stable state on the artifact, INVALID rows included."""
+        rows = self._read(_SQL_AGENT_ROWS, _key(artifact_id))
+        return {UUID(hex=agent): MESIState[state] for agent, state, _ in rows}
+
+    def get_transient_map(self, artifact_id: UUID) -> dict[UUID, TransientState]:
+        """Every agent's transient state on the artifact, where one is set."""
+        rows = self._read(_SQL_AGENT_ROWS, _key(artifact_id))
+        return {UUID(hex=agent): TransientState[transient] for agent, _, transient in rows if transient}
+
+    def get_agent_state(self, artifact_id: UUID, agent_id: UUID) -> MESIState | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return MESIState[row[0]] if row else None
+
+    def get_agent_transient(self, artifact_id: UUID, agent_id: UUID) -> TransientState | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return TransientState[row[1]] if row and row[1] else None
+
+    def get_transient_tick(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row[2] if row else None
+
+    def get_read_generation(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        """The generation the agent captured at its last claim, or None when it
+        never established one."""
+        row = self._agent_row(artifact_id, agent_id)
+        return row[3] if row else None
+
+    def granted_at_tick(self, agent_id: UUID, artifact_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row[4] if row else None
+
+    def get_last_reclamation(self, agent_id: UUID, artifact_id: UUID) -> ReclamationSlot | None:
+        row = self._agent_row(artifact_id, agent_id)
+        if row is None or row[5] is None:
+            return None
+        return (row[5], row[6])
+
+    def last_observed_version_for(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row[7] if row else None
+
+
+#: The ``RegistryBase`` members this registry hosts. Every other base member
+#: raises ``NotImplementedError`` naming itself.
+HOSTED_MEMBERS = frozenset(
+    {
+        "abort_guard",
+        "coordinator_epoch",
+        "get_agent_state",
+        "get_agent_transient",
+        "get_artifact",
+        "get_artifact_and_generation",
+        "get_last_reclamation",
+        "get_owner_generation",
+        "get_read_generation",
+        "get_state_map",
+        "get_transient_map",
+        "get_transient_tick",
+        "granted_at_tick",
+        "last_observed_version_for",
+        "retention_meta",
+    }
+)
+
+
+def _unhosted(name: str) -> Any:
+    def member(self: PostgresArtifactRegistry, *args: object, **kwargs: object) -> Any:
+        raise NotImplementedError(f"{name} is not hosted by the Postgres registry yet")
+
+    member.__name__ = member.__qualname__ = name
+    member.__doc__ = "Not hosted yet: raises NotImplementedError."
+    return member
+
+
+def _stub_unhosted_members() -> None:
+    """Define every base member this registry does not host, so the class is a
+    structural ``RegistryBase`` whose gaps fail loudly at call time."""
+    base = {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
+    missing = [name for name in HOSTED_MEMBERS if name not in vars(PostgresArtifactRegistry)]
+    if missing:
+        raise TypeError(f"hosted members not defined: {sorted(missing)}")
+    for name in sorted(base - HOSTED_MEMBERS):
+        setattr(PostgresArtifactRegistry, name, _unhosted(name))
+
+
+_stub_unhosted_members()

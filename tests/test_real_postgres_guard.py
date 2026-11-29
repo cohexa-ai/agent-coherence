@@ -36,6 +36,7 @@ _TOOL_PATH = _REPO_ROOT / "tools" / "real_postgres_guard.py"
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
 _PROV = "tests.coordinator.test_postgres_provisioning"
+_REG = "tests.coordinator.test_postgres_registry"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
 MUST_PASS = frozenset(
@@ -53,6 +54,15 @@ MUST_PASS = frozenset(
         (_PROV, "test_schema_forbids_two_me_holders"),
         (_PROV, "test_sentinel_rows_present_after_provision"),
         (_PROV, "test_names_and_transients_are_constrained"),
+        (_REG, "test_bind_refuses_a_session_not_at_read_committed"),
+        (_REG, "test_bind_refuses_a_schema_of_another_version"),
+        (_REG, "test_reconnect_refuses_a_different_store_incarnation"),
+        (_REG, "test_reads_return_the_rows_keyed_by_uuid"),
+        (_REG, "test_reads_stay_inside_the_tenant"),
+        (_REG, "test_abort_guard_bounds_its_wait_and_honours_the_abort"),
+        (_REG, "test_a_connect_failure_is_retryable"),
+        (_REG, "test_a_lost_connection_during_a_read_is_retryable_then_reconnects"),
+        (_REG, "test_classifier_maps_real_driver_errors"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -70,6 +80,7 @@ JOB_FILES = (
     "tests/adapters/test_coherent_row.py",
     "tests/conformance/test_tier_honesty.py",
     "tests/coordinator/test_postgres_provisioning.py",
+    "tests/coordinator/test_postgres_registry.py",
 )
 
 PASSED = ""
