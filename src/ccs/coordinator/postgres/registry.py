@@ -13,8 +13,9 @@ processes or hosts are arbitrated by the store, not by a lock in any one
 process. Reads are single tenant-scoped statements.
 
 Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
-paths need are hosted (:data:`HOSTED_MEMBERS`), and every other member raises
-``NotImplementedError`` naming itself. Nothing in the library selects this
+paths need, the session, checkpoint and transfer-record members, and the reads
+they depend on are hosted (:data:`HOSTED_MEMBERS`), and every other member
+raises ``NotImplementedError`` naming itself. Nothing in the library selects this
 registry yet, and it is not a supported backend.
 
 The read-generation fence, stated exactly: An ABSENT read-generation is
@@ -64,6 +65,12 @@ the bind check; a missing artifact raises ``KeyError``; a missing comparand or
 an artifact named twice in a batch raises ``ValueError``; any other
 error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
 raised error carries the driver's message or chains the driver's exception.
+
+Transfers. ``transfer_grants`` decides every path with the decision the
+shipped registries share, from one read of the paths, and sends the result to
+one function that takes each path's anchor and writes only if the paths are
+as decided; paths that moved in between are decided again, a few times at
+most. The holder's move goes through the grant transition.
 
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
