@@ -921,6 +921,7 @@ REAL_PG_FILES = frozenset(
         "tests/conformance/test_tier_honesty.py",
         "tests/coordinator/test_postgres_provisioning.py",
         "tests/coordinator/test_postgres_registry.py",
+        "tests/coordinator/test_registry_parity.py",
     }
 )
 REAL_PG_PYTEST_ARGS = (
