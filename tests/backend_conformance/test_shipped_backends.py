@@ -157,6 +157,10 @@ def test_peer_cannot_land_between_basis_compare_and_commit(factory: RegistryFact
     kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
 
 
+def test_capture_never_mixes_a_batch(factory: RegistryFactory) -> None:
+    kit.assert_capture_never_mixes_a_batch(factory)
+
+
 # ---------------------------------------------------------------------------
 # R18 — declared liveness source matches the Unit-4 contract + observed behavior.
 # ---------------------------------------------------------------------------

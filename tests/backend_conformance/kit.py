@@ -47,6 +47,12 @@ deciding passes every sequential check. Each race fails a starved run, one that 
 decision states to prove anything, with its own message, never as a snapshot
 violation.
 
+A third race, :func:`assert_capture_never_mixes_a_batch`, checks the session
+capture the same way: a writer moves two artifacts together with
+``commit_all`` while the capturer pins both, and every cut must show them at
+one version. A binding that builds the cut from one read per artifact passes
+every sequential session check and fails here.
+
 :func:`assert_forget_agent_forgets_only_an_ended_identity` certifies the
 member that removes an ended identity's records (#525), driven through
 :class:`CoordinatorService` so the rows it removes are the ones a
@@ -121,6 +127,7 @@ from ccs.core.types import (
     ConflictDetail,
     FetchRequest,
     MultiCommitConflict,
+    MultiCommitResult,
     SessionReadRejection,
     SnapshotSession,
     VersionedContent,
@@ -1303,9 +1310,12 @@ COMMIT_RACE_COMMITTER_THREAD = "commit-race-committer"
 COMMIT_RACE_MUTATOR_THREAD = "commit-race-mutator"
 FENCE_RACE_ZOMBIE_THREAD = "fence-race-zombie"
 FENCE_RACE_MUTATOR_THREAD = "fence-race-mutator"
+CUT_RACE_CAPTURER_THREAD = "cut-race-capturer"
+CUT_RACE_MUTATOR_THREAD = "cut-race-mutator"
 
 _COMMIT_RACE_ATTEMPTS = 400
 _FENCE_RACE_ATTEMPTS = 1000
+_CUT_RACE_ATTEMPTS = 400
 _MUTATOR_ROUND_CAP = 100_000
 
 # Below this many distinct decision snapshots the mutator barely ran while the
@@ -1324,7 +1334,15 @@ _MIN_RACE_SECONDS = 3.0
 _VIOLATIONS_KEPT = 5
 
 SNAPSHOT_VIOLATION = "NOT read from its decision snapshot"
+CUT_VIOLATION = "MIXED two batches"
 STARVED_RACE = "was STARVED"
+
+# How the two refusal-pair races name their evidence when they fail.
+_PAIR_VIOLATION = f"a refusal carried a generation pair {SNAPSHOT_VIOLATION}"
+_PAIR_REMEDY = (
+    "A backend must read captured_generation and owner_generation in "
+    "the same step that decides the refusal, never in a second read after it"
+)
 
 
 @dataclass
@@ -1342,13 +1360,18 @@ class _RaceTally:
 
 
 class _Race(Protocol):
-    """One refusal-pair race: an actor that refuses, a mutator that moves the
-    state the refusals are decided on, and what the actor saw."""
+    """One race: an actor that refuses or reads, a mutator that moves the
+    state it acts on, and what the actor saw. ``violation`` and ``remedy``
+    say what one violation is and what a backend must do instead; ``observed``
+    names what the starvation floor counts."""
 
     name: str
     attempts: int
     thread_names: tuple[str, str]
     tally: _RaceTally
+    violation: str
+    remedy: str
+    observed: str
 
     def attempt(self, index: int) -> None:
         ...
@@ -1424,19 +1447,14 @@ def _assert_race_outcome(race: _Race) -> None:
     run covered. Only a clean run is judged on coverage."""
     tally = race.tally
     if tally.violations:
-        raise AssertionError(
-            f"{race.name}: a refusal carried a generation pair {SNAPSHOT_VIOLATION}; "
-            + "; ".join(tally.violations)
-            + ". A backend must read captured_generation and owner_generation in "
-            "the same step that decides the refusal, never in a second read after it"
-        )
+        raise AssertionError(f"{race.name}: {race.violation}; " + "; ".join(tally.violations) + f". {race.remedy}")
     if len(tally.snapshots) < MIN_DISTINCT_SNAPSHOTS:
         raise AssertionError(
             f"{race.name} {STARVED_RACE}: in {tally.attempts} attempts over {tally.seconds:.1f} s "
-            f"its refusals landed on only {len(tally.snapshots)} distinct "
-            f"decision snapshots (floor {MIN_DISTINCT_SNAPSHOTS}). The mutator "
-            "barely ran while the actor did, so this run proved nothing about the pair's "
-            "snapshot either way; it is not a snapshot violation. Rerun it on a less loaded runner"
+            f"{race.observed} only {len(tally.snapshots)} distinct "
+            f"states (floor {MIN_DISTINCT_SNAPSHOTS}). The mutator "
+            "barely ran while the actor did, so this run proved nothing either way; "
+            "it is not a violation. Rerun it on a less loaded runner"
         )
 
 
@@ -1467,6 +1485,7 @@ class _CommitRace:
     name = "commit race"
     attempts = _COMMIT_RACE_ATTEMPTS
     thread_names = (COMMIT_RACE_COMMITTER_THREAD, COMMIT_RACE_MUTATOR_THREAD)
+    violation, remedy, observed = _PAIR_VIOLATION, _PAIR_REMEDY, "its refusals landed on"
 
     def __init__(self, reg: object) -> None:
         self.reg = reg
@@ -1621,6 +1640,7 @@ class _FenceRace:
     name = "fence race"
     attempts = _FENCE_RACE_ATTEMPTS
     thread_names = (FENCE_RACE_ZOMBIE_THREAD, FENCE_RACE_MUTATOR_THREAD)
+    violation, remedy, observed = _PAIR_VIOLATION, _PAIR_REMEDY, "its refusals landed on"
 
     def __init__(self, reg: object) -> None:
         self.reg = reg
@@ -1700,6 +1720,64 @@ def assert_fenced_persist_raise_pair_comes_from_the_decision_snapshot(factory: R
     handle, and the starved-run floor, as in
     :func:`assert_commit_refusal_pairs_come_from_the_decision_snapshot`."""
     _run_race(_FenceRace(factory()))
+
+
+class _CutRace:
+    """The cut race's two artifacts, the one writer that moves them together,
+    and what the capturer saw. See :func:`assert_capture_never_mixes_a_batch`."""
+
+    name = "cut race"
+    attempts = _CUT_RACE_ATTEMPTS
+    thread_names = (CUT_RACE_CAPTURER_THREAD, CUT_RACE_MUTATOR_THREAD)
+    violation = f"a captured cut {CUT_VIOLATION}"
+    remedy = "A backend must read every version one capture pins in a single step, never one artifact at a time"
+    observed = "its captures saw"
+
+    def __init__(self, reg: object) -> None:
+        self.reg = reg
+        self.artifacts = (uuid4(), uuid4())
+        for name, artifact_id in zip(("left.md", "right.md"), self.artifacts):
+            _register(reg, artifact_id, version=1, name=name)
+        self.writer, self.version = uuid4(), 1
+        self.tally = _RaceTally()
+
+    def advance(self, round_index: int) -> None:
+        """One batch moving both artifacts from one version to the next."""
+        writes = {
+            artifact_id: CommitAllEntry(expected_version=self.version, content_hash=_hash(f"batch-{round_index}"))
+            for artifact_id in self.artifacts
+        }
+        result = self.reg.commit_all(self.writer, writes, tick=round_index)  # type: ignore[attr-defined]
+        assert isinstance(result, MultiCommitResult), (
+            f"scenario precondition: the only writer's batch must land (round {round_index}), got {result!r}"
+        )
+        self.version += 1
+
+    def attempt(self, index: int) -> None:
+        """One capture of both artifacts, always under the same session token."""
+        cut = self.reg.capture_version_vector(self.artifacts, "cut-race-session")  # type: ignore[attr-defined]
+        assert isinstance(cut, dict), f"scenario precondition: both artifacts exist, got {cut!r}"
+        left, right = (cut[artifact_id] for artifact_id in self.artifacts)
+        self.tally.snapshots.add((left, right))
+        if left != right:
+            self.tally.violations.append(
+                f"capture_version_vector pinned one artifact at version {left} and the other at {right}"
+            )
+
+
+def assert_capture_never_mixes_a_batch(factory: RegistryFactory) -> None:
+    """Session capture under concurrency — the cut race (MUST-MATCH). A cut
+    pinned by ``capture_version_vector`` is one consistent state of the store:
+    it never shows one member of a ``commit_all`` batch from before the batch
+    and another from after it.
+
+    The only writer moves two artifacts together, from one version to the
+    next, round after round, yielding after each; meanwhile the capturer pins
+    both, so every cut must show them at one version. A capture that reads
+    one artifact, lets the batch land and then reads the other reports two
+    versions. One store handle, and the starved-run floor, as in
+    :func:`assert_commit_refusal_pairs_come_from_the_decision_snapshot`."""
+    _run_race(_CutRace(factory()))
 
 
 def assert_session_fail_closed_on_foreign_and_reaped(factory: RegistryFactory) -> None:
