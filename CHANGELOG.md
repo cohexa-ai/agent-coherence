@@ -173,6 +173,68 @@ Alpha — APIs may change before `v1.0`.
   the file again just before the call, compare that hash with the hash of the
   bytes it decided from, and not fire if they differ. The client keeps
   sending the hash of the bytes it decided from as `content_hash`.
+- **A plain write made while another session's compare-and-swap commit of
+  the file is still reaching disk is refused, not lost
+  ([#670](https://github.com/Cohexa-ai/agent-coherence/issues/670), part of
+  [#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)).** A
+  compare-and-swap commit (`write_cas`, `write_cas_at`, `atomic_publish`,
+  `commit_if_basis`, `swg_write_cas`, and a `WorkspaceVersioner` restore's
+  file leg through a `CoherentVolume` member) is recorded at the coordinator
+  before its bytes replace the file. A plain `write()` made in that gap by
+  another volume that held no live view of the file was overwritten when the
+  bytes landed, while both calls reported success.
+  - **The coordinator.** The Python coordinator marks each such win in memory
+    when its request names a file (`post-edit-cas`, `/basis/commit`,
+    `/session/commit_all`), and refuses a `pre-edit` that sends
+    `"on_commit_landing": "refuse"` on a strict path while the mark is in
+    force, with HTTP 200 `{"ok": false, "reason": "commit_landing",
+    "committed_version": N, "expires_in_sec": E}`, plus the `handoff` key when
+    the path has a transfer record. A refusal changes nothing. The mark lifts
+    at the first of: the commit's bytes replace the file, a later commit moves
+    the version, or 60 seconds pass (`COMMIT_LANDING_TTL_SEC` in
+    `ccs.core.commit_landing`); past that a plain write heals a commit that
+    never reached disk. The committing session's own writes are never
+    refused. Only the exact string `"refuse"` opts in: any other value, or
+    none, is answered as before. Every `/status` view adds
+    `pre_edit_commit_landing: true` and the counters
+    `pre_edit_commit_landing_refusals_total` and
+    `commit_landing_expired_admits_total`. Nothing in `state.db` or the
+    registry changes.
+  - **`CoherentVolume`.** `write()` sends the key with every write and, where
+    it used to succeed, raises the new `CommitLanding`
+    (`ccs.core.exceptions`), a `StaleView` subclass carrying `path`,
+    `committed_version` and `expires_in_sec`, in both `on_error` modes,
+    writing nothing and taking no grant. An `except StaleView` handler catches
+    it; recover by waiting about a second, then `read_with_version()` and
+    `write_cas_at()` at the version that read returns. `guards_commit_landing`
+    reports `True`, `False` (the Node coordinator, an older Python
+    coordinator, or a `remote_endpoint` volume) or `None` (cannot tell), read
+    at attach; an attach never fails for it. A compare-and-swap's
+    `CommitUnconfirmed` messages now give the committer's own recovery: bytes
+    a re-read returns other than its own or exactly the ones the change was
+    based on are someone else's commit to merge into; when a re-read is
+    refused, or returns exactly those bytes, and `guards_commit_landing` is
+    `True`, write the bytes with a plain `write()` from the same volume, and
+    follow the `CommitLanding` it raises if another session's commit is
+    landing; otherwise wait up to about a minute before writing.
+    The split-pair read refusal and the effect gate's split-pair hold now say
+    to retry for up to about a minute, where they said a few seconds, and the
+    read refusal says that a plain `write()` is refused with `CommitLanding`
+    until the commit lands or the minute passes. A script that matches those
+    texts byte for byte must accept the new wording.
+  - **MCP server.** `swg_write` answers the refusal as
+    `reason: commit_landing`, `recover: read_then_merge`, `retryable: false`,
+    with a `next_step`, where it used to succeed. `swg_write_cas`'s
+    `commit_unconfirmed` answer gains a `next_step` with the committer's own
+    recovery, `swg_status` adds `guards_commit_landing`, and the `swg_read`,
+    `swg_write` and `swg_status` descriptions and the server instructions say
+    the same. A host that matches `reason` or `recover` must accept
+    `commit_landing` and `read_then_merge`.
+  - **Unchanged.** The Claude Code hooks never send the key, the Claude Code
+    plugin's Node coordinator ignores it, and a request without it gets the
+    answers it got before. The routes this leaves open are under **Known
+    limitations**, and the guide's "Mixing plain and compare-and-swap writers"
+    section documents the refusal, the recovery and those routes.
 
 ### Fixed
 
@@ -214,6 +276,41 @@ Alpha — APIs may change before `v1.0`.
   reports a clean stop only once the lock is free, including when it finds a
   `server.pid` with no port. If the lock is still held, or cannot be checked,
   15 seconds after the port closed, it exits `2`.
+
+### Known limitations
+
+- The commit-landing refusal (under **Changed**) sees a commit land only by
+  the file changing. A write inside the window that does not ask for the
+  check (a Claude Code hook edit, a client from 0.16.1 or earlier, a write the
+  coordinator admitted without deciding it in time, or an edit made outside
+  the coordinator) is not refused, and it lifts the refusal, so a checked
+  plain write after it is admitted and then lost when the commit lands
+  (#248).
+- When a second compare-and-swap of a file wins before the first one's bytes
+  land, only the second is marked, and the first landing lifts that mark
+  before the second lands (#248).
+- A `/session/commit` win is not marked, so a plain write made before its
+  client writes the committed bytes is admitted and lost when they land
+  (#248).
+- The marks live in the coordinator's memory: a coordinator restart inside a
+  landing window leaves that window unguarded (#248).
+- A commit whose disk write takes longer than 60 seconds can overwrite a
+  plain write admitted after the bound; `commit_landing_expired_admits_total`
+  counts such admits (#248).
+- Only strict paths are checked: a plain write of a tracked path that is not
+  strict is admitted inside a landing window, and the commit overwrites it
+  when it lands (#248).
+- The refusal covers one coordinator process on one host. A
+  `remote_endpoint` volume sends its paths as keys, so its plain writes are
+  never checked, and its `guards_commit_landing` reads `False` (#248).
+- The Claude Code hooks never ask for the check, and the Claude Code plugin's
+  Node coordinator ignores it, so a plain write inside a landing window is
+  still lost there (#248).
+- When the coordinator abandons a compare-and-swap's answer after the win (a
+  handler timeout, or a failure after the commit is recorded), the committer
+  never writes its bytes, and other sessions' plain writes of the file are
+  refused for up to 60 seconds, where before they healed it at once. The
+  committer's own plain write still heals it at once (#670).
 
 ## [0.16.1] - 2026-11-15
 

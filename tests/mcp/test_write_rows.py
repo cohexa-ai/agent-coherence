@@ -34,6 +34,7 @@ from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import CoordinatorUnavailable
 from ccs.core.exceptions import (
     CoherenceError,
+    CommitLanding,
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
@@ -41,9 +42,10 @@ from ccs.core.exceptions import (
     OtherHolder,
     StaleView,
 )
-from ccs.mcp.server import _do_reacquire, _do_read, _do_write
+from ccs.mcp.server import _do_reacquire, _do_read, _do_write, _do_write_cas
 from ccs.mcp.session import SessionConfig
-from tests.coordinator_helpers import serve_in_process
+from tests.adapters.test_coherent_volume_split_read import LaggingPeer
+from tests.coordinator_helpers import recorded_version, serve_in_process, write_holders
 
 _MANAGED = ("data/**",)
 _PATH = "data/shared.txt"
@@ -55,7 +57,10 @@ _UNAVAILABLE = json.loads((Path(__file__).parents[1] / "fixtures" / "wire" / "pr
 
 #: FROZEN: each library method a detail can name, and the tool a next step
 #: names for it, since an agent cannot call the method.
-_TOOL_FOR = {"release()": "swg_release", "reacquire()": "swg_reacquire", "write()": "swg_write"}
+_TOOL_FOR = {
+    "release()": "swg_release", "reacquire()": "swg_reacquire", "write()": "swg_write",
+    "read_with_version()": "swg_read", "write_cas_at()": "swg_write_cas",
+}
 #: FROZEN: what no swg_write next step says: a library call the agent cannot
 #: make, or a route around the guard a detail may point to.
 _FORBIDDEN = ("release()", "reacquire()", "write()", "close()", "on_held", "build a new volume")
@@ -544,6 +549,99 @@ def test_a_stale_write_is_told_to_rebuild_from_swg_reacquire_and_a_stale_read_is
     assert read.isError is True
     assert set(read.structuredContent) == {"reason", "recover", "retryable", "detail"}
     assert _flags(read.structuredContent) == ("stale_view", "reacquire", True)
+
+
+# --- a peer's compare-and-swap still reaching disk ----------------------------
+
+
+@pytest.mark.parametrize("on_held", ["refuse", "displace"])
+def test_a_write_inside_a_peers_landing_window_is_sent_to_read_then_merge_and_takes_nothing(
+    tmp_path: Path,
+    fast_cfg: LifecycleConfig,
+    server: CoordinatorHTTPServer,
+    monkeypatch: pytest.MonkeyPatch,
+    on_held: str,
+) -> None:
+    """A peer's compare-and-swap is recorded at the coordinator and its disk
+    write held. A writer that never read the file sends swg_write: in either
+    mode the volume raises ``CommitLanding``, and the row is
+    ``commit_landing`` / ``read_then_merge`` / not retryable. Its next step
+    names a tool for each library call the detail names and has no release
+    sentence, since the refusal took no grant. Disk and record are untouched.
+
+    Prevents ``internal_error`` / ``none`` for a refusal the agent can
+    recover from, and a retryable flag that invites the resend the guard
+    exists to stop."""
+    peer = LaggingPeer(_volume(tmp_path, fast_cfg, "displace"), monkeypatch, _PATH)
+    writer = _volume(tmp_path, fast_cfg, on_held)
+    raised = _raises_of(writer, monkeypatch)
+    peer.commit(b"from-the-peer")
+    try:
+        committed = recorded_version(server, _PATH)
+        row = _row(_do_write(writer, _config(tmp_path, on_held), _PATH, "from-the-writer"), raised[-1])
+        holders = write_holders(server, _PATH)
+        on_disk = (tmp_path / _PATH).read_bytes()
+        version_after = recorded_version(server, _PATH)
+    finally:
+        peer.finish()
+
+    assert type(raised[-1]) is CommitLanding
+    assert _flags(row) == ("commit_landing", "read_then_merge", False)
+    assert _RELEASE_WORDS not in row["next_step"]
+    assert on_disk == b"seed"
+    assert version_after == committed
+    assert writer.agent_id not in holders
+
+
+def _cas_commit_answered_503(forward: Callable[..., object], payload: dict) -> object:
+    """The compare-and-swap commit reaches the coordinator, which records it,
+    and the answer is a 503."""
+    answer = forward()
+    if payload.get("success") is True:
+        raise _http_status(503)
+    return answer
+
+
+def test_a_committer_whose_swg_write_cas_went_unconfirmed_heals_with_one_swg_write(
+    tmp_path: Path, fast_cfg: LifecycleConfig, server: CoordinatorHTTPServer, wire: _Wire
+) -> None:
+    """The agent's own swg_write_cas is recorded at the coordinator and
+    answered with a 503, so its bytes never reach disk, and another session's
+    swg_write of the file is refused ``commit_landing``. The agent follows its
+    next step: swg_read shows the content the change was based on (or is
+    refused), so it calls swg_write with the content it sent, from the same
+    server, and that is admitted at once. Disk and record then agree on it,
+    and another session's compare-and-swap at the version a read returns wins.
+
+    Prevents a committer told to wait out the bound, or to resend a
+    compare-and-swap, while every other writer of the file is refused."""
+    config = _config(tmp_path, "displace")
+    agent, other = _volume(tmp_path, fast_cfg, "displace"), _volume(tmp_path, fast_cfg, "displace")
+    based_on = _do_read(agent, config, _PATH).structuredContent
+    wire.answers["/hooks/post-edit-cas"] = _cas_commit_answered_503
+    unconfirmed = _do_write_cas(agent, config, {}, _PATH, based_on["version"], "from-the-agent").structuredContent
+    wire.answers.pop("/hooks/post-edit-cas")
+    assert _flags(unconfirmed) == ("commit_unconfirmed", "read_then_retry", False)
+    assert recorded_version(server, _PATH) == based_on["version"] + 1, "control: the commit was recorded"
+    assert (tmp_path / _PATH).read_bytes() == b"seed", "control: its bytes never reached disk"
+    refused = _do_write(other, config, _PATH, "from-another-session").structuredContent
+    assert refused["reason"] == "commit_landing", "control: the file is refused to every other session"
+    words = unconfirmed["next_step"]
+    branch = "If it answers stale_view, or returns exactly the content your change was based on"
+    assert branch in words and "call swg_write on the path now with the content you sent" in words
+
+    reread = _do_read(agent, config, _PATH)
+    assert reread.isError or reread.structuredContent["content"] == based_on["content"], reread.structuredContent
+    healed = _do_write(agent, config, _PATH, "from-the-agent")
+
+    assert healed.isError is False, healed.structuredContent
+    assert (tmp_path / _PATH).read_bytes() == b"from-the-agent"
+    assert agent.release(_PATH) is True, "the finished writer gives its grant back"
+    settled = _do_read(_volume(tmp_path, fast_cfg, "displace"), config, _PATH).structuredContent
+    assert settled["content"] == "from-the-agent", settled
+    third = _do_write_cas(other, config, {}, _PATH, settled["version"], "from-a-third-write")
+    assert third.isError is False, third.structuredContent
+    assert (tmp_path / _PATH).read_bytes() == b"from-a-third-write"
 
 
 # --- a failure with no recovery of its own -------------------------------------

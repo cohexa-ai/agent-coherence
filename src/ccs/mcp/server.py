@@ -57,6 +57,7 @@ from ccs.mcp.deny import (
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
     release_deny_result,
+    write_cas_deny_result,
     write_deny_result,
 )
 from ccs.mcp.session import SessionConfig, build_volume
@@ -157,7 +158,11 @@ it again unless next_step says to. The recover verbs:
     be on disk unrecorded; swg_reacquire, reconcile your change with the bytes
     it returns, and write that.
   read_then_merge: swg_read the path, merge into what it returns, then
-    swg_write_cas at its version.
+    swg_write_cas at its version. After commit_landing, swg_read answers
+    stale_view until the other session's commit reaches disk: wait about a
+    second and swg_read again, for up to about a minute; if it still answers
+    stale_view after that, swg_reacquire, merge your change into its content
+    and swg_write that once.
   reacquire_and_reread: swg_reacquire the path, then swg_read it for a fresh
     version.
   read_then_retry: the commit may have landed; swg_read the path and retry only
@@ -218,13 +223,16 @@ _READ_DESC = (
     "swg_reacquire to recover before writing. If the bytes on disk are not the "
     "content at the current version, the read is DENIED with reason=stale_view "
     "and no version. A peer's commit still reaching disk clears on its own: "
-    "swg_reacquire, then swg_read again, retrying for a few seconds. If it "
+    "swg_reacquire, then swg_read again, retrying for up to about a minute. If it "
     "stays denied past that, the bytes on disk were never recorded (an "
     "out-of-band edit, a commit whose disk write failed, or a write whose commit "
     "did not reach the coordinator); reading again does not clear it: swg_write "
-    "the content swg_reacquire returned (or your merge of it), then swg_read. A "
-    "write made sooner can be overwritten by a peer commit still reaching "
-    "disk." + _SCOPE_CLAUSE
+    "the content swg_reacquire returned (or your merge of it), then swg_read. On "
+    "this package's coordinator a swg_write made sooner, while a peer's commit is "
+    "still reaching disk, is refused with commit_landing and writes nothing; "
+    "without that guard, as on the Claude Code plugin's coordinator (swg_status "
+    "reports guards_commit_landing), it can be overwritten by that commit when it "
+    "lands." + _SCOPE_CLAUSE
 )
 _GATE_DESC = (
     "Verify a file is STILL unchanged and still under the same grant. Pass BOTH "
@@ -252,6 +260,10 @@ _WRITE_DESC = (
     "recover with swg_reacquire, then write FROM its bytes, never the content you "
     "just sent. The other reasons: other_holder (refuse mode only), another agent "
     "holds the path and nothing was written (recover=wait_then_reacquire); "
+    "commit_landing (in both modes, on this package's coordinator only), another "
+    "session's compare-and-swap commit of the file has not reached disk yet and "
+    "nothing was written (recover=read_then_merge: wait about a second, swg_read, "
+    "merge, then swg_write_cas at the version that read returned); "
     "commit_preempted, a mid-write preempt (disk may hold un-versioned bytes; "
     "reacquire_and_reconcile); commit_unconfirmed, the bytes are on disk but may be "
     "unrecorded (recover=write_again); link_out_of_managed (refuse mode only), the "
@@ -330,7 +342,14 @@ _STATUS_DESC = (
     "newer version; null when the coordinator is unreachable "
     "(coordinator=unknown) or its answer carries no such field, as a "
     "coordinator built before the field does; report it to the user rather "
-    "than act on it), and heterogeneous_scope_detectable=false (a multi-host or "
+    "than act on it), guards_commit_landing (true: on the paths it enforces, "
+    "which per_path reports as enforced, the coordinator refuses a swg_write made "
+    "while another session's compare-and-swap commit of the file has not reached "
+    "disk, answering commit_landing; false: it lets that write "
+    "through, as the Claude Code plugin's coordinator does, and the commit "
+    "overwrites it when it lands; null: cannot tell, as when this server could "
+    "not read the coordinator's status as it attached; never read null as false), "
+    "and heterogeneous_scope_detectable=false (a multi-host or "
     "differently-scoped setup is NOT distinguishable in v1)." + _SCOPE_CLAUSE
 )
 
@@ -754,7 +773,7 @@ def _do_write_cas(
     except FileNotFoundError as exc:
         return _client_error_result("file_not_found", "check_path", str(exc))
     except CoherenceError as exc:
-        return deny_result(exc)
+        return write_cas_deny_result(exc)
     except OSError as exc:  # disk/permission failure → fail closed, never escape to FastMCP
         return _client_error_result("io_error", "none", str(exc))
     if conflicts:  # a win resets the file's conflict streak; with none open, no /status read

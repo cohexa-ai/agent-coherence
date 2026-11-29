@@ -50,8 +50,11 @@
         "strict_mode_pattern_count": 0,
         "user_added_pattern_count": 0
       },
+      "pre_edit_commit_landing": true,
       "pre_edit_if_unheld": true,
       "pre_edit_other_holder_denials_total": 0,
+      "pre_edit_commit_landing_refusals_total": 0,
+      "commit_landing_expired_admits_total": 0,
       "registry_schema_version": 10,
       "sessions": "<IGNORED>",
       "shared_foreign_lag_suppressed_total": 0,
@@ -72,6 +75,6 @@
       "watchdog_timeouts_total": 0
     }
   },
-  "_comment": "Copies fixture 08's envelope, so a counter that joins the Python /status body joins both rows. Only policy_summary differs from 08: rejected_pattern_count is 1 and user_added_pattern_count stays 0, because the broken file contributes one rejected entry and none of the patterns it was meant to hold. fold_profile and fold_table_unicode are ignored but kept in the body, so both keys stay required in this tier: the profile is whatever the disk under the run's tmp dir folds (caseless on a Mac, none on Linux CI), and the fold rows assert both fields per profile.",
+  "_comment": "Copies fixture 08's envelope, so a counter that joins the Python /status body joins both rows. Only policy_summary differs from 08: rejected_pattern_count is 1 and user_added_pattern_count stays 0, because the broken file contributes one rejected entry and none of the patterns it was meant to hold. fold_profile and fold_table_unicode are ignored but kept in the body, so both keys stay required in this tier: the profile is whatever the disk under the run's tmp dir folds (caseless on a Mac, none on Linux CI), and the fold rows assert both fields per profile. The Python coordinator advertises the commit-landing refusal (pre_edit_commit_landing) and counts its refusals (pre_edit_commit_landing_refusals_total) and expired admits (commit_landing_expired_admits_total); Node sends none of the three.",
   "backends": ["python"]
 }
