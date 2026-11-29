@@ -31,6 +31,7 @@ from ccs.core.basis import (  # BASIS_MAX_MEMBERS is re-exported: callers import
     BasisMember,
     CheckedMember,
     CommittedTarget,
+    EffectBasisMember,
     MovedMember,
     ResolvedRow,
     TargetRefusal,
@@ -72,6 +73,7 @@ from ccs.core.exceptions import (
     CoherenceError,
     CommitLanding,
     CommitNotAllowed,
+    EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -95,8 +97,13 @@ from ccs.core.types import (
     CommitAllEntry,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
     EffectFired,
     EffectHeld,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     FetchRequest,
     FetchResponse,
     InvalidationSignal,
@@ -120,6 +127,7 @@ from .registry_protocol import (
     BasisRow,
     CheckpointMember,
     CheckpointRecord,
+    EffectRecordStore,
     RegistryBase,
     SqliteExtended,
     TransferRecord,
@@ -4154,6 +4162,111 @@ class CoordinatorService:
                 return _verb_answer(record)
             self.registry.set_transfer_status(artifact_id, status)
             return _verb_answer(replace(record, status=status, counterparty=None))
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records: a caller-owned key names one external effect
+    # (a payment, a deploy, a message). A begin records it before the effect
+    # runs, a settle records the outcome the caller reconciled after it, and
+    # a read returns the record. The registry decides every answer; these
+    # verbs add no decision of their own.
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        caller: UUID,
+        begun_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``, before it runs.
+
+        ``caller`` is the caller principal's session-level identity, as the
+        transfer verbs take it. It becomes the record's owner, the one
+        identity that may settle the key. ``begun_at`` is wall-clock epoch
+        seconds. The answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        Branch on its type, never on ``record.state``.
+
+        ``abort`` is the handler watchdog's: set before the registry lock is
+        won, nothing is written (``WatchdogAbandoned``) and the key stays
+        fresh.
+
+        Raises:
+            EffectRecordUnsupported: the registry keeps no effect records.
+                Nothing reached it, and no record is kept here instead.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_begin(
+                key,
+                payload_digest=payload_digest,
+                basis_members=basis_members,
+                owner=caller,
+                begun_at=begun_at,
+            )
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        caller: UUID,
+        settled_as: str,
+        evidence: str,
+        settled_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome ``caller`` reconciled for ``key``, after the
+        effect: ``settled_as`` (``confirmed`` or ``rejected``) at
+        ``settled_at`` (wall-clock epoch seconds), with ``evidence`` kept
+        verbatim. ``caller`` is compared with the identity that began the
+        key. The answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        ``abort`` as for :meth:`effect_begin`: set before the lock is won,
+        the record is left as it was.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_settle(
+                key,
+                owner=caller,
+                settled_as=settled_as,
+                evidence=evidence,
+                settled_at=settled_at,
+            )
+
+    def get_effect_record(
+        self, key: str, *, abort: threading.Event | None = None
+    ) -> EffectRecord | None:
+        """The record for ``key``, evidence included, or ``None`` for a key
+        never begun, as the registry returned it. Read-only. ``abort`` as for
+        :meth:`effect_begin`.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.get_effect_record(key)
+
+    def _effect_store(self) -> EffectRecordStore:
+        """The registry as an effect-record store, or
+        :class:`EffectRecordUnsupported` before any call reaches it. Never a
+        record kept in this process instead: one lost with the process would
+        admit the same key again."""
+        registry = self.registry
+        if not isinstance(registry, EffectRecordStore):
+            raise EffectRecordUnsupported(
+                f"the registry in use ({type(registry).__name__}) keeps no effect records"
+            )
+        return registry
 
     def invalidate(
         self,
