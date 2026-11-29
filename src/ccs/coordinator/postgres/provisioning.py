@@ -75,31 +75,38 @@ _HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
 _SCHEMA_DDL = """\
 CREATE SCHEMA {sch};
 
+-- tenant_id leads every key and every function's parameters. It is the
+-- tenant the caller names; nothing here checks it against the caller.
 -- version and owner_generation sit on one row, so the arbitration function
 -- reads both in one single-row SELECT that cannot return a torn pair.
 -- commit_token travels in the same atomic step as the version it names.
 CREATE TABLE {sch}.artifacts (
-    artifact_id      text PRIMARY KEY,
+    tenant_id        text NOT NULL,
+    artifact_id      text NOT NULL,
     version          bigint NOT NULL,
     owner_generation bigint NOT NULL DEFAULT 0,
     content_hash     text,
-    commit_token     text
+    commit_token     text,
+    PRIMARY KEY (tenant_id, artifact_id)
 );
 
 CREATE TABLE {sch}.agent_states (
+    tenant_id       text NOT NULL,
     artifact_id     text NOT NULL,
     agent           text NOT NULL,
     state           text NOT NULL,
     read_generation bigint,
-    PRIMARY KEY (artifact_id, agent)
+    PRIMARY KEY (tenant_id, artifact_id, agent)
 );
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
 -- lock whichever agent_states rows they touch.
 CREATE TABLE {sch}.anchor (
-    artifact_id   text PRIMARY KEY,
-    forced_writes bigint NOT NULL DEFAULT 0
+    tenant_id     text NOT NULL,
+    artifact_id   text NOT NULL,
+    forced_writes bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, artifact_id)
 );"""
 
 _GRANT_LEG_SQL = f"""\
@@ -107,7 +114,8 @@ _GRANT_LEG_SQL = f"""\
     -- above waited out a peer's grant transition, the rows read here are the
     -- peer's committed rows, which a single-statement construction cannot see.
     PERFORM 1 FROM agent_states s
-        WHERE s.artifact_id = p_artifact_id
+        WHERE s.tenant_id = p_tenant_id
+          AND s.artifact_id = p_artifact_id
           AND s.agent <> p_agent
           AND s.state IN {_HOLDER_STATES_SQL}
         FOR UPDATE;
@@ -117,6 +125,7 @@ _GRANT_LEG_SQL = f"""\
 
 _ARBITRATION_FN_DDL = """\
 CREATE FUNCTION {sch}.{fn_name}(
+    p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_expected_version bigint,
@@ -142,7 +151,7 @@ BEGIN
     -- rows can see. A denied call still commits this write by design: the
     -- no-mutation guarantee covers artifacts and agent_states only.
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact_id = p_artifact_id;
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
@@ -151,7 +160,7 @@ BEGIN
     -- missing artifact is a loud error, never a typed outcome.
     SELECT a.version, a.owner_generation
         INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.artifact_id = p_artifact_id;
+        FROM artifacts a WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
 
     -- Version leg. An expected version ahead of the stored one is corruption
     -- and outranks everything, another holder included; one behind is the
@@ -171,7 +180,7 @@ BEGIN
     -- unmoved.
     SELECT s.read_generation INTO v_read_generation
         FROM agent_states s
-        WHERE s.artifact_id = p_artifact_id AND s.agent = p_agent
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent
         FOR UPDATE;
     IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
         outcome := '{stale_read_generation}'; current_version := v_version; RETURN;
@@ -183,10 +192,10 @@ BEGIN
         SET version = version + 1,
             content_hash = p_content_hash,
             commit_token = p_commit_token
-        WHERE artifact_id = p_artifact_id;
-    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
-        VALUES (p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (artifact_id, agent) DO UPDATE
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
     outcome := '{win}'; current_version := v_version + 1;
 END;
@@ -204,6 +213,7 @@ _FUNCTIONS_DDL = """\
 -- arbitration function (anchor first). A grant written outside this chain is
 -- invisible to an arbitration call running at the same time.
 CREATE FUNCTION {sch}.{transition_fn}(
+    p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_state text,
@@ -217,13 +227,13 @@ SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact_id = p_artifact_id;
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
-    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
-        VALUES (p_artifact_id, p_agent, p_state, p_read_generation)
-        ON CONFLICT (artifact_id, agent) DO UPDATE
+    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
 END;
 $ccs$;
@@ -250,7 +260,7 @@ def render_provisioning_sql(schema: str) -> str:
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
         transition_fn=GRANT_TRANSITION_FUNCTION,
-        arbitrate_sig=f"{sch}.{ARBITRATION_FUNCTION}(text, text, bigint, text, text)",
-        transition_sig=f"{sch}.{GRANT_TRANSITION_FUNCTION}(text, text, text, bigint)",
+        arbitrate_sig=f"{sch}.{ARBITRATION_FUNCTION}(text, text, text, bigint, text, text)",
+        transition_sig=f"{sch}.{GRANT_TRANSITION_FUNCTION}(text, text, text, text, bigint)",
     )
     return f"{_SCHEMA_DDL.format(sch=sch)}\n{functions}"

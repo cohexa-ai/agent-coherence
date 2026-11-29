@@ -41,7 +41,8 @@ _FROZEN_GRANT_LEG = """\
     -- above waited out a peer's grant transition, the rows read here are the
     -- peer's committed rows, which a single-statement construction cannot see.
     PERFORM 1 FROM agent_states s
-        WHERE s.artifact_id = p_artifact_id
+        WHERE s.tenant_id = p_tenant_id
+          AND s.artifact_id = p_artifact_id
           AND s.agent <> p_agent
           AND s.state IN ('MODIFIED', 'EXCLUSIVE')
         FOR UPDATE;
@@ -54,6 +55,17 @@ _DOLLAR_BODY_RE = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _TRANSACTION_CONTROL_RE = re.compile(r"\b(BEGIN|COMMIT|SAVEPOINT|CONCURRENTLY)\b", re.IGNORECASE)
 _INTERNAL_LABEL_RE = re.compile(r"\b(S\d+-\d+|RD-\d+|FR-\d+)\b")
+_CREATE_TABLE_RE = re.compile(r"CREATE TABLE \w+\.(\w+) \((.*?)\n\);", re.DOTALL)
+_TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE")
+
+# The binding stores a content hash and a version, never the content itself.
+_FROZEN_COLUMNS = {
+    "artifacts": {"tenant_id", "artifact_id", "version", "owner_generation", "content_hash", "commit_token"},
+    "agent_states": {"tenant_id", "artifact_id", "agent", "state", "read_generation"},
+    "anchor": {"tenant_id", "artifact_id", "forced_writes"},
+}
+_TENANT_A = "tenant_a"
+_TENANT_B = "tenant_b"
 
 
 def _top_level_sql(script: str) -> str:
@@ -67,6 +79,21 @@ def _function_ddl(script: str, name: str) -> str:
     match = re.search(rf"CREATE FUNCTION \w+\.{name}\(.*?\$(\w*)\$.*?\$\1\$;", script, re.DOTALL)
     assert match is not None, f"no CREATE FUNCTION for {name}"
     return match.group(0)
+
+
+def _rendered_columns(script: str) -> dict[str, set[str]]:
+    """Each rendered table's column names, constraints left out."""
+    tables: dict[str, set[str]] = {}
+    for name, body in _CREATE_TABLE_RE.findall(script):
+        words = (line.strip().split()[0] for line in body.splitlines() if line.strip())
+        tables[name] = {word for word in words if word not in _TABLE_CONSTRAINT_WORDS}
+    return tables
+
+
+def _leading_parameter(script: str, name: str) -> str:
+    """The first parameter line of one rendered function, as written."""
+    first = _function_ddl(script, name).splitlines()[1]
+    return first.strip().rstrip(",")
 
 
 def _splice_after_first_function(script: str, statement: str) -> str:
@@ -137,6 +164,24 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     assert _TRANSACTION_CONTROL_RE.search(statements) is None
 
 
+def test_rendered_functions_lead_with_tenant_id() -> None:
+    rendered = provisioning.render_provisioning_sql(_IT_SCHEMA)
+
+    for name in (provisioning.ARBITRATION_FUNCTION, provisioning.GRANT_TRANSITION_FUNCTION):
+        assert _leading_parameter(rendered, name) == "p_tenant_id text", name
+
+
+def test_rendered_artifacts_columns_are_hash_only() -> None:
+    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA)) == _FROZEN_COLUMNS
+
+
+def test_rendered_tables_declare_tenant_id_not_null() -> None:
+    """Declared, not only implied by the primary key, so a later key change
+    cannot quietly make the tenant optional."""
+    for name, body in _CREATE_TABLE_RE.findall(provisioning.render_provisioning_sql(_IT_SCHEMA)):
+        assert re.search(r"^\s*tenant_id\s+text NOT NULL,$", body, re.MULTILINE), name
+
+
 # --- applied to a live Postgres ------------------------------------------------
 
 
@@ -182,3 +227,136 @@ def test_provisioning_is_one_transaction(pg_dsn) -> None:
         with pytest.raises(psycopg.errors.DivisionByZero):
             cur.execute(spliced)
         assert _schema_objects(cur) == (0, 0)
+
+
+def _provision(dsn: str) -> None:
+    """Apply the rendered script as its contract says: one execute, then commit."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(dsn, autocommit=False) as conn:
+        with conn.cursor() as cur:
+            cur.execute(provisioning.render_provisioning_sql(_IT_SCHEMA))
+        conn.commit()
+
+
+def _seed_artifact(cur, tenant: str, artifact: str, owner_generation: int = 0) -> None:
+    """One artifact at version 1 and its anchor row, written directly in one tenant."""
+    cur.execute(
+        f"INSERT INTO {_IT_SCHEMA}.artifacts (tenant_id, artifact_id, version, owner_generation) "
+        "VALUES (%s, %s, 1, %s)",
+        (tenant, artifact, owner_generation),
+    )
+    cur.execute(f"INSERT INTO {_IT_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", (tenant, artifact))
+
+
+def _seed_state(cur, tenant: str, artifact: str, holder: tuple[str, str, int | None]) -> None:
+    """One agent_states row, written directly in one tenant."""
+    agent, state, read_generation = holder
+    cur.execute(
+        f"INSERT INTO {_IT_SCHEMA}.agent_states (tenant_id, artifact_id, agent, state, read_generation) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (tenant, artifact, agent, state, read_generation),
+    )
+
+
+def _tenant_snapshot(cur, tenant: str) -> tuple:
+    """Every row one tenant holds, in a stable order."""
+    rows = []
+    for table, order in (("artifacts", "artifact_id"), ("agent_states", "artifact_id, agent"), ("anchor", "artifact_id")):
+        cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
+        rows.append(tuple(cur.fetchall()))
+    return tuple(rows)
+
+
+def _commit(cur, tenant: str, artifact: str, agent: str) -> tuple[str, int]:
+    cur.execute(
+        f"SELECT outcome, current_version FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}"
+        "(%s, %s, %s, 1, 'hash', 'token')",
+        (tenant, artifact, agent),
+    )
+    return cur.fetchone()
+
+
+def _grant(cur, tenant: str, artifact: str, holder: tuple[str, str, int | None]) -> None:
+    agent, state, read_generation = holder
+    cur.execute(
+        f"SELECT {_IT_SCHEMA}.{provisioning.GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s, %s)",
+        (tenant, artifact, agent, state, read_generation),
+    )
+
+
+@pytest.mark.real_substrate
+def test_provisioning_has_no_body_column(pg_dsn) -> None:
+    """The applied tables hold a content hash and a version, never content."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = %s",
+            (_IT_SCHEMA,),
+        )
+        live: dict[str, set[str]] = {}
+        for table, column in cur.fetchall():
+            live.setdefault(table, set()).add(column)
+
+    assert live == _FROZEN_COLUMNS
+    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA)) == _FROZEN_COLUMNS
+    assert "content_hash" in live["artifacts"]
+
+
+@pytest.mark.real_substrate
+def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
+    """Both functions take the tenant first, every key starts with it, and a
+    call in one tenant never reads or moves another tenant's rows."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _assert_tenant_leads_the_catalog(cur)
+
+        for artifact in ("a1", "a2", "a3"):
+            _seed_artifact(cur, _TENANT_B, artifact)
+        _seed_artifact(cur, _TENANT_A, "a1")
+        _seed_artifact(cur, _TENANT_A, "a2", owner_generation=1)
+        _seed_artifact(cur, _TENANT_A, "a3")
+        _seed_state(cur, _TENANT_B, "a1", ("h", "EXCLUSIVE", 0))
+        _seed_state(cur, _TENANT_B, "a2", ("w", "SHARED", 0))
+        _seed_state(cur, _TENANT_B, "a3", ("n", "EXCLUSIVE", 0))
+        before = _tenant_snapshot(cur, _TENANT_B)
+
+        # Another tenant's writer on the same artifact id is not a holder here.
+        assert _commit(cur, _TENANT_A, "a1", "w") == ("win", 2)
+        # Another tenant's superseded read is not this agent's read here.
+        assert _commit(cur, _TENANT_A, "a2", "w") == ("win", 2)
+        # The same agent name in two tenants is two agents.
+        _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE", 0))
+        assert _commit(cur, _TENANT_A, "a3", "n") == ("win", 2)
+
+        assert _tenant_snapshot(cur, _TENANT_B) == before
+
+
+def _assert_tenant_leads_the_catalog(cur) -> None:
+    cur.execute(
+        "SELECT p.proname, p.proargnames[1], format_type(p.proargtypes[0], NULL) "
+        "FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = %s ORDER BY 1",
+        (_IT_SCHEMA,),
+    )
+    assert cur.fetchall() == [
+        (provisioning.ARBITRATION_FUNCTION, "p_tenant_id", "text"),
+        (provisioning.GRANT_TRANSITION_FUNCTION, "p_tenant_id", "text"),
+    ]
+    cur.execute(
+        "SELECT table_name FROM information_schema.columns "
+        "WHERE table_schema = %s AND column_name = 'tenant_id' AND is_nullable = 'NO' ORDER BY 1",
+        (_IT_SCHEMA,),
+    )
+    assert [row[0] for row in cur.fetchall()] == sorted(_FROZEN_COLUMNS)
+    cur.execute(
+        "SELECT c.relname, a.attname FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] "
+        "WHERE i.indisprimary AND n.nspname = %s ORDER BY 1",
+        (_IT_SCHEMA,),
+    )
+    assert cur.fetchall() == [(table, "tenant_id") for table in sorted(_FROZEN_COLUMNS)]

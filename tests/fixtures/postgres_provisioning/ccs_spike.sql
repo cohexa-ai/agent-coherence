@@ -1,36 +1,44 @@
 CREATE SCHEMA ccs_spike;
 
+-- tenant_id leads every key and every function's parameters. It is the
+-- tenant the caller names; nothing here checks it against the caller.
 -- version and owner_generation sit on one row, so the arbitration function
 -- reads both in one single-row SELECT that cannot return a torn pair.
 -- commit_token travels in the same atomic step as the version it names.
 CREATE TABLE ccs_spike.artifacts (
-    artifact_id      text PRIMARY KEY,
+    tenant_id        text NOT NULL,
+    artifact_id      text NOT NULL,
     version          bigint NOT NULL,
     owner_generation bigint NOT NULL DEFAULT 0,
     content_hash     text,
-    commit_token     text
+    commit_token     text,
+    PRIMARY KEY (tenant_id, artifact_id)
 );
 
 CREATE TABLE ccs_spike.agent_states (
+    tenant_id       text NOT NULL,
     artifact_id     text NOT NULL,
     agent           text NOT NULL,
     state           text NOT NULL,
     read_generation bigint,
-    PRIMARY KEY (artifact_id, agent)
+    PRIMARY KEY (tenant_id, artifact_id, agent)
 );
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
 -- lock whichever agent_states rows they touch.
 CREATE TABLE ccs_spike.anchor (
-    artifact_id   text PRIMARY KEY,
-    forced_writes bigint NOT NULL DEFAULT 0
+    tenant_id     text NOT NULL,
+    artifact_id   text NOT NULL,
+    forced_writes bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, artifact_id)
 );
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
 -- statement's transaction; on an autocommit connection the whole decision is
 -- one transaction.
 CREATE FUNCTION ccs_spike.commit_cas(
+    p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_expected_version bigint,
@@ -56,7 +64,7 @@ BEGIN
     -- rows can see. A denied call still commits this write by design: the
     -- no-mutation guarantee covers artifacts and agent_states only.
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact_id = p_artifact_id;
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
@@ -65,7 +73,7 @@ BEGIN
     -- missing artifact is a loud error, never a typed outcome.
     SELECT a.version, a.owner_generation
         INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.artifact_id = p_artifact_id;
+        FROM artifacts a WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
 
     -- Version leg. An expected version ahead of the stored one is corruption
     -- and outranks everything, another holder included; one behind is the
@@ -81,7 +89,8 @@ BEGIN
     -- above waited out a peer's grant transition, the rows read here are the
     -- peer's committed rows, which a single-statement construction cannot see.
     PERFORM 1 FROM agent_states s
-        WHERE s.artifact_id = p_artifact_id
+        WHERE s.tenant_id = p_tenant_id
+          AND s.artifact_id = p_artifact_id
           AND s.agent <> p_agent
           AND s.state IN ('MODIFIED', 'EXCLUSIVE')
         FOR UPDATE;
@@ -95,7 +104,7 @@ BEGIN
     -- unmoved.
     SELECT s.read_generation INTO v_read_generation
         FROM agent_states s
-        WHERE s.artifact_id = p_artifact_id AND s.agent = p_agent
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent
         FOR UPDATE;
     IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
         outcome := 'stale_read_generation'; current_version := v_version; RETURN;
@@ -107,10 +116,10 @@ BEGIN
         SET version = version + 1,
             content_hash = p_content_hash,
             commit_token = p_commit_token
-        WHERE artifact_id = p_artifact_id;
-    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
-        VALUES (p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (artifact_id, agent) DO UPDATE
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
     outcome := 'win'; current_version := v_version + 1;
 END;
@@ -121,6 +130,7 @@ $ccs$;
 -- arbitration function (anchor first). A grant written outside this chain is
 -- invisible to an arbitration call running at the same time.
 CREATE FUNCTION ccs_spike.grant_transition(
+    p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_state text,
@@ -134,20 +144,20 @@ SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact_id = p_artifact_id;
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
-    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
-        VALUES (p_artifact_id, p_agent, p_state, p_read_generation)
-        ON CONFLICT (artifact_id, agent) DO UPDATE
+    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
 END;
 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
-REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, bigint, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, bigint, text, text) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, bigint) TO CURRENT_USER;
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;

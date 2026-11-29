@@ -72,6 +72,7 @@ __all__ = [
     "READ_ARTIFACT_SQL",
     "RESET_ROWS_SQL",
     "SPIKE_SCHEMA",
+    "SPIKE_TENANT",
     "build_bump_transition_ddl",
     "build_mutant_arbitration_ddl",
     "render_provisioning_sql",
@@ -79,6 +80,11 @@ __all__ = [
 
 
 SPIKE_SCHEMA = _validate_identifier("ccs_spike")
+
+# The spike runs in one tenant. The literal is validated as an identifier, so
+# interpolating it into the call and seed statements cannot inject SQL, and no
+# call site's parameter tuple changes.
+SPIKE_TENANT = _validate_identifier("spike_tenant")
 
 # The script the fixture applies: the library's rendering, unchanged.
 PROVISIONING_SQL = render_provisioning_sql(SPIKE_SCHEMA)
@@ -93,7 +99,7 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
     from the same template as the real function so the two can never drift."""
     sch = _validate_identifier(schema)
     mutant_leg = "-- MUTANT: the grant-arbitration leg is deliberately removed."
-    sig = f"{sch}.{MUTANT_FN_NAME}(text, text, bigint, text, text)"
+    sig = f"{sch}.{MUTANT_FN_NAME}(text, text, text, bigint, text, text)"
     return (
         f"{_arbitration_fn_ddl(sch, MUTANT_FN_NAME, mutant_leg)}\n\n"
         f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;\n"
@@ -105,17 +111,19 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
 
 # (artifact, agent, expected_version, content_hash, commit_token)
 ARBITRATE_SQL = (
-    f"SELECT outcome, current_version FROM {SPIKE_SCHEMA}.{ARBITRATION_FUNCTION}(%s, %s, %s, %s, %s)"
+    f"SELECT outcome, current_version "
+    f"FROM {SPIKE_SCHEMA}.{ARBITRATION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
 )
 
 # Same signature against the teeth-check mutant (grant leg removed).
 # (artifact, agent, expected_version, content_hash, commit_token)
 MUTANT_ARBITRATE_SQL = (
-    f"SELECT outcome, current_version FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}(%s, %s, %s, %s, %s)"
+    f"SELECT outcome, current_version "
+    f"FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
 )
 
 # (artifact, agent, state, read_generation)
-GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s)"
+GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s)"
 
 # The pair-read accessor: BOTH halves from one single-row statement (KTD3).
 # (artifact)
@@ -135,7 +143,8 @@ UPDATE {SPIKE_SCHEMA}.artifacts a
    AND a.version = %s
    AND NOT EXISTS (
        SELECT 1 FROM {SPIKE_SCHEMA}.agent_states s
-        WHERE s.artifact_id = a.artifact_id
+        WHERE s.tenant_id = a.tenant_id
+          AND s.artifact_id = a.artifact_id
           AND s.agent <> %s
           AND s.state IN {_HOLDER_STATES_SQL})"""
 
@@ -151,11 +160,12 @@ LOCK_ARTIFACT_ROW_SQL = (
 
 # (artifact_id, version, owner_generation)
 INSERT_ARTIFACT_SQL = (
-    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (artifact_id, version, owner_generation) VALUES (%s, %s, %s)"
+    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (tenant_id, artifact_id, version, owner_generation) "
+    f"VALUES ('{SPIKE_TENANT}', %s, %s, %s)"
 )
 
 # (artifact)
-INSERT_ANCHOR_SQL = f"INSERT INTO {SPIKE_SCHEMA}.anchor (artifact_id) VALUES (%s)"
+INSERT_ANCHOR_SQL = f"INSERT INTO {SPIKE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('{SPIKE_TENANT}', %s)"
 
 # Fence-precondition scaffold: supersede outstanding read_generations by
 # bumping the artifact's owner_generation, as the shipped sweep/invalidate
@@ -216,12 +226,12 @@ SET search_path = {sch}, pg_temp
 AS $spike$
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact_id = p_artifact;
+        WHERE tenant_id = '{SPIKE_TENANT}' AND artifact_id = p_artifact;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
     END IF;
     UPDATE artifacts SET owner_generation = owner_generation + 1
-        WHERE artifact_id = p_artifact;
+        WHERE tenant_id = '{SPIKE_TENANT}' AND artifact_id = p_artifact;
 END;
 $spike$;
 
