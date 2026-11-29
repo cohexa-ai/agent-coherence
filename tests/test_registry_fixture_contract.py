@@ -51,6 +51,7 @@ EXPECTED_SHARED_CONSUMERS: frozenset[str] = frozenset({
     "coordinator/test_transfer_record.py",
     "test_basis_registry.py",
     "test_conflict_instrumentation.py",
+    "test_effect_records.py",
     "test_regrant_clears_transient.py",
 })
 

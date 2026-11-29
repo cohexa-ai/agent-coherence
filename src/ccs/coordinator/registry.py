@@ -22,23 +22,34 @@ from typing import (
 )
 from uuid import UUID, uuid4
 
-from ccs.core.basis import canonical_registration
+from ccs.core.basis import BASIS_MAX_MEMBERS, EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNKNOWN_ARTIFACT_REASON,
+    EffectInputInvalid,
     StaleReadGeneration,
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_STATE_UNKNOWN,
     Artifact,
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_evidence,
+    check_effect_key,
+    check_payload_digest,
+    check_settled_as,
 )
 
 # The registry contract return types (ReclamationSlot / CasResult / CaptureResult)
@@ -67,6 +78,8 @@ from .registry_protocol import (
     UncoverableRun,
     acquire_by_deadline,
     basis_comparands,
+    decide_effect_begin,
+    decide_effect_settle,
     decide_transfer_grant,
     forget_refusal,
     moved_basis_ids,
@@ -168,6 +181,30 @@ def _forget_on_record(record: ArtifactRecord, agent_id: UUID) -> int:
     ):
         per_agent.pop(agent_id, None)
     return int(had_row)
+
+
+def _checked_effect_basis(basis_members: object) -> tuple[EffectBasisMember, ...]:
+    """The basis in the caller's order, or :class:`EffectInputInvalid` for one a
+    record cannot hold: not a sequence, empty, past :data:`BASIS_MAX_MEMBERS`,
+    a member that is not an :class:`EffectBasisMember`, or a path or a
+    registration named twice (one input would then carry two reads)."""
+    if isinstance(basis_members, (str, bytes)) or not isinstance(basis_members, Sequence):
+        raise EffectInputInvalid("basis_members", "a basis is a sequence of effect basis members")
+    members = tuple(basis_members)
+    if not 1 <= len(members) <= BASIS_MAX_MEMBERS:
+        raise EffectInputInvalid("basis_members", f"a basis names 1 to {BASIS_MAX_MEMBERS} members")
+    if not all(isinstance(member, EffectBasisMember) for member in members):
+        raise EffectInputInvalid("basis_members", "every basis member must be an EffectBasisMember")
+    paths = [member.path for member in members]
+    registrations = [m.registration for m in members if m.registration is not None]
+    if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
+        raise EffectInputInvalid("basis_members", "a basis names each path and each registration once")
+    return members
+
+
+def _check_effect_owner(owner: object) -> None:
+    if not isinstance(owner, UUID):
+        raise EffectInputInvalid("owner", "the owner must be the caller principal's identity UUID")
 
 
 class ArtifactRegistry:
@@ -299,6 +336,13 @@ class ArtifactRegistry:
         # cannot see it. PROCESS-SCOPED like everything here (a fresh instance
         # has no bindings — the declared restart loss). Guarded by ``_lock``.
         self._caller_principals: dict[UUID, tuple[str, str]] = {}
+        # Effect-outcome records: ``{key: record}``, one per caller-owned effect
+        # key. The in-memory mirror of the sqlite ``effect_records`` table, its
+        # own store so no other member can reach it. PROCESS-SCOPED like
+        # everything here: a fresh instance has no records and admits the same
+        # key again, which is why every admission here reports
+        # ``durable=False``. Guarded by ``_lock``.
+        self._effect_records: dict[str, EffectRecord] = {}
         # Conflict-outcome instrumentation (guarantee-ladder U5 / R-4): counts
         # keyed by (artifact_id, agent_id, reason) for the three typed deny
         # reasons, incremented at the SAME branch that constructs the returned
@@ -1522,6 +1566,87 @@ class ArtifactRegistry:
         with self._lock:
             bound = self._caller_principals.get(identity)
         return bound[0] if bound is not None else None
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records
+    # ------------------------------------------------------------------
+    #
+    # Each verb is ONE ``_lock`` hold: the inputs are checked, the stored
+    # record is read, the shared rule in registry_protocol decides, and only
+    # then is a record written. None of them emits a state-log entry or takes
+    # a sequence number: an effect record is not coherence state, and replay
+    # never sees it.
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``; see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        The ``unknown`` record is inserted in the hold that found no record,
+        so of two racing begins exactly one is admitted. An admission reports
+        ``durable=False``: the record lives as long as this instance, and a
+        fresh one admits the same key again."""
+        with self._lock:
+            check_effect_key(key)
+            check_payload_digest(payload_digest)
+            basis = _checked_effect_basis(basis_members)
+            _check_effect_owner(owner)
+            refused = decide_effect_begin(self._effect_records.get(key), payload_digest)
+            if refused is not None:
+                return refused
+            record = EffectRecord(
+                key=key,
+                payload_digest=payload_digest,
+                state=EFFECT_STATE_UNKNOWN,
+                owner=owner,
+                basis=basis,
+                begun_at=begun_at,
+            )
+            self._effect_records[key] = record
+            return EffectBeginAdmitted(record, durable=False)
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        owner: UUID,
+        settled_as: str,
+        evidence: str,
+        settled_at: float,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome the caller reconciled for ``key``; see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        The record is read and replaced in one hold, so two settles never both
+        land. A refusal writes nothing and never carries the evidence."""
+        with self._lock:
+            check_effect_key(key)
+            _check_effect_owner(owner)
+            check_settled_as(settled_as)
+            check_effect_evidence(evidence)
+            answer = decide_effect_settle(
+                self._effect_records.get(key),
+                owner=owner,
+                settled_as=settled_as,
+                evidence=evidence,
+                settled_at=settled_at,
+            )
+            if isinstance(answer, EffectSettled):
+                self._effect_records[key] = answer.record
+            return answer
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The record for ``key``, evidence included, or ``None`` for a key
+        never begun here."""
+        with self._lock:
+            return self._effect_records.get(key)
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)

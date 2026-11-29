@@ -270,13 +270,13 @@ INMEM_SURFACE = frozenset({
     "artifact_ids", "basis_rows", "bind_caller_principal", "capture_version_vector",
     "claim_checkpoint_registration", "clear_agent_transient",
     "commit_all", "commit_cas", "commit_cas_if_basis", "conflict_outcome_totals",
-    "coordinator_epoch",
+    "coordinator_epoch", "effect_begin", "effect_settle",
     "artifacts_with_detection_edge", "clear_detection_edges",
     "close_detection_run", "create_checkpoint", "detection_runs",
     "detection_uncoverable", "evict_transfer_records", "foreign_write_totals",
     "forget_agent", "get_agent_state", "get_agent_transient", "get_artifact",
     "get_artifact_and_generation", "get_caller_principal", "get_checkpoint",
-    "get_checkpoint_members",
+    "get_checkpoint_members", "get_effect_record",
     "get_content", "get_content_at_version", "get_last_reclamation",
     "get_owner_generation", "get_read_generation", "get_session_cut",
     "get_session_meta", "get_state_map", "get_transfer_record", "get_transient_map",
@@ -292,7 +292,11 @@ INMEM_SURFACE = frozenset({
     "set_checkpoint_restore_status", "set_transfer_status", "transfer_grants",
     "valid_holders",
 })
-SQLITE_SURFACE = INMEM_SURFACE | frozenset({
+# The SQLite registry does not host the effect-record verbs yet. Drop this
+# subtraction when it does: until then its surface is the in-memory one without
+# them, plus the members below.
+_NOT_YET_ON_SQLITE = frozenset({"effect_begin", "effect_settle", "get_effect_record"})
+SQLITE_SURFACE = (INMEM_SURFACE - _NOT_YET_ON_SQLITE) | frozenset({
     "artifact_names_under_prefix", "artifacts_held_by_agent", "build_fold_index", "close",
     "evict_stale_notices", "file_rows_for_fold", "fold_bucket_peers", "fold_index_profile",
     "get_artifact_updated_at", "holds_writer_lock", "last_writer_for", "merge_fold_group",
