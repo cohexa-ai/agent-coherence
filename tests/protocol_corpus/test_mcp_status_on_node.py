@@ -159,7 +159,7 @@ def test_status_names_this_attempt_an_earlier_one_and_another_agent_on_node(
     assert status["on_held"] == "refuse"
     assert status["held"] == [_MINE, _STRANDED]
     assert status_text(status).splitlines()[1:] == [
-        'on_held=refuse held=["data/mine.md", "data/stranded.md"]',
+        'on_held=refuse held=["data/mine.md", "data/stranded.md"] guards_commit_landing=false',
         f'path="data/stranded.md" held_by=earlier_attempt holder_agent_id={_hex(earlier)}',
         f'path="data/theirs.md" held_by=another_agent holder_agent_id={refused.value.holder_agent_id}',
     ]

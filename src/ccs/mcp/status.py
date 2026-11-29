@@ -111,6 +111,9 @@ HELD_UNAVAILABLE_TEXT = (
     "path; retry shortly and do not treat this as no path being held"
 )
 
+# How the text channel spells the volume's three-state guards_commit_landing.
+_GUARDS_COMMIT_LANDING_TEXT = {True: "true", False: "false", None: "unknown"}
+
 _Holders = dict[str, dict[str, str]]
 _WRITE_STATES = ("EXCLUSIVE", "MODIFIED")
 _HELD_BY = {"current": "this_attempt", "earlier": "earlier_attempt", None: "another_agent"}
@@ -162,7 +165,8 @@ def status_text(status: Mapping[str, Any]) -> str:
 
     Line one is the coordinator state, followed by
     :data:`PER_PATH_UNAVAILABLE_TEXT` when ``per_path`` is ``None``. Line two
-    is the mode and the ``held`` list, or :data:`HELD_UNAVAILABLE_TEXT`. Then
+    is the mode, the ``held`` list or :data:`HELD_UNAVAILABLE_TEXT`, and
+    ``guards_commit_landing`` as ``true``, ``false`` or ``unknown``. Then
     one line per path another agent or an earlier attempt of this session
     holds, sorted, with its ``held_by`` and ``holder_agent_id``: what a refused
     write waits out, and what this session must release. Names are written as
@@ -174,7 +178,11 @@ def status_text(status: Mapping[str, Any]) -> str:
         first = f"{first} {PER_PATH_UNAVAILABLE_TEXT}"
     held = status["held"]
     listed = HELD_UNAVAILABLE_TEXT if held is None else f"held={json.dumps(held)}"
-    return "\n".join([first, f"on_held={status['on_held']} {listed}", *_holder_lines(status["per_path"])])
+    # An unconfirmed swg_write_cas tells the agent to branch on this flag, so
+    # a client that shows only text must be able to read it too.
+    guards = _GUARDS_COMMIT_LANDING_TEXT[status["guards_commit_landing"]]
+    second = f"on_held={status['on_held']} {listed} guards_commit_landing={guards}"
+    return "\n".join([first, second, *_holder_lines(status["per_path"])])
 
 
 def _holder_lines(per_path: Mapping[str, Mapping[str, Any]] | None) -> list[str]:
