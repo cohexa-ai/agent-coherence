@@ -164,6 +164,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
     """Every function's signature, as the script's privilege statements name them."""
     return (
         f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint)",
+        f"{schema}.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[])",
         f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[])",
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
         f"{schema}.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
@@ -179,6 +180,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         *_FROZEN_COLUMNS,
         provisioning.ARBITRATION_FUNCTION,
         provisioning.GRANT_TRANSITION_FUNCTION,
+        "commit_cas_if_basis",
         "commit_all",
         "set_artifact_and_content",
         "set_agent_transient",
@@ -358,6 +360,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
     for name in (
         provisioning.ARBITRATION_FUNCTION,
         provisioning.GRANT_TRANSITION_FUNCTION,
+        "commit_cas_if_basis",
         "commit_all",
         "set_artifact_and_content",
         "set_agent_transient",
@@ -587,8 +590,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "clear_agent_transient", "commit_all", "commit_cas", "set_agent_state", "set_agent_transient",
-            "set_artifact_and_content",
+            "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "set_agent_state",
+            "set_agent_transient", "set_artifact_and_content",
         )
     ]
     cur.execute(
@@ -645,8 +648,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "clear_agent_transient", "commit_all", "commit_cas", "schema_version", "set_agent_state",
-        "set_agent_transient", "set_artifact_and_content",
+        "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "schema_version",
+        "set_agent_state", "set_agent_transient", "set_artifact_and_content",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -760,6 +763,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.set_artifact_and_content('t', 'a1', NULL, 'a1', 9, 'h', NULL, NULL, 'k')",
         f"SELECT * FROM {schema}.commit_all('t', 'x', ARRAY['a1'], ARRAY[1]::bigint[], ARRAY['h'], "
         "ARRAY[NULL]::bigint[], ARRAY['k'])",
+        f"SELECT * FROM {schema}.commit_cas_if_basis('t', 'a1', 'x', 1, 'h', 'k', NULL, ARRAY['a1'], "
+        "ARRAY[1]::bigint[])",
         f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
@@ -978,6 +983,21 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
     # Clearing changes nothing where there is no anchor, so it returns quietly.
     cur.execute(f"SELECT {_IT_SCHEMA}.clear_agent_transient(%s, %s, 'intruder')", (tenant, artifact))
+    # A basis commit decides a missing anchor is a vanished id, at the sentinel's
+    # own version too, and writes nothing; with no basis it is commit_cas.
+    cur.execute(
+        f"SELECT outcome, moved_ids, moved_versions FROM {_IT_SCHEMA}.commit_cas_if_basis("
+        "%s, %s, 'intruder', 0, 'h', 'k', NULL, ARRAY[%s], ARRAY[0]::bigint[])",
+        (tenant, artifact, artifact),
+    )
+    assert cur.fetchone() == ("basis_moved", [artifact], [None])
+    with pytest.raises(psycopg.DatabaseError) as raised:
+        cur.execute(
+            f"SELECT * FROM {_IT_SCHEMA}.commit_cas_if_basis(%s, %s, 'intruder', 0, 'h', 'k', NULL, "
+            "ARRAY[]::text[], ARRAY[]::bigint[])",
+            (tenant, artifact),
+        )
+    assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
     assert _tenant_snapshot(cur, tenant) == before
 
 

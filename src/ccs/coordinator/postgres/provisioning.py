@@ -118,6 +118,7 @@ __all__ = [
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
+    "OUTCOME_BASIS_MOVED",
     "OUTCOME_CORRUPTION",
     "OUTCOME_NOT_HELD",
     "OUTCOME_OTHER_HOLDER",
@@ -184,6 +185,8 @@ OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
 OUTCOME_CORRUPTION = "corruption"
 # A commit's promotion of an agent that no longer holds the artifact.
 OUTCOME_NOT_HELD = "not_held"
+# A commit under a basis that moved: nothing written.
+OUTCOME_BASIS_MOVED = "basis_moved"
 
 _OUTCOME_FIELDS = {
     "win": OUTCOME_WIN,
@@ -221,6 +224,7 @@ _TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean,
 _SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
 _PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
 _COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
+_BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -482,6 +486,74 @@ _FUNCTIONS_DDL = """\
 -- statement's transaction; on an autocommit connection the whole decision is
 -- one transaction.
 {arbitration_fn}
+
+-- Commit one artifact only while a recorded basis still holds. The target's
+-- and every basis member's anchor are locked FOR UPDATE in one statement, in
+-- the order of the stored ids, so no writer of any of them can land until
+-- this call ends, and two basis commits never wait on each other in a cycle.
+-- Exclusive locks keep a busy basis artifact's own writer from starving.
+-- The basis is then compared in one read: an id whose anchor is gone has
+-- vanished, whatever row remains, so the reserved sentinel key reads as
+-- vanished. Any moved or vanished id is returned with its current version, or
+-- NULL, and nothing is written; otherwise the call is exactly commit_cas.
+CREATE FUNCTION {sch}.commit_cas_if_basis(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_commit_token text,
+    p_size_tokens bigint,
+    p_basis_ids text[],
+    p_basis_versions bigint[],
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint,
+    OUT moved_ids text[],
+    OUT moved_versions bigint[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    IF p_expected_version IS NULL OR p_basis_versions IS NULL
+       OR array_position(p_basis_versions, NULL) IS NOT NULL
+       OR cardinality(p_basis_versions) IS DISTINCT FROM cardinality(p_basis_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version for artifact % or a member of its basis', p_artifact_id
+            USING ERRCODE = '{null_comparand}';
+    END IF;
+    PERFORM 1 FROM (
+        SELECT n.artifact_id FROM anchor n
+        WHERE n.tenant_id = p_tenant_id AND n.artifact_id = ANY(p_basis_ids || p_artifact_id)
+        ORDER BY n.artifact_id COLLATE "C"
+        FOR UPDATE
+    ) locked;
+    SELECT array_agg(b.id ORDER BY b.id COLLATE "C"), array_agg(a.version ORDER BY b.id COLLATE "C")
+        INTO moved_ids, moved_versions
+        FROM unnest(p_basis_ids, p_basis_versions) AS b(id, expected)
+        LEFT JOIN anchor n ON n.tenant_id = p_tenant_id AND n.artifact_id = b.id
+        LEFT JOIN artifacts a
+          ON n.artifact_id IS NOT NULL AND a.tenant_id = p_tenant_id AND a.artifact_id = b.id
+        WHERE a.version IS DISTINCT FROM b.expected;
+    IF moved_ids IS NOT NULL THEN
+        outcome := '{basis_moved}'; RETURN;
+    END IF;
+    SELECT c.outcome, c.current_version, c.captured_generation, c.owner_gen, c.invalidated,
+           c.artifact_name, c.artifact_size_tokens
+        INTO outcome, current_version, captured_generation, owner_gen, invalidated,
+             artifact_name, artifact_size_tokens
+        FROM {sch}.{arbitration_fn_name}(
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+        ) c;
+END;
+$ccs$;
 
 -- Commit several artifacts at once, all or none. Every member's anchor is
 -- taken first, in one order every batch shares, so two batches over the same
@@ -900,6 +972,7 @@ def _signatures(sch: str) -> list[str]:
     """Every function the script creates, as REVOKE and GRANT name it."""
     return [
         f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
+        f"{sch}.commit_cas_if_basis({_BASIS_ARG_TYPES})",
         f"{sch}.commit_all({_COMMIT_ALL_ARG_TYPES})",
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
         f"{sch}.set_artifact_and_content({_PERSIST_ARG_TYPES})",
@@ -940,6 +1013,8 @@ def render_provisioning_sql(schema: str, role: str) -> str:
             "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
         ),
         corruption=OUTCOME_CORRUPTION,
+        basis_moved=OUTCOME_BASIS_MOVED,
+        arbitration_fn_name=ARBITRATION_FUNCTION,
         version_mismatch=OUTCOME_VERSION_MISMATCH,
         other_holder=OUTCOME_OTHER_HOLDER,
         null_comparand=NULL_COMPARAND_SQLSTATE,

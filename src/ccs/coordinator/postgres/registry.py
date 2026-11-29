@@ -70,7 +70,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -83,14 +83,20 @@ from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
     SWEEP_RECLAIM_TRIGGERS,
+    BasisCasResult,
+    BasisMoved,
+    BasisRow,
     CasResult,
     MultiCasResult,
     ReclamationSlot,
     RetentionPolicy,
     acquire_by_deadline,
+    basis_comparands,
     note_guard_won,
     refusal_with_generation_pair,
+    require_basis_bindable,
 )
+from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     CasIndeterminate,
@@ -134,6 +140,10 @@ _SQL_AGENT_ROW = (
     "last_reclaim_trigger, last_reclaim_tick, last_observed_version "
     "FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s AND agent = %s"
 )
+_SQL_BASIS_ROWS = (
+    "SELECT artifact_id, name, version FROM {sch}.artifacts "
+    "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
+)
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
 )
@@ -149,6 +159,11 @@ _CALL_PERSIST = (
     "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_COMMIT_IF_BASIS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
+    "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
 _CALL_COMMIT_ALL = (
     "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
     "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s)"
@@ -525,6 +540,55 @@ class PostgresArtifactRegistry:
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return _cas_result(artifact_id, row, content_hash)
 
+    def commit_cas_if_basis(
+        self,
+        basis: Mapping[UUID, int],
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> BasisCasResult:
+        """``commit_cas`` on the target only while every basis id, and the
+        target at ``expected_version``, is unchanged, compared in the same
+        call under the anchors of all of them. Any moved or vanished id
+        returns ``BasisMoved`` naming every one, and nothing is written."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        comparands = basis_comparands(basis, artifact_id, write.expected_version)
+        keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            write.expected_version,
+            content_hash,
+            uuid4().hex,
+            size_tokens,
+            list(keyed),
+            list(keyed.values()),
+        )
+        (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
+        if row[0] == _prov.OUTCOME_BASIS_MOVED:
+            return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
+        return _cas_result(artifact_id, row[:7], content_hash)
+
+    def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
+        """Every row whose registration (its id, dashed) or exact name is
+        asked, each once, in one tenant-scoped read."""
+        row_ids = sorted({UUID(canonical_registration(value)).hex for value in registrations})
+        wanted = sorted(set(names))
+        require_basis_bindable(len(row_ids) + len(wanted))
+        if not row_ids and not wanted:
+            return []
+        rows = self._read(_SQL_BASIS_ROWS, row_ids, wanted)
+        return [
+            BasisRow(artifact_id=UUID(hex=row_id), name=name, version=version, registration=str(UUID(hex=row_id)))
+            for row_id, name, version in rows
+        ]
+
     def commit_all(
         self,
         agent_id: UUID,
@@ -731,9 +795,11 @@ class PostgresArtifactRegistry:
 HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
+        "basis_rows",
         "clear_agent_transient",
         "commit_all",
         "commit_cas",
+        "commit_cas_if_basis",
         "coordinator_epoch",
         "get_agent_state",
         "get_agent_transient",

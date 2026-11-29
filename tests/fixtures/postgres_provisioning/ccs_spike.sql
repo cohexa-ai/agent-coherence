@@ -208,6 +208,74 @@ BEGIN
 END;
 $ccs$;
 
+-- Commit one artifact only while a recorded basis still holds. The target's
+-- and every basis member's anchor are locked FOR UPDATE in one statement, in
+-- the order of the stored ids, so no writer of any of them can land until
+-- this call ends, and two basis commits never wait on each other in a cycle.
+-- Exclusive locks keep a busy basis artifact's own writer from starving.
+-- The basis is then compared in one read: an id whose anchor is gone has
+-- vanished, whatever row remains, so the reserved sentinel key reads as
+-- vanished. Any moved or vanished id is returned with its current version, or
+-- NULL, and nothing is written; otherwise the call is exactly commit_cas.
+CREATE FUNCTION ccs_spike.commit_cas_if_basis(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_commit_token text,
+    p_size_tokens bigint,
+    p_basis_ids text[],
+    p_basis_versions bigint[],
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint,
+    OUT moved_ids text[],
+    OUT moved_versions bigint[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_expected_version IS NULL OR p_basis_versions IS NULL
+       OR array_position(p_basis_versions, NULL) IS NOT NULL
+       OR cardinality(p_basis_versions) IS DISTINCT FROM cardinality(p_basis_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version for artifact % or a member of its basis', p_artifact_id
+            USING ERRCODE = 'CC002';
+    END IF;
+    PERFORM 1 FROM (
+        SELECT n.artifact_id FROM anchor n
+        WHERE n.tenant_id = p_tenant_id AND n.artifact_id = ANY(p_basis_ids || p_artifact_id)
+        ORDER BY n.artifact_id COLLATE "C"
+        FOR UPDATE
+    ) locked;
+    SELECT array_agg(b.id ORDER BY b.id COLLATE "C"), array_agg(a.version ORDER BY b.id COLLATE "C")
+        INTO moved_ids, moved_versions
+        FROM unnest(p_basis_ids, p_basis_versions) AS b(id, expected)
+        LEFT JOIN anchor n ON n.tenant_id = p_tenant_id AND n.artifact_id = b.id
+        LEFT JOIN artifacts a
+          ON n.artifact_id IS NOT NULL AND a.tenant_id = p_tenant_id AND a.artifact_id = b.id
+        WHERE a.version IS DISTINCT FROM b.expected;
+    IF moved_ids IS NOT NULL THEN
+        outcome := 'basis_moved'; RETURN;
+    END IF;
+    SELECT c.outcome, c.current_version, c.captured_generation, c.owner_gen, c.invalidated,
+           c.artifact_name, c.artifact_size_tokens
+        INTO outcome, current_version, captured_generation, owner_gen, invalidated,
+             artifact_name, artifact_size_tokens
+        FROM ccs_spike.commit_cas(
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+        ) c;
+END;
+$ccs$;
+
 -- Commit several artifacts at once, all or none. Every member's anchor is
 -- taken first, in one order every batch shares, so two batches over the same
 -- artifacts never deadlock; a missing member is a loud error before anything
@@ -602,6 +670,7 @@ AS $ccs$ SELECT 1 $ccs$;
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
@@ -621,6 +690,7 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
     WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
 
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;

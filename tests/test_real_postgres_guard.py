@@ -104,6 +104,15 @@ MUST_PASS = frozenset(
         (_REG, "test_opposite_order_batches_never_deadlock"),
         (_REG, "test_a_deadlock_is_retryable_and_lands_nothing"),
         (_REG, "test_a_batch_of_more_than_sixty_four_members_lands_in_one_call"),
+        (_REG, "test_an_unchanged_basis_commits_and_a_moved_or_vanished_one_writes_nothing"),
+        (_REG, "test_a_basis_listing_the_target_behaves_as_unlisted_and_bad_requests_fail_first"),
+        (_REG, "test_racing_basis_commits_on_each_others_basis_have_one_winner"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[commit_cas]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[commit_all]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[persist]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[grant]"),
+        (_REG, "test_a_basis_member_moved_before_the_lock_is_seen_moved"),
+        (_REG, "test_basis_rows_finds_rows_by_registration_or_name_each_once"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

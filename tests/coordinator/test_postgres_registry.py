@@ -1290,3 +1290,196 @@ def test_a_batch_of_more_than_sixty_four_members_lands_in_one_call(store) -> Non
             _seed(cur, member)
     result = store.registry().commit_all(uuid4(), {member: _entry(1) for member in members})
     assert result.versions == {member: 2 for member in members}
+
+
+# --- basis commit -----------------------------------------------------------------
+
+
+def _basis_commit(reg: PostgresArtifactRegistry, basis: dict, target: UUID, agent: UUID, expected: int):
+    return reg.commit_cas_if_basis(basis, target, agent, expected_version=expected, content_hash="basis")
+
+
+@pytest.mark.real_substrate
+def test_an_unchanged_basis_commits_and_a_moved_or_vanished_one_writes_nothing(store) -> None:
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    target, member, gone, agent = uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+        _seed(cur, member, version=3)
+    reg = store.registry()
+    won, _ = _basis_commit(reg, {member: 3}, target, agent, 1)
+    assert won.version == 2
+    with store.owner() as conn, conn.cursor() as cur:
+        before = (_rows(cur, target), _rows(cur, member))
+    assert _basis_commit(reg, {member: 2}, target, agent, 2) == BasisMoved(moved={member: 3})
+    assert _basis_commit(reg, {member: 3, gone: 1}, target, agent, 2) == BasisMoved(moved={gone: None})
+    assert _basis_commit(reg, {member: 3}, target, agent, 1) == BasisMoved(moved={target: 2})
+    assert _basis_commit(reg, {}, uuid4(), agent, 1).moved != {}
+    with store.owner() as conn, conn.cursor() as cur:
+        assert (_rows(cur, target), _rows(cur, member)) == before
+
+
+@pytest.mark.real_substrate
+def test_a_basis_listing_the_target_behaves_as_unlisted_and_bad_requests_fail_first(store) -> None:
+    from ccs.coordinator.registry_protocol import BASIS_MAX_BOUND_IDS  # noqa: PLC0415
+
+    target, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+    reg = store.registry()
+    with pytest.raises(ValueError):
+        _basis_commit(reg, {target: 7}, target, agent, 1)
+    with pytest.raises(ValueError):
+        _basis_commit(reg, {uuid4(): 1 for _ in range(BASIS_MAX_BOUND_IDS)}, target, agent, 1)
+    with pytest.raises(ValueError):
+        _basis_commit(reg, {uuid4(): None}, target, agent, 1)
+    won, _ = _basis_commit(reg, {target: 1}, target, agent, 1)
+    assert won.version == 2
+
+
+@pytest.mark.real_substrate
+def test_racing_basis_commits_on_each_others_basis_have_one_winner(store) -> None:
+    """Write skew: two registries commit X on basis {Y} and Y on basis {X}
+    together. Exactly one wins and the other sees its basis moved."""
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    x, y = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    one, two = store.registry(), store.registry()
+    winners: set[str] = set()
+    for round_no in range(30):
+        with store.owner() as conn, conn.cursor() as cur:
+            cur.execute(f"UPDATE {_SCHEMA}.artifacts SET version = 1 WHERE tenant_id = %s", (_TENANT,))
+            cur.execute(f"DELETE FROM {_SCHEMA}.agent_states WHERE tenant_id = %s", (_TENANT,))
+        results: dict[str, object] = {}
+        start = threading.Barrier(2)
+
+        def _go(name, reg, target, other) -> None:
+            start.wait()
+            results[name] = _basis_commit(reg, {other: 1}, target, uuid4(), 1)
+
+        threads = [
+            threading.Thread(target=_go, args=("x", one, x, y)),
+            threading.Thread(target=_go, args=("y", two, y, x)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        won = [name for name, result in results.items() if isinstance(result, tuple)]
+        moved = [name for name, result in results.items() if isinstance(result, BasisMoved)]
+        assert len(won) == 1 and len(moved) == 1, (round_no, results)
+        winners.update(won)
+    assert winners, "no round produced a winner"
+
+
+def _hold_target_row(dsn: str, target: UUID):
+    """An owner transaction holding the target's artifacts row, so a basis
+    commit stops at its winning write with every anchor already locked."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    conn = psycopg.connect(dsn, autocommit=False)
+    conn.execute(f"SELECT 1 FROM {_SCHEMA}.artifacts WHERE artifact_id = %s FOR UPDATE", (target.hex,))
+    return conn
+
+
+def _in_thread(results: list, call) -> threading.Thread:
+    def _run() -> None:
+        try:
+            results.append(call())
+        except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+            results.append(exc)
+
+    thread = threading.Thread(target=_run)
+    thread.start()
+    return thread
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("peer_call", ["commit_cas", "commit_all", "persist", "grant"])
+def test_a_writer_on_a_basis_member_waits_for_the_basis_commit(store, peer_call: str) -> None:
+    """While a basis commit holds its locks (stopped at its winning write), a
+    writer on a basis member from another registry waits, lands only after the
+    basis commit, and nothing deadlocks; the basis commit saw its basis
+    unchanged."""
+    target, member, agent, peer = uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+        _seed(cur, member)
+    basis_reg, peer_reg = store.registry(lock_timeout_ms=30000), store.registry(lock_timeout_ms=30000)
+    calls = {
+        "commit_cas": lambda: _commit(peer_reg, member, peer, 1),
+        "commit_all": lambda: peer_reg.commit_all(peer, {member: _entry(1)}),
+        "persist": lambda: peer_reg.set_artifact_and_content(member, _artifact(member, 2, "peer"), "x"),
+        "grant": lambda: peer_reg.set_agent_state(member, peer, MESIState.EXCLUSIVE, trigger="write", tick=1),
+    }
+    blocker = _hold_target_row(store.dsn, target)
+    basis_done: list[object] = []
+    peer_done: list[object] = []
+    try:
+        basis_thread = _in_thread(basis_done, lambda: _basis_commit(basis_reg, {member: 1}, target, agent, 1))
+        _waiting_backend(store.dsn, _backend_pid(basis_reg), time.monotonic() + 10)
+        peer_thread = _in_thread(peer_done, calls[peer_call])
+        _waiting_backend(store.dsn, _backend_pid(peer_reg), time.monotonic() + 10)
+        assert not peer_done, "the peer landed while the basis commit held its locks"
+    finally:
+        blocker.rollback()
+        blocker.close()
+    basis_thread.join(15)
+    peer_thread.join(15)
+    assert isinstance(basis_done[0], tuple), basis_done
+    assert not isinstance(peer_done[0], Exception), peer_done
+
+
+@pytest.mark.real_substrate
+def test_a_basis_member_moved_before_the_lock_is_seen_moved(store) -> None:
+    """An owner transaction holds a basis member's anchor, the basis commit
+    waits for it, the member moves and the hold ends: the commit compares
+    after its lock, so it sees the move and writes nothing."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    target, member, agent = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+        _seed(cur, member)
+    reg = store.registry(lock_timeout_ms=30000)
+    done: list[object] = []
+    holder = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        holder.execute(f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (member.hex,))
+        thread = _in_thread(done, lambda: _basis_commit(reg, {member: 1}, target, agent, 1))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 10)
+        holder.execute(f"UPDATE {_SCHEMA}.artifacts SET version = 2 WHERE artifact_id = %s", (member.hex,))
+        holder.commit()
+    finally:
+        holder.close()
+    thread.join(15)
+    assert done == [BasisMoved(moved={member: 2})]
+
+
+@pytest.mark.real_substrate
+def test_basis_rows_finds_rows_by_registration_or_name_each_once(store) -> None:
+    from ccs.coordinator.registry_protocol import BasisRow  # noqa: PLC0415
+
+    one, two, other_tenant = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, one, version=3)
+        _seed(cur, two)
+        _seed(cur, other_tenant, tenant=_OTHER_TENANT)
+    reg = store.registry()
+    rows = reg.basis_rows([str(one), one.hex, str(other_tenant)], [f"{one.hex}.md", f"{two.hex}.md", "missing.md"])
+    assert sorted(rows, key=lambda row: row.artifact_id.hex) == sorted(
+        [
+            BasisRow(artifact_id=one, name=f"{one.hex}.md", version=3, registration=str(one)),
+            BasisRow(artifact_id=two, name=f"{two.hex}.md", version=1, registration=str(two)),
+        ],
+        key=lambda row: row.artifact_id.hex,
+    )
+    assert reg.basis_rows([], []) == []
+    with pytest.raises(ValueError):
+        reg.basis_rows(["not-a-uuid"], [])
