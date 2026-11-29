@@ -861,7 +861,7 @@ def test_a_policy_entry_reads_back_as_itself_beside_the_entries_already_there(
 _UNAPPENDABLE_POLICY_FILES = [
     ("- runbook.md\n- *.md\n", "is not valid YAML, so it loads as no entries"),
     ("- runbook.md\n- 2026-13-45\n", "is not valid YAML, so it loads as no entries"),
-    ("[" * 2000 + "]" * 2000 + "\n", "is not valid YAML, so it loads as no entries"),
+    ("[" * 65 + "]" * 65 + "\n", "is not valid YAML, so it loads as no entries"),
     ("- runbook.md\n- !!bool x\n", "The parser stopped: KeyError: 'x'"),
     ("- runbook.md\n- !!timestamp x\n", "The parser stopped: AttributeError: "),
     ("- runbook.md\n- !!int\n", "The parser stopped: IndexError: "),

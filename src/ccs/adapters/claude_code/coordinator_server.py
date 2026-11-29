@@ -119,6 +119,7 @@ from ccs.adapters.claude_code.policy import (
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
     TrackedArtifactPolicy,
+    load_policy_yaml,
     policy_file_name,
 )
 from ccs.adapters.claude_code.regular_file import (
@@ -10388,7 +10389,7 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
     Node coordinator's ``readPolicyEntries``, and the refusal text matches
     its own except for the parser's words."""
     try:
-        raw = yaml.safe_load(text)
+        raw = load_policy_yaml(text)
     except POLICY_LOAD_ERRORS as exc:
         raise ValueError(_invalid_policy_yaml_message(name, exc)) from None
     if raw is None:
