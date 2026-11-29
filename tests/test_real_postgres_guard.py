@@ -96,6 +96,14 @@ MUST_PASS = frozenset(
         (_REG, "test_a_preempted_holder_cannot_overwrite_the_preempting_commit"),
         (_REG, "test_a_late_promotion_cannot_take_back_a_preempted_artifact"),
         (_REG, "test_a_persist_on_a_missing_artifact_raises_key_error"),
+        (_REG, "test_commit_all_lands_every_member_and_invalidates_each_members_peers"),
+        (_REG, "test_one_refused_member_refuses_the_batch_and_names_each_refusal"),
+        (_REG, "test_commit_all_corruption_outranks_conflicts_and_a_missing_member_outranks_both"),
+        (_REG, "test_commit_all_refuses_a_missing_comparand_and_an_empty_batch"),
+        (_REG, "test_commit_all_locks_in_sorted_order"),
+        (_REG, "test_opposite_order_batches_never_deadlock"),
+        (_REG, "test_a_deadlock_is_retryable_and_lands_nothing"),
+        (_REG, "test_a_batch_of_more_than_sixty_four_members_lands_in_one_call"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

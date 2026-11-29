@@ -1060,3 +1060,233 @@ def test_a_persist_on_a_missing_artifact_raises_key_error(store) -> None:
         reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "x", fence_agent_id=agent)
     with pytest.raises(KeyError):
         reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "x")
+
+
+# --- commit_all -------------------------------------------------------------------
+
+
+def _entry(expected: object, content_hash: str = "b1", size_tokens: object = None):
+    from ccs.core.types import CommitAllEntry  # noqa: PLC0415
+
+    return CommitAllEntry(expected_version=expected, content_hash=content_hash, size_tokens=size_tokens)
+
+
+def _sorted_ids(count: int) -> list[UUID]:
+    return sorted((uuid4() for _ in range(count)), key=lambda value: value.hex)
+
+
+@pytest.mark.real_substrate
+def test_commit_all_lands_every_member_and_invalidates_each_members_peers(store) -> None:
+    from ccs.core.types import MultiCommitResult  # noqa: PLC0415
+
+    x, y = _sorted_ids(2)
+    agent, reader = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y, version=4)
+        _seed_state(cur, x, reader, {"state": "SHARED"})
+    result = store.registry().commit_all(agent, {x: _entry(1), y: _entry(4, "b2", 7)})
+    assert result == MultiCommitResult(versions={x: 2, y: 5}, invalidated={x: (reader,)})
+    with store.owner() as conn, conn.cursor() as cur:
+        expected_x = sorted([(agent.hex, "SHARED", None, None, 2), (reader.hex, "INVALID", None, None, None)])
+        assert _rows(cur, x)[1] == tuple(expected_x)
+        version, generation, content_hash, token, size, writer = _rows(cur, y)[0]
+        assert (version, generation, content_hash, size, writer) == (5, 0, "b2", 7, agent.hex)
+        assert token != _rows(cur, x)[0][3]
+
+
+@pytest.mark.real_substrate
+def test_one_refused_member_refuses_the_batch_and_names_each_refusal(store) -> None:
+    from ccs.core.types import MultiCommitConflict  # noqa: PLC0415
+
+    x, y, z = _sorted_ids(3)
+    agent, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x, version=2)
+        _seed(cur, y)
+        _seed(cur, z)
+        _seed_state(cur, z, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        before = [_rows(cur, member) for member in (x, y, z)]
+    result = store.registry().commit_all(agent, {x: _entry(1), y: _entry(1), z: _entry(1)})
+    assert isinstance(result, MultiCommitConflict)
+    assert set(result.per_artifact) == {x, z}
+    assert (result.per_artifact[x].reason, result.per_artifact[x].current_version) == ("version_mismatch", 2)
+    assert result.per_artifact[z].reason == "other_holder"
+    with store.owner() as conn, conn.cursor() as cur:
+        assert [_rows(cur, member) for member in (x, y, z)] == before
+
+
+@pytest.mark.real_substrate
+def test_commit_all_corruption_outranks_conflicts_and_a_missing_member_outranks_both(store) -> None:
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    x, y = _sorted_ids(2)
+    agent = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x, version=3)
+        _seed(cur, y)
+    reg = store.registry()
+    assert reg.commit_all(agent, {x: _entry(1), y: _entry(9)}) == CasCorruption(1)
+    # Corruption alone, beside a member that would win: still nothing lands.
+    with store.owner() as conn, conn.cursor() as cur:
+        before = [_rows(cur, member) for member in (x, y)]
+    assert reg.commit_all(agent, {x: _entry(3), y: _entry(9)}) == CasCorruption(1)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert [_rows(cur, member) for member in (x, y)] == before
+    with pytest.raises(KeyError):
+        reg.commit_all(agent, {x: _entry(1), y: _entry(9), uuid4(): _entry(1)})
+
+
+@pytest.mark.real_substrate
+def test_commit_all_refuses_a_missing_comparand_and_an_empty_batch(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    x = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        before = _rows(cur, x)
+    reg = store.registry()
+    with pytest.raises(ValueError):
+        reg.commit_all(uuid4(), {})
+    with pytest.raises(ValueError):
+        reg.commit_all(uuid4(), {x: _entry(None)})
+    with store.owner() as conn, conn.cursor() as cur:
+        with pytest.raises(psycopg.DatabaseError) as raised:
+            cur.execute(
+                f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s], ARRAY[NULL]::bigint[], ARRAY['h'], "
+                "ARRAY[NULL]::bigint[], ARRAY['k'])",
+                (_TENANT, x.hex),
+            )
+        assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
+        assert _rows(cur, x) == before
+
+
+def _locked_by_someone(dsn: str, artifact: UUID) -> bool:
+    """Whether another transaction holds the artifact's anchor row lock."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            conn.execute(
+                f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE NOWAIT",
+                (_TENANT, artifact.hex),
+            )
+        except psycopg.errors.LockNotAvailable:
+            return True
+    return False
+
+
+@pytest.mark.real_substrate
+def test_commit_all_locks_in_sorted_order(store) -> None:
+    """A batch given in reverse order takes its anchors in sorted order: while
+    it waits on the middle anchor, it already holds the first and not the last."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    first, middle, last = _sorted_ids(3)
+    with store.owner() as conn, conn.cursor() as cur:
+        for member in (first, middle, last):
+            _seed(cur, member)
+    reg = store.registry(lock_timeout_ms=30000)
+    pid = _backend_pid(reg)
+    done: list[object] = []
+    blocker = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        blocker.execute(f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (middle.hex,))
+        writes = {last: _entry(1), middle: _entry(1), first: _entry(1)}
+        worker = threading.Thread(target=lambda: done.append(reg.commit_all(uuid4(), writes)))
+        worker.start()
+        _waiting_backend(store.dsn, pid, time.monotonic() + 10)
+        assert _locked_by_someone(store.dsn, first), "the first anchor in sorted order was not taken first"
+        assert not _locked_by_someone(store.dsn, last), "an anchor after the blocked one was already taken"
+    finally:
+        blocker.rollback()
+        blocker.close()
+    worker.join(10)
+    assert len(done) == 1
+
+
+@pytest.mark.real_substrate
+def test_opposite_order_batches_never_deadlock(store) -> None:
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    one, two = store.registry(), store.registry()
+    for round_no in range(20):
+        expected = round_no + 1
+        results: list[object] = []
+        start = threading.Barrier(2)
+
+        def _go(reg, writes) -> None:
+            start.wait()
+            try:
+                results.append(reg.commit_all(uuid4(), writes))
+            except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+                results.append(exc)
+
+        threads = [
+            threading.Thread(target=_go, args=(one, {x: _entry(expected), y: _entry(expected)})),
+            threading.Thread(target=_go, args=(two, {y: _entry(expected), x: _entry(expected)})),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        kinds = sorted(type(result).__name__ for result in results)
+        assert kinds == ["MultiCommitConflict", "MultiCommitResult"], (round_no, results)
+
+
+@pytest.mark.real_substrate
+def test_a_deadlock_is_retryable_and_lands_nothing(store) -> None:
+    """A forced cycle: an owner transaction holds Y's anchor and then asks for
+    X's, while the registry's batch holds X and waits on Y. The registry's
+    session detects the deadlock first and is the one rolled back."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+        before = [_rows(cur, member) for member in (x, y)]
+    reg = store.registry(lock_timeout_ms=30000)
+    pid = _backend_pid(reg)
+    outcome: list[object] = []
+    other = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        other.execute("SET LOCAL deadlock_timeout = '20s'")
+        other.execute(f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (y.hex,))
+
+        def _batch() -> None:
+            try:
+                outcome.append(reg.commit_all(uuid4(), {x: _entry(1), y: _entry(1)}))
+            except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+                outcome.append(exc)
+
+        worker = threading.Thread(target=_batch)
+        worker.start()
+        _waiting_backend(store.dsn, pid, time.monotonic() + 10)
+        closer = threading.Thread(
+            target=lambda: other.execute(
+                f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (x.hex,)
+            )
+        )
+        closer.start()
+        worker.join(15)
+        closer.join(15)
+    finally:
+        other.rollback()
+        other.close()
+    assert len(outcome) == 1 and isinstance(outcome[0], CasRetryable), outcome
+    assert outcome[0].cause == "40P01"
+    with store.owner() as conn, conn.cursor() as cur:
+        assert [_rows(cur, member) for member in (x, y)] == before
+
+
+@pytest.mark.real_substrate
+def test_a_batch_of_more_than_sixty_four_members_lands_in_one_call(store) -> None:
+    members = _sorted_ids(80)
+    with store.owner() as conn, conn.cursor() as cur:
+        for member in members:
+            _seed(cur, member)
+    result = store.registry().commit_all(uuid4(), {member: _entry(1) for member in members})
+    assert result.versions == {member: 2 for member in members}

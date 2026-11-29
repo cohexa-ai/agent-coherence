@@ -70,7 +70,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -84,6 +84,7 @@ from ccs.coordinator.registry_protocol import (
     EPOCH_BUMP_TRIGGERS,
     SWEEP_RECLAIM_TRIGGERS,
     CasResult,
+    MultiCasResult,
     ReclamationSlot,
     RetentionPolicy,
     acquire_by_deadline,
@@ -100,7 +101,7 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
-from ccs.core.types import Artifact, CasCorruption
+from ccs.core.types import Artifact, CasCorruption, CommitAllEntry, MultiCommitConflict, MultiCommitResult
 
 if TYPE_CHECKING:
     from threading import Event
@@ -148,6 +149,10 @@ _CALL_PERSIST = (
     "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_COMMIT_ALL = (
+    "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
+    "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s)"
+)
 _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
     "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
@@ -309,6 +314,28 @@ def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, .
             f"commit_not_allowed agent={agent_id} artifact={artifact_id} (write grant revoked)", **pair
         )
     return PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
+
+
+def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> MultiCasResult:
+    """The shipped outcome of a batch: corruption outranks every refusal, any
+    refusal refuses the batch, and otherwise every member won."""
+    refusals = {}
+    versions, invalidated = {}, {}
+    for member, outcome, current, captured, owner, peers in rows:
+        artifact_id = members[member]
+        if outcome == _prov.OUTCOME_CORRUPTION:
+            return CasCorruption(current)
+        if outcome == _prov.OUTCOME_WIN:
+            versions[artifact_id] = current
+            if peers:
+                invalidated[artifact_id] = tuple(UUID(hex=agent) for agent in peers)
+        elif outcome in _REFUSALS:
+            refusals[artifact_id] = refusal_with_generation_pair(outcome, current, (captured, owner))
+        else:
+            raise PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
+    if refusals:
+        return MultiCommitConflict(per_artifact=refusals)
+    return MultiCommitResult(versions=versions, invalidated=invalidated)
 
 
 def _key(value: UUID | str) -> str:
@@ -498,6 +525,35 @@ class PostgresArtifactRegistry:
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return _cas_result(artifact_id, row, content_hash)
 
+    def commit_all(
+        self,
+        agent_id: UUID,
+        writes: Mapping[UUID, CommitAllEntry],
+        *,
+        tick: int = 0,
+        trigger: str = "commit_all",
+    ) -> MultiCasResult:
+        """Commit every member or none, in one call: the store takes the
+        members' anchors in one shared order, decides each member as
+        ``commit_cas`` does, and applies all of them only when none was
+        refused. ``tick`` and ``trigger`` are accepted and unused."""
+        if not writes:
+            raise ValueError("commit_all needs at least one write")
+        members = {_key(artifact_id): UUID(_key(artifact_id)) for artifact_id in writes}
+        checked = [
+            _CasWrite(entry.expected_version, entry.content_hash, entry.size_tokens) for entry in writes.values()
+        ]
+        params = (
+            _key(agent_id),
+            list(members),
+            [write.expected_version for write in checked],
+            [write.content_hash for write in checked],
+            [write.size_tokens for write in checked],
+            [uuid4().hex for _ in checked],
+        )
+        rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
+        return _multi_result(members, rows)
+
     def set_artifact_and_content(
         self,
         artifact_id: UUID,
@@ -676,6 +732,7 @@ HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
         "clear_agent_transient",
+        "commit_all",
         "commit_cas",
         "coordinator_epoch",
         "get_agent_state",

@@ -208,6 +208,131 @@ BEGIN
 END;
 $ccs$;
 
+-- Commit several artifacts at once, all or none. Every member's anchor is
+-- taken first, in one order every batch shares, so two batches over the same
+-- artifacts never deadlock; a missing member is a loud error before anything
+-- is decided. Each member is then decided from its own read, in the same order
+-- of legs as commit_cas: corruption on any member ends the call at once, and
+-- any refused member refuses the batch, returning every refused member with
+-- its pair and writing nothing. Otherwise every member takes a won commit's
+-- writes. No member write adds a writer, so the call opens no subtransaction.
+CREATE FUNCTION ccs_spike.commit_all(
+    p_tenant_id text,
+    p_agent text,
+    p_artifact_ids text[],
+    p_expected_versions bigint[],
+    p_content_hashes text[],
+    p_size_tokens bigint[],
+    p_commit_tokens text[]
+)
+RETURNS TABLE (
+    member text,
+    outcome text,
+    current_version bigint,
+    captured_generation bigint,
+    owner_gen bigint,
+    invalidated text[],
+    artifact_name text,
+    artifact_size_tokens bigint
+)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_order int[];
+    v_i int;
+    v_versions bigint[];
+    v_version bigint;
+    v_refused boolean := false;
+BEGIN
+    -- A comparison with NULL is never true, so a member without an expected
+    -- version would pass both version checks; refuse the batch first.
+    IF p_expected_versions IS NULL OR array_position(p_expected_versions, NULL) IS NOT NULL
+       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
+            USING ERRCODE = 'CC002';
+    END IF;
+    SELECT array_agg(i ORDER BY p_artifact_ids[i] COLLATE "C") INTO v_order
+        FROM generate_subscripts(p_artifact_ids, 1) AS i;
+    FOREACH v_i IN ARRAY v_order LOOP
+        UPDATE anchor SET forced_writes = forced_writes + 1
+            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_ids[v_i];
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_ids[v_i]
+                USING ERRCODE = 'CC001';
+        END IF;
+    END LOOP;
+
+    FOREACH v_i IN ARRAY v_order LOOP
+        member := p_artifact_ids[v_i];
+        SELECT a.version, a.owner_generation, s.read_generation
+            INTO STRICT current_version, owner_gen, captured_generation
+            FROM artifacts a
+            LEFT JOIN agent_states s
+              ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = member;
+        outcome := NULL;
+        IF p_expected_versions[v_i] > current_version THEN
+            outcome := 'corruption';
+            RETURN NEXT;
+            RETURN;
+        ELSIF p_expected_versions[v_i] < current_version THEN
+            outcome := 'version_mismatch';
+        ELSIF EXISTS (
+            SELECT 1 FROM agent_states h
+            WHERE h.tenant_id = p_tenant_id AND h.artifact_id = member
+              AND h.agent <> p_agent AND h.state IN ('MODIFIED', 'EXCLUSIVE')
+        ) THEN
+            outcome := 'other_holder';
+        ELSIF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+            outcome := 'stale_read_generation';
+        END IF;
+        IF outcome IS NOT NULL THEN
+            v_refused := true;
+            RETURN NEXT;
+        END IF;
+        v_versions[v_i] := current_version;
+    END LOOP;
+    IF v_refused THEN
+        RETURN;
+    END IF;
+
+    FOREACH v_i IN ARRAY v_order LOOP
+        member := p_artifact_ids[v_i];
+        v_version := v_versions[v_i];
+        UPDATE artifacts a
+            SET version = a.version + 1,
+                content_hash = p_content_hashes[v_i],
+                commit_token = p_commit_tokens[v_i],
+                size_tokens = coalesce(p_size_tokens[v_i], a.size_tokens),
+                last_writer_id = p_agent,
+                updated_at = now()
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = member
+            RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+        WITH moved AS (
+            UPDATE agent_states s
+                SET state = 'INVALID',
+                    granted_at_tick = CASE WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN NULL ELSE s.granted_at_tick END
+                WHERE s.tenant_id = p_tenant_id AND s.artifact_id = member
+                  AND s.agent <> p_agent AND s.state <> 'INVALID'
+                RETURNING s.agent
+        )
+        SELECT coalesce(array_agg(m.agent ORDER BY m.agent), '{}') INTO invalidated FROM moved m;
+        INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, last_observed_version)
+            VALUES (p_tenant_id, member, p_agent, 'SHARED', v_version + 1)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = 'SHARED', last_observed_version = excluded.last_observed_version;
+        outcome := 'win';
+        current_version := v_version + 1;
+        captured_generation := NULL;
+        owner_gen := NULL;
+        RETURN NEXT;
+    END LOOP;
+END;
+$ccs$;
+
 -- The only sanctioned way to change an agent's stable state: the anchor
 -- forced write, then every rule a transition carries, decided from the row
 -- read under that lock. The caller passes what its trigger means (whether
@@ -477,6 +602,7 @@ AS $ccs$ SELECT 1 $ccs$;
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
@@ -495,6 +621,7 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
     WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
 
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;

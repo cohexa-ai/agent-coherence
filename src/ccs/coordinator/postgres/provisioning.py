@@ -220,6 +220,7 @@ _ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
 _TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
 _SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
 _PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
+_COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -342,6 +343,35 @@ EXCEPTION WHEN unique_violation THEN
     END IF;
     {{deny}}"""
 
+# A won commit's writes, shared by commit_cas and each member of commit_all:
+# the version moves, every other agent holding a copy is invalidated (dropping
+# its grant tick if it held the artifact for writing), and the committer ends
+# SHARED, having observed the new version, with its claim and grant tick
+# untouched. Rendered with the names of the caller's variables.
+_WIN_WRITES_SQL = """\
+UPDATE artifacts a
+    SET version = a.version + 1,
+        content_hash = {content_hash},
+        commit_token = {commit_token},
+        size_tokens = coalesce({size_tokens}, a.size_tokens),
+        last_writer_id = p_agent,
+        updated_at = now()
+    WHERE a.tenant_id = p_tenant_id AND a.artifact_id = {artifact}
+    RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+WITH moved AS (
+    UPDATE agent_states s
+        SET state = 'INVALID',
+            granted_at_tick = CASE WHEN s.state IN {holder_states} THEN NULL ELSE s.granted_at_tick END
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = {artifact}
+          AND s.agent <> p_agent AND s.state <> 'INVALID'
+        RETURNING s.agent
+)
+SELECT coalesce(array_agg(m.agent ORDER BY m.agent), '{{}}') INTO invalidated FROM moved m;
+INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, last_observed_version)
+    VALUES (p_tenant_id, {artifact}, p_agent, 'SHARED', {version} + 1)
+    ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+        SET state = 'SHARED', last_observed_version = excluded.last_observed_version;"""
+
 _ARBITRATION_FN_DDL = """\
 CREATE FUNCTION {sch}.{fn_name}(
     p_tenant_id text,
@@ -425,28 +455,7 @@ BEGIN
     -- observed the new version, with its claim and grant tick untouched. No
     -- write here adds a MODIFIED or EXCLUSIVE holder, so none can meet the
     -- one-writer index.
-    UPDATE artifacts a
-        SET version = a.version + 1,
-            content_hash = p_content_hash,
-            commit_token = p_commit_token,
-            size_tokens = coalesce(p_size_tokens, a.size_tokens),
-            last_writer_id = p_agent,
-            updated_at = now()
-        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
-        RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
-    WITH moved AS (
-        UPDATE agent_states s
-            SET state = 'INVALID',
-                granted_at_tick = CASE WHEN s.state IN {holder_states} THEN NULL ELSE s.granted_at_tick END
-            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
-              AND s.agent <> p_agent AND s.state <> 'INVALID'
-            RETURNING s.agent
-    )
-    SELECT coalesce(array_agg(m.agent ORDER BY m.agent), '{{}}') INTO invalidated FROM moved m;
-    INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, last_observed_version)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'SHARED', v_version + 1)
-        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-            SET state = 'SHARED', last_observed_version = excluded.last_observed_version;
+    {win_writes}
     outcome := '{win}'; current_version := v_version + 1;
 END;
 $ccs$;"""
@@ -473,6 +482,110 @@ _FUNCTIONS_DDL = """\
 -- statement's transaction; on an autocommit connection the whole decision is
 -- one transaction.
 {arbitration_fn}
+
+-- Commit several artifacts at once, all or none. Every member's anchor is
+-- taken first, in one order every batch shares, so two batches over the same
+-- artifacts never deadlock; a missing member is a loud error before anything
+-- is decided. Each member is then decided from its own read, in the same order
+-- of legs as commit_cas: corruption on any member ends the call at once, and
+-- any refused member refuses the batch, returning every refused member with
+-- its pair and writing nothing. Otherwise every member takes a won commit's
+-- writes. No member write adds a writer, so the call opens no subtransaction.
+CREATE FUNCTION {sch}.commit_all(
+    p_tenant_id text,
+    p_agent text,
+    p_artifact_ids text[],
+    p_expected_versions bigint[],
+    p_content_hashes text[],
+    p_size_tokens bigint[],
+    p_commit_tokens text[]
+)
+RETURNS TABLE (
+    member text,
+    outcome text,
+    current_version bigint,
+    captured_generation bigint,
+    owner_gen bigint,
+    invalidated text[],
+    artifact_name text,
+    artifact_size_tokens bigint
+)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_order int[];
+    v_i int;
+    v_versions bigint[];
+    v_version bigint;
+    v_refused boolean := false;
+BEGIN
+    -- A comparison with NULL is never true, so a member without an expected
+    -- version would pass both version checks; refuse the batch first.
+    IF p_expected_versions IS NULL OR array_position(p_expected_versions, NULL) IS NOT NULL
+       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
+            USING ERRCODE = '{null_comparand}';
+    END IF;
+    SELECT array_agg(i ORDER BY p_artifact_ids[i] COLLATE "C") INTO v_order
+        FROM generate_subscripts(p_artifact_ids, 1) AS i;
+    FOREACH v_i IN ARRAY v_order LOOP
+        UPDATE anchor SET forced_writes = forced_writes + 1
+            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_ids[v_i];
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_ids[v_i]
+                USING ERRCODE = '{missing_artifact}';
+        END IF;
+    END LOOP;
+
+    FOREACH v_i IN ARRAY v_order LOOP
+        member := p_artifact_ids[v_i];
+        SELECT a.version, a.owner_generation, s.read_generation
+            INTO STRICT current_version, owner_gen, captured_generation
+            FROM artifacts a
+            LEFT JOIN agent_states s
+              ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = member;
+        outcome := NULL;
+        IF p_expected_versions[v_i] > current_version THEN
+            outcome := '{corruption}';
+            RETURN NEXT;
+            RETURN;
+        ELSIF p_expected_versions[v_i] < current_version THEN
+            outcome := '{version_mismatch}';
+        ELSIF EXISTS (
+            SELECT 1 FROM agent_states h
+            WHERE h.tenant_id = p_tenant_id AND h.artifact_id = member
+              AND h.agent <> p_agent AND h.state IN {holder_states}
+        ) THEN
+            outcome := '{other_holder}';
+        ELSIF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+            outcome := '{stale_read_generation}';
+        END IF;
+        IF outcome IS NOT NULL THEN
+            v_refused := true;
+            RETURN NEXT;
+        END IF;
+        v_versions[v_i] := current_version;
+    END LOOP;
+    IF v_refused THEN
+        RETURN;
+    END IF;
+
+    FOREACH v_i IN ARRAY v_order LOOP
+        member := p_artifact_ids[v_i];
+        v_version := v_versions[v_i];
+        {member_win_writes}
+        outcome := '{win}';
+        current_version := v_version + 1;
+        captured_generation := NULL;
+        owner_gen := NULL;
+        RETURN NEXT;
+    END LOOP;
+END;
+$ccs$;
 
 -- The only sanctioned way to change an agent's stable state: the anchor
 -- forced write, then every rule a transition carries, decided from the row
@@ -753,6 +866,21 @@ def _one_writer_trap(deny: str, indent: int) -> str:
     return "\n".join([first, *(" " * indent + line for line in rest)])
 
 
+def _win_writes(artifact: str, values: str, indent: int) -> str:
+    """The won commit's writes for one artifact variable, given the content
+    hash, commit token, size and deciding version variables, in that order."""
+    content_hash, commit_token, size_tokens, version = (name.strip() for name in values.split(","))
+    sql = _WIN_WRITES_SQL.format(
+        artifact=artifact,
+        content_hash=content_hash,
+        commit_token=commit_token,
+        size_tokens=size_tokens,
+        version=version,
+        holder_states=_HOLDER_STATES_SQL,
+    )
+    return _indented(sql, indent)
+
+
 def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     """One template for the real arbitration function and any variant of it
     that a test builds by replacing the grant leg."""
@@ -761,7 +889,7 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
         sch=sch,
         fn_name=fn_name,
         grant_leg=grant_leg,
-        holder_states=_HOLDER_STATES_SQL,
+        win_writes=_win_writes("p_artifact_id", "p_content_hash, p_commit_token, p_size_tokens, v_version", 4),
         missing_artifact=MISSING_ARTIFACT_SQLSTATE,
         null_comparand=NULL_COMPARAND_SQLSTATE,
         **_OUTCOME_FIELDS,
@@ -772,6 +900,7 @@ def _signatures(sch: str) -> list[str]:
     """Every function the script creates, as REVOKE and GRANT name it."""
     return [
         f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
+        f"{sch}.commit_all({_COMMIT_ALL_ARG_TYPES})",
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
         f"{sch}.set_artifact_and_content({_PERSIST_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
@@ -807,6 +936,13 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         transition_trap=_one_writer_trap(_transition_deny(), 8),
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),
+        member_win_writes=_win_writes(
+            "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
+        ),
+        corruption=OUTCOME_CORRUPTION,
+        version_mismatch=OUTCOME_VERSION_MISMATCH,
+        other_holder=OUTCOME_OTHER_HOLDER,
+        null_comparand=NULL_COMPARAND_SQLSTATE,
         holder_states=_HOLDER_STATES_SQL,
         win=OUTCOME_WIN,
         not_held=OUTCOME_NOT_HELD,

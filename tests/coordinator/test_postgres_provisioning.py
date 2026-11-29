@@ -164,6 +164,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
     """Every function's signature, as the script's privilege statements name them."""
     return (
         f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint)",
+        f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[])",
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
         f"{schema}.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
@@ -178,6 +179,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         *_FROZEN_COLUMNS,
         provisioning.ARBITRATION_FUNCTION,
         provisioning.GRANT_TRANSITION_FUNCTION,
+        "commit_all",
         "set_artifact_and_content",
         "set_agent_transient",
         "clear_agent_transient",
@@ -356,6 +358,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
     for name in (
         provisioning.ARBITRATION_FUNCTION,
         provisioning.GRANT_TRANSITION_FUNCTION,
+        "commit_all",
         "set_artifact_and_content",
         "set_agent_transient",
         "clear_agent_transient",
@@ -584,7 +587,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "clear_agent_transient", "commit_cas", "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+            "clear_agent_transient", "commit_all", "commit_cas", "set_agent_state", "set_agent_transient",
+            "set_artifact_and_content",
         )
     ]
     cur.execute(
@@ -641,8 +645,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "clear_agent_transient", "commit_cas", "schema_version", "set_agent_state", "set_agent_transient",
-        "set_artifact_and_content",
+        "clear_agent_transient", "commit_all", "commit_cas", "schema_version", "set_agent_state",
+        "set_agent_transient", "set_artifact_and_content",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -754,6 +758,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.set_agent_state('t', 'a1', 'x', 'SHARED')",
         f"SELECT {schema}.set_agent_transient('t', 'a1', 'x', 'ISG', 0)",
         f"SELECT {schema}.set_artifact_and_content('t', 'a1', NULL, 'a1', 9, 'h', NULL, NULL, 'k')",
+        f"SELECT * FROM {schema}.commit_all('t', 'x', ARRAY['a1'], ARRAY[1]::bigint[], ARRAY['h'], "
+        "ARRAY[NULL]::bigint[], ARRAY['k'])",
         f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
@@ -958,6 +964,11 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         ),
         lambda: cur.execute(
             f"SELECT {_IT_SCHEMA}.set_artifact_and_content(%s, %s, NULL, 'x', 9, 'h', NULL, NULL, 'k')",
+            (tenant, artifact),
+        ),
+        lambda: cur.execute(
+            f"SELECT * FROM {_IT_SCHEMA}.commit_all(%s, 'intruder', ARRAY[%s], ARRAY[0]::bigint[], ARRAY['h'], "
+            "ARRAY[NULL]::bigint[], ARRAY['k'])",
             (tenant, artifact),
         ),
     )
