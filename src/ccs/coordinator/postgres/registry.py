@@ -13,8 +13,9 @@ processes or hosts are arbitrated by the store, not by a lock in any one
 process. Reads are single tenant-scoped statements.
 
 Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
-paths need are hosted (:data:`HOSTED_MEMBERS`), and every other member raises
-``NotImplementedError`` naming itself. Nothing in the library selects this
+paths need, the session, checkpoint and transfer-record members, and the reads
+they depend on are hosted (:data:`HOSTED_MEMBERS`), and every other member
+raises ``NotImplementedError`` naming itself. Nothing in the library selects this
 registry yet, and it is not a supported backend.
 
 The read-generation fence, stated exactly: An ABSENT read-generation is
@@ -51,6 +52,12 @@ lost:
   (transients, peers moved to INVALID) for the transient sweep to clear.
 - A sweep re-reads and then reclaims in separate calls, so a grant renewed in
   between can be reclaimed; the fence then refuses the victim's next commit.
+- A transfer record's status write relabels whatever record the path holds
+  when it runs. When another host supersedes the record between a caller's
+  read and its status write (settling a handoff, or labelling it after an
+  acquire), the new record takes the label meant for the old one and the
+  caller is told its write landed. A status write conditioned on the record
+  read is not offered yet.
 
 Errors. The store's answer, never its message, decides what a failed call
 raises. A connection lost after a call was sent raises
@@ -64,6 +71,18 @@ the bind check; a missing artifact raises ``KeyError``; a missing comparand or
 an artifact named twice in a batch raises ``ValueError``; any other
 error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
 raised error carries the driver's message or chains the driver's exception.
+
+Transfers. ``transfer_grants`` decides every path with the decision the
+shipped registries share, from one read of the paths, and sends the result to
+one function that takes each path's anchor and writes only if the paths are
+as decided; paths that moved in between are decided again, a few times at
+most. The holder's move goes through the grant transition.
+
+Sessions. The store keys a session by the SHA-256 of its token and lists it
+only by the SHA-256 of that key, so no token leaves this process. The sweep's
+enumeration names a session this registry captured by its token and any other
+by a :class:`SessionHandle`, which ``release_session`` accepts and every read
+ignores.
 
 Binding. The constructor refuses, before connecting, an unsafe schema name
 and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
@@ -79,9 +98,13 @@ registry stores them, and states are stored by name.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 import logging
 import threading
-from collections.abc import Iterable, Iterator, Mapping
+import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -93,20 +116,30 @@ from ccs.coordinator.postgres import provisioning as _prov
 from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
+    HANDOFF_TRIGGER,
     SWEEP_RECLAIM_TRIGGERS,
     BasisCasResult,
     BasisMoved,
     BasisRow,
     CaptureResult,
     CasResult,
+    CheckpointMember,
+    CheckpointRecord,
     MultiCasResult,
     ReclamationSlot,
     RetentionPolicy,
+    TransferDecision,
+    TransferPathView,
+    TransferRecord,
+    TransferRequest,
     acquire_by_deadline,
     basis_comparands,
+    decide_transfer_grant,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
+    require_storable_transfer_status,
+    transfer_record_live,
 )
 from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import (
@@ -128,13 +161,20 @@ from ccs.core.types import (
     CommitAllEntry,
     MultiCommitConflict,
     MultiCommitResult,
+    TransferGrantOutcome,
     VersionedReadRejection,
 )
 
 if TYPE_CHECKING:
     from threading import Event
 
-__all__ = ["HOSTED_MEMBERS", "PostgresArtifactRegistry", "PostgresBindingError", "PostgresRegistryConfig"]
+__all__ = [
+    "HOSTED_MEMBERS",
+    "PostgresArtifactRegistry",
+    "PostgresBindingError",
+    "PostgresRegistryConfig",
+    "SessionHandle",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +214,29 @@ _SQL_BASIS_ROWS = (
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
 )
+_CHECKPOINT_COLUMNS = (
+    "checkpoint_id, name, owner, created_at, created_at_tick, window_min, window_max, "
+    "restore_status, restore_updated_at, pin_refcount, receiver, registered_by"
+)
+_SQL_CHECKPOINT = (
+    f"SELECT {_CHECKPOINT_COLUMNS} FROM {{sch}}.workspace_checkpoints WHERE tenant_id = %s AND checkpoint_id = %s"
+)
+# Binary order, as the SQLite registry and a Python sort have it.
+_SQL_CHECKPOINTS = (
+    f"SELECT {_CHECKPOINT_COLUMNS} FROM {{sch}}.workspace_checkpoints WHERE tenant_id = %s "
+    'ORDER BY created_at, checkpoint_id COLLATE "C"'
+)
+_SQL_TRANSFER_RECORD = (
+    "SELECT to_jsonb(t) - 'tenant_id', a.version FROM {sch}.transfer_records t "
+    "JOIN {sch}.artifacts a ON a.tenant_id = t.tenant_id AND a.artifact_id = t.artifact_id "
+    "WHERE t.tenant_id = %s AND t.artifact_id = %s"
+)
+_SQL_CHECKPOINT_MEMBERS = (
+    "SELECT member_path, artifact_id, native_token, fingerprint, captured_at, absent, dirty_during_window, "
+    "arbitration_tier, restore_tier, pin_state, restore_outcome, deleted_at_restore "
+    "FROM {sch}.workspace_checkpoint_members WHERE tenant_id = %s AND checkpoint_id = %s "
+    'ORDER BY member_path COLLATE "C"'
+)
 
 
 class _ArtifactRow(NamedTuple):
@@ -211,6 +274,9 @@ _CALL_PERSIST = (
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_SESSION_CUT = "SELECT artifact_id, version FROM {sch}.session_cut(%s, %s)"
 _CALL_SESSION_OWNER = "SELECT owner, created_at_tick FROM {sch}.session_owner(%s, %s)"
+_CALL_SESSION_HANDLES = "SELECT reap_handle, owner, created_at_tick FROM {sch}.session_handles(%s)"
+_CALL_SESSION_TOTAL = "SELECT {sch}.session_total(%s)"
+_CALL_RELEASE_SESSION = "SELECT {sch}.release_session(%s, %s)"
 _CALL_CAPTURE = (
     "SELECT missing, cut_ids, cut_versions FROM {sch}.capture_version_vector(%s, %s, %s, %s, %s)"
 )
@@ -227,6 +293,18 @@ _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
     "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
 )
+_CALL_CREATE_CHECKPOINT = "SELECT {sch}.create_checkpoint(%s, %s::jsonb, %s::jsonb)"
+_CALL_CHECKPOINT_STATUS = "SELECT {sch}.set_checkpoint_restore_status(%s, %s, %s, %s)"
+_CALL_MEMBER_RESTORE = "SELECT {sch}.set_checkpoint_member_restore(%s, %s, %s, %s, %s)"
+_CALL_MEMBER_PIN = "SELECT {sch}.set_checkpoint_member_pin(%s, %s, %s, %s, %s)"
+_CALL_REFCOUNT = "SELECT outcome, current_count FROM {sch}.adjust_checkpoint_pin_refcount(%s, %s, %s)"
+_CALL_CLAIM = "SELECT holder, newly_claimed FROM {sch}.claim_checkpoint_registration(%s, %s, %s)"
+_CALL_TRANSFER_PATHS = "SELECT {sch}.transfer_paths(%s, %s, %s, %s)::text"
+_CALL_TRANSFER_GRANTS = (
+    "SELECT outcome, views FROM {sch}.transfer_grants(%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)"
+)
+_CALL_TRANSFER_STATUS = "SELECT {sch}.set_transfer_status(%s, %s, %s, %s, %s)"
+_CALL_EVICT_TRANSFERS = "SELECT {sch}.evict_transfer_records(%s, %s)"
 
 
 class PostgresBindingError(RuntimeError):
@@ -313,12 +391,38 @@ def _require_int(name: str, value: object) -> int:
     return value
 
 
-def _require_token(token: object) -> str:
-    # Postgres text cannot hold a NUL; the token itself stays out of the
-    # message, since a session token is a bearer value.
+def _token_bytes(token: object) -> bytes:
+    """The token as the UTF-8 it is hashed from. Postgres text cannot hold a
+    NUL; the token itself stays out of the message, since it is a bearer
+    value."""
     if not isinstance(token, str) or "\x00" in token:
         raise ValueError("unusable session token")
-    return token
+    try:
+        return token.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("unusable session token") from None
+
+
+class SessionHandle(str):
+    """A session named by its reap handle rather than its token, as
+    :meth:`PostgresArtifactRegistry.all_session_meta` lists a session that
+    registry did not capture. ``release_session`` releases the session it
+    names; a read under it finds nothing. Recognised by type, never by its
+    text, so a string that arrives from a caller is always read as a token."""
+
+    __slots__ = ()
+
+
+def _session_key(token: str) -> str:
+    """What the store keys a session by: the SHA-256 of its token, so the
+    token itself never reaches the store."""
+    return hashlib.sha256(_token_bytes(token)).hexdigest()
+
+
+def _reap_handle(key: str) -> str:
+    """What the store lists a session by: the SHA-256 of its key's bytes,
+    matching the store's own generated column."""
+    return hashlib.sha256(bytes.fromhex(key)).hexdigest()
 
 
 def _require_tenant(tenant: object) -> str:
@@ -461,6 +565,184 @@ def _key(value: UUID | str) -> str:
     return (value if isinstance(value, UUID) else UUID(str(value))).hex
 
 
+# The same refusals, in the same words, as the shipped registries.
+_OWNERLESS_CHECKPOINT = (
+    "create_checkpoint requires an owner: a checkpoint manifest "
+    "without owner metadata is unrepresentable (fail-closed; the "
+    "owner is provenance — who took it — and the restore "
+    "registration's authorization reads the optional receiver "
+    "instead)"
+)
+_PREREGISTERED_CHECKPOINT = (
+    "create_checkpoint: a new manifest cannot arrive already "
+    "registered — the registration claim is made only through "
+    "claim_checkpoint_registration"
+)
+
+
+def _require_new_checkpoint(checkpoint: CheckpointRecord) -> None:
+    if checkpoint.owner is None:
+        raise ValueError(_OWNERLESS_CHECKPOINT)
+    if checkpoint.registered_by is not None:
+        raise ValueError(_PREREGISTERED_CHECKPOINT)
+
+
+def _hex(value: UUID | None) -> str | None:
+    return None if value is None else _key(value)
+
+
+def _uuid(value: str | None) -> UUID | None:
+    return None if value is None else UUID(hex=value)
+
+
+def _checkpoint_json(checkpoint: CheckpointRecord) -> str:
+    """The header as the store's row type reads it; ``registered_by`` is set
+    only by a claim."""
+    header = {
+        name: getattr(checkpoint, name)
+        for name in ("checkpoint_id", "name", "created_at", "created_at_tick", "window_min", "window_max")
+    }
+    header.update(
+        owner=_hex(checkpoint.owner),
+        receiver=_hex(checkpoint.receiver),
+        restore_status=checkpoint.restore_status,
+        restore_updated_at=checkpoint.restore_updated_at,
+        pin_refcount=_require_int("pin_refcount", checkpoint.pin_refcount),
+    )
+    return json.dumps(header)
+
+
+def _members_json(members: Iterable[CheckpointMember]) -> str:
+    rows = [{**dataclasses.asdict(member), "artifact_id": _hex(member.artifact_id)} for member in members]
+    return json.dumps(rows)
+
+
+def _checkpoint_record(row: tuple[Any, ...]) -> CheckpointRecord:
+    (checkpoint_id, name, owner, created_at, tick, window_min, window_max, *rest) = row
+    restore_status, restore_updated_at, pin_refcount, receiver, registered_by = rest
+    return CheckpointRecord(
+        checkpoint_id=checkpoint_id,
+        name=name,
+        owner=UUID(hex=owner),
+        created_at=created_at,
+        created_at_tick=tick,
+        window_min=window_min,
+        window_max=window_max,
+        restore_status=restore_status,
+        restore_updated_at=restore_updated_at,
+        pin_refcount=pin_refcount,
+        receiver=_uuid(receiver),
+        registered_by=_uuid(registered_by),
+    )
+
+
+def _checkpoint_member(row: tuple[Any, ...]) -> CheckpointMember:
+    path, artifact_id, *rest = row
+    return CheckpointMember(path, _uuid(artifact_id), *rest)
+
+
+def _checkpoint_missing(checkpoint_id: str) -> KeyError:
+    return KeyError(f"checkpoint {checkpoint_id!r} not in registry")
+
+
+def _member_missing(checkpoint_id: str, member_path: str) -> KeyError:
+    return KeyError(f"member {member_path!r} of checkpoint {checkpoint_id!r} not in registry")
+
+
+# How many decisions a transfer makes before it gives up on paths that keep
+# moving between its read and its apply.
+_TRANSFER_DECISIONS = 3
+# What the handoff trigger means for the holder's INVALID move, from the
+# shipped trigger sets, as for every other transition.
+_HANDOFF_FLAGS = _TransitionFlags.for_trigger(HANDOFF_TRIGGER)
+
+
+@dataclass(frozen=True)
+class _Transfer:
+    """One transfer request, its clock, and its paths in request order."""
+
+    request: TransferRequest
+    now: float
+    artifact_ids: tuple[UUID, ...]
+    holders: tuple[UUID, ...]
+
+    @classmethod
+    def of(cls, request: TransferRequest, now: float) -> _Transfer:
+        artifact_ids = tuple(UUID(hex=_key(artifact_id)) for artifact_id in request.holders)
+        holders = tuple(UUID(hex=_key(holder)) for holder in request.holders.values())
+        return cls(request, now, artifact_ids, holders)
+
+    def params(self) -> tuple[list[str], list[str], str]:
+        """The paths and successor as the store's functions take them."""
+        ids = [artifact_id.hex for artifact_id in self.artifact_ids]
+        return ids, [holder.hex for holder in self.holders], _key(self.request.successor)
+
+
+def _transfer_record(row: Mapping[str, Any]) -> TransferRecord:
+    """A stored record as the shipped registries return it; a cause this
+    build does not know is read back as stored."""
+    return TransferRecord(
+        artifact_id=UUID(hex=row["artifact_id"]),
+        giver=UUID(hex=row["giver"]),
+        holder=UUID(hex=row["holder"]),
+        successor=UUID(hex=row["successor"]),
+        version_at_transfer=row["version_at_transfer"],
+        hold_shape=MESIState[row["hold_shape"]],
+        cause=row["cause"],
+        superseded_successor=_uuid(row["superseded_successor"]),
+        status=row["status"],
+        counterparty=_uuid(row["counterparty"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _transfer_view(artifact_id: UUID, holder: UUID, path: Mapping[str, Any]) -> TransferPathView:
+    version = path["version"]
+    record = _transfer_record(path["record"]) if path["record"] else None
+    state = path["holder_state"]
+    return TransferPathView(
+        artifact_id=artifact_id,
+        holder=holder,
+        current_version=version,
+        record=record,
+        live=record is not None and version is not None and transfer_record_live(record, version),
+        holder_state=MESIState[state] if state else None,
+        other_write_holder=path["other_write_holder"],
+    )
+
+
+def _transfer_decisions(transfer: _Transfer, seen: str) -> list[TransferDecision]:
+    """Every path decided with the shared decision, from one read of them."""
+    document = json.loads(seen)
+    known = transfer.request.successor_known or document["known"]
+    views = map(_transfer_view, transfer.artifact_ids, transfer.holders, document["paths"])
+    return [
+        decide_transfer_grant(transfer.request, view, successor_known=known, now_unix=transfer.now)
+        for view in views
+    ]
+
+
+def _record_json(record: TransferRecord) -> dict[str, Any]:
+    return {
+        **dataclasses.asdict(record),
+        "artifact_id": _hex(record.artifact_id),
+        "giver": _hex(record.giver),
+        "holder": _hex(record.holder),
+        "successor": _hex(record.successor),
+        "superseded_successor": _hex(record.superseded_successor),
+        "counterparty": _hex(record.counterparty),
+        "hold_shape": MESIState(record.hold_shape).name,
+    }
+
+
+def _transfer_writes(transfer: _Transfer, decisions: list[TransferDecision]) -> tuple[str, list[str]]:
+    """The records the decisions write, and the paths whose holder moves."""
+    writes = [_record_json(decision.write) for decision in decisions if decision.write is not None]
+    moves = [a.hex for a, decision in zip(transfer.artifact_ids, decisions) if decision.move_holder]
+    return json.dumps(writes), moves
+
+
 def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
     """The typed outcome of a driver error, decided by whether the connection
     survived it, its SQLSTATE and the call's kind, never by its message.
@@ -480,6 +762,10 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
         return ValueError(f"missing comparand for artifact {call.about}")
     if state == _prov.DUPLICATE_MEMBER_SQLSTATE:
         return ValueError(f"an artifact is named twice among {call.about}")
+    if state == _prov.DUPLICATE_CHECKPOINT_SQLSTATE:
+        return ValueError(
+            f"create_checkpoint: duplicate checkpoint_id {call.about!r} or duplicate member path in the manifest"
+        )
     return PostgresBindingError(f"the store refused the call (sqlstate {state})", state)
 
 
@@ -505,6 +791,9 @@ class PostgresArtifactRegistry:
         self._lock = threading.RLock()
         self._incarnation = None
         self._conn: Any = None
+        # Reap handle to token, for the sessions this registry captured, so
+        # its enumeration names them by token as the shipped registries do.
+        self._captured: dict[str, str] = {}
         with self._lock:
             self._conn = self._connect()
 
@@ -605,8 +894,8 @@ class PostgresArtifactRegistry:
 
     def _read_session(self, template: str, session_token: str) -> list[tuple[Any, ...]]:
         # Not labelled with the token: an error names no bearer value.
-        token = _require_token(session_token)
-        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, token)))
+        key = _session_key(session_token)
+        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, key)))
 
     def _mutate(self, template: str, about: object, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
         """One call to a definer function, the tenant passed first."""
@@ -724,21 +1013,28 @@ class PostgresArtifactRegistry:
         read, so it never mixes a batch's members from before and after it. A
         missing artifact returns ``VersionedReadRejection`` naming the lowest
         missing id, and nothing is written."""
-        token = _require_token(session_token)
+        session_key = _session_key(session_token)
         keys = sorted({_key(artifact_id) for artifact_id in read_set})
         tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
-        params = (token, keys, None if owner is None else _key(owner), tick)
-        about = [UUID(hex=key) for key in keys]
-        ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
+        params = (session_key, keys, _hex(owner), tick)
+        with self._lock:
+            ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, [UUID(hex=key) for key in keys], params)
+            # Only a session with an owner row is ever listed, so only its
+            # token is worth keeping.
+            if missing is None and owner is not None:
+                self._captured[_reap_handle(session_key)] = session_token
         if missing is not None:
-            return VersionedReadRejection(
-                reason=UNKNOWN_ARTIFACT_REASON,
-                artifact_id=UUID(hex=missing),
-                requested_version=0,
-                current_version=None,
-                coordinator_epoch=self.coordinator_epoch,
-            )
+            return self._unknown_artifact_rejection(missing)
         return {UUID(hex=member): version for member, version in zip(ids or (), versions or ())}
+
+    def _unknown_artifact_rejection(self, missing: str) -> VersionedReadRejection:
+        return VersionedReadRejection(
+            reason=UNKNOWN_ARTIFACT_REASON,
+            artifact_id=UUID(hex=missing),
+            requested_version=0,
+            current_version=None,
+            coordinator_epoch=self.coordinator_epoch,
+        )
 
     def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
         """The session's pinned versions, or None when it has no pins."""
@@ -749,6 +1045,39 @@ class PostgresArtifactRegistry:
         """The session's owner and creation tick, or None when it has none."""
         rows = self._read_session(_CALL_SESSION_OWNER, session_token)
         return (UUID(hex=rows[0][0]), rows[0][1]) if rows else None
+
+    def release_session(self, session_token: str) -> None:
+        """Drop the session's pins and owner row in one call; an unknown
+        token or handle changes nothing. Takes a token, or a
+        :class:`SessionHandle` from :meth:`all_session_meta`."""
+        if isinstance(session_token, SessionHandle):
+            handle = str(session_token)
+        else:
+            handle = _reap_handle(_session_key(session_token))
+        with self._lock:
+            self._mutate(_CALL_RELEASE_SESSION, None, (handle,))
+            self._captured.pop(handle, None)
+
+    def all_session_meta(self) -> dict[str, tuple[UUID, int]]:
+        """Every session with an owner in this tenant, as ``{name: (owner,
+        created_at_tick)}``. A session this registry captured is named by its
+        token; any other by a :class:`SessionHandle`, since the store keeps no
+        token to return."""
+        with self._lock:
+            rows = self._read(_CALL_SESSION_HANDLES)
+            # Forget the tokens of sessions released elsewhere, so the map
+            # stays bounded by the sessions the store still holds.
+            listed = {handle for handle, _, _ in rows}
+            self._captured = {handle: token for handle, token in self._captured.items() if handle in listed}
+            return {self._session_name(handle): (UUID(hex=owner), tick) for handle, owner, tick in rows}
+
+    def _session_name(self, handle: str) -> str:
+        return self._captured.get(handle) or SessionHandle(handle)
+
+    def session_count(self) -> int:
+        """How many sessions in this tenant have an owner row."""
+        ((count,),) = self._read(_CALL_SESSION_TOTAL)
+        return count
 
     def commit_all(
         self,
@@ -863,6 +1192,166 @@ class PostgresArtifactRegistry:
         """Clear the agent's transient; a missing artifact or row changes nothing."""
         self._mutate(_CALL_CLEAR_TRANSIENT, artifact_id, (_key(artifact_id), _key(agent_id)))
 
+    # -- checkpoints --------------------------------------------------------------
+
+    def create_checkpoint(self, checkpoint: CheckpointRecord, members: Sequence[CheckpointMember]) -> None:
+        """Write the manifest's header and every member in one call, or none
+        of them. An ownerless or already-registered header is refused before
+        sending; a duplicate id or member path raises ``ValueError``."""
+        _require_new_checkpoint(checkpoint)
+        params = (_checkpoint_json(checkpoint), _members_json(members))
+        self._mutate(_CALL_CREATE_CHECKPOINT, checkpoint.checkpoint_id, params)
+
+    def get_checkpoint(self, checkpoint_id: str) -> CheckpointRecord | None:
+        rows = self._read(_SQL_CHECKPOINT, checkpoint_id)
+        return _checkpoint_record(rows[0]) if rows else None
+
+    def list_checkpoints(self) -> list[CheckpointRecord]:
+        """Every header in this tenant, by creation time, then id."""
+        return [_checkpoint_record(row) for row in self._read(_SQL_CHECKPOINTS)]
+
+    def get_checkpoint_members(self, checkpoint_id: str) -> list[CheckpointMember]:
+        """The manifest's members by path; empty for an unknown checkpoint."""
+        return [_checkpoint_member(row) for row in self._read(_SQL_CHECKPOINT_MEMBERS, checkpoint_id)]
+
+    def set_checkpoint_restore_status(self, checkpoint_id: str, status: str, *, updated_at: float) -> None:
+        """Set the restore status and its stamp; ``KeyError`` when unknown."""
+        ((found,),) = self._mutate(_CALL_CHECKPOINT_STATUS, checkpoint_id, (checkpoint_id, status, updated_at))
+        if not found:
+            raise _checkpoint_missing(checkpoint_id)
+
+    def set_checkpoint_member_restore(
+        self,
+        checkpoint_id: str,
+        member_path: str,
+        *,
+        restore_outcome: str | None,
+        deleted_at_restore: float | None = None,
+    ) -> None:
+        """Write both of a member's restore fields; ``KeyError`` when the
+        checkpoint or member is unknown."""
+        params = (checkpoint_id, member_path, restore_outcome, deleted_at_restore)
+        ((found,),) = self._mutate(_CALL_MEMBER_RESTORE, checkpoint_id, params)
+        if not found:
+            raise _member_missing(checkpoint_id, member_path)
+
+    def set_checkpoint_member_pin(
+        self,
+        checkpoint_id: str,
+        member_path: str,
+        *,
+        pin_state: str,
+        restore_tier: str | None = None,
+    ) -> None:
+        """Set a member's pin state, and its restore tier when given;
+        ``KeyError`` when the checkpoint or member is unknown."""
+        params = (checkpoint_id, member_path, pin_state, restore_tier)
+        ((found,),) = self._mutate(_CALL_MEMBER_PIN, checkpoint_id, params)
+        if not found:
+            raise _member_missing(checkpoint_id, member_path)
+
+    def adjust_checkpoint_pin_refcount(self, checkpoint_id: str, delta: int) -> int:
+        """Add ``delta`` under the header's row lock and return the new count.
+        ``KeyError`` when unknown; ``ValueError`` when it would go negative,
+        which changes nothing."""
+        params = (checkpoint_id, _require_int("delta", delta))
+        ((outcome, count),) = self._mutate(_CALL_REFCOUNT, checkpoint_id, params)
+        if outcome == _prov.OUTCOME_MISSING:
+            raise _checkpoint_missing(checkpoint_id)
+        if outcome == _prov.OUTCOME_NEGATIVE:
+            raise ValueError(
+                f"pin refcount for checkpoint {checkpoint_id!r} would go negative ({count} + {delta}); "
+                "a release without a matching pin is a bookkeeping bug (fail-closed)"
+            )
+        return count
+
+    def claim_checkpoint_registration(self, checkpoint_id: str, controller: UUID) -> tuple[UUID, bool]:
+        """First claim wins, decided by the store: ``(holder, newly_claimed)``.
+        ``KeyError`` for an unknown checkpoint."""
+        ((holder, newly_claimed),) = self._mutate(_CALL_CLAIM, checkpoint_id, (checkpoint_id, _key(controller)))
+        if holder is None:
+            raise _checkpoint_missing(checkpoint_id)
+        return UUID(hex=holder), newly_claimed
+
+    # -- transfer records -----------------------------------------------------------
+
+    def transfer_grants(
+        self,
+        request: TransferRequest,
+        *,
+        tick: int = 0,
+        now_unix: float | None = None,
+    ) -> list[TransferGrantOutcome]:
+        """Decide every path with the shared transfer decision, then apply the
+        admitted ones in one call that takes each path's anchor first and
+        writes only while the paths are as decided. Paths that moved in
+        between are decided again, up to a bound, then ``CasRetryable``. The
+        moved holder goes INVALID through the grant transition; no state log
+        is kept."""
+        with self._lock:
+            transfer = _Transfer.of(request, time.time() if now_unix is None else now_unix)
+            tick = _require_int("tick", tick)
+            seen = self._transfer_read(transfer)
+            for _ in range(_TRANSFER_DECISIONS):
+                decisions = _transfer_decisions(transfer, seen)
+                moved = self._transfer_apply(transfer, (seen, decisions), tick)
+                if moved is None:
+                    return [decision.outcome for decision in decisions]
+                seen = moved
+            raise CasRetryable(list(transfer.artifact_ids), "transfer_moved")
+
+    def _transfer_read(self, transfer: _Transfer) -> str:
+        ((views,),) = self._read(_CALL_TRANSFER_PATHS, *transfer.params())
+        return views
+
+    def _transfer_apply(
+        self, transfer: _Transfer, decided: tuple[str, list[TransferDecision]], tick: int
+    ) -> str | None:
+        """Apply the decisions; None when they landed, else the fresh read."""
+        seen, decisions = decided
+        writes, moves = _transfer_writes(transfer, decisions)
+        params = (*transfer.params(), seen, writes, moves, tick, _HANDOFF_FLAGS.bumps_epoch)
+        ((outcome, fresh),) = self._mutate(_CALL_TRANSFER_GRANTS, list(transfer.artifact_ids), params)
+        if outcome == _prov.OUTCOME_WIN:
+            return None
+        if outcome == _prov.OUTCOME_MOVED:
+            return fresh
+        raise _unknown_outcome(outcome)
+
+    def get_transfer_record(self, artifact_id: UUID) -> tuple[TransferRecord, bool] | None:
+        """The path's record and whether it is live, from one read that joins
+        the artifact's version."""
+        rows = self._read(_SQL_TRANSFER_RECORD, _key(artifact_id))
+        if not rows:
+            return None
+        record = _transfer_record(rows[0][0])
+        return record, transfer_record_live(record, rows[0][1])
+
+    def set_transfer_status(
+        self,
+        artifact_id: UUID,
+        status: str,
+        *,
+        counterparty: UUID | None = None,
+        now_unix: float | None = None,
+    ) -> None:
+        """Relabel the path's record after its anchor. ``ValueError`` for a
+        status no record may carry, ``KeyError`` when there is no record."""
+        require_storable_transfer_status(status)
+        now = time.time() if now_unix is None else now_unix
+        params = (_key(artifact_id), status, _hex(counterparty), now)
+        ((found,),) = self._mutate(_CALL_TRANSFER_STATUS, artifact_id, params)
+        if not found:
+            raise KeyError(f"no transfer record for artifact {artifact_id}")
+
+    def evict_transfer_records(self, *, max_age_sec: float, now_unix: float | None = None) -> int:
+        """Delete every record that is not live and is older than
+        ``max_age_sec``, aged from the later of its own update and its
+        artifact's; returns how many."""
+        now = time.time() if now_unix is None else now_unix
+        ((count,),) = self._mutate(_CALL_EVICT_TRANSFERS, None, (now - max_age_sec,))
+        return count
+
     # -- reads ------------------------------------------------------------------
 
     @property
@@ -957,17 +1446,24 @@ class PostgresArtifactRegistry:
 HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
+        "adjust_checkpoint_pin_refcount",
+        "all_session_meta",
         "basis_rows",
         "capture_version_vector",
+        "claim_checkpoint_registration",
         "clear_agent_transient",
         "commit_all",
         "commit_cas",
         "commit_cas_if_basis",
         "coordinator_epoch",
+        "create_checkpoint",
+        "evict_transfer_records",
         "get_agent_state",
         "get_agent_transient",
         "get_artifact",
         "get_artifact_and_generation",
+        "get_checkpoint",
+        "get_checkpoint_members",
         "get_last_reclamation",
         "get_owner_generation",
         "get_read_generation",
@@ -975,13 +1471,22 @@ HOSTED_MEMBERS = frozenset(
         "get_session_meta",
         "get_state_map",
         "get_transient_map",
+        "get_transfer_record",
         "get_transient_tick",
         "granted_at_tick",
         "last_observed_version_for",
+        "list_checkpoints",
+        "release_session",
         "retention_meta",
+        "session_count",
         "set_agent_state",
         "set_agent_transient",
         "set_artifact_and_content",
+        "set_checkpoint_member_pin",
+        "set_checkpoint_member_restore",
+        "set_checkpoint_restore_status",
+        "set_transfer_status",
+        "transfer_grants",
     }
 )
 

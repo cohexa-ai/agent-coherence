@@ -72,23 +72,33 @@ CREATE TABLE ccs_spike.anchor (
 -- with the session's owner binding below. Neither table admits the reserved
 -- tenant: a capture of nothing finds no missing artifact there, so only these
 -- checks keep it from writing an owner row under the sentinel's tenant.
+-- A session is keyed by the SHA-256 of its token, which the binding computes,
+-- so no token reaches the store; anything but a digest is refused. The key
+-- reads a session's rows. The reap handle, the SHA-256 of the key, is all the
+-- enumeration lists: it releases a session but reads nothing.
 CREATE TABLE ccs_spike.session_pins (
     tenant_id     text NOT NULL,
-    session_token text NOT NULL,
+    session_key   text NOT NULL,
     artifact_id   text NOT NULL,
     version       bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token, artifact_id),
-    CHECK (tenant_id <> '__ccs_store__')
+    reap_handle   text NOT NULL GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED,
+    PRIMARY KEY (tenant_id, session_key, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (session_key ~ '^[0-9a-f]{64}$')
 );
+CREATE INDEX session_pins_by_handle ON ccs_spike.session_pins (tenant_id, reap_handle);
 
 CREATE TABLE ccs_spike.session_meta (
     tenant_id       text NOT NULL,
-    session_token   text NOT NULL,
+    session_key     text NOT NULL,
     owner           text NOT NULL,
     created_at_tick bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token),
-    CHECK (tenant_id <> '__ccs_store__')
+    reap_handle     text NOT NULL GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED,
+    PRIMARY KEY (tenant_id, session_key),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (session_key ~ '^[0-9a-f]{64}$')
 );
+CREATE INDEX session_meta_by_handle ON ccs_spike.session_meta (tenant_id, reap_handle);
 
 -- Every commit token a write landed with, and the version it wrote, recorded
 -- in the same call that moved the artifact. The artifact row keeps only the
@@ -104,6 +114,78 @@ CREATE TABLE ccs_spike.commit_tokens (
     PRIMARY KEY (tenant_id, artifact_id, commit_token),
     CHECK (tenant_id <> '__ccs_store__')
 );
+
+-- A workspace checkpoint's manifest: one header row and one row per member,
+-- written together by create_checkpoint. Members carry a version token and a
+-- fingerprint, never bytes. A member's artifact id has no foreign key: a
+-- member may name no coordinator artifact, and removing one later must not
+-- erase the manifest's history. Members go with their header.
+CREATE TABLE ccs_spike.workspace_checkpoints (
+    tenant_id          text NOT NULL,
+    checkpoint_id      text NOT NULL,
+    name               text NOT NULL,
+    owner              text NOT NULL,
+    created_at         double precision NOT NULL,
+    created_at_tick    bigint NOT NULL,
+    window_min         double precision NOT NULL,
+    window_max         double precision NOT NULL,
+    restore_status     text NOT NULL DEFAULT 'none',
+    restore_updated_at double precision,
+    pin_refcount       bigint NOT NULL DEFAULT 0,
+    receiver           text,
+    registered_by      text,
+    PRIMARY KEY (tenant_id, checkpoint_id),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (pin_refcount >= 0)
+);
+CREATE INDEX workspace_checkpoints_by_name ON ccs_spike.workspace_checkpoints (tenant_id, name);
+
+CREATE TABLE ccs_spike.workspace_checkpoint_members (
+    tenant_id           text NOT NULL,
+    checkpoint_id       text NOT NULL,
+    member_path         text NOT NULL,
+    artifact_id         text,
+    native_token        text,
+    fingerprint         text,
+    captured_at         double precision NOT NULL,
+    absent              boolean NOT NULL DEFAULT false,
+    dirty_during_window boolean NOT NULL DEFAULT false,
+    arbitration_tier    text NOT NULL,
+    restore_tier        text NOT NULL,
+    pin_state           text NOT NULL DEFAULT 'unpinned',
+    restore_outcome     text,
+    deleted_at_restore  double precision,
+    PRIMARY KEY (tenant_id, checkpoint_id, member_path),
+    FOREIGN KEY (tenant_id, checkpoint_id) REFERENCES ccs_spike.workspace_checkpoints ON DELETE CASCADE,
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- One transfer record per artifact: the current handoff of that path, gone
+-- with its artifact. Liveness is never stored; a reader joins the artifact's
+-- version. The cause carries no CHECK: it is add-only, so a row a later build
+-- wrote must still read here.
+CREATE TABLE ccs_spike.transfer_records (
+    tenant_id            text NOT NULL,
+    artifact_id          text NOT NULL,
+    giver                text NOT NULL,
+    holder               text NOT NULL,
+    successor            text NOT NULL,
+    version_at_transfer  bigint NOT NULL,
+    hold_shape           text NOT NULL,
+    cause                text NOT NULL,
+    superseded_successor text,
+    status               text NOT NULL,
+    counterparty         text,
+    created_at           double precision NOT NULL,
+    updated_at           double precision NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_id),
+    FOREIGN KEY (tenant_id, artifact_id) REFERENCES ccs_spike.artifacts ON DELETE CASCADE,
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- A transfer counts a successor as known when it has a grant row on any
+-- artifact; this index serves that lookup.
+CREATE INDEX agent_states_by_agent ON ccs_spike.agent_states (tenant_id, agent);
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
 -- statement's transaction; on an autocommit connection the whole decision is
@@ -645,10 +727,11 @@ $ccs$;
 -- those values. No anchor is taken: nothing here writes an artifact. An
 -- artifact exists when its anchor does, as for every other function, so the
 -- reserved sentinel key reads as missing. Any missing id returns the lowest
--- one and writes nothing.
+-- one and writes nothing. It takes the session's lock first, the one a release
+-- takes, so a release never runs between its writes.
 CREATE FUNCTION ccs_spike.capture_version_vector(
     p_tenant_id text,
-    p_session_token text,
+    p_session_key text,
     p_artifact_ids text[],
     p_owner text,
     p_created_at_tick bigint,
@@ -663,6 +746,7 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || encode(sha256(decode(p_session_key, 'hex')), 'hex'), 0));
     SELECT array_agg(w.id ORDER BY w.id COLLATE "C"),
            array_agg(a.version ORDER BY w.id COLLATE "C"),
            min(w.id COLLATE "C") FILTER (WHERE a.version IS NULL)
@@ -676,26 +760,26 @@ BEGIN
         cut_versions := NULL;
         RETURN;
     END IF;
-    INSERT INTO session_pins AS p (tenant_id, session_token, artifact_id, version)
-        SELECT p_tenant_id, p_session_token, c.id, c.version
+    INSERT INTO session_pins AS p (tenant_id, session_key, artifact_id, version)
+        SELECT p_tenant_id, p_session_key, c.id, c.version
         FROM unnest(cut_ids, cut_versions) AS c(id, version)
         ORDER BY c.id COLLATE "C"
-        ON CONFLICT (tenant_id, session_token, artifact_id) DO UPDATE SET version = excluded.version;
+        ON CONFLICT (tenant_id, session_key, artifact_id) DO UPDATE SET version = excluded.version;
     IF p_owner IS NOT NULL THEN
-        INSERT INTO session_meta AS m (tenant_id, session_token, owner, created_at_tick)
-            VALUES (p_tenant_id, p_session_token, p_owner, coalesce(p_created_at_tick, 0))
-            ON CONFLICT (tenant_id, session_token) DO UPDATE
+        INSERT INTO session_meta AS m (tenant_id, session_key, owner, created_at_tick)
+            VALUES (p_tenant_id, p_session_key, p_owner, coalesce(p_created_at_tick, 0))
+            ON CONFLICT (tenant_id, session_key) DO UPDATE
                 SET owner = excluded.owner, created_at_tick = excluded.created_at_tick;
     END IF;
 END;
 $ccs$;
 
 -- Read one session's pins or its owner. The role cannot read the session
--- tables, so it learns a session's rows only by naming its token; nothing
--- here lists tokens.
+-- tables, so it learns a session's rows only by naming its key; nothing here
+-- lists keys.
 CREATE FUNCTION ccs_spike.session_cut(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (artifact_id text, version bigint)
 LANGUAGE sql
@@ -704,12 +788,12 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
     SELECT p.artifact_id, p.version FROM session_pins p
-        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+        WHERE p.tenant_id = p_tenant_id AND p.session_key = p_session_key
 $ccs$;
 
 CREATE FUNCTION ccs_spike.session_owner(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (owner text, created_at_tick bigint)
 LANGUAGE sql
@@ -718,7 +802,56 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
     SELECT m.owner, m.created_at_tick FROM session_meta m
-        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+        WHERE m.tenant_id = p_tenant_id AND m.session_key = p_session_key
+$ccs$;
+
+-- The sweep's view of a tenant's sessions: each owner row's reap handle,
+-- owner and creation tick, and how many there are. A handle releases a
+-- session; it reads nothing.
+CREATE FUNCTION ccs_spike.session_handles(
+    p_tenant_id text
+)
+RETURNS TABLE (reap_handle text, owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT m.reap_handle, m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id
+        ORDER BY m.reap_handle COLLATE "C"
+$ccs$;
+
+CREATE FUNCTION ccs_spike.session_total(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT count(*) FROM session_meta m WHERE m.tenant_id = p_tenant_id
+$ccs$;
+
+-- Drop a session's pins and its owner row together, by its reap handle. A
+-- handle that names nothing changes nothing. Under the session's lock, a
+-- capture in flight lands first and its rows go too.
+CREATE FUNCTION ccs_spike.release_session(
+    p_tenant_id text,
+    p_reap_handle text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || p_reap_handle, 0));
+    DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
+    DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
+END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
@@ -773,6 +906,322 @@ BEGIN
 END;
 $ccs$;
 
+-- Write a checkpoint's header and every member, all or none. Both arrive as
+-- jsonb and are read through the tables' own row types. A duplicate id or
+-- member path refuses the whole manifest.
+CREATE FUNCTION ccs_spike.create_checkpoint(
+    p_tenant_id text,
+    p_header jsonb,
+    p_members jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    INSERT INTO workspace_checkpoints (tenant_id, checkpoint_id, name, owner, created_at, created_at_tick,
+                                       window_min, window_max, restore_status, restore_updated_at,
+                                       pin_refcount, receiver)
+        SELECT p_tenant_id, h.checkpoint_id, h.name, h.owner, h.created_at, h.created_at_tick,
+               h.window_min, h.window_max, h.restore_status, h.restore_updated_at, h.pin_refcount, h.receiver
+        FROM jsonb_populate_record(NULL::workspace_checkpoints, p_header) h;
+    INSERT INTO workspace_checkpoint_members (tenant_id, checkpoint_id, member_path, artifact_id, native_token,
+                                              fingerprint, captured_at, absent, dirty_during_window,
+                                              arbitration_tier, restore_tier, pin_state, restore_outcome,
+                                              deleted_at_restore)
+        SELECT p_tenant_id, p_header->>'checkpoint_id', m.member_path, m.artifact_id, m.native_token,
+               m.fingerprint, m.captured_at, m.absent, m.dirty_during_window, m.arbitration_tier,
+               m.restore_tier, m.pin_state, m.restore_outcome, m.deleted_at_restore
+        FROM jsonb_populate_recordset(NULL::workspace_checkpoint_members, p_members) m;
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'ccs: duplicate checkpoint or member path'
+        USING ERRCODE = 'CC004';
+END;
+$ccs$;
+
+-- A checkpoint's restore labels, each one statement that reports whether a
+-- row matched.
+CREATE FUNCTION ccs_spike.set_checkpoint_restore_status(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_status text,
+    p_updated_at double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoints c SET restore_status = p_status, restore_updated_at = p_updated_at
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id;
+    RETURN FOUND;
+END;
+$ccs$;
+
+CREATE FUNCTION ccs_spike.set_checkpoint_member_restore(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_member_path text,
+    p_restore_outcome text,
+    p_deleted_at_restore double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoint_members m
+        SET restore_outcome = p_restore_outcome, deleted_at_restore = p_deleted_at_restore
+        WHERE m.tenant_id = p_tenant_id AND m.checkpoint_id = p_checkpoint_id AND m.member_path = p_member_path;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- A member's pin state; a NULL restore tier leaves the tier as it was.
+CREATE FUNCTION ccs_spike.set_checkpoint_member_pin(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_member_path text,
+    p_pin_state text,
+    p_restore_tier text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoint_members m
+        SET pin_state = p_pin_state, restore_tier = coalesce(p_restore_tier, m.restore_tier)
+        WHERE m.tenant_id = p_tenant_id AND m.checkpoint_id = p_checkpoint_id AND m.member_path = p_member_path;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- Add a delta to a checkpoint's pin refcount under its row lock. Returns win
+-- with the new count, missing, or negative with the count left unchanged.
+CREATE FUNCTION ccs_spike.adjust_checkpoint_pin_refcount(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_delta bigint,
+    OUT outcome text,
+    OUT current_count bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    SELECT c.pin_refcount INTO current_count FROM workspace_checkpoints c
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        outcome := 'missing'; RETURN;
+    END IF;
+    IF current_count + p_delta < 0 THEN
+        outcome := 'negative'; RETURN;
+    END IF;
+    UPDATE workspace_checkpoints c SET pin_refcount = c.pin_refcount + p_delta
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id
+        RETURNING c.pin_refcount INTO current_count;
+    outcome := 'win';
+END;
+$ccs$;
+
+-- First claim wins: one conditional update sets the holder only where none is
+-- set. When it matches nothing, a fresh statement reads the holder that won,
+-- or NULL when the checkpoint does not exist.
+CREATE FUNCTION ccs_spike.claim_checkpoint_registration(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_controller text,
+    OUT holder text,
+    OUT newly_claimed boolean
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoints c SET registered_by = p_controller
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id AND c.registered_by IS NULL
+        RETURNING c.registered_by INTO holder;
+    newly_claimed := FOUND;
+    IF NOT newly_claimed THEN
+        SELECT c.registered_by INTO holder FROM workspace_checkpoints c
+            WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id;
+    END IF;
+END;
+$ccs$;
+
+-- What a transfer decides on, one entry per requested path in request order:
+-- the artifact's version (NULL when it has no anchor), its transfer record,
+-- the presented holder's state, and whether another agent holds the path for
+-- writing; and whether the successor holds a grant row anywhere in the
+-- tenant. The binding decides from this document and the apply below checks
+-- it again under the anchors.
+CREATE FUNCTION ccs_spike.transfer_paths(
+    p_tenant_id text,
+    p_artifact_ids text[],
+    p_holders text[],
+    p_successor text
+)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT jsonb_build_object(
+        'known', EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
+        'paths', coalesce(jsonb_agg(jsonb_build_object(
+            'version', a.version,
+            'record', CASE WHEN t.artifact_id IS NULL THEN NULL ELSE to_jsonb(t) - 'tenant_id' END,
+            'holder_state', h.state,
+            'other_write_holder', EXISTS (
+                SELECT 1 FROM agent_states o
+                WHERE o.tenant_id = p_tenant_id AND o.artifact_id = w.id AND o.agent <> w.holder
+                  AND o.state IN ('MODIFIED', 'EXCLUSIVE')
+            )
+        ) ORDER BY w.ord), '[]'::jsonb)
+    )
+    FROM unnest(p_artifact_ids, p_holders) WITH ORDINALITY AS w(id, holder, ord)
+    LEFT JOIN anchor n ON n.tenant_id = p_tenant_id AND n.artifact_id = w.id
+    LEFT JOIN artifacts a ON n.artifact_id IS NOT NULL AND a.tenant_id = p_tenant_id AND a.artifact_id = w.id
+    LEFT JOIN transfer_records t
+      ON a.artifact_id IS NOT NULL AND t.tenant_id = p_tenant_id AND t.artifact_id = w.id
+    LEFT JOIN agent_states h
+      ON a.artifact_id IS NOT NULL AND h.tenant_id = p_tenant_id AND h.artifact_id = w.id AND h.agent = w.holder
+$ccs$;
+
+-- Apply a transfer the binding decided, only while the paths are as it saw
+-- them. Every path's anchor takes a forced write first, in one shared order,
+-- and a path with no anchor is skipped; the paths are then read again in a
+-- fresh statement. If that read differs from the one decided on, nothing is
+-- written and the fresh read comes back for a new decision. Otherwise every
+-- record is upserted and every moved holder goes INVALID through the grant
+-- transition, under the handoff trigger. A write or move outside the
+-- request's paths is refused.
+CREATE FUNCTION ccs_spike.transfer_grants(
+    p_tenant_id text,
+    p_artifact_ids text[],
+    p_holders text[],
+    p_successor text,
+    p_seen jsonb,
+    p_writes jsonb,
+    p_moves text[],
+    p_tick bigint,
+    p_bumps_epoch boolean,
+    OUT outcome text,
+    OUT views text
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_id text;
+    v_fresh jsonb;
+BEGIN
+    IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_writes) r WHERE NOT (r->>'artifact_id' = ANY(p_artifact_ids)))
+       OR EXISTS (SELECT 1 FROM unnest(p_moves) m(id) WHERE NOT (m.id = ANY(p_artifact_ids))) THEN
+        RAISE EXCEPTION 'ccs: a transfer writes a path the request does not name'
+            USING ERRCODE = 'CC005';
+    END IF;
+    FOR v_id IN SELECT u.id FROM unnest(p_artifact_ids) u(id) ORDER BY u.id COLLATE "C" LOOP
+        UPDATE anchor SET forced_writes = forced_writes + 1
+            WHERE tenant_id = p_tenant_id AND artifact_id = v_id;
+    END LOOP;
+    v_fresh := transfer_paths(p_tenant_id, p_artifact_ids, p_holders, p_successor);
+    IF v_fresh IS DISTINCT FROM p_seen THEN
+        outcome := 'moved'; views := v_fresh::text; RETURN;
+    END IF;
+    INSERT INTO transfer_records AS t (tenant_id, artifact_id, giver, holder, successor, version_at_transfer,
+                                       hold_shape, cause, superseded_successor, status, counterparty,
+                                       created_at, updated_at)
+        SELECT p_tenant_id, r.artifact_id, r.giver, r.holder, r.successor, r.version_at_transfer, r.hold_shape,
+               r.cause, r.superseded_successor, r.status, r.counterparty, r.created_at, r.updated_at
+        FROM jsonb_populate_recordset(NULL::transfer_records, p_writes) r
+        ON CONFLICT (tenant_id, artifact_id) DO UPDATE
+            SET giver = excluded.giver, holder = excluded.holder, successor = excluded.successor,
+                version_at_transfer = excluded.version_at_transfer, hold_shape = excluded.hold_shape,
+                cause = excluded.cause, superseded_successor = excluded.superseded_successor,
+                status = excluded.status, counterparty = excluded.counterparty,
+                created_at = excluded.created_at, updated_at = excluded.updated_at;
+    PERFORM set_agent_state(p_tenant_id, m.id, p_holders[array_position(p_artifact_ids, m.id)], 'INVALID',
+                            'handoff', p_tick, p_bumps_epoch, false, false, false, true)
+        FROM unnest(p_moves) m(id);
+    outcome := 'win';
+END;
+$ccs$;
+
+-- Relabel a path's record, after the path's anchor, so a label never changes
+-- between a transfer's decision and its write. Returns whether a record was
+-- there to relabel.
+CREATE FUNCTION ccs_spike.set_transfer_status(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_status text,
+    p_counterparty text,
+    p_updated_at double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    UPDATE transfer_records t SET status = p_status, counterparty = p_counterparty, updated_at = p_updated_at
+        WHERE t.tenant_id = p_tenant_id AND t.artifact_id = p_artifact_id;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- Delete every record that is not live and is older than the cutoff, aged
+-- from the later of its own update and its artifact's. A record is live while
+-- its artifact's version equals the version at transfer and its status is not
+-- one that ends it. Returns how many went.
+CREATE FUNCTION ccs_spike.evict_transfer_records(
+    p_tenant_id text,
+    p_cutoff double precision
+)
+RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_count integer;
+BEGIN
+    DELETE FROM transfer_records t USING artifacts a
+        WHERE t.tenant_id = p_tenant_id AND a.tenant_id = t.tenant_id AND a.artifact_id = t.artifact_id
+          AND NOT (a.version = t.version_at_transfer AND t.status NOT IN ('declined', 'withdrawn'))
+          AND greatest(t.updated_at, extract(epoch FROM a.updated_at)::double precision) < p_cutoff;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count;
+END;
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -793,6 +1242,19 @@ REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text
 REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_cut(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_owner(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_handles(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_total(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.release_session(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.create_checkpoint(text, jsonb, jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_checkpoint_restore_status(text, text, text, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_checkpoint_member_restore(text, text, text, text, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_checkpoint_member_pin(text, text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.adjust_checkpoint_pin_refcount(text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.claim_checkpoint_registration(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.transfer_paths(text, text[], text[], text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.transfer_grants(text, text[], text[], text, jsonb, jsonb, text[], bigint, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_transfer_status(text, text, text, text, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.evict_transfer_records(text, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
@@ -816,8 +1278,21 @@ GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, t
 GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_cut(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_owner(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_handles(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_total(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.release_session(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.create_checkpoint(text, jsonb, jsonb) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_checkpoint_restore_status(text, text, text, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_checkpoint_member_restore(text, text, text, text, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_checkpoint_member_pin(text, text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.adjust_checkpoint_pin_refcount(text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.claim_checkpoint_registration(text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.transfer_paths(text, text[], text[], text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.transfer_grants(text, text[], text[], text, jsonb, jsonb, text[], bigint, boolean) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_transfer_status(text, text, text, text, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.evict_transfer_records(text, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
-GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

@@ -106,13 +106,17 @@ Alpha — APIs may change before `v1.0`.
   does not ship yet.**
   `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
   returns one SQL script: the tables, the functions that commit, move
-  grants, persist, mark transients and pin session cuts, a record of every
-  commit token with the version it wrote (so a caller whose commit went
-  unanswered can learn whether it landed after later commits), an index that
-  admits one writer per artifact, and the grants that let `role` call the
-  functions and read the artifact, grant and commit-token tables. A
-  session's pins and owner come back only from functions that take its
-  token, so the role cannot list session tokens. Nothing in the
+  grants, persist, mark transients, pin and release session cuts, store
+  workspace checkpoint manifests and hand grants on with transfer records, a
+  record of every commit token with the version it wrote (so a caller whose
+  commit went unanswered can learn whether it landed after later commits),
+  an index that admits one writer per artifact, and the grants that let
+  `role` call the functions and read the artifact, grant, commit-token,
+  checkpoint and transfer-record tables. A session is stored under the
+  SHA-256 of its token and listed only by the SHA-256 of that, so no token
+  reaches the store and the role cannot read a session it cannot already
+  name. A capture and a release of one session take the same lock, so a
+  release never leaves pins behind the owner row it removed. Nothing in the
   library applies the script, it is not a supported backend, and its schema
   may change without a migration. The module docstring states how to apply it
   and who may call the functions; the Real Postgres job runs its tests.
@@ -121,7 +125,13 @@ Alpha — APIs may change before `v1.0`.
   coordinator registry's atomic members on a store that script provisioned:
   the compare-and-set commit and its batch and basis forms, grant
   transitions, the fenced persist, transient marks and session capture, each
-  one call to the script's functions, plus the reads they depend on. It
+  one call to the script's functions, plus the reads they depend on. It also
+  hosts session release and the session sweep's count and listing, the
+  workspace checkpoint members, and the transfer records: a transfer is
+  decided by the same function the shipped registries use and applied in
+  one call that takes each path's anchor and writes only if the paths are
+  unchanged since the decision. A new parity suite runs the shipped
+  registry tests for these members against both SQLite and the binding. It
   declares itself incomplete, every other registry member raises
   `NotImplementedError`, nothing in the library constructs it, and it is not
   a supported backend; it needs the `coherent-row` extra. Two errors are new

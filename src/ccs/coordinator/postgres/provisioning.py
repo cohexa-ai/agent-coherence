@@ -6,11 +6,13 @@
 :func:`render_provisioning_sql` returns the schema the binding needs as one
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
-``set_artifact_and_content``, the transient pair, ``capture_version_vector``
-and the session reads ``session_cut`` and ``session_owner``), and their
-privileges. This module only emits
-text, as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports
-no database driver and nothing in the library applies the script.
+``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
+the session reads ``session_cut`` and ``session_owner``, the sweep's
+``session_handles``, ``session_total`` and ``release_session``, the
+checkpoint writes and the transfer-record functions), and their privileges.
+This module only emits text, as
+:func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
+database driver and nothing in the library applies the script.
 
 Applying the script. Send it whole, as one batch with no parameters: a single
 ``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
@@ -38,15 +40,19 @@ other behavior under those levels is unmeasured.
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
-the functions, SELECT on the artifact, agent-state and commit-token tables and
-USAGE on the schema, nothing more: no write privilege on any table, so every
+the functions, SELECT on the artifact, agent-state, commit-token, checkpoint
+and transfer-record tables and USAGE on the schema, nothing more: no write privilege on any table, so every
 change goes through a function, and no CREATE in the schema, which would let
 it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
-only authorization for a change. The session tables are not readable: a
+only authorization for a change. Sessions are keyed by the SHA-256 of their
+token, computed by the binding, so no token reaches the store and a key that
+is not such a digest is refused. The session tables are not readable: a
 session's pins and owner come back only from ``session_cut`` and
-``session_owner``, which take its token, so the role cannot list the session
-tokens, which callers hold as bearer values. The SELECT it does hold is
-table-wide, across tenants. The tenant, agent and state a caller passes are
+``session_owner``, which take its key. The sweep's enumeration lists each
+session by its reap handle, the SHA-256 of its key, which releases the session
+but reads nothing, so the role can list, count and release sessions but read
+only one it can already name. The SELECT the role does hold is table-wide,
+across tenants. The tenant, agent and state a caller passes are
 taken as given, never checked against the caller, so grant EXECUTE only to the
 coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
@@ -106,9 +112,11 @@ since a copy of the database carries it too.
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:
 :data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row,
-:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version, and
-:data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch. A
-caller matches the code, never the message. ``schema_version()`` returns
+:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version,
+:data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch,
+:data:`DUPLICATE_CHECKPOINT_SQLSTATE` for a checkpoint id or member path
+written twice, and :data:`OUTSIDE_REQUEST_SQLSTATE` for a transfer that would
+write a path its request does not name. A caller matches the code, never the message. ``schema_version()`` returns
 :data:`SCHEMA_VERSION`, so a binding can refuse a store rendered by another
 version of this module.
 
@@ -127,6 +135,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from ccs.coordinator.registry_protocol import HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
@@ -138,15 +147,20 @@ __all__ = [
     "ARBITRATION_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
+    "DUPLICATE_CHECKPOINT_SQLSTATE",
     "DUPLICATE_MEMBER_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_BASIS_MOVED",
     "OUTCOME_CORRUPTION",
+    "OUTCOME_MISSING",
+    "OUTCOME_MOVED",
+    "OUTCOME_NEGATIVE",
     "OUTCOME_NOT_HELD",
     "OUTCOME_OTHER_HOLDER",
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
+    "OUTSIDE_REQUEST_SQLSTATE",
     "SCHEMA_VERSION",
     "SCHEMA_VERSION_FUNCTION",
     "SENTINEL_TENANT_ID",
@@ -207,6 +221,9 @@ OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
 OUTCOME_CORRUPTION = "corruption"
 OUTCOME_NOT_HELD = "not_held"
 OUTCOME_BASIS_MOVED = "basis_moved"
+OUTCOME_MISSING = "missing"
+OUTCOME_NEGATIVE = "negative"
+OUTCOME_MOVED = "moved"
 
 _OUTCOME_FIELDS = {
     "win": OUTCOME_WIN,
@@ -231,6 +248,8 @@ SCHEMA_VERSION = 1
 MISSING_ARTIFACT_SQLSTATE = "CC001"
 NULL_COMPARAND_SQLSTATE = "CC002"
 DUPLICATE_MEMBER_SQLSTATE = "CC003"
+DUPLICATE_CHECKPOINT_SQLSTATE = "CC004"
+OUTSIDE_REQUEST_SQLSTATE = "CC005"
 
 # The reserved key of the store-incarnation sentinel rows. No anchor row is
 # ever written for it, so no function can reach these rows.
@@ -248,14 +267,30 @@ _COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
 _BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
 _SESSION_READ_ARG_TYPES = "text, text"
+_SESSION_LIST_ARG_TYPES = "text"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
+_CREATE_CHECKPOINT_ARG_TYPES = "text, jsonb, jsonb"
+_CHECKPOINT_STATUS_ARG_TYPES = "text, text, text, double precision"
+_MEMBER_RESTORE_ARG_TYPES = "text, text, text, text, double precision"
+_MEMBER_PIN_ARG_TYPES = "text, text, text, text, text"
+_REFCOUNT_ARG_TYPES = "text, text, bigint"
+_CLAIM_ARG_TYPES = "text, text, text"
+_TRANSFER_PATHS_ARG_TYPES = "text, text[], text[], text"
+_TRANSFER_ARG_TYPES = "text, text[], text[], text, jsonb, jsonb, text[], bigint, boolean"
+_TRANSFER_STATUS_ARG_TYPES = "text, text, text, text, double precision"
+_EVICT_ARG_TYPES = "text, double precision"
 
+
+
+def _sql_quoted(words: Iterable[str]) -> str:
+    """Fixed vocabulary words as a parenthesised SQL list, in the order given."""
+    return "(" + ", ".join(f"'{word}'" for word in words) + ")"
 
 
 def _sql_names(states: Iterable[MESIState | TransientState]) -> str:
     """The states' names as a parenthesised SQL list, the names every
     registry stores them under."""
-    return "(" + ", ".join(f"'{state.name}'" for state in states) + ")"
+    return _sql_quoted(state.name for state in states)
 
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -264,7 +299,34 @@ _HOLDER_STATES_SQL = _sql_names((MESIState.MODIFIED, MESIState.EXCLUSIVE))
 _STATES_SQL = _sql_names(MESIState)
 _TRANSIENT_STATES_SQL = _sql_names(TransientState)
 
-_READABLE_TABLES = ("artifacts", "agent_states", "commit_tokens")
+_READABLE_TABLES = (
+    "artifacts",
+    "agent_states",
+    "commit_tokens",
+    "workspace_checkpoints",
+    "workspace_checkpoint_members",
+    "transfer_records",
+)
+# A session key is a SHA-256 digest in lowercase hex; its reap handle is the
+# SHA-256 of the key's 32 bytes. Both are rendered into the session tables.
+_KEY_IS_DIGEST_SQL = "session_key ~ '^[0-9a-f]{64}$'"
+
+
+def _handle_of(key_sql: str) -> str:
+    """The reap handle of the session key ``key_sql`` evaluates to."""
+    return f"encode(sha256(decode({key_sql}, 'hex')), 'hex')"
+
+
+def _session_lock(handle_sql: str) -> str:
+    """Take the session's transaction-scoped lock, keyed by tenant and reap
+    handle. A capture and a release both take it before touching the
+    session's rows: a capture that committed between a release's two deletes
+    would leave pins with no owner row, and the sweep lists sessions only by
+    their owner rows."""
+    return f"PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || {handle_sql}, 0));"
+
+
+_REAP_HANDLE_SQL = f"GENERATED ALWAYS AS ({_handle_of('session_key')}) STORED"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 _SCHEMA_DDL = """\
@@ -334,23 +396,33 @@ CREATE TABLE {sch}.anchor (
 -- with the session's owner binding below. Neither table admits the reserved
 -- tenant: a capture of nothing finds no missing artifact there, so only these
 -- checks keep it from writing an owner row under the sentinel's tenant.
+-- A session is keyed by the SHA-256 of its token, which the binding computes,
+-- so no token reaches the store; anything but a digest is refused. The key
+-- reads a session's rows. The reap handle, the SHA-256 of the key, is all the
+-- enumeration lists: it releases a session but reads nothing.
 CREATE TABLE {sch}.session_pins (
     tenant_id     text NOT NULL,
-    session_token text NOT NULL,
+    session_key   text NOT NULL,
     artifact_id   text NOT NULL,
     version       bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token, artifact_id),
-    CHECK (tenant_id <> '{sentinel_tenant}')
+    reap_handle   text NOT NULL {reap_handle},
+    PRIMARY KEY (tenant_id, session_key, artifact_id),
+    CHECK (tenant_id <> '{sentinel_tenant}'),
+    CHECK ({key_is_digest})
 );
+CREATE INDEX session_pins_by_handle ON {sch}.session_pins (tenant_id, reap_handle);
 
 CREATE TABLE {sch}.session_meta (
     tenant_id       text NOT NULL,
-    session_token   text NOT NULL,
+    session_key     text NOT NULL,
     owner           text NOT NULL,
     created_at_tick bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token),
-    CHECK (tenant_id <> '{sentinel_tenant}')
+    reap_handle     text NOT NULL {reap_handle},
+    PRIMARY KEY (tenant_id, session_key),
+    CHECK (tenant_id <> '{sentinel_tenant}'),
+    CHECK ({key_is_digest})
 );
+CREATE INDEX session_meta_by_handle ON {sch}.session_meta (tenant_id, reap_handle);
 
 -- Every commit token a write landed with, and the version it wrote, recorded
 -- in the same call that moved the artifact. The artifact row keeps only the
@@ -365,7 +437,79 @@ CREATE TABLE {sch}.commit_tokens (
     won_version  bigint NOT NULL,
     PRIMARY KEY (tenant_id, artifact_id, commit_token),
     CHECK (tenant_id <> '{sentinel_tenant}')
-);"""
+);
+
+-- A workspace checkpoint's manifest: one header row and one row per member,
+-- written together by create_checkpoint. Members carry a version token and a
+-- fingerprint, never bytes. A member's artifact id has no foreign key: a
+-- member may name no coordinator artifact, and removing one later must not
+-- erase the manifest's history. Members go with their header.
+CREATE TABLE {sch}.workspace_checkpoints (
+    tenant_id          text NOT NULL,
+    checkpoint_id      text NOT NULL,
+    name               text NOT NULL,
+    owner              text NOT NULL,
+    created_at         double precision NOT NULL,
+    created_at_tick    bigint NOT NULL,
+    window_min         double precision NOT NULL,
+    window_max         double precision NOT NULL,
+    restore_status     text NOT NULL DEFAULT 'none',
+    restore_updated_at double precision,
+    pin_refcount       bigint NOT NULL DEFAULT 0,
+    receiver           text,
+    registered_by      text,
+    PRIMARY KEY (tenant_id, checkpoint_id),
+    CHECK (tenant_id <> '{sentinel_tenant}'),
+    CHECK (pin_refcount >= 0)
+);
+CREATE INDEX workspace_checkpoints_by_name ON {sch}.workspace_checkpoints (tenant_id, name);
+
+CREATE TABLE {sch}.workspace_checkpoint_members (
+    tenant_id           text NOT NULL,
+    checkpoint_id       text NOT NULL,
+    member_path         text NOT NULL,
+    artifact_id         text,
+    native_token        text,
+    fingerprint         text,
+    captured_at         double precision NOT NULL,
+    absent              boolean NOT NULL DEFAULT false,
+    dirty_during_window boolean NOT NULL DEFAULT false,
+    arbitration_tier    text NOT NULL,
+    restore_tier        text NOT NULL,
+    pin_state           text NOT NULL DEFAULT 'unpinned',
+    restore_outcome     text,
+    deleted_at_restore  double precision,
+    PRIMARY KEY (tenant_id, checkpoint_id, member_path),
+    FOREIGN KEY (tenant_id, checkpoint_id) REFERENCES {sch}.workspace_checkpoints ON DELETE CASCADE,
+    CHECK (tenant_id <> '{sentinel_tenant}')
+);
+
+-- One transfer record per artifact: the current handoff of that path, gone
+-- with its artifact. Liveness is never stored; a reader joins the artifact's
+-- version. The cause carries no CHECK: it is add-only, so a row a later build
+-- wrote must still read here.
+CREATE TABLE {sch}.transfer_records (
+    tenant_id            text NOT NULL,
+    artifact_id          text NOT NULL,
+    giver                text NOT NULL,
+    holder               text NOT NULL,
+    successor            text NOT NULL,
+    version_at_transfer  bigint NOT NULL,
+    hold_shape           text NOT NULL,
+    cause                text NOT NULL,
+    superseded_successor text,
+    status               text NOT NULL,
+    counterparty         text,
+    created_at           double precision NOT NULL,
+    updated_at           double precision NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_id),
+    FOREIGN KEY (tenant_id, artifact_id) REFERENCES {sch}.artifacts ON DELETE CASCADE,
+    CHECK (tenant_id <> '{sentinel_tenant}')
+);
+
+-- A transfer counts a successor as known when it has a grant row on any
+-- artifact; this index serves that lookup.
+CREATE INDEX agent_states_by_agent ON {sch}.agent_states (tenant_id, agent);"""
 
 _GRANT_LEG_SQL = f"""\
 -- Grant leg. This statement takes a fresh snapshot: if the anchor update
@@ -900,10 +1044,11 @@ $ccs$;
 -- those values. No anchor is taken: nothing here writes an artifact. An
 -- artifact exists when its anchor does, as for every other function, so the
 -- reserved sentinel key reads as missing. Any missing id returns the lowest
--- one and writes nothing.
+-- one and writes nothing. It takes the session's lock first, the one a release
+-- takes, so a release never runs between its writes.
 CREATE FUNCTION {sch}.capture_version_vector(
     p_tenant_id text,
-    p_session_token text,
+    p_session_key text,
     p_artifact_ids text[],
     p_owner text,
     p_created_at_tick bigint,
@@ -918,6 +1063,7 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
+    {lock_session_by_key}
     SELECT array_agg(w.id ORDER BY w.id COLLATE "C"),
            array_agg(a.version ORDER BY w.id COLLATE "C"),
            min(w.id COLLATE "C") FILTER (WHERE a.version IS NULL)
@@ -931,26 +1077,26 @@ BEGIN
         cut_versions := NULL;
         RETURN;
     END IF;
-    INSERT INTO session_pins AS p (tenant_id, session_token, artifact_id, version)
-        SELECT p_tenant_id, p_session_token, c.id, c.version
+    INSERT INTO session_pins AS p (tenant_id, session_key, artifact_id, version)
+        SELECT p_tenant_id, p_session_key, c.id, c.version
         FROM unnest(cut_ids, cut_versions) AS c(id, version)
         ORDER BY c.id COLLATE "C"
-        ON CONFLICT (tenant_id, session_token, artifact_id) DO UPDATE SET version = excluded.version;
+        ON CONFLICT (tenant_id, session_key, artifact_id) DO UPDATE SET version = excluded.version;
     IF p_owner IS NOT NULL THEN
-        INSERT INTO session_meta AS m (tenant_id, session_token, owner, created_at_tick)
-            VALUES (p_tenant_id, p_session_token, p_owner, coalesce(p_created_at_tick, 0))
-            ON CONFLICT (tenant_id, session_token) DO UPDATE
+        INSERT INTO session_meta AS m (tenant_id, session_key, owner, created_at_tick)
+            VALUES (p_tenant_id, p_session_key, p_owner, coalesce(p_created_at_tick, 0))
+            ON CONFLICT (tenant_id, session_key) DO UPDATE
                 SET owner = excluded.owner, created_at_tick = excluded.created_at_tick;
     END IF;
 END;
 $ccs$;
 
 -- Read one session's pins or its owner. The role cannot read the session
--- tables, so it learns a session's rows only by naming its token; nothing
--- here lists tokens.
+-- tables, so it learns a session's rows only by naming its key; nothing here
+-- lists keys.
 CREATE FUNCTION {sch}.session_cut(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (artifact_id text, version bigint)
 LANGUAGE sql
@@ -959,12 +1105,12 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
     SELECT p.artifact_id, p.version FROM session_pins p
-        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+        WHERE p.tenant_id = p_tenant_id AND p.session_key = p_session_key
 $ccs$;
 
 CREATE FUNCTION {sch}.session_owner(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (owner text, created_at_tick bigint)
 LANGUAGE sql
@@ -973,7 +1119,56 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
     SELECT m.owner, m.created_at_tick FROM session_meta m
-        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+        WHERE m.tenant_id = p_tenant_id AND m.session_key = p_session_key
+$ccs$;
+
+-- The sweep's view of a tenant's sessions: each owner row's reap handle,
+-- owner and creation tick, and how many there are. A handle releases a
+-- session; it reads nothing.
+CREATE FUNCTION {sch}.session_handles(
+    p_tenant_id text
+)
+RETURNS TABLE (reap_handle text, owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT m.reap_handle, m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id
+        ORDER BY m.reap_handle COLLATE "C"
+$ccs$;
+
+CREATE FUNCTION {sch}.session_total(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT count(*) FROM session_meta m WHERE m.tenant_id = p_tenant_id
+$ccs$;
+
+-- Drop a session's pins and its owner row together, by its reap handle. A
+-- handle that names nothing changes nothing. Under the session's lock, a
+-- capture in flight lands first and its rows go too.
+CREATE FUNCTION {sch}.release_session(
+    p_tenant_id text,
+    p_reap_handle text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    {lock_session_by_handle}
+    DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
+    DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
+END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
@@ -1025,6 +1220,322 @@ BEGIN
     END IF;
     UPDATE agent_states s SET transient_state = NULL, transient_tick = NULL
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
+END;
+$ccs$;
+
+-- Write a checkpoint's header and every member, all or none. Both arrive as
+-- jsonb and are read through the tables' own row types. A duplicate id or
+-- member path refuses the whole manifest.
+CREATE FUNCTION {sch}.create_checkpoint(
+    p_tenant_id text,
+    p_header jsonb,
+    p_members jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    INSERT INTO workspace_checkpoints (tenant_id, checkpoint_id, name, owner, created_at, created_at_tick,
+                                       window_min, window_max, restore_status, restore_updated_at,
+                                       pin_refcount, receiver)
+        SELECT p_tenant_id, h.checkpoint_id, h.name, h.owner, h.created_at, h.created_at_tick,
+               h.window_min, h.window_max, h.restore_status, h.restore_updated_at, h.pin_refcount, h.receiver
+        FROM jsonb_populate_record(NULL::workspace_checkpoints, p_header) h;
+    INSERT INTO workspace_checkpoint_members (tenant_id, checkpoint_id, member_path, artifact_id, native_token,
+                                              fingerprint, captured_at, absent, dirty_during_window,
+                                              arbitration_tier, restore_tier, pin_state, restore_outcome,
+                                              deleted_at_restore)
+        SELECT p_tenant_id, p_header->>'checkpoint_id', m.member_path, m.artifact_id, m.native_token,
+               m.fingerprint, m.captured_at, m.absent, m.dirty_during_window, m.arbitration_tier,
+               m.restore_tier, m.pin_state, m.restore_outcome, m.deleted_at_restore
+        FROM jsonb_populate_recordset(NULL::workspace_checkpoint_members, p_members) m;
+EXCEPTION WHEN unique_violation THEN
+    RAISE EXCEPTION 'ccs: duplicate checkpoint or member path'
+        USING ERRCODE = '{duplicate_checkpoint}';
+END;
+$ccs$;
+
+-- A checkpoint's restore labels, each one statement that reports whether a
+-- row matched.
+CREATE FUNCTION {sch}.set_checkpoint_restore_status(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_status text,
+    p_updated_at double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoints c SET restore_status = p_status, restore_updated_at = p_updated_at
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id;
+    RETURN FOUND;
+END;
+$ccs$;
+
+CREATE FUNCTION {sch}.set_checkpoint_member_restore(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_member_path text,
+    p_restore_outcome text,
+    p_deleted_at_restore double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoint_members m
+        SET restore_outcome = p_restore_outcome, deleted_at_restore = p_deleted_at_restore
+        WHERE m.tenant_id = p_tenant_id AND m.checkpoint_id = p_checkpoint_id AND m.member_path = p_member_path;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- A member's pin state; a NULL restore tier leaves the tier as it was.
+CREATE FUNCTION {sch}.set_checkpoint_member_pin(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_member_path text,
+    p_pin_state text,
+    p_restore_tier text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoint_members m
+        SET pin_state = p_pin_state, restore_tier = coalesce(p_restore_tier, m.restore_tier)
+        WHERE m.tenant_id = p_tenant_id AND m.checkpoint_id = p_checkpoint_id AND m.member_path = p_member_path;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- Add a delta to a checkpoint's pin refcount under its row lock. Returns win
+-- with the new count, missing, or negative with the count left unchanged.
+CREATE FUNCTION {sch}.adjust_checkpoint_pin_refcount(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_delta bigint,
+    OUT outcome text,
+    OUT current_count bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    SELECT c.pin_refcount INTO current_count FROM workspace_checkpoints c
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        outcome := '{missing}'; RETURN;
+    END IF;
+    IF current_count + p_delta < 0 THEN
+        outcome := '{negative}'; RETURN;
+    END IF;
+    UPDATE workspace_checkpoints c SET pin_refcount = c.pin_refcount + p_delta
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id
+        RETURNING c.pin_refcount INTO current_count;
+    outcome := '{win}';
+END;
+$ccs$;
+
+-- First claim wins: one conditional update sets the holder only where none is
+-- set. When it matches nothing, a fresh statement reads the holder that won,
+-- or NULL when the checkpoint does not exist.
+CREATE FUNCTION {sch}.claim_checkpoint_registration(
+    p_tenant_id text,
+    p_checkpoint_id text,
+    p_controller text,
+    OUT holder text,
+    OUT newly_claimed boolean
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE workspace_checkpoints c SET registered_by = p_controller
+        WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id AND c.registered_by IS NULL
+        RETURNING c.registered_by INTO holder;
+    newly_claimed := FOUND;
+    IF NOT newly_claimed THEN
+        SELECT c.registered_by INTO holder FROM workspace_checkpoints c
+            WHERE c.tenant_id = p_tenant_id AND c.checkpoint_id = p_checkpoint_id;
+    END IF;
+END;
+$ccs$;
+
+-- What a transfer decides on, one entry per requested path in request order:
+-- the artifact's version (NULL when it has no anchor), its transfer record,
+-- the presented holder's state, and whether another agent holds the path for
+-- writing; and whether the successor holds a grant row anywhere in the
+-- tenant. The binding decides from this document and the apply below checks
+-- it again under the anchors.
+CREATE FUNCTION {sch}.transfer_paths(
+    p_tenant_id text,
+    p_artifact_ids text[],
+    p_holders text[],
+    p_successor text
+)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT jsonb_build_object(
+        'known', EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
+        'paths', coalesce(jsonb_agg(jsonb_build_object(
+            'version', a.version,
+            'record', CASE WHEN t.artifact_id IS NULL THEN NULL ELSE to_jsonb(t) - 'tenant_id' END,
+            'holder_state', h.state,
+            'other_write_holder', EXISTS (
+                SELECT 1 FROM agent_states o
+                WHERE o.tenant_id = p_tenant_id AND o.artifact_id = w.id AND o.agent <> w.holder
+                  AND o.state IN {holder_states}
+            )
+        ) ORDER BY w.ord), '[]'::jsonb)
+    )
+    FROM unnest(p_artifact_ids, p_holders) WITH ORDINALITY AS w(id, holder, ord)
+    LEFT JOIN anchor n ON n.tenant_id = p_tenant_id AND n.artifact_id = w.id
+    LEFT JOIN artifacts a ON n.artifact_id IS NOT NULL AND a.tenant_id = p_tenant_id AND a.artifact_id = w.id
+    LEFT JOIN transfer_records t
+      ON a.artifact_id IS NOT NULL AND t.tenant_id = p_tenant_id AND t.artifact_id = w.id
+    LEFT JOIN agent_states h
+      ON a.artifact_id IS NOT NULL AND h.tenant_id = p_tenant_id AND h.artifact_id = w.id AND h.agent = w.holder
+$ccs$;
+
+-- Apply a transfer the binding decided, only while the paths are as it saw
+-- them. Every path's anchor takes a forced write first, in one shared order,
+-- and a path with no anchor is skipped; the paths are then read again in a
+-- fresh statement. If that read differs from the one decided on, nothing is
+-- written and the fresh read comes back for a new decision. Otherwise every
+-- record is upserted and every moved holder goes INVALID through the grant
+-- transition, under the handoff trigger. A write or move outside the
+-- request's paths is refused.
+CREATE FUNCTION {sch}.transfer_grants(
+    p_tenant_id text,
+    p_artifact_ids text[],
+    p_holders text[],
+    p_successor text,
+    p_seen jsonb,
+    p_writes jsonb,
+    p_moves text[],
+    p_tick bigint,
+    p_bumps_epoch boolean,
+    OUT outcome text,
+    OUT views text
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_id text;
+    v_fresh jsonb;
+BEGIN
+    IF EXISTS (SELECT 1 FROM jsonb_array_elements(p_writes) r WHERE NOT (r->>'artifact_id' = ANY(p_artifact_ids)))
+       OR EXISTS (SELECT 1 FROM unnest(p_moves) m(id) WHERE NOT (m.id = ANY(p_artifact_ids))) THEN
+        RAISE EXCEPTION 'ccs: a transfer writes a path the request does not name'
+            USING ERRCODE = '{outside_request}';
+    END IF;
+    FOR v_id IN SELECT u.id FROM unnest(p_artifact_ids) u(id) ORDER BY u.id COLLATE "C" LOOP
+        UPDATE anchor SET forced_writes = forced_writes + 1
+            WHERE tenant_id = p_tenant_id AND artifact_id = v_id;
+    END LOOP;
+    v_fresh := transfer_paths(p_tenant_id, p_artifact_ids, p_holders, p_successor);
+    IF v_fresh IS DISTINCT FROM p_seen THEN
+        outcome := '{moved}'; views := v_fresh::text; RETURN;
+    END IF;
+    INSERT INTO transfer_records AS t (tenant_id, artifact_id, giver, holder, successor, version_at_transfer,
+                                       hold_shape, cause, superseded_successor, status, counterparty,
+                                       created_at, updated_at)
+        SELECT p_tenant_id, r.artifact_id, r.giver, r.holder, r.successor, r.version_at_transfer, r.hold_shape,
+               r.cause, r.superseded_successor, r.status, r.counterparty, r.created_at, r.updated_at
+        FROM jsonb_populate_recordset(NULL::transfer_records, p_writes) r
+        ON CONFLICT (tenant_id, artifact_id) DO UPDATE
+            SET giver = excluded.giver, holder = excluded.holder, successor = excluded.successor,
+                version_at_transfer = excluded.version_at_transfer, hold_shape = excluded.hold_shape,
+                cause = excluded.cause, superseded_successor = excluded.superseded_successor,
+                status = excluded.status, counterparty = excluded.counterparty,
+                created_at = excluded.created_at, updated_at = excluded.updated_at;
+    PERFORM {transition_fn}(p_tenant_id, m.id, p_holders[array_position(p_artifact_ids, m.id)], 'INVALID',
+                            '{handoff}', p_tick, p_bumps_epoch, false, false, false, true)
+        FROM unnest(p_moves) m(id);
+    outcome := '{win}';
+END;
+$ccs$;
+
+-- Relabel a path's record, after the path's anchor, so a label never changes
+-- between a transfer's decision and its write. Returns whether a record was
+-- there to relabel.
+CREATE FUNCTION {sch}.set_transfer_status(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_status text,
+    p_counterparty text,
+    p_updated_at double precision
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    UPDATE transfer_records t SET status = p_status, counterparty = p_counterparty, updated_at = p_updated_at
+        WHERE t.tenant_id = p_tenant_id AND t.artifact_id = p_artifact_id;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- Delete every record that is not live and is older than the cutoff, aged
+-- from the later of its own update and its artifact's. A record is live while
+-- its artifact's version equals the version at transfer and its status is not
+-- one that ends it. Returns how many went.
+CREATE FUNCTION {sch}.evict_transfer_records(
+    p_tenant_id text,
+    p_cutoff double precision
+)
+RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_count integer;
+BEGIN
+    DELETE FROM transfer_records t USING artifacts a
+        WHERE t.tenant_id = p_tenant_id AND a.tenant_id = t.tenant_id AND a.artifact_id = t.artifact_id
+          AND NOT (a.version = t.version_at_transfer AND t.status NOT IN {ended_statuses})
+          AND greatest(t.updated_at, extract(epoch FROM a.updated_at)::double precision) < p_cutoff;
+    GET DIAGNOSTICS v_count = ROW_COUNT;
+    RETURN v_count;
 END;
 $ccs$;
 
@@ -1118,6 +1629,19 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.capture_version_vector({_CAPTURE_ARG_TYPES})",
         f"{sch}.session_cut({_SESSION_READ_ARG_TYPES})",
         f"{sch}.session_owner({_SESSION_READ_ARG_TYPES})",
+        f"{sch}.session_handles({_SESSION_LIST_ARG_TYPES})",
+        f"{sch}.session_total({_SESSION_LIST_ARG_TYPES})",
+        f"{sch}.release_session({_SESSION_READ_ARG_TYPES})",
+        f"{sch}.create_checkpoint({_CREATE_CHECKPOINT_ARG_TYPES})",
+        f"{sch}.set_checkpoint_restore_status({_CHECKPOINT_STATUS_ARG_TYPES})",
+        f"{sch}.set_checkpoint_member_restore({_MEMBER_RESTORE_ARG_TYPES})",
+        f"{sch}.set_checkpoint_member_pin({_MEMBER_PIN_ARG_TYPES})",
+        f"{sch}.adjust_checkpoint_pin_refcount({_REFCOUNT_ARG_TYPES})",
+        f"{sch}.claim_checkpoint_registration({_CLAIM_ARG_TYPES})",
+        f"{sch}.transfer_paths({_TRANSFER_PATHS_ARG_TYPES})",
+        f"{sch}.transfer_grants({_TRANSFER_ARG_TYPES})",
+        f"{sch}.set_transfer_status({_TRANSFER_STATUS_ARG_TYPES})",
+        f"{sch}.evict_transfer_records({_EVICT_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
         f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
@@ -1139,48 +1663,79 @@ def _transition_deny() -> str:
     )
 
 
-def render_provisioning_sql(schema: str, role: str) -> str:
-    """The binding schema for ``schema``, callable by ``role``, as one SQL
-    script. Raises ValueError on an unsafe schema or role name."""
-    sch = _validate_schema(schema)
-    signatures = _signatures(sch)
-    functions = _FUNCTIONS_DDL.format(
+# Every name the functions render that is the same in every schema: outcomes,
+# private SQLSTATEs, triggers and fixed state lists.
+_FUNCTION_FIELDS = {
+    "transition_fn": GRANT_TRANSITION_FUNCTION,
+    "arbitration_fn_name": ARBITRATION_FUNCTION,
+    "corruption": OUTCOME_CORRUPTION,
+    "basis_moved": OUTCOME_BASIS_MOVED,
+    "version_mismatch": OUTCOME_VERSION_MISMATCH,
+    "other_holder": OUTCOME_OTHER_HOLDER,
+    "win": OUTCOME_WIN,
+    "not_held": OUTCOME_NOT_HELD,
+    "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "missing": OUTCOME_MISSING,
+    "negative": OUTCOME_NEGATIVE,
+    "moved": OUTCOME_MOVED,
+    "null_comparand": NULL_COMPARAND_SQLSTATE,
+    "duplicate_member": DUPLICATE_MEMBER_SQLSTATE,
+    "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,
+    "outside_request": OUTSIDE_REQUEST_SQLSTATE,
+    "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
+    "handoff": HANDOFF_TRIGGER,
+    "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
+    "holder_states": _HOLDER_STATES_SQL,
+    "schema_version": SCHEMA_VERSION,
+    "lock_session_by_key": _session_lock(_handle_of("p_session_key")),
+    "lock_session_by_handle": _session_lock("p_reap_handle"),
+}
+
+
+def _render_functions(sch: str, signatures: list[str]) -> str:
+    """Every function, then the REVOKEs that close PUBLIC's EXECUTE on them."""
+    return _FUNCTIONS_DDL.format(
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
-        transition_fn=GRANT_TRANSITION_FUNCTION,
         transition_trap=_one_writer_trap(_transition_deny(), 8),
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),
         member_win_writes=_win_writes(
             "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
         ),
-        corruption=OUTCOME_CORRUPTION,
-        basis_moved=OUTCOME_BASIS_MOVED,
-        arbitration_fn_name=ARBITRATION_FUNCTION,
-        version_mismatch=OUTCOME_VERSION_MISMATCH,
-        other_holder=OUTCOME_OTHER_HOLDER,
-        null_comparand=NULL_COMPARAND_SQLSTATE,
-        duplicate_member=DUPLICATE_MEMBER_SQLSTATE,
-        holder_states=_HOLDER_STATES_SQL,
-        win=OUTCOME_WIN,
-        not_held=OUTCOME_NOT_HELD,
-        stale_read_generation=OUTCOME_STALE_READ_GENERATION,
-        missing_artifact=MISSING_ARTIFACT_SQLSTATE,
-        schema_version=SCHEMA_VERSION,
         version_sig=signatures[-1],
         revokes="\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures),
+        **_FUNCTION_FIELDS,
     )
-    tables = _SCHEMA_DDL.format(
+
+
+def _render_tables(sch: str) -> str:
+    return _SCHEMA_DDL.format(
         sch=sch,
         states=_STATES_SQL,
         transient_states=_TRANSIENT_STATES_SQL,
         one_writer_index=_ONE_WRITER_INDEX,
         holder_states=_HOLDER_STATES_SQL,
         sentinel_tenant=SENTINEL_TENANT_ID,
+        reap_handle=_REAP_HANDLE_SQL,
+        key_is_digest=_KEY_IS_DIGEST_SQL,
     )
-    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
+
+
+def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
+    """EXECUTE on every function, SELECT on the readable tables, then USAGE."""
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
     executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
-    grants = _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
-    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"
+    return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
+
+
+def render_provisioning_sql(schema: str, role: str) -> str:
+    """The binding schema for ``schema``, callable by ``role``, as one SQL
+    script. Raises ValueError on an unsafe schema or role name."""
+    sch = _validate_schema(schema)
+    signatures = _signatures(sch)
+    functions = _render_functions(sch, signatures)
+    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
+    grants = _render_grants(sch, role, signatures)
+    return f"{_HEADER}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
