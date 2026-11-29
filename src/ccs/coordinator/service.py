@@ -35,7 +35,7 @@ from ccs.core.basis import (
     TargetRefusal,
     classify_member,
 )
-from ccs.core.commit_landing import FileProbe
+from ccs.core.commit_landing import FileProbe, ProbeFailed
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_CLAIMED_REASON,
@@ -503,31 +503,37 @@ class LandingClaim:
 
     ``committer`` is the caller's session-level identity, the one a plain
     write's ``caller`` is compared with; ``probe`` is the committer's probe of
-    the file taken before it committed. A win that carries one marks the
-    artifact (see :meth:`CoordinatorService.write`). Only the coordinator's
-    routes pass one, for requests that name a file: an in-process caller's
-    bytes are already on disk, or no client writes them later."""
+    the file taken before it committed, or :class:`ProbeFailed` when that
+    probe raised. A win that carries one marks the artifact (see
+    :meth:`CoordinatorService.write`). Only the coordinator's routes pass one,
+    for requests that name a file: an in-process caller's bytes are already on
+    disk, or no client writes them later."""
 
     committer: UUID
-    probe: FileProbe
-
-
-@dataclass(frozen=True)
-class ProbeFailed:
-    """What a plain writer's request brings in place of a :class:`FileProbe`
-    when probing its file raised: a mark in force stays in force for it."""
+    probe: FileProbe | ProbeFailed
 
 
 @dataclass(frozen=True)
 class _LandingMark:
     """A win whose bytes may not have replaced the file yet: its committer,
-    the version it recorded, the committer's probe from before the commit and
-    the :func:`time.monotonic` instant the mark was set."""
+    the version it recorded, the committer's probe from before the commit (or
+    :class:`ProbeFailed`) and the :func:`time.monotonic` instant the mark was
+    set."""
 
     committer: UUID
     version: int
-    committer_probe: FileProbe
+    committer_probe: FileProbe | ProbeFailed
     set_at: float
+
+
+@dataclass(frozen=True)
+class _LandingCheck:
+    """What a commit-landing check that refused nothing found: the rows whose
+    marks an admit drops, and whether one of them would have refused the
+    writer had the bound not lifted it."""
+
+    lifted: tuple[UUID, ...] = ()
+    expired: bool = False
 
 
 class WriteSignals(list[InvalidationSignal]):
@@ -2613,16 +2619,19 @@ class CoordinatorService:
         committer's own write is never refused. A mark is in force until the
         first of: the artifact's version moves; a probe taken after the mark
         was set shows a different file than the committer's probe did (a
-        failed probe shows nothing); ``COMMIT_LANDING_TTL_SEC`` passes since
-        it was set. The refusal's ``expires_in_sec`` is the whole-second
-        ceiling of the time left.
+        failed probe shows nothing, and a mark whose committer's probe failed
+        is lifted by no probe); ``COMMIT_LANDING_TTL_SEC`` passes since it was
+        set. The refusal's ``expires_in_sec`` is the whole-second ceiling of
+        the time left.
 
         Returns the invalidation signals as a :class:`WriteSignals`, a list.
         Its ``commit_landing_expired_admit`` is True when this admit passed a
         mark that would have refused it and that only the bound lifted: the
         one sign that a commit never landed, or landed after the bound and
-        overwrote this write. Each lifted mark is dropped, so it is reported
-        once."""
+        overwrote this write. An admit drops the lifted marks it passed, so
+        each is reported once; a refused write drops none, and the
+        committer's own admit leaves a mark only the bound lifted for the
+        next writer it would have refused."""
         with self.registry.abort_guard(abort):
             return self._write_impl(
                 agent_id=agent_id,
@@ -2650,14 +2659,21 @@ class CoordinatorService:
         # of the fold bucket, since the acquire demotes the writers of all.
         self._refuse_bucket_giver(artifact_id, identity)
         # Before the first state write too, so a refusal changes nothing.
-        expired_admit = editor_probe is not None and self._refuse_commit_landing(
-            artifact, identity, editor_probe
+        landing = (
+            _LandingCheck()
+            if editor_probe is None
+            else self._refuse_commit_landing(artifact, identity, editor_probe)
         )
         admitted = self._live_transfer_record(artifact_id)
         if if_unheld:
             # Before the first state write, so a refusal changes nothing,
             # transfer labels included.
             self._refuse_other_holder(artifact_id, agent_id)
+        # Every refusal has passed. Only an admit drops the lifted marks, so
+        # one the bound lifted is still there for the next admit to count if
+        # this write was refused.
+        for row_id in landing.lifted:
+            del self._commit_landing_marks[row_id]
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2696,7 +2712,7 @@ class CoordinatorService:
         self.registry.clear_agent_transient(artifact_id, agent_id)
         self._validate_single_writer(artifact_id)
         self._label_live_transfer(admitted, identity)
-        return WriteSignals(signals, commit_landing_expired_admit=expired_admit)
+        return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
 
     def upgrade(
         self,
@@ -4012,33 +4028,36 @@ class CoordinatorService:
 
     def _refuse_commit_landing(
         self, artifact: Artifact, identity: UUID, probe: FileProbe | ProbeFailed
-    ) -> bool:
+    ) -> _LandingCheck:
         """Raise :class:`CommitLanding` when a mark on ``artifact``, or on
         another row of its fold bucket, is in force and ``identity`` is not
-        its committer. Otherwise drop every lifted mark found, and answer
-        whether one that would have refused ``identity`` was lifted by the
-        bound alone. Nothing changes on a refusal. Caller holds the abort
+        its committer. Otherwise answer the lifted marks the write drops once
+        admitted, and whether one that would have refused ``identity`` was
+        lifted by the bound alone. Changes nothing. Caller holds the abort
         guard."""
         now = time.monotonic()
         # Read at check time, so the bound has one home.
         bound = commit_landing.COMMIT_LANDING_TTL_SEC
         lifted: list[UUID] = []
-        bound_only = False
+        expired = False
         for row_id in (artifact.id, *self._fold_bucket_peers(artifact.id)):
             mark = self._commit_landing_marks.get(row_id)
             if mark is None:
                 continue
             if _landing_shown(mark, self.registry.get_artifact(row_id), probe):
                 lifted.append(row_id)
+            elif mark.committer == identity:
+                # Never refused by its own mark, so its admit past the bound
+                # is no sign the commit failed to land: the mark stays for
+                # the next writer it would have refused to count.
+                continue
             elif now - mark.set_at >= bound:
                 lifted.append(row_id)
-                bound_only = bound_only or mark.committer != identity
-            elif mark.committer != identity:
+                expired = True
+            else:
                 expires_in_sec = math.ceil(bound - (now - mark.set_at))
                 raise CommitLanding(artifact.name, mark.version, expires_in_sec)
-        for row_id in lifted:
-            del self._commit_landing_marks[row_id]
-        return bound_only
+        return _LandingCheck(tuple(lifted), expired)
 
     def _fold_bucket_peers(self, artifact_id: UUID) -> list[UUID]:
         """The artifact's fold-bucket siblings; none on a registry that keeps
@@ -4578,13 +4597,15 @@ def _landing_shown(
     and shows a different file than the committer's probe did. Every volume
     compare-and-swap renames a fresh file over the target, so a landing always
     changes the file's identity. A probe taken before the mark cannot show
-    that commit landing, and a failed probe shows nothing. A content hash
-    never lifts a mark: bytes identical to the file's would match before the
-    rename."""
+    that commit landing, and a failed probe shows nothing. When the
+    committer's own probe failed there is nothing to compare with, so no probe
+    lifts the mark. A content hash never lifts a mark: bytes identical to the
+    file's would match before the rename."""
     if row is None or row.version != mark.version:
         return True
     return (
         isinstance(probe, FileProbe)
+        and isinstance(mark.committer_probe, FileProbe)
         and probe.taken_at > mark.set_at
         and probe != mark.committer_probe
     )

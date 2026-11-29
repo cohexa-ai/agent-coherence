@@ -151,7 +151,6 @@ from ccs.coordinator.service import (
     CallerPrincipalUncached,
     CoordinatorService,
     LandingClaim,
-    ProbeFailed,
     ReleaseRequest,
     mint_nonce_problem,
 )
@@ -170,7 +169,7 @@ from ccs.core.basis import (
     TargetRefusal,
 )
 from ccs.core.clock import monotonic_seconds
-from ccs.core.commit_landing import FileProbe, probe_file
+from ccs.core.commit_landing import FileProbe, ProbeFailed, probe_file
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_ABSENT_REASON,
@@ -10295,17 +10294,24 @@ def _landing_claim(
     the file as it is now, before the commit, at the path #278's disk check
     reads. Taken by the route whose client writes the bytes after its win.
 
-    ``None`` for a key, which names no workspace file, and for a file that
-    cannot be looked at: with nothing to compare a later look against, no
-    look could ever show the bytes landed, so the win is not marked rather
-    than refusing other writers for the whole bound after they land."""
+    ``None`` for a key, which names no workspace file. A file that cannot be
+    looked at is still marked, with :class:`ProbeFailed`: its clients may
+    still write it, so leaving it unmarked would reopen the lost write. With
+    nothing to compare a later look against, only a moved version or the
+    bound lifts that mark."""
     if name.kind != "file":
         return None
     try:
-        probe = probe_file(Path(coordinator.coordinator_root) / name.requested)
-    except OSError:
-        logger.debug("commit-landing probe of %r failed; the win is not marked", name.requested)
-        return None
+        probe: FileProbe | ProbeFailed = probe_file(
+            Path(coordinator.coordinator_root) / name.requested
+        )
+    except OSError as exc:
+        logger.warning(
+            "commit-landing probe of %r failed (%s); guarded writes of it are refused "
+            "until its version moves or the commit-landing bound passes",
+            name.requested, exc.strerror or type(exc).__name__,
+        )
+        probe = ProbeFailed()
     return LandingClaim(committer, probe)
 
 
@@ -10313,7 +10319,8 @@ def _landing_claims(
     coordinator: CoordinatorHTTPServer, names: Mapping[UUID, RequestName], committer: UUID
 ) -> dict[UUID, LandingClaim]:
     """:func:`_landing_claim` for each member of a multi-member commit, keyed
-    by its artifact id; a member with no claim is left out, and not marked."""
+    by its artifact id; a member named by a key has no claim, is left out,
+    and is not marked."""
     claims = {aid: _landing_claim(coordinator, name, committer) for aid, name in names.items()}
     return {aid: claim for aid, claim in claims.items() if claim is not None}
 

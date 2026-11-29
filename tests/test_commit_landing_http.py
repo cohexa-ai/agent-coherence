@@ -545,6 +545,30 @@ def test_past_the_bound_a_guarded_pre_edit_is_admitted_and_counted_once(
     assert _counter(desk, _EXPIRED_ADMITS) == expired_before + 1
 
 
+def test_a_guarded_pre_edit_refused_as_another_holders_leaves_the_expired_admit_to_count(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Past the bound, B's acquire-or-fail pre-edit is refused because C holds
+    the file. That refusal changes nothing, so B's next guarded pre-edit, the
+    first admit past the bound, is the one counted.
+
+    Prevents a refusal from using up the one sign that a commit never landed."""
+    a, b, c = _claimed(desk.client), _claimed(desk.client), _claimed(desk.client)
+    _cas(desk, a)
+    # An ordinary pre-edit, which no mark refuses, gives C the file.
+    assert _plain_edit(desk, c).get("ok") is True
+    _shorten_the_bound(monkeypatch)
+    expired_before = _counter(desk, _EXPIRED_ADMITS)
+
+    held = _edit(desk, b, if_unheld=True)
+    assert held.get("reason") == "other_holder", held
+    assert _counter(desk, _EXPIRED_ADMITS) == expired_before
+    admitted = _edit(desk, b)
+
+    assert admitted.get("ok") is True, admitted
+    assert _counter(desk, _EXPIRED_ADMITS) == expired_before + 1
+
+
 def test_an_expired_admit_the_watchdog_abandoned_is_a_late_completion_and_not_counted(
     desk: _Desk, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -595,21 +619,35 @@ def _unsearchable(directory: Path) -> Iterator[None]:
 
 
 @pytest.mark.skipif(_ROOT_IGNORES_PERMISSIONS, reason="needs permissions that apply to this user")
-def test_a_committer_that_cannot_look_at_its_file_leaves_no_mark(desk: _Desk) -> None:
+def test_a_committer_that_cannot_look_at_its_file_guards_it_until_the_bound(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     """When the file a compare-and-swap names cannot be looked at, the win
-    still lands and marks nothing, so a guarded pre-edit after it is
-    admitted."""
+    still lands and marks the file, and a warning says so. With nothing to
+    compare a later look against, a guarded pre-edit is refused even once the
+    bytes landed, until the bound; the admit past it is counted.
+
+    Prevents a coordinator that cannot see a file its clients still write
+    from reopening the lost write with no mark and no visible trace."""
     a, b = _claimed(desk.client), _claimed(desk.client)
     expected = _read(desk, a, _NESTED)
-    with _unsearchable(desk.root / "sub"):
-        won = desk.post(
-            "/hooks/post-edit-cas", a, path=_NESTED, expected_version=expected,
-            content_hash=_bytes_hash(_V2))
-        assert won == {"ok": True, "version": expected + 1}
+    with caplog.at_level("WARNING", logger=server_module.__name__):
+        with _unsearchable(desk.root / "sub"):
+            won = desk.post(
+                "/hooks/post-edit-cas", a, path=_NESTED, expected_version=expected,
+                content_hash=_bytes_hash(_V2))
+    assert won == {"ok": True, "version": expected + 1}
+    _land(desk, _NESTED)
 
-        answer = _edit(desk, b, _NESTED)
+    refused = _edit(desk, b, _NESTED)
+    expired_before = _counter(desk, _EXPIRED_ADMITS)
+    _shorten_the_bound(monkeypatch)
+    admitted = _edit(desk, b, _NESTED)
 
-    assert answer.get("ok") is True, answer
+    assert [record.levelname for record in caplog.records if _NESTED in record.getMessage()] == ["WARNING"]
+    assert _refused(refused) == _refusal(expected + 1)
+    assert admitted.get("ok") is True, admitted
+    assert _counter(desk, _EXPIRED_ADMITS) == expired_before + 1
 
 
 @pytest.mark.skipif(_ROOT_IGNORES_PERMISSIONS, reason="needs permissions that apply to this user")

@@ -35,17 +35,17 @@ from ccs.coordinator.registry_protocol import CheckpointMember
 from ccs.coordinator.service import (
     CoordinatorService,
     LandingClaim,
-    ProbeFailed,
     WriteSignals,
 )
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core import commit_landing
 from ccs.core.basis import ANSWER_PROCEED
-from ccs.core.commit_landing import FileProbe, probe_file
+from ccs.core.commit_landing import FileProbe, ProbeFailed, probe_file
 from ccs.core.exceptions import (
     COMMIT_LANDING_REASON,
     WORKSPACE_REGISTRATION_COMMITTED,
     CommitLanding,
+    OtherHolder,
 )
 from ccs.core.hashing import compute_content_hash
 from ccs.core.states import MESIState
@@ -255,6 +255,46 @@ def test_a_commit_that_never_lands_refuses_others_until_the_bound_and_never_its_
     assert _plain_write(service, file, later, probe_file(file.disk)).commit_landing_expired_admit is False
 
 
+def test_a_write_refused_by_another_holder_leaves_an_expired_mark_for_the_next_admit(
+    service: CoordinatorService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal changes nothing, the commit-landing marks included: the
+    expired mark an acquire-or-fail write found is still there for the next
+    admit, which counts it."""
+    file = _tracked(service, tmp_path)
+    committer, holder, editor, later = uuid4(), uuid4(), uuid4(), uuid4()
+    _commit_cas(service, file, committer, _claim(file, committer))
+    service.write(agent_id=uuid4(), artifact_id=file.artifact_id, caller=holder)
+    monkeypatch.setattr(commit_landing, "COMMIT_LANDING_TTL_SEC", 0.0)
+
+    with pytest.raises(OtherHolder):
+        service.write(
+            agent_id=uuid4(), artifact_id=file.artifact_id, caller=editor,
+            if_unheld=True, editor_probe=probe_file(file.disk),
+        )
+
+    assert _plain_write(service, file, editor, probe_file(file.disk)).commit_landing_expired_admit is True
+    assert _plain_write(service, file, later, probe_file(file.disk)).commit_landing_expired_admit is False
+
+
+def test_the_committers_own_write_past_the_bound_leaves_the_mark_for_another_writer_to_count(
+    service: CoordinatorService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mark would never have refused its committer, so the committer's
+    admit past the bound is not the sign of an unlanded commit, and does not
+    use up the admit that is."""
+    file = _tracked(service, tmp_path)
+    committer, committer_agent, editor = uuid4(), uuid4(), uuid4()
+    _commit_cas(service, file, committer, _claim(file, committer))
+    monkeypatch.setattr(commit_landing, "COMMIT_LANDING_TTL_SEC", 0.0)
+
+    own = _plain_write(service, file, committer, probe_file(file.disk), agent=committer_agent)
+    other = _plain_write(service, file, editor, probe_file(file.disk))
+
+    assert own.commit_landing_expired_admit is False
+    assert other.commit_landing_expired_admit is True
+
+
 # ---------------------------------------------------------------------------
 # What lifts a mark
 # ---------------------------------------------------------------------------
@@ -377,6 +417,47 @@ def test_a_failed_probe_counts_as_not_landed(service: CoordinatorService, tmp_pa
     _land(file, "landed")
 
     assert _refused(service, file, editor, ProbeFailed()).committed_version == 2
+
+
+def _unseen(committer: UUID) -> LandingClaim:
+    """The claim of a committer whose look at its file failed."""
+    return LandingClaim(committer=committer, probe=ProbeFailed())
+
+
+def test_a_mark_whose_committer_never_saw_the_file_outlives_every_probe_until_the_bound(
+    service: CoordinatorService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, win: Win
+) -> None:
+    """With nothing to compare a later look against, no look shows the bytes
+    landed: only the bound or a moved version lifts the mark."""
+    file = _tracked(service, tmp_path)
+    committer, editor = uuid4(), uuid4()
+    version = win(service, file, committer, _unseen(committer))
+    _land(file, "landed")
+
+    # Taken after the mark, of a file the landing replaced: the look that lifts
+    # a mark whose committer saw the file.
+    assert _refused(service, file, editor, probe_file(file.disk)).committed_version == version
+
+    monkeypatch.setattr(commit_landing, "COMMIT_LANDING_TTL_SEC", 0.0)
+    assert _plain_write(service, file, editor, probe_file(file.disk)).commit_landing_expired_admit is True
+
+
+def test_a_mark_whose_committer_never_saw_the_file_lifts_when_the_version_moves(
+    service: CoordinatorService, tmp_path: Path
+) -> None:
+    file = _tracked(service, tmp_path)
+    committer, committer_agent, editor = uuid4(), uuid4(), uuid4()
+    _commit_cas(service, file, committer, _unseen(committer))
+    _land(file, "landed")
+    assert _refused(service, file, editor, probe_file(file.disk)).committed_version == 2
+
+    _plain_write(service, file, committer, probe_file(file.disk), agent=committer_agent)
+    service.commit(
+        agent_id=committer_agent, artifact_id=file.artifact_id, content="healed", caller=committer
+    )
+    signals = _plain_write(service, file, editor, probe_file(file.disk))
+
+    assert signals.commit_landing_expired_admit is False
 
 
 def test_a_fold_bucket_sibling_spelling_is_refused(tmp_path: Path) -> None:

@@ -42,12 +42,24 @@ class FileProbe:
         return self.identity is None
 
 
+@dataclass(frozen=True)
+class ProbeFailed:
+    """What stands in for a :class:`FileProbe` when probing the file raised.
+    It shows nothing: an editor's failed probe keeps a mark in force, and a
+    committer's failed probe leaves a mark no probe can lift."""
+
+
 def probe_file(path: str | os.PathLike[str]) -> FileProbe:
     """Probe ``path`` without following a final symlink. A missing path (or one
     under a non-directory) is absent; any other OS error propagates, because a
     probe that cannot see the file must not pass for one that saw nothing."""
+    # Stamped before the read, so the stamp is never later than the file the
+    # probe shows. A stamp taken after a slow read could postdate a mark set
+    # while the read ran and pass the probe off as able to show that mark's
+    # commit landing.
+    taken_at = time.monotonic()
     try:
         st = os.lstat(Path(path))
     except (FileNotFoundError, NotADirectoryError):
-        return FileProbe(identity=None, taken_at=time.monotonic())
-    return FileProbe(identity=(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), taken_at=time.monotonic())
+        return FileProbe(identity=None, taken_at=taken_at)
+    return FileProbe(identity=(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns), taken_at=taken_at)

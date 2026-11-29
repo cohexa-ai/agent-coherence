@@ -170,6 +170,33 @@ def test_absent_differs_from_present(tmp_path: Path) -> None:
     assert probe_file(tmp_path / "other.txt") == absent
 
 
+@pytest.mark.parametrize("present", [True, False], ids=["present", "absent"])
+def test_probe_is_stamped_no_later_than_its_read_of_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: bool
+) -> None:
+    """A stamp taken after the read returns can be later than a mark set while
+    the read ran, though the probe shows the file from before that mark. The
+    probe would then count as taken after the mark and could admit a writer
+    inside the newer commit's window."""
+    target = tmp_path / "f.txt"
+    if present:
+        target.write_text("hello")
+    read_started: list[float] = []
+    real_lstat = os.lstat
+
+    def slow_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if Path(path) == target:  # type: ignore[arg-type]
+            read_started.append(time.monotonic())
+            time.sleep(0.005)  # a stat that takes a while, as on a network filesystem
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "lstat", slow_lstat)
+    probe = probe_file(target)
+
+    assert len(read_started) == 1, "precondition: the probe reads the file once"
+    assert probe.taken_at <= read_started[0]
+
+
 def test_probe_is_stamped_with_monotonic_time_and_is_immutable(tmp_path: Path) -> None:
     low = time.monotonic()
     probe = probe_file(tmp_path / "missing.txt")
