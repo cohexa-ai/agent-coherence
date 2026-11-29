@@ -3,7 +3,8 @@
 
 """The liveness and agent-record family of the provisioning script: each
 agent's heartbeat, a reclamation record written on one agent's row, and the
-forget that removes the records of an agent that has ended."""
+forget that removes the records of an agent that has ended, its queued
+notices included."""
 
 from __future__ import annotations
 
@@ -89,9 +90,11 @@ $ccs$;
 -- over every row of the agent: a MODIFIED or EXCLUSIVE row anywhere refuses
 -- the call, which then changes nothing. Otherwise the rows on the anchored
 -- artifacts go, except one that records a sweep reclaim, which stays,
--- INVALID, and so does the agent's heartbeat. A row on an artifact whose
--- anchor this call did not take, granted after the agent's rows were read,
--- is never touched.
+-- INVALID. The agent's heartbeat goes, and every notice queued for it, under
+-- its notice lock, taken after the anchors as every holder of that lock
+-- allows: none waits for an anchor while it holds it. A row on an artifact
+-- whose anchor this call did not take, granted after the agent's rows were
+-- read, is never touched.
 CREATE FUNCTION {sch}.forget_agent(
     p_tenant_id text,
     p_agent text
@@ -139,6 +142,8 @@ BEGIN
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
           AND s.state <> 'INVALID';
     DELETE FROM heartbeats h WHERE h.tenant_id = p_tenant_id AND h.agent = p_agent;
+    {lock_agent_notices}
+    DELETE FROM pending_notices n WHERE n.tenant_id = p_tenant_id AND n.agent = p_agent;
     RETURN v_removed;
 END;
 $ccs$;"""

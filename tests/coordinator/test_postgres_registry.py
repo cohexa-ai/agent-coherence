@@ -2137,7 +2137,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     rows = []
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
-        "retired_artifact_ids", "caller_principals", "heartbeats",
+        "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2158,6 +2158,10 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
         _seed(cur, z, tenant=_OTHER_TENANT)
         _seed_state(cur, z, agent, {"state": "EXCLUSIVE", "read_generation": 0}, tenant=_OTHER_TENANT)
         cur.execute(f"INSERT INTO {_SCHEMA}.heartbeats VALUES (%s, %s, 50)", (_OTHER_TENANT, agent.hex))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.pending_notices VALUES (%s, %s, %s, %s, 1.5)",
+            (_OTHER_TENANT, agent.hex, x.hex, agent.hex),
+        )
         cur.execute(
             f"INSERT INTO {_SCHEMA}.session_pins (tenant_id, session_key, artifact_id, version) "
             "VALUES (%s, %s, %s, 1), (%s, %s, %s, 1)",
@@ -2186,6 +2190,13 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.bind_caller_principal(agent, "p-mine", "n-mine")
     reg.record_heartbeat(agent, 9)
     reg.record_last_reclamation(agent, x, "reclaim_heartbeat", 9)
+    _notify(reg, agent, x, (agent, 2.5))
+    reg.pop_preemption_notice(agent, x)
+    _notify(reg, agent, x, (agent, 3.5))
+    reg.pop_pending_notices(agent, consume_limit=1)
+    _notify(reg, agent, x, (agent, 4.5))
+    reg.evict_stale_notices(max_age_sec=0.0, now_unix=10.0)
+    _notify(reg, agent, x, (agent, 20.5))
     # The other tenant's agent holds a write grant on z, which refuses no
     # forget here; the row here records a reclaim, so it stays, INVALID.
     assert reg.forget_agent(agent) == 0
@@ -3400,6 +3411,184 @@ def test_a_null_liveness_argument_is_refused_before_any_write(store, arm: str) -
     reg.register_artifact(_named(artifact, "live.md"), "")
     reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1)
     reg.record_heartbeat(agent, 5)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, agent.hex))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- preemption notices ------------------------------------------------------------
+
+
+def _notify(reg: PostgresArtifactRegistry, victim: UUID, artifact: UUID, preempted: tuple[UUID, float]) -> None:
+    """Queue a notice for ``victim`` on the artifact: who preempted it, when."""
+    preempter, at = preempted
+    reg.record_preemption_notice(
+        victim_agent_id=victim, artifact_id=artifact, preempter_agent_id=preempter, preempted_at_unix_ts=at
+    )
+
+
+def _notices(cur, tenant: str = _TENANT) -> list[tuple]:
+    """Every notice the tenant has queued: agent, artifact, preempter, time."""
+    cur.execute(
+        f"SELECT agent, artifact_id, preempter, preempted_at FROM {_SCHEMA}.pending_notices "
+        "WHERE tenant_id = %s ORDER BY agent, artifact_id",
+        (tenant,),
+    )
+    return cur.fetchall()
+
+
+def _hold_notices(conn, agent: UUID) -> None:
+    """Lock the rows of every notice queued for ``agent`` in the owner's open
+    transaction, so a pop that has read them waits to delete them."""
+    conn.execute(
+        f"SELECT 1 FROM {_SCHEMA}.pending_notices WHERE tenant_id = %s AND agent = %s FOR UPDATE",
+        (_TENANT, agent.hex),
+    )
+
+
+def _pops_behind_held_notices(store: _Store, victim: UUID, pop: Callable[[PostgresArtifactRegistry], object]) -> list:
+    """Two bindings each run ``pop`` for ``victim`` while an owner transaction
+    holds the victim's notice rows, each required to wait, and then the rows
+    are freed. Returns what each pop answered, in the order they started."""
+    pops = [store.registry(lock_timeout_ms=30000), store.registry(lock_timeout_ms=30000)]
+    results: list[list] = [[], []]
+    threads = []
+    with _open_transaction(store) as holder:
+        _hold_notices(holder, victim)
+        for number, reg in enumerate(pops):
+            threads.append(_in_thread(results[number], lambda reg=reg: pop(reg)))
+            _require_wait(store, reg, threads[-1], f"pop {number}")
+        holder.commit()
+    for thread in threads:
+        thread.join(10)
+    return [answers[0] for answers in results]
+
+
+@pytest.mark.real_substrate
+def test_a_notice_for_an_unknown_artifact_raises_key_error_where_sqlite_raises_integrity_error(
+    store, tmp_path: Path
+) -> None:
+    """Declared divergence. A notice for an artifact the store does not hold
+    raises ``KeyError`` and queues nothing; the SQLite registry refuses the
+    same notice through its foreign key with ``sqlite3.IntegrityError``."""
+    import sqlite3  # noqa: PLC0415 - only this test compares the two backends
+
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+    unknown, victim, preempter = uuid4(), uuid4(), uuid4()
+    with pytest.raises(KeyError):
+        _notify(store.registry(), victim, unknown, (preempter, 1.5))
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _notices(cur) == []
+
+    with SqliteArtifactRegistry(tmp_path / "divergence.db") as sqlite_registry:
+        with pytest.raises(sqlite3.IntegrityError):
+            _notify(sqlite_registry, victim, unknown, (preempter, 1.5))
+
+
+@pytest.mark.real_substrate
+def test_capped_pops_through_two_bindings_consume_disjoint_notices(store) -> None:
+    """An agent has four queued notices. Two bindings each pop the agent's
+    notices capped at two while another transaction holds the notice rows:
+    the first reads all four and waits on the rows, the second waits behind
+    it. Once the rows are free, the two consume four distinct notices between
+    them, so neither delivers one the other consumed, and none is left."""
+    reg, victim, preempter = store.registry(), uuid4(), uuid4()
+    for number in range(4):
+        artifact = uuid4()
+        reg.register_artifact(_named(artifact, f"queued{number}.md"), "")
+        _notify(reg, victim, artifact, (preempter, 10.0 + number))
+
+    answers = _pops_behind_held_notices(store, victim, lambda pop: pop.pop_pending_notices(victim, consume_limit=2))
+
+    assert all(isinstance(answer, list) for answer in answers), answers
+    consumed = [notice for answer in answers for notice in answer[:2]]
+    assert len(consumed) == 4 and len(set(consumed)) == 4, answers
+    assert reg.pop_pending_notices(victim) == []
+
+
+@pytest.mark.real_substrate
+def test_two_bindings_popping_one_notice_deliver_it_once(store) -> None:
+    """One queued notice. Two bindings pop it while another transaction holds
+    its row, each waiting. Once the row is free, one returns the notice and
+    the other ``None``, and nothing is left queued."""
+    reg, artifact, victim, preempter = store.registry(), uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "single.md"), "")
+    _notify(reg, victim, artifact, (preempter, 10.5))
+
+    answers = _pops_behind_held_notices(store, victim, lambda pop: pop.pop_preemption_notice(victim, artifact))
+
+    assert sorted(answers, key=lambda answer: answer is not None) == [None, (preempter, 10.5)], answers
+    assert reg.peek_preemption_notice(victim, artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_notice_recorded_while_its_artifact_is_removed_raises_key_error_and_none_survives(store) -> None:
+    """A remove of the artifact is held open after it deleted the artifact's
+    row, and with it a notice already queued there. A notice for another
+    agent, recorded meanwhile, waits on that row; once the remove commits it
+    raises ``KeyError``, and no notice on the artifact survives."""
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, queued, racing = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "removed.md"), "")
+    _notify(reg, queued, artifact, (uuid4(), 5.5))
+    results: list[object] = []
+    with _open_transaction(store) as remover:
+        remover.execute(f"SELECT {_SCHEMA}.remove_artifact(%s, %s)", (_TENANT, artifact.hex))
+        thread = _in_thread(results, lambda: _notify(reg, racing, artifact, (uuid4(), 6.5)))
+        verdict = _wait_or_return(store.dsn, _backend_pid(reg), thread, time.monotonic() + 10)
+        remover.commit()
+    thread.join(10)
+
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _notices(cur) == []
+    # The three verdicts: waited passes; returned (refuted) and neither
+    # (inconclusive) fail.
+    assert verdict == "waited", f"the record {verdict} while the remove held the artifact's row"
+    assert len(results) == 1 and isinstance(results[0], KeyError), results
+
+
+# Each notice function's NULL arms: the call, and its arguments after the
+# tenant given the seeded artifact and agent. Sent straight to the function on
+# the binding's own connection, each must be refused before any write.
+_NOTICE_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "record-agent": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (None, artifact, agent, 9.5),
+    ),
+    "record-artifact": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, None, agent, 9.5),
+    ),
+    "record-preempter": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, artifact, None, 9.5),
+    ),
+    "record-time": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, artifact, agent, None),
+    ),
+    "pop-agent": ("pop_preemption_notice(%s, %s, %s)", lambda artifact, agent: (None, artifact)),
+    "pop-artifact": ("pop_preemption_notice(%s, %s, %s)", lambda artifact, agent: (agent, None)),
+    "pop-pending-agent": ("pop_pending_notices(%s, %s, %s)", lambda artifact, agent: (None, 1)),
+    "evict-cutoff": ("evict_stale_notices(%s, %s)", lambda artifact, agent: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_NOTICE_NULL_ARMS))
+def test_a_null_notice_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _NOTICE_NULL_ARMS[arm]
+    reg = store.registry()
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "noticed.md"), "")
+    _notify(reg, agent, artifact, (agent, 5.5))
     with store.owner() as conn, conn.cursor() as cur:
         before = _tenant_rows(cur, _TENANT)
     sent = pg_registry._Call(

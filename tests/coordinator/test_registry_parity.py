@@ -4,7 +4,8 @@
 """The shipped registry tests for sessions, checkpoints, transfer records,
 artifact registration, caller principals and forgetting an agent, run
 unchanged against the SQLite registry and the Postgres binding, with this
-module's own tests of heartbeats, reclamation records and holders.
+module's own tests of heartbeats, reclamation records, holders and
+preemption notices.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -56,9 +57,13 @@ Left out, with the reason each cannot run on the binding as written:
   registries themselves, to reopen one, inject a fault into its connection or
   open it read-only. The binding's forget is one call to the store, which
   rolls the whole call back on any error.
-- ``test_forgetting_removes_the_identitys_queued_notices``: the binding queues
-  no notices yet, so its Postgres arm would skip, and a skip of a gated test
-  fails the job's guard.
+- The shipped notice tests outside ``test_forget_agent.py``: those in
+  ``test_claude_code_coordinator_server.py``, ``test_claude_code_lifecycle.py``,
+  ``test_session_wire_and_boundary.py`` and ``test_basis_gate_http.py`` build a
+  SQLite coordinator themselves, and those in ``test_registry_fold_merge.py``
+  need the SQLite registry's fold index. No other shipped test takes a
+  ``registry`` fixture for notices, so this module's own notice tests cover
+  the five notice members on both backends.
 
 From ``test_caller_principal.py``, waiting for members the binding does not
 host yet:
@@ -196,6 +201,7 @@ _COLLECTED = {
     "tests.coordinator.test_workspace_registration": ("test_registry_refuses_a_pre_registered_header",),
     "tests.coordinator.test_forget_agent": (
         "test_forgetting_an_ended_identity_removes_its_rows_and_heartbeat",
+        "test_forgetting_removes_the_identitys_queued_notices",
         "test_forgetting_leaves_every_other_identitys_records",
         "test_a_transient_with_no_state_counts_as_one_row",
         "test_a_peers_write_grants_do_not_stop_the_forget",
@@ -325,8 +331,8 @@ def test_forget_agent_forgets_only_an_ended_identity(registry_factory: Any) -> N
 # --- heartbeats, reclamation records and holders ---------------------------------
 
 
-def _registered(registry: Any, name: str) -> UUID:
-    artifact_id = uuid4()
+def _registered(registry: Any, name: str, artifact_id: UUID | None = None) -> UUID:
+    artifact_id = artifact_id or uuid4()
     registry.register_artifact(Artifact(id=artifact_id, name=name, version=1, content_hash="h0"), content="")
     return artifact_id
 
@@ -382,3 +388,109 @@ def test_valid_holders_are_the_agents_not_invalid(registry: Any) -> None:
 
     assert len(holders) == 2 and set(holders) == {reader, writer}
     assert registry.valid_holders(uuid4()) == []
+
+
+# --- preemption notices -----------------------------------------------------------
+
+
+def _notify(registry: Any, victim: UUID, artifact_id: UUID, preempted: tuple[UUID, float]) -> None:
+    """Queue a notice for ``victim`` on the artifact: who preempted it, when."""
+    preempter, at = preempted
+    registry.record_preemption_notice(
+        victim_agent_id=victim, artifact_id=artifact_id, preempter_agent_id=preempter, preempted_at_unix_ts=at
+    )
+
+
+def test_a_notice_is_replaced_only_by_a_strictly_newer_one(registry: Any) -> None:
+    """A notice with a later timestamp replaces the queued one; an earlier
+    one, or one at the same timestamp, leaves it.
+
+    Prevents a late or same-instant preemption overwriting the notice of the
+    more recent one."""
+    artifact_id, victim = _registered(registry, "replaced.md"), uuid4()
+    first, earlier, same_time, later = uuid4(), uuid4(), uuid4(), uuid4()
+
+    _notify(registry, victim, artifact_id, (first, 100.5))
+    _notify(registry, victim, artifact_id, (earlier, 50.0))
+    _notify(registry, victim, artifact_id, (same_time, 100.5))
+    assert registry.peek_preemption_notice(victim, artifact_id) == (first, 100.5)
+
+    _notify(registry, victim, artifact_id, (later, 150.25))
+    assert registry.peek_preemption_notice(victim, artifact_id) == (later, 150.25)
+
+
+def test_a_single_pop_returns_and_deletes_one_pair(registry: Any) -> None:
+    """Popping one agent's notice on one artifact returns its preempter and
+    time once and leaves the agent's notice on another artifact queued.
+
+    Prevents a notice surfacing twice, or a pop taking a notice it did not
+    name."""
+    popped, kept = _registered(registry, "popped.md"), _registered(registry, "kept.md")
+    victim, preempter, other = uuid4(), uuid4(), uuid4()
+    _notify(registry, victim, popped, (preempter, 10.0))
+    _notify(registry, victim, kept, (other, 20.0))
+
+    assert registry.pop_preemption_notice(victim, popped) == (preempter, 10.0)
+    assert registry.pop_preemption_notice(victim, popped) is None
+    assert registry.peek_preemption_notice(victim, kept) == (other, 20.0)
+
+
+def test_a_capped_pop_returns_every_notice_newest_first_and_deletes_the_first_n(registry: Any) -> None:
+    """A pop capped at two returns all three of an agent's notices, newest
+    first, and deletes only the first two; an uncapped pop then returns the
+    third and deletes it. Another agent's notice stays queued.
+
+    Prevents a capped caller losing notices it never rendered."""
+    old, new, middle = (_registered(registry, f"{name}.md") for name in ("old", "new", "middle"))
+    victim, bystander = uuid4(), uuid4()
+    by_old, by_new, by_middle = uuid4(), uuid4(), uuid4()
+    _notify(registry, victim, old, (by_old, 10.0))
+    _notify(registry, victim, new, (by_new, 30.0))
+    _notify(registry, victim, middle, (by_middle, 20.0))
+    _notify(registry, bystander, old, (by_new, 40.0))
+
+    capped = registry.pop_pending_notices(victim, consume_limit=2)
+
+    assert capped == [(new, by_new, 30.0), (middle, by_middle, 20.0), (old, by_old, 10.0)]
+    assert registry.pop_pending_notices(victim) == [(old, by_old, 10.0)]
+    assert registry.pop_pending_notices(victim) == []
+    assert registry.peek_preemption_notice(bystander, old) == (by_new, 40.0)
+
+
+def test_eviction_deletes_notices_older_than_the_age_and_returns_how_many(registry: Any) -> None:
+    """Against the caller's clock, eviction deletes every agent's notice older
+    than the age, keeps one exactly at the cutoff and a newer one, and returns
+    how many it deleted.
+
+    Prevents the notices of agents that never return piling up."""
+    artifact_id, preempter = _registered(registry, "aged.md"), uuid4()
+    oldest, older, at_cutoff, recent = uuid4(), uuid4(), uuid4(), uuid4()
+    _notify(registry, oldest, artifact_id, (preempter, 100.0))
+    _notify(registry, older, artifact_id, (preempter, 200.0))
+    _notify(registry, at_cutoff, artifact_id, (preempter, 250.0))
+    _notify(registry, recent, artifact_id, (preempter, 300.0))
+
+    assert registry.evict_stale_notices(max_age_sec=150.0, now_unix=400.0) == 2
+    assert registry.evict_stale_notices(max_age_sec=150.0, now_unix=400.0) == 0
+
+    assert registry.peek_preemption_notice(oldest, artifact_id) is None
+    assert registry.peek_preemption_notice(older, artifact_id) is None
+    assert registry.peek_preemption_notice(at_cutoff, artifact_id) == (preempter, 250.0)
+    assert registry.peek_preemption_notice(recent, artifact_id) == (preempter, 300.0)
+
+
+def test_notices_at_one_time_order_by_artifact_id_descending(registry: Any) -> None:
+    """Two of an agent's notices with the same timestamp come back highest
+    artifact id first, so a pop capped at one consumes that one.
+
+    Prevents a capped pop consuming a different notice on each backend."""
+    low, high = sorted((uuid4(), uuid4()), key=lambda artifact_id: artifact_id.hex)
+    _registered(registry, "low.md", low)
+    _registered(registry, "high.md", high)
+    victim, by_low, by_high = uuid4(), uuid4(), uuid4()
+    _notify(registry, victim, low, (by_low, 50.0))
+    _notify(registry, victim, high, (by_high, 50.0))
+
+    assert registry.pop_pending_notices(victim, consume_limit=1) == [(high, by_high, 50.0), (low, by_low, 50.0)]
+    assert registry.peek_preemption_notice(victim, low) == (by_low, 50.0)
+    assert registry.peek_preemption_notice(victim, high) is None

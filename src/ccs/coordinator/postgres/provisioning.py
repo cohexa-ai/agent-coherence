@@ -11,8 +11,10 @@ the session reads ``session_cut`` and ``session_owner``, the sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
-and ``get_caller_principal``, and ``record_heartbeat``,
-``record_last_reclamation`` and ``forget_agent``), and their privileges.
+and ``get_caller_principal``, ``record_heartbeat``,
+``record_last_reclamation`` and ``forget_agent``, and
+``record_preemption_notice``, ``pop_preemption_notice``,
+``pop_pending_notices`` and ``evict_stale_notices``), and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -44,8 +46,9 @@ Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
 the functions, SELECT on the artifact, agent-state, commit-token, checkpoint,
-transfer-record and heartbeat tables and USAGE on the schema, nothing more: no write privilege on any table, so every
-change goes through a function, and no CREATE in the schema, which would let
+transfer-record, heartbeat and notice tables and USAGE on the schema, nothing
+more: no write privilege on any table, so every change goes through a
+function, and no CREATE in the schema, which would let
 it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
 only authorization for a change. Sessions are keyed by the SHA-256 of their
 token, computed by the binding, so no token reaches the store and a key that
@@ -124,7 +127,8 @@ since a copy of the database carries it too.
 
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:
-:data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row,
+:data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row, or a
+notice names an artifact the tenant does not have,
 :data:`NULL_COMPARAND_SQLSTATE` for a missing argument a function needs,
 such as an expected version or a principal to bind,
 :data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch,
@@ -163,14 +167,31 @@ clock. The heartbeat table is keyed by tenant and agent, with no foreign key,
 so a removal leaves it. ``forget_agent`` reads the artifacts the agent has
 rows on, takes their anchors in binary order, then refuses if any row of the
 agent is MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those
-anchored artifacts, keeping one that records a sweep reclaim as INVALID, and
-its heartbeat. A row granted on another artifact while it ran is left as it
-is.
+anchored artifacts, except one that records a sweep reclaim, which it keeps as
+INVALID, and deletes the agent's heartbeat and queued notices. A row granted
+on another artifact while it ran is left as it is.
+
+Notices. ``pending_notices`` queues at most one preemption notice per agent
+and artifact, in the caller's clock, and its foreign key to the artifact
+refuses a notice for an artifact the tenant does not have and takes an
+artifact's notices when its row goes. A record raises the foreign key's
+violation as :data:`MISSING_ARTIFACT_SQLSTATE`, in an exception block, a
+subtransaction; that covers a record that waited out a removal in flight,
+which no read before the insert could see. A record and both pops take a
+lock on the agent's notices before anything else, and a forget takes it after
+its anchors, before it deletes the agent's notices. No call holding that lock
+then waits for an anchor, so the anchors, the name locks and the notice locks
+never wait on each other in a cycle. Two pops of one agent run one after the
+other, and one notice is returned to one of them only. A record replaces a queued notice
+only with a strictly newer one, and a pop returns the agent's notices newest
+first, at one time highest artifact id first in binary order, deleting only
+as many of the first as the caller asked for. Eviction deletes the tenant's
+notices older than a cutoff the caller computes from its own clock.
 
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, liveness and agent
-records) over the shared names in
+records, notices) over the shared names in
 ``_vocab``, and
 joined here in a fixed order; :func:`_signatures` lists every function once,
 in the order REVOKE and GRANT name them.
@@ -197,6 +218,7 @@ from ccs.coordinator.postgres._ddl_commits import (
     render_transient_functions,
 )
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
+from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
@@ -217,7 +239,10 @@ from ccs.coordinator.postgres._vocab import (
     _MEMBER_PIN_ARG_TYPES,
     _MEMBER_RESTORE_ARG_TYPES,
     _PERSIST_ARG_TYPES,
+    _POP_NOTICE_ARG_TYPES,
+    _POP_NOTICES_ARG_TYPES,
     _RECLAMATION_ARG_TYPES,
+    _RECORD_NOTICE_ARG_TYPES,
     _REFCOUNT_ARG_TYPES,
     _REGISTER_ARG_TYPES,
     _REMOVE_ARG_TYPES,
@@ -297,6 +322,7 @@ _READABLE_TABLES = (
     "workspace_checkpoint_members",
     "transfer_records",
     "heartbeats",
+    "pending_notices",
 )
 
 _VERSION_DDL = """\
@@ -377,6 +403,10 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_heartbeat({_HEARTBEAT_ARG_TYPES})",
         f"{sch}.record_last_reclamation({_RECLAMATION_ARG_TYPES})",
         f"{sch}.forget_agent({_FORGET_ARG_TYPES})",
+        f"{sch}.record_preemption_notice({_RECORD_NOTICE_ARG_TYPES})",
+        f"{sch}.pop_preemption_notice({_POP_NOTICE_ARG_TYPES})",
+        f"{sch}.pop_pending_notices({_POP_NOTICES_ARG_TYPES})",
+        f"{sch}.evict_stale_notices({_EVICT_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -392,6 +422,7 @@ def _render_tables(sch: str) -> str:
         render_lifecycle_tables(sch),
         render_principal_tables(sch),
         render_agent_tables(sch),
+        render_notice_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -409,6 +440,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_lifecycle_functions(sch),
         render_principal_functions(sch),
         render_agent_functions(sch),
+        render_notice_functions(sch),
         _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)

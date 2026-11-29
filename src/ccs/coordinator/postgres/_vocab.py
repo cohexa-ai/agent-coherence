@@ -144,6 +144,9 @@ _GET_PRINCIPAL_ARG_TYPES = "text, text"
 _HEARTBEAT_ARG_TYPES = "text, text, bigint"
 _RECLAMATION_ARG_TYPES = "text, text, text, text, bigint"
 _FORGET_ARG_TYPES = "text, text"
+_RECORD_NOTICE_ARG_TYPES = "text, text, text, text, double precision"
+_POP_NOTICE_ARG_TYPES = "text, text, text"
+_POP_NOTICES_ARG_TYPES = "text, text, bigint"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -163,6 +166,16 @@ def _sql_names(states: Iterable[MESIState | TransientState]) -> str:
 _HOLDER_STATES_SQL = _sql_names((MESIState.MODIFIED, MESIState.EXCLUSIVE))
 _STATES_SQL = _sql_names(MESIState)
 _TRANSIENT_STATES_SQL = _sql_names(TransientState)
+
+# The transaction-scoped lock on one agent's queued notices, keyed by tenant
+# and agent under a prefix of its own; a key shared with another lock only
+# adds a wait. Every write of one agent's notices takes it before touching
+# them: a record and both pops first of all, and a forget after its anchors.
+# No call holding it then waits for an anchor, so it never closes a cycle
+# with the anchors.
+_NOTICE_LOCK_SQL = (
+    "PERFORM pg_advisory_xact_lock(hashtextextended('preemption notice:' || p_tenant_id || ':' || p_agent, 0));"
+)
 
 
 def _indented(sql: str, indent: int) -> str:
@@ -196,6 +209,7 @@ _FUNCTION_FIELDS = {
     "handoff": HANDOFF_TRIGGER,
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
     "holder_states": _HOLDER_STATES_SQL,
+    "lock_agent_notices": _NOTICE_LOCK_SQL,
     "schema_version": SCHEMA_VERSION,
 }
 

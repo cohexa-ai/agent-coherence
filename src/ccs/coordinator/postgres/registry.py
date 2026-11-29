@@ -16,7 +16,8 @@ Incomplete. ``complete`` is ``False``. Every member of the base contract is
 hosted: artifact registration and removal, the session, checkpoint and
 transfer-record members, caller principals, heartbeats, reclamation records,
 forgetting an agent, and the reads they depend on. Of the SQLite-extended
-surface only the members :data:`HOSTED_MEMBERS` lists are defined, and none of
+surface only the members :data:`HOSTED_MEMBERS` lists are defined, the
+preemption notices among them, and none of
 the foreign-write detection surface, so the class satisfies neither of those
 protocols yet. Nothing in the library selects this registry yet, and it is not
 a supported backend.
@@ -26,8 +27,9 @@ own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the commits and transitions
 (``_arbitration``), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
-principals, and heartbeats, reclamation records and forgetting an agent
-(``_agents``). It keeps the hosted list.
+principals, heartbeats, reclamation records and forgetting an agent
+(``_agents``), and preemption notices (``_notices``). It keeps the hosted
+list.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -93,11 +95,11 @@ rules go beyond the SQLite and in-memory registries, which keep neither:
 A removal deletes the artifact's anchor first, so it waits out every writer
 already holding the artifact, every later writer finds the artifact missing,
 and a basis commit naming it answers ``BasisMoved`` with the artifact
-vanished. Its agent rows, commit tokens and transfer record go with it;
-session pins and checkpoint members that name it stay. Names are matched
-exactly as given, as on a SQLite registry with no fold index: the fold
-arguments of ``resolve_or_register`` and ``lookup_artifact_id_by_name`` are
-accepted and unused, and no name kind is stored. Across hosts, an id one
+vanished. Its agent rows, commit tokens, transfer record and queued notices
+go with it; session pins and checkpoint members that name it stay. Names are
+matched exactly as given, as on a SQLite registry with no fold index: the
+fold arguments of ``resolve_or_register`` and ``lookup_artifact_id_by_name``
+are accepted and unused, and no name kind is stored. Across hosts, an id one
 coordinator resolved can be removed by another before the caller's next
 call, which then raises ``KeyError``.
 
@@ -150,22 +152,37 @@ artifact's anchor, and a missing artifact or row makes it a no-op.
 ``valid_holders`` lists the agents that are not INVALID, in binary order of
 their keys. Clock domains: heartbeat, reclamation and grant ticks are the
 caller's, the host's wall clock, stored as sent and never stamped by the
-server, since a sweep compares them with its own tick; transfer-record and
-checkpoint times are the caller's too; ``artifacts.updated_at`` is the
-server's clock. Liveness across hosts is not claimed: with clocks apart, the
-host whose clock runs ahead pins an agent's tick, and a sweep on a host ahead
-of the heartbeat's host reclaims early.
+server, since a sweep compares them with its own tick; transfer-record,
+checkpoint and notice times are the caller's too; ``artifacts.updated_at`` is
+the server's clock. Liveness across hosts is not claimed: with clocks apart,
+the host whose clock runs ahead pins an agent's tick, and a sweep on a host
+ahead of the heartbeat's host reclaims early.
 
 Forgetting an agent reads the artifacts it has rows on once, takes their
 anchors in binary order, and then, in a statement of its own, checks every
 row of the agent for a write grant, refusing on any. A grant landing on an
 artifact the agent already has a row on is therefore waited out and refuses
 the forget, or lands after it; the forget deletes and invalidates rows only on
-the artifacts whose anchors it took. Residual: a grant on an artifact the
-agent had no row on when the forget read its rows, landing while the forget
-runs, survives it. A MODIFIED or EXCLUSIVE one either refuses the forget, when
-it committed before the write-holder check, or is left with no heartbeat, so
-the sweep reclaims it; a SHARED one stays, still counted as a reader.
+the artifacts whose anchors it took, and deletes the agent's heartbeat and
+every notice queued for it. Residual: a grant on an artifact the agent had no
+row on when the forget read its rows, landing while the forget runs, survives
+it. A MODIFIED or EXCLUSIVE one either refuses the forget, when it committed
+before the write-holder check, or is left with no heartbeat, so the sweep
+reclaims it; a SHARED one stays, still counted as a reader.
+
+Notices. A preemption notice is queued per agent and artifact and replaced
+only by a strictly newer one; a pop returns an agent's notices newest first,
+at one time highest artifact id first in binary order, and deletes as many of
+the first as the caller can deliver. Every write of one agent's notices takes
+that agent's lock in the store, so across coordinators a notice is delivered
+at most once: of two pops of one agent, the later reads only what the earlier
+left. A notice goes with its artifact, one recorded while the artifact's
+removal is in flight included: that record waits for the removal and is then
+refused. Declared divergence: a notice for an artifact the store does not
+hold raises ``KeyError``, the binding's missing-artifact error, where the
+SQLite registry raises ``sqlite3.IntegrityError`` from its foreign key.
+Residual: notice times come from each host's clock, so with clocks apart the
+replacement rule and eviction compare times from different clocks.
 
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
@@ -198,6 +215,7 @@ from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
+from ccs.coordinator.postgres._notices import _NoticeMixin
 from ccs.coordinator.postgres._principals import _PrincipalMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
 from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
@@ -224,7 +242,14 @@ __all__ = [
 
 
 class PostgresArtifactRegistry(
-    _ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin, _PrincipalMixin, _AgentMixin
+    _ArbitrationMixin,
+    _LifecycleMixin,
+    _SessionMixin,
+    _CheckpointMixin,
+    _TransferMixin,
+    _PrincipalMixin,
+    _AgentMixin,
+    _NoticeMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
@@ -286,6 +311,7 @@ HOSTED_MEMBERS = frozenset(
         "commit_cas_if_basis",
         "coordinator_epoch",
         "create_checkpoint",
+        "evict_stale_notices",
         "evict_transfer_records",
         "forget_agent",
         "get_agent_state",
@@ -313,8 +339,12 @@ HOSTED_MEMBERS = frozenset(
         "last_observed_version_for",
         "list_checkpoints",
         "lookup_artifact_id_by_name",
+        "peek_preemption_notice",
+        "pop_pending_notices",
+        "pop_preemption_notice",
         "record_heartbeat",
         "record_last_reclamation",
+        "record_preemption_notice",
         "register_artifact",
         "release_session",
         "remove_artifact",
