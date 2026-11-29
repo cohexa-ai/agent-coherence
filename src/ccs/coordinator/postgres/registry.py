@@ -52,6 +52,12 @@ lost:
   (transients, peers moved to INVALID) for the transient sweep to clear.
 - A sweep re-reads and then reclaims in separate calls, so a grant renewed in
   between can be reclaimed; the fence then refuses the victim's next commit.
+- A transfer record's status write relabels whatever record the path holds
+  when it runs. When another host supersedes the record between a caller's
+  read and its status write (settling a handoff, or labelling it after an
+  acquire), the new record takes the label meant for the old one and the
+  caller is told its write landed. A status write conditioned on the record
+  read is not offered yet.
 
 Errors. The store's answer, never its message, decides what a failed call
 raises. A connection lost after a call was sent raises

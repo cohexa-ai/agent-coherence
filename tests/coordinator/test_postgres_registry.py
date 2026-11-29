@@ -2449,3 +2449,49 @@ def test_transfer_records_stay_inside_the_tenant(store) -> None:
     with store.owner() as conn, conn.cursor() as cur:
         assert (_transfer_record_count(cur), _transfer_record_count(cur, _OTHER_TENANT)) == (1, 0)
 
+
+@pytest.mark.real_substrate
+def test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_committed(store) -> None:
+    """A peer holds the path's anchor and invalidates the holder; the transfer
+    decided before that commit, waits on the anchor, reads the path again
+    after the wait, and refuses it instead of writing a stale handoff."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    from ccs.core.exceptions import HANDOFF_NOT_HELD_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store, "SHARED")
+    reg = store.registry()
+    results: list = []
+    with psycopg.connect(store.dsn) as rival:
+        key = (_TENANT, artifact.hex)
+        rival.execute(f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE", key)
+        rival.execute(f"UPDATE {_SCHEMA}.agent_states SET state = 'INVALID' WHERE tenant_id = %s AND artifact_id = %s", key)
+        thread = _in_thread(results, lambda: _hand_off(reg, {artifact: holder}))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        rival.commit()
+        thread.join(10)
+    ((outcome,),) = results
+    assert (outcome.transferred, outcome.reason) == (False, HANDOFF_NOT_HELD_REASON)
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_grant_row_in_the_tenant_makes_a_successor_known(store) -> None:
+    """Until caller principals are hosted, a successor the caller did not
+    resolve is known only by a grant row it holds in the same tenant."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+    from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store)
+    _, known = _held(store, "SHARED")
+    _, elsewhere = _held(store, "SHARED", tenant=_OTHER_TENANT)
+    reg = store.registry()
+
+    def hand_to(successor: UUID):
+        request = TransferRequest(giver=uuid4(), successor=successor, holders={artifact: holder})
+        return reg.transfer_grants(request, tick=2, now_unix=1000.0)
+
+    (refused,) = hand_to(elsewhere)
+    assert (refused.transferred, refused.reason) == (False, HANDOFF_SUCCESSOR_UNKNOWN_REASON)
+    (handed,) = hand_to(known)
+    assert handed.transferred

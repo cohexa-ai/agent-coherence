@@ -127,6 +127,23 @@ _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
 _KEY = hashlib.sha256(b"s1").hexdigest()
 _HANDLE = hashlib.sha256(bytes.fromhex(_KEY)).hexdigest()
+# A row for each checkpoint and transfer table, in the reserved tenant: each
+# table's own CHECK must refuse it. Every statement takes the tenant and the
+# sentinel's artifact id, whether it uses the second or not.
+_SENTINEL_REFUSED_ROWS = {
+    "workspace_checkpoints": (
+        "(tenant_id, checkpoint_id, name, owner, created_at, created_at_tick, window_min, window_max) "
+        "SELECT %s, 'c', 'n', %s, 1, 1, 1, 1"
+    ),
+    "workspace_checkpoint_members": (
+        "(tenant_id, checkpoint_id, member_path, captured_at, arbitration_tier, restore_tier) "
+        "SELECT %s, 'c', %s, 1, 'a', 'r'"
+    ),
+    "transfer_records": (
+        "(tenant_id, artifact_id, giver, holder, successor, version_at_transfer, hold_shape, cause, status, "
+        "created_at, updated_at) SELECT %s, %s, 'g', 'h', 's', 0, 'SHARED', 'handoff', 'pending', 1, 1"
+    ),
+}
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
     '"window_min": 1.0, "window_max": 1.0, "restore_status": "none", "pin_refcount": 0}'
@@ -1151,6 +1168,9 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     for table in ("session_pins", "session_meta", "commit_tokens"):
         with pytest.raises(psycopg.errors.CheckViolation):
             cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} SELECT %s, %s, 'x', 1", (tenant, _KEY))
+    for table, columns_and_values in _SENTINEL_REFUSED_ROWS.items():
+        with pytest.raises(psycopg.errors.CheckViolation):
+            cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} {columns_and_values}", (tenant, artifact))
     assert _tenant_snapshot(cur, tenant) == before
 
 

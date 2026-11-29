@@ -147,6 +147,8 @@ MUST_PASS = frozenset(
         (_REG, "test_eviction_ages_from_the_artifacts_last_update_when_later"),
         (_REG, "test_a_record_with_a_cause_this_build_does_not_know_reads_relabels_and_evicts"),
         (_REG, "test_transfer_records_stay_inside_the_tenant"),
+        (_REG, "test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_committed"),
+        (_REG, "test_a_grant_row_in_the_tenant_makes_a_successor_known"),
         (_PAR, "test_a_transfer_records_the_session_level_giver_and_the_holding_composite[postgres]"),
         (_PAR, "test_get_answers_none_for_a_path_never_handed_off[postgres]"),
         (_PAR, "test_a_write_shape_handoff_moves_the_epoch_and_a_read_shape_does_not[postgres-MESIState.EXCLUSIVE-1]"),
