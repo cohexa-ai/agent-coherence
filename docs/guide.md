@@ -659,14 +659,14 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](../README.md#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
 - **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)).
-- **Races need compare-and-swap.** A plain `write()` does not settle a race between two writers, and `write_cas` does ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)). A known defect is open: a plain `write()` made after a peer's `write_cas_at` commits, and before the peer's bytes reach disk, can be lost while both calls report success ([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)).
+- **Races need compare-and-swap.** A plain `write()` does not settle a race between two writers, and `write_cas` does ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)). Do not mix the two on one file. A known defect is narrowed, not closed: a plain `write()` made after a peer's compare-and-swap commits, and before the peer's bytes reach disk, can be lost while both calls report success ([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)). This package's coordinator now refuses such a `write()` or `swg_write` with `commit_landing` for at most 60 seconds, on strict paths only. A write that does not ask for that check (a Claude Code hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) is not refused, and landing inside the window it lifts the refusal for later writers. A coordinator restart, a second compare-and-swap win before the first lands, a disk write slower than 60 seconds, a `remote_endpoint` volume and the Node coordinator also leave the loss open ([details](#mixing-plain-and-compare-and-swap-writers)).
 - **Read side only for the framework stores.** `CCSStore` and the CrewAI, AutoGen and OpenAI Agents SDK adapters keep readers current inside one process. They do not refuse a write built from an old read. For that, write through `CoherentVolume` or `write_cas` ([RAG and shared memory](../README.md#rag--shared-agent-memory)).
 - **No rollback.** `gate()` can hold an action before it fires. It checks just before the action, not while it runs, so it narrows that window and does not close it ([scope](#gatevolume-path--decide-effect)). It cannot undo an action, and [workspace restore](#workspace-versioning--restore-workspaceversioner) can put back a file or an object, not an action that already ran.
 - **An approval's inputs are checked at one instant, not held.** `gate()`, `swg_gate` and `POST /hooks/effect-fence` check one input per call, and a [snapshot session](#multi-artifact-snapshot-sessions) pins its inputs when it begins. The [basis check](#basis-check) takes the versions a review or approval read earlier, up to 64 inputs, and checks them all at one instant without rewriting them, and its commit form writes one file only while they all hold. A `proceed` is true at that instant only: an input can move right after it, and an act other than that one commit is not atomic with the check. It compares versions and registrations, not content or grants, and only the Python coordinator serves it ([limits](#what-the-basis-check-does-not-do)).
 - **Recovery is the agent's.** Over MCP a refusal carries a `recover` verb and often a `next_step`, and in Python it is a typed exception ([MCP server](#stale-write-guard-fs-mcp-server)). The agent then re-reads, rebuilds its change and retries, and nothing here merges content or rebuilds a change for it. `CoherentVolume.write_cas` does retry inside the call, but each retry only runs your `make_content` again on the current bytes, so the rebuild is still your code ([details](#concurrent-writers-write_cas)).
 - **No verdict on the work.** It checks that what an agent read is still current. It does not judge whether the result is right or the task is done.
 - **Claude Code warns by default.** The Claude Code hooks deny a session whose copy of a file went stale only in strict mode, on the files you opt in ([details](#after-a-strict-mode-stale-deny)). By default, if the coordinator is overloaded or does not answer, the hook lets the call through, in strict mode too ([#223](https://github.com/Cohexa-ai/agent-coherence/issues/223)); for an Edit or Write sent to a running coordinator, this package's hook client (`agent-coherence-hook-client`) also tells the model the check did not run, and the plugin's Node hook client does not ([details](#when-a-claude-code-edit-gets-no-answer)). By default the hooks also do not settle two sessions editing one file at the same time: the later edit is admitted with a note ([details](#acquire-or-fail-on-pre-edit)).
-- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs or basis check ([details](#a-volume-on-the-node-coordinator)).
+- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
@@ -685,6 +685,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
+| One agent commits a file with compare-and-swap, and another agent writes the same file with a plain write in the moment before the first agent's bytes reach disk. | On this package's coordinator, `CoherentVolume.write()` raises `CommitLanding` and `swg_write` answers `commit_landing`. Nothing is written. The agent waits about a second, re-reads, and commits with compare-and-swap at the version that read returns. The Claude Code hooks admit the edit, and the commit's bytes then overwrite it. | The file is a managed path that this package's coordinator holds in strict mode, and the plain writer is a `CoherentVolume` or MCP server from a release newer than 0.16.1 that has attached locally, not through `remote_endpoint`. The commit's bytes land within 60 seconds, no second compare-and-swap of the file wins before they do, the coordinator does not restart in between, and no write that skips the check (a hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) lands first. The committing agent's own plain write is never refused ([details](#mixing-plain-and-compare-and-swap-writers)). |
 | A review or an approval reads several files, records what it read, and is acted on later, perhaps from another process, after a peer edited some of them. | `check_basis` and `POST /basis/check` hold and name every input that moved, with the version it was read at, its version now and why. `commit_if_basis` and `POST /basis/commit` hold and write nothing. With nothing moved, the commit writes only its target, so other readers' recorded versions stay current. | The inputs were read through the coordinator and recorded with their versions and registrations (`read_for_basis`, or a pre-read with `want_registration`), the writers commit through the coordinator, and the Python coordinator serves the check. A `proceed` is true at its instant only, so when the act is a file write, use the commit form. Versions only: a byte-identical re-save holds, and a sweep's reclaim of a grant does not ([details](#basis-check)). |
 
 ### When you do not need this
@@ -1907,6 +1908,183 @@ which says whether the sweep reclaimed the grant or a peer took it. Its
 reclaim, for example, `0` and `1`. Both are `None` when the refusal carried
 none. The recovery is the same whatever they say.
 
+### Mixing plain and compare-and-swap writers
+
+Use one write path per file: plain `write()`, or compare-and-swap
+(`write_cas`, `write_cas_at`, `atomic_publish`, `commit_if_basis`, and over MCP
+`swg_write_cas`). Do not mix them on one file. A compare-and-swap commit is
+recorded at the coordinator first, and its bytes replace the file afterwards.
+A plain `write()` made between the two by another volume that held no live
+view of the file used to be overwritten when those bytes landed, while both
+calls reported success
+([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)); a volume
+that read the file before the commit was refused as stale, as it still is. A
+[`WorkspaceVersioner`](#workspace-versioning--restore-workspaceversioner)
+restore whose file member is a `CoherentVolume` counts as a compare-and-swap
+too: its file leg is that volume's `write_cas_at`.
+
+**What is refused.** On this package's coordinator, in releases newer than
+0.16.1, that plain write is refused instead. `write()` raises `CommitLanding`
+and writes nothing, and the volume takes no write grant. The MCP `swg_write`
+answers `reason: commit_landing` (see **What `swg_write` answers** under
+[the MCP server](#stale-write-guard-fs-mcp-server)). Both happen in either
+`on_error` mode and either `on_held` mode, on a path the coordinator holds in
+strict mode, which every managed path is. The refusal changes nothing on the
+coordinator. It lasts until the first of:
+
+- the commit's bytes replace the file;
+- a later commit moves the file's version;
+- 60 seconds pass since the commit (`COMMIT_LANDING_TTL_SEC` in
+  `ccs.core.commit_landing`).
+
+The coordinator tells that the bytes landed by looking at the file: once
+before the commit is recorded, and again at each checked write. A file
+replaced since the commit has landed. If the first look failed, only a later
+commit or the 60 seconds lift the refusal.
+
+The committing session is never refused by its own commit. Its own plain
+`write()` of the file is admitted at once, also after `reacquire()`, a
+`CommitUnconfirmed` or a `PublishMaterializationError`. That means the same
+volume, or the same MCP server process: a restarted MCP server is a new
+session, so its earlier run's commit refuses it too, for at most 60 seconds.
+
+**`CommitLanding`.** It is in `ccs.core.exceptions` and is a `StaleView`, so
+`except StaleView` catches it. Its `reason` is `commit_landing`
+(`COMMIT_LANDING_REASON`). `path` names the file, `committed_version` is the
+version the other session's commit recorded, and `expires_in_sec` is the most
+whole seconds the refusal can last. Do not compare-and-swap at
+`committed_version`, since that commit may not be on disk yet: take the
+version from a read that returned content. The message leaves the version out
+for the same reason.
+
+**Recovery.** One rule, on every surface:
+
+1. Wait about a second, then `read_with_version()` the file. Until the commit
+   lands the read is refused as a `split_pair` `StaleView`, so wait about a
+   second before each new read. Once a read returns content, merge your change
+   into it and call `write_cas_at()` at the version that read returns.
+2. If reads are still refused after 60 seconds, the commit never reached disk,
+   and a plain `write()` heals it: `reacquire()`, merge your change into the
+   bytes it returns, and `write()` that once.
+3. If your own compare-and-swap of the file raised `CommitUnconfirmed`, re-read
+   the file. If it returns your bytes, your commit landed. If it returns any
+   other bytes than exactly the bytes your change was based on, someone else
+   committed: merge your change into them and compare-and-swap at the version
+   that read returned; a plain write there would overwrite that commit, since
+   yours may never have reached the coordinator. If the read is refused, or
+   returns exactly the bytes your change was based on, and
+   `guards_commit_landing` is `True`, write your bytes now with a plain
+   `write()` from the same volume: your own commit does not hold it back. If
+   that `write()` raises `CommitLanding`, another session's commit is the one
+   still landing: follow steps 1 and 2. If `guards_commit_landing` is not
+   `True`, wait about a second between reads, for up to about a minute, before
+   you write.
+
+Over MCP the same rule is `swg_read`, merge, then `swg_write_cas` at the
+version that `swg_read` returned; after 60 seconds of refused reads,
+`swg_reacquire`, merge and `swg_write` once; and, after the session's own
+`swg_write_cas` answered `commit_unconfirmed`, step 3 with `swg_read`,
+`swg_write_cas` and `swg_write` from the same server, where a refused read
+answers `stale_view`, `swg_status` reports `guards_commit_landing`, and a
+refused `swg_write` answers `commit_landing`. The `next_step` of both answers
+says so.
+
+**On the wire.** A `pre-edit` asks for the check by sending
+`"on_commit_landing": "refuse"`. Only that exact string asks: any other value,
+or none, is an ordinary request and gets the answers it got before.
+`CoherentVolume.write()` sends it with every write, on any path; the Claude
+Code hooks never send it. The Python coordinator checks it on strict paths
+only, after a giver's `handed_off` deny and the strict stale deny, and before
+the `other_holder` check. A refusal is HTTP 200 with
+
+```json
+{"ok": false, "reason": "commit_landing", "committed_version": 7, "expires_in_sec": 42}
+```
+
+`expires_in_sec` is the whole seconds left before the 60-second bound, rounded
+up. On a path with a transfer record the body also carries the
+[`handoff` key](#the-handoff-key), last. A compare-and-swap win marks its file
+on three routes only, and only when the request names a file: `post-edit-cas`,
+`/basis/commit`, and each member of `/session/commit_all`. A `/session/commit`
+win is never marked, and neither is a name sent as a key
+(`"name_kind": "key"`). The marks live in the coordinator's memory: nothing is
+added to `state.db`, the registry is unchanged, and there is nothing to
+migrate.
+
+**Telling whether it is on.** Every `/status` view of this package's
+coordinator carries `pre_edit_commit_landing: true`, and two counters:
+`pre_edit_commit_landing_refusals_total`, the refusals sent, and
+`commit_landing_expired_admits_total`, the checked writes admitted only
+because the 60 seconds had passed. The second is the one sign that a commit
+never landed, or landed late and overwrote that write.
+`CoherentVolume.guards_commit_landing`, and `guards_commit_landing` in
+`swg_status`, say what the coordinator advertised when the volume attached:
+
+- `True`: it refuses such a write, on the files it holds in strict mode.
+- `False`: it does not, as the Claude Code plugin's Node coordinator and this
+  package's coordinator through 0.16.1 do not, so such a write is admitted
+  and the commit overwrites it when it lands. A `remote_endpoint` volume
+  reports `False` once attached, whatever the coordinator advertises: it sends
+  its paths as keys, which are never checked or marked.
+- `None`: cannot tell, because the attach could not read `/status`, or the
+  volume has not attached, as after a fork until the child's first request.
+  Never read it as `False`.
+
+An attach never fails for it.
+
+**What it does not close.** The coordinator sees a commit land only by the
+file changing, and it keeps its marks in memory, so the loss stays possible
+here:
+
+- **A write that skips the check.** A Claude Code hook edit, a client from
+  0.16.1 or earlier, a write the coordinator admitted without deciding it in
+  time, and an edit made outside the coordinator are not refused. Landing
+  inside the window, such a write replaces the file, which the coordinator
+  takes for the commit landing, so a checked write after it is admitted and
+  then lost.
+- **Two commits in a row.** When a second compare-and-swap of the file wins
+  before the first one's bytes land, only the second is marked, and the first
+  landing lifts that mark before the second lands.
+- **A snapshot-session commit.** A `/session/commit` win is not marked, so a
+  plain write made before that client writes the committed bytes is admitted,
+  and lost when they land.
+- **A coordinator restart.** A restart inside a window loses its mark, and
+  that window is unguarded.
+- **A slow disk.** A commit whose disk write takes longer than 60 seconds can
+  overwrite a plain write admitted after the bound;
+  `commit_landing_expired_admits_total` counts such admits.
+- **Paths outside strict mode.** A tracked path that is not strict is not
+  checked.
+- **`remote_endpoint` volumes.** The check covers one coordinator process on
+  one host. A `remote_endpoint` volume names its paths as keys, so its plain
+  writes are never checked.
+- **The Node coordinator.** The Claude Code plugin's Node coordinator ignores
+  the key and admits the write, as before (see
+  [A volume on the Node coordinator](#a-volume-on-the-node-coordinator)).
+- **An abandoned answer waits out the bound.** When the coordinator gives up
+  on a compare-and-swap's answer after the win (a handler timeout, or a
+  failure after the commit is recorded), the committer never writes its
+  bytes. Other sessions' plain writes of the file are then refused for up to
+  60 seconds, where before they healed it at once. The committer's own plain
+  write still heals it at once.
+
+**Upgrading.** A plain write that the coordinator used to admit inside another
+session's window is refused now:
+
+| What happened (this package's coordinator) | 0.16.1 | Releases newer than 0.16.1 |
+|---|---|---|
+| a `write()` of a strict file while another session's compare-and-swap commit of it is recorded but not yet on disk, from a volume the coordinator would otherwise admit | succeeded, and the commit's bytes then overwrote it | raises `CommitLanding`, a `StaleView` subclass, in both `on_error` modes; nothing is written |
+| a `swg_write` of such a file | succeeded, and was overwritten the same way | answers `commit_landing`, `recover: read_then_merge`, `retryable: false` |
+| a `/status` read | no `pre_edit_commit_landing` | `pre_edit_commit_landing` and the two counters, in every view |
+
+An `except StaleView` handler catches the new exception, but one that retries
+with `reacquire()` and `write()` is refused again until the commit lands:
+branch on `CommitLanding`, or on its `reason`, and follow the recovery above.
+A host that matches MCP `reason` or `recover` values must accept
+`commit_landing` and `read_then_merge`. Upgrade the coordinator and its
+clients together: an older coordinator ignores the key, and an older client
+never sends it.
+
 ### Letting go: `release()` and `close()`
 
 A successful `write()` keeps the file's write grant after it returns, so a peer
@@ -2329,6 +2507,14 @@ coordinator on its store, which refuses it.
   route's `404`, under either `on_error`: nothing ran, and a retry gets the
   same answer. The volume stays attached and is not counted degraded. Silence
   is never taken for unchanged (see [Basis check](#basis-check)).
+- **No commit-landing refusal.** The Node coordinator ignores the
+  `on_commit_landing` key every `write()` sends and advertises no
+  `pre_edit_commit_landing`, so `guards_commit_landing` reads `False`. A plain
+  `write()` made while another session's compare-and-swap commit of the file
+  is still reaching disk is admitted, and the commit's bytes overwrite it when
+  they land, as before. Do not mix plain and compare-and-swap writes on one
+  file there (see
+  [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
 - **`gate()` always holds.** The Node coordinator reports no ownership
   generation, so `gate()` can never confirm the grant leg and holds every time
   (see **Fail-closed comparands** under
@@ -2389,6 +2575,23 @@ raised before.
 `CommitUnconfirmed` does not by itself mean the request was delivered: the
 handoff verbs raise it even when nothing was sent, and so does a
 `CoordinatedSubstrate` after its substrate write landed.
+
+A compare-and-swap that raised `CommitUnconfirmed` wrote nothing to disk, but
+its commit may be recorded. If it is, this package's coordinator refuses other
+sessions' plain writes of the file with `CommitLanding` for up to 60 seconds,
+but not the volume's own. So re-read the file (each member, for an
+`atomic_publish`). If it returns your bytes, your commit landed. If it returns
+any other bytes than exactly the bytes your change was based on, someone else
+committed: merge your change into them and compare-and-swap at the version
+that read returned, since a plain write would overwrite that commit when yours
+never reached the coordinator. If the read is refused, or returns exactly the
+bytes your change was based on, and `guards_commit_landing` is `True`, write
+your bytes now with a plain `write()` from the same volume. If that `write()`
+raises `CommitLanding`, another session's commit is the one still landing:
+follow that error's recovery instead. If `guards_commit_landing` is not
+`True`, wait about a second between reads, for up to about a minute, before
+you write. The error's message gives the same rule (see
+[Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
 
 A plain `write()` has already put its bytes on disk when its post-edit gets no
 usable answer or a `5xx`. Its error says so, and says whether the coordinator
@@ -2879,6 +3082,15 @@ value; `swg_read` answers it as a `stale_view` deny. With
 `on_stale_read="raise"`, `read()` raises the same refusal for the same answer,
 and `gate()` and `swg_gate`, which read the file, hold it as `split_pair` (see
 [Hold reasons](#hold-reasons--the-published-vocabulary)).
+
+A refusal from another session's commit still reaching disk clears on its own:
+read again, retrying for up to about a minute. Until that commit lands, or the
+minute passes, a plain `write()` of the file raises `CommitLanding`; a
+coordinator without that refusal admits the write, and the commit overwrites
+it when it lands. Only a refusal that outlasts the minute means the bytes on
+disk were never recorded: `write()` the bytes `reacquire()` returned, or your
+merge of them, to record them, then read again (see
+[Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
 
 These guards are **content-hash checks at the volume boundary** — best-effort
 point-in-time detection, not filesystem interception. An edit that bypasses the
@@ -3720,7 +3932,7 @@ reasons exist.
 | `reason` | Established by | What it means | How you clear it |
 |---|---|---|---|
 | `version_moved` | the coordinator | a peer committed a newer version than the one the decision was derived from | re-read the input, re-decide, re-gate |
-| `split_pair` | the coordinator | it refused the re-validate read because the bytes are not the content it records at that version, which has not moved: a peer's `write()` whose bytes landed before its commit, a change made outside the coordinator, a commit's disk write failed, or a `write()` whose commit did not reach the coordinator (strict mode). The `StaleView`'s `reason` is `split_pair` too | re-gate after a few seconds first: a peer's write still landing clears by itself, or moves the version. A hold that outlasts that is a change the coordinator has not recorded, and a reacquire alone does not clear it, because it does not record the bytes on disk: reacquire, `write()` the bytes it returns (or your merge of them) to record them, then read, re-decide and re-gate |
+| `split_pair` | the coordinator | it refused the re-validate read because the bytes are not the content it records at that version, which has not moved: a peer's `write()` whose bytes landed before its commit, a change made outside the coordinator, a commit's disk write failed, or a `write()` whose commit did not reach the coordinator (strict mode). The `StaleView`'s `reason` is `split_pair` too | re-gate for up to about a minute first: a peer's write still landing clears by itself, or moves the version. A hold that outlasts that is a change the coordinator has not recorded, and a reacquire alone does not clear it, because it does not record the bytes on disk: reacquire, `write()` the bytes it returns (or your merge of them) to record them, then read, re-decide and re-gate |
 | `read_denied` | the coordinator | it refused the re-validate read outright — this view is invalid (strict mode; on a strict-mode workspace this is how a reclaim usually surfaces) | reacquire, take a fresh read, re-decide, re-gate |
 | `grant_reclaimed` | the coordinator | both generations are confirmed and they differ: a sweep reclaimed the grant the decision was read under, while the version never moved | reacquire, re-decide, re-gate |
 | `grant_preempted` | the coordinator | neither comparand moved, yet the re-validate read was served without a standing grant — a peer's write-claim acquire took the grant with no commit behind it yet | reacquire. A bare re-ask holds again: the fence does not re-grant on the read it checks with |
@@ -6599,13 +6811,13 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 
 | Tool | What it does |
 |---|---|
-| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Retry `swg_reacquire` + `swg_read` for a few seconds first, since a peer's commit may still be reaching disk; if it stays denied, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it, so `swg_write` the reacquired content to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key |
-| `swg_write` | Guarded write — a stale view or foreign edit returns a typed `stale_view` deny with `recover: reacquire`, never a silent overwrite. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
+| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Retry `swg_reacquire` + `swg_read` for up to about a minute first, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it, so `swg_write` the reacquired content to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key |
+| `swg_write` | Guarded write — a stale view or foreign edit returns a typed `stale_view` deny with `recover: reacquire`, never a silent overwrite. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
 | `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
 | `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does |
 | `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands) |
-| `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below |
+| `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below. `guards_commit_landing` is `true` when the coordinator refuses a `swg_write` made while another session's compare-and-swap commit of the file is still reaching disk, `false` when it lets that write through, as the Claude Code plugin's coordinator does, and `null` when the server could not tell as it attached; never read `null` as `false` |
 | `swg_transfer` | Hands this session's claim on one or more paths to another session, named by that session's `session_agent_id`; see [From the MCP server](#from-the-mcp-server) |
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
@@ -6662,6 +6874,7 @@ started with `SWG_ON_HELD=refuse`.
 |---|---|---|---|
 | `stale_view` | `reacquire`, `true` | the file changed since this session last read or wrote it: another agent's commit or an edit made outside the server | `swg_reacquire` the path, rebuild from the bytes it returns, and `swg_write` that; never send the old content again, and do not re-read the file with your own file tools instead |
 | `other_holder` | `wait_then_reacquire`, `false` | refuse mode: another agent holds the path, named in `holder_agent_id`; nothing was written and nothing changed hands | the wait in **Waiting for another agent's hold** below; never send the same write again as it is |
+| `commit_landing` | `read_then_merge`, `false` | on this package's coordinator, in either mode: another session's compare-and-swap commit of the path is recorded, but its bytes have not reached disk yet; nothing was written and no write grant was taken | do not send the write again, and do not write the file with your own file tools, a shell or another server. Wait about a second, then `swg_read` the path; no `swg_reacquire` is needed. While it answers `stale_view`, wait about a second before each new `swg_read`. Once it returns content, merge your change into it and `swg_write_cas` at the version that same `swg_read` returned, never one from anywhere else; `swg_write_cas` drops every hold this session has. If `swg_read` still answers `stale_view` after about a minute, the commit never reached disk: `swg_reacquire`, merge your change into its bytes and `swg_write` once. The committing session can be this server's previous run, if it restarted within the last minute |
 | `coordinator_failed` | `reacquire`, `false` | refuse mode: an earlier attempt of this session still holds the path, because its release was not confirmed | no other agent holds it, so do not wait: `swg_reacquire` the path, which sends that release again, rebuild from its bytes, and `swg_write` once |
 | `coordinator_failed` | `stop_and_report`, `false` | the coordinator failed while answering the grant request: an HTTP `5xx`, the `503` of a drain, or, in refuse mode on this package's coordinator, `unavailable` (it could not decide in time) | the same call once more after a few seconds; if it fails the same way, stop and report that the coordinator is failing |
 | `coordinator_unavailable` | `stop_and_report`, `false` | refuse mode: the coordinator answered the grant request with neither an admit nor a refusal; nothing was written | the coordinator is running, so no restart: the same `swg_write` once more after a few seconds, then stop and report |
@@ -6834,7 +7047,17 @@ an HTTP `5xx`, answers `commit_unconfirmed`, where `swg_write` and
 `swg_write_cas` answered `internal_error` before: `swg_write` with
 `recover: write_again`, because its bytes are on disk and writing the path again
 records them, and `swg_write_cas`, whose bytes never reached disk, with
-`recover: read_then_retry`. During
+`recover: read_then_retry`. Its `next_step` gives the committer's own way to
+put those bytes on disk: `swg_read` the path; if it returns any content other
+than exactly what the change was based on, someone else committed, so merge
+into it and `swg_write_cas` at that read's version; if it answers
+`stale_view`, or returns exactly that content, and `swg_status` reports
+`guards_commit_landing` `true`, `swg_write` the content that was sent, from
+the same server, which the session's own commit does not hold back. If that
+`swg_write` answers `commit_landing`, another session's commit is the one
+still landing, and its `next_step` applies instead. With
+`guards_commit_landing` not `true`, the step says to wait about a second
+between reads, for up to about a minute, before writing. During
 a graceful stop the coordinator answers `503` for a moment before it stops
 listening: a call whose commit meets it answers `commit_unconfirmed`, and every
 other call in that moment answers `coordinator_failed`. While the coordinator
@@ -7921,13 +8144,19 @@ names, no absolute root and no process id. Every view of those releases carries
 **`metrics`** carries `coordinator_version`, `coordinator_backend`,
 `coordinator_uptime_seconds`, `registry_schema_version`, `pre_edit_if_unheld`
 (JSON `true`: this coordinator refuses an opted-in `pre-edit`; see
-[Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)), `fold_profile`
-and `fold_table_unicode` (how this coordinator keys file names; see
-[One file, many spellings](#one-file-many-spellings)) and the counters:
+[Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)),
+`pre_edit_commit_landing` (JSON `true`: this coordinator refuses a `pre-edit`
+that sends `"on_commit_landing": "refuse"` on a strict path while another
+session's compare-and-swap commit of the file has not reached disk; see
+[Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)),
+`fold_profile` and `fold_table_unicode` (how this coordinator keys file names;
+see [One file, many spellings](#one-file-many-spellings)) and the counters:
 `endpoint_counters`, request counts by route, and the rest, such as
-`watchdog_timeouts_total`, `sweep_reclaims_total` and
-`caller_principal_absent_total`. It names no path, no process id and no
-session. It does not read the registry, so it is never degraded.
+`watchdog_timeouts_total`, `sweep_reclaims_total`,
+`caller_principal_absent_total`, `pre_edit_commit_landing_refusals_total`
+(those refusals) and `commit_landing_expired_admits_total` (such `pre-edit`s
+admitted only because the commit's bound had passed). It names no path, no
+process id and no session. It does not read the registry, so it is never degraded.
 
 **`minimal`**, the default, carries everything in `metrics`, and:
 
