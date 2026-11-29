@@ -152,6 +152,24 @@ def test_hosted_members_take_the_registry_lock(member: str) -> None:
     _assert_member_holds_lock(reg, member, _public_members(PostgresArtifactRegistry)[member])
 
 
+def test_transition_flags_follow_the_shipped_trigger_sets() -> None:
+    """The store never keeps its own copy of the trigger sets: the flags are
+    computed from the shipped ones, for every trigger they name."""
+    from ccs.coordinator.registry_protocol import (  # noqa: PLC0415
+        CLAIM_CAPTURE_TRIGGERS,
+        EPOCH_BUMP_TRIGGERS,
+        SWEEP_RECLAIM_TRIGGERS,
+    )
+
+    triggers = EPOCH_BUMP_TRIGGERS | SWEEP_RECLAIM_TRIGGERS | CLAIM_CAPTURE_TRIGGERS | {"commit", "write", "unknown"}
+    for trigger in sorted(triggers):
+        flags = pg_registry._TransitionFlags.for_trigger(trigger)
+        assert flags.bumps_epoch is (trigger in EPOCH_BUMP_TRIGGERS), trigger
+        assert flags.reclaims is (trigger in SWEEP_RECLAIM_TRIGGERS), trigger
+        assert flags.captures_claim is (trigger in CLAIM_CAPTURE_TRIGGERS), trigger
+        assert flags.promotes_commit is (trigger == "commit"), trigger
+
+
 class _FailingConnection:
     closed = False
 
@@ -695,3 +713,226 @@ def test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing(store) ->
     assert raised.value.cause == "55P03"
     with store.owner() as conn, conn.cursor() as cur:
         assert _rows(cur, artifact) == before
+
+
+# --- grant transitions and transients -------------------------------------------
+
+
+def _agent(cur, artifact: UUID, agent: UUID) -> tuple | None:
+    cur.execute(
+        f"SELECT state, read_generation, granted_at_tick, last_reclaim_trigger, last_reclaim_tick, "
+        f"last_observed_version, transient_state, transient_tick FROM {_SCHEMA}.agent_states "
+        "WHERE tenant_id = %s AND artifact_id = %s AND agent = %s",
+        (_TENANT, artifact.hex, agent.hex),
+    )
+    return cur.fetchone()
+
+
+def _owner_generation(cur, artifact: UUID) -> int:
+    cur.execute(
+        f"SELECT owner_generation FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
+        (_TENANT, artifact.hex),
+    )
+    return cur.fetchone()[0]
+
+
+@pytest.mark.real_substrate
+def test_an_acquire_captures_the_owner_generation_and_records_the_tick(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=3, owner_generation=2)
+    reg = store.registry()
+    reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=11)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _agent(cur, artifact, agent) == ("EXCLUSIVE", 2, 11, None, None, 3, None, None)
+        assert _owner_generation(cur, artifact) == 2
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize(("trigger", "bumps"), [
+    ("invalidate", True), ("handoff", True), ("reclaim_heartbeat", True), ("write", False), ("commit", False),
+])
+def test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says(
+    store, trigger: str, bumps: bool
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=4)
+    reg = store.registry()
+    reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger=trigger, tick=2)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _owner_generation(cur, artifact) == (5 if bumps else 4)
+        state, claim, granted, *_ = _agent(cur, artifact, agent)
+    assert (state, claim, granted) == ("INVALID", 4, None)
+
+
+@pytest.mark.real_substrate
+def test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="write", tick=1)
+    reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="reclaim_max_hold", tick=7)
+    assert reg.get_last_reclamation(agent, artifact) == ("reclaim_max_hold", 7)
+    reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=9)
+    assert reg.get_last_reclamation(agent, artifact) is None
+    assert reg.granted_at_tick(agent, artifact) == 9
+
+
+@pytest.mark.real_substrate
+def test_a_fetch_captures_a_claim_but_a_peer_fetch_never_refreshes_a_holder(store) -> None:
+    artifact, reader, holder = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=3)
+    reg = store.registry()
+    reg.set_agent_state(artifact, reader, MESIState.SHARED, trigger="fetch", tick=1)
+    assert reg.get_read_generation(artifact, reader) == 3
+    reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"UPDATE {_SCHEMA}.artifacts SET owner_generation = 6 WHERE artifact_id = %s", (artifact.hex,))
+    # A peer's fetch downgrades the holder to SHARED: the holder's claim stays.
+    reg.set_agent_state(artifact, holder, MESIState.SHARED, trigger="fetch", tick=3)
+    assert reg.get_read_generation(artifact, holder) == 3
+    # A plain SHARED transition that is not a fetch captures nothing.
+    other = uuid4()
+    reg.set_agent_state(artifact, other, MESIState.SHARED, trigger="unknown", tick=4)
+    assert reg.get_read_generation(artifact, other) is None
+
+
+@pytest.mark.real_substrate
+def test_an_unobserved_transition_keeps_the_observed_version(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=5)
+    reg = store.registry()
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1, observed=False)
+    assert reg.last_observed_version_for(artifact, agent) is None
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=2)
+    assert reg.last_observed_version_for(artifact, agent) == 5
+    reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="write", tick=3)
+    assert reg.last_observed_version_for(artifact, agent) == 5
+
+
+@pytest.mark.real_substrate
+def test_a_second_writer_is_refused_naming_the_holder(store) -> None:
+    from ccs.core.exceptions import OtherHolder  # noqa: PLC0415
+
+    artifact, holder, intruder = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_state(artifact, holder, MESIState.MODIFIED, trigger="write", tick=1)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _rows(cur, artifact)
+    for state in (MESIState.EXCLUSIVE, MESIState.MODIFIED):
+        with pytest.raises(OtherHolder) as raised:
+            reg.set_agent_state(artifact, intruder, state, trigger="write", tick=2)
+        assert raised.value.holder_agent_id == holder
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+    # The holder's own moves between MODIFIED and EXCLUSIVE are not refused.
+    reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=3)
+    reg.set_agent_state(artifact, holder, MESIState.MODIFIED, trigger="write", tick=4)
+    assert reg.granted_at_tick(holder, artifact) == 1
+
+
+@pytest.mark.real_substrate
+def test_a_commit_cannot_promote_an_agent_that_no_longer_holds_the_artifact(store) -> None:
+    """Revoked (INVALID), downgraded (SHARED) or never granted: a commit's
+    promotion is refused with the pair it decided on, and nothing moves."""
+    from ccs.core.exceptions import CommitNotAllowed  # noqa: PLC0415
+
+    artifact, revoked, downgraded, stranger, peer = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=2)
+    reg = store.registry()
+    reg.set_agent_state(artifact, revoked, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, revoked, MESIState.INVALID, trigger="write", tick=2)
+    reg.set_agent_state(artifact, downgraded, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, downgraded, MESIState.SHARED, trigger="fetch", tick=2)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _rows(cur, artifact)
+    for agent, pair in ((revoked, (2, 2)), (downgraded, (2, 2)), (stranger, (None, None))):
+        with pytest.raises(CommitNotAllowed) as raised:
+            reg.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="commit", tick=3)
+        assert (raised.value.captured_generation, raised.value.owner_generation) == pair, agent
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+    # From EXCLUSIVE the promotion lands, and a commit may demote a peer.
+    reg.set_agent_state(artifact, peer, MESIState.EXCLUSIVE, trigger="write", tick=4)
+    reg.set_agent_state(artifact, peer, MESIState.MODIFIED, trigger="commit", tick=5)
+    reg.set_agent_state(artifact, peer, MESIState.INVALID, trigger="commit", tick=6)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _owner_generation(cur, artifact) == 2
+
+
+@pytest.mark.real_substrate
+def test_transients_mark_create_and_clear(store) -> None:
+    artifact, agent, missing = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_transient(artifact, agent, TransientState.IED, entered_tick=4)
+    assert reg.get_agent_state(artifact, agent) is MESIState.INVALID
+    assert (reg.get_agent_transient(artifact, agent), reg.get_transient_tick(artifact, agent)) == (
+        TransientState.IED, 4,
+    )
+    reg.clear_agent_transient(artifact, agent)
+    assert reg.get_agent_transient(artifact, agent) is None
+    reg.clear_agent_transient(artifact, uuid4())
+    reg.clear_agent_transient(missing, agent)
+    with pytest.raises(KeyError):
+        reg.set_agent_transient(missing, agent, TransientState.ISG, entered_tick=1)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT count(*) FROM {_SCHEMA}.agent_states WHERE artifact_id = %s", (missing.hex,))
+        assert cur.fetchone() == (0,)
+    with pytest.raises(ValueError):
+        reg.set_agent_transient(artifact, agent, TransientState.ISG, entered_tick=None)
+
+
+@pytest.mark.real_substrate
+def test_refusal_pairs_come_from_the_deciding_read_under_a_racing_peer(store) -> None:
+    """A second registry alternates an unrelated agent's sweep reclaim (the
+    owner generation moves) with the committer's own fetch (its claim catches
+    up) while the committer keeps committing at the current version. Every
+    refusal must report a pair the store held when it decided: the claim equal
+    to the owner generation or one behind it, and behind it exactly when the
+    fence refused. A pair read after the decision can come from a later moment
+    and contradict the reason."""
+    artifact, committer, unrelated = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    actor, mutator = store.registry(), store.registry()
+    actor.set_agent_state(artifact, committer, MESIState.SHARED, trigger="fetch", tick=0)
+    stop = threading.Event()
+
+    def _mutate() -> None:
+        tick = 0
+        while not stop.is_set():
+            tick += 1
+            mutator.set_agent_state(artifact, unrelated, MESIState.EXCLUSIVE, trigger="write", tick=tick)
+            mutator.set_agent_state(artifact, unrelated, MESIState.INVALID, trigger="reclaim_heartbeat", tick=tick)
+            mutator.set_agent_state(artifact, committer, MESIState.SHARED, trigger="fetch", tick=tick)
+
+    worker = threading.Thread(target=_mutate)
+    worker.start()
+    seen: set[tuple[str, int]] = set()
+    current = 1
+    try:
+        for _ in range(600):
+            outcome = _commit(actor, artifact, committer, current)
+            if isinstance(outcome, tuple):
+                current = outcome[0].version
+                continue
+            seen.add((outcome.reason, outcome.owner_generation - outcome.captured_generation))
+            current = outcome.current_version
+    finally:
+        stop.set()
+        worker.join(10)
+    for reason, gap in seen:
+        assert gap in (0, 1), f"a {reason} refusal reported a pair the store never held: gap {gap}"
+        if reason == "stale_read_generation":
+            assert gap == 1, "a stale refusal reported a claim that was not behind the owner generation"
+    assert ("stale_read_generation", 1) in seen, f"the race starved: {sorted(seen)}"

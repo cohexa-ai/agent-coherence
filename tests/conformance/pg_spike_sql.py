@@ -127,8 +127,11 @@ MUTANT_ARBITRATE_SQL = (
     f"FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
 )
 
-# (artifact, agent, state, read_generation)
-GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s)"
+# (artifact, agent, state). The store applies the transition rules itself: a
+# grant into EXCLUSIVE or MODIFIED captures the owner generation as the claim.
+GRANT_TRANSITION_SQL = (
+    f"SELECT outcome FROM {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s)"
+)
 
 # The pair-read accessor: BOTH halves from one single-row statement (KTD3).
 # (artifact)

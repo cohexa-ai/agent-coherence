@@ -189,12 +189,20 @@ def _seed(conn, *, version: int = 1, owner_generation: int = 0) -> None:
         cur.execute(INSERT_ANCHOR_SQL, (_ARTIFACT,))
 
 
-def _grant(conn, agent: str, state: str, read_generation: int | None) -> None:
+def _grant(conn, agent: str, state: str) -> None:
     """Seed or change a grant through the sanctioned anchor lock chain. Every
     seeded grant must land: a refused one would leave the scenario unseeded."""
     with conn.cursor() as cur:
-        cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))
+        cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state))
         assert cur.fetchone() == (OUTCOME_WIN,), (agent, state)
+
+
+def _seed_zombie(conn, agent: str) -> None:
+    """An agent that held the artifact, so it captured the current owner
+    generation as its claim, and then let it go without moving the owner
+    generation: INVALID, its claim still recorded."""
+    _grant(conn, agent, "EXCLUSIVE")
+    _grant(conn, agent, "INVALID")
 
 
 def _arbitrate(conn, *, agent: str, expected_version: int, content_hash: str = "h", commit_token: str = "t"):
@@ -251,7 +259,7 @@ def test_peer_holder_yields_other_holder_without_mutation(conn, holder_state) ->
     # BOTH halves of the M/E holder predicate must deny — a suite that only
     # ever seeds EXCLUSIVE would stay green if MODIFIED fell out of the tuple.
     _seed(conn, version=1)
-    _grant(conn, _AGENT_B, holder_state, 0)
+    _grant(conn, _AGENT_B, holder_state)
     before = _snapshot(conn)
 
     outcome, current = _arbitrate(conn, agent=_AGENT_A, expected_version=1)
@@ -261,7 +269,7 @@ def test_peer_holder_yields_other_holder_without_mutation(conn, holder_state) ->
 
 def test_superseded_generation_with_version_unmoved_yields_stale_read_generation(conn) -> None:
     _seed(conn, version=1, owner_generation=0)
-    _grant(conn, _AGENT_A, "INVALID", 0)  # the zombie captured generation 0 at its acquire
+    _seed_zombie(conn, _AGENT_A)  # the zombie captured generation 0 at its acquire
     with conn.cursor() as cur:
         cur.execute(BUMP_OWNER_GENERATION_SQL, (_ARTIFACT,))  # the reclaim supersedes it
     before = _snapshot(conn)
@@ -286,8 +294,8 @@ def test_absent_read_generation_is_admitted(conn) -> None:
     # (b) A row PRESENT with NULL read_generation: still absent, still admitted.
     # The win left A SHARED, so the grant leg is quiet and the fence
     # disposition is what decides.
-    _grant(conn, _AGENT_A, "SHARED", None)
-    _grant(conn, _AGENT_B, "SHARED", None)
+    _grant(conn, _AGENT_A, "SHARED")
+    _grant(conn, _AGENT_B, "SHARED")
     outcome, current = _arbitrate(conn, agent=_AGENT_B, expected_version=2)
     assert (outcome, current) == (OUTCOME_WIN, 3)
 
@@ -299,7 +307,7 @@ def test_corruption_ahead_and_outranks_other_holder(conn) -> None:
 
     # KTD8: precedence is only proven when legs genuinely COMPETE — corruption
     # must outrank a simultaneously-true other_holder condition.
-    _grant(conn, _AGENT_B, "MODIFIED", 0)
+    _grant(conn, _AGENT_B, "MODIFIED")
     before = _snapshot(conn)
     outcome, current = _arbitrate(conn, agent=_AGENT_A, expected_version=5)
     assert (outcome, current) == (OUTCOME_CORRUPTION, 1)
@@ -424,7 +432,7 @@ def _u2_locker_contender(ctx, dsn: str) -> dict:
         ctx.barrier_wait()  # phase 2: the lock is provably held before B fires
         observed_blocked = _await_backend_blocked(monitor, _NAIVE_APP_NAME)
         with conn.cursor() as cur:
-            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, _AGENT_A, "EXCLUSIVE", 0))
+            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, _AGENT_A, "EXCLUSIVE"))
             assert cur.fetchone() == (OUTCOME_WIN,)
         conn.commit()  # B unblocks HERE, mid-flight across this grant commit
         return {"observed_blocked": observed_blocked}
@@ -613,7 +621,7 @@ def _u3_arbitrate_contender(ctx, dsn: str, agent: str, payload: str, app_name: s
         conn.close()
 
 
-def _u3_grant_transition_contender(ctx, dsn: str, agent: str, state: str, read_generation: int | None) -> dict:
+def _u3_grant_transition_contender(ctx, dsn: str, agent: str, state: str) -> dict:
     """Mid-race grant transition through the sanctioned anchor lock chain —
     INSERTs a NEW agent_states row, the phantom no row lock can see."""
     conn = _connect(dsn, autocommit=True, application_name=f"{_U3_APP_PREFIX}-grant")
@@ -621,14 +629,14 @@ def _u3_grant_transition_contender(ctx, dsn: str, agent: str, state: str, read_g
         ctx.barrier_wait()  # phase 1
         ctx.barrier_wait()  # phase 2
         with conn.cursor() as cur:
-            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))
+            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state))
             (outcome,) = cur.fetchone()
         return {"agent": agent, "outcome": outcome}
     finally:
         conn.close()
 
 
-def _u3_grant_locker_contender(ctx, dsn: str, agent: str, state: str, read_generation) -> dict:
+def _u3_grant_locker_contender(ctx, dsn: str, agent: str, state: str) -> dict:
     """Forced-interleaving locker: hold an UNCOMMITTED grant transition (anchor
     lock + the given upsert), observe the function-arm contender blocked on the
     anchor, then commit mid-flight — the commit-across-a-blocked-peer shape at
@@ -645,7 +653,7 @@ def _u3_grant_locker_contender(ctx, dsn: str, agent: str, state: str, read_gener
     try:
         ctx.barrier_wait()  # phase 1
         with conn.cursor() as cur:
-            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))  # uncommitted
+            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state))  # uncommitted
             assert cur.fetchone() == (OUTCOME_WIN,)
         ctx.barrier_wait()  # phase 2: the anchor lock is provably held before B fires
         observed_blocked = _await_backend_blocked(monitor, f"{_U3_APP_PREFIX}-fn")
@@ -790,7 +798,7 @@ def test_race_fence_zombie_vs_fresh_peer(spike_pg) -> None:
     the peer's commit moves it, version_mismatch — the shipped precedence pin."""
     _reset_rows(spike_pg)
     with _connect(spike_pg, autocommit=True) as conn:
-        _grant(conn, "zombie", "INVALID", 0)  # captured generation 0 at its acquire
+        _seed_zombie(conn, "zombie")  # captured generation 0 at its acquire
         with conn.cursor() as cur:
             cur.execute(BUMP_OWNER_GENERATION_SQL, (_ARTIFACT,))  # the reclaim supersedes it
 
@@ -821,7 +829,7 @@ def test_race_pessimistic_holder_denies_optimistic_committers(spike_pg) -> None:
     other_holder in the same atomic step: zero wins, version unmoved, no trace."""
     _reset_rows(spike_pg)
     with _connect(spike_pg, autocommit=True) as conn:
-        _grant(conn, "holder", "EXCLUSIVE", 0)
+        _grant(conn, "holder", "EXCLUSIVE")
 
     results, _observed = _race_committers(spike_pg, agents=["opt-a", "opt-b"], delays=(0.0, 0.0))
     _fail_inconclusive_on_unknown(results)
@@ -843,7 +851,7 @@ def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
     harness = ProcessRaceHarness(timeout_sec=60.0)
     result = harness.race(
         [
-            ContenderSpec(_u3_grant_transition_contender, args=(spike_pg, "newcomer", "EXCLUSIVE", None)),
+            ContenderSpec(_u3_grant_transition_contender, args=(spike_pg, "newcomer", "EXCLUSIVE")),
             ContenderSpec(
                 _u3_arbitrate_contender,
                 args=(spike_pg, "committer", "payload-committer", f"{_U3_APP_PREFIX}-0"),
@@ -889,7 +897,7 @@ def test_statement_timeout_mid_function_is_a_safe_no_effect(spike_pg) -> None:
     blocker = _connect(spike_pg, autocommit=False)
     try:
         with blocker.cursor() as cur:
-            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, "blocker", "EXCLUSIVE", 0))  # anchor lock held
+            cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, "blocker", "EXCLUSIVE"))  # anchor lock held
             assert cur.fetchone() == (OUTCOME_WIN,)
         with _connect(spike_pg, autocommit=True, statement_timeout_ms=300) as victim:
             with pytest.raises(psycopg.errors.QueryCanceled):
@@ -917,7 +925,7 @@ def test_statement_timeout_after_anchor_bump_rolls_back_whole_statement(spike_pg
 
     _reset_rows(spike_pg)
     with _connect(spike_pg, autocommit=True) as seed_conn:
-        _grant(seed_conn, "holder", "EXCLUSIVE", 0)
+        _grant(seed_conn, "holder", "EXCLUSIVE")
         anchor_before = _anchor_count(seed_conn)
         before = _snapshot(seed_conn)
 
@@ -955,7 +963,7 @@ def test_paired_contrast_function_denies_under_forced_interleaving(spike_pg) -> 
         harness = ProcessRaceHarness(timeout_sec=60.0)
         result = harness.race(
             [
-                ContenderSpec(_u3_grant_locker_contender, args=(spike_pg, _AGENT_A, "EXCLUSIVE", 0)),
+                ContenderSpec(_u3_grant_locker_contender, args=(spike_pg, _AGENT_A, "EXCLUSIVE")),
                 ContenderSpec(_u3_function_contender, args=(spike_pg, _AGENT_B)),
             ]
         )
@@ -997,13 +1005,13 @@ def test_forced_fence_zombie_deterministically_sees_stale_read_generation(spike_
     for _attempt in range(_FORCED_INTERLEAVING_ATTEMPTS):
         _reset_rows(spike_pg)
         with _connect(spike_pg, autocommit=True) as conn:
-            _grant(conn, "zombie", "INVALID", 0)  # captured generation 0 at its acquire
+            _seed_zombie(conn, "zombie")  # captured generation 0 at its acquire
             with conn.cursor() as cur:
                 cur.execute(BUMP_OWNER_GENERATION_SQL, (_ARTIFACT,))  # the reclaim supersedes it
         harness = ProcessRaceHarness(timeout_sec=60.0)
         result = harness.race(
             [
-                ContenderSpec(_u3_grant_locker_contender, args=(spike_pg, "bystander", "SHARED", None)),
+                ContenderSpec(_u3_grant_locker_contender, args=(spike_pg, "bystander", "SHARED")),
                 ContenderSpec(_u3_function_contender, args=(spike_pg, "zombie")),
             ]
         )
@@ -1057,7 +1065,7 @@ def test_mutant_without_grant_leg_admits_what_the_real_function_denies(spike_pg)
     and the absence of the mutant all come back."""
     _reset_rows(spike_pg)
     with _connect(spike_pg, autocommit=True) as seed:
-        _grant(seed, "holder", "EXCLUSIVE", 0)
+        _grant(seed, "holder", "EXCLUSIVE")
         before = _snapshot(seed)
 
     conn = _connect(spike_pg, autocommit=False)

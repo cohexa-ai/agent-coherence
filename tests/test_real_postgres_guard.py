@@ -77,6 +77,19 @@ MUST_PASS = frozenset(
         (_REG, "test_indeterminate_raises_typed_never_returns"),
         (_REG, "test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing"),
         (_REG, "test_commit_cas_grant_leg_outranks_the_fence"),
+        (_REG, "test_an_acquire_captures_the_owner_generation_and_records_the_tick"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[invalidate-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[handoff-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[reclaim_heartbeat-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[write-False]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[commit-False]"),
+        (_REG, "test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it"),
+        (_REG, "test_a_fetch_captures_a_claim_but_a_peer_fetch_never_refreshes_a_holder"),
+        (_REG, "test_an_unobserved_transition_keeps_the_observed_version"),
+        (_REG, "test_a_second_writer_is_refused_naming_the_holder"),
+        (_REG, "test_a_commit_cannot_promote_an_agent_that_no_longer_holds_the_artifact"),
+        (_REG, "test_transients_mark_create_and_clear"),
+        (_REG, "test_refusal_pairs_come_from_the_deciding_read_under_a_racing_peer"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

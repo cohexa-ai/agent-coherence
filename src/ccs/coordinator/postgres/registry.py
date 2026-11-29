@@ -80,6 +80,9 @@ from uuid import UUID, uuid4
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres import provisioning as _prov
 from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    EPOCH_BUMP_TRIGGERS,
+    SWEEP_RECLAIM_TRIGGERS,
     CasResult,
     ReclamationSlot,
     RetentionPolicy,
@@ -87,7 +90,13 @@ from ccs.coordinator.registry_protocol import (
     note_guard_won,
     refusal_with_generation_pair,
 )
-from ccs.core.exceptions import CasIndeterminate, CasRetryable, WatchdogAbandoned
+from ccs.core.exceptions import (
+    CasIndeterminate,
+    CasRetryable,
+    CommitNotAllowed,
+    OtherHolder,
+    WatchdogAbandoned,
+)
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact, CasCorruption
 
@@ -127,6 +136,12 @@ _SQL_AGENT_ROWS = (
 )
 
 # Every function the module calls. The tenant is always the first argument.
+_CALL_SET_AGENT_STATE = (
+    "SELECT outcome, holder, captured_generation, owner_gen "
+    "FROM {sch}.set_agent_state(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_SET_TRANSIENT = "SELECT {sch}.set_agent_transient(%s, %s, %s, %s, %s)"
+_CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
     "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
@@ -230,6 +245,44 @@ def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> C
 _REFUSALS = frozenset(
     {_prov.OUTCOME_VERSION_MISMATCH, _prov.OUTCOME_OTHER_HOLDER, _prov.OUTCOME_STALE_READ_GENERATION}
 )
+
+
+# The trigger a coordinator's commit passes when it promotes its committer.
+_COMMIT_TRIGGER = "commit"
+
+
+@dataclass(frozen=True)
+class _TransitionFlags:
+    """What a transition's trigger means, decided here from the shipped
+    trigger sets so the store never keeps a second copy of them."""
+
+    bumps_epoch: bool
+    reclaims: bool
+    captures_claim: bool
+    promotes_commit: bool
+
+    @classmethod
+    def for_trigger(cls, trigger: str) -> _TransitionFlags:
+        return cls(
+            bumps_epoch=trigger in EPOCH_BUMP_TRIGGERS,
+            reclaims=trigger in SWEEP_RECLAIM_TRIGGERS,
+            captures_claim=trigger in CLAIM_CAPTURE_TRIGGERS,
+            promotes_commit=trigger == _COMMIT_TRIGGER,
+        )
+
+
+def _transition_refusal(artifact_id: UUID, agent_id: UUID, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one transition row, or None for a win."""
+    outcome, holder, captured, owner = row
+    if outcome == _prov.OUTCOME_WIN:
+        return None
+    if outcome == _prov.OUTCOME_OTHER_HOLDER:
+        return OtherHolder(artifact_id, UUID(hex=holder) if holder else None)
+    if outcome == _prov.OUTCOME_NOT_HELD:
+        pair = {} if captured is None else {"captured_generation": captured, "owner_generation": owner}
+        message = f"commit_not_allowed agent={agent_id} artifact={artifact_id} (no write grant held)"
+        return CommitNotAllowed(message, **pair)
+    return PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
 
 
 def _key(value: UUID | str) -> str:
@@ -419,6 +472,56 @@ class PostgresArtifactRegistry:
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return _cas_result(artifact_id, row, content_hash)
 
+    # -- transitions --------------------------------------------------------------
+
+    def set_agent_state(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        state: MESIState,
+        *,
+        trigger: str = "unknown",
+        tick: int = 0,
+        content_hash: str | None = None,
+        observed: bool = True,
+    ) -> None:
+        """Move the agent to ``state`` in one call, with every rule the
+        trigger carries applied by the store under the anchor. Raises
+        ``OtherHolder`` when another agent holds the artifact for writing, and
+        ``CommitNotAllowed`` when a commit would promote an agent that does
+        not hold the artifact for writing; neither changes anything. ``content_hash`` is accepted
+        and unused: this registry keeps no state log."""
+        flags = _TransitionFlags.for_trigger(trigger)
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            MESIState(state).name,
+            trigger,
+            _require_int("tick", tick),
+            flags.bumps_epoch,
+            flags.reclaims,
+            flags.captures_claim,
+            flags.promotes_commit,
+            bool(observed),
+        )
+        (row,) = self._mutate(_CALL_SET_AGENT_STATE, artifact_id, params)
+        refusal = _transition_refusal(artifact_id, agent_id, row)
+        if refusal is not None:
+            raise refusal
+
+    def set_agent_transient(
+        self, artifact_id: UUID, agent_id: UUID, transient_state: TransientState, *, entered_tick: int
+    ) -> None:
+        """Mark the agent's in-flight transition; creates an INVALID row when
+        the agent has none. KeyError when the artifact does not exist."""
+        name = TransientState(transient_state).name
+        params = (_key(artifact_id), _key(agent_id), name, _require_int("entered_tick", entered_tick))
+        self._mutate(_CALL_SET_TRANSIENT, artifact_id, params)
+
+    def clear_agent_transient(self, artifact_id: UUID, agent_id: UUID) -> None:
+        """Clear the agent's transient; a missing artifact or row changes nothing."""
+        self._mutate(_CALL_CLEAR_TRANSIENT, artifact_id, (_key(artifact_id), _key(agent_id)))
+
     # -- reads ------------------------------------------------------------------
 
     @property
@@ -514,6 +617,7 @@ class PostgresArtifactRegistry:
 HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
+        "clear_agent_transient",
         "commit_cas",
         "coordinator_epoch",
         "get_agent_state",
@@ -529,6 +633,8 @@ HOSTED_MEMBERS = frozenset(
         "granted_at_tick",
         "last_observed_version_for",
         "retention_meta",
+        "set_agent_state",
+        "set_agent_transient",
     }
 )
 

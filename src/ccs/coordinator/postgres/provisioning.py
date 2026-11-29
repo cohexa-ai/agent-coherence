@@ -119,6 +119,7 @@ __all__ = [
     "MISSING_ARTIFACT_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_CORRUPTION",
+    "OUTCOME_NOT_HELD",
     "OUTCOME_OTHER_HOLDER",
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
@@ -181,6 +182,8 @@ OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
 OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
 OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
 OUTCOME_CORRUPTION = "corruption"
+# A commit's promotion of an agent that no longer holds the artifact.
+OUTCOME_NOT_HELD = "not_held"
 
 _OUTCOME_FIELDS = {
     "win": OUTCOME_WIN,
@@ -193,7 +196,7 @@ _OUTCOME_FIELDS = {
 # once anything binds to them: renaming a function means DROP and CREATE, which
 # resets its privileges to PUBLIC.
 ARBITRATION_FUNCTION = "commit_cas"
-GRANT_TRANSITION_FUNCTION = "grant_transition"
+GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
 
 # What schema_version() returns. Raise it whenever a change to the rendered
@@ -214,7 +217,9 @@ _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 
 # The argument types that name each function in REVOKE and GRANT.
 _ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
-_TRANSITION_ARG_TYPES = "text, text, text, text, bigint"
+_TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
+_SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
+_CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
 # whether another agent holds the artifact for writing.
@@ -445,6 +450,22 @@ BEGIN
 END;
 $ccs$;"""
 
+# One agent_states write for a stable-state transition, every column computed
+# beforehand from the row read under the anchor. Rendered twice: inside the
+# one-writer trap for a MODIFIED or EXCLUSIVE target, bare otherwise.
+_STATE_UPSERT_SQL = """\
+INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, read_generation, granted_at_tick,
+                               last_reclaim_trigger, last_reclaim_tick, last_observed_version)
+    VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, captured_generation, v_granted,
+            v_reclaim_trigger, v_reclaim_tick, v_observed)
+    ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+        SET state = excluded.state,
+            read_generation = excluded.read_generation,
+            granted_at_tick = excluded.granted_at_tick,
+            last_reclaim_trigger = excluded.last_reclaim_trigger,
+            last_reclaim_tick = excluded.last_reclaim_tick,
+            last_observed_version = excluded.last_observed_version;"""
+
 _FUNCTIONS_DDL = """\
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
@@ -452,26 +473,60 @@ _FUNCTIONS_DDL = """\
 -- one transaction.
 {arbitration_fn}
 
--- The only sanctioned way to change a grant: the anchor forced write and the
--- agent_states upsert in one transaction, in the same lock order as the
--- arbitration function (anchor first). A grant written outside this chain is
--- invisible to an arbitration call running at the same time. Returns win, or
--- other_holder when another agent holds the artifact for writing; it never
--- demotes that holder.
+-- The only sanctioned way to change an agent's stable state: the anchor
+-- forced write, then every rule a transition carries, decided from the row
+-- read under that lock. The caller passes what its trigger means (whether
+-- leaving MODIFIED or EXCLUSIVE moves the owner generation, records a sweep
+-- reclaim, captures a read claim, or is a commit's own promotion) and the
+-- function applies it to the state it finds:
+--   * leaving MODIFIED or EXCLUSIVE moves the owner generation when the
+--     trigger says so, and a sweep reclaim to INVALID records its cause;
+--   * taking MODIFIED or EXCLUSIVE, or a read claim from outside them,
+--     captures the owner generation as the agent's claim; nothing else
+--     touches the claim;
+--   * taking MODIFIED or EXCLUSIVE records the grant tick and clears the
+--     reclaim cause; leaving them drops the tick;
+--   * any state but INVALID, when observed, records the version seen.
+-- Returns win, other_holder (another agent holds the artifact for writing;
+-- it is never demoted) or not_held (a commit's promotion of an agent that no
+-- longer holds the artifact for writing), with the claim and owner generation
+-- it decided on.
 CREATE FUNCTION {sch}.{transition_fn}(
     p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_state text,
-    p_read_generation bigint
+    p_trigger text DEFAULT 'unknown',
+    p_tick bigint DEFAULT 0,
+    p_bumps_epoch boolean DEFAULT false,
+    p_reclaims boolean DEFAULT false,
+    p_captures_claim boolean DEFAULT false,
+    p_promotes_commit boolean DEFAULT false,
+    p_observed boolean DEFAULT true,
+    OUT outcome text,
+    OUT holder text,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint
 )
-RETURNS text
+RETURNS record
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 DECLARE
+    v_version bigint;
+    v_prior text;
+    v_prior_granted bigint;
+    v_prior_trigger text;
+    v_prior_tick bigint;
+    v_prior_observed bigint;
+    v_prev_me boolean;
+    v_new_me boolean;
+    v_granted bigint;
+    v_reclaim_trigger text;
+    v_reclaim_tick bigint;
+    v_observed bigint;
     v_constraint text;
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
@@ -480,23 +535,108 @@ BEGIN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
             USING ERRCODE = '{missing_artifact}';
     END IF;
+
+    SELECT a.version, a.owner_generation, s.state, s.read_generation, s.granted_at_tick,
+           s.last_reclaim_trigger, s.last_reclaim_tick, s.last_observed_version
+        INTO STRICT v_version, owner_gen, v_prior, captured_generation, v_prior_granted,
+             v_prior_trigger, v_prior_tick, v_prior_observed
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    v_prev_me := coalesce(v_prior IN {holder_states}, false);
+    v_new_me := p_state IN {holder_states};
+
+    -- A commit promotes its committer only while the committer still holds
+    -- the artifact for writing: a peer that revoked or downgraded the grant in
+    -- between, or a caller that never held it, is refused.
+    IF p_promotes_commit AND v_new_me AND NOT v_prev_me THEN
+        outcome := '{not_held}'; RETURN;
+    END IF;
+
+    IF v_prev_me AND NOT v_new_me AND p_bumps_epoch THEN
+        UPDATE artifacts a SET owner_generation = a.owner_generation + 1
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+            RETURNING a.owner_generation INTO owner_gen;
+    END IF;
+    IF (v_new_me AND NOT v_prev_me) OR (p_captures_claim AND p_state <> 'INVALID' AND NOT v_prev_me) THEN
+        captured_generation := owner_gen;
+    END IF;
+    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN p_tick
+                      WHEN v_prev_me AND NOT v_new_me THEN NULL
+                      ELSE v_prior_granted END;
+    v_reclaim_trigger := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
+                              WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_trigger
+                              ELSE v_prior_trigger END;
+    v_reclaim_tick := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
+                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_tick
+                           ELSE v_prior_tick END;
+    v_observed := CASE WHEN p_state <> 'INVALID' AND p_observed THEN v_version ELSE v_prior_observed END;
+
     -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
     -- only those pay for the block, which Postgres runs as a subtransaction.
-    IF p_state IN {holder_states} THEN
+    -- Such a transition never moved the owner generation above.
+    IF v_new_me THEN
         BEGIN
-            INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
-                ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                    SET state = excluded.state, read_generation = excluded.read_generation;
+            {upsert_trapped}
         {transition_trap}
         END;
     ELSE
-        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
-            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                SET state = excluded.state, read_generation = excluded.read_generation;
+        {upsert}
     END IF;
-    RETURN '{win}';
+    outcome := '{win}';
+END;
+$ccs$;
+
+-- Mark or clear an agent's in-flight transient state, in the same lock chain.
+-- Marking creates an INVALID row when the agent has none; a missing artifact
+-- is a loud error. Clearing a missing artifact or row changes nothing.
+CREATE FUNCTION {sch}.set_agent_transient(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_transient text,
+    p_tick bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = '{missing_artifact}';
+    END IF;
+    INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, transient_state, transient_tick)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, p_tick)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+            SET transient_state = excluded.transient_state, transient_tick = excluded.transient_tick;
+END;
+$ccs$;
+
+CREATE FUNCTION {sch}.clear_agent_transient(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    UPDATE agent_states s SET transient_state = NULL, transient_tick = NULL
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
 END;
 $ccs$;
 
@@ -512,9 +652,7 @@ AS $ccs$ SELECT {schema_version} $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
-REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
-REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;
-REVOKE ALL ON FUNCTION {version_sig} FROM PUBLIC;"""
+{revokes}"""
 
 # The server mints the id once, so the two rows can be compared and the
 # rendered script stays the same on every call.
@@ -531,9 +669,7 @@ INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_gener
     WHERE tenant_id = '{tenant}' AND artifact_id = '{artifact}';"""
 
 _GRANTS_DDL = """\
-GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO {role};
-GRANT EXECUTE ON FUNCTION {transition_sig} TO {role};
-GRANT EXECUTE ON FUNCTION {version_sig} TO {role};
+{executes}
 GRANT SELECT ON {readable_tables} TO {role};
 GRANT USAGE ON SCHEMA {sch} TO {role};"""
 
@@ -568,25 +704,51 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     )
 
 
+def _signatures(sch: str) -> list[str]:
+    """Every function the script creates, as REVOKE and GRANT name it."""
+    return [
+        f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
+        f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
+        f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
+        f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
+        _SCHEMA_VERSION_SIG.format(sch=sch),
+    ]
+
+
+def _indented(sql: str, indent: int) -> str:
+    """``sql`` for a placeholder ``indent`` spaces in."""
+    first, *rest = sql.splitlines()
+    return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
+def _transition_deny() -> str:
+    """The trap's deny: name the holder the index met, then refuse."""
+    return (
+        "SELECT h.agent INTO holder FROM agent_states h WHERE h.tenant_id = p_tenant_id "
+        f"AND h.artifact_id = p_artifact_id AND h.agent <> p_agent AND h.state IN {_HOLDER_STATES_SQL};\n"
+        f"    outcome := '{OUTCOME_OTHER_HOLDER}'; RETURN;"
+    )
+
+
 def render_provisioning_sql(schema: str, role: str) -> str:
     """The binding schema for ``schema``, callable by ``role``, as one SQL
     script. Raises ValueError on an unsafe schema or role name."""
     sch = _validate_schema(schema)
-    signatures = {
-        "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
-        "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
-        "version_sig": _SCHEMA_VERSION_SIG.format(sch=sch),
-    }
+    signatures = _signatures(sch)
     functions = _FUNCTIONS_DDL.format(
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
         transition_fn=GRANT_TRANSITION_FUNCTION,
-        transition_trap=_one_writer_trap(f"RETURN '{OUTCOME_OTHER_HOLDER}';", 8),
+        transition_trap=_one_writer_trap(_transition_deny(), 8),
+        upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
+        upsert=_indented(_STATE_UPSERT_SQL, 8),
         holder_states=_HOLDER_STATES_SQL,
         win=OUTCOME_WIN,
+        not_held=OUTCOME_NOT_HELD,
         missing_artifact=MISSING_ARTIFACT_SQLSTATE,
         schema_version=SCHEMA_VERSION,
-        **signatures,
+        version_sig=signatures[-1],
+        revokes="\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures),
     )
     tables = _SCHEMA_DDL.format(
         sch=sch,
@@ -598,5 +760,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     )
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
-    grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), readable_tables=readable, **signatures)
+    grantee = _render_role(role)
+    executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
+    grants = _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
     return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"

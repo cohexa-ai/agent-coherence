@@ -208,26 +208,60 @@ BEGIN
 END;
 $ccs$;
 
--- The only sanctioned way to change a grant: the anchor forced write and the
--- agent_states upsert in one transaction, in the same lock order as the
--- arbitration function (anchor first). A grant written outside this chain is
--- invisible to an arbitration call running at the same time. Returns win, or
--- other_holder when another agent holds the artifact for writing; it never
--- demotes that holder.
-CREATE FUNCTION ccs_spike.grant_transition(
+-- The only sanctioned way to change an agent's stable state: the anchor
+-- forced write, then every rule a transition carries, decided from the row
+-- read under that lock. The caller passes what its trigger means (whether
+-- leaving MODIFIED or EXCLUSIVE moves the owner generation, records a sweep
+-- reclaim, captures a read claim, or is a commit's own promotion) and the
+-- function applies it to the state it finds:
+--   * leaving MODIFIED or EXCLUSIVE moves the owner generation when the
+--     trigger says so, and a sweep reclaim to INVALID records its cause;
+--   * taking MODIFIED or EXCLUSIVE, or a read claim from outside them,
+--     captures the owner generation as the agent's claim; nothing else
+--     touches the claim;
+--   * taking MODIFIED or EXCLUSIVE records the grant tick and clears the
+--     reclaim cause; leaving them drops the tick;
+--   * any state but INVALID, when observed, records the version seen.
+-- Returns win, other_holder (another agent holds the artifact for writing;
+-- it is never demoted) or not_held (a commit's promotion of an agent that no
+-- longer holds the artifact for writing), with the claim and owner generation
+-- it decided on.
+CREATE FUNCTION ccs_spike.set_agent_state(
     p_tenant_id text,
     p_artifact_id text,
     p_agent text,
     p_state text,
-    p_read_generation bigint
+    p_trigger text DEFAULT 'unknown',
+    p_tick bigint DEFAULT 0,
+    p_bumps_epoch boolean DEFAULT false,
+    p_reclaims boolean DEFAULT false,
+    p_captures_claim boolean DEFAULT false,
+    p_promotes_commit boolean DEFAULT false,
+    p_observed boolean DEFAULT true,
+    OUT outcome text,
+    OUT holder text,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint
 )
-RETURNS text
+RETURNS record
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 DECLARE
+    v_version bigint;
+    v_prior text;
+    v_prior_granted bigint;
+    v_prior_trigger text;
+    v_prior_tick bigint;
+    v_prior_observed bigint;
+    v_prev_me boolean;
+    v_new_me boolean;
+    v_granted bigint;
+    v_reclaim_trigger text;
+    v_reclaim_tick bigint;
+    v_observed bigint;
     v_constraint text;
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
@@ -236,28 +270,134 @@ BEGIN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
             USING ERRCODE = 'CC001';
     END IF;
+
+    SELECT a.version, a.owner_generation, s.state, s.read_generation, s.granted_at_tick,
+           s.last_reclaim_trigger, s.last_reclaim_tick, s.last_observed_version
+        INTO STRICT v_version, owner_gen, v_prior, captured_generation, v_prior_granted,
+             v_prior_trigger, v_prior_tick, v_prior_observed
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    v_prev_me := coalesce(v_prior IN ('MODIFIED', 'EXCLUSIVE'), false);
+    v_new_me := p_state IN ('MODIFIED', 'EXCLUSIVE');
+
+    -- A commit promotes its committer only while the committer still holds
+    -- the artifact for writing: a peer that revoked or downgraded the grant in
+    -- between, or a caller that never held it, is refused.
+    IF p_promotes_commit AND v_new_me AND NOT v_prev_me THEN
+        outcome := 'not_held'; RETURN;
+    END IF;
+
+    IF v_prev_me AND NOT v_new_me AND p_bumps_epoch THEN
+        UPDATE artifacts a SET owner_generation = a.owner_generation + 1
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+            RETURNING a.owner_generation INTO owner_gen;
+    END IF;
+    IF (v_new_me AND NOT v_prev_me) OR (p_captures_claim AND p_state <> 'INVALID' AND NOT v_prev_me) THEN
+        captured_generation := owner_gen;
+    END IF;
+    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN p_tick
+                      WHEN v_prev_me AND NOT v_new_me THEN NULL
+                      ELSE v_prior_granted END;
+    v_reclaim_trigger := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
+                              WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_trigger
+                              ELSE v_prior_trigger END;
+    v_reclaim_tick := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
+                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_tick
+                           ELSE v_prior_tick END;
+    v_observed := CASE WHEN p_state <> 'INVALID' AND p_observed THEN v_version ELSE v_prior_observed END;
+
     -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
     -- only those pay for the block, which Postgres runs as a subtransaction.
-    IF p_state IN ('MODIFIED', 'EXCLUSIVE') THEN
+    -- Such a transition never moved the owner generation above.
+    IF v_new_me THEN
         BEGIN
-            INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+            INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, read_generation, granted_at_tick,
+                                           last_reclaim_trigger, last_reclaim_tick, last_observed_version)
+                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, captured_generation, v_granted,
+                        v_reclaim_trigger, v_reclaim_tick, v_observed)
                 ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                    SET state = excluded.state, read_generation = excluded.read_generation;
+                    SET state = excluded.state,
+                        read_generation = excluded.read_generation,
+                        granted_at_tick = excluded.granted_at_tick,
+                        last_reclaim_trigger = excluded.last_reclaim_trigger,
+                        last_reclaim_tick = excluded.last_reclaim_tick,
+                        last_observed_version = excluded.last_observed_version;
         EXCEPTION WHEN unique_violation THEN
             GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
             IF v_constraint IS DISTINCT FROM 'agent_states_one_me_holder' THEN
                 RAISE;
             END IF;
-            RETURN 'other_holder';
+            SELECT h.agent INTO holder FROM agent_states h WHERE h.tenant_id = p_tenant_id AND h.artifact_id = p_artifact_id AND h.agent <> p_agent AND h.state IN ('MODIFIED', 'EXCLUSIVE');
+            outcome := 'other_holder'; RETURN;
         END;
     ELSE
-        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+        INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, read_generation, granted_at_tick,
+                                       last_reclaim_trigger, last_reclaim_tick, last_observed_version)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, captured_generation, v_granted,
+                    v_reclaim_trigger, v_reclaim_tick, v_observed)
             ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                SET state = excluded.state, read_generation = excluded.read_generation;
+                SET state = excluded.state,
+                    read_generation = excluded.read_generation,
+                    granted_at_tick = excluded.granted_at_tick,
+                    last_reclaim_trigger = excluded.last_reclaim_trigger,
+                    last_reclaim_tick = excluded.last_reclaim_tick,
+                    last_observed_version = excluded.last_observed_version;
     END IF;
-    RETURN 'win';
+    outcome := 'win';
+END;
+$ccs$;
+
+-- Mark or clear an agent's in-flight transient state, in the same lock chain.
+-- Marking creates an INVALID row when the agent has none; a missing artifact
+-- is a loud error. Clearing a missing artifact or row changes nothing.
+CREATE FUNCTION ccs_spike.set_agent_transient(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_transient text,
+    p_tick bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, transient_state, transient_tick)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, p_tick)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+            SET transient_state = excluded.transient_state, transient_tick = excluded.transient_tick;
+END;
+$ccs$;
+
+CREATE FUNCTION ccs_spike.clear_agent_transient(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    UPDATE agent_states s SET transient_state = NULL, transient_tick = NULL
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
 END;
 $ccs$;
 
@@ -274,7 +414,9 @@ AS $ccs$ SELECT 1 $ccs$;
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -289,7 +431,9 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
     WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
 
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

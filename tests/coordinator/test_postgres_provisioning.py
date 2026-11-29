@@ -164,7 +164,9 @@ def _signatures(schema: str) -> tuple[str, ...]:
     """Every function's signature, as the script's privilege statements name them."""
     return (
         f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint)",
-        f"{schema}.grant_transition(text, text, text, text, bigint)",
+        f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
+        f"{schema}.set_agent_transient(text, text, text, text, bigint)",
+        f"{schema}.clear_agent_transient(text, text, text)",
         f"{schema}.schema_version()",
     )
 
@@ -175,6 +177,8 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         *_FROZEN_COLUMNS,
         provisioning.ARBITRATION_FUNCTION,
         provisioning.GRANT_TRANSITION_FUNCTION,
+        "set_agent_transient",
+        "clear_agent_transient",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -291,11 +295,11 @@ def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
         script,
     )
     grant_leg = re.search(r"AND s\.state IN (\(.*?\))\s+FOR UPDATE;", _function_ddl(script, "commit_cas"))
-    trap_gate = re.search(r"IF p_state IN (\(.*?\)) THEN", _function_ddl(script, "grant_transition"))
+    trap_gate = re.search(r"v_new_me := p_state IN (\(.*?\));", _function_ddl(script, "set_agent_state"))
     assert index and grant_leg and trap_gate
     assert [index.group(1), grant_leg.group(1), trap_gate.group(1)] == [_FROZEN_HOLDER_STATES] * 3
 
-    assert f"IS DISTINCT FROM '{_ONE_WRITER_INDEX}'" in _function_ddl(script, "grant_transition")
+    assert f"IS DISTINCT FROM '{_ONE_WRITER_INDEX}'" in _function_ddl(script, "set_agent_state")
     # A commit never writes a MODIFIED or EXCLUSIVE row, so it has no trap and
     # no subtransaction.
     assert "EXCEPTION WHEN" not in _function_ddl(script, "commit_cas")
@@ -347,7 +351,12 @@ def test_rendered_sentinel_insert_sits_inside_the_script() -> None:
 def test_rendered_functions_lead_with_tenant_id() -> None:
     rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
 
-    for name in (provisioning.ARBITRATION_FUNCTION, provisioning.GRANT_TRANSITION_FUNCTION):
+    for name in (
+        provisioning.ARBITRATION_FUNCTION,
+        provisioning.GRANT_TRANSITION_FUNCTION,
+        "set_agent_transient",
+        "clear_agent_transient",
+    ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
 
@@ -490,11 +499,11 @@ def _commit(cur, tenant: str, artifact: str, agent: str) -> tuple[str, int]:
     return cur.fetchone()
 
 
-def _grant(cur, tenant: str, artifact: str, holder: tuple[str | None, str | None, int | None]) -> str:
-    agent, state, read_generation = holder
+def _grant(cur, tenant: str, artifact: str, holder: tuple[str | None, str | None]) -> str:
+    agent, state = holder
     cur.execute(
-        f"SELECT {_IT_SCHEMA}.{provisioning.GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s, %s)",
-        (tenant, artifact, agent, state, read_generation),
+        f"SELECT outcome FROM {_IT_SCHEMA}.{provisioning.GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s)",
+        (tenant, artifact, agent, state),
     )
     (outcome,) = cur.fetchone()
     return outcome
@@ -556,7 +565,7 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         assert _commit(cur, _TENANT_A, "a2", "w") == ("win", 2)
         # The same agent name in two tenants is two agents: the other tenant's
         # holder holds nothing here, for a grant or a commit.
-        assert _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE", 0)) == "win"
+        assert _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE")) == "win"
         assert _commit(cur, _TENANT_A, "a3", "n") == ("win", 2)
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
@@ -570,8 +579,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (_IT_SCHEMA,),
     )
     assert cur.fetchall() == [
-        (provisioning.ARBITRATION_FUNCTION, "p_tenant_id", "text"),
-        (provisioning.GRANT_TRANSITION_FUNCTION, "p_tenant_id", "text"),
+        (name, "p_tenant_id", "text")
+        for name in ("clear_agent_transient", "commit_cas", "set_agent_state", "set_agent_transient")
     ]
     cur.execute(
         "SELECT table_name FROM information_schema.columns "
@@ -626,7 +635,9 @@ def _assert_functions_hardened(cur, schema: str) -> None:
         (schema,),
     )
     rows = cur.fetchall()
-    assert [row[0] for row in rows] == ["commit_cas", "grant_transition", "schema_version"]
+    assert [row[0] for row in rows] == [
+        "clear_agent_transient", "commit_cas", "schema_version", "set_agent_state", "set_agent_transient",
+    ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
         assert config == [f"search_path={schema}, pg_temp"], f"{name} search_path not pinned: {config}"
@@ -713,7 +724,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SET ROLE {_IT_APP}")
     cur.execute(f"SELECT {schema}.schema_version()")
     assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
-    cur.execute(f"SELECT {schema}.grant_transition('t', 'a1', 'w', 'SHARED', 0)")
+    cur.execute(f"SELECT {schema}.set_agent_state('t', 'a1', 'w', 'SHARED')")
     cur.execute(f"SELECT outcome, current_version FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
     assert cur.fetchone() == ("win", 2)
     cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
@@ -734,7 +745,9 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {_IT_OTHER}")
     cur.execute(f"SET ROLE {_IT_OTHER}")
     for call in (
-        f"SELECT {schema}.grant_transition('t', 'a1', 'x', 'SHARED', 0)",
+        f"SELECT {schema}.set_agent_state('t', 'a1', 'x', 'SHARED')",
+        f"SELECT {schema}.set_agent_transient('t', 'a1', 'x', 'ISG', 0)",
+        f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
     ):
@@ -795,11 +808,11 @@ def _assert_grant_transition_refuses_second_holder(cur) -> None:
     """A newcomer, and an existing SHARED agent, asking for MODIFIED or
     EXCLUSIVE while another agent holds the artifact get other_holder."""
     _seed_artifact(cur, _TENANT_B, "granted")
-    assert _grant(cur, _TENANT_B, "granted", ("h", "EXCLUSIVE", 0)) == "win"
-    assert _grant(cur, _TENANT_B, "granted", ("s", "SHARED", 0)) == "win"
+    assert _grant(cur, _TENANT_B, "granted", ("h", "EXCLUSIVE")) == "win"
+    assert _grant(cur, _TENANT_B, "granted", ("s", "SHARED")) == "win"
     before = _decided_rows(cur, _TENANT_B)
     for agent, state in itertools.product(("newcomer", "s"), ("EXCLUSIVE", "MODIFIED")):
-        assert _grant(cur, _TENANT_B, "granted", (agent, state, 0)) == "other_holder", (agent, state)
+        assert _grant(cur, _TENANT_B, "granted", (agent, state)) == "other_holder", (agent, state)
     assert _decided_rows(cur, _TENANT_B) == before
 
 
@@ -809,7 +822,7 @@ def _assert_grant_leg_alone_refuses_a_commit_across_a_holder(cur) -> None:
     invalidates the holder: a winning commit adds no writer, so the index
     cannot stop it, and the grant leg is the only guard."""
     _seed_artifact(cur, _TENANT_A, "mutant")
-    assert _grant(cur, _TENANT_A, "mutant", ("h", "EXCLUSIVE", 0)) == "win"
+    assert _grant(cur, _TENANT_A, "mutant", ("h", "EXCLUSIVE")) == "win"
     before = _decided_rows(cur, _TENANT_A)
     assert _commit(cur, _TENANT_A, "mutant", "w") == ("other_holder", 1)
     assert _decided_rows(cur, _TENANT_A) == before
@@ -831,13 +844,13 @@ def _assert_faults_stay_loud(cur) -> None:
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     _seed_artifact(cur, _TENANT_A, "faults")
-    assert _grant(cur, _TENANT_A, "faults", ("h", "EXCLUSIVE", 0)) == "win"
+    assert _grant(cur, _TENANT_A, "faults", ("h", "EXCLUSIVE")) == "win"
     with pytest.raises(psycopg.errors.NotNullViolation):
-        _grant(cur, _TENANT_A, "faults", ("n", None, 0))
+        _grant(cur, _TENANT_A, "faults", ("n", None))
     with pytest.raises(psycopg.errors.NotNullViolation):
-        _grant(cur, _TENANT_A, "faults", (None, "EXCLUSIVE", 0))
+        _grant(cur, _TENANT_A, "faults", (None, "EXCLUSIVE"))
     with pytest.raises(psycopg.errors.CheckViolation):
-        _grant(cur, _TENANT_A, "faults", ("n", "M", 0))
+        _grant(cur, _TENANT_A, "faults", ("n", "M"))
 
     _seed_artifact(cur, _TENANT_A, "unversioned")
     before = _tenant_snapshot(cur, _TENANT_A)
@@ -852,8 +865,8 @@ def _assert_faults_stay_loud(cur) -> None:
 
 def _assert_holder_keeps_its_own_upgrades(cur) -> None:
     _seed_artifact(cur, _TENANT_A, "own")
-    assert _grant(cur, _TENANT_A, "own", ("h", "EXCLUSIVE", 0)) == "win"
-    assert _grant(cur, _TENANT_A, "own", ("h", "MODIFIED", 0)) == "win"
+    assert _grant(cur, _TENANT_A, "own", ("h", "EXCLUSIVE")) == "win"
+    assert _grant(cur, _TENANT_A, "own", ("h", "MODIFIED")) == "win"
     assert _commit(cur, _TENANT_A, "own", "h") == ("win", 2)
 
 
@@ -932,12 +945,17 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     before = _tenant_snapshot(cur, tenant)
     calls = (
         lambda: _commit(cur, tenant, artifact, "intruder"),
-        lambda: _grant(cur, tenant, artifact, ("intruder", "EXCLUSIVE", 0)),
+        lambda: _grant(cur, tenant, artifact, ("intruder", "EXCLUSIVE")),
+        lambda: cur.execute(
+            f"SELECT {_IT_SCHEMA}.set_agent_transient(%s, %s, 'intruder', 'ISG', 0)", (tenant, artifact)
+        ),
     )
     for call in calls:
         with pytest.raises(psycopg.DatabaseError) as raised:
             call()
         assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
+    # Clearing changes nothing where there is no anchor, so it returns quietly.
+    cur.execute(f"SELECT {_IT_SCHEMA}.clear_agent_transient(%s, %s, 'intruder')", (tenant, artifact))
     assert _tenant_snapshot(cur, tenant) == before
 
 
