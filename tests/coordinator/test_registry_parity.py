@@ -2,10 +2,10 @@
 # The Coherence Protocol for AI Agents
 
 """The shipped registry tests for sessions, checkpoints, transfer records,
-artifact registration, caller principals, forgetting an agent and
-foreign-write detection, run unchanged against the SQLite registry and the
-Postgres binding, with this module's own tests of heartbeats, reclamation
-records, holders and preemption notices.
+artifact registration, caller principals, forgetting an agent, foreign-write
+detection, conflict counts and the basis commit, run unchanged against the
+SQLite registry and the Postgres binding, with this module's own tests of
+heartbeats, reclamation records, holders and preemption notices.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -122,6 +122,32 @@ From ``test_foreign_write_instrumentation.py``, every test that takes the
 - ``test_outcome_vocabulary_is_exactly_three`` and
   ``test_both_backends_expose_the_same_detection_surface``: they take no
   registry.
+
+From ``test_conflict_instrumentation.py`` and ``test_basis_registry.py``,
+every test that takes the ``registry`` fixture is collected. Left out:
+
+- ``test_sqlite_counts_survive_registry_reopen``,
+  ``test_base_exception_in_callback_propagates_clean_after_commit`` and
+  ``test_base_exception_in_callback_propagates_clean_after_commit_all``: they
+  build SQLite registries themselves, to reopen one or keep using one after
+  a callback's ``SystemExit``; the binding's own tests read the totals
+  through a second handle and after a close and a reopen, and let a
+  callback's ``SystemExit`` through each refusing commit.
+- ``test_read_only_handle_tolerates_pre_instrumentation_db`` and
+  ``test_read_only_handle_serves_persisted_counts``: they open a SQLite file
+  read-only, or drop its counter table; the binding has no read-only handle,
+  and its table is the provisioning script's.
+- ``test_offline_reader_reads_a_closed_db``,
+  ``test_offline_reader_missing_file_raises_not_zero``,
+  ``test_offline_reader_reports_zero_for_a_conflict_free_db`` and
+  ``test_offline_reader_tolerates_a_pre_instrumentation_db``: the offline
+  reader reads a SQLite file, never a registry.
+- ``test_in_memory_registering_the_same_id_again_mints_a_new_registration``,
+  ``test_sqlite_registration_is_the_row_id_and_a_reregistered_path_gets_a_new_one``
+  and ``test_in_memory_peer_cannot_land_between_the_basis_compare_and_the_commit``:
+  each builds the registry it names; the kit's basis scenario above and the
+  binding's own tests cover its registrations and a writer racing a basis
+  commit.
 """
 
 from __future__ import annotations
@@ -233,6 +259,27 @@ _COLLECTED = {
         "test_an_effect_gate_forgets_its_committer_when_it_drops_its_session",
         "test_a_dropped_sessions_committer_holding_a_write_grant_is_kept",
         "test_a_fault_in_the_committer_forget_fails_the_sweep",
+    ),
+    "tests.test_conflict_instrumentation": (
+        "test_version_mismatch_increments_exactly_one_cell",
+        "test_stale_read_generation_counted_distinctly",
+        "test_other_holder_counted_distinctly",
+        "test_win_counts_nothing_and_zero_is_the_reported_result",
+        "test_counting_leaves_the_deny_and_arbitration_state_byte_stable",
+        "test_callbacks_fire_with_typed_fields",
+        "test_raising_callback_does_not_alter_the_outcome",
+        "test_commit_all_conflicts_are_counted_per_failing_member",
+        "test_repeat_conflicts_accumulate",
+    ),
+    "tests.test_basis_registry": (
+        "test_basis_rows_changes_nothing",
+        "test_a_moved_basis_writes_nothing_and_counts_no_conflict",
+        "test_a_changed_target_is_a_basis_move",
+        "test_an_unchanged_basis_wins_as_commit_cas_does",
+        "test_an_unchanged_basis_is_refused_as_commit_cas_refuses",
+        "test_a_record_written_only_by_compare_and_swap_works_as_a_member",
+        "test_a_target_listed_at_another_version_is_refused",
+        "test_more_ids_than_one_statement_binds_are_refused",
     ),
     "tests.test_foreign_write_instrumentation": (
         "test_an_unknown_outcome_is_refused",

@@ -3,7 +3,8 @@
 
 """The binding's arbitration family: the optimistic commits (one artifact,
 one artifact under a basis, a batch), the pessimistic persist, and the state
-transitions, each one call to one of the store's functions."""
+transitions, each one call to one of the store's functions. A commit the store
+refused fires this process's conflict callbacks once its answer is back."""
 
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
-from ccs.coordinator.postgres._connection import _ConnectionMixin
+from ccs.coordinator.postgres._counters import _CounterMixin
 from ccs.coordinator.postgres._vocab import (
     OUTCOME_BASIS_MOVED,
     OUTCOME_CORRUPTION,
@@ -50,6 +51,7 @@ from ccs.core.types import (
     Artifact,
     CasCorruption,
     CommitAllEntry,
+    ConflictDetail,
     MultiCommitConflict,
     MultiCommitResult,
 )
@@ -208,7 +210,7 @@ def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> M
     return MultiCommitResult(versions=versions, invalidated=invalidated)
 
 
-class _ArbitrationMixin(_ConnectionMixin):
+class _ArbitrationMixin(_CounterMixin):
     """The commits, the persist and the transitions."""
 
     # -- commits ----------------------------------------------------------------
@@ -229,12 +231,17 @@ class _ArbitrationMixin(_ConnectionMixin):
         version, another agent's write grant and the committer's fence claim,
         in that order after corruption. A win invalidates every other copy and
         leaves the committer SHARED; a refusal carries the pair that decided
-        it. ``content``, ``tick`` and ``trigger`` are accepted and unused: the
-        store keeps hashes, not bodies, and keeps no state log."""
+        it. The store counts a refusal in the same call, and the conflict
+        callbacks fire once it is back. ``content``, ``tick`` and ``trigger``
+        are accepted and unused: the store keeps hashes, not bodies, and keeps
+        no state log."""
         write = _CasWrite(expected_version, content_hash, size_tokens)
         params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
-        return _cas_result(artifact_id, row, content_hash)
+        result = _cas_result(artifact_id, row, content_hash)
+        if isinstance(result, ConflictDetail):
+            self._fire_conflict_callbacks([(artifact_id, agent_id, result.reason)])
+        return result
 
     def commit_cas_if_basis(
         self,
@@ -252,7 +259,9 @@ class _ArbitrationMixin(_ConnectionMixin):
         """``commit_cas`` on the target only while every basis id, and the
         target at ``expected_version``, is unchanged, compared in the same
         call under the anchors of all of them. Any moved or vanished id
-        returns ``BasisMoved`` naming every one, and nothing is written."""
+        returns ``BasisMoved`` naming every one, and nothing is written or
+        counted; otherwise the target's refusal is counted and fires the
+        conflict callbacks as ``commit_cas``'s does."""
         write = _CasWrite(expected_version, content_hash, size_tokens)
         comparands = basis_comparands(basis, artifact_id, write.expected_version)
         keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
@@ -269,7 +278,10 @@ class _ArbitrationMixin(_ConnectionMixin):
         (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
         if row[0] == OUTCOME_BASIS_MOVED:
             return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
-        return _cas_result(artifact_id, row[:7], content_hash)
+        result = _cas_result(artifact_id, row[:7], content_hash)
+        if isinstance(result, ConflictDetail):
+            self._fire_conflict_callbacks([(artifact_id, agent_id, result.reason)])
+        return result
 
     def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
         """Every row whose registration (its id, dashed) or exact name is
@@ -296,7 +308,9 @@ class _ArbitrationMixin(_ConnectionMixin):
         """Commit every member or none, in one call: the store takes the
         members' anchors in one shared order, decides each member as
         ``commit_cas`` does, and applies all of them only when none was
-        refused. ``tick`` and ``trigger`` are accepted and unused."""
+        refused. A refused batch counts each refused member, and fires the
+        conflict callbacks for each once it is back; a corrupt one counts
+        nothing. ``tick`` and ``trigger`` are accepted and unused."""
         if not writes:
             raise ValueError("commit_all needs at least one write")
         members = {_key(artifact_id): UUID(hex=_key(artifact_id)) for artifact_id in writes}
@@ -312,7 +326,11 @@ class _ArbitrationMixin(_ConnectionMixin):
             [uuid4().hex for _ in checked],
         )
         rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
-        return _multi_result(members, rows)
+        result = _multi_result(members, rows)
+        if isinstance(result, MultiCommitConflict):
+            refused = result.per_artifact.items()
+            self._fire_conflict_callbacks((member, agent_id, detail.reason) for member, detail in refused)
+        return result
 
     def set_artifact_and_content(
         self,

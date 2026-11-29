@@ -6,7 +6,9 @@
 The core tables every family builds on (artifacts, agent states, the
 one-writer index and the anchor rows), the commit-token record, and the
 functions that commit, persist and move an agent's state under an artifact's
-anchor, with the transient pair that marks a transition in flight.
+anchor, with the transient pair that marks a transition in flight. A commit is
+decided by a function only the owner may call, and the commits that call it
+count each refusal it returns in the conflict-counter family's table.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from ccs.coordinator.postgres._vocab import (
     _OUTCOME_FIELDS,
     _STATES_SQL,
     _TRANSIENT_STATES_SQL,
-    ARBITRATION_FUNCTION,
+    DECIDE_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     OUTCOME_OTHER_HOLDER,
@@ -273,11 +275,54 @@ INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, read_genera
 
 
 _COMMIT_FUNCTIONS_DDL = """\
--- The arbitration function: one SECURITY DEFINER plpgsql function owns all
--- three legs and is called as one SELECT. It runs inside the calling
--- statement's transaction; on an autocommit connection the whole decision is
--- one transaction.
+-- The commit decision: one SECURITY DEFINER plpgsql function owns all three
+-- legs. It runs inside the calling statement's transaction; on an autocommit
+-- connection the whole decision is one transaction. No role but the owner
+-- may call it, so every commit reaches it through commit_cas below.
 {arbitration_fn}
+
+-- The public commit, called as one SELECT: the decision's answer, unchanged,
+-- and when the decision refused, one more count of that refusal under the
+-- artifact, the committer and the reason, in the same transaction, so a
+-- refusal and its count land together or not at all. A win and corruption
+-- are not counted.
+CREATE FUNCTION {sch}.{arbitration_fn_name}(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_commit_token text,
+    p_size_tokens bigint DEFAULT NULL,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    SELECT d.outcome, d.current_version, d.captured_generation, d.owner_gen, d.invalidated,
+           d.artifact_name, d.artifact_size_tokens
+        INTO outcome, current_version, captured_generation, owner_gen, invalidated,
+             artifact_name, artifact_size_tokens
+        FROM {sch}.{decide_fn}(
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+        ) d;
+    IF outcome IN ('{version_mismatch}', '{other_holder}', '{stale_read_generation}') THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
+    END IF;
+END;
+$ccs$;
 
 -- Commit one artifact only while a recorded basis still holds. The target's
 -- and every basis member's anchor are locked FOR UPDATE in one statement, in
@@ -287,7 +332,8 @@ _COMMIT_FUNCTIONS_DDL = """\
 -- The basis is then compared in one read: an id whose anchor is gone has
 -- vanished, whatever row remains, so the reserved sentinel key reads as
 -- vanished. Any moved or vanished id is returned with its current version, or
--- NULL, and nothing is written; otherwise the call is exactly commit_cas.
+-- NULL, and nothing is written or counted; otherwise the call is exactly
+-- commit_cas, which counts a refusal.
 CREATE FUNCTION {sch}.commit_cas_if_basis(
     p_tenant_id text,
     p_artifact_id text,
@@ -351,10 +397,12 @@ $ccs$;
 -- taken first, in one order every batch shares, so two batches over the same
 -- artifacts never deadlock; a missing member is a loud error before anything
 -- is decided. Each member is then decided from its own read, in the same order
--- of legs as commit_cas: corruption on any member ends the call at once, and
--- any refused member refuses the batch, returning every refused member with
--- its pair and writing nothing. Otherwise every member takes a won commit's
--- writes. No member write adds a writer, so the call opens no subtransaction.
+-- of legs as commit_cas: corruption on any member ends the call at once,
+-- counting nothing, and any refused member refuses the batch, returning every
+-- refused member with its pair and writing nothing but one more count of each
+-- member's refusal, as commit_cas counts one. Otherwise every member takes a
+-- won commit's writes. No member write adds a writer, so the call opens no
+-- subtransaction.
 CREATE FUNCTION {sch}.commit_all(
     p_tenant_id text,
     p_agent text,
@@ -385,6 +433,8 @@ DECLARE
     v_versions bigint[];
     v_version bigint;
     v_refused boolean := false;
+    v_refused_ids text[] := '{{}}';
+    v_refused_reasons text[] := '{{}}';
 BEGIN
     -- A comparison with NULL is never true, so a member without an expected
     -- version would pass both version checks; refuse the batch first.
@@ -436,11 +486,19 @@ BEGIN
         END IF;
         IF outcome IS NOT NULL THEN
             v_refused := true;
+            v_refused_ids := v_refused_ids || member;
+            v_refused_reasons := v_refused_reasons || outcome;
             RETURN NEXT;
         END IF;
         v_versions[v_i] := current_version;
     END LOOP;
+    -- Count the refused members only here, once no later member can still
+    -- turn the batch into corruption, which counts nothing.
     IF v_refused THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            SELECT p_tenant_id, r.refused_id, p_agent, r.refused_reason, 1
+            FROM unnest(v_refused_ids, v_refused_reasons) AS r(refused_id, refused_reason)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
         RETURN;
     END IF;
 
@@ -714,8 +772,8 @@ def _win_writes(artifact: str, values: str, indent: int) -> str:
 
 
 def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
-    """One template for the real arbitration function and any variant of it
-    that a test builds by replacing the grant leg."""
+    """One template for the real commit decision and any variant of it that a
+    test builds by replacing the grant leg."""
     _validate_identifier(fn_name)
     return _ARBITRATION_FN_DDL.format(
         sch=sch,
@@ -754,11 +812,12 @@ def render_commit_tables(sch: str) -> str:
 
 
 def render_commit_functions(sch: str) -> str:
-    """The commits, the persist and the grant transition."""
+    """The commit decision, the commits that call it and count its refusals,
+    the persist and the grant transition."""
     return _format_functions(
         _COMMIT_FUNCTIONS_DDL,
         sch,
-        arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
+        arbitration_fn=_arbitration_fn_ddl(sch, DECIDE_FUNCTION, _GRANT_LEG_SQL),
         transition_trap=_one_writer_trap(_transition_deny(), 8),
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),

@@ -299,11 +299,26 @@ CREATE TABLE ccs_spike.foreign_write_uncoverable (
     PRIMARY KEY (tenant_id, run_id),
     CHECK (tenant_id <> '__ccs_store__')
 );
--- The arbitration function: one SECURITY DEFINER plpgsql function owns all
--- three legs and is called as one SELECT. It runs inside the calling
--- statement's transaction; on an autocommit connection the whole decision is
--- one transaction.
-CREATE FUNCTION ccs_spike.commit_cas(
+
+-- How many times each agent's commit of each artifact was refused, for each
+-- refusal reason, counted by commit_cas and commit_all in the transaction
+-- that refused. No foreign key: a removal leaves an artifact's counts, and
+-- nothing else deletes them. The calling role may read the table: it holds no
+-- secret, and every read names its tenant. Nothing in the script prunes it.
+CREATE TABLE ccs_spike.conflict_counters (
+    tenant_id   text NOT NULL,
+    artifact_id text NOT NULL,
+    agent       text NOT NULL,
+    reason      text NOT NULL,
+    count       bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, artifact_id, agent, reason),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+-- The commit decision: one SECURITY DEFINER plpgsql function owns all three
+-- legs. It runs inside the calling statement's transaction; on an autocommit
+-- connection the whole decision is one transaction. No role but the owner
+-- may call it, so every commit reaches it through commit_cas below.
+CREATE FUNCTION ccs_spike.decide_commit_cas(
     p_tenant_id text,
     p_artifact_id text,
     p_agent text,
@@ -425,6 +440,49 @@ BEGIN
 END;
 $ccs$;
 
+-- The public commit, called as one SELECT: the decision's answer, unchanged,
+-- and when the decision refused, one more count of that refusal under the
+-- artifact, the committer and the reason, in the same transaction, so a
+-- refusal and its count land together or not at all. A win and corruption
+-- are not counted.
+CREATE FUNCTION ccs_spike.commit_cas(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_commit_token text,
+    p_size_tokens bigint DEFAULT NULL,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    SELECT d.outcome, d.current_version, d.captured_generation, d.owner_gen, d.invalidated,
+           d.artifact_name, d.artifact_size_tokens
+        INTO outcome, current_version, captured_generation, owner_gen, invalidated,
+             artifact_name, artifact_size_tokens
+        FROM ccs_spike.decide_commit_cas(
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+        ) d;
+    IF outcome IN ('version_mismatch', 'other_holder', 'stale_read_generation') THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
+    END IF;
+END;
+$ccs$;
+
 -- Commit one artifact only while a recorded basis still holds. The target's
 -- and every basis member's anchor are locked FOR UPDATE in one statement, in
 -- the order of the stored ids, so no writer of any of them can land until
@@ -433,7 +491,8 @@ $ccs$;
 -- The basis is then compared in one read: an id whose anchor is gone has
 -- vanished, whatever row remains, so the reserved sentinel key reads as
 -- vanished. Any moved or vanished id is returned with its current version, or
--- NULL, and nothing is written; otherwise the call is exactly commit_cas.
+-- NULL, and nothing is written or counted; otherwise the call is exactly
+-- commit_cas, which counts a refusal.
 CREATE FUNCTION ccs_spike.commit_cas_if_basis(
     p_tenant_id text,
     p_artifact_id text,
@@ -497,10 +556,12 @@ $ccs$;
 -- taken first, in one order every batch shares, so two batches over the same
 -- artifacts never deadlock; a missing member is a loud error before anything
 -- is decided. Each member is then decided from its own read, in the same order
--- of legs as commit_cas: corruption on any member ends the call at once, and
--- any refused member refuses the batch, returning every refused member with
--- its pair and writing nothing. Otherwise every member takes a won commit's
--- writes. No member write adds a writer, so the call opens no subtransaction.
+-- of legs as commit_cas: corruption on any member ends the call at once,
+-- counting nothing, and any refused member refuses the batch, returning every
+-- refused member with its pair and writing nothing but one more count of each
+-- member's refusal, as commit_cas counts one. Otherwise every member takes a
+-- won commit's writes. No member write adds a writer, so the call opens no
+-- subtransaction.
 CREATE FUNCTION ccs_spike.commit_all(
     p_tenant_id text,
     p_agent text,
@@ -531,6 +592,8 @@ DECLARE
     v_versions bigint[];
     v_version bigint;
     v_refused boolean := false;
+    v_refused_ids text[] := '{}';
+    v_refused_reasons text[] := '{}';
 BEGIN
     -- A comparison with NULL is never true, so a member without an expected
     -- version would pass both version checks; refuse the batch first.
@@ -582,11 +645,19 @@ BEGIN
         END IF;
         IF outcome IS NOT NULL THEN
             v_refused := true;
+            v_refused_ids := v_refused_ids || member;
+            v_refused_reasons := v_refused_reasons || outcome;
             RETURN NEXT;
         END IF;
         v_versions[v_i] := current_version;
     END LOOP;
+    -- Count the refused members only here, once no later member can still
+    -- turn the batch into corruption, which counts nothing.
     IF v_refused THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            SELECT p_tenant_id, r.refused_id, p_agent, r.refused_reason, 1
+            FROM unnest(v_refused_ids, v_refused_reasons) AS r(refused_id, refused_reason)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
         RETURN;
     END IF;
 
@@ -1937,6 +2008,7 @@ AS $ccs$ SELECT 1 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
+REVOKE ALL ON FUNCTION ccs_spike.decide_commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) FROM PUBLIC;
@@ -2029,5 +2101,5 @@ GRANT EXECUTE ON FUNCTION ccs_spike.record_detection_uncoverable(text, text, tex
 GRANT EXECUTE ON FUNCTION ccs_spike.record_foreign_write(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_detection_edges(text, text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
-GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable, ccs_spike.conflict_counters TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

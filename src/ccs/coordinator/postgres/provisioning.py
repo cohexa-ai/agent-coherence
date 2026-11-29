@@ -16,8 +16,8 @@ and ``get_caller_principal``, ``record_heartbeat``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
 ``pop_pending_notices`` and ``evict_stale_notices``, and
 ``record_detection_tick``, ``record_detection_uncoverable``,
-``record_foreign_write`` and ``clear_detection_edges``), and their
-privileges.
+``record_foreign_write`` and ``clear_detection_edges``), the commit decision
+``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -48,12 +48,13 @@ other behavior under those levels is unmeasured.
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
-the functions, SELECT on the artifact, agent-state, commit-token, checkpoint,
-transfer-record, heartbeat, notice and foreign-write detection tables and
-USAGE on the schema, nothing more: no write privilege on any table, so every
-change goes through a function, and no CREATE in the schema, which would let
-it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
-only authorization for a change. Sessions are keyed by the SHA-256 of their
+every function but the commit decision, SELECT on the artifact, agent-state,
+commit-token, checkpoint, transfer-record, heartbeat, notice, foreign-write
+detection and conflict-counter tables and USAGE on the schema, nothing more:
+no write privilege on any table, so every change goes through a function, and
+no CREATE in the schema, which would let it shadow a table inside the
+functions' pinned ``search_path``. EXECUTE is the only authorization for a
+change. Sessions are keyed by the SHA-256 of their
 token, computed by the binding, so no token reaches the store and a key that
 is not such a digest is refused. The session tables are not readable: a
 session's pins and owner come back only from ``session_cut`` and
@@ -95,12 +96,24 @@ and leaves the grants as they were; any other error is raised. It returns
 that no longer holds the artifact, and never demotes a holder, so a caller
 must read its result.
 
-Commits. ``commit_cas`` decides from one read taken under the anchor and
-returns that read's generation pair with every outcome. A win moves the
-version, invalidates every other agent holding a copy and leaves the
-committer SHARED, so it never adds a writer and never meets the index. It
-refuses a missing expected version with an error rather than skipping the
-version check.
+Commits. ``commit_cas`` returns the answer of ``decide_commit_cas``, which
+decides from one read taken under the anchor and returns that read's
+generation pair with every outcome. A win moves the version, invalidates
+every other agent holding a copy and leaves the committer SHARED, so it never
+adds a writer and never meets the index. It refuses a missing expected
+version with an error rather than skipping the version check. Only the
+schema's owner may call ``decide_commit_cas``: every commit, a basis commit
+included, reaches it through ``commit_cas``.
+
+Conflict counts. ``conflict_counters`` keeps, per tenant, artifact, agent and
+reason, how many times a commit was refused. ``commit_cas`` adds one for
+each ``version_mismatch``, ``other_holder`` and ``stale_read_generation`` it
+returns, in the transaction that refused, so a basis commit's refusal is
+counted there too; a moved basis returns before ``commit_cas`` and counts
+nothing. ``commit_all`` adds one for each member it refused, once no later
+member turned the batch into corruption. A win, corruption and a grant
+transition's refusal count nothing. No foreign key: a removal leaves the
+counts, and nothing in the script prunes them.
 
 Commit tokens. Every write that lands records its commit token and the
 version it wrote in ``commit_tokens``, in the same call: a won commit, each
@@ -205,10 +218,10 @@ shared by every coordinator on the tenant.
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, liveness and agent
-records, notices, foreign-write detection) over the shared names in
-``_vocab``, and
-joined here in a fixed order; :func:`_signatures` lists every function once,
-in the order REVOKE and GRANT name them.
+records, notices, foreign-write detection, conflict counts) over the shared
+names in ``_vocab``, and joined here in a fixed order; :func:`_signatures`
+lists every function once, in the order REVOKE and GRANT name them, and GRANT
+leaves out the owner's own.
 
 What this does not do. Nothing in the library applies the script. The
 internal binding in :mod:`ccs.coordinator.postgres.registry` calls the
@@ -231,6 +244,7 @@ from ccs.coordinator.postgres._ddl_commits import (
     render_core_tables,
     render_transient_functions,
 )
+from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
@@ -275,6 +289,7 @@ from ccs.coordinator.postgres._vocab import (
     _TRANSFER_STATUS_ARG_TYPES,
     _TRANSITION_ARG_TYPES,
     ARBITRATION_FUNCTION,
+    DECIDE_FUNCTION,
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
@@ -307,6 +322,7 @@ from ccs.coordinator.postgres._vocab import _validate_identifier as _validate_id
 
 __all__ = [
     "ARBITRATION_FUNCTION",
+    "DECIDE_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
     "DUPLICATE_CHECKPOINT_SQLSTATE",
@@ -345,6 +361,7 @@ _READABLE_TABLES = (
     "foreign_write_counters",
     "foreign_write_observations",
     "foreign_write_uncoverable",
+    "conflict_counters",
 )
 
 _VERSION_DDL = """\
@@ -394,6 +411,7 @@ _HEADER = """\
 def _signatures(sch: str) -> list[str]:
     """Every function the script creates, as REVOKE and GRANT name it."""
     return [
+        f"{sch}.{DECIDE_FUNCTION}({_ARBITRATION_ARG_TYPES})",
         f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
         f"{sch}.commit_cas_if_basis({_BASIS_ARG_TYPES})",
         f"{sch}.commit_all({_COMMIT_ALL_ARG_TYPES})",
@@ -437,6 +455,13 @@ def _signatures(sch: str) -> list[str]:
     ]
 
 
+def _owner_only(sch: str) -> frozenset[str]:
+    """The functions no role but the owner may call: the commit decision,
+    which every commit reaches through ``commit_cas``, so none skips the
+    count of a refusal."""
+    return frozenset({f"{sch}.{DECIDE_FUNCTION}({_ARBITRATION_ARG_TYPES})"})
+
+
 def _render_tables(sch: str) -> str:
     """Every family's tables, in the order the script creates them."""
     slices = (
@@ -450,6 +475,7 @@ def _render_tables(sch: str) -> str:
         render_agent_tables(sch),
         render_notice_tables(sch),
         render_detection_tables(sch),
+        render_counter_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -475,10 +501,12 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
 
 
 def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
-    """EXECUTE on every function, SELECT on the readable tables, then USAGE."""
+    """EXECUTE on every function but the owner's own, SELECT on the readable
+    tables, then USAGE."""
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
-    executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
+    granted = [sig for sig in signatures if sig not in _owner_only(sch)]
+    executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in granted)
     return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
 
 

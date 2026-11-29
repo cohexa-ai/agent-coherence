@@ -94,6 +94,11 @@ ARBITRATION_FUNCTION = "commit_cas"
 GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
 
+# The function that decides a commit, rendered from the arbitration template.
+# No role but the schema's owner may call it: every commit reaches it through
+# ARBITRATION_FUNCTION, which counts its refusals, so none can skip the count.
+DECIDE_FUNCTION = "decide_commit_cas"
+
 # What schema_version() returns. Raise it whenever a change to the rendered
 # script would break a binding written against the previous one.
 SCHEMA_VERSION = 1
@@ -198,7 +203,10 @@ def _indented(sql: str, indent: int) -> str:
 # private SQLSTATEs, triggers and fixed state lists.
 _FUNCTION_FIELDS = {
     "transition_fn": GRANT_TRANSITION_FUNCTION,
+    # A basis commit delegates through the public commit, never straight to
+    # the decision, so its refusals are counted as commit_cas's are.
     "arbitration_fn_name": ARBITRATION_FUNCTION,
+    "decide_fn": DECIDE_FUNCTION,
     "corruption": OUTCOME_CORRUPTION,
     "basis_moved": OUTCOME_BASIS_MOVED,
     "version_mismatch": OUTCOME_VERSION_MISMATCH,

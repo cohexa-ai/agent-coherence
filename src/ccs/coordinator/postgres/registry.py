@@ -24,8 +24,9 @@ is not a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
-guard and the core reads (``_connection``), the commits and transitions
-(``_arbitration``), registration, removal and an artifact's body reads
+guard and the core reads (``_connection``), the conflict counts and callbacks
+(``_counters``), the commits and transitions (``_arbitration``, built on the
+counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), preemption notices (``_notices``), and foreign-write
@@ -199,6 +200,23 @@ coordinator on the tenant, so a coordinator whose own detector never ran
 reads another's runs as coverage, and an empty answer means no coordinator
 there ran one.
 
+Conflict counts. Every refused commit is counted per tenant, artifact, agent
+and reason, as both shipped registries count it, by the store function that
+refused it and in the same transaction: each ``version_mismatch``,
+``other_holder`` and ``stale_read_generation`` of ``commit_cas``, a basis
+commit's refusal through it, and each refused member of a refused
+``commit_all``. A moved basis, corruption, a win and a refused grant count
+nothing, and nor does a batch that a later member turned into corruption.
+``conflict_outcome_totals`` reads the tenant's counts, so every handle on the
+tenant reads the same totals, after a close and a reopen too, and a handle
+for another tenant reads none of them; a removal leaves an artifact's counts.
+``conflict_callbacks`` are this process's own: they fire, after the call
+returns, for each refusal whose answer reached this process, a callback's
+``Exception`` is logged and changes no answer, and a ``BaseException``
+propagates with the count already in the store. Neither is a member of the
+registry protocols. Declared divergence: a refusal whose answer is lost after
+it landed raises ``CasIndeterminate``, so it is counted and fires no callback.
+
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
 enumeration names a session this registry captured by its token and any other
@@ -222,7 +240,9 @@ registry stores them, and states are stored by name.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres._agents import _AgentMixin
@@ -292,6 +312,9 @@ class PostgresArtifactRegistry(
         self._pg: Any = psycopg
         self._config = config
         self._lock = threading.RLock()
+        # This process's observers of refused commits, as the shipped
+        # registries keep them: a plain list, never a property.
+        self.conflict_callbacks: list[Callable[[UUID, UUID, str], None]] = []
         self._incarnation = None
         self._conn: Any = None
         # Reap handle to token, for the sessions this registry captured, so

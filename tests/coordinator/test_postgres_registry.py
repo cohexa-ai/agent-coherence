@@ -2152,7 +2152,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
         "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters",
-        "foreign_write_observations", "foreign_write_uncoverable",
+        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2194,6 +2194,10 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
         )
         cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_observations VALUES (%s, 'run', 1.5, 2.5, 2, 4)", (_OTHER_TENANT,))
         cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_uncoverable VALUES (%s, 'run', 'other', 1.5)", (_OTHER_TENANT,))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.conflict_counters VALUES (%s, %s, %s, 'version_mismatch', 4)",
+            (_OTHER_TENANT, x.hex, agent.hex),
+        )
         before = _tenant_rows(cur, _OTHER_TENANT)
     reg = store.registry()
     # This handle's run id is the other tenant's: its runs and notes are still
@@ -2209,6 +2213,7 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.set_artifact_and_content(x, _artifact(x, 2), "body", fence_agent_id=agent)
     reg.clear_agent_transient(x, agent)
     _commit(reg, x, agent, 2)
+    assert _commit(reg, x, agent, 2).reason == "version_mismatch"
     reg.commit_all(agent, {x: _entry(3), y: _entry(1)})
     _basis_commit(reg, {y: 2}, x, agent, 4)
     reg.capture_version_vector([x, y], "s1", owner=agent, created_at_tick=1)
@@ -3770,3 +3775,295 @@ def test_a_null_detection_argument_is_refused_before_any_write(store, arm: str) 
         reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- conflict counters --------------------------------------------------------------
+
+
+def _recorded(reg: PostgresArtifactRegistry) -> list[tuple[UUID, UUID, str]]:
+    """Every conflict callback ``reg`` fires from now on, in order."""
+    fired: list[tuple[UUID, UUID, str]] = []
+    reg.conflict_callbacks.append(lambda *event: fired.append(event))
+    return fired
+
+
+def _raising(error: BaseException) -> Callable[[UUID, UUID, str], None]:
+    def callback(artifact_id: UUID, agent_id: UUID, reason: str) -> None:
+        raise error
+
+    return callback
+
+
+@pytest.mark.real_substrate
+def test_each_commit_cas_refusal_moves_only_its_own_cell_by_one(store) -> None:
+    """A version behind, another agent's write grant and a superseded claim
+    each count once under their own artifact, committer and reason, leave
+    every other cell as it was, and fire the callbacks once each."""
+    behind, held, fenced, committer, holder = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, behind, version=2)
+        _seed(cur, held)
+        _seed_state(cur, held, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        _seed(cur, fenced, owner_generation=1)
+        _seed_state(cur, fenced, committer, {"state": "INVALID", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+    expected: dict[tuple[UUID, UUID, str], int] = {}
+    for artifact, reason in ((behind, "version_mismatch"), (held, "other_holder"), (fenced, "stale_read_generation")):
+        assert _commit(reg, artifact, committer, 1).reason == reason
+        expected[(artifact, committer, reason)] = 1
+        assert reg.conflict_outcome_totals() == expected
+    assert fired == list(expected)
+
+
+@pytest.mark.real_substrate
+def test_a_refused_basis_commit_counts_and_a_moved_basis_counts_nothing(store) -> None:
+    """A basis commit whose basis held is decided by ``commit_cas``, so its
+    refusal counts and fires as ``commit_cas``'s does; one whose basis moved
+    answers before ``commit_cas`` is reached and counts nothing, though the
+    target is held by another agent."""
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    target, member, holder, committer = uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+        _seed(cur, member, version=3)
+        _seed_state(cur, target, holder, {"state": "MODIFIED", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    assert _basis_commit(reg, {member: 2}, target, committer, 1) == BasisMoved(moved={member: 3})
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+    assert _basis_commit(reg, {member: 3}, target, committer, 1).reason == "other_holder"
+    assert reg.conflict_outcome_totals() == {(target, committer, "other_holder"): 1}
+    assert fired == [(target, committer, "other_holder")]
+
+
+@pytest.mark.real_substrate
+def test_commit_all_counts_each_refused_member_once_when_the_batch_refuses(store) -> None:
+    """A batch refused for two members counts each once under its own reason
+    and fires for each, and the member that would have won counts nothing."""
+    from ccs.core.types import MultiCommitConflict  # noqa: PLC0415
+
+    x, y, z = _sorted_ids(3)
+    agent, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x, version=2)
+        _seed(cur, y)
+        _seed(cur, z)
+        _seed_state(cur, z, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    result = reg.commit_all(agent, {x: _entry(1), y: _entry(1), z: _entry(1)})
+
+    assert isinstance(result, MultiCommitConflict)
+    expected = {(x, agent, "version_mismatch"): 1, (z, agent, "other_holder"): 1}
+    assert reg.conflict_outcome_totals() == expected
+    assert sorted(fired) == sorted(expected)
+
+
+@pytest.mark.real_substrate
+def test_a_refused_member_then_a_corrupt_one_answers_corruption_and_counts_nothing(store) -> None:
+    """A batch whose first member in binary order is refused for another
+    agent's write grant and whose second is corrupt answers corruption, and
+    no count moves: a refused member is counted only when the batch refuses."""
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    x, y = _sorted_ids(2)
+    agent, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed_state(cur, x, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        _seed(cur, y)
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    assert reg.commit_all(agent, {x: _entry(1), y: _entry(9)}) == CasCorruption(1)
+
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+
+@pytest.mark.real_substrate
+def test_a_win_a_corruption_and_a_refused_grant_count_nothing_and_fire_nothing(store) -> None:
+    """Only a commit's refusal counts: a won commit, a corrupt one and a
+    grant the one-writer index refuses leave the counters empty."""
+    from ccs.core.exceptions import OtherHolder  # noqa: PLC0415
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    artifact, agent, holder = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    won, _ = _commit(reg, artifact, agent, 1)
+    assert won.version == 2
+    assert _commit(reg, artifact, agent, 9) == CasCorruption(2)
+    reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    with pytest.raises(OtherHolder):
+        reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=2)
+
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+
+@pytest.mark.real_substrate
+def test_every_handle_on_the_tenant_reads_the_same_totals_and_they_survive_close_and_reopen(store) -> None:
+    """Counts are the store's, not a handle's: two handles each counting a
+    refusal both read the sum, and so do the same handle after a close and a
+    handle opened afterwards."""
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=2)
+    first, second = store.registry(), store.registry()
+    _commit(first, artifact, agent, 1)
+    _commit(second, artifact, agent, 1)
+
+    expected = {(artifact, agent, "version_mismatch"): 2}
+    assert first.conflict_outcome_totals() == expected
+    assert second.conflict_outcome_totals() == expected
+    first.close()
+    second.close()
+    assert first.conflict_outcome_totals() == expected
+    assert store.registry().conflict_outcome_totals() == expected
+
+
+@pytest.mark.real_substrate
+def test_a_refusal_under_one_tenant_is_invisible_to_another_tenants_handle(store) -> None:
+    """The same artifact and agent refused in two tenants count apart, and
+    neither tenant's handle reads the other's counts."""
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=2)
+        _seed(cur, artifact, tenant=_OTHER_TENANT, version=2)
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+
+    _commit(mine, artifact, agent, 1)
+    assert theirs.conflict_outcome_totals() == {}
+    _commit(theirs, artifact, agent, 1)
+    _commit(theirs, artifact, agent, 1)
+
+    assert mine.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 1}
+    assert theirs.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 2}
+
+
+@pytest.mark.real_substrate
+def test_conflict_counts_survive_the_removal_of_their_artifact(store) -> None:
+    reg, artifact, agent = store.registry(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "counted.md", version=2), "")
+    _commit(reg, artifact, agent, 1)
+
+    reg.remove_artifact(artifact)
+
+    assert not reg.has_artifact(artifact)
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 1}
+
+
+def _held_for_counting(store: _Store) -> tuple[UUID, UUID]:
+    """An artifact another agent holds for writing, so any commit of it by a
+    fresh committer, alone, under a basis or in a batch, is refused, and that
+    committer."""
+    artifact, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+    return artifact, uuid4()
+
+
+_REFUSED_COMMITS: dict[str, Callable[[PostgresArtifactRegistry, UUID, UUID], object]] = {
+    "commit_cas": lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
+    "commit_cas_if_basis": lambda reg, artifact, agent: _basis_commit(reg, {}, artifact, agent, 1),
+    "commit_all": lambda reg, artifact, agent: reg.commit_all(agent, {artifact: _entry(1)}),
+}
+
+
+@pytest.mark.real_substrate
+def test_a_callback_raising_an_exception_is_logged_and_changes_no_refusal(store, caplog) -> None:
+    """A callback that raises an ``Exception`` is logged and passed over:
+    each refusing member still returns its refusal, every later callback
+    still fires, and every count lands."""
+    from ccs.core.types import ConflictDetail, MultiCommitConflict  # noqa: PLC0415
+
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    reg.conflict_callbacks.append(_raising(RuntimeError("observer crashed")))
+    fired = _recorded(reg)
+
+    results = [refuse(reg, artifact, agent) for refuse in _REFUSED_COMMITS.values()]
+
+    assert [type(result) for result in results] == [ConflictDetail, ConflictDetail, MultiCommitConflict]
+    assert fired == [(artifact, agent, "other_holder")] * 3
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 3}
+    raised = [record for record in caplog.records if record.exc_info and "observer crashed" in str(record.exc_info[1])]
+    assert len(raised) == 3
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("member", sorted(_REFUSED_COMMITS))
+def test_a_base_exception_from_a_callback_propagates_with_the_count_already_durable(store, member: str) -> None:
+    """The refusal and its count commit before any callback fires, so a
+    callback's ``BaseException`` propagates with the count already in the
+    store, and the handle keeps working."""
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    reg.conflict_callbacks.append(_raising(SystemExit("observer")))
+
+    with pytest.raises(SystemExit):
+        _REFUSED_COMMITS[member](reg, artifact, agent)
+
+    reg.conflict_callbacks.clear()
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+    assert store.registry().conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+
+
+@dataclass
+class _AnswerLost:
+    """Stands in for a binding's connection for one statement: the statement
+    runs, and commits, on the real connection, whose answer is then lost with
+    the link, as when the network drops after the server committed."""
+
+    real: object
+    error: type[Exception]
+    closed: bool = False
+    description = True
+
+    def cursor(self) -> _AnswerLost:
+        return self
+
+    def __enter__(self) -> _AnswerLost:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple) -> None:
+        with self.real.cursor() as cur:
+            cur.execute(sql, params)
+        self.real.close()
+        self.closed = True
+
+    def fetchall(self) -> list:
+        raise self.error("the server closed the connection before its answer arrived")
+
+
+@pytest.mark.real_substrate
+def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) -> None:
+    """Declared divergence: the refusal and its count landed in the store,
+    but the answer never arrived, so the call raises ``CasIndeterminate`` and
+    no callback fires for a refusal this process never saw."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    fired = _recorded(reg)
+    reg._conn = _AnswerLost(reg._conn, psycopg.OperationalError)  # noqa: SLF001 - the fault lands after the call
+
+    with pytest.raises(CasIndeterminate):
+        _commit(reg, artifact, agent, 1)
+
+    assert fired == []
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
