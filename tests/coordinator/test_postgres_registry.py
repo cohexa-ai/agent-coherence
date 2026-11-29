@@ -15,6 +15,7 @@ races two processes opens its registries inside each child.
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import os
 import re
@@ -248,13 +249,14 @@ def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     assert "unexpectedly" not in str(raised.value)
 
 
-@pytest.mark.parametrize("token", [None, 7, "bearer\x00secret"])
+@pytest.mark.parametrize("token", [None, 7, "bearer\x00secret", "bearer\ud800secret"])
 def test_session_members_refuse_an_unusable_token_before_sending(token: object) -> None:
     reg = _unbound()
     calls = (
         lambda: reg.capture_version_vector([], token),
         lambda: reg.get_session_cut(token),
         lambda: reg.get_session_meta(token),
+        lambda: reg.release_session(token),
     )
     for call in calls:
         with pytest.raises(ValueError, match="unusable session token") as raised:
@@ -276,7 +278,17 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
             continue
         assert re.search(r"\btenant_id = %s", sql), name
     for name, sql in calls.items():
-        assert re.search(r"FROM \{sch\}\.\w+\(%s,", sql) or re.search(r"SELECT \{sch\}\.\w+\(%s,", sql), name
+        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), name
+
+
+def test_session_keys_and_reap_handles_are_digests_of_the_token() -> None:
+    """The store is keyed by the token's SHA-256 and lists only the SHA-256
+    of that key, so neither value it holds is the bearer token."""
+    key = hashlib.sha256(b"bearer-token").hexdigest()
+    assert pg_registry._session_key("bearer-token") == key
+    assert pg_registry._reap_handle(key) == hashlib.sha256(bytes.fromhex(key)).hexdigest()
+    handle = pg_registry.SessionHandle(pg_registry._reap_handle(key))
+    assert isinstance(handle, str) and handle == pg_registry._reap_handle(key)
 
 
 _DIRECT_WRITE = re.compile(r"\b(?:INSERT\s+INTO|DELETE\s+FROM|TRUNCATE|MERGE\s+INTO|COPY\s+\S+\s+FROM|UPDATE\s+\S+\s+SET)\b")
@@ -1685,15 +1697,25 @@ def test_basis_rows_finds_rows_by_registration_or_name_each_once(store) -> None:
         reg.basis_rows(["not-a-uuid"], [])
 
 
+def _key(token: str) -> str:
+    """What the store keys a session by: the token's SHA-256, never the token."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _handle(token: str) -> str:
+    """What the store lists a session by: the SHA-256 of its key."""
+    return hashlib.sha256(bytes.fromhex(_key(token))).hexdigest()
+
+
 def _session_rows(cur, tenant: str = _TENANT) -> tuple:
     """Every pin and owner row one tenant holds, in a stable order."""
     cur.execute(
-        f"SELECT session_token, artifact_id, version FROM {_SCHEMA}.session_pins WHERE tenant_id = %s ORDER BY 1, 2",
+        f"SELECT session_key, artifact_id, version FROM {_SCHEMA}.session_pins WHERE tenant_id = %s ORDER BY 1, 2",
         (tenant,),
     )
     pins = tuple(cur.fetchall())
     cur.execute(
-        f"SELECT session_token, owner, created_at_tick FROM {_SCHEMA}.session_meta WHERE tenant_id = %s ORDER BY 1",
+        f"SELECT session_key, owner, created_at_tick FROM {_SCHEMA}.session_meta WHERE tenant_id = %s ORDER BY 1",
         (tenant,),
     )
     return pins, tuple(cur.fetchall())
@@ -1715,8 +1737,8 @@ def test_a_capture_pins_the_cut_and_binds_the_owner(store) -> None:
     assert (other.get_session_cut("s1"), other.get_session_meta("s1")) == (None, None)
     with store.owner() as conn, conn.cursor() as cur:
         assert _session_rows(cur) == (
-            (("s1", x.hex, 1), ("s1", y.hex, 4), ("s1", z.hex, 7)),
-            (("s1", owner.hex, 5),),
+            ((_key("s1"), x.hex, 1), (_key("s1"), y.hex, 4), (_key("s1"), z.hex, 7)),
+            ((_key("s1"), owner.hex, 5),),
         )
 
 
@@ -1761,7 +1783,7 @@ def test_a_capture_takes_any_iterable_and_pins_each_artifact_once(store) -> None
     reg = store.registry()
     assert reg.capture_version_vector((value for value in (y, x, y, x)), "s1") == {x: 1, y: 2}
     with store.owner() as conn, conn.cursor() as cur:
-        assert _session_rows(cur) == ((("s1", x.hex, 1), ("s1", y.hex, 2)), ())
+        assert _session_rows(cur) == (((_key("s1"), x.hex, 1), (_key("s1"), y.hex, 2)), ())
 
 
 @pytest.mark.real_substrate
@@ -1777,6 +1799,136 @@ def test_capturing_again_under_a_token_moves_its_pins_and_owner(store) -> None:
     assert reg.capture_version_vector([x, y], "s1", owner=second, created_at_tick=2) == {x: 2, y: 1}
     assert reg.get_session_cut("s1") == {x: 2, y: 1}
     assert reg.get_session_meta("s1") == (second, 2)
+
+
+def _two_sessions(store, owner: UUID) -> tuple[PostgresArtifactRegistry, UUID]:
+    """A registry that captured ``kept`` (pins and owner) and ``gone`` (pins,
+    owner, and a second artifact)."""
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    reg = store.registry()
+    reg.capture_version_vector([x], "kept", owner=owner, created_at_tick=3)
+    reg.capture_version_vector([x, y], "gone", owner=owner, created_at_tick=4)
+    return reg, x
+
+
+@pytest.mark.real_substrate
+def test_release_drops_only_the_released_session_and_is_idempotent(store) -> None:
+    owner = uuid4()
+    reg, x = _two_sessions(store, owner)
+    reg.release_session("gone")
+    assert (reg.get_session_cut("gone"), reg.get_session_meta("gone")) == (None, None)
+    assert (reg.get_session_cut("kept"), reg.get_session_meta("kept")) == ({x: 1}, (owner, 3))
+    reg.release_session("gone")
+    reg.release_session("never-captured")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == (((_key("kept"), x.hex, 1),), ((_key("kept"), owner.hex, 3),))
+
+
+@pytest.mark.real_substrate
+def test_a_release_that_meets_a_capture_in_flight_leaves_no_pin_unlisted(store) -> None:
+    """A peer captures under the token while the release runs. The release
+    waits for the capture and then drops what it wrote, so no pin outlives the
+    owner row the sweep lists sessions by."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    x, y = _sorted_ids(2)
+    owner = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    reg = store.registry()
+    reg.capture_version_vector([x], "s1", owner=owner, created_at_tick=1)
+    results: list = []
+    with psycopg.connect(store.dsn) as peer:
+        peer.execute(
+            f"SELECT * FROM {_SCHEMA}.capture_version_vector(%s, %s, %s, %s, %s)",
+            (_TENANT, _key("s1"), [y.hex], owner.hex, 2),
+        )
+        thread = _in_thread(results, lambda: reg.release_session("s1"))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        peer.commit()
+        thread.join(10)
+    assert results == [None]
+    assert (reg.session_count(), reg.all_session_meta()) == (0, {})
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((), ())
+
+
+@pytest.mark.real_substrate
+def test_release_removes_pins_captured_without_an_owner(store) -> None:
+    (x,) = _sorted_ids(1)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+    reg = store.registry()
+    reg.capture_version_vector([x], "pins-only")
+    assert (reg.get_session_cut("pins-only"), reg.session_count()) == ({x: 1}, 0)
+    reg.release_session("pins-only")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((), ())
+
+
+@pytest.mark.real_substrate
+def test_enumeration_names_this_registrys_sessions_by_token_and_others_by_handle(store) -> None:
+    """The sweep's enumeration keys a session this registry captured by its
+    token, and any other session by a handle that releases it but reads
+    nothing."""
+    owner = uuid4()
+    reg, _ = _two_sessions(store, owner)
+    assert reg.all_session_meta() == {"kept": (owner, 3), "gone": (owner, 4)}
+    peer = store.registry()
+    listed = peer.all_session_meta()
+    assert listed == {_handle("kept"): (owner, 3), _handle("gone"): (owner, 4)}
+    assert all(isinstance(name, pg_registry.SessionHandle) for name in listed)
+    handle = next(name for name in listed if name == _handle("gone"))
+    assert (peer.get_session_cut(handle), peer.get_session_meta(handle)) == (None, None)
+    peer.release_session(handle)
+    assert reg.all_session_meta() == {"kept": (owner, 3)}
+    assert reg.get_session_cut("gone") is None
+
+
+@pytest.mark.real_substrate
+def test_a_string_that_equals_a_handle_releases_nothing(store) -> None:
+    owner = uuid4()
+    reg, x = _two_sessions(store, owner)
+    reg.release_session(_handle("kept"))
+    assert reg.get_session_cut("kept") == {x: 1}
+    assert reg.session_count() == 2
+
+
+@pytest.mark.real_substrate
+def test_the_session_count_and_enumeration_stay_inside_the_tenant(store) -> None:
+    owner = uuid4()
+    reg, _ = _two_sessions(store, owner)
+    other = store.registry(_OTHER_TENANT)
+    other.capture_version_vector([], "elsewhere", owner=owner, created_at_tick=9)
+    assert (reg.session_count(), other.session_count()) == (2, 1)
+    assert other.all_session_meta() == {"elsewhere": (owner, 9)}
+    other.release_session(pg_registry.SessionHandle(_handle("kept")))
+    assert reg.session_count() == 2
+
+
+@pytest.mark.real_substrate
+def test_no_token_reaches_the_store(store) -> None:
+    """Every session row holds digests only, and a raw token sent as a key
+    is refused by the store itself."""
+    owner = uuid4()
+    _two_sessions(store, owner)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT session_key, reap_handle FROM {_SCHEMA}.session_pins UNION ALL "
+                    f"SELECT session_key, reap_handle FROM {_SCHEMA}.session_meta")
+        stored = {value for row in cur.fetchall() for value in row}
+        assert stored == {_key("kept"), _key("gone"), _handle("kept"), _handle("gone")}
+        import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+        for raw in ("raw-token", "abcd", _key("kept").upper()):
+            with pytest.raises(psycopg.errors.DatabaseError):
+                cur.execute(
+                    f"SELECT * FROM {_SCHEMA}.capture_version_vector(%s, %s, ARRAY[]::text[], 'w', 0)",
+                    (_TENANT, raw),
+                )
 
 
 @pytest.mark.real_substrate
@@ -1911,8 +2063,9 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
             _seed(cur, y, tenant=tenant)
             _seed_state(cur, x, agent, {"state": "SHARED", "read_generation": 0}, tenant=tenant)
         cur.execute(
-            f"INSERT INTO {_SCHEMA}.session_pins VALUES (%s, 's1', %s, 1), (%s, 's1', %s, 1)",
-            (_TENANT, x.hex, _OTHER_TENANT, x.hex),
+            f"INSERT INTO {_SCHEMA}.session_pins (tenant_id, session_key, artifact_id, version) "
+            "VALUES (%s, %s, %s, 1), (%s, %s, %s, 1)",
+            (_TENANT, _key("s1"), x.hex, _OTHER_TENANT, _key("s1"), x.hex),
         )
         cur.execute(f"INSERT INTO {_SCHEMA}.commit_tokens VALUES (%s, %s, 'k0', 1)", (_OTHER_TENANT, x.hex))
         before = _tenant_rows(cur, _OTHER_TENANT)
@@ -1925,6 +2078,7 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.commit_all(agent, {x: _entry(3), y: _entry(1)})
     _basis_commit(reg, {y: 2}, x, agent, 4)
     reg.capture_version_vector([x, y], "s1", owner=agent, created_at_tick=1)
+    reg.release_session("s1")
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5
@@ -1971,3 +2125,403 @@ def test_a_bind_blocked_by_a_locked_table_times_out_as_retryable(store) -> None:
     assert outcome[0].cause == "bind"
     # Well under the 3.5 s statement timeout: the 300 ms lock timeout decided it.
     assert elapsed < 2, elapsed
+
+
+# --- checkpoint manifests ---------------------------------------------------------
+
+
+def _manifest(checkpoint_id: str = "cp-1", created_at: float = 100.0, **header: object):
+    from ccs.coordinator.registry_protocol import CheckpointMember, CheckpointRecord  # noqa: PLC0415
+
+    record = CheckpointRecord(
+        checkpoint_id=checkpoint_id,
+        name="pre-refactor",
+        owner=header.pop("owner", uuid4()),
+        created_at=created_at,
+        created_at_tick=7,
+        window_min=10.0,
+        window_max=10.5,
+        **header,
+    )
+    members = [
+        CheckpointMember(member_path=path, artifact_id=None, native_token=None, fingerprint=None, captured_at=10.1)
+        for path in ("a.md", "b.md", "boom.md")
+    ]
+    return record, members
+
+
+def _checkpoint_rows(cur, tenant: str = _TENANT) -> tuple[int, int]:
+    counts = []
+    for table in ("workspace_checkpoints", "workspace_checkpoint_members"):
+        cur.execute(f"SELECT count(*) FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
+        counts.append(cur.fetchone()[0])
+    return tuple(counts)
+
+
+def test_create_checkpoint_refuses_an_ownerless_or_registered_header_before_sending() -> None:
+    reg = _unbound()
+    record, members = _manifest()
+    from dataclasses import replace  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="requires an owner"):
+        reg.create_checkpoint(replace(record, owner=None), members)
+    with pytest.raises(ValueError, match="already registered"):
+        reg.create_checkpoint(replace(record, registered_by=uuid4()), members)
+
+
+@pytest.mark.real_substrate
+def test_independent_member_is_one_transaction(store) -> None:
+    """create_checkpoint writes its header and every member in one
+    transaction: an abort at the third member insert leaves no row."""
+    with store.owner() as conn:
+        conn.execute(
+            f"CREATE FUNCTION {_SCHEMA}.ccs_test_abort() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN IF NEW.member_path = 'boom.md' THEN RAISE EXCEPTION 'forced abort'; END IF; RETURN NEW; END $$"
+        )
+        conn.execute(
+            f"CREATE TRIGGER ccs_test_abort BEFORE INSERT ON {_SCHEMA}.workspace_checkpoint_members "
+            f"FOR EACH ROW EXECUTE FUNCTION {_SCHEMA}.ccs_test_abort()"
+        )
+    reg = store.registry()
+    with pytest.raises(pg_registry.PostgresBindingError):
+        reg.create_checkpoint(*_manifest())
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _checkpoint_rows(cur) == (0, 0)
+    assert reg.get_checkpoint("cp-1") is None
+
+
+@pytest.mark.real_substrate
+def test_a_duplicate_checkpoint_or_member_path_is_refused_whole(store) -> None:
+    reg = store.registry()
+    record, members = _manifest()
+    reg.create_checkpoint(record, members)
+    with pytest.raises(ValueError, match="duplicate"):
+        reg.create_checkpoint(record, members)
+    with pytest.raises(ValueError, match="duplicate"):
+        reg.create_checkpoint(_manifest("cp-2")[0], [*members, members[0]])
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _checkpoint_rows(cur) == (1, 3)
+
+
+@pytest.mark.real_substrate
+def test_a_registration_claim_waits_for_a_rival_and_answers_its_holder(store) -> None:
+    """Two controllers claim at once: the one whose claim commits first wins,
+    and the other, which waited on it, is told who holds the checkpoint."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    reg = store.registry()
+    reg.create_checkpoint(*_manifest())
+    first, second = uuid4(), uuid4()
+    results: list = []
+    with psycopg.connect(store.dsn) as rival:
+        rival.execute(
+            f"UPDATE {_SCHEMA}.workspace_checkpoints SET registered_by = %s "
+            "WHERE tenant_id = %s AND checkpoint_id = 'cp-1'",
+            (first.hex, _TENANT),
+        )
+        thread = _in_thread(results, lambda: reg.claim_checkpoint_registration("cp-1", second))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        rival.commit()
+        thread.join(10)
+    assert results == [(first, False)]
+    assert reg.claim_checkpoint_registration("cp-1", second) == (first, False)
+    with pytest.raises(KeyError):
+        reg.claim_checkpoint_registration("cp-unknown", second)
+
+
+@pytest.mark.real_substrate
+def test_checkpoints_and_members_list_in_binary_order(store) -> None:
+    from ccs.coordinator.registry_protocol import CheckpointMember  # noqa: PLC0415
+
+    reg = store.registry()
+    members = [
+        CheckpointMember(member_path=path, artifact_id=None, native_token=None, fingerprint=None, captured_at=1.0)
+        for path in ("a.md", "Z.md")
+    ]
+    for checkpoint_id in ("a", "B"):
+        reg.create_checkpoint(_manifest(checkpoint_id, created_at=5.0)[0], members)
+    assert [record.checkpoint_id for record in reg.list_checkpoints()] == ["B", "a"]
+    assert [member.member_path for member in reg.get_checkpoint_members("a")] == ["Z.md", "a.md"]
+
+
+@pytest.mark.real_substrate
+def test_checkpoints_stay_inside_the_tenant(store) -> None:
+    reg = store.registry()
+    reg.create_checkpoint(*_manifest())
+    other = store.registry(_OTHER_TENANT)
+    assert (other.get_checkpoint("cp-1"), other.list_checkpoints(), other.get_checkpoint_members("cp-1")) == (
+        None,
+        [],
+        [],
+    )
+    for write in (
+        lambda: other.claim_checkpoint_registration("cp-1", uuid4()),
+        lambda: other.adjust_checkpoint_pin_refcount("cp-1", 1),
+        lambda: other.set_checkpoint_restore_status("cp-1", "running", updated_at=1.0),
+        lambda: other.set_checkpoint_member_pin("cp-1", "a.md", pin_state="pinned"),
+        lambda: other.set_checkpoint_member_restore("cp-1", "a.md", restore_outcome="restored"),
+    ):
+        with pytest.raises(KeyError):
+            write()
+    other.create_checkpoint(*_manifest())
+    assert reg.get_checkpoint("cp-1").registered_by is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert (_checkpoint_rows(cur), _checkpoint_rows(cur, _OTHER_TENANT)) == ((1, 3), (1, 3))
+
+
+# --- transfer records -------------------------------------------------------------
+
+
+def _forced_writes(cur, artifact: UUID) -> int | None:
+    cur.execute(
+        f"SELECT forced_writes FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s",
+        (_TENANT, artifact.hex),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _held(store, state: str = "EXCLUSIVE", tenant: str = _TENANT) -> tuple[UUID, UUID]:
+    """One artifact at version 3 that ``holder`` holds in ``state``."""
+    artifact, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, tenant=tenant, version=3)
+        _seed_state(cur, artifact, holder, {"state": state, "read_generation": 0, "granted_at_tick": 1}, tenant)
+    return artifact, holder
+
+
+def _hand_off(reg, holders: dict):
+    """A fresh giver hands ``holders`` on to a fresh, known successor."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    request = TransferRequest(giver=uuid4(), successor=uuid4(), holders=holders, successor_known=True)
+    return reg.transfer_grants(request, tick=2, now_unix=1000.0)
+
+
+def _transfer_record_count(cur, tenant: str = _TENANT) -> int:
+    cur.execute(f"SELECT count(*) FROM {_SCHEMA}.transfer_records WHERE tenant_id = %s", (tenant,))
+    return cur.fetchone()[0]
+
+
+def test_a_status_no_record_may_carry_is_refused_before_sending() -> None:
+    with pytest.raises(ValueError, match="cannot be stored"):
+        _unbound().set_transfer_status(uuid4(), "superseded")
+
+
+@pytest.mark.real_substrate
+def test_transfer_grants_goes_through_anchor(store) -> None:
+    """A transfer takes every path's anchor with a forced write before it
+    decides, a refused path's too, and moves the holder through the grant
+    transition."""
+    artifact, holder = _held(store)
+    refused, _ = _held(store)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = (_forced_writes(cur, artifact), _forced_writes(cur, refused))
+    reg = store.registry()
+    outcomes = _hand_off(reg, {artifact: holder, refused: uuid4()})
+    assert [outcome.transferred for outcome in outcomes] == [True, False]
+    with store.owner() as conn, conn.cursor() as cur:
+        after = (_forced_writes(cur, artifact), _forced_writes(cur, refused))
+    assert after[0] > before[0] and after[1] > before[1], (before, after)
+    assert reg.get_agent_state(artifact, holder) is MESIState.INVALID
+    assert reg.get_owner_generation(artifact) == 1
+
+
+@pytest.mark.real_substrate
+def test_a_transfer_blocked_by_a_held_anchor_is_retryable_and_writes_nothing(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, holder = _held(store)
+    reg = store.registry(lock_timeout_ms=300)
+    with psycopg.connect(store.dsn) as blocker:
+        blocker.execute(
+            f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+            (_TENANT, artifact.hex),
+        )
+        with pytest.raises(CasRetryable):
+            _hand_off(reg, {artifact: holder})
+        blocker.rollback()
+    assert reg.get_transfer_record(artifact) is None
+    assert reg.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
+
+
+def _moving_decision(peer: PostgresArtifactRegistry, artifact: UUID, rounds: int):
+    """A decision that has ``peer`` move ``artifact`` once per decision, for
+    the first ``rounds`` decisions: after the binding read the paths, before
+    it applies. Returns it with the versions it saw."""
+    decided = []
+    real = pg_registry.decide_transfer_grant
+
+    def decide(request, view, **kwargs):
+        if view.artifact_id == artifact:
+            decided.append(view.current_version)
+            if len(decided) <= rounds:
+                _commit(peer, artifact, uuid4(), view.current_version)
+        return real(request, view, **kwargs)
+
+    return decide, decided
+
+
+@pytest.mark.real_substrate
+def test_views_that_move_before_the_apply_are_decided_again(store, monkeypatch) -> None:
+    """A peer's commit lands between the read and the apply: the store
+    refuses the stale decision, and the next decision sees the holder
+    invalidated and refuses the path."""
+    from ccs.core.exceptions import HANDOFF_NOT_HELD_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store, "SHARED")
+    decide, decided = _moving_decision(store.registry(), artifact, rounds=1)
+    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
+    reg = store.registry()
+    (outcome,) = _hand_off(reg, {artifact: holder})
+    assert decided == [3, 4]
+    assert (outcome.transferred, outcome.reason) == (False, HANDOFF_NOT_HELD_REASON)
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_views_that_keep_moving_end_retryable_with_nothing_written(store, monkeypatch) -> None:
+    artifact, holder = _held(store, "SHARED")
+    decide, decided = _moving_decision(store.registry(), artifact, rounds=99)
+    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
+    reg = store.registry()
+    with pytest.raises(CasRetryable):
+        _hand_off(reg, {artifact: holder})
+    assert len(decided) == 3
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_transfer_write_outside_the_request_is_refused(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, holder = _held(store)
+    other, other_holder = _held(store)
+    reg = store.registry()
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {_SCHEMA}.transfer_paths(%s, %s, %s, %s)::text", (_TENANT, [artifact.hex], [holder.hex], "s")
+        )
+        (seen,) = cur.fetchone()
+        for writes, moves in ((f'[{{"artifact_id": "{other.hex}"}}]', []), ("[]", [other.hex])):
+            with pytest.raises(psycopg.DatabaseError) as raised:
+                cur.execute(
+                    f"SELECT * FROM {_SCHEMA}.transfer_grants(%s, %s, %s, 's', %s::jsonb, %s::jsonb, %s, 0, true)",
+                    (_TENANT, [artifact.hex], [holder.hex], seen, writes, moves),
+                )
+            assert raised.value.sqlstate == provisioning.OUTSIDE_REQUEST_SQLSTATE
+        assert _transfer_record_count(cur) == 0
+    assert reg.get_agent_state(other, other_holder) is MESIState.EXCLUSIVE
+
+
+@pytest.mark.real_substrate
+def test_a_status_write_takes_the_anchor_and_needs_a_record(store) -> None:
+    artifact, holder = _held(store)
+    reg = store.registry()
+    with pytest.raises(KeyError):
+        reg.set_transfer_status(artifact, "declined")
+    _hand_off(reg, {artifact: holder})
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _forced_writes(cur, artifact)
+    reg.set_transfer_status(artifact, "declined", now_unix=2000.0)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _forced_writes(cur, artifact) == before + 1
+    record, live = reg.get_transfer_record(artifact)
+    assert (record.status, record.updated_at, live) == ("declined", 2000.0, False)
+
+
+@pytest.mark.real_substrate
+def test_eviction_ages_from_the_artifacts_last_update_when_later(store) -> None:
+    """An ended record whose artifact moved recently stays until the move
+    is older than the age too."""
+    artifact, holder = _held(store)
+    reg = store.registry()
+    _hand_off(reg, {artifact: holder})
+    reg.set_transfer_status(artifact, "declined", now_unix=1000.0)
+    _commit(reg, artifact, uuid4(), 3)
+    moved_at = time.time()
+    assert reg.evict_transfer_records(max_age_sec=60, now_unix=1100.0) == 0
+    assert reg.evict_transfer_records(max_age_sec=60, now_unix=moved_at + 120) == 1
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_record_with_a_cause_this_build_does_not_know_reads_relabels_and_evicts(store) -> None:
+    artifact, holder = _held(store)
+    reg = store.registry()
+    _hand_off(reg, {artifact: holder})
+    with store.owner() as conn:
+        conn.execute(f"UPDATE {_SCHEMA}.transfer_records SET cause = 'reclaimed_later' WHERE tenant_id = %s", (_TENANT,))
+    record, live = reg.get_transfer_record(artifact)
+    assert (record.cause, live) == ("reclaimed_later", True)
+    reg.set_transfer_status(artifact, "withdrawn", now_unix=1000.0)
+    assert reg.get_transfer_record(artifact)[0].cause == "reclaimed_later"
+    assert reg.evict_transfer_records(max_age_sec=1, now_unix=time.time() + 60) == 1
+
+
+@pytest.mark.real_substrate
+def test_transfer_records_stay_inside_the_tenant(store) -> None:
+    artifact, holder = _held(store)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, tenant=_OTHER_TENANT, version=3)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 0}, _OTHER_TENANT)
+    reg, other = store.registry(), store.registry(_OTHER_TENANT)
+    _hand_off(reg, {artifact: holder})
+    assert other.get_transfer_record(artifact) is None
+    with pytest.raises(KeyError):
+        other.set_transfer_status(artifact, "declined")
+    # Ended and old in the first tenant, so only the tenant keeps it from
+    # the other tenant's eviction.
+    reg.set_transfer_status(artifact, "declined", now_unix=1000.0)
+    assert other.evict_transfer_records(max_age_sec=0, now_unix=time.time() + 60) == 0
+    assert reg.get_transfer_record(artifact)[0].status == "declined"
+    assert other.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
+    with store.owner() as conn, conn.cursor() as cur:
+        assert (_transfer_record_count(cur), _transfer_record_count(cur, _OTHER_TENANT)) == (1, 0)
+
+
+@pytest.mark.real_substrate
+def test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_committed(store) -> None:
+    """A peer holds the path's anchor and invalidates the holder; the transfer
+    decided before that commit, waits on the anchor, reads the path again
+    after the wait, and refuses it instead of writing a stale handoff."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    from ccs.core.exceptions import HANDOFF_NOT_HELD_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store, "SHARED")
+    reg = store.registry()
+    results: list = []
+    with psycopg.connect(store.dsn) as rival:
+        key = (_TENANT, artifact.hex)
+        rival.execute(f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE", key)
+        rival.execute(f"UPDATE {_SCHEMA}.agent_states SET state = 'INVALID' WHERE tenant_id = %s AND artifact_id = %s", key)
+        thread = _in_thread(results, lambda: _hand_off(reg, {artifact: holder}))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        rival.commit()
+        thread.join(10)
+    ((outcome,),) = results
+    assert (outcome.transferred, outcome.reason) == (False, HANDOFF_NOT_HELD_REASON)
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_grant_row_in_the_tenant_makes_a_successor_known(store) -> None:
+    """Until caller principals are hosted, a successor the caller did not
+    resolve is known only by a grant row it holds in the same tenant."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+    from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store)
+    _, known = _held(store, "SHARED")
+    _, elsewhere = _held(store, "SHARED", tenant=_OTHER_TENANT)
+    reg = store.registry()
+
+    def hand_to(successor: UUID):
+        request = TransferRequest(giver=uuid4(), successor=successor, holders={artifact: holder})
+        return reg.transfer_grants(request, tick=2, now_unix=1000.0)
+
+    (refused,) = hand_to(elsewhere)
+    assert (refused.transferred, refused.reason) == (False, HANDOFF_SUCCESSOR_UNKNOWN_REASON)
+    (handed,) = hand_to(known)
+    assert handed.transferred
