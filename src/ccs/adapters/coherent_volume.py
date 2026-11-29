@@ -408,30 +408,43 @@ _PUBLISH_HELD_REASON = (
 )
 
 # The committer's own branch of every compare-and-swap commit's
-# CommitUnconfirmed (#670). A commit recorded at the coordinator whose bytes
-# never reached disk refuses other sessions' plain writes until the commit-
-# landing bound passes, but never the committer's own: its plain write() of
-# the bytes is admitted at once and heals the file. The commit may instead
-# never have reached the coordinator, which the committer cannot tell, and a
-# peer may have committed since; its bytes then come back from the re-read,
-# and nothing refuses a plain write over them. So the plain write is only for
-# a refused re-read or the bytes the change was based on, and any other bytes
-# go to a merge and a compare-and-swap. The second form is a multi-member
-# publish's, whose members are each such a commit.
+# CommitUnconfirmed (#670), the rule the MCP swg_write_cas next step gives. A
+# commit recorded at the coordinator whose bytes never reached disk refuses
+# other sessions' plain writes until the commit-landing bound passes, but
+# never the committer's own: its plain write() of the bytes heals the file.
+# The commit may instead never have reached the coordinator, which the
+# committer cannot tell, and a peer may have committed since. Landed, the
+# peer's bytes come back from the re-read, and nothing refuses a plain write
+# over them, so they go to a merge and a compare-and-swap. Still landing, the
+# peer's commit refuses the committer's write with CommitLanding on a guarding
+# coordinator, whose text then applies; a coordinator that does not guard
+# (the Node one, or a Python one from before the guard) admits that write and
+# the peer's bytes overwrite it, so there the committer waits out the bound
+# before writing. The second form is a multi-member publish's, whose members
+# are each such a commit.
 _OWN_CAS_UNLANDED_BRANCH = (
-    "If a re-read is refused, or returns exactly the bytes your change was "
-    "based on, write your bytes now with a plain write() from this volume; it "
-    "is admitted at once. If it returns bytes that are neither those nor yours, "
-    "someone else committed: merge your change into them and compare-and-swap "
-    "at the version that read returned."
+    "If a re-read returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on, someone else committed: merge your change into "
+    "them and compare-and-swap at the version that read returned. If a re-read "
+    "is refused, or returns exactly the bytes your change was based on, and "
+    "this volume's guards_commit_landing is True, write your bytes now with a "
+    "plain write() from this volume: your own commit does not hold it back. If "
+    "that write() raises CommitLanding, another session's commit is landing: "
+    "follow its message instead. If guards_commit_landing is not True, wait "
+    "about a second between reads, for up to about a minute, before you write."
 )
 _OWN_PUBLISH_UNLANDED_BRANCH = (
-    "If a re-read of a member is refused, or returns exactly the bytes this "
-    "publish was based on for it, write the bytes this publish sent for it now "
-    "with a plain write() from this volume; it is admitted at once. If it "
-    "returns bytes that are neither those nor the publish's, someone else "
+    "If a re-read of a member returns bytes that are neither the publish's nor "
+    "exactly the bytes this publish was based on for it, someone else "
     "committed: merge the publish's change into them and compare-and-swap at "
-    "the version that read returned."
+    "the version that read returned. If a re-read of a member is refused, or "
+    "returns exactly the bytes this publish was based on for it, and this "
+    "volume's guards_commit_landing is True, write the bytes this publish sent "
+    "for it now with a plain write() from this volume: the publish's own commit "
+    "does not hold it back. If that write() raises CommitLanding, another "
+    "session's commit is landing: follow its message instead. If "
+    "guards_commit_landing is not True, wait about a second between reads, for "
+    "up to about a minute, before you write."
 )
 
 # What a multi-member atomic_publish raises (CommitUnconfirmed) when the batch
@@ -1182,7 +1195,9 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 # model's retry loop sees identical text each attempt (KTD-P).
 # "About a minute" is the commit-landing bound (COMMIT_LANDING_TTL_SEC, #670),
 # which a test pins: within it a peer's commit still reaching disk may yet
-# land, and past it a refusal is bytes no commit will replace.
+# land, and past it a refusal is bytes no commit will replace. Its last
+# sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
+# since a committer re-reading after a CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
     "stale read refused: the bytes on disk are not the content the coordinator "
     "records at its current version, so no version is returned for them. A "
@@ -1196,11 +1211,15 @@ _SPLIT_READ_DENY_REASON = (
     "coordinator), and reading again does not clear it: write() the bytes "
     "reacquire() returned, or your merge of them, to record them, and read "
     "again. If your own compare-and-swap of this file raised CommitUnconfirmed, "
-    "a plain write() of your bytes from the same volume is admitted at once: "
-    "make it while reads are refused, or when a read returns exactly the bytes "
-    "your change was based on. If a read returns bytes that are neither those "
-    "nor yours, someone else committed: merge your change into them and "
-    "compare-and-swap at the version that read returned."
+    "a read that returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on means someone else committed: merge your change "
+    "into them and compare-and-swap at the version that read returned. While "
+    "reads are refused, or when a read returns exactly the bytes your change "
+    "was based on, write your bytes now with a plain write() from the same "
+    "volume, but only if this volume's guards_commit_landing is True; if that "
+    "raises CommitLanding, another session's commit is landing: follow its "
+    "message instead. If guards_commit_landing is not True, wait about a "
+    "second between reads, for up to about a minute, before you write."
 )
 
 

@@ -425,12 +425,17 @@ def test_corruption_reason_is_non_retryable_not_staleview(
 # nothing this client can classify — never built from the constants under test.
 # Each ends with the publisher's own branch (#670).
 _PUBLISH_OWN_BRANCH = (
-    "If a re-read of a member is refused, or returns exactly the bytes this "
-    "publish was based on for it, write the bytes this publish sent for it now "
-    "with a plain write() from this volume; it is admitted at once. If it "
-    "returns bytes that are neither those nor the publish's, someone else "
+    "If a re-read of a member returns bytes that are neither the publish's nor "
+    "exactly the bytes this publish was based on for it, someone else "
     "committed: merge the publish's change into them and compare-and-swap at "
-    "the version that read returned."
+    "the version that read returned. If a re-read of a member is refused, or "
+    "returns exactly the bytes this publish was based on for it, and this "
+    "volume's guards_commit_landing is True, write the bytes this publish sent "
+    "for it now with a plain write() from this volume: the publish's own commit "
+    "does not hold it back. If that write() raises CommitLanding, another "
+    "session's commit is landing: follow its message instead. If "
+    "guards_commit_landing is not True, wait about a second between reads, for "
+    "up to about a minute, before you write."
 )
 _PUBLISH_UNCONFIRMED = (
     "atomic_publish commit was not confirmed (the coordinator answered that "

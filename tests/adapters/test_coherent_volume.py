@@ -8426,12 +8426,16 @@ def test_a_strict_cas_answered_with_a_5xx_after_it_landed_is_unconfirmed(
 _UNCONFIRMED_CAS = (
     "OCC commit of {rel} could not be confirmed: the coordinator answered with "
     "HTTP {status}, so whether it landed is unknown, and the write did not "
-    "touch disk. Re-read, and retry only if it is absent. If a re-read is "
-    "refused, or returns exactly the bytes your change was based on, write your "
-    "bytes now with a plain write() from this volume; it is admitted at once. If "
-    "it returns bytes that are neither those nor yours, someone else committed: "
-    "merge your change into them and compare-and-swap at the version that read "
-    "returned."
+    "touch disk. Re-read, and retry only if it is absent. If a re-read returns "
+    "bytes that are neither yours nor exactly the bytes your change was based "
+    "on, someone else committed: merge your change into them and "
+    "compare-and-swap at the version that read returned. If a re-read is "
+    "refused, or returns exactly the bytes your change was based on, and this "
+    "volume's guards_commit_landing is True, write your bytes now with a plain "
+    "write() from this volume: your own commit does not hold it back. If that "
+    "write() raises CommitLanding, another session's commit is landing: follow "
+    "its message instead. If guards_commit_landing is not True, wait about a "
+    "second between reads, for up to about a minute, before you write."
 )
 
 

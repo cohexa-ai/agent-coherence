@@ -72,13 +72,19 @@ _SHORT_BOUND_SEC = 2.0
 _PRE_EDIT = "/hooks/pre-edit"
 #: FROZEN: how a compare-and-swap's CommitUnconfirmed ends, the committer's
 #: own branch. Its plain write is conditioned on what a re-read shows, since
-#: the commit may never have reached the coordinator.
+#: the commit may never have reached the coordinator, and on the coordinator
+#: guarding commit landing, since one that does not admits the write under a
+#: peer's commit still reaching disk.
 _COMMITTER_BRANCH = (
-    "If a re-read is refused, or returns exactly the bytes your change was "
-    "based on, write your bytes now with a plain write() from this volume; it "
-    "is admitted at once. If it returns bytes that are neither those nor yours, "
-    "someone else committed: merge your change into them and compare-and-swap "
-    "at the version that read returned."
+    "If a re-read returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on, someone else committed: merge your change into "
+    "them and compare-and-swap at the version that read returned. If a re-read "
+    "is refused, or returns exactly the bytes your change was based on, and "
+    "this volume's guards_commit_landing is True, write your bytes now with a "
+    "plain write() from this volume: your own commit does not hold it back. If "
+    "that write() raises CommitLanding, another session's commit is landing: "
+    "follow its message instead. If guards_commit_landing is not True, wait "
+    "about a second between reads, for up to about a minute, before you write."
 )
 
 
@@ -725,22 +731,28 @@ def test_the_committer_following_its_unconfirmed_text_and_the_split_pair_text_he
 ) -> None:
     """The committer's ``CommitUnconfirmed`` names its own branch: when a
     re-read is refused, or returns exactly the bytes its change was based on,
-    write its bytes now with a plain ``write()``. Right after its commit the
-    coordinator excuses the committer's own disk lag, so its re-read returns
-    those pre-change bytes; after a ``reacquire()`` the re-read is refused as
-    a split pair, whose text names the same branch. Either way the
-    committer's write is admitted with the full bound still running."""
+    and the volume guards commit landing, write its bytes now with a plain
+    ``write()``. Right after its commit the coordinator excuses the
+    committer's own disk lag, so its re-read returns those pre-change bytes;
+    after a ``reacquire()`` the re-read is refused as a split pair, whose
+    text names the same branch. Either way the committer's write is admitted
+    with the full bound still running."""
     committer, _version, unconfirmed = _unlanded_commit(desk, monkeypatch)
     text = str(unconfirmed)
     assert text.endswith(_COMMITTER_BRANCH), text
+    assert committer.guards_commit_landing is True, "control: the write-now branch applies"
     if reacquire_first:
         committer.reacquire(_T)
         with pytest.raises(StaleView) as split:
             committer.read_with_version(_T)
         assert split.value.reason == _SPLIT_PAIR
         split_text = str(split.value)
-        assert "CommitUnconfirmed" in split_text and "admitted at once" in split_text, split_text
-        assert split_text.index("while reads are refused") < split_text.index("someone else committed")
+        assert "guards_commit_landing is True" in split_text, split_text
+        assert (
+            split_text.index("CommitUnconfirmed")
+            < split_text.index("While reads are refused")
+            < split_text.index("raises CommitLanding")
+        ), split_text
     else:
         reread, _reread_version = committer.read_with_version(_T)
         assert reread == _OLD, "control: the re-read returns the bytes the change was based on"
@@ -792,6 +804,48 @@ def test_a_committer_whose_commit_never_arrived_is_told_to_merge_into_a_peers_co
     text = str(unconfirmed.value)
     assert text.endswith(_COMMITTER_BRANCH), text
     assert "does not return your bytes" not in text, text
+    committer.write_cas_at(_T, reread_version, reread + b" and the committer's edit")
+    assert desk.target.read_bytes() == base + b" and the peer's edit and the committer's edit"
+
+
+def test_a_committer_whose_commit_never_arrived_is_refused_while_a_peers_commit_lands(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The committer's commit never reached the coordinator, and a peer's
+    compare-and-swap then won and is still reaching disk. The committer's
+    reads are refused and its volume guards commit landing, so its texts say
+    to write its bytes now; that write raises ``CommitLanding``, which they
+    say to follow instead. Followed, the committer merges into the peer's
+    bytes once they land, and both changes stay.
+
+    Prevents the committer's branch promising that its plain write is
+    admitted at once: here the commit still reaching disk is the peer's."""
+    committer = desk.volume()
+    base, version = committer.read_with_version(_T)
+    mine = base + b" and the committer's edit"
+    with monkeypatch.context() as losing:
+        _lose_commits_of(committer, losing)
+        with pytest.raises(CommitUnconfirmed) as unconfirmed:
+            committer.write_cas_at(_T, version, mine)
+    assert desk.version() == version, "control: the commit never reached the coordinator"
+    text = str(unconfirmed.value)
+    assert text.endswith(_COMMITTER_BRANCH), text
+    assert committer.guards_commit_landing is True, "control: the write-now branch applies"
+    peer = desk.volume()
+    held = HeldRename(peer, monkeypatch)
+    held.start(lambda: peer.write_cas_at(_T, version, base + b" and the peer's edit"))
+    try:
+        committer.reacquire(_T)
+        with pytest.raises(StaleView) as split:
+            committer.read_with_version(_T)
+        assert split.value.reason == _SPLIT_PAIR, "control: the re-read is refused"
+        with pytest.raises(CommitLanding) as refused:
+            committer.write(_T, mine)
+        _assert_refusal(refused.value, version + 1)
+    finally:
+        held.finish()
+    reread, reread_version = committer.read_with_version(_T)
+    assert reread == base + b" and the peer's edit"
     committer.write_cas_at(_T, reread_version, reread + b" and the committer's edit")
     assert desk.target.read_bytes() == base + b" and the peer's edit and the committer's edit"
 
