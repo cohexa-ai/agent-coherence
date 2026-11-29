@@ -171,12 +171,6 @@ _SQL_BASIS_ROWS = (
     "SELECT artifact_id, name, version FROM {sch}.artifacts "
     "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
 )
-_SQL_SESSION_CUT = (
-    "SELECT artifact_id, version FROM {sch}.session_pins WHERE tenant_id = %s AND session_token = %s"
-)
-_SQL_SESSION_META = (
-    "SELECT owner, created_at_tick FROM {sch}.session_meta WHERE tenant_id = %s AND session_token = %s"
-)
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
 )
@@ -215,6 +209,8 @@ _CALL_PERSIST = (
     "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_SESSION_CUT = "SELECT artifact_id, version FROM {sch}.session_cut(%s, %s)"
+_CALL_SESSION_OWNER = "SELECT owner, created_at_tick FROM {sch}.session_owner(%s, %s)"
 _CALL_CAPTURE = (
     "SELECT missing, cut_ids, cut_versions FROM {sch}.capture_version_vector(%s, %s, %s, %s, %s)"
 )
@@ -746,12 +742,12 @@ class PostgresArtifactRegistry:
 
     def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
         """The session's pinned versions, or None when it has no pins."""
-        rows = self._read_session(_SQL_SESSION_CUT, session_token)
+        rows = self._read_session(_CALL_SESSION_CUT, session_token)
         return {UUID(hex=member): version for member, version in rows} or None
 
     def get_session_meta(self, session_token: str) -> tuple[UUID, int] | None:
         """The session's owner and creation tick, or None when it has none."""
-        rows = self._read_session(_SQL_SESSION_META, session_token)
+        rows = self._read_session(_CALL_SESSION_OWNER, session_token)
         return (UUID(hex=rows[0][0]), rows[0][1]) if rows else None
 
     def commit_all(

@@ -690,6 +690,37 @@ BEGIN
 END;
 $ccs$;
 
+-- Read one session's pins or its owner. The role cannot read the session
+-- tables, so it learns a session's rows only by naming its token; nothing
+-- here lists tokens.
+CREATE FUNCTION ccs_spike.session_cut(
+    p_tenant_id text,
+    p_session_token text
+)
+RETURNS TABLE (artifact_id text, version bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT p.artifact_id, p.version FROM session_pins p
+        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+$ccs$;
+
+CREATE FUNCTION ccs_spike.session_owner(
+    p_tenant_id text,
+    p_session_token text
+)
+RETURNS TABLE (owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+$ccs$;
+
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
 -- Marking creates an INVALID row when the agent has none; a missing artifact
 -- is a loud error. Clearing a missing artifact or row changes nothing.
@@ -760,6 +791,8 @@ REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[]
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_cut(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_owner(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
@@ -781,8 +814,10 @@ GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], tex
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_cut(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_owner(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
-GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta, ccs_spike.commit_tokens TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

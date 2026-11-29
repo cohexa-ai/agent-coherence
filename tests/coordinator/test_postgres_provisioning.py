@@ -103,7 +103,7 @@ _FROZEN_COLUMNS = {
 }
 # What the role may read: every table but the anchor, written out here rather
 # than taken from src.
-_READABLE = ("agent_states", "artifacts", "commit_tokens", "session_meta", "session_pins")
+_READABLE = ("agent_states", "artifacts", "commit_tokens")
 _PRIVATE_CODES = {"CC001", "CC002", "CC003"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
@@ -170,6 +170,8 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
         f"{schema}.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
         f"{schema}.capture_version_vector(text, text, text[], text, bigint)",
+        f"{schema}.session_cut(text, text)",
+        f"{schema}.session_owner(text, text)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
         f"{schema}.clear_agent_transient(text, text, text)",
         f"{schema}.schema_version()",
@@ -186,6 +188,8 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "commit_all",
         "set_artifact_and_content",
         "capture_version_vector",
+        "session_cut",
+        "session_owner",
         "set_agent_transient",
         "clear_agent_transient",
         provisioning.SCHEMA_VERSION_FUNCTION,
@@ -286,9 +290,7 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     # Read only, and only the tables a binding reads: no write privilege, and
     # nothing on the anchor.
     table_grants = [s for s in statements if s.startswith("GRANT ") and " ON FUNCTION " not in s and " ON SCHEMA " not in s]
-    readable = ", ".join(
-        f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "session_pins", "session_meta", "commit_tokens")
-    )
+    readable = ", ".join(f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "commit_tokens"))
     assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
 
     assert "no parameters" in _header(script)
@@ -373,6 +375,8 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "commit_all",
         "set_artifact_and_content",
         "capture_version_vector",
+        "session_cut",
+        "session_owner",
         "set_agent_transient",
         "clear_agent_transient",
     ):
@@ -609,7 +613,7 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (name, "p_tenant_id", "text")
         for name in (
             "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-            "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+            "session_cut", "session_owner", "set_agent_state", "set_agent_transient", "set_artifact_and_content",
         )
     ]
     cur.execute(
@@ -667,7 +671,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
         "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-        "schema_version", "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+        "schema_version", "session_cut", "session_owner", "set_agent_state", "set_agent_transient",
+        "set_artifact_and_content",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -760,6 +765,12 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchone() == ("win", 2)
     cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
     assert cur.fetchone() == (2,)
+    # A session's rows come back only by naming its token.
+    cur.execute(f"SELECT * FROM {schema}.capture_version_vector('t', 's1', ARRAY['a1'], 'w', 0)")
+    cur.execute(f"SELECT * FROM {schema}.session_cut('t', 's1')")
+    assert cur.fetchall() == [("a1", 2)]
+    cur.execute(f"SELECT * FROM {schema}.session_owner('t', 's1')")
+    assert cur.fetchall() == [("w", 0)]
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -767,6 +778,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"INSERT INTO {schema}.commit_tokens VALUES ('t', 'a1', 'forged', 9)",
         f"INSERT INTO {schema}.anchor (tenant_id, artifact_id) VALUES ('t', 'a2')",
         f"SELECT * FROM {schema}.anchor",
+        f"SELECT session_token FROM {schema}.session_pins",
+        f"SELECT session_token FROM {schema}.session_meta",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -786,6 +799,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         "ARRAY[1]::bigint[])",
         f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
         f"SELECT * FROM {schema}.capture_version_vector('t', 's', ARRAY['a1'], 'x', 0)",
+        f"SELECT * FROM {schema}.session_cut('t', 's1')",
+        f"SELECT * FROM {schema}.session_owner('t', 's1')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
     ):

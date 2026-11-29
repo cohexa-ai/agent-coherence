@@ -6,8 +6,9 @@
 :func:`render_provisioning_sql` returns the schema the binding needs as one
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
-``set_artifact_and_content``, the transient pair and
-``capture_version_vector``), and their privileges. This module only emits
+``set_artifact_and_content``, the transient pair, ``capture_version_vector``
+and the session reads ``session_cut`` and ``session_owner``), and their
+privileges. This module only emits
 text, as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports
 no database driver and nothing in the library applies the script.
 
@@ -37,16 +38,17 @@ other behavior under those levels is unmeasured.
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
-the functions, SELECT on the store's tables and USAGE on the schema, nothing
-more: no write privilege on any table, so every change goes through a
-function, and no CREATE in the schema, which would let it shadow a table
-inside the functions' pinned ``search_path``. EXECUTE is the only
-authorization for a change. SELECT is table-wide: the role reads every
-tenant's rows, including each session's token and owner and every commit
-token, none of which a function returns, so treat the role's credentials as
-holding every live session token. The tenant, agent and state a caller passes
-are taken as given, never checked against the caller, so grant EXECUTE only
-to the coordinator's own role.
+the functions, SELECT on the artifact, agent-state and commit-token tables and
+USAGE on the schema, nothing more: no write privilege on any table, so every
+change goes through a function, and no CREATE in the schema, which would let
+it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
+only authorization for a change. The session tables are not readable: a
+session's pins and owner come back only from ``session_cut`` and
+``session_owner``, which take its token, so the role cannot list the session
+tokens, which callers hold as bearer values. The SELECT it does hold is
+table-wide, across tenants. The tenant, agent and state a caller passes are
+taken as given, never checked against the caller, so grant EXECUTE only to the
+coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
 that suits an owner-only test database, since a caller that owns the schema
 can bypass the functions altogether.
@@ -245,6 +247,7 @@ _PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
 _COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
 _BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
+_SESSION_READ_ARG_TYPES = "text, text"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 
@@ -261,7 +264,7 @@ _HOLDER_STATES_SQL = _sql_names((MESIState.MODIFIED, MESIState.EXCLUSIVE))
 _STATES_SQL = _sql_names(MESIState)
 _TRANSIENT_STATES_SQL = _sql_names(TransientState)
 
-_READABLE_TABLES = ("artifacts", "agent_states", "session_pins", "session_meta", "commit_tokens")
+_READABLE_TABLES = ("artifacts", "agent_states", "commit_tokens")
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 _SCHEMA_DDL = """\
@@ -942,6 +945,37 @@ BEGIN
 END;
 $ccs$;
 
+-- Read one session's pins or its owner. The role cannot read the session
+-- tables, so it learns a session's rows only by naming its token; nothing
+-- here lists tokens.
+CREATE FUNCTION {sch}.session_cut(
+    p_tenant_id text,
+    p_session_token text
+)
+RETURNS TABLE (artifact_id text, version bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT p.artifact_id, p.version FROM session_pins p
+        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+$ccs$;
+
+CREATE FUNCTION {sch}.session_owner(
+    p_tenant_id text,
+    p_session_token text
+)
+RETURNS TABLE (owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+$ccs$;
+
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
 -- Marking creates an INVALID row when the agent has none; a missing artifact
 -- is a loud error. Clearing a missing artifact or row changes nothing.
@@ -1082,6 +1116,8 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
         f"{sch}.set_artifact_and_content({_PERSIST_ARG_TYPES})",
         f"{sch}.capture_version_vector({_CAPTURE_ARG_TYPES})",
+        f"{sch}.session_cut({_SESSION_READ_ARG_TYPES})",
+        f"{sch}.session_owner({_SESSION_READ_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
         f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
