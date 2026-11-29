@@ -96,8 +96,14 @@ CREATE FUNCTION ccs_spike.commit_cas(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
+    p_size_tokens bigint DEFAULT NULL,
     OUT outcome text,
-    OUT current_version bigint
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -107,9 +113,6 @@ SET search_path = ccs_spike, pg_temp
 AS $ccs$
 DECLARE
     v_version bigint;
-    v_owner_generation bigint;
-    v_read_generation bigint;
-    v_constraint text;
 BEGIN
     -- A comparison with NULL is never true, so a missing expected version
     -- would pass both version checks below; refuse it before any write.
@@ -130,20 +133,26 @@ BEGIN
             USING ERRCODE = 'CC001';
     END IF;
 
-    -- Version and owner_generation from one single-row read. STRICT: a
-    -- missing artifact is a loud error, never a typed outcome.
-    SELECT a.version, a.owner_generation
-        INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    -- The decision snapshot: the version, the owner generation and the
+    -- committer's recorded claim from one read under the anchor, so every
+    -- refusal reports the pair that decided it. STRICT: a missing artifact
+    -- is a loud error, never a typed outcome.
+    SELECT a.version, a.owner_generation, s.read_generation
+        INTO STRICT v_version, owner_gen, captured_generation
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    current_version := v_version;
 
     -- Version leg. An expected version ahead of the stored one is corruption
     -- and outranks everything, another holder included; one behind is the
     -- ordinary conflict.
     IF p_expected_version > v_version THEN
-        outcome := 'corruption'; current_version := v_version; RETURN;
+        outcome := 'corruption'; RETURN;
     END IF;
     IF p_expected_version < v_version THEN
-        outcome := 'version_mismatch'; current_version := v_version; RETURN;
+        outcome := 'version_mismatch'; RETURN;
     END IF;
 
     -- Grant leg. This statement takes a fresh snapshot: if the anchor update
@@ -161,37 +170,40 @@ BEGIN
 
     -- Fence leg. An absent read_generation (no row, or NULL) is admitted and
     -- the version decides; only a present read_generation behind the
-    -- artifact's owner_generation is refused. Reached only with the version
+    -- artifact's owner generation is refused. Reached only with the version
     -- unmoved.
-    SELECT s.read_generation INTO v_read_generation
-        FROM agent_states s
-        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent
-        FOR UPDATE;
-    IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
-        outcome := 'stale_read_generation'; current_version := v_version; RETURN;
+    IF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+        outcome := 'stale_read_generation'; RETURN;
     END IF;
 
-    -- Win: the content hash, the commit token and the committer's grant land
-    -- in the same transaction as the decision. Both writes sit in one block,
-    -- so a holder that only the index sees (one written around the anchor
-    -- chain) denies the commit without moving the version.
-    BEGIN
-        UPDATE artifacts
-            SET version = version + 1,
-                content_hash = p_content_hash,
-                commit_token = p_commit_token
-            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
-        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-            VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                SET state = excluded.state, read_generation = excluded.read_generation;
-    EXCEPTION WHEN unique_violation THEN
-        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
-        IF v_constraint IS DISTINCT FROM 'agent_states_one_me_holder' THEN
-            RAISE;
-        END IF;
-        outcome := 'other_holder'; current_version := v_version; RETURN;
-    END;
+    -- Win, in the same transaction as the decision. The version moves, every
+    -- other agent holding a copy is invalidated (dropping its grant tick if it
+    -- held the artifact for writing), and the committer ends SHARED, having
+    -- observed the new version, with its claim and grant tick untouched. No
+    -- write here adds a MODIFIED or EXCLUSIVE holder, so none can meet the
+    -- one-writer index.
+    UPDATE artifacts a
+        SET version = a.version + 1,
+            content_hash = p_content_hash,
+            commit_token = p_commit_token,
+            size_tokens = coalesce(p_size_tokens, a.size_tokens),
+            last_writer_id = p_agent,
+            updated_at = now()
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+        RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+    WITH moved AS (
+        UPDATE agent_states s
+            SET state = 'INVALID',
+                granted_at_tick = CASE WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN NULL ELSE s.granted_at_tick END
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            RETURNING s.agent
+    )
+    SELECT coalesce(array_agg(m.agent ORDER BY m.agent), '{}') INTO invalidated FROM moved m;
+    INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, last_observed_version)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'SHARED', v_version + 1)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+            SET state = 'SHARED', last_observed_version = excluded.last_observed_version;
     outcome := 'win'; current_version := v_version + 1;
 END;
 $ccs$;
@@ -261,7 +273,7 @@ AS $ccs$ SELECT 1 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
-REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
@@ -276,7 +288,7 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
     FROM ccs_spike.artifacts
     WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
 
-GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta TO CURRENT_USER;

@@ -79,6 +79,20 @@ MUST_PASS = frozenset(
         (_REG, "test_a_connect_failure_is_retryable"),
         (_REG, "test_a_lost_connection_during_a_read_is_retryable_then_reconnects"),
         (_REG, "test_classifier_maps_real_driver_errors"),
+        (_REG, "test_commit_cas_win_bumps_version_and_ends_the_committer_shared"),
+        (_REG, "test_commit_cas_behind_is_a_version_mismatch_that_moves_nothing"),
+        (_REG, "test_commit_cas_across_a_holder_is_other_holder_that_moves_nothing[EXCLUSIVE]"),
+        (_REG, "test_commit_cas_across_a_holder_is_other_holder_that_moves_nothing[MODIFIED]"),
+        (_REG, "test_commit_cas_with_a_superseded_claim_is_stale_then_behind"),
+        (_REG, "test_commit_cas_admits_an_absent_claim"),
+        (_REG, "test_commit_cas_corruption_outranks_a_holder"),
+        (_REG, "test_the_pair_read_returns_both_halves_from_one_row"),
+        (_REG, "test_commit_cas_on_a_missing_artifact_raises_key_error"),
+        (_REG, "test_commit_cas_refuses_a_missing_expected_version_before_sending"),
+        (_REG, "test_commit_cas_keeps_the_size_unless_given_and_the_winner_commits_again"),
+        (_REG, "test_indeterminate_raises_typed_never_returns"),
+        (_REG, "test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing"),
+        (_REG, "test_commit_cas_grant_leg_outranks_the_fence"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

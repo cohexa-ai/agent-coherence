@@ -58,21 +58,24 @@ schema is left bare, so each function's pinned setting reads exactly
 
 One writer. A partial unique index admits at most one MODIFIED or EXCLUSIVE
 holder per tenant and artifact, and a CHECK admits only the four state names.
-Both functions turn a violation of that index into ``other_holder`` and leave
-the artifact and the grants as they were; any other error is raised.
-``commit_cas`` refuses a missing expected version with an error rather than
-skipping the version check. The grant transition returns ``win`` or
-``other_holder`` and never demotes a holder, so a caller must read its
-result.
+The grant transition turns a violation of that index into ``other_holder``
+and leaves the grants as they were; any other error is raised. It returns
+``win`` or ``other_holder`` and never demotes a holder, so a caller must read
+its result.
 
-Cost. ``commit_cas`` makes its two winning writes in an exception block, which
-Postgres runs as a subtransaction, so a winning call uses a second
-transaction ID; a denied call never enters the block. A grant transition to
-MODIFIED or EXCLUSIVE enters the same kind of block and is expected to use
-two; one to SHARED or INVALID skips it. On Postgres 17 the block added about
-50 to 70 microseconds of server time to a win, within the noise of a client
-round trip. The effect of the extra transaction IDs under load is
-unmeasured.
+Commits. ``commit_cas`` decides from one read taken under the anchor and
+returns that read's generation pair with every outcome. A win moves the
+version, invalidates every other agent holding a copy and leaves the
+committer SHARED, so it never adds a writer and never meets the index. It
+refuses a missing expected version with an error rather than skipping the
+version check.
+
+Cost. A grant transition to MODIFIED or EXCLUSIVE makes its write in an
+exception block, which Postgres runs as a subtransaction, so it uses a second
+transaction ID; one to SHARED or INVALID skips the block. ``commit_cas`` has
+no such block. On Postgres 17 the block added about 50 to 70 microseconds of
+server time, within the noise of a client round trip. The effect of the
+extra transaction IDs under load is unmeasured.
 
 Store incarnation. The script seeds an artifacts row and an agent_states row
 at the reserved key (:data:`SENTINEL_TENANT_ID`,
@@ -210,7 +213,7 @@ STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
 _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 
 # The argument types that name each function in REVOKE and GRANT.
-_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text"
+_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
 _TRANSITION_ARG_TYPES = "text, text, text, text, bigint"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -341,8 +344,14 @@ CREATE FUNCTION {sch}.{fn_name}(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
+    p_size_tokens bigint DEFAULT NULL,
     OUT outcome text,
-    OUT current_version bigint
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT invalidated text[],
+    OUT artifact_name text,
+    OUT artifact_size_tokens bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -352,9 +361,6 @@ SET search_path = {sch}, pg_temp
 AS $ccs$
 DECLARE
     v_version bigint;
-    v_owner_generation bigint;
-    v_read_generation bigint;
-    v_constraint text;
 BEGIN
     -- A comparison with NULL is never true, so a missing expected version
     -- would pass both version checks below; refuse it before any write.
@@ -375,52 +381,66 @@ BEGIN
             USING ERRCODE = '{missing_artifact}';
     END IF;
 
-    -- Version and owner_generation from one single-row read. STRICT: a
-    -- missing artifact is a loud error, never a typed outcome.
-    SELECT a.version, a.owner_generation
-        INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    -- The decision snapshot: the version, the owner generation and the
+    -- committer's recorded claim from one read under the anchor, so every
+    -- refusal reports the pair that decided it. STRICT: a missing artifact
+    -- is a loud error, never a typed outcome.
+    SELECT a.version, a.owner_generation, s.read_generation
+        INTO STRICT v_version, owner_gen, captured_generation
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    current_version := v_version;
 
     -- Version leg. An expected version ahead of the stored one is corruption
     -- and outranks everything, another holder included; one behind is the
     -- ordinary conflict.
     IF p_expected_version > v_version THEN
-        outcome := '{corruption}'; current_version := v_version; RETURN;
+        outcome := '{corruption}'; RETURN;
     END IF;
     IF p_expected_version < v_version THEN
-        outcome := '{version_mismatch}'; current_version := v_version; RETURN;
+        outcome := '{version_mismatch}'; RETURN;
     END IF;
 
     {grant_leg}
 
     -- Fence leg. An absent read_generation (no row, or NULL) is admitted and
     -- the version decides; only a present read_generation behind the
-    -- artifact's owner_generation is refused. Reached only with the version
+    -- artifact's owner generation is refused. Reached only with the version
     -- unmoved.
-    SELECT s.read_generation INTO v_read_generation
-        FROM agent_states s
-        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent
-        FOR UPDATE;
-    IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
-        outcome := '{stale_read_generation}'; current_version := v_version; RETURN;
+    IF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+        outcome := '{stale_read_generation}'; RETURN;
     END IF;
 
-    -- Win: the content hash, the commit token and the committer's grant land
-    -- in the same transaction as the decision. Both writes sit in one block,
-    -- so a holder that only the index sees (one written around the anchor
-    -- chain) denies the commit without moving the version.
-    BEGIN
-        UPDATE artifacts
-            SET version = version + 1,
-                content_hash = p_content_hash,
-                commit_token = p_commit_token
-            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
-        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-            VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-                SET state = excluded.state, read_generation = excluded.read_generation;
-    {trap}
-    END;
+    -- Win, in the same transaction as the decision. The version moves, every
+    -- other agent holding a copy is invalidated (dropping its grant tick if it
+    -- held the artifact for writing), and the committer ends SHARED, having
+    -- observed the new version, with its claim and grant tick untouched. No
+    -- write here adds a MODIFIED or EXCLUSIVE holder, so none can meet the
+    -- one-writer index.
+    UPDATE artifacts a
+        SET version = a.version + 1,
+            content_hash = p_content_hash,
+            commit_token = p_commit_token,
+            size_tokens = coalesce(p_size_tokens, a.size_tokens),
+            last_writer_id = p_agent,
+            updated_at = now()
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+        RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+    WITH moved AS (
+        UPDATE agent_states s
+            SET state = 'INVALID',
+                granted_at_tick = CASE WHEN s.state IN {holder_states} THEN NULL ELSE s.granted_at_tick END
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            RETURNING s.agent
+    )
+    SELECT coalesce(array_agg(m.agent ORDER BY m.agent), '{{}}') INTO invalidated FROM moved m;
+    INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, last_observed_version)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'SHARED', v_version + 1)
+        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+            SET state = 'SHARED', last_observed_version = excluded.last_observed_version;
     outcome := '{win}'; current_version := v_version + 1;
 END;
 $ccs$;"""
@@ -537,12 +557,11 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     """One template for the real arbitration function and any variant of it
     that a test builds by replacing the grant leg."""
     _validate_identifier(fn_name)
-    deny = f"outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;"
     return _ARBITRATION_FN_DDL.format(
         sch=sch,
         fn_name=fn_name,
         grant_leg=grant_leg,
-        trap=_one_writer_trap(deny, 4),
+        holder_states=_HOLDER_STATES_SQL,
         missing_artifact=MISSING_ARTIFACT_SQLSTATE,
         null_comparand=NULL_COMPARAND_SQLSTATE,
         **_OUTCOME_FIELDS,

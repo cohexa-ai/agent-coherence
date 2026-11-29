@@ -163,7 +163,7 @@ def _header(script: str) -> str:
 def _signatures(schema: str) -> tuple[str, ...]:
     """Every function's signature, as the script's privilege statements name them."""
     return (
-        f"{schema}.commit_cas(text, text, text, bigint, text, text)",
+        f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint)",
         f"{schema}.grant_transition(text, text, text, text, bigint)",
         f"{schema}.schema_version()",
     )
@@ -295,8 +295,10 @@ def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
     assert index and grant_leg and trap_gate
     assert [index.group(1), grant_leg.group(1), trap_gate.group(1)] == [_FROZEN_HOLDER_STATES] * 3
 
-    for name in ("commit_cas", "grant_transition"):
-        assert f"IS DISTINCT FROM '{_ONE_WRITER_INDEX}'" in _function_ddl(script, name), name
+    assert f"IS DISTINCT FROM '{_ONE_WRITER_INDEX}'" in _function_ddl(script, "grant_transition")
+    # A commit never writes a MODIFIED or EXCLUSIVE row, so it has no trap and
+    # no subtransaction.
+    assert "EXCEPTION WHEN" not in _function_ddl(script, "commit_cas")
 
     check = re.search(r"CHECK \(state IN \((.*?)\)\)", script)
     assert check is not None
@@ -712,7 +714,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.schema_version()")
     assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
     cur.execute(f"SELECT {schema}.grant_transition('t', 'a1', 'w', 'SHARED', 0)")
-    cur.execute(f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
+    cur.execute(f"SELECT outcome, current_version FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
     assert cur.fetchone() == ("win", 2)
     cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
     assert cur.fetchone() == (2,)
@@ -727,7 +729,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
             cur.execute(write)
     cur.execute("RESET ROLE")
     cur.execute(f"SELECT agent, state FROM {schema}.agent_states WHERE tenant_id = 't'")
-    assert cur.fetchall() == [("w", "MODIFIED")]
+    assert cur.fetchall() == [("w", "SHARED")]
 
     cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {_IT_OTHER}")
     cur.execute(f"SET ROLE {_IT_OTHER}")
@@ -744,9 +746,10 @@ def _assert_role_boundaries(cur, schema: str) -> None:
 @pytest.mark.real_substrate
 def test_schema_forbids_two_me_holders(pg_dsn) -> None:
     """At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. A
-    direct write of a second one fails on the index, both functions turn the
-    violation into other_holder without moving anything, other faults stay
-    loud, and the holder's own upgrades are not refused."""
+    direct write of a second one fails on the index, the grant transition turns
+    the violation into other_holder without moving anything, a commit across a
+    holder is refused by its grant leg alone, other faults stay loud, and the
+    holder's own upgrades are not refused."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     _provision(pg_dsn)
@@ -754,7 +757,7 @@ def test_schema_forbids_two_me_holders(pg_dsn) -> None:
         cur.execute(pg_spike_sql.build_mutant_arbitration_ddl(_IT_SCHEMA))
         _assert_direct_second_holder_refused(cur)
         _assert_grant_transition_refuses_second_holder(cur)
-        _assert_mutant_commit_refused_by_the_index(cur)
+        _assert_grant_leg_alone_refuses_a_commit_across_a_holder(cur)
         _assert_faults_stay_loud(cur)
         _assert_holder_keeps_its_own_upgrades(cur)
     _assert_index_is_what_refuses(pg_dsn)
@@ -800,22 +803,23 @@ def _assert_grant_transition_refuses_second_holder(cur) -> None:
     assert _decided_rows(cur, _TENANT_B) == before
 
 
-def _assert_mutant_commit_refused_by_the_index(cur) -> None:
-    """With no grant leg, the index still denies a commit across a holder, and
-    the denied commit moves neither the version nor the content hash."""
+def _assert_grant_leg_alone_refuses_a_commit_across_a_holder(cur) -> None:
+    """A commit across a holder is refused, and moves neither the version nor
+    the content hash. The same function without its grant leg wins and
+    invalidates the holder: a winning commit adds no writer, so the index
+    cannot stop it, and the grant leg is the only guard."""
     _seed_artifact(cur, _TENANT_A, "mutant")
     assert _grant(cur, _TENANT_A, "mutant", ("h", "EXCLUSIVE", 0)) == "win"
-    assert _mutant_commit(cur, (_TENANT_A, "mutant"), "w") == ("other_holder", 1)
+    before = _decided_rows(cur, _TENANT_A)
+    assert _commit(cur, _TENANT_A, "mutant", "w") == ("other_holder", 1)
+    assert _decided_rows(cur, _TENANT_A) == before
+    assert _mutant_commit(cur, (_TENANT_A, "mutant"), "w") == ("win", 2)
     cur.execute(
-        f"SELECT version, content_hash FROM {_IT_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = 'mutant'",
+        f"SELECT agent, state FROM {_IT_SCHEMA}.agent_states WHERE tenant_id = %s AND artifact_id = 'mutant' "
+        "ORDER BY agent",
         (_TENANT_A,),
     )
-    assert cur.fetchone() == (1, None)
-    cur.execute(
-        f"SELECT agent FROM {_IT_SCHEMA}.agent_states WHERE tenant_id = %s AND artifact_id = 'mutant'",
-        (_TENANT_A,),
-    )
-    assert cur.fetchall() == [("h",)]
+    assert cur.fetchall() == [("h", "INVALID"), ("w", "SHARED")]
 
 
 def _assert_faults_stay_loud(cur) -> None:

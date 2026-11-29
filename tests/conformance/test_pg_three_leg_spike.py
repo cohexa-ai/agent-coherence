@@ -231,7 +231,7 @@ def test_win_bumps_version_and_lands_payload_and_grant(conn) -> None:
     assert (outcome, current) == (OUTCOME_WIN, 2)
     artifact, states = _snapshot(conn)
     assert artifact == (2, 0, "c1", "tok1")
-    assert states == [(_AGENT_A, "MODIFIED", 0)], "the winner's grant lands in the same step"
+    assert states == [(_AGENT_A, "SHARED", None)], "the winner ends SHARED in the same step, its claim untouched"
 
 
 def test_expected_behind_yields_version_mismatch_without_mutation(conn) -> None:
@@ -284,8 +284,8 @@ def test_absent_read_generation_is_admitted(conn) -> None:
     outcome, current = _arbitrate(conn, agent=_AGENT_A, expected_version=1)
     assert (outcome, current) == (OUTCOME_WIN, 2)
     # (b) A row PRESENT with NULL read_generation: still absent, still admitted.
-    # First downgrade the winner's own MODIFIED grant (landed by the win path),
-    # so the grant leg is quiet and the fence disposition is what decides.
+    # The win left A SHARED, so the grant leg is quiet and the fence
+    # disposition is what decides.
     _grant(conn, _AGENT_A, "SHARED", None)
     _grant(conn, _AGENT_B, "SHARED", None)
     outcome, current = _arbitrate(conn, agent=_AGENT_B, expected_version=2)
@@ -747,8 +747,8 @@ def _assert_exactly_one_winner(dsn: str, results: list[dict], *, pre_version: in
     assert version == pre_version + 1, f"exactly one write must land, got version {version}: {results}"
     assert len(wins) <= 1, f"two winners is a lost update: {results}"
     # Peer-committed ⇒ the version leg fires first (the shipped precedence
-    # pin): every typed loser must see version_mismatch, never other_holder
-    # against the winner's own MODIFIED grant.
+    # pin): every typed loser must see version_mismatch. The winner ends
+    # SHARED, so no loser can meet it as a holder either.
     assert all(r["outcome"] == OUTCOME_VERSION_MISMATCH for r in losers), results
     if wins:
         assert content_hash == wins[0]["payload"], "the winner's bytes did not survive — a loser left a trace"
@@ -835,9 +835,10 @@ def test_race_pessimistic_holder_denies_optimistic_committers(spike_pg) -> None:
 
 def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
     """A mid-race grant transition INSERTs a NEW agent_states row — the
-    phantom case only the anchor lock chain forces into view. Exactly one of
-    the two becomes the holder: whichever reaches the anchor first wins and
-    the other is told other_holder, consistent with the authoritative read."""
+    phantom case only the anchor lock chain forces into view. The newcomer
+    ends the only holder either way: if the committer reaches the anchor
+    first it wins and ends SHARED, so the grant lands after it; if the grant
+    lands first, the committer's fresh grant-leg read sees it."""
     _reset_rows(spike_pg)
     harness = ProcessRaceHarness(timeout_sec=60.0)
     result = harness.race(
@@ -862,11 +863,11 @@ def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
             states = {agent: state for agent, state, _g in cur.fetchall()}
     observed = (committer, newcomer, version, content_hash, states)
     if committer["outcome"] == OUTCOME_WIN:
-        # The committer beat the insert through the anchor chain and became the
-        # holder; the newcomer's grant then met the one-writer index.
+        # The committer beat the insert through the anchor chain and ended
+        # SHARED, a reader; the newcomer's grant then took the artifact.
         assert (version, content_hash) == (2, "payload-committer"), observed
-        assert newcomer["outcome"] == OUTCOME_OTHER_HOLDER, observed
-        assert states == {"committer": "MODIFIED"}, observed
+        assert newcomer["outcome"] == OUTCOME_WIN, observed
+        assert states == {"committer": "SHARED", "newcomer": "EXCLUSIVE"}, observed
     elif committer["outcome"] == OUTCOME_OTHER_HOLDER:
         # The insert committed first; the committer's fresh grant-leg read saw it.
         assert (version, content_hash) == (1, None), observed
@@ -1031,23 +1032,29 @@ def test_forced_fence_zombie_deterministically_sees_stale_read_generation(spike_
     )
 
 
-def _call_as_writer(conn, statement: str) -> tuple[str, int]:
-    """One arbitration call by the teeth check's writer, at version 1."""
+def _call_in_savepoint(conn, statement: str) -> tuple[str, int]:
+    """One arbitration call by the teeth check's writer, at version 1, inside a
+    savepoint that is rolled back so the next call sees the same rows."""
     with conn.cursor() as cur:
+        cur.execute("SAVEPOINT teeth")
         cur.execute(statement, (_ARTIFACT, "writer", 1, "teeth-c", "teeth-t"))
-        return cur.fetchone()
+        outcome = cur.fetchone()
+        cur.execute("ROLLBACK TO SAVEPOINT teeth")
+        return outcome
 
 
 def test_mutant_without_grant_leg_admits_what_the_real_function_denies(spike_pg) -> None:
     """The teeth check, as a 2x2: the real function and the same function with
     its grant leg stripped, each with the one-writer index present and then
-    dropped. With the index both deny; without it the real function still
-    denies from its grant leg alone and the mutant admits. A spike that cannot
-    fail proves nothing; this proves it can.
+    dropped. The real function denies from its grant leg alone and the mutant
+    admits, whether or not the index is there: a winning commit adds no
+    writer, so the index never sees it. A spike that cannot fail proves
+    nothing; this proves it can.
 
     Everything from the mutant's CREATE on runs on one connection in one
-    transaction that is rolled back, so the index, the rows and the absence of
-    the mutant all come back."""
+    transaction that is rolled back, and each call in a savepoint that is
+    rolled back, so every call sees the seeded rows and the index, the rows
+    and the absence of the mutant all come back."""
     _reset_rows(spike_pg)
     with _connect(spike_pg, autocommit=True) as seed:
         _grant(seed, "holder", "EXCLUSIVE", 0)
@@ -1057,19 +1064,19 @@ def test_mutant_without_grant_leg_admits_what_the_real_function_denies(spike_pg)
     try:
         with conn.cursor() as cur:
             cur.execute(build_mutant_arbitration_ddl())
-        with_index = (_call_as_writer(conn, ARBITRATE_SQL), _call_as_writer(conn, MUTANT_ARBITRATE_SQL))
+        with_index = (_call_in_savepoint(conn, ARBITRATE_SQL), _call_in_savepoint(conn, MUTANT_ARBITRATE_SQL))
         with conn.cursor() as cur:
             cur.execute(DROP_ONE_WRITER_INDEX_SQL)
-        without_index = (_call_as_writer(conn, ARBITRATE_SQL), _call_as_writer(conn, MUTANT_ARBITRATE_SQL))
+        without_index = (_call_in_savepoint(conn, ARBITRATE_SQL), _call_in_savepoint(conn, MUTANT_ARBITRATE_SQL))
     finally:
         conn.rollback()
         conn.close()
 
-    assert with_index == ((OUTCOME_OTHER_HOLDER, 1), (OUTCOME_OTHER_HOLDER, 1))
-    assert without_index == ((OUTCOME_OTHER_HOLDER, 1), (OUTCOME_WIN, 2)), (
-        "the grant-leg mutant should have admitted once the index was gone; if it "
-        "denies too, the other_holder scenarios are not exercising the grant leg"
+    assert with_index == ((OUTCOME_OTHER_HOLDER, 1), (OUTCOME_WIN, 2)), (
+        "the grant-leg mutant should have admitted; if it denies too, the "
+        "other_holder scenarios are not exercising the grant leg"
     )
+    assert without_index == with_index
     with _connect(spike_pg, autocommit=True) as check, check.cursor() as cur:
         cur.execute(
             "SELECT count(*) FROM pg_indexes WHERE schemaname = %s AND indexname = 'agent_states_one_me_holder'",

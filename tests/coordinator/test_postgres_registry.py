@@ -127,15 +127,19 @@ def test_keys_are_hex_whatever_the_spelling() -> None:
 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
-    """Every statement the module sends names the binding's tenant, except the
-    bind check, which reads the sentinel's reserved tenant."""
+    """Every read the module sends names the binding's tenant, except the bind
+    check, which reads the sentinel's reserved tenant; every function call
+    passes the tenant as its first argument."""
     statements = {name: value for name, value in vars(pg_registry).items() if name.startswith("_SQL_")}
-    assert statements, "no SQL constants found"
+    calls = {name: value for name, value in vars(pg_registry).items() if name.startswith("_CALL_")}
+    assert statements and calls, "no SQL constants found"
     for name, sql in statements.items():
         if name == "_SQL_BIND_CHECK":
             assert "tenant_id = %s" in sql
             continue
         assert re.search(r"\btenant_id = %s", sql), name
+    for name, sql in calls.items():
+        assert re.search(r"FROM \{sch\}\.\w+\(%s,", sql) or re.search(r"SELECT \{sch\}\.\w+\(%s,", sql), name
 
 
 @pytest.mark.parametrize("member", sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"}))
@@ -408,3 +412,286 @@ def test_classifier_maps_real_driver_errors(store) -> None:
         assert exc.__cause__ is None and exc.__suppress_context__
     else:
         pytest.fail("a server error was not raised")
+
+
+# --- commit_cas ----------------------------------------------------------------
+
+
+def _rows(cur, artifact: UUID, tenant: str = _TENANT) -> tuple:
+    """What a refused commit must not move: the artifact row and its agent rows."""
+    cur.execute(
+        f"SELECT version, owner_generation, content_hash, commit_token, size_tokens, last_writer_id "
+        f"FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
+        (tenant, artifact.hex),
+    )
+    artifact_row = cur.fetchone()
+    cur.execute(
+        f"SELECT agent, state, read_generation, granted_at_tick, last_observed_version "
+        f"FROM {_SCHEMA}.agent_states WHERE tenant_id = %s AND artifact_id = %s ORDER BY agent",
+        (tenant, artifact.hex),
+    )
+    return artifact_row, tuple(cur.fetchall())
+
+
+def _commit(reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID, expected: int, **extra: object):
+    return reg.commit_cas(artifact, agent, expected_version=expected, content_hash=extra.pop("content_hash", "c1"), **extra)
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_win_bumps_version_and_ends_the_committer_shared(store) -> None:
+    artifact, committer, reader, gone = uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, reader, {"state": "SHARED", "read_generation": 0})
+        _seed_state(cur, artifact, gone, {"state": "INVALID"})
+    reg = store.registry()
+
+    won, invalidated = _commit(reg, artifact, committer, 1, size_tokens=42)
+    assert (won.id, won.version, won.content_hash, won.size_tokens, won.name) == (
+        artifact, 2, "c1", 42, f"{artifact.hex}.md",
+    )
+    assert invalidated == [reader]
+    with store.owner() as conn, conn.cursor() as cur:
+        (version, generation, content_hash, token, size, writer), states = _rows(cur, artifact)
+    assert (version, generation, content_hash, size, writer) == (2, 0, "c1", 42, committer.hex)
+    assert re.fullmatch(r"[0-9a-f]{32}", token)
+    assert states == tuple(sorted([
+        (committer.hex, "SHARED", None, None, 2),
+        (reader.hex, "INVALID", 0, None, None),
+        (gone.hex, "INVALID", None, None, None),
+    ]))
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_behind_is_a_version_mismatch_that_moves_nothing(store) -> None:
+    artifact, a, b = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    _commit(reg, artifact, a, 1)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _rows(cur, artifact)
+    refused = _commit(reg, artifact, b, 1, content_hash="loser")
+    assert (refused.reason, refused.current_version) == ("version_mismatch", 2)
+    assert (refused.captured_generation, refused.owner_generation) == (None, None)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("holder_state", ["EXCLUSIVE", "MODIFIED"])
+def test_commit_cas_across_a_holder_is_other_holder_that_moves_nothing(store, holder_state: str) -> None:
+    artifact, holder, committer = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, holder, {"state": holder_state, "read_generation": 0})
+        _seed_state(cur, artifact, committer, {"state": "SHARED", "read_generation": 0})
+        before = _rows(cur, artifact)
+    refused = _commit(store.registry(), artifact, committer, 1)
+    assert (refused.reason, refused.current_version) == ("other_holder", 1)
+    assert (refused.captured_generation, refused.owner_generation) == (0, 0)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_with_a_superseded_claim_is_stale_then_behind(store) -> None:
+    artifact, zombie, peer = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=1)
+        _seed_state(cur, artifact, zombie, {"state": "INVALID", "read_generation": 0})
+        before = _rows(cur, artifact)
+    reg = store.registry()
+    refused = _commit(reg, artifact, zombie, 1)
+    assert (refused.reason, refused.current_version) == ("stale_read_generation", 1)
+    assert (refused.captured_generation, refused.owner_generation) == (0, 1)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+    # Once a peer's commit moves the version, the version leg decides first.
+    _commit(reg, artifact, peer, 1)
+    refused = _commit(reg, artifact, zombie, 1)
+    assert (refused.reason, refused.current_version) == ("version_mismatch", 2)
+    assert (refused.captured_generation, refused.owner_generation) == (0, 1)
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_grant_leg_outranks_the_fence(store) -> None:
+    """A committer whose claim is superseded meets a holder: the grant leg
+    decides first, and the refusal still carries the committer's pair."""
+    artifact, holder, zombie = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=1)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 1})
+        _seed_state(cur, artifact, zombie, {"state": "INVALID", "read_generation": 0})
+    refused = _commit(store.registry(), artifact, zombie, 1)
+    assert (refused.reason, refused.current_version) == ("other_holder", 1)
+    assert (refused.captured_generation, refused.owner_generation) == (0, 1)
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_admits_an_absent_claim(store) -> None:
+    artifact, fresh, nulled = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, owner_generation=3)
+        _seed_state(cur, artifact, nulled, {"state": "SHARED", "read_generation": None})
+    reg = store.registry()
+    won, _ = _commit(reg, artifact, fresh, 1)
+    assert won.version == 2
+    won, _ = _commit(reg, artifact, nulled, 2)
+    assert won.version == 3
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_corruption_outranks_a_holder(store) -> None:
+    artifact, holder, committer = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, holder, {"state": "MODIFIED", "read_generation": 0})
+        before = _rows(cur, artifact)
+    reg = store.registry()
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    assert _commit(reg, artifact, committer, 5) == CasCorruption(1)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+def test_the_pair_read_returns_both_halves_from_one_row(store) -> None:
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=4, owner_generation=2)
+    got, generation = store.registry().get_artifact_and_generation(artifact)
+    assert (got.version, generation) == (4, 2)
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_on_a_missing_artifact_raises_key_error(store) -> None:
+    artifact = uuid4()
+    reg = store.registry()
+    with pytest.raises(KeyError):
+        _commit(reg, artifact, uuid4(), 1)
+    with store.owner() as conn, conn.cursor() as cur:
+        # An anchor with no artifact row: the deciding read finds nothing.
+        cur.execute(f"INSERT INTO {_SCHEMA}.anchor (tenant_id, artifact_id) VALUES (%s, %s)", (_TENANT, artifact.hex))
+    with pytest.raises(KeyError):
+        _commit(reg, artifact, uuid4(), 1)
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_refuses_a_missing_expected_version_before_sending(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        before = _rows(cur, artifact)
+    reg = store.registry()
+    for bad in (None, True, "1"):
+        with pytest.raises(ValueError):
+            _commit(reg, artifact, uuid4(), bad)
+    with pytest.raises(ValueError):
+        _commit(reg, artifact, uuid4(), 1, size_tokens=True)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+        with pytest.raises(psycopg.DatabaseError) as raised:
+            cur.execute(
+                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k')", (_TENANT, artifact.hex)
+            )
+        assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
+        assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+def test_commit_cas_keeps_the_size_unless_given_and_the_winner_commits_again(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        cur.execute(f"UPDATE {_SCHEMA}.artifacts SET size_tokens = 9 WHERE artifact_id = %s", (artifact.hex,))
+        _seed_state(cur, artifact, agent, {"state": "EXCLUSIVE", "read_generation": 0, "granted_at_tick": 4})
+    reg = store.registry()
+    won, _ = _commit(reg, artifact, agent, 1)
+    assert won.size_tokens == 9
+    with store.owner() as conn, conn.cursor() as cur:
+        _, states = _rows(cur, artifact)
+        cur.execute(f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE artifact_id = %s", (artifact.hex,))
+        (first_token,) = cur.fetchone()
+    # The committer held EXCLUSIVE: it ends SHARED, its grant tick kept and no epoch move.
+    assert states == ((agent.hex, "SHARED", 0, 4, 2),)
+    won, _ = _commit(reg, artifact, agent, 2, size_tokens=11)
+    assert (won.version, won.size_tokens) == (3, 11)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT commit_token, owner_generation FROM {_SCHEMA}.artifacts WHERE artifact_id = %s", (artifact.hex,))
+        token, generation = cur.fetchone()
+    assert token != first_token and generation == 0
+
+
+def _waiting_backend(dsn: str, pid: int, deadline: float) -> None:
+    """Block until backend ``pid`` waits on a lock, or fail at ``deadline``."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        while time.monotonic() < deadline:
+            row = conn.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (pid,)).fetchone()
+            if row and row[0] == "Lock":
+                return
+            time.sleep(0.01)
+    pytest.fail(f"backend {pid} never waited on a lock")
+
+
+@pytest.mark.real_substrate
+def test_indeterminate_raises_typed_never_returns(store) -> None:
+    """A commit that lost its connection while waiting on the store raises
+    CasIndeterminate, returns nothing, and the next call reconnects."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry(lock_timeout_ms=30000)
+    pid = _backend_pid(reg)
+    outcome: list[object] = []
+
+    def _blocked_commit() -> None:
+        try:
+            outcome.append(_commit(reg, artifact, uuid4(), 1))
+        except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+            outcome.append(exc)
+
+    blocker = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        blocker.execute(f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (artifact.hex,))
+        worker = threading.Thread(target=_blocked_commit)
+        worker.start()
+        _waiting_backend(store.dsn, pid, time.monotonic() + 10)
+        with store.owner() as conn:
+            conn.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        worker.join(10)
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert len(outcome) == 1 and isinstance(outcome[0], CasIndeterminate), outcome
+    won, _ = _commit(reg, artifact, uuid4(), 1)
+    assert won.version == 2
+
+
+@pytest.mark.real_substrate
+def test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        before = _rows(cur, artifact)
+    reg = store.registry(lock_timeout_ms=200)
+    blocker = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        blocker.execute(f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE artifact_id = %s", (artifact.hex,))
+        with pytest.raises(CasRetryable) as raised:
+            _commit(reg, artifact, uuid4(), 1)
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert raised.value.cause == "55P03"
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before

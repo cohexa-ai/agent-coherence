@@ -75,19 +75,21 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres import provisioning as _prov
 from ccs.coordinator.registry_protocol import (
+    CasResult,
     ReclamationSlot,
     RetentionPolicy,
     acquire_by_deadline,
     note_guard_won,
+    refusal_with_generation_pair,
 )
 from ccs.core.exceptions import CasIndeterminate, CasRetryable, WatchdogAbandoned
 from ccs.core.states import MESIState, TransientState
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, CasCorruption
 
 if TYPE_CHECKING:
     from threading import Event
@@ -122,6 +124,12 @@ _SQL_AGENT_ROW = (
 )
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
+)
+
+# Every function the module calls. The tenant is always the first argument.
+_CALL_COMMIT_CAS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
 )
 
 
@@ -185,6 +193,43 @@ def _require_tenant(tenant: object) -> str:
     if not isinstance(tenant, str) or not tenant or "\x00" in tenant or tenant == _prov.SENTINEL_TENANT_ID:
         raise ValueError(f"unusable tenant: {tenant!r}")
     return tenant
+
+
+@dataclass(frozen=True)
+class _CasWrite:
+    """An optimistic commit's request, checked before anything is sent."""
+
+    expected_version: int
+    content_hash: str
+    size_tokens: int | None
+
+    def __post_init__(self) -> None:
+        _require_int("expected_version", self.expected_version)
+        if self.size_tokens is not None:
+            _require_int("size_tokens", self.size_tokens)
+        if not isinstance(self.content_hash, str):
+            raise ValueError(f"content_hash must be a string, not {self.content_hash!r}")
+
+
+def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> CasResult:
+    """The shipped outcome of one arbitration row: the won artifact and the
+    agents it invalidated, a refusal carrying its deciding pair, or corruption."""
+    outcome, current, captured, owner, invalidated, name, size_tokens = row
+    if outcome == _prov.OUTCOME_WIN:
+        artifact = Artifact(
+            id=UUID(_key(artifact_id)), name=name, version=current, content_hash=content_hash, size_tokens=size_tokens
+        )
+        return artifact, [UUID(hex=agent) for agent in invalidated]
+    if outcome == _prov.OUTCOME_CORRUPTION:
+        return CasCorruption(current)
+    if outcome in _REFUSALS:
+        return refusal_with_generation_pair(outcome, current, (captured, owner))
+    raise PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
+
+
+_REFUSALS = frozenset(
+    {_prov.OUTCOME_VERSION_MISMATCH, _prov.OUTCOME_OTHER_HOLDER, _prov.OUTCOME_STALE_READ_GENERATION}
+)
 
 
 def _key(value: UUID | str) -> str:
@@ -320,6 +365,10 @@ class PostgresArtifactRegistry:
         about = params[0] if params else None
         return self._run(_Call(_Kind.READ, about, self._sql(template), (self._config.tenant, *params)))
 
+    def _mutate(self, template: str, about: object, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
+        """One call to a definer function, the tenant passed first."""
+        return self._run(_Call(_Kind.MUTATE, about, self._sql(template), (self._config.tenant, *params)))
+
     def close(self) -> None:
         """Close the connection. A later call reconnects."""
         with self._lock:
@@ -344,6 +393,31 @@ class PostgresArtifactRegistry:
             yield
         finally:
             self._lock.release()
+
+    # -- commits ----------------------------------------------------------------
+
+    def commit_cas(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> CasResult:
+        """One optimistic commit, arbitrated by the store in one call: the
+        version, another agent's write grant and the committer's fence claim,
+        in that order after corruption. A win invalidates every other copy and
+        leaves the committer SHARED; a refusal carries the pair that decided
+        it. ``content``, ``tick`` and ``trigger`` are accepted and unused: the
+        store keeps hashes, not bodies, and keeps no state log."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
+        (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
+        return _cas_result(artifact_id, row, content_hash)
 
     # -- reads ------------------------------------------------------------------
 
@@ -440,6 +514,7 @@ class PostgresArtifactRegistry:
 HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
+        "commit_cas",
         "coordinator_epoch",
         "get_agent_state",
         "get_agent_transient",
