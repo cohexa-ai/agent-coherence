@@ -936,3 +936,127 @@ def test_refusal_pairs_come_from_the_deciding_read_under_a_racing_peer(store) ->
         if reason == "stale_read_generation":
             assert gap == 1, "a stale refusal reported a claim that was not behind the owner generation"
     assert ("stale_read_generation", 1) in seen, f"the race starved: {sorted(seen)}"
+
+
+# --- fenced persist -------------------------------------------------------------
+
+
+def _artifact(artifact: UUID, version: int, content_hash: str = "p1"):
+    from ccs.core.types import Artifact  # noqa: PLC0415
+
+    return Artifact(id=artifact, name=f"{artifact.hex}.md", version=version, content_hash=content_hash, size_tokens=5)
+
+
+def _token(cur, artifact: UUID) -> str | None:
+    cur.execute(f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE artifact_id = %s", (artifact.hex,))
+    return cur.fetchone()[0]
+
+
+@pytest.mark.real_substrate
+def test_a_holder_persists_the_next_version_as_given(store) -> None:
+    artifact, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_state(artifact, holder, MESIState.MODIFIED, trigger="write", tick=1)
+    reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "body", last_writer=holder, fence_agent_id=holder)
+    got = reg.get_artifact(artifact)
+    assert (got.version, got.content_hash, got.size_tokens) == (2, "p1", 5)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT last_writer_id, updated_at IS NOT NULL FROM {_SCHEMA}.artifacts WHERE artifact_id = %s",
+            (artifact.hex,),
+        )
+        assert cur.fetchone() == (holder.hex, True)
+        assert re.fullmatch(r"[0-9a-f]{32}", _token(cur, artifact))
+
+
+@pytest.mark.real_substrate
+def test_a_shared_agent_with_a_current_claim_persists_the_unchanged_version(store) -> None:
+    """The kit's fence race persists from a SHARED agent at the unchanged
+    version; the fence admits it, so it lands."""
+    artifact, zombie, stranger = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_state(artifact, zombie, MESIState.SHARED, trigger="fetch", tick=0)
+    reg.set_artifact_and_content(artifact, _artifact(artifact, 1, "late"), "x", fence_agent_id=zombie)
+    assert reg.get_artifact(artifact).content_hash == "late"
+    reg.set_artifact_and_content(artifact, _artifact(artifact, 1, "stranger"), "x", fence_agent_id=stranger)
+    assert reg.get_artifact(artifact).content_hash == "stranger"
+
+
+@pytest.mark.real_substrate
+def test_the_fence_refuses_a_superseded_claim_first(store) -> None:
+    artifact, zombie = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    reg.set_agent_state(artifact, zombie, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, zombie, MESIState.INVALID, trigger="reclaim_heartbeat", tick=2)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _rows(cur, artifact)
+    from ccs.core.exceptions import StaleReadGeneration  # noqa: PLC0415
+
+    with pytest.raises(StaleReadGeneration) as raised:
+        reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "x", fence_agent_id=zombie)
+    assert (raised.value.captured_generation, raised.value.owner_generation) == (0, 1)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+def test_a_preempted_holder_cannot_overwrite_the_preempting_commit(store) -> None:
+    """Across two registries: the holder is preempted by another host's write
+    (no owner generation move), that host commits, and the late persist is
+    refused instead of overwriting it."""
+    from ccs.core.exceptions import CommitNotAllowed  # noqa: PLC0415
+
+    artifact, slow, fast = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    here, there = store.registry(), store.registry()
+    here.set_agent_state(artifact, slow, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    there.set_agent_state(artifact, slow, MESIState.INVALID, trigger="write", tick=2)
+    there.set_agent_state(artifact, fast, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    there.set_artifact_and_content(artifact, _artifact(artifact, 2, "fast"), "x", fence_agent_id=fast)
+    there.set_agent_state(artifact, fast, MESIState.MODIFIED, trigger="commit", tick=3)
+    with pytest.raises(CommitNotAllowed) as raised:
+        here.set_artifact_and_content(artifact, _artifact(artifact, 2, "slow"), "x", fence_agent_id=slow)
+    assert (raised.value.captured_generation, raised.value.owner_generation) == (0, 0)
+    got = here.get_artifact(artifact)
+    assert (got.version, got.content_hash) == (2, "fast")
+
+
+@pytest.mark.real_substrate
+def test_a_late_promotion_cannot_take_back_a_preempted_artifact(store) -> None:
+    """The holder's persist lands, another host preempts it and commits, and
+    the holder's own promotion is then refused: it stays INVALID and the other
+    host's version stands."""
+    from ccs.core.exceptions import CommitNotAllowed  # noqa: PLC0415
+
+    artifact, slow, fast = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    here, there = store.registry(), store.registry()
+    here.set_agent_state(artifact, slow, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    here.set_artifact_and_content(artifact, _artifact(artifact, 2, "slow"), "x", fence_agent_id=slow)
+    there.set_agent_state(artifact, slow, MESIState.INVALID, trigger="write", tick=2)
+    there.set_agent_state(artifact, fast, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    there.set_artifact_and_content(artifact, _artifact(artifact, 3, "fast"), "x", fence_agent_id=fast)
+    there.set_agent_state(artifact, fast, MESIState.MODIFIED, trigger="commit", tick=3)
+    with pytest.raises(CommitNotAllowed):
+        here.set_agent_state(artifact, slow, MESIState.MODIFIED, trigger="commit", tick=4)
+    assert here.get_agent_state(artifact, slow) is MESIState.INVALID
+    assert here.get_agent_state(artifact, fast) is MESIState.MODIFIED
+    assert here.get_artifact(artifact).content_hash == "fast"
+
+
+@pytest.mark.real_substrate
+def test_a_persist_on_a_missing_artifact_raises_key_error(store) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg = store.registry()
+    with pytest.raises(KeyError):
+        reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "x", fence_agent_id=agent)
+    with pytest.raises(KeyError):
+        reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "x")

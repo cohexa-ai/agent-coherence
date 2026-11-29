@@ -349,6 +349,69 @@ BEGIN
 END;
 $ccs$;
 
+-- The pessimistic persist: write the artifact as given, after the fence and
+-- the holder check a concurrent writer on another host could otherwise slip
+-- past. With a fence agent, a present claim behind the owner generation is
+-- refused first (stale_read_generation), then an agent whose grant another
+-- writer revoked (not_held: its row is INVALID); an agent with no row is
+-- admitted, as the fence admits an absent claim. Without one, the write is
+-- unconditional. A missing artifact is a loud error either way.
+CREATE FUNCTION ccs_spike.set_artifact_and_content(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_fence_agent text,
+    p_name text,
+    p_version bigint,
+    p_content_hash text,
+    p_size_tokens bigint,
+    p_last_writer text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    SELECT a.owner_generation, s.state, s.read_generation
+        INTO STRICT owner_gen, v_state, captured_generation
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_fence_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF p_fence_agent IS NOT NULL THEN
+        IF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+            outcome := 'stale_read_generation'; RETURN;
+        END IF;
+        IF v_state = 'INVALID' THEN
+            outcome := 'not_held'; RETURN;
+        END IF;
+    END IF;
+    UPDATE artifacts a
+        SET name = p_name,
+            version = p_version,
+            content_hash = p_content_hash,
+            size_tokens = p_size_tokens,
+            last_writer_id = p_last_writer,
+            commit_token = p_commit_token,
+            updated_at = now()
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    outcome := 'win';
+END;
+$ccs$;
+
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
 -- Marking creates an INVALID row when the agent has none; a missing artifact
 -- is a loud error. Clearing a missing artifact or row changes nothing.
@@ -415,6 +478,7 @@ AS $ccs$ SELECT 1 $ccs$;
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
@@ -432,6 +496,7 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
 
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;

@@ -91,10 +91,12 @@ from ccs.coordinator.registry_protocol import (
     refusal_with_generation_pair,
 )
 from ccs.core.exceptions import (
+    STALE_READ_GENERATION_REASON,
     CasIndeterminate,
     CasRetryable,
     CommitNotAllowed,
     OtherHolder,
+    StaleReadGeneration,
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
@@ -141,6 +143,10 @@ _CALL_SET_AGENT_STATE = (
     "FROM {sch}.set_agent_state(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_SET_TRANSIENT = "SELECT {sch}.set_agent_transient(%s, %s, %s, %s, %s)"
+_CALL_PERSIST = (
+    "SELECT outcome, captured_generation, owner_gen "
+    "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
@@ -282,6 +288,26 @@ def _transition_refusal(artifact_id: UUID, agent_id: UUID, row: tuple[Any, ...])
         pair = {} if captured is None else {"captured_generation": captured, "owner_generation": owner}
         message = f"commit_not_allowed agent={agent_id} artifact={artifact_id} (no write grant held)"
         return CommitNotAllowed(message, **pair)
+    return PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
+
+
+def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one persist row, or None when it landed."""
+    outcome, captured, owner = row
+    if outcome == _prov.OUTCOME_WIN:
+        return None
+    if outcome == _prov.OUTCOME_STALE_READ_GENERATION:
+        return StaleReadGeneration(
+            f"{STALE_READ_GENERATION_REASON} agent={agent_id} artifact={artifact_id} "
+            f"read_gen={captured} owner_gen={owner}",
+            captured_generation=captured,
+            owner_generation=owner,
+        )
+    if outcome == _prov.OUTCOME_NOT_HELD:
+        pair = {} if captured is None else {"captured_generation": captured, "owner_generation": owner}
+        return CommitNotAllowed(
+            f"commit_not_allowed agent={agent_id} artifact={artifact_id} (write grant revoked)", **pair
+        )
     return PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
 
 
@@ -472,6 +498,38 @@ class PostgresArtifactRegistry:
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return _cas_result(artifact_id, row, content_hash)
 
+    def set_artifact_and_content(
+        self,
+        artifact_id: UUID,
+        artifact: Artifact,
+        content: str,
+        *,
+        last_writer: UUID | None = None,
+        fence_agent_id: UUID | None = None,
+    ) -> None:
+        """Persist the artifact as given, in one call. With ``fence_agent_id``
+        the store first applies the read-generation fence, raising
+        ``StaleReadGeneration`` with the pair it compared, then refuses an
+        agent whose write grant another writer revoked with
+        ``CommitNotAllowed``; neither writes anything. ``content`` is accepted
+        and unused: the store keeps the hash, not the body. A missing artifact
+        raises ``KeyError``."""
+        size = None if artifact.size_tokens is None else _require_int("size_tokens", artifact.size_tokens)
+        params = (
+            _key(artifact_id),
+            None if fence_agent_id is None else _key(fence_agent_id),
+            artifact.name,
+            _require_int("version", artifact.version),
+            artifact.content_hash,
+            size,
+            None if last_writer is None else _key(last_writer),
+            uuid4().hex,
+        )
+        (row,) = self._mutate(_CALL_PERSIST, artifact_id, params)
+        refusal = _persist_refusal(artifact_id, fence_agent_id, row)
+        if refusal is not None:
+            raise refusal
+
     # -- transitions --------------------------------------------------------------
 
     def set_agent_state(
@@ -635,6 +693,7 @@ HOSTED_MEMBERS = frozenset(
         "retention_meta",
         "set_agent_state",
         "set_agent_transient",
+        "set_artifact_and_content",
     }
 )
 

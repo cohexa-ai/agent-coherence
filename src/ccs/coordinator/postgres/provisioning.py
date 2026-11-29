@@ -219,6 +219,7 @@ _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 _ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
 _TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
 _SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
+_PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -588,6 +589,69 @@ BEGIN
 END;
 $ccs$;
 
+-- The pessimistic persist: write the artifact as given, after the fence and
+-- the holder check a concurrent writer on another host could otherwise slip
+-- past. With a fence agent, a present claim behind the owner generation is
+-- refused first (stale_read_generation), then an agent whose grant another
+-- writer revoked (not_held: its row is INVALID); an agent with no row is
+-- admitted, as the fence admits an absent claim. Without one, the write is
+-- unconditional. A missing artifact is a loud error either way.
+CREATE FUNCTION {sch}.set_artifact_and_content(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_fence_agent text,
+    p_name text,
+    p_version bigint,
+    p_content_hash text,
+    p_size_tokens bigint,
+    p_last_writer text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = '{missing_artifact}';
+    END IF;
+    SELECT a.owner_generation, s.state, s.read_generation
+        INTO STRICT owner_gen, v_state, captured_generation
+        FROM artifacts a
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_fence_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF p_fence_agent IS NOT NULL THEN
+        IF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+            outcome := '{stale_read_generation}'; RETURN;
+        END IF;
+        IF v_state = 'INVALID' THEN
+            outcome := '{not_held}'; RETURN;
+        END IF;
+    END IF;
+    UPDATE artifacts a
+        SET name = p_name,
+            version = p_version,
+            content_hash = p_content_hash,
+            size_tokens = p_size_tokens,
+            last_writer_id = p_last_writer,
+            commit_token = p_commit_token,
+            updated_at = now()
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    outcome := '{win}';
+END;
+$ccs$;
+
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
 -- Marking creates an INVALID row when the agent has none; a missing artifact
 -- is a loud error. Clearing a missing artifact or row changes nothing.
@@ -709,6 +773,7 @@ def _signatures(sch: str) -> list[str]:
     return [
         f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
+        f"{sch}.set_artifact_and_content({_PERSIST_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
         f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
@@ -745,6 +810,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         holder_states=_HOLDER_STATES_SQL,
         win=OUTCOME_WIN,
         not_held=OUTCOME_NOT_HELD,
+        stale_read_generation=OUTCOME_STALE_READ_GENERATION,
         missing_artifact=MISSING_ARTIFACT_SQLSTATE,
         schema_version=SCHEMA_VERSION,
         version_sig=signatures[-1],

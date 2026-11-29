@@ -106,6 +106,12 @@ MUST_PASS = frozenset(
         (_REG, "test_a_commit_cannot_promote_an_agent_that_no_longer_holds_the_artifact"),
         (_REG, "test_transients_mark_create_and_clear"),
         (_REG, "test_refusal_pairs_come_from_the_deciding_read_under_a_racing_peer"),
+        (_REG, "test_a_holder_persists_the_next_version_as_given"),
+        (_REG, "test_a_shared_agent_with_a_current_claim_persists_the_unchanged_version"),
+        (_REG, "test_the_fence_refuses_a_superseded_claim_first"),
+        (_REG, "test_a_preempted_holder_cannot_overwrite_the_preempting_commit"),
+        (_REG, "test_a_late_promotion_cannot_take_back_a_preempted_artifact"),
+        (_REG, "test_a_persist_on_a_missing_artifact_raises_key_error"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose
