@@ -6,8 +6,8 @@
 The job runs the gated real-substrate tests against a real Postgres server and
 hands the guard pytest's JUnit report. A green pytest exit proves little there:
 every gated test skips when its environment variable is missing, so a job that
-lost its database would pass with eight skips. The guard instead requires each
-named test to have passed, allows exactly two named skips for their stated
+lost its database would pass with every test skipped. The guard instead
+requires each named test to have passed, allows exactly two named skips for their stated
 reasons, and fails on anything else.
 
 The fixture XML below copies the shapes pytest 9 writes: a skip in setup, a
@@ -35,6 +35,7 @@ _TOOL_PATH = _REPO_ROOT / "tools" / "real_postgres_guard.py"
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
+_PROV = "tests.coordinator.test_postgres_provisioning"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
 MUST_PASS = frozenset(
@@ -45,6 +46,12 @@ MUST_PASS = frozenset(
         (_ROW, "test_it_unknown_write_reconciles_on_token_identity"),
         (_ROW, "test_it_xmin_wraparound_is_the_missed_conflict_hazard"),
         (_TIERS, "test_real_postgres_native_cas_conformance"),
+        (_PROV, "test_provisioning_is_one_transaction"),
+        (_PROV, "test_provisioning_has_no_body_column"),
+        (_PROV, "test_tenant_id_is_leading_parameter"),
+        (_PROV, "test_function_hardening_search_path_pinned_and_no_public_execute"),
+        (_PROV, "test_schema_forbids_two_me_holders"),
+        (_PROV, "test_sentinel_rows_present_after_provision"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -57,8 +64,12 @@ SKIP_MESSAGES = {
 FOREIGN_WRITE = (_ROW, "test_it_foreign_write_moves_version_agent_cas_fails")
 DSN_SKIP = "set CCS_TEST_PG_DSN (owner DSN) to run real Postgres tests"
 # The files the real-Postgres job runs; the workflow structure test pins the
-# job's command to the same two.
-JOB_FILES = ("tests/adapters/test_coherent_row.py", "tests/conformance/test_tier_honesty.py")
+# job's command to the same files.
+JOB_FILES = (
+    "tests/adapters/test_coherent_row.py",
+    "tests/conformance/test_tier_honesty.py",
+    "tests/coordinator/test_postgres_provisioning.py",
+)
 
 PASSED = ""
 FAILURE = '<failure message="assert 1 == 2">E   assert 1 == 2</failure>'
@@ -79,7 +90,8 @@ Case = tuple[tuple[str, str], str]
 
 
 def _healthy() -> list[Case]:
-    """Six passes and the two allowed skips, as the job's real run reports them."""
+    """Every must-pass test passing and the two allowed skips, as the job's real
+    run reports them."""
     passes = [(key, PASSED) for key in sorted(MUST_PASS)]
     return passes + [(key, _skip(SKIP_MESSAGES[key])) for key in sorted(ALLOWED_SKIP)]
 
@@ -134,18 +146,18 @@ def _node(key: tuple[str, str]) -> str:
     return f"{key[0]}::{key[1]}"
 
 
-def test_the_tables_are_the_pinned_six_and_two(guard):
-    assert len(guard.MUST_PASS) == 6
+def test_the_tables_are_the_pinned_twelve_and_two(guard):
+    assert len(guard.MUST_PASS) == 12
     assert len(guard.ALLOWED_SKIP) == 2
     assert guard.MUST_PASS == MUST_PASS
     assert dict(guard.ALLOWED_SKIP) == ALLOWED_SKIP
 
 
-def test_six_passes_and_two_expected_skips_pass(judge):
+def test_twelve_passes_and_two_expected_skips_pass(judge):
     exit_code, lines = judge(_healthy())
     assert exit_code == 0
     assert lines[0].startswith("PASS")
-    assert "6 passed" in lines[0]
+    assert "12 passed" in lines[0]
     assert "2 skipped" in lines[0]
 
 
@@ -242,11 +254,11 @@ def test_a_module_that_skipped_itself_at_collection_fails_as_unclassified(judge)
 
 
 def test_named_tests_are_capped_with_a_count_of_the_rest(guard, judge):
-    extras = [((_ROW, f"test_extra_{index:02d}"), PASSED) for index in range(25)]
+    extras = [((_ROW, f"test_extra_{index:02d}"), PASSED) for index in range(guard.MAX_NAMED + 5)]
     exit_code, lines = judge(_healthy() + extras)
     assert exit_code == 1
     assert sum("test_extra_" in line for line in lines) == guard.MAX_NAMED
-    assert any(f"and {25 - guard.MAX_NAMED} more" in line for line in lines)
+    assert any("and 5 more" in line for line in lines)
 
 
 @pytest.mark.parametrize(
@@ -296,7 +308,7 @@ def test_the_cli_on_a_bare_interpreter_returns_the_same_codes(tmp_path, cases, e
 
 @pytest.fixture(scope="module")
 def report_without_credentials(tmp_path_factory) -> Path:
-    """The job's pytest command over its two files, run with no ``CCS_*`` variable set.
+    """The job's pytest command over its files, run with no ``CCS_*`` variable set.
 
     Every gated test then skips, and its skip message says which variable it
     waited for: enough to check the guard's tables against the tests that

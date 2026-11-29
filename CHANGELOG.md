@@ -87,12 +87,13 @@ Alpha — APIs may change before `v1.0`.
 - **CI runs the Postgres binding against a real Postgres server.** A new
   **Real Postgres** job, not a required check, starts a Postgres 17 server
   pinned by image digest and runs the `real_substrate` tests in
-  `tests/adapters/test_coherent_row.py` and
-  `tests/conformance/test_tier_honesty.py` with only `CCS_TEST_PG_DSN` set.
-  These tests skip themselves without their variables, so a guard
-  (`tools/real_postgres_guard.py`) reads the run's JUnit report and fails the
-  job unless six named tests passed and only two skipped, each for its own
-  reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the
+  `tests/adapters/test_coherent_row.py`,
+  `tests/conformance/test_tier_honesty.py` and
+  `tests/coordinator/test_postgres_provisioning.py` with only
+  `CCS_TEST_PG_DSN` set. These tests skip themselves without their variables,
+  so a guard (`tools/real_postgres_guard.py`) reads the run's JUnit report and
+  fails the job unless every test it lists as must-pass passed and only two
+  skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the
   real S3 arm (no `CCS_REAL_S3_BUCKET`). The outside-write test now checks by
   value: after a separate session updates the row from version 1 to 2, the
   agent's `cas_write` at 1 returns a `CasConflict` with `current_token` `"2"`,
@@ -100,6 +101,16 @@ Alpha — APIs may change before `v1.0`.
   version 2. A default-suite test checks the guard's lists against the tests
   the job collects, so a renamed test, a lost marker or an edited skip reason
   fails before it reaches the job.
+- **An internal provisioning script for a Postgres coordinator binding that
+  does not ship yet.**
+  `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
+  returns one SQL script: the tables, the arbitration and grant-transition
+  functions, an index that admits one writer per artifact, and the grants
+  that let `role` call the functions. Nothing in the library applies the
+  script or calls the functions, it is not a supported backend, and its
+  schema may change without a migration. The module docstring states how to
+  apply it and who may call the functions; the Real Postgres job runs its
+  tests.
 
 ### Changed
 

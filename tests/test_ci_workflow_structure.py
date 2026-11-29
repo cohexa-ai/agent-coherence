@@ -913,9 +913,15 @@ REAL_PG_GUARD_STEP = "Check that the gated tests ran"
 REAL_PG_UPLOAD_STEP = "Upload the test report"
 REAL_PG_REPORT = "real-postgres/junit.xml"
 # Frozen on purpose, like FOLDING_SUITES: tests/test_real_postgres_guard.py runs
-# the same two files to check the guard's tables, and a file added here without
-# its tests classified there turns the job red as "unclassified".
-REAL_PG_FILES = frozenset({"tests/adapters/test_coherent_row.py", "tests/conformance/test_tier_honesty.py"})
+# the same files to check the guard's tables, and a file added here without its
+# tests classified there turns the job red as "unclassified".
+REAL_PG_FILES = frozenset(
+    {
+        "tests/adapters/test_coherent_row.py",
+        "tests/conformance/test_tier_honesty.py",
+        "tests/coordinator/test_postgres_provisioning.py",
+    }
+)
 REAL_PG_PYTEST_ARGS = (
     "pytest", "-v", "-rs", "--tb=short", "-m", "real_substrate", "-n", "0", f"--junitxml={REAL_PG_REPORT}",
 )
@@ -962,7 +968,7 @@ def test_the_real_postgres_service_is_pinned_by_digest_and_waits_for_tcp() -> No
 
 
 def test_the_real_postgres_job_runs_the_gated_files_and_nothing_narrows_it() -> None:
-    """The install brings psycopg; the pytest step runs both frozen files with
+    """The install brings psycopg; the pytest step runs the frozen files with
     the fixed options only, and its environment holds exactly the DSN. Nothing
     in the job names a variable that would make an expected skip run."""
     assert REAL_PG_INSTALL in _real_pg_step("Install library + Postgres driver")["run"].splitlines()

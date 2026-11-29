@@ -1,0 +1,490 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""The Postgres binding's provisioning schema, emitted as SQL text.
+
+:func:`render_provisioning_sql` returns the schema the binding needs as one
+script: the tables, the ``SECURITY DEFINER`` arbitration function, the
+grant-transition function, and their privileges. This module only emits text,
+as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
+database driver and nothing in the library applies the script.
+
+Applying the script. Send it whole, as one batch with no parameters: a single
+``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
+Postgres runs a multi-statement batch as one implicit transaction, so a
+failure anywhere leaves nothing behind and no function is visible before its
+privileges are set. A connection with autocommit off must commit afterwards.
+Never split the script, and never pass parameters: the driver would read the
+``%`` in the functions' error messages as placeholders. Unlike a hand-run
+script, it does not wrap itself in ``BEGIN`` and ``COMMIT``: an embedded
+``COMMIT`` would end a caller's open transaction partway through, and after a
+failed statement an embedded ``BEGIN`` would leave an autocommit connection
+inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so even
+a split apply lets no other role reach a function before its ``REVOKE``.
+
+Preconditions: the schema does not exist, the role exists, the provisioning
+user holds CREATE on the database, and no default privileges or event
+triggers grant on the new schema, tables or functions. ``REVOKE ... FROM
+PUBLIC`` does not remove a grant made that way.
+
+The functions are written for READ COMMITTED, Postgres's default. Under
+REPEATABLE READ or SERIALIZABLE, a call that waits on another call's anchor
+update fails with a serialization error instead of returning an outcome;
+other behavior under those levels is unmeasured.
+
+Roles and trust. The provisioning user owns the schema and the functions run
+as that owner, so a dedicated owner that cannot log in, is not a superuser and
+does not bypass row-level security is recommended. ``role`` gets EXECUTE on
+the two functions and USAGE on the schema, nothing more: no table privilege,
+and no CREATE in the schema, which would let it shadow a table inside the
+functions' pinned ``search_path``. EXECUTE is the only authorization. The
+tenant, agent and state a caller passes are taken as given, never checked
+against the caller, so grant EXECUTE only to the coordinator's own role.
+Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
+that suits an owner-only test database, since a caller that owns the schema
+can bypass the functions altogether.
+
+Identifiers. Postgres takes no bind parameters in DDL, so the schema and role
+are interpolated into the script, and each passes a validator first:
+lowercase letters, digits and underscores, at most 63 bytes, and no ``pg_``
+prefix. The schema may not be ``public``. The role may not be ``public``,
+``none``, ``current_user``, ``session_user`` or ``current_role``, each of
+which names a special role after ``TO``. The role is then double-quoted; the
+schema is left bare, so each function's pinned setting reads exactly
+``search_path=<schema>, pg_temp``. Mixed-case role names are refused.
+
+One writer. A partial unique index admits at most one MODIFIED or EXCLUSIVE
+holder per tenant and artifact, and a CHECK admits only the four state names.
+Both functions turn a violation of that index into ``other_holder`` and leave
+the artifact and the grants as they were; any other error is raised.
+``commit_cas`` refuses a missing expected version with an error rather than
+skipping the version check. The grant transition returns ``win`` or
+``other_holder`` and never demotes a holder, so a caller must read its
+result.
+
+Cost. ``commit_cas`` makes its two winning writes in an exception block, which
+Postgres runs as a subtransaction, so a winning call uses a second
+transaction ID; a denied call never enters the block. A grant transition to
+MODIFIED or EXCLUSIVE enters the same kind of block and is expected to use
+two; one to SHARED or INVALID skips it. On Postgres 17 the block added about
+50 to 70 microseconds of server time to a win, within the noise of a client
+round trip. The effect of the extra transaction IDs under load is
+unmeasured.
+
+Store incarnation. The script seeds an artifacts row and an agent_states row
+at the reserved key (:data:`SENTINEL_TENANT_ID`,
+:data:`STORE_INCARNATION_ARTIFACT_ID`): version 0, no content hash, state
+INVALID. Both carry one id the server mints while provisioning, as the
+artifacts row's ``commit_token`` and the agent_states row's ``agent``. A CHECK
+refuses any anchor row in the reserved tenant, so both functions raise on the
+key and cannot change these rows. A different id means the store was wiped or provisioned again; the same
+id proves nothing more, since a copy of the database carries it too.
+
+What this does not do. Nothing in the library applies the script or calls the
+functions yet, it is not a supported backend, and the schema may change
+without a migration until a binding ships on it. ``tenant_id`` partitions the
+keys but does not isolate tenants: any role with EXECUTE acts in any tenant.
+The one-writer rule binds roles that hold only EXECUTE; the schema's owner, or
+a superuser, can drop the index or write around the functions.
+"""
+
+from __future__ import annotations
+
+import re
+
+from ccs.core.exceptions import (
+    OTHER_HOLDER_REASON,
+    STALE_READ_GENERATION_REASON,
+    VERSION_MISMATCH_REASON,
+)
+
+__all__ = [
+    "ARBITRATION_FUNCTION",
+    "GRANT_TRANSITION_FUNCTION",
+    "OUTCOME_CORRUPTION",
+    "OUTCOME_OTHER_HOLDER",
+    "OUTCOME_STALE_READ_GENERATION",
+    "OUTCOME_VERSION_MISMATCH",
+    "OUTCOME_WIN",
+    "SENTINEL_TENANT_ID",
+    "STORE_INCARNATION_ARTIFACT_ID",
+    "render_provisioning_sql",
+]
+
+
+_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Postgres truncates a longer identifier silently, so two long names could
+# render as one object.
+_MAX_IDENTIFIER_BYTES = 63
+_RESERVED_SCHEMAS = frozenset({"public"})
+# After TO, public means every role even when quoted, and the others are
+# keywords when bare. Refusing all five keeps a reader of the script from
+# mistaking a quoted ordinary role for one of them.
+_RESERVED_ROLES = frozenset({"public", "none", "current_user", "session_user", "current_role"})
+# The one grantee that is not an identifier: the provisioning user, rendered
+# as the keyword, for an owner-only setup such as a test database.
+_PROVISIONING_ROLE = "CURRENT_USER"
+
+
+def _validate_identifier(name: str) -> str:
+    """Refuse any identifier that could smuggle SQL into the emitted DDL or
+    name a system object."""
+    if (
+        not isinstance(name, str)
+        or not _IDENTIFIER_RE.fullmatch(name)
+        or len(name) > _MAX_IDENTIFIER_BYTES
+        or name.startswith("pg_")
+    ):
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return name
+
+
+def _validate_schema(name: str) -> str:
+    if _validate_identifier(name) in _RESERVED_SCHEMAS:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return name
+
+
+def _render_role(name: str) -> str:
+    """The grantee as the script names it: quoted, or the provisioning keyword."""
+    if name == _PROVISIONING_ROLE:
+        return name
+    if _validate_identifier(name) in _RESERVED_ROLES:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return f'"{name}"'
+
+
+# The arbitration function's typed outcomes. Three alias the shipped reason
+# constants, so the words the SQL returns and the words a Python caller maps
+# them to are one symbol each.
+OUTCOME_WIN = "win"
+OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
+OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
+OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
+OUTCOME_CORRUPTION = "corruption"
+
+_OUTCOME_FIELDS = {
+    "win": OUTCOME_WIN,
+    "version_mismatch": OUTCOME_VERSION_MISMATCH,
+    "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "corruption": OUTCOME_CORRUPTION,
+}
+
+# The two functions a binding calls. Their names and parameter names are final
+# once anything binds to them: renaming a function means DROP and CREATE, which
+# resets its privileges to PUBLIC.
+ARBITRATION_FUNCTION = "commit_cas"
+GRANT_TRANSITION_FUNCTION = "grant_transition"
+
+# The reserved key of the store-incarnation sentinel rows. No anchor row is
+# ever written for it, so neither function can reach these rows.
+SENTINEL_TENANT_ID = "__ccs_store__"
+STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
+
+_ONE_WRITER_INDEX = "agent_states_one_me_holder"
+
+# The argument types that name each function in REVOKE and GRANT.
+_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text"
+_TRANSITION_ARG_TYPES = "text, text, text, text, bigint"
+
+# The M/E holder predicate, one fragment shared by every statement that asks
+# whether another agent holds the artifact for writing.
+_HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
+
+# The four stable state names, as the sqlite registry stores them.
+_STATES_SQL = "('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')"
+
+_SCHEMA_DDL = """\
+CREATE SCHEMA {sch};
+
+-- tenant_id leads every key and every function's parameters. It is the
+-- tenant the caller names; nothing here checks it against the caller.
+-- version and owner_generation sit on one row, so the arbitration function
+-- reads both in one single-row SELECT that cannot return a torn pair.
+-- commit_token travels in the same atomic step as the version it names.
+CREATE TABLE {sch}.artifacts (
+    tenant_id        text NOT NULL,
+    artifact_id      text NOT NULL,
+    version          bigint NOT NULL,
+    owner_generation bigint NOT NULL DEFAULT 0,
+    content_hash     text,
+    commit_token     text,
+    PRIMARY KEY (tenant_id, artifact_id)
+);
+
+-- state holds one of the four stable state names, so a short code such as
+-- 'M' fails loudly instead of slipping past the index below.
+CREATE TABLE {sch}.agent_states (
+    tenant_id       text NOT NULL,
+    artifact_id     text NOT NULL,
+    agent           text NOT NULL,
+    state           text NOT NULL,
+    read_generation bigint,
+    PRIMARY KEY (tenant_id, artifact_id, agent),
+    CHECK (state IN {states})
+);
+
+-- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
+-- functions turn a violation into other_holder; any other write that would
+-- add a second holder fails.
+CREATE UNIQUE INDEX {one_writer_index} ON {sch}.agent_states (tenant_id, artifact_id)
+    WHERE state IN {holder_states};
+
+-- The forced-write target: every arbitration call and every grant transition
+-- updates this artifact's anchor row first, so they all serialize on one row
+-- lock whichever agent_states rows they touch. The reserved sentinel tenant
+-- may hold no anchor row, so neither function can ever reach its rows.
+CREATE TABLE {sch}.anchor (
+    tenant_id     text NOT NULL,
+    artifact_id   text NOT NULL,
+    forced_writes bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, artifact_id),
+    CHECK (tenant_id <> '{sentinel_tenant}')
+);"""
+
+_GRANT_LEG_SQL = f"""\
+-- Grant leg. This statement takes a fresh snapshot: if the anchor update
+    -- above waited out a peer's grant transition, the rows read here are the
+    -- peer's committed rows, which a single-statement construction cannot see.
+    PERFORM 1 FROM agent_states s
+        WHERE s.tenant_id = p_tenant_id
+          AND s.artifact_id = p_artifact_id
+          AND s.agent <> p_agent
+          AND s.state IN {_HOLDER_STATES_SQL}
+        FOR UPDATE;
+    IF FOUND THEN
+        outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;
+    END IF;"""
+
+# The one-writer trap, ending a block that writes agent_states. A violation of
+# the one-writer index rolls the block back and becomes the deny; any other
+# error, another unique violation included, is a fault and stays loud.
+_ONE_WRITER_TRAP_SQL = f"""\
+EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint IS DISTINCT FROM '{_ONE_WRITER_INDEX}' THEN
+        RAISE;
+    END IF;
+    {{deny}}"""
+
+_ARBITRATION_FN_DDL = """\
+CREATE FUNCTION {sch}.{fn_name}(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT current_version bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_version bigint;
+    v_owner_generation bigint;
+    v_read_generation bigint;
+    v_constraint text;
+BEGIN
+    -- A comparison with NULL is never true, so a missing expected version
+    -- would pass both version checks below; refuse it before any write.
+    IF p_expected_version IS NULL THEN
+        RAISE EXCEPTION 'ccs: no expected version for artifact %', p_artifact_id;
+    END IF;
+
+    -- Lock chain first: a forced write on this artifact's anchor row
+    -- serializes this call against every concurrent grant transition,
+    -- including inserts of new agent_states rows that no lock on existing
+    -- rows can see. A denied call still commits this write by design: the
+    -- no-mutation guarantee covers artifacts and agent_states only.
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+    END IF;
+
+    -- Version and owner_generation from one single-row read. STRICT: a
+    -- missing artifact is a loud error, never a typed outcome.
+    SELECT a.version, a.owner_generation
+        INTO STRICT v_version, v_owner_generation
+        FROM artifacts a WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+
+    -- Version leg. An expected version ahead of the stored one is corruption
+    -- and outranks everything, another holder included; one behind is the
+    -- ordinary conflict.
+    IF p_expected_version > v_version THEN
+        outcome := '{corruption}'; current_version := v_version; RETURN;
+    END IF;
+    IF p_expected_version < v_version THEN
+        outcome := '{version_mismatch}'; current_version := v_version; RETURN;
+    END IF;
+
+    {grant_leg}
+
+    -- Fence leg. An absent read_generation (no row, or NULL) is admitted and
+    -- the version decides; only a present read_generation behind the
+    -- artifact's owner_generation is refused. Reached only with the version
+    -- unmoved.
+    SELECT s.read_generation INTO v_read_generation
+        FROM agent_states s
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent
+        FOR UPDATE;
+    IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
+        outcome := '{stale_read_generation}'; current_version := v_version; RETURN;
+    END IF;
+
+    -- Win: the content hash, the commit token and the committer's grant land
+    -- in the same transaction as the decision. Both writes sit in one block,
+    -- so a holder that only the index sees (one written around the anchor
+    -- chain) denies the commit without moving the version.
+    BEGIN
+        UPDATE artifacts
+            SET version = version + 1,
+                content_hash = p_content_hash,
+                commit_token = p_commit_token
+            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    {trap}
+    END;
+    outcome := '{win}'; current_version := v_version + 1;
+END;
+$ccs$;"""
+
+_FUNCTIONS_DDL = """\
+-- The arbitration function: one SECURITY DEFINER plpgsql function owns all
+-- three legs and is called as one SELECT. It runs inside the calling
+-- statement's transaction; on an autocommit connection the whole decision is
+-- one transaction.
+{arbitration_fn}
+
+-- The only sanctioned way to change a grant: the anchor forced write and the
+-- agent_states upsert in one transaction, in the same lock order as the
+-- arbitration function (anchor first). A grant written outside this chain is
+-- invisible to an arbitration call running at the same time. Returns win, or
+-- other_holder when another agent holds the artifact for writing; it never
+-- demotes that holder.
+CREATE FUNCTION {sch}.{transition_fn}(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_state text,
+    p_read_generation bigint
+)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+DECLARE
+    v_constraint text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
+    END IF;
+    -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
+    -- only those pay for the block, which Postgres runs as a subtransaction.
+    IF p_state IN {holder_states} THEN
+        BEGIN
+            INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+                ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                    SET state = excluded.state, read_generation = excluded.read_generation;
+        {transition_trap}
+        END;
+    ELSE
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    END IF;
+    RETURN '{win}';
+END;
+$ccs$;
+
+-- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
+-- has an EXECUTE window.
+REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
+REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;"""
+
+# The server mints the id once, so the two rows can be compared and the
+# rendered script stays the same on every call.
+_SENTINEL_DDL = """\
+-- The store-incarnation sentinel: one id, minted by the server, on an
+-- artifacts row and an agent_states row at a reserved key. A wiped or
+-- re-provisioned store carries a different id. The key has no anchor row, so
+-- neither function can change these rows.
+INSERT INTO {sch}.artifacts (tenant_id, artifact_id, version, owner_generation, content_hash, commit_token)
+    VALUES ('{tenant}', '{artifact}', 0, 0, NULL, pg_catalog.gen_random_uuid()::text);
+INSERT INTO {sch}.agent_states (tenant_id, artifact_id, agent, state, read_generation)
+    SELECT tenant_id, artifact_id, commit_token, 'INVALID', NULL
+    FROM {sch}.artifacts
+    WHERE tenant_id = '{tenant}' AND artifact_id = '{artifact}';"""
+
+_GRANTS_DDL = """\
+GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO {role};
+GRANT EXECUTE ON FUNCTION {transition_sig} TO {role};
+GRANT USAGE ON SCHEMA {sch} TO {role};"""
+
+_HEADER = """\
+-- The coordinator's Postgres binding schema. Apply this script as one batch
+-- with no parameters: a single execute, or
+-- psql -v ON_ERROR_STOP=1 --single-transaction -f <file>. Never split it.
+-- A connection with autocommit off must commit afterwards. Preconditions: the
+-- schema does not exist, the role exists, the provisioning user holds CREATE
+-- on the database, and no default privileges or event triggers grant on the
+-- schema, tables or functions it creates."""
+
+
+def _one_writer_trap(deny: str, indent: int) -> str:
+    """The trap for a placeholder ``indent`` spaces in, ending in ``deny``."""
+    first, *rest = _ONE_WRITER_TRAP_SQL.format(deny=deny).splitlines()
+    return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
+def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
+    """One template for the real arbitration function and any variant of it
+    that a test builds by replacing the grant leg."""
+    _validate_identifier(fn_name)
+    deny = f"outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;"
+    return _ARBITRATION_FN_DDL.format(
+        sch=sch, fn_name=fn_name, grant_leg=grant_leg, trap=_one_writer_trap(deny, 4), **_OUTCOME_FIELDS
+    )
+
+
+def render_provisioning_sql(schema: str, role: str) -> str:
+    """The binding schema for ``schema``, callable by ``role``, as one SQL
+    script. Raises ValueError on an unsafe schema or role name."""
+    sch = _validate_schema(schema)
+    signatures = {
+        "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}({_ARBITRATION_ARG_TYPES})",
+        "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
+    }
+    functions = _FUNCTIONS_DDL.format(
+        sch=sch,
+        arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
+        transition_fn=GRANT_TRANSITION_FUNCTION,
+        transition_trap=_one_writer_trap(f"RETURN '{OUTCOME_OTHER_HOLDER}';", 8),
+        holder_states=_HOLDER_STATES_SQL,
+        win=OUTCOME_WIN,
+        **signatures,
+    )
+    tables = _SCHEMA_DDL.format(
+        sch=sch,
+        states=_STATES_SQL,
+        one_writer_index=_ONE_WRITER_INDEX,
+        holder_states=_HOLDER_STATES_SQL,
+        sentinel_tenant=SENTINEL_TENANT_ID,
+    )
+    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
+    grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)
+    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"

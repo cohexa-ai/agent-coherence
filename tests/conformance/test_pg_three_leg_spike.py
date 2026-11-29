@@ -10,6 +10,11 @@ one atomic step at READ COMMITTED — and the naive single-statement constructio
 demonstrably loses the grant leg. Plan:
 ``docs/plans/2026-09-01-1824-test-pg-three-leg-spike-plan.md``.
 
+It provisions from the library: the fixture applies
+``ccs.coordinator.postgres.provisioning.render_provisioning_sql``'s script with
+one execute, so this module is the live regression for exactly the SQL the
+library emits until the binding's own tests port it.
+
 Requires ``CCS_TEST_PG_DSN`` (owner DSN; a local throwaway container is the
 documented default) and the ``coherent-row`` extra. Without either, every test
 skips and the module still collects cleanly. Serial-only: provisioning DDL
@@ -34,12 +39,14 @@ from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness
 from tests.conformance.pg_spike_sql import (
     ARBITRATE_SQL,
     BUMP_OWNER_GENERATION_SQL,
+    DROP_ONE_WRITER_INDEX_SQL,
     GRANT_TRANSITION_SQL,
     INSERT_ANCHOR_SQL,
     INSERT_ARTIFACT_SQL,
     LOCK_AGENT_STATE_ROW_SQL,
     LOCK_ARTIFACT_ROW_SQL,
     MUTANT_ARBITRATE_SQL,
+    MUTANT_FN_NAME,
     NAIVE_COMMIT_CAS_SQL,
     OUTCOME_CORRUPTION,
     OUTCOME_OTHER_HOLDER,
@@ -47,6 +54,7 @@ from tests.conformance.pg_spike_sql import (
     OUTCOME_VERSION_MISMATCH,
     OUTCOME_WIN,
     PAIR_READ_SQL,
+    PROVISIONING_SQL,
     READ_AGENT_STATES_SQL,
     READ_ANCHOR_SQL,
     READ_ARTIFACT_SQL,
@@ -54,7 +62,6 @@ from tests.conformance.pg_spike_sql import (
     SPIKE_SCHEMA,
     build_bump_transition_ddl,
     build_mutant_arbitration_ddl,
-    build_spike_sql,
 )
 
 pytestmark = pytest.mark.real_substrate
@@ -112,7 +119,9 @@ def spike_pg():
     is immutable; per-test isolation is the row truncate below — the module is
     declared serial, so module scope adds no parallelism hazard).
 
-    Functions DDL (CREATE + REVOKE/GRANT) applies in ONE transaction (R6).
+    The library's provisioning script, sent as one execute, and the bump
+    scaffold apply in ONE transaction, so no function is ever visible before
+    its privileges are set.
     Fails loudly when the server's default isolation is not READ COMMITTED —
     every claim this spike adjudicates is isolation-specific.
     """
@@ -121,12 +130,10 @@ def spike_pg():
         pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the pg three-leg spike")
     pytest.importorskip("psycopg", reason="the spike needs the coherent-row extra (psycopg v3)")
 
-    sql = build_spike_sql()
     with _connect(dsn, autocommit=False) as conn:
         with conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {SPIKE_SCHEMA} CASCADE")
-            cur.execute(sql.schema_ddl)
-            cur.execute(sql.functions_ddl)
+            cur.execute(PROVISIONING_SQL)
             cur.execute(build_bump_transition_ddl())
         conn.commit()
         with conn.cursor() as cur:
@@ -182,9 +189,11 @@ def _seed(conn, *, version: int = 1, owner_generation: int = 0) -> None:
 
 
 def _grant(conn, agent: str, state: str, read_generation: int | None) -> None:
-    """Seed or change a grant through the sanctioned anchor lock chain."""
+    """Seed or change a grant through the sanctioned anchor lock chain. Every
+    seeded grant must land: a refused one would leave the scenario unseeded."""
     with conn.cursor() as cur:
         cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))
+        assert cur.fetchone() == (OUTCOME_WIN,), (agent, state)
 
 
 def _arbitrate(conn, *, agent: str, expected_version: int, content_hash: str = "h", commit_token: str = "t"):
@@ -322,23 +331,26 @@ def test_missing_artifact_is_a_loud_error_not_a_typed_outcome(conn) -> None:
         _arbitrate(conn, agent=_AGENT_A, expected_version=1)
 
 
-def test_function_hardening_search_path_pinned_and_no_public_execute(conn) -> None:
-    for fn in ("spike_commit_cas", "spike_grant_transition", "spike_bump_owner_generation"):
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT prosecdef, proconfig, proacl::text[] FROM pg_proc "
-                "WHERE proname = %s AND pronamespace = %s::regnamespace",
-                (fn, SPIKE_SCHEMA),
-            )
-            row = cur.fetchone()
-        assert row is not None, fn
-        secdef, config, acl = row
-        assert secdef is True, f"{fn} must be SECURITY DEFINER"
-        assert config == [f"search_path={SPIKE_SCHEMA}, pg_temp"], f"{fn} search_path not pinned: {config}"
-        # A NULL proacl means PUBLIC keeps its default EXECUTE; after the R6
-        # revoke it must be non-NULL with no PUBLIC entry (grantee '' in acl text).
-        assert acl is not None, f"{fn} has default ACLs — the R6 revoke did not land"
-        assert not any(entry.startswith("=") for entry in acl), f"{fn} still grants PUBLIC: {acl}"
+def test_scaffold_bump_function_is_hardened_like_the_binding(conn) -> None:
+    """The test-only generation bump runs as a definer too, so it carries the
+    binding's hardening. The binding's own functions are checked, with
+    non-superuser roles, in tests/coordinator/test_postgres_provisioning.py."""
+    fn = "spike_bump_owner_generation"
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT prosecdef, proconfig, proacl::text[] FROM pg_proc "
+            "WHERE proname = %s AND pronamespace = %s::regnamespace",
+            (fn, SPIKE_SCHEMA),
+        )
+        row = cur.fetchone()
+    assert row is not None, fn
+    secdef, config, acl = row
+    assert secdef is True, f"{fn} must be SECURITY DEFINER"
+    assert config == [f"search_path={SPIKE_SCHEMA}, pg_temp"], f"{fn} search_path not pinned: {config}"
+    # A NULL proacl means PUBLIC keeps its default EXECUTE; after the revoke it
+    # must be non-NULL with no PUBLIC entry (grantee '' in acl text).
+    assert acl is not None, f"{fn} has default ACLs: the revoke did not land"
+    assert not any(entry.startswith("=") for entry in acl), f"{fn} still grants PUBLIC: {acl}"
 
 
 # --- U2: negative control — the naive construction loses the grant leg ------
@@ -410,6 +422,7 @@ def _u2_locker_contender(ctx, dsn: str) -> dict:
         observed_blocked = _await_backend_blocked(monitor, _NAIVE_APP_NAME)
         with conn.cursor() as cur:
             cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, _AGENT_A, "EXCLUSIVE", 0))
+            assert cur.fetchone() == (OUTCOME_WIN,)
         conn.commit()  # B unblocks HERE, mid-flight across this grant commit
         return {"observed_blocked": observed_blocked}
     finally:
@@ -606,7 +619,8 @@ def _u3_grant_transition_contender(ctx, dsn: str, agent: str, state: str, read_g
         ctx.barrier_wait()  # phase 2
         with conn.cursor() as cur:
             cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))
-        return {"agent": agent, "outcome": "granted"}
+            (outcome,) = cur.fetchone()
+        return {"agent": agent, "outcome": outcome}
     finally:
         conn.close()
 
@@ -629,6 +643,7 @@ def _u3_grant_locker_contender(ctx, dsn: str, agent: str, state: str, read_gener
         ctx.barrier_wait()  # phase 1
         with conn.cursor() as cur:
             cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, agent, state, read_generation))  # uncommitted
+            assert cur.fetchone() == (OUTCOME_WIN,)
         ctx.barrier_wait()  # phase 2: the anchor lock is provably held before B fires
         observed_blocked = _await_backend_blocked(monitor, f"{_U3_APP_PREFIX}-fn")
         conn.commit()  # B unblocks HERE, mid-flight across this grant commit
@@ -817,9 +832,9 @@ def test_race_pessimistic_holder_denies_optimistic_committers(spike_pg) -> None:
 
 def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
     """A mid-race grant transition INSERTs a NEW agent_states row — the
-    phantom case only the anchor lock chain forces into view. The racing
-    committer still resolves to exactly one typed outcome, consistent with
-    the authoritative read."""
+    phantom case only the anchor lock chain forces into view. Exactly one of
+    the two becomes the holder: whichever reaches the anchor first wins and
+    the other is told other_holder, consistent with the authoritative read."""
     _reset_rows(spike_pg)
     harness = ProcessRaceHarness(timeout_sec=60.0)
     result = harness.race(
@@ -832,6 +847,7 @@ def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
         ]
     )
     _raise_contender_errors(result)
+    newcomer = result.outcomes[0].value
     committer = result.outcomes[1].value
     _fail_inconclusive_on_unknown([committer])
 
@@ -841,13 +857,18 @@ def test_race_phantom_grant_insert_vs_committer(spike_pg) -> None:
             version, _generation, content_hash, _token = cur.fetchone()
             cur.execute(READ_AGENT_STATES_SQL, (_ARTIFACT,))
             states = {agent: state for agent, state, _g in cur.fetchall()}
-    assert states.get("newcomer") == "EXCLUSIVE", "the grant transition must land either way"
+    observed = (committer, newcomer, version, content_hash, states)
     if committer["outcome"] == OUTCOME_WIN:
-        # The committer beat the insert through the anchor chain.
-        assert (version, content_hash) == (2, "payload-committer"), (committer, version, content_hash)
+        # The committer beat the insert through the anchor chain and became the
+        # holder; the newcomer's grant then met the one-writer index.
+        assert (version, content_hash) == (2, "payload-committer"), observed
+        assert newcomer["outcome"] == OUTCOME_OTHER_HOLDER, observed
+        assert states == {"committer": "MODIFIED"}, observed
     elif committer["outcome"] == OUTCOME_OTHER_HOLDER:
         # The insert committed first; the committer's fresh grant-leg read saw it.
-        assert (version, content_hash) == (1, None), (committer, version, content_hash)
+        assert (version, content_hash) == (1, None), observed
+        assert newcomer["outcome"] == OUTCOME_WIN, observed
+        assert states == {"newcomer": "EXCLUSIVE"}, observed
     else:
         pytest.fail(f"the racing committer must resolve to a typed outcome, got {committer}")
 
@@ -865,6 +886,7 @@ def test_statement_timeout_mid_function_is_a_safe_no_effect(spike_pg) -> None:
     try:
         with blocker.cursor() as cur:
             cur.execute(GRANT_TRANSITION_SQL, (_ARTIFACT, "blocker", "EXCLUSIVE", 0))  # anchor lock held
+            assert cur.fetchone() == (OUTCOME_WIN,)
         with _connect(spike_pg, autocommit=True, statement_timeout_ms=300) as victim:
             with pytest.raises(psycopg.errors.QueryCanceled):
                 _arbitrate(victim, agent="victim", expected_version=1)
@@ -1006,25 +1028,54 @@ def test_forced_fence_zombie_deterministically_sees_stale_read_generation(spike_
     )
 
 
+def _call_as_writer(conn, statement: str) -> tuple[str, int]:
+    """One arbitration call by the teeth check's writer, at version 1."""
+    with conn.cursor() as cur:
+        cur.execute(statement, (_ARTIFACT, "writer", 1, "teeth-c", "teeth-t"))
+        return cur.fetchone()
+
+
 def test_mutant_without_grant_leg_admits_what_the_real_function_denies(spike_pg) -> None:
-    """The Verification Contract's teeth check: with the grant leg disabled the
-    other_holder scenario flips — the mutant ADMITS across a peer's EXCLUSIVE
-    grant where the real function denies. A spike that cannot fail proves
-    nothing; this proves it can."""
-    with _connect(spike_pg, autocommit=False) as conn:
+    """The teeth check, as a 2x2: the real function and the same function with
+    its grant leg stripped, each with the one-writer index present and then
+    dropped. With the index both deny; without it the real function still
+    denies from its grant leg alone and the mutant admits. A spike that cannot
+    fail proves nothing; this proves it can.
+
+    Everything from the mutant's CREATE on runs on one connection in one
+    transaction that is rolled back, so the index, the rows and the absence of
+    the mutant all come back."""
+    _reset_rows(spike_pg)
+    with _connect(spike_pg, autocommit=True) as seed:
+        _grant(seed, "holder", "EXCLUSIVE", 0)
+        before = _snapshot(seed)
+
+    conn = _connect(spike_pg, autocommit=False)
+    try:
         with conn.cursor() as cur:
             cur.execute(build_mutant_arbitration_ddl())
-        conn.commit()
-        _reset_rows(spike_pg)
-        _grant(conn, "holder", "EXCLUSIVE", 0)
-
-        outcome, _current = _arbitrate(conn, agent="writer", expected_version=1)
-        assert outcome == OUTCOME_OTHER_HOLDER, "the real function must deny across the peer grant"
+        with_index = (_call_as_writer(conn, ARBITRATE_SQL), _call_as_writer(conn, MUTANT_ARBITRATE_SQL))
         with conn.cursor() as cur:
-            cur.execute(MUTANT_ARBITRATE_SQL, (_ARTIFACT, "writer", 1, "mutant-c", "mutant-t"))
-            mutant_outcome, mutant_version = cur.fetchone()
-        conn.commit()
-    assert (mutant_outcome, mutant_version) == (OUTCOME_WIN, 2), (
-        "the grant-leg mutant should have admitted — if it denies too, the other_holder "
-        "scenarios are not exercising the grant leg and the spike proves nothing"
+            cur.execute(DROP_ONE_WRITER_INDEX_SQL)
+        without_index = (_call_as_writer(conn, ARBITRATE_SQL), _call_as_writer(conn, MUTANT_ARBITRATE_SQL))
+    finally:
+        conn.rollback()
+        conn.close()
+
+    assert with_index == ((OUTCOME_OTHER_HOLDER, 1), (OUTCOME_OTHER_HOLDER, 1))
+    assert without_index == ((OUTCOME_OTHER_HOLDER, 1), (OUTCOME_WIN, 2)), (
+        "the grant-leg mutant should have admitted once the index was gone; if it "
+        "denies too, the other_holder scenarios are not exercising the grant leg"
     )
+    with _connect(spike_pg, autocommit=True) as check, check.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM pg_indexes WHERE schemaname = %s AND indexname = 'agent_states_one_me_holder'",
+            (SPIKE_SCHEMA,),
+        )
+        assert cur.fetchone() == (1,), "the rollback did not restore the one-writer index"
+        cur.execute(
+            "SELECT count(*) FROM pg_proc WHERE proname = %s AND pronamespace = %s::regnamespace",
+            (MUTANT_FN_NAME, SPIKE_SCHEMA),
+        )
+        assert cur.fetchone() == (0,), "the mutant function outlived the teeth check"
+        assert _snapshot(check) == before
