@@ -385,16 +385,16 @@ def _require_int(name: str, value: object) -> int:
     return value
 
 
-def _require_token(token: object) -> str:
-    # Postgres text cannot hold a NUL, and a token is hashed as UTF-8; the
-    # token itself stays out of the message, since it is a bearer value.
+def _token_bytes(token: object) -> bytes:
+    """The token as the UTF-8 it is hashed from. Postgres text cannot hold a
+    NUL; the token itself stays out of the message, since it is a bearer
+    value."""
     if not isinstance(token, str) or "\x00" in token:
         raise ValueError("unusable session token")
     try:
-        token.encode("utf-8")
+        return token.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError("unusable session token") from None
-    return token
 
 
 class SessionHandle(str):
@@ -410,7 +410,7 @@ class SessionHandle(str):
 def _session_key(token: str) -> str:
     """What the store keys a session by: the SHA-256 of its token, so the
     token itself never reaches the store."""
-    return hashlib.sha256(_require_token(token).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_token_bytes(token)).hexdigest()
 
 
 def _reap_handle(key: str) -> str:
@@ -1010,21 +1010,25 @@ class PostgresArtifactRegistry:
         session_key = _session_key(session_token)
         keys = sorted({_key(artifact_id) for artifact_id in read_set})
         tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
-        params = (session_key, keys, None if owner is None else _key(owner), tick)
-        about = [UUID(hex=key) for key in keys]
+        params = (session_key, keys, _hex(owner), tick)
         with self._lock:
-            ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
-            if missing is None:
+            ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, [UUID(hex=key) for key in keys], params)
+            # Only a session with an owner row is ever listed, so only its
+            # token is worth keeping.
+            if missing is None and owner is not None:
                 self._captured[_reap_handle(session_key)] = session_token
         if missing is not None:
-            return VersionedReadRejection(
-                reason=UNKNOWN_ARTIFACT_REASON,
-                artifact_id=UUID(hex=missing),
-                requested_version=0,
-                current_version=None,
-                coordinator_epoch=self.coordinator_epoch,
-            )
+            return self._unknown_artifact_rejection(missing)
         return {UUID(hex=member): version for member, version in zip(ids or (), versions or ())}
+
+    def _unknown_artifact_rejection(self, missing: str) -> VersionedReadRejection:
+        return VersionedReadRejection(
+            reason=UNKNOWN_ARTIFACT_REASON,
+            artifact_id=UUID(hex=missing),
+            requested_version=0,
+            current_version=None,
+            coordinator_epoch=self.coordinator_epoch,
+        )
 
     def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
         """The session's pinned versions, or None when it has no pins."""
@@ -1055,6 +1059,10 @@ class PostgresArtifactRegistry:
         token to return."""
         with self._lock:
             rows = self._read(_CALL_SESSION_HANDLES)
+            # Forget the tokens of sessions released elsewhere, so the map
+            # stays bounded by the sessions the store still holds.
+            listed = {handle for handle, _, _ in rows}
+            self._captured = {handle: token for handle, token in self._captured.items() if handle in listed}
             return {self._session_name(handle): (UUID(hex=owner), tick) for handle, owner, tick in rows}
 
     def _session_name(self, handle: str) -> str:
@@ -1290,7 +1298,9 @@ class PostgresArtifactRegistry:
         ((views,),) = self._read(_CALL_TRANSFER_PATHS, *transfer.params())
         return views
 
-    def _transfer_apply(self, transfer: _Transfer, decided: tuple, tick: int) -> str | None:
+    def _transfer_apply(
+        self, transfer: _Transfer, decided: tuple[str, list[TransferDecision]], tick: int
+    ) -> str | None:
         """Apply the decisions; None when they landed, else the fresh read."""
         seen, decisions = decided
         writes, moves = _transfer_writes(transfer, decisions)

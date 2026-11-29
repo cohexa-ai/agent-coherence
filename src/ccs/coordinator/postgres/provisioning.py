@@ -9,9 +9,10 @@ script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 ``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
 the session reads ``session_cut`` and ``session_owner``, the sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
-checkpoint writes and the transfer-record functions), and their privileges. This module only emits
-text, as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports
-no database driver and nothing in the library applies the script.
+checkpoint writes and the transfer-record functions), and their privileges.
+This module only emits text, as
+:func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
+database driver and nothing in the library applies the script.
 
 Applying the script. Send it whole, as one batch with no parameters: a single
 ``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
@@ -282,14 +283,14 @@ _EVICT_ARG_TYPES = "text, double precision"
 
 
 def _sql_quoted(words: Iterable[str]) -> str:
-    """Fixed vocabulary words as a parenthesised SQL list, in sorted order."""
-    return "(" + ", ".join(f"'{word}'" for word in sorted(words)) + ")"
+    """Fixed vocabulary words as a parenthesised SQL list, in the order given."""
+    return "(" + ", ".join(f"'{word}'" for word in words) + ")"
 
 
 def _sql_names(states: Iterable[MESIState | TransientState]) -> str:
     """The states' names as a parenthesised SQL list, the names every
     registry stores them under."""
-    return "(" + ", ".join(f"'{state.name}'" for state in states) + ")"
+    return _sql_quoted(state.name for state in states)
 
 
 # The M/E holder predicate, one fragment shared by every statement that asks
@@ -1642,45 +1643,52 @@ def _transition_deny() -> str:
     )
 
 
-def render_provisioning_sql(schema: str, role: str) -> str:
-    """The binding schema for ``schema``, callable by ``role``, as one SQL
-    script. Raises ValueError on an unsafe schema or role name."""
-    sch = _validate_schema(schema)
-    signatures = _signatures(sch)
-    functions = _FUNCTIONS_DDL.format(
+# Every name the functions render that is the same in every schema: outcomes,
+# private SQLSTATEs, triggers and fixed state lists.
+_FUNCTION_FIELDS = {
+    "transition_fn": GRANT_TRANSITION_FUNCTION,
+    "arbitration_fn_name": ARBITRATION_FUNCTION,
+    "corruption": OUTCOME_CORRUPTION,
+    "basis_moved": OUTCOME_BASIS_MOVED,
+    "version_mismatch": OUTCOME_VERSION_MISMATCH,
+    "other_holder": OUTCOME_OTHER_HOLDER,
+    "win": OUTCOME_WIN,
+    "not_held": OUTCOME_NOT_HELD,
+    "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "missing": OUTCOME_MISSING,
+    "negative": OUTCOME_NEGATIVE,
+    "moved": OUTCOME_MOVED,
+    "null_comparand": NULL_COMPARAND_SQLSTATE,
+    "duplicate_member": DUPLICATE_MEMBER_SQLSTATE,
+    "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,
+    "outside_request": OUTSIDE_REQUEST_SQLSTATE,
+    "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
+    "handoff": HANDOFF_TRIGGER,
+    "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
+    "holder_states": _HOLDER_STATES_SQL,
+    "schema_version": SCHEMA_VERSION,
+}
+
+
+def _render_functions(sch: str, signatures: list[str]) -> str:
+    """Every function, then the REVOKEs that close PUBLIC's EXECUTE on them."""
+    return _FUNCTIONS_DDL.format(
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
-        transition_fn=GRANT_TRANSITION_FUNCTION,
         transition_trap=_one_writer_trap(_transition_deny(), 8),
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),
         member_win_writes=_win_writes(
             "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
         ),
-        corruption=OUTCOME_CORRUPTION,
-        basis_moved=OUTCOME_BASIS_MOVED,
-        arbitration_fn_name=ARBITRATION_FUNCTION,
-        version_mismatch=OUTCOME_VERSION_MISMATCH,
-        other_holder=OUTCOME_OTHER_HOLDER,
-        null_comparand=NULL_COMPARAND_SQLSTATE,
-        duplicate_member=DUPLICATE_MEMBER_SQLSTATE,
-        duplicate_checkpoint=DUPLICATE_CHECKPOINT_SQLSTATE,
-        missing=OUTCOME_MISSING,
-        negative=OUTCOME_NEGATIVE,
-        moved=OUTCOME_MOVED,
-        outside_request=OUTSIDE_REQUEST_SQLSTATE,
-        handoff=HANDOFF_TRIGGER,
-        ended_statuses=_sql_quoted(TRANSFER_ENDED_STATUSES),
-        holder_states=_HOLDER_STATES_SQL,
-        win=OUTCOME_WIN,
-        not_held=OUTCOME_NOT_HELD,
-        stale_read_generation=OUTCOME_STALE_READ_GENERATION,
-        missing_artifact=MISSING_ARTIFACT_SQLSTATE,
-        schema_version=SCHEMA_VERSION,
         version_sig=signatures[-1],
         revokes="\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures),
+        **_FUNCTION_FIELDS,
     )
-    tables = _SCHEMA_DDL.format(
+
+
+def _render_tables(sch: str) -> str:
+    return _SCHEMA_DDL.format(
         sch=sch,
         states=_STATES_SQL,
         transient_states=_TRANSIENT_STATES_SQL,
@@ -1690,9 +1698,22 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         reap_handle=_REAP_HANDLE_SQL,
         key_is_digest=_KEY_IS_DIGEST_SQL,
     )
-    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
+
+
+def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
+    """EXECUTE on every function, SELECT on the readable tables, then USAGE."""
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
     executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
-    grants = _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
-    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{sentinel}\n\n{grants}"
+    return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
+
+
+def render_provisioning_sql(schema: str, role: str) -> str:
+    """The binding schema for ``schema``, callable by ``role``, as one SQL
+    script. Raises ValueError on an unsafe schema or role name."""
+    sch = _validate_schema(schema)
+    signatures = _signatures(sch)
+    functions = _render_functions(sch, signatures)
+    sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
+    grants = _render_grants(sch, role, signatures)
+    return f"{_HEADER}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"

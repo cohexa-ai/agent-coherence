@@ -2260,12 +2260,11 @@ def _held(store, state: str = "EXCLUSIVE", tenant: str = _TENANT) -> tuple[UUID,
     return artifact, holder
 
 
-def _hand_off(reg, holders: dict, giver: UUID | None = None, successor: UUID | None = None):
+def _hand_off(reg, holders: dict):
+    """A fresh giver hands ``holders`` on to a fresh, known successor."""
     from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
 
-    request = TransferRequest(
-        giver=giver or uuid4(), successor=successor or uuid4(), holders=holders, successor_known=True
-    )
+    request = TransferRequest(giver=uuid4(), successor=uuid4(), holders=holders, successor_known=True)
     return reg.transfer_grants(request, tick=2, now_unix=1000.0)
 
 
@@ -2316,11 +2315,11 @@ def test_a_transfer_blocked_by_a_held_anchor_is_retryable_and_writes_nothing(sto
     assert reg.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
 
 
-def _move_after_reading(monkeypatch, store, artifact: UUID, rounds: int) -> list[int]:
-    """Make a peer move ``artifact`` once per decision, for the first
-    ``rounds`` decisions: after the binding read the paths, before it applies."""
+def _moving_decision(peer: PostgresArtifactRegistry, artifact: UUID, rounds: int):
+    """A decision that has ``peer`` move ``artifact`` once per decision, for
+    the first ``rounds`` decisions: after the binding read the paths, before
+    it applies. Returns it with the versions it saw."""
     decided = []
-    peer = store.registry()
     real = pg_registry.decide_transfer_grant
 
     def decide(request, view, **kwargs):
@@ -2330,8 +2329,7 @@ def _move_after_reading(monkeypatch, store, artifact: UUID, rounds: int) -> list
                 _commit(peer, artifact, uuid4(), view.current_version)
         return real(request, view, **kwargs)
 
-    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
-    return decided
+    return decide, decided
 
 
 @pytest.mark.real_substrate
@@ -2342,7 +2340,8 @@ def test_views_that_move_before_the_apply_are_decided_again(store, monkeypatch) 
     from ccs.core.exceptions import HANDOFF_NOT_HELD_REASON  # noqa: PLC0415
 
     artifact, holder = _held(store, "SHARED")
-    decided = _move_after_reading(monkeypatch, store, artifact, rounds=1)
+    decide, decided = _moving_decision(store.registry(), artifact, rounds=1)
+    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
     reg = store.registry()
     (outcome,) = _hand_off(reg, {artifact: holder})
     assert decided == [3, 4]
@@ -2353,7 +2352,8 @@ def test_views_that_move_before_the_apply_are_decided_again(store, monkeypatch) 
 @pytest.mark.real_substrate
 def test_views_that_keep_moving_end_retryable_with_nothing_written(store, monkeypatch) -> None:
     artifact, holder = _held(store, "SHARED")
-    decided = _move_after_reading(monkeypatch, store, artifact, rounds=99)
+    decide, decided = _moving_decision(store.registry(), artifact, rounds=99)
+    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
     reg = store.registry()
     with pytest.raises(CasRetryable):
         _hand_off(reg, {artifact: holder})
@@ -2448,3 +2448,4 @@ def test_transfer_records_stay_inside_the_tenant(store) -> None:
     assert other.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
     with store.owner() as conn, conn.cursor() as cur:
         assert (_transfer_record_count(cur), _transfer_record_count(cur, _OTHER_TENANT)) == (1, 0)
+
