@@ -423,17 +423,26 @@ def test_corruption_reason_is_non_retryable_not_staleview(
 # FROZEN duplicates of what a multi-member publish raises when its commit is
 # not confirmed: the coordinator's own unconfirmed answer, and an answer with
 # nothing this client can classify — never built from the constants under test.
+# Each ends with the publisher's own branch (#670).
+_PUBLISH_OWN_BRANCH = (
+    "If a re-read of a member is refused, or returns exactly the bytes this "
+    "publish was based on for it, write the bytes this publish sent for it now "
+    "with a plain write() from this volume; it is admitted at once. If it "
+    "returns bytes that are neither those nor the publish's, someone else "
+    "committed: merge the publish's change into them and compare-and-swap at "
+    "the version that read returned."
+)
 _PUBLISH_UNCONFIRMED = (
     "atomic_publish commit was not confirmed (the coordinator answered that "
     "its commit is unconfirmed); whether the batch landed at the coordinator "
     "is unknown, and no file was written. Re-read every member, and retry only "
-    "if the publish is absent."
+    "if the publish is absent. " + _PUBLISH_OWN_BRANCH
 )
 _PUBLISH_UNCLASSIFIABLE = (
     "atomic_publish commit was answered with no outcome this client can "
     "classify (not a win, and no reason); whether the batch landed at the "
     "coordinator is unknown, and no file was written. Re-read every member, "
-    "and retry only if the publish is absent."
+    "and retry only if the publish is absent. " + _PUBLISH_OWN_BRANCH
 )
 
 
@@ -720,7 +729,7 @@ _PUBLISH_UNCONFIRMED_5XX = (
     "atomic_publish commit could not be confirmed: the coordinator answered "
     "with HTTP {status}, so whether the batch landed at the coordinator is "
     "unknown, and no file was written. Re-read every member, and retry only "
-    "if the publish is absent."
+    "if the publish is absent. " + _PUBLISH_OWN_BRANCH
 )
 
 

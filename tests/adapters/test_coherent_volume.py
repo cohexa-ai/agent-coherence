@@ -8421,11 +8421,17 @@ def test_a_strict_cas_answered_with_a_5xx_after_it_landed_is_unconfirmed(
         server.shutdown()
 
 
-#: FROZEN duplicate of what a strict OCC commit raises for a 5xx answer.
+#: FROZEN duplicate of what a strict OCC commit raises for a 5xx answer,
+#: ending with the committer's own branch (#670).
 _UNCONFIRMED_CAS = (
     "OCC commit of {rel} could not be confirmed: the coordinator answered with "
     "HTTP {status}, so whether it landed is unknown, and the write did not "
-    "touch disk. Re-read, and retry only if it is absent."
+    "touch disk. Re-read, and retry only if it is absent. If a re-read is "
+    "refused, or returns exactly the bytes your change was based on, write your "
+    "bytes now with a plain write() from this volume; it is admitted at once. If "
+    "it returns bytes that are neither those nor yours, someone else committed: "
+    "merge your change into them and compare-and-swap at the version that read "
+    "returned."
 )
 
 

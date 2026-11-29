@@ -98,8 +98,10 @@ def open_volume(node_root: Path) -> Iterator[VolumeFactory]:
     coordinator stops."""
     built: list[CoherentVolume] = []
 
-    def build(on_held: str = "displace", on_error: str = "strict") -> CoherentVolume:
-        volume = CoherentVolume(node_root, managed=_MANAGED, config=_FAST, on_held=on_held, on_error=on_error)
+    def build(
+        on_held: str = "displace", on_error: str = "strict", managed: tuple[str, ...] = _MANAGED
+    ) -> CoherentVolume:
+        volume = CoherentVolume(node_root, managed=managed, config=_FAST, on_held=on_held, on_error=on_error)
         built.append(volume)
         return volume
 
@@ -143,6 +145,25 @@ def test_a_volume_attaches_to_node_with_its_glob_enforced(
     assert volume.is_attached and not volume.is_degraded
     assert volume.coordinator_status()["backend"] == "node"
     assert volume.managed_glob_enforcement() == ManagedGlobEnforcement(_MANAGED, (), None)
+
+
+@pytest.mark.parametrize("managed", [_MANAGED, ()], ids=["managed", "no-globs"])
+def test_a_volume_on_node_reports_no_commit_landing_guard(
+    open_volume: VolumeFactory, managed: tuple[str, ...]
+) -> None:
+    """The Node coordinator does not refuse a plain write made while another
+    session's compare-and-swap commit of the file has not reached disk, and
+    its status does not advertise that it does. A volume attached to it
+    reports the guard absent (False), whatever its managed globs: the answer
+    comes from the status every attach reads.
+
+    Prevents a volume on Node claiming a protection Node does not give, or
+    answering "cannot tell" when the status it read says the guard is absent."""
+    volume = open_volume(managed=managed)
+
+    assert volume.is_attached
+    assert volume.coordinator_status()["backend"] == "node"
+    assert volume.guards_commit_landing is False
 
 
 def test_a_refuse_volume_is_refused_a_held_file_and_lands_after_the_release(
