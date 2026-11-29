@@ -139,6 +139,8 @@ MUST_PASS = frozenset(
         (_REG, "test_capturing_again_under_a_token_moves_its_pins_and_owner"),
         (_REG, "test_a_capture_never_mixes_a_batch_from_before_and_after_it"),
         (_REG, "test_a_failed_session_read_never_names_the_token"),
+        (_REG, "test_every_won_commit_leaves_its_token_with_the_version_it_won"),
+        (_REG, "test_a_persist_records_its_token_at_the_version_it_wrote"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

@@ -99,10 +99,11 @@ _FROZEN_COLUMNS = {
     "anchor": {"tenant_id", "artifact_id", "forced_writes"},
     "session_pins": {"tenant_id", "session_token", "artifact_id", "version"},
     "session_meta": {"tenant_id", "session_token", "owner", "created_at_tick"},
+    "commit_tokens": {"tenant_id", "artifact_id", "commit_token", "won_version"},
 }
 # What the role may read: every table but the anchor, written out here rather
 # than taken from src.
-_READABLE = ("agent_states", "artifacts", "session_meta", "session_pins")
+_READABLE = ("agent_states", "artifacts", "commit_tokens", "session_meta", "session_pins")
 _PRIVATE_CODES = {"CC001", "CC002"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
@@ -285,7 +286,9 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     # Read only, and only the tables a binding reads: no write privilege, and
     # nothing on the anchor.
     table_grants = [s for s in statements if s.startswith("GRANT ") and " ON FUNCTION " not in s and " ON SCHEMA " not in s]
-    readable = ", ".join(f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "session_pins", "session_meta"))
+    readable = ", ".join(
+        f"{_IT_SCHEMA}.{table}" for table in ("artifacts", "agent_states", "session_pins", "session_meta", "commit_tokens")
+    )
     assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
 
     assert "no parameters" in _header(script)
@@ -502,6 +505,7 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("anchor", "artifact_id"),
         ("session_pins", "session_token, artifact_id"),
         ("session_meta", "session_token"),
+        ("commit_tokens", "artifact_id, commit_token"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -756,6 +760,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
         f"DELETE FROM {schema}.session_meta",
+        f"INSERT INTO {schema}.commit_tokens VALUES ('t', 'a1', 'forged', 9)",
         f"INSERT INTO {schema}.anchor (tenant_id, artifact_id) VALUES ('t', 'a2')",
         f"SELECT * FROM {schema}.anchor",
     ):
@@ -957,7 +962,7 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     assert str(uuid.UUID(token)) == token
     cur.execute(f"SELECT tenant_id, artifact_id, agent, state, read_generation FROM {_IT_SCHEMA}.agent_states")
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
-    for table in ("anchor", "session_pins", "session_meta"):
+    for table in ("anchor", "session_pins", "session_meta", "commit_tokens"):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
     return token
@@ -1021,7 +1026,7 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
             f"SELECT * FROM {_IT_SCHEMA}.capture_version_vector(%s, 's', ARRAY[]::text[], 'intruder', 1)",
             (tenant,),
         )
-    for table in ("session_pins", "session_meta"):
+    for table in ("session_pins", "session_meta", "commit_tokens"):
         with pytest.raises(psycopg.errors.CheckViolation):
             cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} SELECT %s, 's', 'x', 1", (tenant,))
     assert _tenant_snapshot(cur, tenant) == before

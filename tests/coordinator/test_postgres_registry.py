@@ -1684,3 +1684,72 @@ def test_a_capture_never_mixes_a_batch_from_before_and_after_it(store) -> None:
     assert not mixed, f"{len(mixed)} of {len(cuts)} cuts mixed a batch"
     assert len({cut[x] for cut in cuts}) > 10, "the captures did not overlap the writes"
     assert writer.get_artifact(x).version == rounds + 1
+
+
+def _won_tokens(cur, artifact: UUID) -> dict[str, int]:
+    """Every commit token recorded for the artifact, with the version it won."""
+    cur.execute(
+        f"SELECT commit_token, won_version FROM {_SCHEMA}.commit_tokens WHERE tenant_id = %s AND artifact_id = %s",
+        (_TENANT, artifact.hex),
+    )
+    return dict(cur.fetchall())
+
+
+@pytest.mark.real_substrate
+def test_every_won_commit_leaves_its_token_with_the_version_it_won(store) -> None:
+    """A token stays findable after later commits replace it on the artifact
+    row, on every route that moves a version; a refusal records nothing."""
+    x, y, basis = _sorted_ids(3)
+    with store.owner() as conn, conn.cursor() as cur:
+        for artifact in (x, y, basis):
+            _seed(cur, artifact)
+    reg = store.registry()
+    _commit(reg, x, uuid4(), 1)
+    with store.owner() as conn, conn.cursor() as cur:
+        first = _token(cur, x)
+    _commit(reg, x, uuid4(), 2)
+    assert _commit(reg, x, uuid4(), 2).reason == "version_mismatch"
+    reg.commit_all(uuid4(), {x: _entry(3), y: _entry(1)})
+    assert _basis_commit(reg, {basis: 1}, x, uuid4(), 4)[0].version == 5
+    with store.owner() as conn, conn.cursor() as cur:
+        tokens = _won_tokens(cur, x)
+        assert sorted(tokens.values()) == [2, 3, 4, 5]
+        assert tokens[first] == 2 and _token(cur, x) != first
+        assert tokens[_token(cur, x)] == 5
+        assert _won_tokens(cur, y) == {_token(cur, y): 2}
+        assert _won_tokens(cur, basis) == {}
+
+
+@pytest.mark.real_substrate
+def test_a_persist_records_its_token_at_the_version_it_wrote(store) -> None:
+    """The fenced persist records its token even at an unchanged version; a
+    refused persist and a call with no token record nothing, and a token
+    used again keeps the latest version it wrote."""
+    from ccs.core.exceptions import CommitNotAllowed  # noqa: PLC0415
+
+    artifact, holder, zombie = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        _seed_state(cur, artifact, zombie, {"state": "INVALID", "read_generation": 0})
+    reg = store.registry()
+    reg.set_artifact_and_content(artifact, _artifact(artifact, 2), "body", fence_agent_id=holder)
+    reg.set_artifact_and_content(artifact, _artifact(artifact, 2, "p2"), "body", fence_agent_id=holder)
+    with pytest.raises(CommitNotAllowed):
+        reg.set_artifact_and_content(artifact, _artifact(artifact, 3), "body", fence_agent_id=zombie)
+    with store.owner() as conn, conn.cursor() as cur:
+        tokens = _won_tokens(cur, artifact)
+        assert sorted(tokens.values()) == [2, 2]
+        assert tokens[_token(cur, artifact)] == 2
+        cur.execute(
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL)", (_TENANT, artifact.hex, holder.hex)
+        )
+        assert cur.fetchone() == ("win",)
+        assert len(_won_tokens(cur, artifact)) == 2
+        reused = next(iter(tokens))
+        cur.execute(
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s)",
+            (_TENANT, artifact.hex, holder.hex, reused),
+        )
+        assert cur.fetchone() == ("win",)
+        assert _won_tokens(cur, artifact)[reused] == 4

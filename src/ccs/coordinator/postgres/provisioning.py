@@ -70,6 +70,15 @@ committer SHARED, so it never adds a writer and never meets the index. It
 refuses a missing expected version with an error rather than skipping the
 version check.
 
+Commit tokens. Every write that lands records its commit token and the
+version it wrote in ``commit_tokens``, in the same call: a won commit, each
+member of a won batch, and a fenced persist, at an unchanged version too. The
+artifacts row keeps only the latest token, so this record is what tells a
+caller whose commit went unanswered whether it landed after later commits
+replaced that token. A token used again on the same artifact keeps the latest
+version it wrote, a call with no token records nothing, and nothing in the
+script prunes the record.
+
 Cost. A grant transition to MODIFIED or EXCLUSIVE makes its write in an
 exception block, which Postgres runs as a subtransaction, so it uses a second
 transaction ID; one to SHARED or INVALID skips the block. ``commit_cas`` has
@@ -239,7 +248,7 @@ _STATES_SQL = "('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')"
 _TRANSIENT_STATES_SQL = "('ISG', 'IED', 'EIA', 'SIA', 'MWB', 'MSA')"
 
 # The tables the role may read. It writes none of them.
-_READABLE_TABLES = ("artifacts", "agent_states", "session_pins", "session_meta")
+_READABLE_TABLES = ("artifacts", "agent_states", "session_pins", "session_meta", "commit_tokens")
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 _SCHEMA_DDL = """\
@@ -325,6 +334,21 @@ CREATE TABLE {sch}.session_meta (
     created_at_tick bigint NOT NULL,
     PRIMARY KEY (tenant_id, session_token),
     CHECK (tenant_id <> '{sentinel_tenant}')
+);
+
+-- Every commit token a write landed with, and the version it wrote, recorded
+-- in the same call that moved the artifact. The artifact row keeps only the
+-- latest token, so a caller that never heard its commit's answer finds out
+-- here whether it landed, even after later commits replaced that token. A
+-- token used again on the same artifact keeps the latest version it wrote.
+-- Nothing here prunes these rows.
+CREATE TABLE {sch}.commit_tokens (
+    tenant_id    text NOT NULL,
+    artifact_id  text NOT NULL,
+    commit_token text NOT NULL,
+    won_version  bigint NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_id, commit_token),
+    CHECK (tenant_id <> '{sentinel_tenant}')
 );"""
 
 _GRANT_LEG_SQL = f"""\
@@ -367,6 +391,9 @@ UPDATE artifacts a
         updated_at = now()
     WHERE a.tenant_id = p_tenant_id AND a.artifact_id = {artifact}
     RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+    SELECT p_tenant_id, {artifact}, {commit_token}, {version} + 1 WHERE {commit_token} IS NOT NULL
+    ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
 WITH moved AS (
     UPDATE agent_states s
         SET state = 'INVALID',
@@ -838,6 +865,9 @@ BEGIN
             commit_token = p_commit_token,
             updated_at = now()
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        SELECT p_tenant_id, p_artifact_id, p_commit_token, p_version WHERE p_commit_token IS NOT NULL
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
     outcome := '{win}';
 END;
 $ccs$;

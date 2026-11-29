@@ -89,6 +89,21 @@ CREATE TABLE ccs_spike.session_meta (
     PRIMARY KEY (tenant_id, session_token),
     CHECK (tenant_id <> '__ccs_store__')
 );
+
+-- Every commit token a write landed with, and the version it wrote, recorded
+-- in the same call that moved the artifact. The artifact row keeps only the
+-- latest token, so a caller that never heard its commit's answer finds out
+-- here whether it landed, even after later commits replaced that token. A
+-- token used again on the same artifact keeps the latest version it wrote.
+-- Nothing here prunes these rows.
+CREATE TABLE ccs_spike.commit_tokens (
+    tenant_id    text NOT NULL,
+    artifact_id  text NOT NULL,
+    commit_token text NOT NULL,
+    won_version  bigint NOT NULL,
+    PRIMARY KEY (tenant_id, artifact_id, commit_token),
+    CHECK (tenant_id <> '__ccs_store__')
+);
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
 -- statement's transaction; on an autocommit connection the whole decision is
@@ -195,6 +210,9 @@ BEGIN
             updated_at = now()
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
         RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        SELECT p_tenant_id, p_artifact_id, p_commit_token, v_version + 1 WHERE p_commit_token IS NOT NULL
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
     WITH moved AS (
         UPDATE agent_states s
             SET state = 'INVALID',
@@ -383,6 +401,9 @@ BEGIN
                 updated_at = now()
             WHERE a.tenant_id = p_tenant_id AND a.artifact_id = member
             RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
+        INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+            SELECT p_tenant_id, member, p_commit_tokens[v_i], v_version + 1 WHERE p_commit_tokens[v_i] IS NOT NULL
+            ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
         WITH moved AS (
             UPDATE agent_states s
                 SET state = 'INVALID',
@@ -605,6 +626,9 @@ BEGIN
             commit_token = p_commit_token,
             updated_at = now()
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        SELECT p_tenant_id, p_artifact_id, p_commit_token, p_version WHERE p_commit_token IS NOT NULL
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
     outcome := 'win';
 END;
 $ccs$;
@@ -754,5 +778,5 @@ GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], t
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
-GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.session_pins, ccs_spike.session_meta, ccs_spike.commit_tokens TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

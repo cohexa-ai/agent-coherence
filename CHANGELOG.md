@@ -106,9 +106,11 @@ Alpha — APIs may change before `v1.0`.
   does not ship yet.**
   `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
   returns one SQL script: the tables, the functions that commit, move
-  grants, persist, mark transients and pin session cuts, an index that
+  grants, persist, mark transients and pin session cuts, a record of every
+  commit token with the version it wrote (so a caller whose commit went
+  unanswered can learn whether it landed after later commits), an index that
   admits one writer per artifact, and the grants that let `role` call the
-  functions and read the artifact, grant and session tables. Nothing in the
+  functions and read the artifact, grant, session and commit-token tables. Nothing in the
   library applies the script, it is not a supported backend, and its schema
   may change without a migration. The module docstring states how to apply it
   and who may call the functions; the Real Postgres job runs its tests.
