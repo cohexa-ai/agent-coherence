@@ -1365,11 +1365,41 @@ def _glob_match(
 # syntax; from the safe constructors, ValueError (``!!int x``, an impossible
 # date such as 2026-13-45), LookupError (an empty ``!!int`` or ``!!float``
 # raises IndexError, ``!!bool x`` raises KeyError) and AttributeError
-# (``!!timestamp x``); and RecursionError for deep nesting. Each means the
-# file loads as no entries; the loader and the policy writer share the tuple.
+# (``!!timestamp x``); and RecursionError for deep nesting, which
+# load_policy_yaml keeps from being reached. Each means the file loads as no
+# entries; the loader and the policy writer share the tuple.
 POLICY_LOAD_ERRORS: tuple[type[Exception], ...] = (
     yaml.YAMLError, ValueError, LookupError, AttributeError, RecursionError,
 )
+
+# How deep a policy file's collections may nest. A policy file is a flat list.
+# PyYAML's composer recurses once per level, so a deeper file ran it into the
+# interpreter's recursion limit, and any collection the cycle collector ran
+# there failed the finalizers it called (#696).
+MAX_POLICY_NESTING = 64
+
+
+def load_policy_yaml(data: str | bytes) -> object:
+    """``yaml.safe_load`` for a policy body, but a body nested deeper than
+    MAX_POLICY_NESTING raises YAMLError before the composer starts. PyYAML's
+    parser does not recurse, so counting its events is safe at any depth."""
+    loader = yaml.SafeLoader(data)
+    try:
+        depth = 0
+        while loader.check_event():
+            event = loader.get_event()
+            if isinstance(event, yaml.CollectionStartEvent):
+                depth += 1
+                if depth > MAX_POLICY_NESTING:
+                    raise yaml.MarkedYAMLError(
+                        problem=f"collections nest deeper than {MAX_POLICY_NESTING} levels",
+                        problem_mark=event.start_mark,
+                    )
+            elif isinstance(event, yaml.CollectionEndEvent):
+                depth -= 1
+    finally:
+        loader.dispose()
+    return yaml.safe_load(data)
 
 
 def policy_file_name(yaml_path: Path) -> str:
@@ -1426,7 +1456,7 @@ def _load_yaml_patterns(
         # Bytes, not text: PyYAML decodes them as UTF-8 (UTF-16 by BOM) whatever
         # the locale, as the writer encodes, and undecodable bytes are a YAML
         # error here instead of an exception out of every hook.
-        raw = yaml.safe_load(data)
+        raw = load_policy_yaml(data)
     except POLICY_LOAD_ERRORS as exc:
         logger.warning("malformed YAML at %s; falling back to defaults: %s", yaml_path, exc)
         rejected.append((name, "not valid YAML, so the file loads as no entries"))
