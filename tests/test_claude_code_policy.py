@@ -271,6 +271,36 @@ def test_a_deeply_nested_policy_file_is_refused_before_the_parser_recurses(
     assert "recursion" not in caplog.text
 
 
+def test_a_policy_file_that_aliases_a_list_is_refused_before_it_builds_deep_nesting(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An alias of a list or mapping can build a value nested far deeper than
+    the file's own nesting, a chain of lists each holding the one before, or a
+    list holding itself, with no deep nesting for the cap to count. Such a file
+    is refused the same way, before the value is built."""
+    chain = ["- &l0 [a.md]"] + [f"- &l{i} [*l{i - 1}]" for i in range(1, 2000)]
+    (root / ".coherence" / "tracked.yaml").write_text("\n".join(chain) + "\n")
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.summary()["rejected_pattern_count"] == 1
+    [(pattern, reason)] = policy.rejected()
+    assert pattern == ".coherence/tracked.yaml" and "not valid YAML" in reason
+    assert "aliases a list or mapping" in caplog.text
+
+
+def test_a_policy_file_that_aliases_a_list_holding_itself_is_refused(root: Path) -> None:
+    (root / ".coherence" / "tracked.yaml").write_text("- &loop [*loop]\n")
+    policy = TrackedArtifactPolicy.load(root)
+    [(_, reason)] = policy.rejected()
+    assert "not valid YAML" in reason
+
+
+def test_a_policy_file_that_aliases_a_string_still_loads(root: Path) -> None:
+    (root / ".coherence" / "tracked.yaml").write_text('- &doc "runbook.md"\n- *doc\n')
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.rejected() == ()
+    assert policy.user_added_patterns == ("runbook.md", "runbook.md")
+
+
 def test_a_policy_file_nested_64_levels_deep_is_not_refused_for_its_nesting(
     root: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

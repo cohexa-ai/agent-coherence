@@ -168,7 +168,10 @@ Alpha — APIs may change before `v1.0`.
   it called, and one test failed intermittently on Python 3.11. A file nested
   65 to about 490 levels deep used to load and now loads as not valid YAML,
   both when the coordinator reads it and when a track or untrack writes to it.
-  The plugin's Node coordinator does not cap nesting yet.
+  So does a file where an alias (`*name`) points to a list or mapping, since
+  that can build a value nested far deeper than the file looks, or a list that
+  holds itself. An alias of a string still loads. The plugin's Node coordinator
+  does not cap nesting yet.
 - **The held-file deny no longer says the file comes free after 10 to 30
   minutes (#628).** The opt-in deny the hook client gives for an edit of a
   strict-mode file another agent holds (`.coherence/hook_on_held`) said the

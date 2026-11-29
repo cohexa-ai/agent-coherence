@@ -1381,11 +1381,17 @@ MAX_POLICY_NESTING = 64
 
 def load_policy_yaml(data: str | bytes) -> object:
     """``yaml.safe_load`` for a policy body, but a body nested deeper than
-    MAX_POLICY_NESTING raises YAMLError before the composer starts. PyYAML's
-    parser does not recurse, so counting its events is safe at any depth."""
+    MAX_POLICY_NESTING, or one that aliases a list or mapping, raises YAMLError
+    before the composer starts. PyYAML's parser does not recurse, so counting
+    its events is safe at any depth. An alias of a collection is refused
+    because it can build a value nested deeper than the events show (a chain
+    of lists each holding the one before, or a list holding itself); without
+    one, the value is a tree no deeper than the events. An alias of a string
+    still loads."""
     loader = yaml.SafeLoader(data)
     try:
         depth = 0
+        collection_anchors: set[str] = set()
         while loader.check_event():
             event = loader.get_event()
             if isinstance(event, yaml.CollectionStartEvent):
@@ -1395,8 +1401,15 @@ def load_policy_yaml(data: str | bytes) -> object:
                         problem=f"collections nest deeper than {MAX_POLICY_NESTING} levels",
                         problem_mark=event.start_mark,
                     )
+                if event.anchor is not None:
+                    collection_anchors.add(event.anchor)
             elif isinstance(event, yaml.CollectionEndEvent):
                 depth -= 1
+            elif isinstance(event, yaml.AliasEvent) and event.anchor in collection_anchors:
+                raise yaml.MarkedYAMLError(
+                    problem=f"*{event.anchor} aliases a list or mapping",
+                    problem_mark=event.start_mark,
+                )
     finally:
         loader.dispose()
     return yaml.safe_load(data)
