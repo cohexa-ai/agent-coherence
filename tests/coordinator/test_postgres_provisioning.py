@@ -33,6 +33,19 @@ _SPIKE_SOURCES = (
 )
 _GOLDEN_DUTY = "rendered SQL changed: update the golden by hand and run the spike live (22 passed, 0 skipped)"
 _IT_SCHEMA = "ccs_prov_it"
+_IT_ROLE_SCHEMA = "ccs_prov_it_role"
+_IT_OWNER = "ccs_prov_it_owner"
+_IT_APP = "ccs_prov_it_app"
+_IT_OTHER = "ccs_prov_it_other"
+_IT_ROLES = (_IT_OWNER, _IT_APP, _IT_OTHER)
+_IT_MISSING = "ccs_prov_it_missing"
+
+# Refused as the schema and as the role: PUBLIC under either spelling, a
+# system prefix, anything that could end the identifier, uppercase, and the
+# two lengths Postgres would reject or silently truncate.
+_UNSAFE_NAMES = ("public", "PUBLIC", "pg_x", 'a"b', "a'b", "a;b", "a b", "x\n", "Abc", "", "a" * 64)
+# Refused as the role only: each names a special role when it follows TO.
+_SPECIAL_ROLE_NAMES = ("none", "current_user", "session_user", "current_role")
 
 # The grant leg as the real arbitration function renders it, frozen here so a
 # template edit that changes what the mutant strips shows up as a difference.
@@ -103,13 +116,45 @@ def _splice_after_first_function(script: str, statement: str) -> str:
     return f"{script[: first.end()]}\n{statement}\n{script[first.end() :]}"
 
 
+def _splice_before_schema_grant(script: str, statement: str) -> str:
+    """``statement`` inserted right before ``GRANT USAGE ON SCHEMA``."""
+    at = script.index("GRANT USAGE ON SCHEMA")
+    return f"{script[:at]}{statement}\n{script[at:]}"
+
+
+def _top_level_statements(script: str) -> list[str]:
+    """Each statement outside the function bodies, whitespace collapsed."""
+    return [" ".join(part.split()) for part in _top_level_sql(script).split(";") if part.strip()]
+
+
+def _header(script: str) -> str:
+    """The comment lines the script opens with."""
+    lines = script.splitlines()
+    return "\n".join(line for line in lines[: next(i for i, line in enumerate(lines) if not line.startswith("--"))])
+
+
+def _signatures(schema: str) -> tuple[str, str]:
+    """Both functions' signatures, as the script's privilege statements name them."""
+    return (
+        f"{schema}.commit_cas(text, text, text, bigint, text, text)",
+        f"{schema}.grant_transition(text, text, text, text, bigint)",
+    )
+
+
+def _unqualified_references(statements: list[str], schema: str) -> list[str]:
+    """Each top-level mention of a table or function not qualified by ``schema``."""
+    names = (*_FROZEN_COLUMNS, provisioning.ARBITRATION_FUNCTION, provisioning.GRANT_TRANSITION_FUNCTION)
+    pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
+    return [m.group(0) for s in statements for m in pattern.finditer(s) if m.group(1) != schema]
+
+
 # --- rendered text (default suite) ---------------------------------------------
 
 
 def test_spike_ddl_is_byte_identical_to_src() -> None:
     assert pg_spike_sql.render_provisioning_sql is provisioning.render_provisioning_sql
 
-    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA)
+    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA, provisioning._PROVISIONING_ROLE)
     assert pg_spike_sql.PROVISIONING_SQL == rendered, _GOLDEN_DUTY
     assert (rendered + "\n").encode("utf-8") == _GOLDEN.read_bytes(), _GOLDEN_DUTY
 
@@ -122,7 +167,7 @@ def test_outcome_vocabulary_aliases_the_shipped_reasons() -> None:
     assert provisioning.OUTCOME_OTHER_HOLDER == OTHER_HOLDER_REASON
     assert provisioning.OUTCOME_STALE_READ_GENERATION == STALE_READ_GENERATION_REASON
 
-    rendered = provisioning.render_provisioning_sql(_IT_SCHEMA)
+    rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
     words = (
         provisioning.OUTCOME_WIN,
         provisioning.OUTCOME_VERSION_MISMATCH,
@@ -136,7 +181,7 @@ def test_outcome_vocabulary_aliases_the_shipped_reasons() -> None:
 
 
 def test_mutant_differs_from_the_real_function_only_by_the_grant_leg() -> None:
-    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA)
+    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA, provisioning._PROVISIONING_ROLE)
     real = _function_ddl(rendered, provisioning.ARBITRATION_FUNCTION)
     mutant = _function_ddl(pg_spike_sql.build_mutant_arbitration_ddl(), pg_spike_sql.MUTANT_FN_NAME)
 
@@ -150,7 +195,7 @@ def test_mutant_differs_from_the_real_function_only_by_the_grant_leg() -> None:
 def test_rendered_sql_is_ascii_and_free_of_internal_labels() -> None:
     """Operators read the rendered script in the catalog, and a non-ASCII byte
     breaks a LATIN1 database."""
-    rendered = provisioning.render_provisioning_sql("ccs_check")
+    rendered = provisioning.render_provisioning_sql("ccs_check", _IT_APP)
 
     assert rendered.isascii()
     assert "spike" not in rendered.lower()
@@ -158,27 +203,61 @@ def test_rendered_sql_is_ascii_and_free_of_internal_labels() -> None:
     assert _INTERNAL_LABEL_RE.search(rendered) is None
 
 
-def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
-    statements = _top_level_sql(provisioning.render_provisioning_sql(_IT_SCHEMA))
+def test_render_refuses_unsafe_identifiers() -> None:
+    for name in (*_UNSAFE_NAMES, None):
+        with pytest.raises(ValueError, match="unsafe SQL identifier"):
+            provisioning.render_provisioning_sql(name, _IT_APP)
+        with pytest.raises(ValueError, match="unsafe SQL identifier"):
+            provisioning.render_provisioning_sql(_IT_SCHEMA, name)
 
-    assert _TRANSACTION_CONTROL_RE.search(statements) is None
+    # The schema is not refused these: current_user, session_user and
+    # current_role are reserved words, so CREATE SCHEMA fails on them and the
+    # whole script rolls back, and none is an ordinary schema name.
+    for name in (*_SPECIAL_ROLE_NAMES, "Current_User", " CURRENT_USER", "CURRENT_USER "):
+        with pytest.raises(ValueError, match="unsafe SQL identifier"):
+            provisioning.render_provisioning_sql(_IT_SCHEMA, name)
+
+    assert provisioning._PROVISIONING_ROLE == "CURRENT_USER"
+    assert _top_level_statements(_provisioner_script())[-1] == f"GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO CURRENT_USER"
+    longest = provisioning.render_provisioning_sql("s" * 63, "r" * 63)
+    assert _top_level_statements(longest)[-1] == f'GRANT USAGE ON SCHEMA {"s" * 63} TO "{"r" * 63}"'
+
+
+def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
+    script = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+
+    assert _TRANSACTION_CONTROL_RE.search(_top_level_sql(script)) is None
+
+    for signature in _signatures(_IT_SCHEMA):
+        revoke = statements.index(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+        grant = statements.index(f'GRANT EXECUTE ON FUNCTION {signature} TO "{_IT_APP}"')
+        assert revoke < grant, signature
+    # USAGE alone: CREATE in the schema would let the role shadow a table
+    # inside the functions' pinned search_path.
+    assert [s for s in statements if " ON SCHEMA " in s] == [f'GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO "{_IT_APP}"']
+    assert statements[-1].startswith("GRANT USAGE ON SCHEMA ")
+
+    assert "no parameters" in _header(script)
+    assert _unqualified_references(statements, _IT_SCHEMA) == []
+    assert sum(f"TABLE {_IT_SCHEMA}." in s for s in statements) == len(_FROZEN_COLUMNS)
 
 
 def test_rendered_functions_lead_with_tenant_id() -> None:
-    rendered = provisioning.render_provisioning_sql(_IT_SCHEMA)
+    rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
 
     for name in (provisioning.ARBITRATION_FUNCTION, provisioning.GRANT_TRANSITION_FUNCTION):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
 
 def test_rendered_artifacts_columns_are_hash_only() -> None:
-    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA)) == _FROZEN_COLUMNS
+    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)) == _FROZEN_COLUMNS
 
 
 def test_rendered_tables_declare_tenant_id_not_null() -> None:
     """Declared, not only implied by the primary key, so a later key change
     cannot quietly make the tenant optional."""
-    for name, body in _CREATE_TABLE_RE.findall(provisioning.render_provisioning_sql(_IT_SCHEMA)):
+    for name, body in _CREATE_TABLE_RE.findall(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)):
         assert re.search(r"^\s*tenant_id\s+text NOT NULL,$", body, re.MULTILINE), name
 
 
@@ -187,21 +266,38 @@ def test_rendered_tables_declare_tenant_id_not_null() -> None:
 
 @pytest.fixture
 def pg_dsn():
-    """An owner DSN with the test schema absent before and after the test."""
+    """An owner DSN with the test schemas and roles absent before and after
+    the test. The roles are cluster-wide, so they are cleaned by exact name."""
     dsn = os.environ.get("CCS_TEST_PG_DSN")
     if not dsn:
         pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the provisioning tests against Postgres")
     psycopg = pytest.importorskip("psycopg", reason="the live provisioning tests need the coherent-row extra")
-    _drop_test_schema(psycopg, dsn)
+    _drop_test_objects(psycopg, dsn)
     try:
         yield dsn
     finally:
-        _drop_test_schema(psycopg, dsn)
+        _drop_test_objects(psycopg, dsn)
 
 
-def _drop_test_schema(psycopg, dsn: str) -> None:
+def _drop_test_objects(psycopg, dsn: str) -> None:
+    from psycopg import sql  # noqa: PLC0415 - the live half needs the extra
+
     with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"DROP SCHEMA IF EXISTS {_IT_SCHEMA} CASCADE")
+        cur.execute("RESET ROLE")
+        for schema in (_IT_SCHEMA, _IT_ROLE_SCHEMA):
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        cur.execute("SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) ORDER BY 1", (list(_IT_ROLES),))
+        present = [row[0] for row in cur.fetchall()]
+        if _IT_OWNER in present:
+            cur.execute(
+                sql.SQL("REVOKE CREATE ON DATABASE {} FROM {}").format(
+                    sql.Identifier(conn.info.dbname), sql.Identifier(_IT_OWNER)
+                )
+            )
+        for role in present:
+            cur.execute(f"DROP OWNED BY {role}")
+        for role in present:
+            cur.execute(f"DROP ROLE {role}")
 
 
 def _schema_objects(cur) -> tuple[int, int]:
@@ -216,17 +312,31 @@ def _schema_objects(cur) -> tuple[int, int]:
     return schemas, functions
 
 
+def _provisioner_script(schema: str = _IT_SCHEMA) -> str:
+    """The script for an owner-only setup: the provisioning user is the grantee."""
+    return provisioning.render_provisioning_sql(schema, provisioning._PROVISIONING_ROLE)
+
+
 @pytest.mark.real_substrate
 def test_provisioning_is_one_transaction(pg_dsn) -> None:
-    """A statement that fails after the first function exists leaves nothing
-    behind when the script is sent as one execute on an autocommit connection."""
+    """A statement that fails partway leaves nothing behind when the script is
+    sent as one execute on an autocommit connection: a grant to a role that
+    does not exist, a failure after the first function, or one just before the
+    schema grant."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    spliced = _splice_after_first_function(provisioning.render_provisioning_sql(_IT_SCHEMA), "SELECT 1/0;")
+    failing = (
+        (provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_MISSING), psycopg.errors.UndefinedObject),
+        (_splice_after_first_function(_provisioner_script(), "SELECT 1/0;"), psycopg.errors.DivisionByZero),
+        (_splice_before_schema_grant(_provisioner_script(), "SELECT 1/0;"), psycopg.errors.DivisionByZero),
+    )
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        with pytest.raises(psycopg.errors.DivisionByZero):
-            cur.execute(spliced)
-        assert _schema_objects(cur) == (0, 0)
+        cur.execute("SELECT count(*) FROM pg_roles WHERE rolname = %s", (_IT_MISSING,))
+        assert cur.fetchone() == (0,)
+        for script, error in failing:
+            with pytest.raises(error):
+                cur.execute(script)
+            assert _schema_objects(cur) == (0, 0)
 
 
 def _provision(dsn: str) -> None:
@@ -235,7 +345,7 @@ def _provision(dsn: str) -> None:
 
     with psycopg.connect(dsn, autocommit=False) as conn:
         with conn.cursor() as cur:
-            cur.execute(provisioning.render_provisioning_sql(_IT_SCHEMA))
+            cur.execute(_provisioner_script())
         conn.commit()
 
 
@@ -301,7 +411,7 @@ def test_provisioning_has_no_body_column(pg_dsn) -> None:
             live.setdefault(table, set()).add(column)
 
     assert live == _FROZEN_COLUMNS
-    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA)) == _FROZEN_COLUMNS
+    assert _rendered_columns(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)) == _FROZEN_COLUMNS
     assert "content_hash" in live["artifacts"]
 
 
@@ -360,3 +470,135 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (_IT_SCHEMA,),
     )
     assert cur.fetchall() == [(table, "tenant_id") for table in sorted(_FROZEN_COLUMNS)]
+
+
+@pytest.mark.real_substrate
+def test_function_hardening_search_path_pinned_and_no_public_execute(pg_dsn) -> None:
+    """Both functions run as their owner with a pinned search_path, and only
+    the named role can call them. The DSN is a superuser, which bypasses
+    privilege checks, so each privilege is proved through PUBLIC's view or a
+    non-superuser role, and the role arm provisions as a non-superuser owner."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _assert_functions_hardened(cur, _IT_SCHEMA)
+        _assert_public_control_can_execute(cur, _IT_SCHEMA)
+
+        if not _create_test_roles(cur):
+            pytest.skip("CCS_TEST_PG_DSN cannot create and SET ROLE; the role arm needs a DSN that can")
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        cur.execute(provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP))
+        cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, version) VALUES ('t', 'a1', 1)")
+        cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
+        cur.execute("RESET ROLE")
+
+        _assert_functions_hardened(cur, _IT_ROLE_SCHEMA)
+        _assert_role_grants(cur, _IT_ROLE_SCHEMA)
+        _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
+
+
+def _assert_functions_hardened(cur, schema: str) -> None:
+    """Exactly the two functions, each a definer with a pinned search_path and
+    no EXECUTE for PUBLIC."""
+    cur.execute(
+        "SELECT proname, prosecdef, proconfig, proacl::text[] FROM pg_proc "
+        "WHERE pronamespace = %s::regnamespace ORDER BY 1",
+        (schema,),
+    )
+    rows = cur.fetchall()
+    assert [row[0] for row in rows] == ["commit_cas", "grant_transition"]
+    for name, secdef, config, acl in rows:
+        assert secdef is True, f"{name} must be SECURITY DEFINER"
+        assert config == [f"search_path={schema}, pg_temp"], f"{name} search_path not pinned: {config}"
+        # A NULL proacl is the default, which lets PUBLIC execute.
+        assert acl is not None, f"{name} keeps the default ACL"
+        assert not any(entry.startswith("=") for entry in acl), f"{name} still grants PUBLIC: {acl}"
+    for signature in _signatures(schema):
+        cur.execute("SELECT has_function_privilege('public', %s, 'EXECUTE')", (signature,))
+        assert cur.fetchone() == (False,), signature
+
+
+def _assert_public_control_can_execute(cur, schema: str) -> None:
+    """The PUBLIC check reads true for a function left with the default ACL,
+    so its false above is a real answer."""
+    control = f"{schema}.ccs_prov_it_control()"
+    cur.execute(f"CREATE FUNCTION {control} RETURNS integer LANGUAGE sql AS 'SELECT 1'")
+    cur.execute("SELECT has_function_privilege('public', %s, 'EXECUTE')", (control,))
+    assert cur.fetchone() == (True,)
+
+
+def _create_test_roles(cur) -> bool:
+    """The role arm's NOLOGIN roles, with CREATE on the database for the
+    owner. False when the DSN may not create roles or switch to them."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+    from psycopg import sql  # noqa: PLC0415 - the live half needs the extra
+
+    try:
+        for role in _IT_ROLES:
+            cur.execute(f"CREATE ROLE {role} NOLOGIN")
+        cur.execute(
+            sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(cur.connection.info.dbname), sql.Identifier(_IT_OWNER)
+            )
+        )
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        cur.execute("RESET ROLE")
+    except psycopg.errors.InsufficientPrivilege:
+        return False
+    return True
+
+
+def _acl_grantees(cur, catalog_query: str, schema: str) -> list[str]:
+    cur.execute(catalog_query, (schema,))
+    return [row[0] for row in cur.fetchall()]
+
+
+def _assert_role_grants(cur, schema: str) -> None:
+    """The owner and the named role are the only grantees, the role holds no
+    table privilege, and it may use the schema but not create in it."""
+    expected = sorted((_IT_OWNER, _IT_APP))
+    on_functions = (
+        "SELECT DISTINCT a.grantee::regrole::text FROM pg_proc p, aclexplode(p.proacl) a "
+        "WHERE p.pronamespace = %s::regnamespace ORDER BY 1"
+    )
+    on_schema = (
+        "SELECT DISTINCT a.grantee::regrole::text FROM pg_namespace n, aclexplode(n.nspacl) a "
+        "WHERE n.nspname = %s ORDER BY 1"
+    )
+    assert _acl_grantees(cur, on_functions, schema) == expected
+    assert _acl_grantees(cur, on_schema, schema) == expected
+    cur.execute(
+        "SELECT relname, relacl FROM pg_class WHERE relnamespace = %s::regnamespace AND relkind = 'r' ORDER BY 1",
+        (schema,),
+    )
+    assert cur.fetchall() == [(table, None) for table in sorted(_FROZEN_COLUMNS)]
+    cur.execute(
+        "SELECT has_schema_privilege(%s, %s, 'USAGE'), has_schema_privilege(%s, %s, 'CREATE')",
+        (_IT_APP, schema, _IT_APP, schema),
+    )
+    assert cur.fetchone() == (True, False)
+
+
+def _assert_role_boundaries(cur, schema: str) -> None:
+    """The named role calls the functions but cannot read a table; a role the
+    script did not name cannot call them even with USAGE on the schema."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    cur.execute(f"SET ROLE {_IT_APP}")
+    cur.execute(f"SELECT {schema}.grant_transition('t', 'a1', 'w', 'SHARED', 0)")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        cur.execute(f"SELECT * FROM {schema}.agent_states")
+    cur.execute("RESET ROLE")
+    cur.execute(f"SELECT agent, state FROM {schema}.agent_states")
+    assert cur.fetchall() == [("w", "SHARED")]
+
+    cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO {_IT_OTHER}")
+    cur.execute(f"SET ROLE {_IT_OTHER}")
+    for call in (
+        f"SELECT {schema}.grant_transition('t', 'a1', 'x', 'SHARED', 0)",
+        f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cur.execute(call)
+    cur.execute("RESET ROLE")

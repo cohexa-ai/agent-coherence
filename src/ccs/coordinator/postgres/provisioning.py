@@ -8,6 +8,45 @@ script: the tables, the ``SECURITY DEFINER`` arbitration function, the
 grant-transition function, and their privileges. This module only emits text,
 as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
+
+Applying the script. Send it whole, as one batch with no parameters: a single
+``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
+Postgres runs a multi-statement batch as one implicit transaction, so a
+failure anywhere leaves nothing behind and no function is visible before its
+privileges are set. A connection with autocommit off must commit afterwards.
+Never split the script, and never pass parameters: the driver would read the
+``%`` in the functions' error messages as placeholders. The script has no
+``BEGIN`` or ``COMMIT`` of its own, unlike a script written to be run by
+hand: an embedded ``COMMIT`` would end a caller's open transaction partway
+through, and after a failed statement an embedded ``BEGIN`` would leave an
+autocommit connection inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so
+even a split apply lets no other role reach a function before its ``REVOKE``.
+
+Preconditions: the schema does not exist, the role exists, the provisioning
+user holds CREATE on the database, and no default privileges or event
+triggers grant on the new tables or functions. ``REVOKE ... FROM PUBLIC`` does
+not remove a grant made that way.
+
+Roles and trust. The provisioning user owns the schema and the functions run
+as that owner, so a dedicated owner that cannot log in, is not a superuser and
+does not bypass row-level security is recommended. ``role`` gets EXECUTE on
+the two functions and USAGE on the schema, nothing more: no table privilege,
+and no CREATE in the schema, which would let it shadow a table inside the
+functions' pinned ``search_path``. EXECUTE is the only authorization. The
+tenant, agent and state a caller passes are taken as given, never checked
+against the caller, so grant EXECUTE only to the coordinator's own role.
+Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
+that suits an owner-only test database, since a caller that owns the schema
+can bypass the functions altogether.
+
+Identifiers. Postgres takes no bind parameters in DDL, so the schema and role
+are interpolated into the script, and each passes a validator first:
+lowercase letters, digits and underscores, at most 63 bytes, and no ``pg_``
+prefix. The schema may not be ``public``. The role may not be ``public``,
+``none``, ``current_user``, ``session_user`` or ``current_role``, each of
+which names a special role after ``TO``. The role is then double-quoted; the
+schema is left bare, so each function's pinned setting reads exactly
+``search_path=<schema>, pg_temp``. Mixed-case role names are refused.
 """
 
 from __future__ import annotations
@@ -33,13 +72,42 @@ __all__ = [
 
 
 _IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Postgres truncates a longer identifier silently, so two long names could
+# render as one object.
+_MAX_IDENTIFIER_BYTES = 63
+_RESERVED_SCHEMAS = frozenset({"public"})
+# After TO, public means every role even when quoted, and the others are
+# keywords when bare. Refusing all five keeps a reader of the script from
+# mistaking a quoted ordinary role for one of them.
+_RESERVED_ROLES = frozenset({"public", "none", "current_user", "session_user", "current_role"})
+# The one grantee that is not an identifier: the provisioning user, rendered
+# as the keyword, for an owner-only setup such as a test database.
+_PROVISIONING_ROLE = "CURRENT_USER"
 
 
 def _validate_identifier(name: str) -> str:
-    """Refuse any identifier that could smuggle SQL into the emitted DDL."""
-    if not _IDENTIFIER_RE.fullmatch(name):
+    """Refuse any identifier that could smuggle SQL into the emitted DDL or
+    name a system object."""
+    if not isinstance(name, str) or not _IDENTIFIER_RE.fullmatch(name):
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    if len(name) > _MAX_IDENTIFIER_BYTES or name.startswith("pg_"):
         raise ValueError(f"unsafe SQL identifier: {name!r}")
     return name
+
+
+def _validate_schema(name: str) -> str:
+    if _validate_identifier(name) in _RESERVED_SCHEMAS:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return name
+
+
+def _render_role(name: str) -> str:
+    """The grantee as the script names it: quoted, or the provisioning keyword."""
+    if name == _PROVISIONING_ROLE:
+        return name
+    if _validate_identifier(name) in _RESERVED_ROLES:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return f'"{name}"'
 
 
 # The arbitration function's typed outcomes. Three alias the shipped reason
@@ -241,9 +309,24 @@ $ccs$;
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
-REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION {transition_sig} TO CURRENT_USER;"""
+REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;"""
+
+# The role gets EXECUTE on the two functions and USAGE on the schema, nothing
+# else. USAGE comes last, so even a split apply lets no other role reach a
+# function before its REVOKE.
+_GRANTS_DDL = """\
+GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO {role};
+GRANT EXECUTE ON FUNCTION {transition_sig} TO {role};
+GRANT USAGE ON SCHEMA {sch} TO {role};"""
+
+_HEADER = """\
+-- The coordinator's Postgres binding schema. Apply this script as one batch
+-- with no parameters: a single execute, or
+-- psql -v ON_ERROR_STOP=1 --single-transaction -f <file>. Never split it.
+-- A connection with autocommit off must commit afterwards. Preconditions: the
+-- schema does not exist, the role exists, the provisioning user holds CREATE
+-- on the database, and no default privileges or event triggers grant on the
+-- tables or functions it creates."""
 
 
 def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
@@ -253,14 +336,19 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     return _ARBITRATION_FN_DDL.format(sch=sch, fn_name=fn_name, grant_leg=grant_leg, **_OUTCOME_FIELDS)
 
 
-def render_provisioning_sql(schema: str) -> str:
-    """The binding schema for ``schema``, as one SQL script."""
-    sch = _validate_identifier(schema)
+def render_provisioning_sql(schema: str, role: str) -> str:
+    """The binding schema for ``schema``, callable by ``role``, as one SQL
+    script. Raises ValueError on an unsafe schema or role name."""
+    sch = _validate_schema(schema)
+    signatures = {
+        "arbitrate_sig": f"{sch}.{ARBITRATION_FUNCTION}(text, text, text, bigint, text, text)",
+        "transition_sig": f"{sch}.{GRANT_TRANSITION_FUNCTION}(text, text, text, text, bigint)",
+    }
     functions = _FUNCTIONS_DDL.format(
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
         transition_fn=GRANT_TRANSITION_FUNCTION,
-        arbitrate_sig=f"{sch}.{ARBITRATION_FUNCTION}(text, text, text, bigint, text, text)",
-        transition_sig=f"{sch}.{GRANT_TRANSITION_FUNCTION}(text, text, text, text, bigint)",
+        **signatures,
     )
-    return f"{_SCHEMA_DDL.format(sch=sch)}\n{functions}"
+    grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)
+    return f"{_HEADER}\n\n{_SCHEMA_DDL.format(sch=sch)}\n{functions}\n\n{grants}"

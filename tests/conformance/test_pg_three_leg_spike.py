@@ -327,23 +327,26 @@ def test_missing_artifact_is_a_loud_error_not_a_typed_outcome(conn) -> None:
         _arbitrate(conn, agent=_AGENT_A, expected_version=1)
 
 
-def test_function_hardening_search_path_pinned_and_no_public_execute(conn) -> None:
-    for fn in ("commit_cas", "grant_transition", "spike_bump_owner_generation"):
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT prosecdef, proconfig, proacl::text[] FROM pg_proc "
-                "WHERE proname = %s AND pronamespace = %s::regnamespace",
-                (fn, SPIKE_SCHEMA),
-            )
-            row = cur.fetchone()
-        assert row is not None, fn
-        secdef, config, acl = row
-        assert secdef is True, f"{fn} must be SECURITY DEFINER"
-        assert config == [f"search_path={SPIKE_SCHEMA}, pg_temp"], f"{fn} search_path not pinned: {config}"
-        # A NULL proacl means PUBLIC keeps its default EXECUTE; after the R6
-        # revoke it must be non-NULL with no PUBLIC entry (grantee '' in acl text).
-        assert acl is not None, f"{fn} has default ACLs — the R6 revoke did not land"
-        assert not any(entry.startswith("=") for entry in acl), f"{fn} still grants PUBLIC: {acl}"
+def test_scaffold_bump_function_is_hardened_like_the_binding(conn) -> None:
+    """The test-only generation bump runs as a definer too, so it carries the
+    binding's hardening. The binding's own functions are checked, with
+    non-superuser roles, in tests/coordinator/test_postgres_provisioning.py."""
+    fn = "spike_bump_owner_generation"
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT prosecdef, proconfig, proacl::text[] FROM pg_proc "
+            "WHERE proname = %s AND pronamespace = %s::regnamespace",
+            (fn, SPIKE_SCHEMA),
+        )
+        row = cur.fetchone()
+    assert row is not None, fn
+    secdef, config, acl = row
+    assert secdef is True, f"{fn} must be SECURITY DEFINER"
+    assert config == [f"search_path={SPIKE_SCHEMA}, pg_temp"], f"{fn} search_path not pinned: {config}"
+    # A NULL proacl means PUBLIC keeps its default EXECUTE; after the revoke it
+    # must be non-NULL with no PUBLIC entry (grantee '' in acl text).
+    assert acl is not None, f"{fn} has default ACLs: the revoke did not land"
+    assert not any(entry.startswith("=") for entry in acl), f"{fn} still grants PUBLIC: {acl}"
 
 
 # --- U2: negative control — the naive construction loses the grant leg ------

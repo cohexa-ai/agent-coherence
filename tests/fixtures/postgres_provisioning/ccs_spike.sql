@@ -1,3 +1,11 @@
+-- The coordinator's Postgres binding schema. Apply this script as one batch
+-- with no parameters: a single execute, or
+-- psql -v ON_ERROR_STOP=1 --single-transaction -f <file>. Never split it.
+-- A connection with autocommit off must commit afterwards. Preconditions: the
+-- schema does not exist, the role exists, the provisioning user holds CREATE
+-- on the database, and no default privileges or event triggers grant on the
+-- tables or functions it creates.
+
 CREATE SCHEMA ccs_spike;
 
 -- tenant_id leads every key and every function's parameters. It is the
@@ -159,5 +167,7 @@ $ccs$;
 -- has an EXECUTE window.
 REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) FROM PUBLIC;
+
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, text, bigint) TO CURRENT_USER;
+GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

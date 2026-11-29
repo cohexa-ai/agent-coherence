@@ -37,6 +37,7 @@ from __future__ import annotations
 
 from ccs.coordinator.postgres.provisioning import (
     _HOLDER_STATES_SQL,
+    _PROVISIONING_ROLE,
     ARBITRATION_FUNCTION,
     GRANT_TRANSITION_FUNCTION,
     OUTCOME_CORRUPTION,
@@ -86,8 +87,10 @@ SPIKE_SCHEMA = _validate_identifier("ccs_spike")
 # call site's parameter tuple changes.
 SPIKE_TENANT = _validate_identifier("spike_tenant")
 
-# The script the fixture applies: the library's rendering, unchanged.
-PROVISIONING_SQL = render_provisioning_sql(SPIKE_SCHEMA)
+# The script the fixture applies: the library's rendering, unchanged, granted
+# to the provisioning user itself so the bytes match the golden file whatever
+# user the DSN names.
+PROVISIONING_SQL = render_provisioning_sql(SPIKE_SCHEMA, _PROVISIONING_ROLE)
 
 MUTANT_FN_NAME = "spike_commit_cas_mutant"
 
