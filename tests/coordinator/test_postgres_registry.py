@@ -167,6 +167,76 @@ class _DroppingConnection:
         raise _FakeDriverError("server closed the connection unexpectedly")
 
 
+@dataclass
+class _ScriptedConnection:
+    """A live connection whose bind statement answers ``row`` or fails with
+    ``sqlstate``."""
+
+    row: tuple = ()
+    sqlstate: str | None = None
+    closed: bool = False
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, *args: object) -> None:
+        if self.sqlstate is not None:
+            error = _FakeDriverError("canceling statement due to lock timeout")
+            error.sqlstate = self.sqlstate
+            raise error
+
+    def fetchone(self) -> tuple:
+        return self.row
+
+
+def _bind_probe() -> PostgresArtifactRegistry:
+    reg = _unbound()
+    reg._config = _config(lock_timeout_ms=1500, statement_timeout_ms=3500)  # noqa: SLF001
+    reg._incarnation = None  # noqa: SLF001
+    reg._pg = type("Driver", (), {"Error": _FakeDriverError, "InterfaceError": _FakeInterfaceError})  # noqa: SLF001
+    return reg
+
+
+def test_the_timeouts_ride_on_the_connection_after_the_dsns_own_options() -> None:
+    cfg = _config(lock_timeout_ms=1500, statement_timeout_ms=3500)
+    timeouts = "-c lock_timeout=1500 -c statement_timeout=3500"
+    assert pg_registry._session_options(cfg, None) == timeouts
+    assert pg_registry._session_options(cfg, "-c search_path=x") == f"-c search_path=x {timeouts}"
+
+
+@pytest.mark.parametrize("sqlstate", ["55P03", "57014"])
+def test_a_bind_check_that_times_out_is_retryable(sqlstate: str) -> None:
+    with pytest.raises(CasRetryable) as raised:
+        _bind_probe()._check_session(_ScriptedConnection(sqlstate=sqlstate))  # noqa: SLF001
+    assert raised.value.cause == "bind"
+
+
+def test_a_session_without_the_configured_timeouts_is_refused() -> None:
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+
+    token = str(UUID(int=5))
+    unbounded = _ScriptedConnection(row=("read committed", 0, 0, provisioning.SCHEMA_VERSION, token))
+    with pytest.raises(PostgresBindingError, match="timeouts"):
+        _bind_probe()._check_session(unbounded)  # noqa: SLF001
+    bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token))
+    reg = _bind_probe()
+    reg._check_session(bounded)  # noqa: SLF001
+    assert reg.coordinator_epoch == UUID(int=5).hex
+
+
+def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
+    """Python 3.11 checks a runtime protocol by reading every member,
+    properties included, so the property must answer before __init__."""
+    assert _unbound().coordinator_epoch == ""
+    assert isinstance(_unbound(), RegistryBase)
+
+
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     reg = _unbound()
     reg._config = _config()  # noqa: SLF001 - the probe drives the bind check, not a store
@@ -1878,3 +1948,26 @@ def test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing(store) -
             )
         assert raised.value.sqlstate == provisioning.DUPLICATE_MEMBER_SQLSTATE
         assert _rows(cur, artifact) == before
+
+
+@pytest.mark.real_substrate
+def test_a_bind_blocked_by_a_locked_table_times_out_as_retryable(store) -> None:
+    """The timeouts are in force before the bind statement takes its first
+    lock, so a table held exclusively by maintenance bounds the bind."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    blocker = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        blocker.execute(f"LOCK TABLE {_SCHEMA}.artifacts IN ACCESS EXCLUSIVE MODE")
+        outcome: list[object] = []
+        started = time.monotonic()
+        thread = _in_thread(outcome, lambda: store.registry(lock_timeout_ms=300))
+        thread.join(10)
+        elapsed = time.monotonic() - started
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert len(outcome) == 1 and isinstance(outcome[0], CasRetryable), outcome
+    assert outcome[0].cause == "bind"
+    # Well under the 3.5 s statement timeout: the 300 ms lock timeout decided it.
+    assert elapsed < 2, elapsed

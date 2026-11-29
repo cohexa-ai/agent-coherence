@@ -69,10 +69,12 @@ Binding. The constructor refuses, before connecting, an unsafe schema name
 and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
 then refuses, at bind and on every reconnect, a session that is not at READ
 COMMITTED, a schema whose ``schema_version()`` is not the one this module was
-written for, and, after the first bind, a store whose incarnation id has
-changed. The session's ``lock_timeout`` and ``statement_timeout`` are set at
-bind. Keys are ``UUID.hex``, as the SQLite registry stores them, and states
-are stored by name.
+written for, a session whose ``lock_timeout`` and ``statement_timeout`` are
+not the configured ones (a pooler that drops startup options), and, after the
+first bind, a store whose incarnation id has changed. The timeouts are
+connection options, so they bound the bind check itself; a lock or statement
+timeout there raises ``CasRetryable``. Keys are ``UUID.hex``, as the SQLite
+registry stores them, and states are stored by name.
 """
 
 from __future__ import annotations
@@ -150,8 +152,10 @@ _RETRYABLE_SQLSTATES = frozenset({_SERIALIZATION_FAILURE, _DEADLOCK_DETECTED, _Q
 _MISSING_SQLSTATES = frozenset({_prov.MISSING_ARTIFACT_SQLSTATE, _NO_DATA_FOUND})
 
 _SQL_BIND_CHECK = (
-    "SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false), "
-    "current_setting('transaction_isolation'), {sch}.schema_version(), "
+    "SELECT current_setting('transaction_isolation'), "
+    "(SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'), "
+    "(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'), "
+    "{sch}.schema_version(), "
     "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s)"
 )
 _SQL_ARTIFACT = (
@@ -286,6 +290,14 @@ _KEEPALIVE_IDLE_S = 10
 _KEEPALIVE_INTERVAL_S = 5
 _KEEPALIVE_COUNT = 3
 _TCP_SLACK_MS = 2000
+
+
+def _session_options(cfg: PostgresRegistryConfig, dsn_options: str | None) -> str:
+    """The DSN's own startup options, then the timeouts, in force before the
+    first statement takes any lock. A later ``-c`` wins, and a value without a
+    unit is milliseconds."""
+    timeouts = f"-c lock_timeout={cfg.lock_timeout_ms} -c statement_timeout={cfg.statement_timeout_ms}"
+    return f"{dsn_options} {timeouts}" if dsn_options else timeouts
 
 
 def _tcp_bounds(cfg: PostgresRegistryConfig) -> dict[str, int]:
@@ -481,6 +493,9 @@ class PostgresArtifactRegistry:
     call raises."""
 
     complete = False
+    # A class default, so the property below answers before __init__ ran:
+    # Python 3.11's isinstance against the protocol calls every property.
+    _incarnation: str | None = None
 
     def __init__(self, config: PostgresRegistryConfig) -> None:
         try:
@@ -492,7 +507,7 @@ class PostgresArtifactRegistry:
         self._pg: Any = psycopg
         self._config = config
         self._lock = threading.RLock()
-        self._incarnation: str | None = None
+        self._incarnation = None
         self._conn: Any = None
         with self._lock:
             self._conn = self._connect()
@@ -506,7 +521,13 @@ class PostgresArtifactRegistry:
         """A new autocommit connection that passed the bind checks."""
         cfg = self._config
         try:
-            conn = self._pg.connect(cfg.dsn, autocommit=True, connect_timeout=cfg.connect_timeout_s, **_tcp_bounds(cfg))
+            conn = self._pg.connect(
+                cfg.dsn,
+                autocommit=True,
+                connect_timeout=cfg.connect_timeout_s,
+                options=_session_options(cfg, self._pg.conninfo.conninfo_to_dict(cfg.dsn).get("options")),
+                **_tcp_bounds(cfg),
+            )
         except self._pg.Error:
             raise CasRetryable(None, "connect") from None
         try:
@@ -517,26 +538,30 @@ class PostgresArtifactRegistry:
         return conn
 
     def _check_session(self, conn: Any) -> None:
-        """Set the timeouts and refuse a session or schema this registry was
-        not written for, in one statement."""
-        cfg = self._config
-        params = (
-            f"{cfg.lock_timeout_ms}ms",
-            f"{cfg.statement_timeout_ms}ms",
-            _prov.SENTINEL_TENANT_ID,
-            _prov.STORE_INCARNATION_ARTIFACT_ID,
-        )
+        """Refuse a session or schema this registry was not written for, in
+        one statement bounded by the connection's own timeouts."""
+        params = (_prov.SENTINEL_TENANT_ID, _prov.STORE_INCARNATION_ARTIFACT_ID)
         try:
             with conn.cursor() as cur:
                 cur.execute(self._sql(_SQL_BIND_CHECK), params)
-                _, _, isolation, version, token = cur.fetchone()
+                isolation, lock_ms, statement_ms, version, token = cur.fetchone()
         except self._pg.Error as exc:
-            if conn.closed or isinstance(exc, self._pg.InterfaceError):
+            lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
+            if lost or exc.sqlstate in _RETRYABLE_SQLSTATES:
                 raise CasRetryable(None, "bind") from None
             raise PostgresBindingError(
                 f"the store failed the bind check (sqlstate {exc.sqlstate})", exc.sqlstate
             ) from None
+        self._require_timeouts(lock_ms, statement_ms)
         self._accept_session(isolation, version, token)
+
+    def _require_timeouts(self, lock_ms: int, statement_ms: int) -> None:
+        cfg = self._config
+        if (lock_ms, statement_ms) != (cfg.lock_timeout_ms, cfg.statement_timeout_ms):
+            raise PostgresBindingError(
+                f"the session's timeouts are lock {lock_ms} ms and statement {statement_ms} ms, "
+                f"not the configured {cfg.lock_timeout_ms} ms and {cfg.statement_timeout_ms} ms"
+            )
 
     def _accept_session(self, isolation: str, version: int, token: str | None) -> None:
         if isolation != "read committed":

@@ -144,6 +144,7 @@ MUST_PASS = frozenset(
         (_REG, "test_an_absent_claim_still_loses_to_a_peers_commit"),
         (_REG, "test_writes_in_one_tenant_leave_another_tenants_rows_alone"),
         (_REG, "test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing"),
+        (_REG, "test_a_bind_blocked_by_a_locked_table_times_out_as_retryable"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose
