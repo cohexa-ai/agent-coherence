@@ -631,6 +631,87 @@ HANDOFF_REASONS: frozenset[str] = (
 protocol corpus's coverage check, matches against."""
 
 # ---------------------------------------------------------------------------
+# effect-outcome record vocabulary
+# ---------------------------------------------------------------------------
+#
+# A caller that drives an external side effect (a payment, a deploy, a message)
+# records it under a key it owns before the effect runs, and settles it after it
+# reconciles the outcome. A begin on a key that is already recorded is refused,
+# never admitted again: that refusal is what stops a blind second fire.
+# Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` or by membership,
+# never by a substring of a message; add, never rename. No refusal and no
+# exception below carries the settle evidence.
+EFFECT_OUTCOME_UNKNOWN_REASON = "effect_outcome_unknown"
+"""A begin on a key whose record is still ``unknown``, whatever the payload
+digest: the first attempt may already have fired. The refusal carries the
+record, so the caller sees the stored digest. Reconcile the effect with its
+provider and settle the key; never retry under a new key to get past it."""
+
+EFFECT_ALREADY_CONFIRMED_REASON = "effect_already_confirmed"
+"""A begin with the recorded payload digest on a key settled ``confirmed``:
+the effect happened. The refusal carries the record."""
+
+EFFECT_KEY_REJECTED_REASON = "effect_key_rejected"
+"""A begin with the recorded payload digest on a key settled ``rejected``: the
+effect did not happen, and the key stays spent. A new attempt takes a new key."""
+
+EFFECT_PAYLOAD_MISMATCH_REASON = "effect_payload_mismatch"
+"""A begin with a different payload digest on a key settled ``confirmed`` or
+``rejected``: the key names another effect. The refusal carries the record with
+the stored digest. An ``unknown`` record answers
+:data:`EFFECT_OUTCOME_UNKNOWN_REASON` instead, whatever the digest."""
+
+EFFECT_NOT_FOUND_REASON = "effect_not_found"
+"""A settle of a key that has no record. Checked first; nothing was written."""
+
+EFFECT_NOT_OWNER_REASON = "effect_not_owner"
+"""A settle by an identity other than the one that began the key. Checked after
+:data:`EFFECT_NOT_FOUND_REASON`; the refusal carries the record without its
+evidence, and nothing was written."""
+
+EFFECT_ALREADY_SETTLED_REASON = "effect_already_settled"
+"""A settle of a key that is already ``confirmed`` or ``rejected``. Checked
+last; the refusal carries the stored state and the SHA-256 of the stored
+evidence, never the evidence, and nothing was written."""
+
+EFFECT_INPUT_INVALID_REASON = "effect_input_invalid"
+"""The class reason of :class:`EffectInputInvalid`: a key, payload digest,
+settled state or evidence outside its bounds, refused before anything is
+stored."""
+
+EFFECT_RECORD_UNSUPPORTED_REASON = "effect_record_unsupported"
+"""The class reason of :class:`EffectRecordUnsupported`: the registry in use
+keeps no effect records."""
+
+EFFECT_BEGIN_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_OUTCOME_UNKNOWN_REASON,
+        EFFECT_ALREADY_CONFIRMED_REASON,
+        EFFECT_KEY_REJECTED_REASON,
+        EFFECT_PAYLOAD_MISMATCH_REASON,
+    }
+)
+"""The reasons a refused begin carries. None of them is an admission: the key
+is already recorded."""
+
+EFFECT_SETTLE_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_NOT_FOUND_REASON,
+        EFFECT_NOT_OWNER_REASON,
+        EFFECT_ALREADY_SETTLED_REASON,
+    }
+)
+"""The reasons a refused settle carries, checked in this order: not found, not
+owner, already settled. A refused settle changed nothing."""
+
+EFFECT_REASONS: frozenset[str] = (
+    EFFECT_BEGIN_REFUSAL_REASONS
+    | EFFECT_SETTLE_REFUSAL_REASONS
+    | frozenset({EFFECT_INPUT_INVALID_REASON, EFFECT_RECORD_UNSUPPORTED_REASON})
+)
+"""Every wire reason the effect-outcome record adds."""
+
+# ---------------------------------------------------------------------------
 # MCP-C deny vocabulary (stale-write-guard-fs, 2026-06-18 plan, Unit 1)
 # ---------------------------------------------------------------------------
 #
@@ -1669,6 +1750,40 @@ class BasisCheckAbsent(CoherenceError):
     or a commit under a basis cannot be answered, and silence is never taken for
     unchanged, so the caller must run a Python coordinator that serves them.
     Message only, so it pickles whole across a process boundary."""
+
+
+class EffectRecordUnsupported(CoherenceError):
+    """The registry in use keeps no effect records, so an effect verb cannot be
+    answered. The service never falls back to a record kept in its own process:
+    a record lost with that process would admit the same key again. Carries
+    :data:`EFFECT_RECORD_UNSUPPORTED_REASON`. Message only, so it pickles whole
+    across a process boundary."""
+
+    reason = EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+class EffectInputInvalid(CoherenceError, ValueError):
+    """An effect verb's input is outside its bounds: the key, the payload
+    digest, the settled state or the evidence. Raised before anything is
+    stored, so nothing changed.
+
+    ``input_name`` names the refused input. The message describes the bound and
+    never echoes the value, so evidence passed in any argument cannot reach a
+    log through it. A ``ValueError`` as well, as other refused inputs are.
+    Carries :data:`EFFECT_INPUT_INVALID_REASON` and rebuilds from its two
+    fields, so it pickles whole across a process boundary.
+    """
+
+    reason = EFFECT_INPUT_INVALID_REASON
+
+    def __init__(self, input_name: str, message: str) -> None:
+        super().__init__(message)
+        self.input_name = input_name
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[EffectInputInvalid], tuple[str, str], dict[str, object]]:
+        return type(self), (self.input_name, str(self)), {**self.__dict__, "args": self.args}
 
 
 class PublishMaterializationError(CoherenceError):

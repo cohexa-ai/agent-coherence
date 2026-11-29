@@ -21,9 +21,10 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
 from ccs.core import commit_landing
-from ccs.core.basis import (
+from ccs.core.basis import (  # BASIS_MAX_MEMBERS is re-exported: callers import it from here
     ANSWER_HOLD,
     ANSWER_PROCEED,
+    BASIS_MAX_MEMBERS,
     RECOVERY_REDERIVE,
     BasisCheckAnswer,
     BasisCommitAnswer,
@@ -419,11 +420,6 @@ class ReleaseRequest:
     artifact_id: UUID
     issued_at_tick: int
 
-
-#: The most members one basis may name. A basis is read and compared while the
-#: service and registry locks are held, so its size bounds how long every other
-#: caller waits; it stays far under what one registry statement may bind.
-BASIS_MAX_MEMBERS = 64
 
 #: A lookup-only resolver for the basis check and commit, run once per member
 #: (and once for a commit's target) inside their hold: the id of the row the

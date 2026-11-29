@@ -18,7 +18,7 @@ hands the classifier what it found (or that it found nothing).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from types import MappingProxyType
 from typing import Any
 from uuid import UUID
@@ -81,6 +81,12 @@ _ANSWERS: frozenset[str] = frozenset({ANSWER_PROCEED, ANSWER_HOLD})
 
 _MAX_VERSION = 2**63 - 1  # the registry stores versions as signed 64-bit
 
+#: The most members one basis may name. A basis is read and compared while the
+#: service and registry locks are held, so its size bounds how long every other
+#: caller waits; it stays far under what one registry statement may bind. An
+#: effect record's basis takes the same bound.
+BASIS_MAX_MEMBERS = 64
+
 
 def canonical_registration(value: object) -> str:
     """Return a registration in canonical dashed-UUID form, or raise ``ValueError``.
@@ -108,6 +114,27 @@ def _check_version(value: object) -> int:
     return value
 
 
+def _check_generation(value: object) -> int | None:
+    # None says no generation was read and stays None: 0 is a real generation.
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"owner_generation must be an integer or None, got {value!r}")
+    if not 0 <= value <= _MAX_VERSION:
+        raise ValueError(f"owner_generation must be between 0 and {_MAX_VERSION}, got {value}")
+    return value
+
+
+def _check_path(path: object) -> None:
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"path must be a non-empty string, got {path!r}")
+
+
+def _check_name_kind(name_kind: object) -> None:
+    if name_kind not in NAME_KINDS:
+        raise ValueError(f"name_kind must be one of {sorted(NAME_KINDS)}")
+
+
 @dataclass(frozen=True)
 class BasisMember:
     """One input the caller read: its path, the confirmed version it read, the
@@ -126,15 +153,13 @@ class BasisMember:
     name_kind: str = NAME_KIND_FILE
 
     def __post_init__(self) -> None:
-        if not isinstance(self.path, str) or not self.path:
-            raise ValueError(f"path must be a non-empty string, got {self.path!r}")
+        _check_path(self.path)
         _check_version(self.version)
         if self.registration is not None:
             object.__setattr__(
                 self, "registration", canonical_registration(self.registration)
             )
-        if self.name_kind not in NAME_KINDS:
-            raise ValueError(f"name_kind must be one of {sorted(NAME_KINDS)}")
+        _check_name_kind(self.name_kind)
 
     def to_wire(self) -> dict[str, Any]:
         return {
@@ -146,6 +171,51 @@ class BasisMember:
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, Any]) -> BasisMember:
+        return cls(**fields)
+
+
+@dataclass(frozen=True)
+class EffectBasisMember:
+    """One input an effect's decision read: its path, the confirmed version
+    read, what the path names, and optionally the owner generation and the
+    registration it was read under.
+
+    Validated on construction by the rules :class:`BasisMember` uses, and a
+    basis-check member converts to one without loss. It carries the owner
+    generation as well because the effect gate captures one: ``None`` says no
+    generation was read and is never taken for ``0``, which is a real
+    generation. The optional fields are keyword-only, since a positional swap
+    of the version and the generation would record the wrong read.
+    """
+
+    path: str
+    version: int
+    _: KW_ONLY
+    owner_generation: int | None = None
+    registration: str | None = None
+    name_kind: str = NAME_KIND_FILE
+
+    def __post_init__(self) -> None:
+        _check_path(self.path)
+        _check_version(self.version)
+        _check_generation(self.owner_generation)
+        if self.registration is not None:
+            object.__setattr__(
+                self, "registration", canonical_registration(self.registration)
+            )
+        _check_name_kind(self.name_kind)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "version": self.version,
+            "owner_generation": self.owner_generation,
+            "registration": self.registration,
+            "name_kind": self.name_kind,
+        }
+
+    @classmethod
+    def from_wire(cls, fields: Mapping[str, Any]) -> EffectBasisMember:
         return cls(**fields)
 
 

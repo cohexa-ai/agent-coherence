@@ -5,11 +5,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import dataclass, field, replace
 from typing import Literal, Mapping, Optional
 from uuid import UUID, uuid4
 
+from .basis import EffectBasisMember
+from .exceptions import (
+    EFFECT_BEGIN_REFUSAL_REASONS,
+    EFFECT_NOT_FOUND_REASON,
+    EFFECT_SETTLE_REFUSAL_REASONS,
+    EffectInputInvalid,
+)
 from .states import MESIState, TransientState
+from .substrate import _SHA256_HEX_RE
 
 
 @dataclass(frozen=True)
@@ -743,3 +753,247 @@ class TransferVerbOutcome:
     reason: str | None = None
     status: str | None = None
     counterparty: UUID | None = None
+
+
+# ---------------------------------------------------------------------------
+# Effect-outcome record: its states, its input bounds, the record, and the
+# typed outcomes a begin and a settle answer with.
+# ---------------------------------------------------------------------------
+#
+# The state of one external effect (a payment, a deploy, a message) recorded
+# under a caller-owned key. Wire-stable constants matched by identity (add,
+# never rename). They describe an object outside the library: the library
+# stores what the caller reports and never verifies it.
+#
+# - ``not_attempted`` -- the answer for a key with no record. Never stored.
+# - ``unknown`` -- begun and not settled: the effect may or may not have
+#   happened, so no begin on the key is admitted again.
+# - ``confirmed`` -- settled: the caller reports that the effect happened.
+# - ``rejected`` -- settled: the caller reports that it did not happen. The key
+#   stays spent; a new attempt takes a new key.
+EFFECT_STATE_NOT_ATTEMPTED = "not_attempted"
+EFFECT_STATE_UNKNOWN = "unknown"
+EFFECT_STATE_CONFIRMED = "confirmed"
+EFFECT_STATE_REJECTED = "rejected"
+EFFECT_STATES: frozenset[str] = frozenset(
+    {
+        EFFECT_STATE_NOT_ATTEMPTED,
+        EFFECT_STATE_UNKNOWN,
+        EFFECT_STATE_CONFIRMED,
+        EFFECT_STATE_REJECTED,
+    }
+)
+#: The states a settle may record.
+EFFECT_SETTLED_STATES: frozenset[str] = frozenset({EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED})
+
+#: The input bounds, checked before anything is stored. A key is 1 to 255 UTF-8
+#: bytes with no NUL; settle evidence is one JSON text of 1 to 4,096 UTF-8 bytes.
+EFFECT_KEY_MAX_BYTES = 255
+EFFECT_EVIDENCE_MAX_BYTES = 4096
+
+
+def _utf8_or_none(text: str) -> bytes | None:
+    # Callers raise their typed error after this returns, outside the handler: a
+    # UnicodeEncodeError holds the whole input, and an error raised inside the
+    # handler keeps it on __context__, even with ``from None``.
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+
+
+def _refuse_constant(name: str) -> object:
+    # Python's decoder accepts NaN and Infinity; JSON does not.
+    raise ValueError("not a JSON value")
+
+
+def _json_problem(text: str) -> str | None:
+    # Same rule as _utf8_or_none: JSONDecodeError.doc holds the whole input.
+    try:
+        json.loads(text, parse_constant=_refuse_constant)
+    except RecursionError:
+        # Python 3.11's decoder counts nesting against the recursion limit.
+        return "evidence is nested deeper than the JSON decoder allows"
+    except ValueError:
+        return "evidence must be one valid JSON text"
+    return None
+
+
+def check_effect_key(key: object) -> str:
+    """Return ``key`` unchanged when it is 1 to :data:`EFFECT_KEY_MAX_BYTES`
+    UTF-8 bytes with no NUL, else raise :class:`EffectInputInvalid`."""
+    bound = f"an effect key must be a string of 1 to {EFFECT_KEY_MAX_BYTES} UTF-8 bytes with no NUL"
+    if not isinstance(key, str):
+        raise EffectInputInvalid("key", bound)
+    encoded = _utf8_or_none(key)
+    if encoded is None or not 0 < len(encoded) <= EFFECT_KEY_MAX_BYTES or b"\x00" in encoded:
+        raise EffectInputInvalid("key", bound)
+    return key
+
+
+def check_payload_digest(digest: object) -> str:
+    """Return ``digest`` unchanged when it is a lowercase SHA-256 hex digest,
+    else raise :class:`EffectInputInvalid`."""
+    if not isinstance(digest, str) or _SHA256_HEX_RE.match(digest) is None:
+        raise EffectInputInvalid(
+            "payload_digest", "a payload digest must be 64 lowercase hex characters (SHA-256)"
+        )
+    return digest
+
+
+def check_settled_as(settled_as: object) -> str:
+    """Return ``settled_as`` unchanged when it is one of
+    :data:`EFFECT_SETTLED_STATES`, else raise :class:`EffectInputInvalid`."""
+    if not isinstance(settled_as, str) or settled_as not in EFFECT_SETTLED_STATES:
+        raise EffectInputInvalid(
+            "settled_as", f"settled_as must be {EFFECT_STATE_CONFIRMED!r} or {EFFECT_STATE_REJECTED!r}"
+        )
+    return settled_as
+
+
+def check_effect_evidence(evidence: object) -> str:
+    """Return ``evidence`` unchanged (byte-verbatim) when it is one valid JSON
+    text of 1 to :data:`EFFECT_EVIDENCE_MAX_BYTES` UTF-8 bytes, else raise
+    :class:`EffectInputInvalid`. The error never carries the evidence, in its
+    message or anywhere in its cause or context chain."""
+    if not isinstance(evidence, str):
+        raise EffectInputInvalid("evidence", "evidence must be a string holding one JSON text")
+    encoded = _utf8_or_none(evidence)
+    if encoded is None:
+        raise EffectInputInvalid("evidence", "evidence must be encodable as UTF-8")
+    if not 0 < len(encoded) <= EFFECT_EVIDENCE_MAX_BYTES:
+        raise EffectInputInvalid(
+            "evidence", f"evidence must be 1 to {EFFECT_EVIDENCE_MAX_BYTES} UTF-8 bytes"
+        )
+    problem = _json_problem(evidence)
+    if problem is not None:
+        raise EffectInputInvalid("evidence", problem)
+    return evidence
+
+
+def _evidence_sha256(evidence: str) -> str:
+    # surrogatepass keeps a record from raising on its own evidence; checked
+    # evidence holds no lone surrogate, so the digest is that of its UTF-8 bytes.
+    return hashlib.sha256(evidence.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+@dataclass(frozen=True, kw_only=True)
+class EffectRecord:
+    """One external effect recorded under a caller-owned key.
+
+    ``kw_only`` because the key, the payload digest and the state are three
+    strings side by side, and a positional swap would store one as another.
+
+    - ``key`` -- the caller-owned key that names the effect.
+    - ``payload_digest`` -- the lowercase SHA-256 hex digest of the payload.
+      The payload itself is never stored.
+    - ``state`` -- ``unknown``, ``confirmed`` or ``rejected`` (see
+      :data:`EFFECT_STATES`). A key with no record is ``not_attempted`` and
+      has no record.
+    - ``owner`` -- the identity of the caller principal that began the key.
+      Only it may settle the key.
+    - ``basis`` -- every input the decision read, in order, as the admitted
+      begin recorded it.
+    - ``begun_at`` / ``settled_at`` -- wall-clock epoch seconds;
+      ``settled_at`` is ``None`` while the state is ``unknown``.
+    - ``evidence`` -- the settle evidence, verbatim: ``None`` while
+      ``unknown`` and in every record a refusal carries. Kept out of ``repr``
+      and ``str``, but a pickled record carries it.
+    - ``evidence_sha256`` -- the SHA-256 hex digest of the evidence's UTF-8
+      bytes, derived from the evidence when it is present and kept when it is
+      dropped (see :meth:`without_evidence`).
+    """
+
+    key: str
+    payload_digest: str
+    state: str
+    owner: UUID
+    basis: tuple[EffectBasisMember, ...]
+    begun_at: float
+    settled_at: float | None = None
+    evidence_sha256: str | None = None
+    evidence: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.evidence is None:
+            return
+        derived = _evidence_sha256(self.evidence)
+        if self.evidence_sha256 is None:
+            object.__setattr__(self, "evidence_sha256", derived)
+        elif self.evidence_sha256 != derived:
+            raise ValueError("evidence_sha256 is not the SHA-256 of the record's evidence")
+
+    def without_evidence(self) -> EffectRecord:
+        """This record with its evidence dropped and its SHA-256 kept: the form
+        every refusal carries."""
+        return replace(self, evidence=None)
+
+
+@dataclass(frozen=True)
+class EffectBeginAdmitted:
+    """A begin was admitted: the key was fresh and is now recorded ``unknown``.
+    Run the effect, then settle the key.
+
+    Branch on the outcome's type, never on ``record.state``: an admitted record
+    and the record an ``effect_outcome_unknown`` refusal carries look alike.
+
+    ``durable`` says whether the record survives a process restart: ``True`` on
+    the SQLite registry, ``False`` on the in-memory one, which admits the same
+    key again after a restart. A caller guarding an effect that must not happen
+    twice can refuse a non-durable admission.
+    """
+
+    record: EffectRecord
+    durable: bool
+
+
+@dataclass(frozen=True)
+class EffectBeginRefused:
+    """A begin was refused because the key is already recorded. Nothing was
+    written, and the effect must not run on this answer.
+
+    ``reason`` is one of
+    :data:`~ccs.core.exceptions.EFFECT_BEGIN_REFUSAL_REASONS`; ``record`` is the
+    stored record, which shows the stored payload digest and state. Branch on
+    the outcome's type and ``reason``, never on ``record.state``. The record is
+    carried without its evidence, whatever record the refusal is built from.
+    """
+
+    reason: str
+    record: EffectRecord
+
+    def __post_init__(self) -> None:
+        if self.reason not in EFFECT_BEGIN_REFUSAL_REASONS:
+            raise ValueError(f"unknown effect begin refusal reason {self.reason!r}")
+        object.__setattr__(self, "record", self.record.without_evidence())
+
+
+@dataclass(frozen=True)
+class EffectSettled:
+    """A settle was taken: the record moved from ``unknown`` to the settled
+    state, with the evidence kept verbatim."""
+
+    record: EffectRecord
+
+
+@dataclass(frozen=True)
+class EffectSettleRefused:
+    """A settle was refused, and nothing was written.
+
+    ``reason`` is one of
+    :data:`~ccs.core.exceptions.EFFECT_SETTLE_REFUSAL_REASONS`. An
+    ``effect_not_found`` refusal carries no record. Every other refusal carries
+    the stored record without its evidence: ``effect_already_settled`` reports
+    the stored state and ``evidence_sha256`` through it, never the evidence.
+    """
+
+    reason: str
+    record: EffectRecord | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason not in EFFECT_SETTLE_REFUSAL_REASONS:
+            raise ValueError(f"unknown effect settle refusal reason {self.reason!r}")
+        if (self.record is None) != (self.reason == EFFECT_NOT_FOUND_REASON):
+            raise ValueError("a not-found refusal carries no record, and every other settle refusal carries one")
+        if self.record is not None:
+            object.__setattr__(self, "record", self.record.without_evidence())
