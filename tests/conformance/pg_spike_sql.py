@@ -19,18 +19,33 @@ snapshot predates the wait. The anchor-row write forces every grant transition
 into the same lock chain (including INSERTs of NEW agent_states rows, which no
 row lock on existing rows can see).
 
-Emission follows the ``provisioning_sql()`` frozen-dataclass style from
-``ccs.adapters.coherent_row``: constants + a validated-identifier build step,
-executed by the test fixture, never at package runtime. This module imports no
-driver, so collection never requires the ``coherent-row`` extra.
+The schema and both functions now come from the library:
+:func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql` renders
+them as one script, and the fixture applies :data:`PROVISIONING_SQL` with one
+execute, so the spike is the live regression for exactly the SQL the library
+emits until the binding's own tests port it. What stays here is scaffolding:
+the teeth-check mutant (built from the library's private template so the two
+cannot drift), the naive control, the generation-bump function, and the client
+statements. The earlier ``SpikeSql`` dataclass split the DDL into two sections
+and refused a joined script, so a caller could not apply the functions outside
+one transaction; one script sent as one execute is one transaction in both
+autocommit modes, so the split is gone. This module imports no driver, so
+collection never requires the ``coherent-row`` extra.
 """
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
-
-from ccs.core.exceptions import STALE_READ_GENERATION_REASON, VERSION_MISMATCH_REASON
+from ccs.coordinator.postgres.provisioning import (
+    _HOLDER_STATES_SQL,
+    OUTCOME_CORRUPTION,
+    OUTCOME_OTHER_HOLDER,
+    OUTCOME_STALE_READ_GENERATION,
+    OUTCOME_VERSION_MISMATCH,
+    OUTCOME_WIN,
+    _arbitration_fn_ddl,
+    _validate_identifier,
+    render_provisioning_sql,
+)
 
 __all__ = [
     "ARBITRATE_SQL",
@@ -49,151 +64,22 @@ __all__ = [
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
     "PAIR_READ_SQL",
+    "PROVISIONING_SQL",
     "READ_AGENT_STATES_SQL",
     "READ_ANCHOR_SQL",
     "READ_ARTIFACT_SQL",
     "RESET_ROWS_SQL",
     "SPIKE_SCHEMA",
-    "SpikeSql",
     "build_bump_transition_ddl",
     "build_mutant_arbitration_ddl",
-    "build_spike_sql",
+    "render_provisioning_sql",
 ]
-
-
-_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
-
-
-def _validate_identifier(name: str) -> str:
-    """Refuse any identifier that could smuggle SQL into the emitted DDL."""
-    if not _IDENTIFIER_RE.fullmatch(name):
-        raise ValueError(f"unsafe SQL identifier for the spike schema: {name!r}")
-    return name
 
 
 SPIKE_SCHEMA = _validate_identifier("ccs_spike")
 
-
-# Typed positional outcomes of the arbitration step (R3) — the shipped reason
-# vocabulary. version_mismatch / stale_read_generation ALIAS the shipped
-# constants so "matched verbatim" holds by construction. "other_holder" is
-# pinned by tests/backend_conformance/kit.py:OTHER_HOLDER_REASON — importing
-# the kit would drag the coordinator stack into this module's import graph, so
-# it is mirrored here. win/corruption have no shipped reason constant
-# (corruption ships as a raised error, not a ConflictDetail reason).
-OUTCOME_WIN = "win"
-OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
-OUTCOME_OTHER_HOLDER = "other_holder"
-OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
-OUTCOME_CORRUPTION = "corruption"
-
-# The M/E holder predicate — ONE shared fragment for the real grant leg and
-# the naive control, so the two race arms always compare the same predicate.
-_HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
-
-
-@dataclass(frozen=True)
-class SpikeSql:
-    """The spike's one-time DDL, in apply order.
-
-    ``schema_ddl`` creates the schema + three tables. ``functions_ddl`` creates
-    both functions AND performs the privilege REVOKE/GRANT in the SAME emitted
-    block — the fixture must apply it inside one transaction (R6, the origin's
-    RD-79 defensive floor: no window where the function exists PUBLIC-executable).
-    Deliberately no joined-script accessor: a single flattened script invites
-    applying the function DDL outside one transaction, reopening that window.
-    """
-
-    schema_ddl: str
-    functions_ddl: str
-
-
-def build_spike_sql(schema: str = SPIKE_SCHEMA) -> SpikeSql:
-    """Emit the spike schema, arbitration function, and grant-transition helper."""
-    sch = _validate_identifier(schema)
-
-    schema_ddl = f"""\
-CREATE SCHEMA {sch};
-
--- version + owner_generation are CO-LOCATED on one row (KTD3): the pair-read
--- is a single-row SELECT, untearable by construction — splitting them would
--- manufacture a torn-pair proof obligation the spike does not need.
--- commit_token is present-but-unreconciled (R10): build-phase reconciliation
--- would re-read it after an unknown-outcome driver error; the spike only
--- proves the column travels in the same atomic step.
-CREATE TABLE {sch}.artifacts (
-    id               text PRIMARY KEY,
-    version          bigint NOT NULL,
-    owner_generation bigint NOT NULL DEFAULT 0,
-    content_hash     text,
-    commit_token     text
-);
-
-CREATE TABLE {sch}.agent_states (
-    artifact        text NOT NULL,
-    agent           text NOT NULL,
-    state           text NOT NULL,
-    read_generation bigint,
-    PRIMARY KEY (artifact, agent)
-);
-
--- The forcing-write target: every arbitration call and every grant transition
--- UPDATEs this artifact's anchor row FIRST, so they all serialize on one row
--- lock regardless of which agent_states rows they touch (KTD3).
-CREATE TABLE {sch}.anchor (
-    artifact      text PRIMARY KEY,
-    forced_writes bigint NOT NULL DEFAULT 0
-);"""
-
-    arbitrate_sig = f"{sch}.spike_commit_cas(text, text, bigint, text, text)"
-    transition_sig = f"{sch}.spike_grant_transition(text, text, text, bigint)"
-
-    functions_ddl = f"""\
--- The construction under test (KTD1): one SECURITY DEFINER VOLATILE plpgsql
--- function owning all three legs, invoked as one SELECT. It runs INSIDE the
--- invoking statement's transaction (plpgsql cannot commit); with an autocommit
--- client the whole ladder is one self-contained transaction.
-{_arbitration_fn_ddl(sch, "spike_commit_cas", _GRANT_LEG_SQL)}
-
--- The ONLY sanctioned way any test code changes a grant: the anchor
--- forced-write and the agent_states upsert in ONE transaction, SAME lock
--- order as the arbitration function (anchor first). KTD3's lock-chain
--- discipline applies to scaffolding too — a grant written outside this chain
--- would be invisible to a concurrently-arbitrating call and prove nothing.
-CREATE FUNCTION {sch}.spike_grant_transition(
-    p_artifact text,
-    p_agent text,
-    p_state text,
-    p_read_generation bigint
-)
-RETURNS void
-LANGUAGE plpgsql
-VOLATILE
-SECURITY DEFINER
-SET search_path = {sch}, pg_temp
-AS $spike$
-BEGIN
-    UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact = p_artifact;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
-    END IF;
-    INSERT INTO agent_states (artifact, agent, state, read_generation)
-        VALUES (p_artifact, p_agent, p_state, p_read_generation)
-        ON CONFLICT (artifact, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
-END;
-$spike$;
-
--- R6 (RD-79 defensive floor): revoke and re-grant in the SAME transaction as
--- creation, throwaway schema or not. PUBLIC gets no EXECUTE window, ever.
-REVOKE ALL ON FUNCTION {arbitrate_sig} FROM PUBLIC;
-REVOKE ALL ON FUNCTION {transition_sig} FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION {arbitrate_sig} TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION {transition_sig} TO CURRENT_USER;"""
-
-    return SpikeSql(schema_ddl=schema_ddl, functions_ddl=functions_ddl)
-
+# The script the fixture applies: the library's rendering, unchanged.
+PROVISIONING_SQL = render_provisioning_sql(SPIKE_SCHEMA)
 
 MUTANT_FN_NAME = "spike_commit_cas_mutant"
 
@@ -211,102 +97,6 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
         f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;\n"
         f"GRANT EXECUTE ON FUNCTION {sig} TO CURRENT_USER;"
     )
-
-
-_GRANT_LEG_SQL = f"""\
--- Leg 2: grant arbitration. This statement takes a FRESH snapshot: if the
-    -- anchor UPDATE above waited out a peer's grant-transition commit, the
-    -- rows read here are the peer's COMMITTED rows — the mechanism the naive
-    -- single-statement construction structurally lacks.
-    PERFORM 1 FROM agent_states s
-        WHERE s.artifact = p_artifact
-          AND s.agent <> p_agent
-          AND s.state IN {_HOLDER_STATES_SQL}
-        FOR UPDATE;
-    IF FOUND THEN
-        outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;
-    END IF;"""
-
-
-def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
-    """One template for the real arbitration function and its teeth-check mutant."""
-    _validate_identifier(fn_name)
-    return f"""\
-CREATE FUNCTION {sch}.{fn_name}(
-    p_artifact text,
-    p_agent text,
-    p_expected_version bigint,
-    p_content_hash text,
-    p_commit_token text,
-    OUT outcome text,
-    OUT current_version bigint
-)
-RETURNS record
-LANGUAGE plpgsql
-VOLATILE
-SECURITY DEFINER
-SET search_path = {sch}, pg_temp
-AS $spike$
-DECLARE
-    v_version bigint;
-    v_owner_generation bigint;
-    v_read_generation bigint;
-BEGIN
-    -- Lock chain first: force a write on this artifact's anchor row. Acquiring
-    -- it serializes this call against every concurrent grant transition —
-    -- including INSERTs of NEW agent_states rows that row locks on existing
-    -- rows cannot see. A DENIED call still commits this bump by design: the
-    -- no-mutation guarantee is scoped to artifacts + agent_states.
-    UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact = p_artifact;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
-    END IF;
-
-    -- Pair-read: version + owner_generation from ONE single-row read (KTD3).
-    -- STRICT: a missing artifact is a loud error, never a typed outcome.
-    SELECT a.version, a.owner_generation
-        INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.id = p_artifact;
-
-    -- Leg 1: version-CAS. Corruption (comparand AHEAD of stored) outranks
-    -- everything; behind is the ordinary conflict. Checked before the grant
-    -- read, so corruption structurally outranks other_holder (KTD8).
-    IF p_expected_version > v_version THEN
-        outcome := '{OUTCOME_CORRUPTION}'; current_version := v_version; RETURN;
-    END IF;
-    IF p_expected_version < v_version THEN
-        outcome := '{OUTCOME_VERSION_MISMATCH}'; current_version := v_version; RETURN;
-    END IF;
-
-    {grant_leg}
-
-    -- Leg 3: read-generation fence. Contract verbatim: an ABSENT
-    -- read_generation (no row, or NULL) is ADMITTED — version-CAS arbitrates;
-    -- ONLY a PRESENT-and-superseded read_generation is rejected. Reachable
-    -- only with the version UNMOVED, which is the shipped precedence pin.
-    SELECT s.read_generation INTO v_read_generation
-        FROM agent_states s
-        WHERE s.artifact = p_artifact AND s.agent = p_agent
-        FOR UPDATE;
-    IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
-        outcome := '{OUTCOME_STALE_READ_GENERATION}'; current_version := v_version; RETURN;
-    END IF;
-
-    -- WIN: payload, commit token, and the committer's grant land in the SAME
-    -- transaction as the decision.
-    UPDATE artifacts
-        SET version = version + 1,
-            content_hash = p_content_hash,
-            commit_token = p_commit_token
-        WHERE id = p_artifact;
-    INSERT INTO agent_states (artifact, agent, state, read_generation)
-        VALUES (p_artifact, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (artifact, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
-    outcome := '{OUTCOME_WIN}'; current_version := v_version + 1;
-END;
-$spike$;"""
 
 
 # --- client-side statements (positional %s params, order in the comment) -----

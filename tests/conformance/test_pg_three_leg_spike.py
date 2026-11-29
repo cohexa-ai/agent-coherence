@@ -10,6 +10,11 @@ one atomic step at READ COMMITTED — and the naive single-statement constructio
 demonstrably loses the grant leg. Plan:
 ``docs/plans/2026-09-01-1824-test-pg-three-leg-spike-plan.md``.
 
+It provisions from the library: the fixture applies
+``ccs.coordinator.postgres.provisioning.render_provisioning_sql``'s script with
+one execute, so this module is the live regression for exactly the SQL the
+library emits until the binding's own tests port it.
+
 Requires ``CCS_TEST_PG_DSN`` (owner DSN; a local throwaway container is the
 documented default) and the ``coherent-row`` extra. Without either, every test
 skips and the module still collects cleanly. Serial-only: provisioning DDL
@@ -47,6 +52,7 @@ from tests.conformance.pg_spike_sql import (
     OUTCOME_VERSION_MISMATCH,
     OUTCOME_WIN,
     PAIR_READ_SQL,
+    PROVISIONING_SQL,
     READ_AGENT_STATES_SQL,
     READ_ANCHOR_SQL,
     READ_ARTIFACT_SQL,
@@ -54,7 +60,6 @@ from tests.conformance.pg_spike_sql import (
     SPIKE_SCHEMA,
     build_bump_transition_ddl,
     build_mutant_arbitration_ddl,
-    build_spike_sql,
 )
 
 pytestmark = pytest.mark.real_substrate
@@ -112,7 +117,9 @@ def spike_pg():
     is immutable; per-test isolation is the row truncate below — the module is
     declared serial, so module scope adds no parallelism hazard).
 
-    Functions DDL (CREATE + REVOKE/GRANT) applies in ONE transaction (R6).
+    The library's provisioning script, sent as one execute, and the bump
+    scaffold apply in ONE transaction, so no function is ever visible before
+    its privileges are set.
     Fails loudly when the server's default isolation is not READ COMMITTED —
     every claim this spike adjudicates is isolation-specific.
     """
@@ -121,12 +128,10 @@ def spike_pg():
         pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the pg three-leg spike")
     pytest.importorskip("psycopg", reason="the spike needs the coherent-row extra (psycopg v3)")
 
-    sql = build_spike_sql()
     with _connect(dsn, autocommit=False) as conn:
         with conn.cursor() as cur:
             cur.execute(f"DROP SCHEMA IF EXISTS {SPIKE_SCHEMA} CASCADE")
-            cur.execute(sql.schema_ddl)
-            cur.execute(sql.functions_ddl)
+            cur.execute(PROVISIONING_SQL)
             cur.execute(build_bump_transition_ddl())
         conn.commit()
         with conn.cursor() as cur:
