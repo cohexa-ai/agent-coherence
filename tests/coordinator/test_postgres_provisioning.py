@@ -168,6 +168,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[])",
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
         f"{schema}.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
+        f"{schema}.capture_version_vector(text, text, text[], text, bigint)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
         f"{schema}.clear_agent_transient(text, text, text)",
         f"{schema}.schema_version()",
@@ -183,6 +184,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "commit_cas_if_basis",
         "commit_all",
         "set_artifact_and_content",
+        "capture_version_vector",
         "set_agent_transient",
         "clear_agent_transient",
         provisioning.SCHEMA_VERSION_FUNCTION,
@@ -363,6 +365,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "commit_cas_if_basis",
         "commit_all",
         "set_artifact_and_content",
+        "capture_version_vector",
         "set_agent_transient",
         "clear_agent_transient",
     ):
@@ -493,7 +496,14 @@ def _seed_state(cur, tenant: str, artifact: str, holder: tuple[str, str, int | N
 def _tenant_snapshot(cur, tenant: str) -> tuple:
     """Every row one tenant holds, in a stable order."""
     rows = []
-    for table, order in (("artifacts", "artifact_id"), ("agent_states", "artifact_id, agent"), ("anchor", "artifact_id")):
+    tables = (
+        ("artifacts", "artifact_id"),
+        ("agent_states", "artifact_id, agent"),
+        ("anchor", "artifact_id"),
+        ("session_pins", "session_token, artifact_id"),
+        ("session_meta", "session_token"),
+    )
+    for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
         rows.append(tuple(cur.fetchall()))
     return tuple(rows)
@@ -590,8 +600,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "set_agent_state",
-            "set_agent_transient", "set_artifact_and_content",
+            "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
+            "set_agent_state", "set_agent_transient", "set_artifact_and_content",
         )
     ]
     cur.execute(
@@ -648,8 +658,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "schema_version",
-        "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+        "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
+        "schema_version", "set_agent_state", "set_agent_transient", "set_artifact_and_content",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -766,6 +776,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT * FROM {schema}.commit_cas_if_basis('t', 'a1', 'x', 1, 'h', 'k', NULL, ARRAY['a1'], "
         "ARRAY[1]::bigint[])",
         f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
+        f"SELECT * FROM {schema}.capture_version_vector('t', 's', ARRAY['a1'], 'x', 0)",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
     ):
@@ -998,6 +1009,21 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
             (tenant, artifact),
         )
     assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
+    # A capture finds the sentinel missing and pins nothing; a capture of
+    # nothing would bind an owner there, and the session tables refuse it.
+    cur.execute(
+        f"SELECT missing, cut_ids FROM {_IT_SCHEMA}.capture_version_vector(%s, 's', ARRAY[%s], 'intruder', 1)",
+        (tenant, artifact),
+    )
+    assert cur.fetchone() == (artifact, None)
+    with pytest.raises(psycopg.errors.CheckViolation):
+        cur.execute(
+            f"SELECT * FROM {_IT_SCHEMA}.capture_version_vector(%s, 's', ARRAY[]::text[], 'intruder', 1)",
+            (tenant,),
+        )
+    for table in ("session_pins", "session_meta"):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} SELECT %s, 's', 'x', 1", (tenant,))
     assert _tenant_snapshot(cur, tenant) == before
 
 

@@ -86,6 +86,7 @@ from ccs.coordinator.registry_protocol import (
     BasisCasResult,
     BasisMoved,
     BasisRow,
+    CaptureResult,
     CasResult,
     MultiCasResult,
     ReclamationSlot,
@@ -99,6 +100,7 @@ from ccs.coordinator.registry_protocol import (
 from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
+    UNKNOWN_ARTIFACT_REASON,
     CasIndeterminate,
     CasRetryable,
     CommitNotAllowed,
@@ -107,7 +109,14 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
-from ccs.core.types import Artifact, CasCorruption, CommitAllEntry, MultiCommitConflict, MultiCommitResult
+from ccs.core.types import (
+    Artifact,
+    CasCorruption,
+    CommitAllEntry,
+    MultiCommitConflict,
+    MultiCommitResult,
+    VersionedReadRejection,
+)
 
 if TYPE_CHECKING:
     from threading import Event
@@ -144,6 +153,12 @@ _SQL_BASIS_ROWS = (
     "SELECT artifact_id, name, version FROM {sch}.artifacts "
     "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
 )
+_SQL_SESSION_CUT = (
+    "SELECT artifact_id, version FROM {sch}.session_pins WHERE tenant_id = %s AND session_token = %s"
+)
+_SQL_SESSION_META = (
+    "SELECT owner, created_at_tick FROM {sch}.session_meta WHERE tenant_id = %s AND session_token = %s"
+)
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
 )
@@ -159,6 +174,9 @@ _CALL_PERSIST = (
     "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_CAPTURE = (
+    "SELECT missing, cut_ids, cut_versions FROM {sch}.capture_version_vector(%s, %s, %s, %s, %s)"
+)
 _CALL_COMMIT_IF_BASIS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
     "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
@@ -228,6 +246,14 @@ def _require_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not _BIGINT_MIN <= value <= _BIGINT_MAX:
         raise ValueError(f"{name} must be an int in bigint range, not {value!r}")
     return value
+
+
+def _require_token(token: object) -> str:
+    # Postgres text cannot hold a NUL; the token itself stays out of the
+    # message, since a session token is a bearer value.
+    if not isinstance(token, str) or "\x00" in token:
+        raise ValueError("unusable session token")
+    return token
 
 
 def _require_tenant(tenant: object) -> str:
@@ -486,6 +512,11 @@ class PostgresArtifactRegistry:
         about = params[0] if params else None
         return self._run(_Call(_Kind.READ, about, self._sql(template), (self._config.tenant, *params)))
 
+    def _read_session(self, template: str, session_token: str) -> list[tuple[Any, ...]]:
+        # Not labelled with the token: an error names no bearer value.
+        token = _require_token(session_token)
+        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, token)))
+
     def _mutate(self, template: str, about: object, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
         """One call to a definer function, the tenant passed first."""
         return self._run(_Call(_Kind.MUTATE, about, self._sql(template), (self._config.tenant, *params)))
@@ -588,6 +619,45 @@ class PostgresArtifactRegistry:
             BasisRow(artifact_id=UUID(hex=row_id), name=name, version=version, registration=str(UUID(hex=row_id)))
             for row_id, name, version in rows
         ]
+
+    def capture_version_vector(
+        self,
+        read_set: Iterable[UUID],
+        session_token: str,
+        *,
+        owner: UUID | None = None,
+        created_at_tick: int | None = None,
+    ) -> CaptureResult:
+        """Pin a consistent cut of ``read_set`` under ``session_token`` and,
+        given an ``owner``, bind the session to it, in one call: the cut is one
+        read, so it never mixes a batch's members from before and after it. A
+        missing artifact returns ``VersionedReadRejection`` naming the lowest
+        missing id, and nothing is written."""
+        token = _require_token(session_token)
+        keys = sorted({_key(artifact_id) for artifact_id in read_set})
+        tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
+        params = (token, keys, None if owner is None else _key(owner), tick)
+        about = [UUID(hex=key) for key in keys]
+        ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
+        if missing is not None:
+            return VersionedReadRejection(
+                reason=UNKNOWN_ARTIFACT_REASON,
+                artifact_id=UUID(hex=missing),
+                requested_version=0,
+                current_version=None,
+                coordinator_epoch=self.coordinator_epoch,
+            )
+        return {UUID(hex=member): version for member, version in zip(ids or (), versions or ())}
+
+    def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
+        """The session's pinned versions, or None when it has no pins."""
+        rows = self._read_session(_SQL_SESSION_CUT, session_token)
+        return {UUID(hex=member): version for member, version in rows} or None
+
+    def get_session_meta(self, session_token: str) -> tuple[UUID, int] | None:
+        """The session's owner and creation tick, or None when it has none."""
+        rows = self._read_session(_SQL_SESSION_META, session_token)
+        return (UUID(hex=rows[0][0]), rows[0][1]) if rows else None
 
     def commit_all(
         self,
@@ -796,6 +866,7 @@ HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
         "basis_rows",
+        "capture_version_vector",
         "clear_agent_transient",
         "commit_all",
         "commit_cas",
@@ -808,6 +879,8 @@ HOSTED_MEMBERS = frozenset(
         "get_last_reclamation",
         "get_owner_generation",
         "get_read_generation",
+        "get_session_cut",
+        "get_session_meta",
         "get_state_map",
         "get_transient_map",
         "get_transient_tick",

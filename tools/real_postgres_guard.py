@@ -96,7 +96,10 @@ MUST_PASS = frozenset(
         (_REG, "test_an_acquire_captures_the_owner_generation_and_records_the_tick"),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[invalidate-True]"),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[handoff-True]"),
-        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[reclaim_heartbeat-True]"),
+        (
+            _REG,
+            "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[reclaim_heartbeat-True]",
+        ),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[write-False]"),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[commit-False]"),
         (_REG, "test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it"),
@@ -129,6 +132,13 @@ MUST_PASS = frozenset(
         (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[grant]"),
         (_REG, "test_a_basis_member_moved_before_the_lock_is_seen_moved"),
         (_REG, "test_basis_rows_finds_rows_by_registration_or_name_each_once"),
+        (_REG, "test_a_capture_pins_the_cut_and_binds_the_owner"),
+        (_REG, "test_a_capture_with_a_missing_artifact_names_the_lowest_and_writes_nothing"),
+        (_REG, "test_a_capture_of_nothing_pins_nothing_and_binds_an_owner_only_when_given"),
+        (_REG, "test_a_capture_takes_any_iterable_and_pins_each_artifact_once"),
+        (_REG, "test_capturing_again_under_a_token_moves_its_pins_and_owner"),
+        (_REG, "test_a_capture_never_mixes_a_batch_from_before_and_after_it"),
+        (_REG, "test_a_failed_session_read_never_names_the_token"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

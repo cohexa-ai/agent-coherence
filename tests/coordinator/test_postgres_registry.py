@@ -126,6 +126,21 @@ def test_keys_are_hex_whatever_the_spelling() -> None:
         pg_registry._key("not-a-uuid")
 
 
+@pytest.mark.parametrize("token", [None, 7, "bearer\x00secret"])
+def test_session_members_refuse_an_unusable_token_before_sending(token: object) -> None:
+    reg = _unbound()
+    calls = (
+        lambda: reg.capture_version_vector([], token),
+        lambda: reg.get_session_cut(token),
+        lambda: reg.get_session_meta(token),
+    )
+    for call in calls:
+        with pytest.raises(ValueError, match="unusable session token") as raised:
+            call()
+        assert repr(token) not in str(raised.value)
+        assert "secret" not in str(raised.value)
+
+
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read the module sends names the binding's tenant, except the bind
     check, which reads the sentinel's reserved tenant; every function call
@@ -1483,3 +1498,140 @@ def test_basis_rows_finds_rows_by_registration_or_name_each_once(store) -> None:
     assert reg.basis_rows([], []) == []
     with pytest.raises(ValueError):
         reg.basis_rows(["not-a-uuid"], [])
+
+
+def _session_rows(cur, tenant: str = _TENANT) -> tuple:
+    """Every pin and owner row one tenant holds, in a stable order."""
+    cur.execute(
+        f"SELECT session_token, artifact_id, version FROM {_SCHEMA}.session_pins WHERE tenant_id = %s ORDER BY 1, 2",
+        (tenant,),
+    )
+    pins = tuple(cur.fetchall())
+    cur.execute(
+        f"SELECT session_token, owner, created_at_tick FROM {_SCHEMA}.session_meta WHERE tenant_id = %s ORDER BY 1",
+        (tenant,),
+    )
+    return pins, tuple(cur.fetchall())
+
+
+@pytest.mark.real_substrate
+def test_a_capture_pins_the_cut_and_binds_the_owner(store) -> None:
+    x, y, z = _sorted_ids(3)
+    owner = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y, version=4)
+        _seed(cur, z, version=7)
+    reg = store.registry()
+    assert reg.capture_version_vector([z, x, y], "s1", owner=owner, created_at_tick=5) == {x: 1, y: 4, z: 7}
+    assert reg.get_session_cut("s1") == {x: 1, y: 4, z: 7}
+    assert reg.get_session_meta("s1") == (owner, 5)
+    other = store.registry(_OTHER_TENANT)
+    assert (other.get_session_cut("s1"), other.get_session_meta("s1")) == (None, None)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == (
+            (("s1", x.hex, 1), ("s1", y.hex, 4), ("s1", z.hex, 7)),
+            (("s1", owner.hex, 5),),
+        )
+
+
+@pytest.mark.real_substrate
+def test_a_capture_with_a_missing_artifact_names_the_lowest_and_writes_nothing(store) -> None:
+    from ccs.core.exceptions import UNKNOWN_ARTIFACT_REASON  # noqa: PLC0415
+    from ccs.core.types import VersionedReadRejection  # noqa: PLC0415
+
+    low, present, high, elsewhere = _sorted_ids(4)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, present)
+        _seed(cur, elsewhere, tenant=_OTHER_TENANT)
+    reg = store.registry()
+    assert reg.capture_version_vector([high, present, low], "s1", owner=uuid4()) == VersionedReadRejection(
+        reason=UNKNOWN_ARTIFACT_REASON,
+        artifact_id=low,
+        requested_version=0,
+        current_version=None,
+        coordinator_epoch=reg.coordinator_epoch,
+    )
+    assert reg.capture_version_vector([present, elsewhere], "s2").artifact_id == elsewhere
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((), ())
+
+
+@pytest.mark.real_substrate
+def test_a_capture_of_nothing_pins_nothing_and_binds_an_owner_only_when_given(store) -> None:
+    owner = uuid4()
+    reg = store.registry()
+    assert reg.capture_version_vector([], "bare") == {}
+    assert reg.capture_version_vector(iter(()), "owned", owner=owner) == {}
+    assert (reg.get_session_cut("bare"), reg.get_session_cut("owned")) == (None, None)
+    assert (reg.get_session_meta("bare"), reg.get_session_meta("owned")) == (None, (owner, 0))
+
+
+@pytest.mark.real_substrate
+def test_a_capture_takes_any_iterable_and_pins_each_artifact_once(store) -> None:
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y, version=2)
+    reg = store.registry()
+    assert reg.capture_version_vector((value for value in (y, x, y, x)), "s1") == {x: 1, y: 2}
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((("s1", x.hex, 1), ("s1", y.hex, 2)), ())
+
+
+@pytest.mark.real_substrate
+def test_capturing_again_under_a_token_moves_its_pins_and_owner(store) -> None:
+    x, y = _sorted_ids(2)
+    first, second = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    reg = store.registry()
+    reg.capture_version_vector([x], "s1", owner=first, created_at_tick=1)
+    _commit(reg, x, uuid4(), 1)
+    assert reg.capture_version_vector([x, y], "s1", owner=second, created_at_tick=2) == {x: 2, y: 1}
+    assert reg.get_session_cut("s1") == {x: 2, y: 1}
+    assert reg.get_session_meta("s1") == (second, 2)
+
+
+@pytest.mark.real_substrate
+def test_a_failed_session_read_never_names_the_token(store) -> None:
+    reg = store.registry()
+    for call in (reg.get_session_cut, reg.get_session_meta):
+        assert call("warm-up") is None
+        with store.owner() as conn:
+            conn.execute("SELECT pg_terminate_backend(%s)", (_backend_pid(reg),))
+        with pytest.raises(CasRetryable) as raised:
+            call("bearer-secret")
+        assert "bearer-secret" not in f"{raised.value} {raised.value.args}"
+
+
+@pytest.mark.real_substrate
+def test_a_capture_never_mixes_a_batch_from_before_and_after_it(store) -> None:
+    """One registry moves two artifacts together, round after round, while
+    another captures both: every cut shows them at one version."""
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    writer, reader = store.registry(), store.registry()
+    rounds = 600
+    done = threading.Event()
+
+    def _write() -> None:
+        try:
+            for version in range(1, rounds + 1):
+                writer.commit_all(uuid4(), {x: _entry(version), y: _entry(version)})
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_write)
+    thread.start()
+    cuts = []
+    while not done.is_set():
+        cuts.append(reader.capture_version_vector([x, y], "s1"))
+    thread.join(30)
+    mixed = [cut for cut in cuts if cut[x] != cut[y]]
+    assert not mixed, f"{len(mixed)} of {len(cuts)} cuts mixed a batch"
+    assert len({cut[x] for cut in cuts}) > 10, "the captures did not overlap the writes"
+    assert writer.get_artifact(x).version == rounds + 1

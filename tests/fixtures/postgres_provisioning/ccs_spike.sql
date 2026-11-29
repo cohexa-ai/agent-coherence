@@ -69,13 +69,16 @@ CREATE TABLE ccs_spike.anchor (
 );
 
 -- A session's pinned cut: one row per artifact it read, written together
--- with the session's owner binding below.
+-- with the session's owner binding below. Neither table admits the reserved
+-- tenant: a capture of nothing finds no missing artifact there, so only these
+-- checks keep it from writing an owner row under the sentinel's tenant.
 CREATE TABLE ccs_spike.session_pins (
     tenant_id     text NOT NULL,
     session_token text NOT NULL,
     artifact_id   text NOT NULL,
     version       bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token, artifact_id)
+    PRIMARY KEY (tenant_id, session_token, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__')
 );
 
 CREATE TABLE ccs_spike.session_meta (
@@ -83,7 +86,8 @@ CREATE TABLE ccs_spike.session_meta (
     session_token   text NOT NULL,
     owner           text NOT NULL,
     created_at_tick bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token)
+    PRIMARY KEY (tenant_id, session_token),
+    CHECK (tenant_id <> '__ccs_store__')
 );
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
@@ -605,6 +609,57 @@ BEGIN
 END;
 $ccs$;
 
+-- Pin a session's cut and bind its owner, together or not at all. Every
+-- version is read in one statement, so the cut is one consistent snapshot of
+-- committed writes, a batch included, and the pins are written from exactly
+-- those values. No anchor is taken: nothing here writes an artifact. An
+-- artifact exists when its anchor does, as for every other function, so the
+-- reserved sentinel key reads as missing. Any missing id returns the lowest
+-- one and writes nothing.
+CREATE FUNCTION ccs_spike.capture_version_vector(
+    p_tenant_id text,
+    p_session_token text,
+    p_artifact_ids text[],
+    p_owner text,
+    p_created_at_tick bigint,
+    OUT missing text,
+    OUT cut_ids text[],
+    OUT cut_versions bigint[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    SELECT array_agg(w.id ORDER BY w.id COLLATE "C"),
+           array_agg(a.version ORDER BY w.id COLLATE "C"),
+           min(w.id COLLATE "C") FILTER (WHERE a.version IS NULL)
+        INTO cut_ids, cut_versions, missing
+        FROM (SELECT DISTINCT unnest(p_artifact_ids) AS id) w
+        LEFT JOIN anchor n ON n.tenant_id = p_tenant_id AND n.artifact_id = w.id
+        LEFT JOIN artifacts a
+          ON n.artifact_id IS NOT NULL AND a.tenant_id = p_tenant_id AND a.artifact_id = w.id;
+    IF missing IS NOT NULL THEN
+        cut_ids := NULL;
+        cut_versions := NULL;
+        RETURN;
+    END IF;
+    INSERT INTO session_pins AS p (tenant_id, session_token, artifact_id, version)
+        SELECT p_tenant_id, p_session_token, c.id, c.version
+        FROM unnest(cut_ids, cut_versions) AS c(id, version)
+        ORDER BY c.id COLLATE "C"
+        ON CONFLICT (tenant_id, session_token, artifact_id) DO UPDATE SET version = excluded.version;
+    IF p_owner IS NOT NULL THEN
+        INSERT INTO session_meta AS m (tenant_id, session_token, owner, created_at_tick)
+            VALUES (p_tenant_id, p_session_token, p_owner, coalesce(p_created_at_tick, 0))
+            ON CONFLICT (tenant_id, session_token) DO UPDATE
+                SET owner = excluded.owner, created_at_tick = excluded.created_at_tick;
+    END IF;
+END;
+$ccs$;
+
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
 -- Marking creates an INVALID row when the agent has none; a missing artifact
 -- is a loud error. Clearing a missing artifact or row changes nothing.
@@ -674,6 +729,7 @@ REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, t
 REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
@@ -694,6 +750,7 @@ GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
