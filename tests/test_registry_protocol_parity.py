@@ -36,6 +36,7 @@ import pytest
 
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
+    EffectRecordStore,
     ForeignWriteDetection,
     RegistryBase,
     SqliteExtended,
@@ -146,6 +147,19 @@ it to pick the durable resolve path, so a structural check passes only when
 every member is present. Folding instrumentation in would have silently demoted
 any backend that implements the coordination surface but not this one."""
 
+EFFECT_METHODS = frozenset(
+    {
+        "effect_begin",
+        "effect_settle",
+        "get_effect_record",
+    }
+)
+"""The effect-outcome record's surface, its own Protocol for the same reason as
+detection: a backend that implements the whole coordination surface but keeps
+no effect records must still satisfy ``RegistryBase`` and ``SqliteExtended``.
+``tests/test_effect_capability_guard.py`` pins it to the Protocol and to the
+contract's own classification map."""
+
 # Property members of the base contract. The method checks below filter by
 # callable(), so a ``@property`` is structurally invisible to them; pin
 # properties explicitly so a backend typed against RegistryBase cannot omit one,
@@ -225,6 +239,27 @@ def test_a_backend_without_detection_is_still_sqlite_extended() -> None:
     backend = _CoordinationOnly()
     assert isinstance(backend, SqliteExtended)
     assert not isinstance(backend, ForeignWriteDetection)
+
+
+def test_a_backend_without_effect_records_is_still_sqlite_extended() -> None:
+    """The same regression for the effect-outcome record's verbs.
+
+    A backend that implements the whole coordination surface but keeps no
+    effect records must keep satisfying both coordination Protocols, and must
+    not pass for an effect-record store: the service answers an effect verb on
+    such a backend with a typed refusal, never with a record of its own."""
+
+    class _CoordinationOnly:
+        pass
+
+    for name in BASE_METHODS | EXTENDED_ONLY_METHODS:
+        setattr(_CoordinationOnly, name, lambda self, *a, **k: None)
+    _CoordinationOnly.coordinator_epoch = property(lambda self: 0)
+
+    backend = _CoordinationOnly()
+    assert isinstance(backend, RegistryBase)
+    assert isinstance(backend, SqliteExtended)
+    assert not isinstance(backend, EffectRecordStore)
 
 
 # ---------------------------------------------------------------------------
