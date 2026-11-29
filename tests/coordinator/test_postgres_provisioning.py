@@ -117,15 +117,16 @@ _FROZEN_COLUMNS = {
     "removed_names": {"tenant_id", "name", "last_owner_generation"},
     "retired_artifact_ids": {"tenant_id", "artifact_id"},
     "caller_principals": {"tenant_id", "identity", "principal", "mint_nonce"},
+    "heartbeats": {"tenant_id", "agent", "last_tick"},
 }
 # What the role may read: every table but the anchor, the removed names, the
 # retired ids and the caller principals, written out here rather than taken
 # from src.
 _READABLE = (
-    "agent_states", "artifacts", "commit_tokens", "transfer_records", "workspace_checkpoint_members",
+    "agent_states", "artifacts", "commit_tokens", "heartbeats", "transfer_records", "workspace_checkpoint_members",
     "workspace_checkpoints",
 )
-_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
@@ -150,6 +151,7 @@ _SENTINEL_REFUSED_ROWS = {
     "removed_names": "(tenant_id, name, last_owner_generation) SELECT %s, %s, 0",
     "retired_artifact_ids": "(tenant_id, artifact_id) SELECT %s, %s",
     "caller_principals": "(tenant_id, identity, principal, mint_nonce) SELECT %s, %s, 'p', 'n'",
+    "heartbeats": "(tenant_id, agent, last_tick) SELECT %s, %s, 0",
 }
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
@@ -240,6 +242,9 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.resolve_or_register(text, text, text, text)",
         f"{schema}.bind_caller_principal(text, text, text, text)",
         f"{schema}.get_caller_principal(text, text)",
+        f"{schema}.record_heartbeat(text, text, bigint)",
+        f"{schema}.record_last_reclamation(text, text, text, text, bigint)",
+        f"{schema}.forget_agent(text, text)",
         f"{schema}.schema_version()",
     )
 
@@ -276,6 +281,9 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "resolve_or_register",
         "bind_caller_principal",
         "get_caller_principal",
+        "record_heartbeat",
+        "record_last_reclamation",
+        "forget_agent",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -378,7 +386,7 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
         f"{_IT_SCHEMA}.{table}"
         for table in (
             "artifacts", "agent_states", "commit_tokens", "workspace_checkpoints", "workspace_checkpoint_members",
-            "transfer_records",
+            "transfer_records", "heartbeats",
         )
     )
     assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
@@ -434,6 +442,7 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.DUPLICATE_CHECKPOINT_SQLSTATE,
         provisioning.OUTSIDE_REQUEST_SQLSTATE,
         provisioning.REGISTRATION_REFUSED_SQLSTATE,
+        provisioning.FORGET_REFUSED_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
@@ -490,6 +499,9 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "resolve_or_register",
         "bind_caller_principal",
         "get_caller_principal",
+        "record_heartbeat",
+        "record_last_reclamation",
+        "forget_agent",
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -628,6 +640,7 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("removed_names", "name"),
         ("retired_artifact_ids", "artifact_id"),
         ("caller_principals", "identity"),
+        ("heartbeats", "agent"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -703,6 +716,7 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         _seed_state(cur, _TENANT_B, "a2", ("w", "SHARED", 0))
         _seed_state(cur, _TENANT_B, "a3", ("n", "EXCLUSIVE", 0))
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, 'n', 'p-b', 'n-b')", (_TENANT_B,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_heartbeat(%s, 'n', 5)", (_TENANT_B,))
         before = _tenant_snapshot(cur, _TENANT_B)
 
         # Another tenant's writer on the same artifact id is not a holder here.
@@ -717,6 +731,14 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         # tenant's own pair.
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, 'n', 'p-a', 'n-a')", (_TENANT_A,))
         assert cur.fetchone() == ("p-a", "n-a")
+        # And its liveness records: a heartbeat and a reclamation record land
+        # here, and the other tenant's write grant refuses no forget here.
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_heartbeat(%s, 'n', 9)", (_TENANT_A,))
+        cur.execute(
+            f"SELECT {_IT_SCHEMA}.record_last_reclamation(%s, 'a2', 'w', 'reclaim_heartbeat', 9)", (_TENANT_A,)
+        )
+        cur.execute(f"SELECT {_IT_SCHEMA}.forget_agent(%s, 'n')", (_TENANT_A,))
+        assert cur.fetchone() == (1,)
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
 
@@ -733,8 +755,9 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         for name in (
             "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
             "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas",
-            "commit_cas_if_basis", "create_checkpoint", "evict_transfer_records", "get_caller_principal",
-            "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
+            "commit_cas_if_basis", "create_checkpoint", "evict_transfer_records", "forget_agent",
+            "get_caller_principal", "record_heartbeat", "record_last_reclamation", "register_artifact",
+            "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
             "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
             "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
             "transfer_grants", "transfer_paths",
@@ -796,8 +819,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     assert [row[0] for row in rows] == [
         "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
         "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-        "create_checkpoint", "evict_transfer_records", "get_caller_principal", "register_artifact",
-        "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
+        "create_checkpoint", "evict_transfer_records", "forget_agent", "get_caller_principal",
+        "record_heartbeat", "record_last_reclamation", "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
         "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
         "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
         "transfer_grants", "transfer_paths",
@@ -929,6 +952,17 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchone() == ("p1", "n1")
     cur.execute(f"SELECT {schema}.get_caller_principal('t', 'i1')")
     assert cur.fetchone() == ("p1",)
+    # A heartbeat and a reclamation record are written by their functions and
+    # read from their tables; a forget removes an agent's rows.
+    cur.execute(f"SELECT {schema}.record_heartbeat('t', 'w', 7)")
+    cur.execute(f"SELECT agent, last_tick FROM {schema}.heartbeats WHERE tenant_id = 't'")
+    assert cur.fetchall() == [("w", 7)]
+    cur.execute(f"SELECT {schema}.record_last_reclamation('t', 'a1', 'w', 'reclaim_heartbeat', 8)")
+    cur.execute(f"SELECT last_reclaim_trigger, last_reclaim_tick FROM {schema}.agent_states WHERE agent = 'w'")
+    assert cur.fetchall() == [("reclaim_heartbeat", 8)]
+    cur.execute(f"SELECT {schema}.set_agent_state('t', 'a1', 'r', 'SHARED')")
+    cur.execute(f"SELECT {schema}.forget_agent('t', 'r')")
+    assert cur.fetchone() == (1,)
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -949,6 +983,9 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT identity FROM {schema}.caller_principals WHERE tenant_id = 't'",
         f"INSERT INTO {schema}.caller_principals VALUES ('t', 'i2', 'p', 'n')",
         f"UPDATE {schema}.caller_principals SET principal = 'forged'",
+        f"INSERT INTO {schema}.heartbeats VALUES ('t', 'x', 1)",
+        f"UPDATE {schema}.heartbeats SET last_tick = 0",
+        f"DELETE FROM {schema}.heartbeats",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -984,6 +1021,9 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.resolve_or_register('t', 'x', 'x', 'h')",
         f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p', 'n')",
         f"SELECT {schema}.get_caller_principal('t', 'i1')",
+        f"SELECT {schema}.record_heartbeat('t', 'x', 1)",
+        f"SELECT {schema}.record_last_reclamation('t', 'a1', 'x', 'reclaim_heartbeat', 1)",
+        f"SELECT {schema}.forget_agent('t', 'x')",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1165,7 +1205,7 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
     for table in (
         "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids",
-        "caller_principals",
+        "caller_principals", "heartbeats",
     ):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
@@ -1251,6 +1291,19 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, %s, 'p', 'n')", (tenant, artifact))
     cur.execute(f"SELECT {_IT_SCHEMA}.get_caller_principal(%s, %s)", (tenant, artifact))
     assert cur.fetchone() == (None,)
+    # No heartbeat can be kept there. A reclamation record finds no anchor and
+    # returns quietly, and a forget of the sentinel's own agent takes no
+    # anchor, so it touches none of its rows.
+    with pytest.raises(psycopg.errors.CheckViolation):
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_heartbeat(%s, 'intruder', 1)", (tenant,))
+    cur.execute(f"SELECT agent FROM {_IT_SCHEMA}.agent_states WHERE tenant_id = %s", (tenant,))
+    (sentinel_agent,) = cur.fetchone()
+    cur.execute(
+        f"SELECT {_IT_SCHEMA}.record_last_reclamation(%s, %s, %s, 'reclaim_heartbeat', 1)",
+        (tenant, artifact, sentinel_agent),
+    )
+    cur.execute(f"SELECT {_IT_SCHEMA}.forget_agent(%s, %s)", (tenant, sentinel_agent))
+    assert cur.fetchone() == (0,)
     assert _tenant_snapshot(cur, tenant) == before
 
 

@@ -10,8 +10,9 @@ script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 the session reads ``session_cut`` and ``session_owner``, the sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
-``remove_artifact`` and ``resolve_or_register``, and ``bind_caller_principal``
-and ``get_caller_principal``), and their privileges.
+``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
+and ``get_caller_principal``, and ``record_heartbeat``,
+``record_last_reclamation`` and ``forget_agent``), and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -42,8 +43,8 @@ other behavior under those levels is unmeasured.
 Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
-the functions, SELECT on the artifact, agent-state, commit-token, checkpoint
-and transfer-record tables and USAGE on the schema, nothing more: no write privilege on any table, so every
+the functions, SELECT on the artifact, agent-state, commit-token, checkpoint,
+transfer-record and heartbeat tables and USAGE on the schema, nothing more: no write privilege on any table, so every
 change goes through a function, and no CREATE in the schema, which would let
 it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
 only authorization for a change. Sessions are keyed by the SHA-256 of their
@@ -129,9 +130,11 @@ such as an expected version or a principal to bind,
 :data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch,
 :data:`DUPLICATE_CHECKPOINT_SQLSTATE` for a checkpoint id or member path
 written twice, :data:`OUTSIDE_REQUEST_SQLSTATE` for a transfer that would
-write a path its request does not name, and
+write a path its request does not name,
 :data:`REGISTRATION_REFUSED_SQLSTATE` for a registration whose id or name a
-live artifact has, or whose id was removed. A caller matches the code, never
+live artifact has, or whose id was removed, and
+:data:`FORGET_REFUSED_SQLSTATE` for a forget of an agent that holds a write
+grant. A caller matches the code, never
 the message. ``schema_version()`` returns :data:`SCHEMA_VERSION`, so a
 binding can refuse a store rendered by another version of this module.
 
@@ -152,9 +155,22 @@ the pair bound, so a bind that met a concurrent first claim waits for it and
 returns the winner's pair. A transfer counts a successor with a principal
 bound in the tenant as known, from the same read its apply checks again.
 
+Liveness and agent records. A heartbeat keeps the highest tick an agent's
+callers sent, and a reclamation record is written on one agent's row after
+the artifact's anchor, a no-op when the anchor or the row is missing. Both
+store the caller's tick as sent; no function stamps them with the server's
+clock. The heartbeat table is keyed by tenant and agent, with no foreign key,
+so a removal leaves it. ``forget_agent`` reads the artifacts the agent has
+rows on, takes their anchors in binary order, then refuses if any row of the
+agent is MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those
+anchored artifacts, keeping one that records a sweep reclaim as INVALID, and
+its heartbeat. A row granted on another artifact while it ran is left as it
+is.
+
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
-transfers, the artifact lifecycle, caller principals) over the shared names in
+transfers, the artifact lifecycle, caller principals, liveness and agent
+records) over the shared names in
 ``_vocab``, and
 joined here in a fixed order; :func:`_signatures` lists every function once,
 in the order REVOKE and GRANT name them.
@@ -171,6 +187,7 @@ write around the functions.
 
 from __future__ import annotations
 
+from ccs.coordinator.postgres._ddl_agents import render_agent_functions, render_agent_tables
 from ccs.coordinator.postgres._ddl_checkpoints import render_checkpoint_functions, render_checkpoint_tables
 from ccs.coordinator.postgres._ddl_commits import _arbitration_fn_ddl as _arbitration_fn_ddl
 from ccs.coordinator.postgres._ddl_commits import (
@@ -194,10 +211,13 @@ from ccs.coordinator.postgres._vocab import (
     _COMMIT_ALL_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
     _EVICT_ARG_TYPES,
+    _FORGET_ARG_TYPES,
     _GET_PRINCIPAL_ARG_TYPES,
+    _HEARTBEAT_ARG_TYPES,
     _MEMBER_PIN_ARG_TYPES,
     _MEMBER_RESTORE_ARG_TYPES,
     _PERSIST_ARG_TYPES,
+    _RECLAMATION_ARG_TYPES,
     _REFCOUNT_ARG_TYPES,
     _REGISTER_ARG_TYPES,
     _REMOVE_ARG_TYPES,
@@ -213,6 +233,7 @@ from ccs.coordinator.postgres._vocab import (
     ARBITRATION_FUNCTION,
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
+    FORGET_REFUSED_SQLSTATE,
     GRANT_TRANSITION_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
@@ -246,6 +267,7 @@ __all__ = [
     "MISSING_ARTIFACT_SQLSTATE",
     "DUPLICATE_CHECKPOINT_SQLSTATE",
     "DUPLICATE_MEMBER_SQLSTATE",
+    "FORGET_REFUSED_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_BASIS_MOVED",
     "OUTCOME_CORRUPTION",
@@ -274,6 +296,7 @@ _READABLE_TABLES = (
     "workspace_checkpoints",
     "workspace_checkpoint_members",
     "transfer_records",
+    "heartbeats",
 )
 
 _VERSION_DDL = """\
@@ -351,6 +374,9 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.resolve_or_register({_RESOLVE_ARG_TYPES})",
         f"{sch}.bind_caller_principal({_BIND_PRINCIPAL_ARG_TYPES})",
         f"{sch}.get_caller_principal({_GET_PRINCIPAL_ARG_TYPES})",
+        f"{sch}.record_heartbeat({_HEARTBEAT_ARG_TYPES})",
+        f"{sch}.record_last_reclamation({_RECLAMATION_ARG_TYPES})",
+        f"{sch}.forget_agent({_FORGET_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -365,6 +391,7 @@ def _render_tables(sch: str) -> str:
         render_transfer_tables(sch),
         render_lifecycle_tables(sch),
         render_principal_tables(sch),
+        render_agent_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -381,6 +408,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_transfer_functions(sch),
         render_lifecycle_functions(sch),
         render_principal_functions(sch),
+        render_agent_functions(sch),
         _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)

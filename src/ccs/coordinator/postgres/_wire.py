@@ -14,13 +14,14 @@ from uuid import UUID
 from ccs.coordinator.postgres._vocab import (
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
+    FORGET_REFUSED_SQLSTATE,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     REGISTRATION_REFUSED_SQLSTATE,
     SENTINEL_TENANT_ID,
     _validate_schema,
 )
-from ccs.core.exceptions import CasIndeterminate, CasRetryable
+from ccs.core.exceptions import CasIndeterminate, CasRetryable, ForgetRefused
 
 _BIGINT_MIN = -(2**63)
 _BIGINT_MAX = 2**63 - 1
@@ -166,6 +167,13 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
     if state == REGISTRATION_REFUSED_SQLSTATE:
         return ValueError(
             f"artifact {call.about} cannot be registered: its id or its name is live, or its id was removed"
+        )
+    if state == FORGET_REFUSED_SQLSTATE:
+        # The words the shipped registries refuse in, naming the agent alone:
+        # which file holds the grant is in the server's message, never read.
+        return ForgetRefused(
+            f"forget_not_allowed: agent={call.about} holds a write grant (EXCLUSIVE or MODIFIED); "
+            "nothing was forgotten"
         )
     if state == DUPLICATE_CHECKPOINT_SQLSTATE:
         return ValueError(

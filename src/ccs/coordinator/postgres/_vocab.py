@@ -106,6 +106,7 @@ DUPLICATE_MEMBER_SQLSTATE = "CC003"
 DUPLICATE_CHECKPOINT_SQLSTATE = "CC004"
 OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
+FORGET_REFUSED_SQLSTATE = "CC007"
 
 # The reserved key of the store-incarnation sentinel rows. No anchor row is
 # ever written for it, so no function can reach these rows.
@@ -140,6 +141,9 @@ _REMOVE_ARG_TYPES = "text, text"
 _RESOLVE_ARG_TYPES = "text, text, text, text"
 _BIND_PRINCIPAL_ARG_TYPES = "text, text, text, text"
 _GET_PRINCIPAL_ARG_TYPES = "text, text"
+_HEARTBEAT_ARG_TYPES = "text, text, bigint"
+_RECLAMATION_ARG_TYPES = "text, text, text, text, bigint"
+_FORGET_ARG_TYPES = "text, text"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -187,6 +191,7 @@ _FUNCTION_FIELDS = {
     "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,
     "outside_request": OUTSIDE_REQUEST_SQLSTATE,
     "registration_refused": REGISTRATION_REFUSED_SQLSTATE,
+    "forget_refused": FORGET_REFUSED_SQLSTATE,
     "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
     "handoff": HANDOFF_TRIGGER,
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),

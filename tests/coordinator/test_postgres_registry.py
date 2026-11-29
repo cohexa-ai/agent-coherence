@@ -41,6 +41,7 @@ from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBas
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
+    ForgetRefused,
     RegistryLockTimeout,
     RetentionNotDeclared,
     WatchdogAbandoned,
@@ -117,15 +118,6 @@ def test_class_defines_every_base_member_and_declares_itself_incomplete() -> Non
     hosted = pg_registry.HOSTED_MEMBERS
     assert isinstance(reg, SqliteExtended) is (_surface_members("sqlite_extended") <= hosted)
     assert isinstance(reg, ForeignWriteDetection) is (_surface_members("detection") <= hosted)
-
-
-def test_unhosted_members_raise_naming_themselves() -> None:
-    reg = _unbound()
-    unhosted = _base_members() - pg_registry.HOSTED_MEMBERS
-    assert unhosted, "every member is hosted: flip complete and retire this test"
-    for name in sorted(unhosted):
-        with pytest.raises(NotImplementedError, match=rf"\b{name}\b"):
-            getattr(reg, name)(uuid4(), uuid4())
 
 
 def test_hosted_members_are_the_classified_members_the_class_defines() -> None:
@@ -598,10 +590,13 @@ def test_reads_stay_inside_the_tenant(store) -> None:
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact, tenant=_OTHER_TENANT)
         _seed_state(cur, artifact, agent, {"state": "MODIFIED", "read_generation": 0}, tenant=_OTHER_TENANT)
+        cur.execute(f"INSERT INTO {_SCHEMA}.heartbeats VALUES (%s, %s, 7)", (_OTHER_TENANT, agent.hex))
     reg = store.registry()
     assert reg.get_artifact(artifact) is None
     assert reg.get_state_map(artifact) == {}
     assert reg.get_agent_state(artifact, agent) is None
+    assert reg.valid_holders(artifact) == []
+    assert reg.last_heartbeat_tick(agent) is None
     with pytest.raises(KeyError):
         reg.get_owner_generation(artifact)
 
@@ -2142,7 +2137,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     rows = []
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
-        "retired_artifact_ids", "caller_principals",
+        "retired_artifact_ids", "caller_principals", "heartbeats",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2161,6 +2156,8 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
             _seed(cur, y, tenant=tenant)
             _seed_state(cur, x, agent, {"state": "SHARED", "read_generation": 0}, tenant=tenant)
         _seed(cur, z, tenant=_OTHER_TENANT)
+        _seed_state(cur, z, agent, {"state": "EXCLUSIVE", "read_generation": 0}, tenant=_OTHER_TENANT)
+        cur.execute(f"INSERT INTO {_SCHEMA}.heartbeats VALUES (%s, %s, 50)", (_OTHER_TENANT, agent.hex))
         cur.execute(
             f"INSERT INTO {_SCHEMA}.session_pins (tenant_id, session_key, artifact_id, version) "
             "VALUES (%s, %s, %s, 1), (%s, %s, %s, 1)",
@@ -2187,6 +2184,12 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.resolve_or_register(f"{x.hex}.md", "h")
     reg.remove_artifact(y)
     reg.bind_caller_principal(agent, "p-mine", "n-mine")
+    reg.record_heartbeat(agent, 9)
+    reg.record_last_reclamation(agent, x, "reclaim_heartbeat", 9)
+    # The other tenant's agent holds a write grant on z, which refuses no
+    # forget here; the row here records a reclaim, so it stays, INVALID.
+    assert reg.forget_agent(agent) == 0
+    assert reg.get_agent_state(x, agent) is MESIState.INVALID
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5
@@ -3286,3 +3289,123 @@ def test_principals_stay_inside_the_tenant(store) -> None:
 
     assert theirs.bind_caller_principal(identity, "p-theirs", "n-theirs") == ("p-theirs", "n-theirs")
     assert (mine.get_caller_principal(identity), theirs.get_caller_principal(identity)) == ("p-mine", "p-theirs")
+
+
+# --- heartbeats, reclamation records and forgetting an agent ---------------------
+
+
+@pytest.mark.real_substrate
+def test_a_heartbeat_stores_the_callers_tick_not_the_server_clock(store) -> None:
+    """The tick kept is the one the caller sent, in the caller's clock: a tick
+    far behind the server's clock, then one far ahead of it, reads back
+    exactly, through the binding and in the table."""
+    reg = store.registry()
+    agent, far_ahead = uuid4(), 4_000_000_000_000
+
+    reg.record_heartbeat(agent, 1_000)
+    assert reg.last_heartbeat_tick(agent) == 1_000
+    reg.record_heartbeat(agent, far_ahead)
+
+    with store.owner() as conn:
+        rows = conn.execute(
+            f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
+        ).fetchall()
+    assert rows == [(agent.hex, far_ahead)]
+    assert reg.last_heartbeat_tick(agent) == far_ahead
+
+
+@pytest.mark.real_substrate
+def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(store) -> None:
+    """A grant to EXCLUSIVE on a file the agent already reads is held open in
+    another transaction. A forget of the agent waits for it and, once the
+    grant commits, refuses with ``ForgetRefused`` and leaves the row."""
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "granted.md"), "")
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    results: list[object] = []
+    with _open_transaction(store) as granter:
+        (outcome,) = granter.execute(
+            f"SELECT outcome FROM {_SCHEMA}.set_agent_state(%s, %s, %s, 'EXCLUSIVE', 'write', 2)",
+            (_TENANT, artifact.hex, agent.hex),
+        ).fetchone()
+        assert outcome == "win"
+        thread = _in_thread(results, lambda: reg.forget_agent(agent))
+        _require_wait(store, reg, thread, "the forget")
+        granter.commit()
+    thread.join(10)
+    assert len(results) == 1 and isinstance(results[0], ForgetRefused), results
+    assert "write grant" in str(results[0])
+    assert reg.get_agent_state(artifact, agent) is MESIState.EXCLUSIVE
+    assert reg.granted_at_tick(agent, artifact) == 2
+
+
+@pytest.mark.real_substrate
+def test_a_read_granted_on_a_new_file_while_forget_waits_survives_it(store) -> None:
+    """Declared residual. A forget reads the agent's files once and then takes
+    their anchors. A read granted to the agent on a file it had no row on,
+    landing after that read and before the anchors, is left exactly as it
+    was, SHARED, while the forget removes the row it did read; on the SQLite
+    registry the forget is one transaction and leaves no such row. A write
+    grant landing there would be refused instead: the re-check reads every
+    row of the agent."""
+    reg, peer = store.registry(lock_timeout_ms=30000), store.registry()
+    known, fresh, agent = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(known, "known.md"), "")
+    reg.register_artifact(_named(fresh, "fresh.md"), "")
+    reg.set_agent_state(known, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    results: list[object] = []
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE tenant_id = %s AND artifact_id = %s",
+            (_TENANT, known.hex),
+        )
+        thread = _in_thread(results, lambda: reg.forget_agent(agent))
+        _require_wait(store, reg, thread, "the forget")
+        peer.set_agent_state(fresh, agent, MESIState.SHARED, trigger="fetch", tick=2)
+        with store.owner() as conn, conn.cursor() as cur:
+            granted = _agent(cur, fresh, agent)
+    thread.join(10)
+    assert results == [1]
+    assert granted is not None and granted[0] == "SHARED"
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _agent(cur, known, agent) is None
+        assert _agent(cur, fresh, agent) == granted
+
+
+# Each liveness function's NULL arms: the call, and its arguments after the
+# tenant given the seeded artifact and agent. Sent straight to the function on
+# the binding's own connection, each must be refused before any write.
+_LIVENESS_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "heartbeat-agent": ("record_heartbeat(%s, %s, %s)", lambda artifact, agent: (None, 9)),
+    "heartbeat-tick": ("record_heartbeat(%s, %s, %s)", lambda artifact, agent: (agent, None)),
+    "reclamation-artifact": (
+        "record_last_reclamation(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (None, agent, "reclaim_heartbeat", 9),
+    ),
+    "reclamation-agent": (
+        "record_last_reclamation(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (artifact, None, "reclaim_heartbeat", 9),
+    ),
+    "forget-agent": ("forget_agent(%s, %s)", lambda artifact, agent: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_LIVENESS_NULL_ARMS))
+def test_a_null_liveness_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _LIVENESS_NULL_ARMS[arm]
+    reg = store.registry()
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "live.md"), "")
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    reg.record_heartbeat(agent, 5)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, agent.hex))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before

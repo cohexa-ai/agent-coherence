@@ -12,21 +12,22 @@ re-checks everything it decides on under that lock, so writers in different
 processes or hosts are arbitrated by the store, not by a lock in any one
 process. Reads are single tenant-scoped statements.
 
-Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
-paths need, artifact registration and removal, the session, checkpoint and
-transfer-record members, caller principals, and the reads they depend on are
-hosted
-(:data:`HOSTED_MEMBERS`), and every other member of the base contract raises
-``NotImplementedError`` naming itself. Nothing in the library selects this
-registry yet, and it is not a supported backend.
+Incomplete. ``complete`` is ``False``. Every member of the base contract is
+hosted: artifact registration and removal, the session, checkpoint and
+transfer-record members, caller principals, heartbeats, reclamation records,
+forgetting an agent, and the reads they depend on. Of the SQLite-extended
+surface only the members :data:`HOSTED_MEMBERS` lists are defined, and none of
+the foreign-write detection surface, so the class satisfies neither of those
+protocols yet. Nothing in the library selects this registry yet, and it is not
+a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the commits and transitions
 (``_arbitration``), registration, removal and an artifact's body reads
-(``_lifecycle``), sessions, checkpoints, transfer records and caller
-principals. It keeps the hosted list and defines the base members no family
-hosts yet.
+(``_lifecycle``), sessions, checkpoints, transfer records, caller
+principals, and heartbeats, reclamation records and forgetting an agent
+(``_agents``). It keeps the hosted list.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -110,7 +111,9 @@ deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
 landed), as does a connection that could not be opened or was lost during
 the bind check; a missing artifact raises ``KeyError``; a missing comparand,
 an artifact named twice in a batch, or a refused registration raises
-``ValueError``; any other error raises :class:`PostgresBindingError` naming
+``ValueError``; a forget refused for a write grant raises
+:class:`~ccs.core.exceptions.ForgetRefused`, a ``ValueError`` naming the agent
+but not the file; any other error raises :class:`PostgresBindingError` naming
 only its SQLSTATE. No raised error carries the driver's message or chains the
 driver's exception.
 
@@ -141,6 +144,29 @@ read only by naming a digest of a secret token; principals have no such
 protection, and closing this needs a store-side check that never returns a
 principal to a caller lacking it, a change to the principal members.
 
+Liveness and agent records. A heartbeat keeps the highest tick an agent's
+callers sent. A reclamation record is written on the agent's row after the
+artifact's anchor, and a missing artifact or row makes it a no-op.
+``valid_holders`` lists the agents that are not INVALID, in binary order of
+their keys. Clock domains: heartbeat, reclamation and grant ticks are the
+caller's, the host's wall clock, stored as sent and never stamped by the
+server, since a sweep compares them with its own tick; transfer-record and
+checkpoint times are the caller's too; ``artifacts.updated_at`` is the
+server's clock. Liveness across hosts is not claimed: with clocks apart, the
+host whose clock runs ahead pins an agent's tick, and a sweep on a host ahead
+of the heartbeat's host reclaims early.
+
+Forgetting an agent reads the artifacts it has rows on once, takes their
+anchors in binary order, and then, in a statement of its own, checks every
+row of the agent for a write grant, refusing on any. A grant landing on an
+artifact the agent already has a row on is therefore waited out and refuses
+the forget, or lands after it; the forget deletes and invalidates rows only on
+the artifacts whose anchors it took. Residual: a grant on an artifact the
+agent had no row on when the forget read its rows, landing while the forget
+runs, survives it. A MODIFIED or EXCLUSIVE one either refuses the forget, when
+it committed before the write-holder check, or is left with no heartbeat, so
+the sweep reclaims it; a SHARED one stays, still counted as a reader.
+
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
 enumeration names a session this registry captured by its token and any other
@@ -167,6 +193,7 @@ import threading
 from typing import Any
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.postgres._agents import _AgentMixin
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
@@ -197,7 +224,7 @@ __all__ = [
 
 
 class PostgresArtifactRegistry(
-    _ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin, _PrincipalMixin
+    _ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin, _PrincipalMixin, _AgentMixin
 ):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
@@ -238,9 +265,9 @@ class PostgresArtifactRegistry(
         return decide_transfer_grant(request, view, **context)
 
 
-#: The classified members this registry hosts. Every other base member raises
-#: ``NotImplementedError`` naming itself; a member of another surface that is
-#: not listed is not defined, so the class satisfies that surface's protocol
+#: The classified members this registry hosts: every base member, and the
+#: members of the other surfaces listed here. A member of another surface that
+#: is not listed is not defined, so the class satisfies that surface's protocol
 #: only once every member of it is listed here.
 HOSTED_MEMBERS = frozenset(
     {
@@ -260,6 +287,7 @@ HOSTED_MEMBERS = frozenset(
         "coordinator_epoch",
         "create_checkpoint",
         "evict_transfer_records",
+        "forget_agent",
         "get_agent_state",
         "get_agent_transient",
         "get_artifact",
@@ -281,9 +309,12 @@ HOSTED_MEMBERS = frozenset(
         "get_version_record",
         "granted_at_tick",
         "has_artifact",
+        "last_heartbeat_tick",
         "last_observed_version_for",
         "list_checkpoints",
         "lookup_artifact_id_by_name",
+        "record_heartbeat",
+        "record_last_reclamation",
         "register_artifact",
         "release_session",
         "remove_artifact",
@@ -298,6 +329,7 @@ HOSTED_MEMBERS = frozenset(
         "set_checkpoint_restore_status",
         "set_transfer_status",
         "transfer_grants",
+        "valid_holders",
     }
 )
 

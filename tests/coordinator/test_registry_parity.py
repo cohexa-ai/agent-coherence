@@ -2,15 +2,17 @@
 # The Coherence Protocol for AI Agents
 
 """The shipped registry tests for sessions, checkpoints, transfer records,
-artifact registration and caller principals, run unchanged against the SQLite
-registry and the Postgres binding.
+artifact registration, caller principals and forgetting an agent, run
+unchanged against the SQLite registry and the Postgres binding, with this
+module's own tests of heartbeats, reclamation records and holders.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
 ``registry_factory`` builds for each backend: same assertions, two backends.
 The caller-principal module's ``svc`` fixture comes with its tests, under the
 same name, so its service is built over this module's registry.
-The conformance kit's session and basis scenarios take the factory itself.
+The conformance kit's session, basis and forget scenarios take the factory
+itself.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
 (psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
@@ -48,6 +50,15 @@ Left out, with the reason each cannot run on the binding as written:
   file and served bytes, and the binding is hash-only, so a session read goes
   to the data plane. The binding's own tests read one session from two
   registries.
+- ``test_a_restart_forgets_no_committer_on_its_own``,
+  ``test_a_forget_that_fails_partway_changes_nothing`` and
+  ``test_a_read_only_registry_refuses_to_forget``: they build SQLite
+  registries themselves, to reopen one, inject a fault into its connection or
+  open it read-only. The binding's forget is one call to the store, which
+  rolls the whole call back on any error.
+- ``test_forgetting_removes_the_identitys_queued_notices``: the binding queues
+  no notices yet, so its Postgres arm would skip, and a skip of a gated test
+  fails the job's guard.
 
 From ``test_caller_principal.py``, waiting for members the binding does not
 host yet:
@@ -57,10 +68,7 @@ host yet:
   ``test_attribution_admits_no_principal_only_while_the_identity_is_unbound``,
   ``test_two_subagents_of_one_session_keep_distinct_writers`` and
   ``test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid``: they
-  read the recorded writer through ``last_writer_for``, and the last one also
-  runs the stable-grant sweep, which reads ``last_heartbeat_tick``.
-- ``test_a_session_sweep_past_the_age_ceiling_leaves_the_principal_row``: the
-  session sweep reaches ``forget_agent``.
+  read the recorded writer through ``last_writer_for``.
 
 Left out of the same module for good:
 
@@ -100,9 +108,12 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.core.states import MESIState
+from ccs.core.types import Artifact
 from tests.backend_conformance import kit
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 
@@ -162,6 +173,7 @@ _COLLECTED = {
         "test_minting_principals_does_not_consume_snapshot_session_slots",
         "test_bind_returns_the_bound_pair_and_never_rebinds",
         "test_bind_keys_by_identity",
+        "test_a_session_sweep_past_the_age_ceiling_leaves_the_principal_row",
     ),
     "tests.coordinator.test_workspace_checkpoints": (
         "test_create_and_read_roundtrip",
@@ -182,6 +194,21 @@ _COLLECTED = {
         "test_pin_refcount_unknown_checkpoint_raises",
     ),
     "tests.coordinator.test_workspace_registration": ("test_registry_refuses_a_pre_registered_header",),
+    "tests.coordinator.test_forget_agent": (
+        "test_forgetting_an_ended_identity_removes_its_rows_and_heartbeat",
+        "test_forgetting_leaves_every_other_identitys_records",
+        "test_a_transient_with_no_state_counts_as_one_row",
+        "test_a_peers_write_grants_do_not_stop_the_forget",
+        "test_a_row_that_records_a_reclaim_stays",
+        "test_a_reclaim_row_the_identity_read_again_stays_as_invalid",
+        "test_an_identity_that_holds_a_write_grant_is_not_forgotten",
+        "test_a_forgotten_identitys_commit_is_admitted_on_version_alone",
+        "test_the_service_forget_deletes_nothing_once_its_watchdog_has_answered",
+        "test_the_liveness_sweep_forgets_the_committer_of_a_session_it_reaps",
+        "test_an_effect_gate_forgets_its_committer_when_it_drops_its_session",
+        "test_a_dropped_sessions_committer_holding_a_write_grant_is_kept",
+        "test_a_fault_in_the_committer_forget_fails_the_sweep",
+    ),
 }
 
 for _module_name, _names in _COLLECTED.items():
@@ -289,3 +316,69 @@ def test_basis_rows_find_rows_by_registration_and_name(registry_factory: Any) ->
 
 def test_moved_basis_reports_every_move_and_writes_nothing(registry_factory: Any) -> None:
     kit.assert_moved_basis_reports_every_move_and_writes_nothing(registry_factory)
+
+
+def test_forget_agent_forgets_only_an_ended_identity(registry_factory: Any) -> None:
+    kit.assert_forget_agent_forgets_only_an_ended_identity(registry_factory)
+
+
+# --- heartbeats, reclamation records and holders ---------------------------------
+
+
+def _registered(registry: Any, name: str) -> UUID:
+    artifact_id = uuid4()
+    registry.register_artifact(Artifact(id=artifact_id, name=name, version=1, content_hash="h0"), content="")
+    return artifact_id
+
+
+def test_a_heartbeat_keeps_the_highest_tick_sent(registry: Any) -> None:
+    """A later, lower tick leaves the higher one in place, a higher one
+    replaces it, and an agent that never sent one reads ``None``.
+
+    Prevents a heartbeat sent late, or from a caller whose clock runs behind,
+    dragging a live holder's tick back toward reclaim."""
+    agent = uuid4()
+
+    registry.record_heartbeat(agent, 9)
+    registry.record_heartbeat(agent, 4)
+    assert registry.last_heartbeat_tick(agent) == 9
+
+    registry.record_heartbeat(agent, 12)
+    assert registry.last_heartbeat_tick(agent) == 12
+    assert registry.last_heartbeat_tick(uuid4()) is None
+
+
+def test_a_reclamation_record_lands_on_a_present_row_and_a_missing_pair_is_a_no_op(registry: Any) -> None:
+    """The record is read back from the agent's row; an agent with no row on
+    the artifact, or an artifact that does not exist, changes nothing and
+    raises nothing.
+
+    Prevents an explicit reclamation write failing, or creating a row, for a
+    pair the store does not hold."""
+    artifact_id, agent, stranger = _registered(registry, "reclaimed.md"), uuid4(), uuid4()
+    registry.set_agent_state(artifact_id, agent, MESIState.SHARED, trigger="fetch", tick=1)
+
+    registry.record_last_reclamation(agent, artifact_id, "reclaim_heartbeat", 7)
+    registry.record_last_reclamation(stranger, artifact_id, "reclaim_heartbeat", 8)
+    registry.record_last_reclamation(agent, uuid4(), "reclaim_heartbeat", 9)
+
+    assert registry.get_last_reclamation(agent, artifact_id) == ("reclaim_heartbeat", 7)
+    assert registry.get_agent_state(artifact_id, agent) == MESIState.SHARED
+    assert registry.get_last_reclamation(stranger, artifact_id) is None
+    assert registry.get_agent_state(artifact_id, stranger) is None
+
+
+def test_valid_holders_are_the_agents_not_invalid(registry: Any) -> None:
+    """A reader and a writer are holders; an agent left INVALID is not; an
+    artifact the store does not hold has none.
+
+    Prevents an invalidated copy counting as a holder of the file."""
+    artifact_id, reader, writer, stale = _registered(registry, "held.md"), uuid4(), uuid4(), uuid4()
+    registry.set_agent_state(artifact_id, reader, MESIState.SHARED, trigger="fetch", tick=1)
+    registry.set_agent_state(artifact_id, writer, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, stale, MESIState.INVALID, tick=3)
+
+    holders = registry.valid_holders(artifact_id)
+
+    assert len(holders) == 2 and set(holders) == {reader, writer}
+    assert registry.valid_holders(uuid4()) == []

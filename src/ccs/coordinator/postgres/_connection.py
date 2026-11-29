@@ -30,7 +30,7 @@ from ccs.coordinator.postgres._wire import (
     _session_options,
     _tcp_bounds,
 )
-from ccs.coordinator.registry_protocol import ReclamationSlot, RetentionPolicy, acquire_by_deadline, note_guard_won
+from ccs.coordinator.registry_protocol import RetentionPolicy, acquire_by_deadline, note_guard_won
 from ccs.core.exceptions import CasRetryable, WatchdogAbandoned
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact
@@ -300,12 +300,6 @@ class _ConnectionMixin:
     def granted_at_tick(self, agent_id: UUID, artifact_id: UUID) -> int | None:
         row = self._agent_row(artifact_id, agent_id)
         return row.granted_at_tick if row else None
-
-    def get_last_reclamation(self, agent_id: UUID, artifact_id: UUID) -> ReclamationSlot | None:
-        row = self._agent_row(artifact_id, agent_id)
-        if row is None or row.last_reclaim_trigger is None:
-            return None
-        return (row.last_reclaim_trigger, row.last_reclaim_tick)
 
     def last_observed_version_for(self, artifact_id: UUID, agent_id: UUID) -> int | None:
         row = self._agent_row(artifact_id, agent_id)
