@@ -150,6 +150,8 @@ from ccs.coordinator.service import (
     BasisResolve,
     CallerPrincipalUncached,
     CoordinatorService,
+    LandingClaim,
+    ProbeFailed,
     ReleaseRequest,
     mint_nonce_problem,
 )
@@ -168,11 +170,13 @@ from ccs.core.basis import (
     TargetRefusal,
 )
 from ccs.core.clock import monotonic_seconds
+from ccs.core.commit_landing import FileProbe, probe_file
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
     CHECKPOINT_UNKNOWN_REASON,
+    COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
     GIVER_FENCED_REASON,
     HANDLER_FAILURE_REASON_PREFIX,
@@ -202,6 +206,7 @@ from ccs.core.exceptions import (
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
+    CommitLanding,
     CommitNotAllowed,
     ForgetRefused,
     GiverFenced,
@@ -1520,6 +1525,15 @@ class CoordinatorHTTPServer:
         # neither a stale-view deny nor a principal refusal, and it writes no
         # conflict row, so nothing else in /status would show it.
         self._pre_edit_other_holder_denials_total: int = 0
+        # pre_edit_commit_landing_refusals_total (#670): guarded pre-edits
+        # refused because another session's compare-and-swap commit of the
+        # file had not landed. Its own counter for the reason the
+        # other-holder one has: nothing else in /status would show it.
+        self._pre_edit_commit_landing_refusals_total: int = 0
+        # commit_landing_expired_admits_total (#670): guarded pre-edits
+        # admitted past a mark that only the bound lifted. The one sign that
+        # a commit never landed, or landed after the bound over this write.
+        self._commit_landing_expired_admits_total: int = 0
         # Per-(session, path) "recent strict-deny" memory for route-around
         # detection. Bounded by the registry's own (session, artifact)
         # cardinality at worst — same upper bound as _stale_warned_pairs.
@@ -2100,6 +2114,21 @@ class CoordinatorHTTPServer:
         :meth:`increment_strict_mode_denial`."""
         self._pre_edit_other_holder_denials_total += 1
 
+    def increment_pre_edit_commit_landing_refusal(self) -> None:
+        """Bumped once per ``commit_landing`` refusal of a guarded
+        ``/hooks/pre-edit`` when that refusal is the answer sent: one the
+        watchdog abandoned is not counted. Counts this process's HTTP route
+        only. Same GIL-atomicity contract as
+        :meth:`increment_strict_mode_denial`."""
+        self._pre_edit_commit_landing_refusals_total += 1
+
+    def increment_commit_landing_expired_admit(self) -> None:
+        """Bumped once per guarded ``/hooks/pre-edit`` admitted past a
+        commit-landing mark that only the bound lifted, when that admit is
+        the answer sent. Same GIL-atomicity contract as
+        :meth:`increment_strict_mode_denial`."""
+        self._commit_landing_expired_admits_total += 1
+
     def record_strict_deny(self, session_id: str, path: str) -> None:
         """v0.2 Unit 4 route-around tracker — store the (session, path)
         pair with monotonic timestamp so a subsequent pre-bash deny on
@@ -2218,6 +2247,8 @@ class CoordinatorHTTPServer:
             "shared_foreign_lag_suppressed_total": self._shared_foreign_lag_suppressed_total,
             "handoff_giver_denials_total": self._handoff_giver_denials_total,
             "pre_edit_other_holder_denials_total": self._pre_edit_other_holder_denials_total,
+            "pre_edit_commit_landing_refusals_total": self._pre_edit_commit_landing_refusals_total,
+            "commit_landing_expired_admits_total": self._commit_landing_expired_admits_total,
             "effect_fence_holds_total": self._effect_fence_holds_total,
             "sweep_reclaims_total": sweep_reclaims_total,
             "sweep_reclaims_by_trigger": sweep_reclaims_by_trigger,
@@ -4110,11 +4141,15 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     effects = _AnswerEffects()
 
     def work() -> dict:
+        # #670: the client writes the target's bytes after the win, so the win
+        # marks the target, as the compare-and-swap route's does.
+        landing_claim = _landing_claim(coordinator, request.names[target.path], caller)
         try:
             result = coordinator.service.commit_if_basis(
                 request.members, target, target.version,
                 agent_id=agent_id, caller=caller, content_hash=request.content_hash,
                 issued_at_tick=now, resolve=resolve, abort=effects.abort, deadline=deadline,
+                landing_claim=landing_claim,
             )
         except RegistryLockTimeout:
             return _basis_lock_timed_out(coordinator, effects, _BASIS_COMMIT_NOTHING_RAN_RESPONSE)
@@ -4156,6 +4191,9 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # Read once, so the timeout answer, at the gate or in the work body, and
     # the write's holder check all follow the same opt-in.
     opted_in = _opted_in_acquire_or_fail(body)
+    # #670: read once too. A request that does not send it passes no probe
+    # to the write, which then skips the check, so its answers are today's.
+    guards_landing = _guards_commit_landing(body)
     degraded_answer = _pre_edit_degraded_answer(opted_in)
     req._degraded_response = degraded_answer
     # An opted-in request with a present but malformed subagent id is
@@ -4197,9 +4235,13 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # holds, when no commit explains it -- set by an admitted acquire, read by
     # the wrapper that attaches the notice.
     out_of_band_version: int | None = None
+    # #670: whether the acquire passed a commit-landing mark only the bound
+    # had lifted -- set by an admitted acquire, counted by the wrapper once
+    # the answer's last registry read is done.
+    commit_landing_expired_admit = False
 
     def work() -> dict:
-        nonlocal observed_before_acquire, out_of_band_version
+        nonlocal observed_before_acquire, out_of_band_version, commit_landing_expired_admit
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         # Seed the artifact row if this is the first Edit on a fresh path.
         artifact_id = find_requested(coordinator, name)
@@ -4238,7 +4280,8 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         #
         # This is the Edit/Write surface of KTD-Q (the hooks.json matcher
         # routes both tools through /hooks/pre-edit).
-        if is_strict_request(coordinator, name):
+        strict = is_strict_request(coordinator, name)
+        if strict:
             artifact = coordinator.registry.get_artifact(artifact_id)
             editor_state = coordinator.registry.get_agent_state(artifact_id, agent_id)
             # Reverted to INVALID-only 2026-05-24 per the launch-gate
@@ -4327,6 +4370,11 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             exclude_agent=agent_id,
         )
 
+        # #670: a guarded request on a strict path looks at its file here,
+        # after the denials above and outside the registry hold, as late as it
+        # can: the write compares the look with a peer's unlanded commit.
+        editor_probe = _editor_probe(coordinator, path) if guards_landing and strict else None
+
         # Acquire EXCLUSIVE — this invalidates peers (KTD-1 single-writer).
         # ``caller`` is the session-level identity the giver fence keys on
         # (#185): the giver of a live handoff is refused whichever subagent or
@@ -4334,7 +4382,7 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         try:
             invalidation_signals = coordinator.service.write(
                 agent_id=agent_id, artifact_id=artifact_id, issued_at_tick=now,
-                abort=abort, caller=caller, if_unheld=opted_in,
+                abort=abort, caller=caller, if_unheld=opted_in, editor_probe=editor_probe,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would answer the refusal as prose.
@@ -4358,8 +4406,23 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             }, path=path, caller=caller)
             effects.defer(coordinator.increment_pre_edit_other_holder_denial)
             return refusal
+        except CommitLanding as exc:
+            # #670, ahead of the generic arm as well: another session's
+            # compare-and-swap commit of the file has not landed. Nothing was
+            # granted or changed; as for other_holder, the key is attached
+            # here and the count queued last. The expiry is whole seconds,
+            # which a client reading integers accepts.
+            refusal = _attach_handoff_key(coordinator, {
+                "ok": False,
+                "reason": COMMIT_LANDING_REASON,
+                "committed_version": exc.committed_version,
+                "expires_in_sec": int(exc.expires_in_sec),
+            }, path=path, caller=caller)
+            effects.defer(coordinator.increment_pre_edit_commit_landing_refusal)
+            return refusal
         except CoherenceError as exc:
             return {"ok": False, "reason": str(exc)}
+        commit_landing_expired_admit = invalidation_signals.commit_landing_expired_admit
         # #514: an admitted edit uses up a recovery left armed -- by an
         # identity whose rows an ended stop forgot -- so it cannot skip the
         # deny of a later stale copy.
@@ -4447,8 +4510,9 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # additionalContext, so the re-grounding block always lands last.
         # The abort token rides along so a timed-out request never
         # consumes the compact-pending flag. #185: while a record exists the
-        # handoff key rides every arm but a deny and an other_holder refusal
-        # (the giver's deny and the refusal carry their own), and an admit
+        # handoff key rides every arm but a deny and the other_holder and
+        # commit_landing refusals (the giver's deny and those refusals carry
+        # their own), and an admit
         # gets the handoff prose before the re-grounding block. work() runs
         # first, on its own line: it is what sets
         # ``observed_before_acquire``, which the attach then reads.
@@ -4469,9 +4533,14 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 ),
                 "disk_differs": True,
             }
-        return _deliver_pending_reground(
+        answer = _deliver_pending_reground(
             coordinator, session_id, body, result, abort=abort
         )
+        if commit_landing_expired_admit:
+            # #670: queued after the answer's last registry read, so it counts
+            # only an admit that is the answer sent.
+            _defer_unless_abandoned(effects, coordinator.increment_commit_landing_expired_admit)
+        return answer
 
     # On watchdog timeout this route answers degraded_answer: an ordinary
     # request is ADMITTED with the could-not-verify advisory
@@ -4757,7 +4826,11 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         # M/E caller (D4) by raising CoherenceError. ``caller`` is the
         # session-level identity the giver fence keys on (#185): a giver's
         # re-minted incarnation is refused, and a successor's completes the
-        # record, not overtakes it.
+        # record, not overtakes it. #670: the client writes the bytes after
+        # its win, so the win marks the file, which is looked at first; until
+        # the bytes replace it, another session's guarded plain write is
+        # refused.
+        landing_claim = _landing_claim(coordinator, name, caller)
         try:
             result = coordinator.service.commit_cas(
                 agent_id=agent_id,
@@ -4767,6 +4840,7 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
                 issued_at_tick=now,
                 abort=abort,
                 caller=caller,
+                landing_claim=landing_claim,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would answer the refusal as prose.
@@ -6524,19 +6598,26 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         # the WHOLE batch is refused (all-or-nothing) — mirror session_commit's
         # not-in-cut signal rather than seeding a row a commit can't source.
         path_by_id: dict[UUID, str] = {}
+        name_by_id: dict[UUID, RequestName] = {}
         writes_map: dict[UUID, tuple[str, int | None]] = {}
         for name, content in zip(names, contents):
             artifact_id = find_requested(coordinator, name)
             if artifact_id is None:
                 return {"ok": False, "reason": "artifact_not_in_cut"}
             path_by_id[artifact_id] = name.requested
+            name_by_id[artifact_id] = name
             writes_map[artifact_id] = (content, None)
         # Pinned bases read BEFORE the commit for the content-free WIN audit.
         cut = coordinator.registry.get_session_cut(session_token)
+        # #670: the client writes every member's bytes after the win, so the
+        # win marks each member, looked at first, as the compare-and-swap
+        # route marks its file. The committer is the caller, never the
+        # token-derived last writer.
+        landing_claims = _landing_claims(coordinator, name_by_id, caller)
         try:
             result = coordinator.service.session_commit_all(
                 session_token, writes_map, caller=caller, issued_at_tick=now,
-                abort=abort,
+                abort=abort, landing_claims=landing_claims,
             )
         except GiverFenced as exc:
             # One handed-off member refuses the whole batch (#185); the
@@ -7027,6 +7108,11 @@ def _is_deny(result: dict) -> bool:
     return hso is not None and hso.get("permissionDecision") == "deny"
 
 
+#: Pre-edit refusals that attach the ``handoff`` key themselves, before they
+#: queue their count, so :func:`_attach_hook_handoff` must not read again.
+_REFUSALS_THAT_ATTACH_THEIR_OWN_HANDOFF = frozenset({OTHER_HOLDER_REASON, COMMIT_LANDING_REASON})
+
+
 def _attach_hook_handoff(
     coordinator: CoordinatorHTTPServer,
     result: dict,
@@ -7041,15 +7127,16 @@ def _attach_hook_handoff(
     so a failed read answers ``result`` with neither the key nor the prose.
 
     A deny is returned untouched: a strict deny keeps the corpus's bytes, and
-    the giver's deny carries its own key. So is an opted-in pre-edit's
-    ``other_holder`` refusal, which attaches its own key before it queues its
-    count, so no read follows that count. Every other arm gets the
+    the giver's deny carries its own key. So are an opted-in pre-edit's
+    ``other_holder`` refusal and a guarded one's ``commit_landing`` refusal
+    (#670), each of which attaches its own key before it queues its count,
+    so no read follows that count. Every other arm gets the
     ``handoff`` key while the path has a record, and an admit also gets the
     role's prose through the context-only envelope -- never the allow
     emitter, which would widen a permission decision. ``acquired`` marks the
     pre-edit's acquire, where ``observed`` (this agent's last observed
     version before it) decides the successor's read-first warning."""
-    if _is_deny(result) or result.get("reason") == OTHER_HOLDER_REASON:
+    if _is_deny(result) or result.get("reason") in _REFUSALS_THAT_ATTACH_THEIR_OWN_HANDOFF:
         return result
     result = _attach_handoff_key(coordinator, result, path=path, caller=caller)
     projection = result.get("handoff")
@@ -8222,7 +8309,9 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
       Fields PRESENT in the metrics tier are stable within a major
       version. ``coordinator_uptime_seconds``, ``coordinator_backend``,
       ``coordinator_version``, ``registry_schema_version`` (#294),
-      ``pre_edit_if_unheld``, ``watchdog_timeouts_total``,
+      ``pre_edit_if_unheld``, ``pre_edit_commit_landing`` (#670),
+      ``pre_edit_commit_landing_refusals_total``,
+      ``commit_landing_expired_admits_total``, ``watchdog_timeouts_total``,
       ``watchdog_queue_overflows_total``,
       ``handler_concurrency_overflows_total``,
       ``in_flight_drain_timed_out``, ``cold_start_duration_ms``,
@@ -8254,6 +8343,16 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
       and the version does not tell the two apart. The Node coordinator
       sends the key at every tier from plugin releases after 0.6.0; plugin
       0.6.0 and earlier ignore the flag and send no key.
+
+      ``pre_edit_commit_landing`` is JSON ``true``: this build refuses a
+      pre-edit that sends ``on_commit_landing: "refuse"`` on a strict path
+      while another session's compare-and-swap commit of the file is
+      recorded and its bytes have not replaced the file (#670). An older
+      build, and the Node coordinator, send no such key and ignore the
+      request key. ``pre_edit_commit_landing_refusals_total`` counts those
+      refusals; ``commit_landing_expired_admits_total`` counts such
+      pre-edits admitted only because the commit's bound passed, the one
+      sign that a commit never landed or landed after the bound.
 
       Fields may be ADDED in minor versions (additive change is
       non-breaking for dashboards using selective key access).
@@ -8531,6 +8630,12 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         # this first. A fact about this build: it makes no registry read, so the
         # metrics tier and the degraded answer carry it too.
         "pre_edit_if_unheld": True,
+        # #670: a pre-edit that sends ``on_commit_landing: "refuse"`` on a
+        # strict path is refused while another session's compare-and-swap
+        # commit of the file has not landed. A coordinator without this key
+        # ignores the key and admits the write. A fact about this build, like
+        # the key above.
+        "pre_edit_commit_landing": True,
         # How this coordinator keys file names, so a client keys its own
         # records alike: facts about this start, not registry reads, so the
         # metrics tier and the degraded answer carry them too.
@@ -9130,6 +9235,16 @@ def _opted_in_acquire_or_fail(body: dict) -> bool:
     return body.get("if_unheld") is True
 
 
+def _guards_commit_landing(body: dict) -> bool:
+    """Whether a pre-edit ``body`` asks to be refused while another
+    session's compare-and-swap commit of the file has not landed (#670).
+    Only the exact string ``"refuse"`` opts in: any other
+    ``on_commit_landing`` -- ``"warn"``, another spelling, ``true``,
+    ``null``, or none -- is an ordinary request and keeps its ordinary
+    answers."""
+    return body.get("on_commit_landing") == "refuse"
+
+
 def _pre_edit_degraded_answer(opted_in: bool) -> dict:
     """What a pre-edit answers if it cannot be decided in time, at either
     point it can time out: the ``unavailable`` refusal when it ``opted_in``
@@ -9224,6 +9339,18 @@ class _AnswerEffects:
                 effect()
             except Exception:
                 logger.exception("recording a hook answer's bookkeeping failed; answering anyway")
+
+
+def _defer_unless_abandoned(effects: _AnswerEffects, record: Callable[[], None]) -> None:
+    """Queue an admit's ``record`` like :meth:`_AnswerEffects.defer`, without
+    its raise when the watchdog already answered. An admit has landed its
+    grant, so the late body must end as the late completion it is: raised
+    out, it would count as a late abort, which says nothing landed. Its
+    queue is never applied either way, so nothing is recorded."""
+    try:
+        effects.defer(record)
+    except WatchdogAbandoned:
+        return
 
 
 def _run_or_degrade(
@@ -10158,6 +10285,47 @@ def _recorded_content_missing_from_disk(
     if _is_recent_self_commit_lag(coordinator, artifact_id, caller_agent_id, now_unix=now_unix):
         return None
     return artifact.version
+
+
+def _landing_claim(
+    coordinator: CoordinatorHTTPServer, name: RequestName, committer: UUID
+) -> LandingClaim | None:
+    """What a compare-and-swap commit of ``name`` passes so that a win marks
+    the file until the committed bytes replace it (#670): the committer and
+    the file as it is now, before the commit, at the path #278's disk check
+    reads. Taken by the route whose client writes the bytes after its win.
+
+    ``None`` for a key, which names no workspace file, and for a file that
+    cannot be looked at: with nothing to compare a later look against, no
+    look could ever show the bytes landed, so the win is not marked rather
+    than refusing other writers for the whole bound after they land."""
+    if name.kind != "file":
+        return None
+    try:
+        probe = probe_file(Path(coordinator.coordinator_root) / name.requested)
+    except OSError:
+        logger.debug("commit-landing probe of %r failed; the win is not marked", name.requested)
+        return None
+    return LandingClaim(committer, probe)
+
+
+def _landing_claims(
+    coordinator: CoordinatorHTTPServer, names: Mapping[UUID, RequestName], committer: UUID
+) -> dict[UUID, LandingClaim]:
+    """:func:`_landing_claim` for each member of a multi-member commit, keyed
+    by its artifact id; a member with no claim is left out, and not marked."""
+    claims = {aid: _landing_claim(coordinator, name, committer) for aid, name in names.items()}
+    return {aid: claim for aid, claim in claims.items() if claim is not None}
+
+
+def _editor_probe(coordinator: CoordinatorHTTPServer, path: str) -> FileProbe | ProbeFailed:
+    """A guarded pre-edit's look at its file (#670), at the path #278's disk
+    check reads. A look that fails cannot show that a commit landed, so it is
+    :class:`ProbeFailed`, which keeps a mark in force."""
+    try:
+        return probe_file(Path(coordinator.coordinator_root) / path)
+    except OSError:
+        return ProbeFailed()
 
 
 # ----------------------------------------------------------------------
