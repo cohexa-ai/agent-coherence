@@ -101,6 +101,16 @@ Alpha — APIs may change before `v1.0`.
   version 2. A default-suite test checks the guard's lists against the tests
   the job collects, so a renamed test, a lost marker or an edited skip reason
   fails before it reaches the job.
+- **An internal provisioning script for a Postgres coordinator binding that
+  does not ship yet.**
+  `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
+  returns one SQL script: the tables, the arbitration and grant-transition
+  functions, an index that admits one writer per artifact, and the grants
+  that let `role` call the functions. Nothing in the library applies the
+  script or calls the functions, it is not a supported backend, and its
+  schema may change without a migration. The module docstring states how to
+  apply it and who may call the functions; the Real Postgres job runs its
+  tests.
 
 ### Changed
 

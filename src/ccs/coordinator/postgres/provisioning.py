@@ -15,12 +15,12 @@ Postgres runs a multi-statement batch as one implicit transaction, so a
 failure anywhere leaves nothing behind and no function is visible before its
 privileges are set. A connection with autocommit off must commit afterwards.
 Never split the script, and never pass parameters: the driver would read the
-``%`` in the functions' error messages as placeholders. The script has no
-``BEGIN`` or ``COMMIT`` of its own, unlike a script written to be run by
-hand: an embedded ``COMMIT`` would end a caller's open transaction partway
-through, and after a failed statement an embedded ``BEGIN`` would leave an
-autocommit connection inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so
-even a split apply lets no other role reach a function before its ``REVOKE``.
+``%`` in the functions' error messages as placeholders. Unlike a hand-run
+script, it does not wrap itself in ``BEGIN`` and ``COMMIT``: an embedded
+``COMMIT`` would end a caller's open transaction partway through, and after a
+failed statement an embedded ``BEGIN`` would leave an autocommit connection
+inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so even
+a split apply lets no other role reach a function before its ``REVOKE``.
 
 Preconditions: the schema does not exist, the role exists, the provisioning
 user holds CREATE on the database, and no default privileges or event
@@ -72,6 +72,13 @@ artifacts row's ``commit_token`` and the agent_states row's ``agent``. The key
 has no anchor row, so both functions raise on it and cannot change these
 rows. A different id means the store was wiped or provisioned again; the same
 id proves nothing more, since a copy of the database carries it too.
+
+What this does not do. Nothing in the library applies the script or calls the
+functions yet, it is not a supported backend, and the schema may change
+without a migration until a binding ships on it. ``tenant_id`` partitions the
+keys but does not isolate tenants: any role with EXECUTE acts in any tenant.
+The one-writer rule binds roles that hold only EXECUTE; the schema's owner, or
+a superuser, can drop the index or write around the functions.
 """
 
 from __future__ import annotations
