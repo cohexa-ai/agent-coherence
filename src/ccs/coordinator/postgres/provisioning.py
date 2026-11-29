@@ -12,9 +12,12 @@ the session reads ``session_cut`` and ``session_owner``, the sweep's
 checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
 and ``get_caller_principal``, ``record_heartbeat``,
-``record_last_reclamation`` and ``forget_agent``, and
+``record_last_reclamation`` and ``forget_agent``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
-``pop_pending_notices`` and ``evict_stale_notices``), and their privileges.
+``pop_pending_notices`` and ``evict_stale_notices``, and
+``record_detection_tick``, ``record_detection_uncoverable``,
+``record_foreign_write`` and ``clear_detection_edges``), and their
+privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -46,9 +49,9 @@ Roles and trust. The provisioning user owns the schema and the functions run
 as that owner, so a dedicated owner that cannot log in, is not a superuser and
 does not bypass row-level security is recommended. ``role`` gets EXECUTE on
 the functions, SELECT on the artifact, agent-state, commit-token, checkpoint,
-transfer-record, heartbeat and notice tables and USAGE on the schema, nothing
-more: no write privilege on any table, so every change goes through a
-function, and no CREATE in the schema, which would let
+transfer-record, heartbeat, notice and foreign-write detection tables and
+USAGE on the schema, nothing more: no write privilege on any table, so every
+change goes through a function, and no CREATE in the schema, which would let
 it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
 only authorization for a change. Sessions are keyed by the SHA-256 of their
 token, computed by the binding, so no token reaches the store and a key that
@@ -188,10 +191,21 @@ first, at one time highest artifact id first in binary order, deleting only
 as many of the first as the caller asked for. Eviction deletes the tenant's
 notices older than a cutoff the caller computes from its own clock.
 
+Detection. ``foreign_write_counters`` keeps each artifact's count of each
+outcome and its edge, the disk hash and outcome last counted, which
+suppresses a repeat until ``clear_detection_edges`` clears it; a record
+returns whether it counted, and a clear leaves the counts. Each outcome
+names its counter through a CASE over the fixed outcome words, never through
+a caller's text. ``foreign_write_observations`` keeps one interval per
+detector run and ``foreign_write_uncoverable`` one note per run that had
+nothing to watch, both in the caller's clock. No detection table refers to
+an artifact, so a removal leaves them, and the edge is one per artifact,
+shared by every coordinator on the tenant.
+
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, liveness and agent
-records, notices) over the shared names in
+records, notices, foreign-write detection) over the shared names in
 ``_vocab``, and
 joined here in a fixed order; :func:`_signatures` lists every function once,
 in the order REVOKE and GRANT name them.
@@ -217,6 +231,7 @@ from ccs.coordinator.postgres._ddl_commits import (
     render_core_tables,
     render_transient_functions,
 )
+from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
@@ -229,6 +244,7 @@ from ccs.coordinator.postgres._vocab import (
     _CAPTURE_ARG_TYPES,
     _CHECKPOINT_STATUS_ARG_TYPES,
     _CLAIM_ARG_TYPES,
+    _CLEAR_EDGES_ARG_TYPES,
     _CLEAR_TRANSIENT_ARG_TYPES,
     _COMMIT_ALL_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
@@ -242,7 +258,10 @@ from ccs.coordinator.postgres._vocab import (
     _POP_NOTICE_ARG_TYPES,
     _POP_NOTICES_ARG_TYPES,
     _RECLAMATION_ARG_TYPES,
+    _RECORD_FOREIGN_WRITE_ARG_TYPES,
     _RECORD_NOTICE_ARG_TYPES,
+    _RECORD_TICK_ARG_TYPES,
+    _RECORD_UNCOVERABLE_ARG_TYPES,
     _REFCOUNT_ARG_TYPES,
     _REGISTER_ARG_TYPES,
     _REMOVE_ARG_TYPES,
@@ -323,6 +342,9 @@ _READABLE_TABLES = (
     "transfer_records",
     "heartbeats",
     "pending_notices",
+    "foreign_write_counters",
+    "foreign_write_observations",
+    "foreign_write_uncoverable",
 )
 
 _VERSION_DDL = """\
@@ -407,6 +429,10 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.pop_preemption_notice({_POP_NOTICE_ARG_TYPES})",
         f"{sch}.pop_pending_notices({_POP_NOTICES_ARG_TYPES})",
         f"{sch}.evict_stale_notices({_EVICT_ARG_TYPES})",
+        f"{sch}.record_detection_tick({_RECORD_TICK_ARG_TYPES})",
+        f"{sch}.record_detection_uncoverable({_RECORD_UNCOVERABLE_ARG_TYPES})",
+        f"{sch}.record_foreign_write({_RECORD_FOREIGN_WRITE_ARG_TYPES})",
+        f"{sch}.clear_detection_edges({_CLEAR_EDGES_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -423,6 +449,7 @@ def _render_tables(sch: str) -> str:
         render_principal_tables(sch),
         render_agent_tables(sch),
         render_notice_tables(sch),
+        render_detection_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -441,6 +468,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_principal_functions(sch),
         render_agent_functions(sch),
         render_notice_functions(sch),
+        render_detection_functions(sch),
         _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)

@@ -15,12 +15,12 @@ process. Reads are single tenant-scoped statements.
 Incomplete. ``complete`` is ``False``. Every member of the base contract is
 hosted: artifact registration and removal, the session, checkpoint and
 transfer-record members, caller principals, heartbeats, reclamation records,
-forgetting an agent, and the reads they depend on. Of the SQLite-extended
-surface only the members :data:`HOSTED_MEMBERS` lists are defined, the
-preemption notices among them, and none of
-the foreign-write detection surface, so the class satisfies neither of those
-protocols yet. Nothing in the library selects this registry yet, and it is not
-a supported backend.
+forgetting an agent, and the reads they depend on. So is every member of the
+foreign-write detection surface, so the class satisfies that protocol. Of the
+SQLite-extended surface only the members :data:`HOSTED_MEMBERS` lists are
+defined, the preemption notices among them, so the class does not satisfy
+that protocol yet. Nothing in the library selects this registry yet, and it
+is not a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
@@ -28,8 +28,8 @@ guard and the core reads (``_connection``), the commits and transitions
 (``_arbitration``), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
-(``_agents``), and preemption notices (``_notices``). It keeps the hosted
-list.
+(``_agents``), preemption notices (``_notices``), and foreign-write
+detection (``_detection``). It keeps the hosted list.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -184,6 +184,21 @@ SQLite registry raises ``sqlite3.IntegrityError`` from its foreign key.
 Residual: notice times come from each host's clock, so with clocks apart the
 replacement rule and eviction compare times from different clocks.
 
+Detection. Each registry mints its own detector run id when it is built,
+with no I/O, and ``close_detection_run`` replaces it without writing, so
+each coordinator on a tenant records its own runs and a tick after a close
+opens a new one. Foreign-write counts and the edge that suppresses a repeat,
+the content and outcome last counted, are kept per artifact, as the SQLite
+registry keeps them; no detection table refers to an artifact, so a removal
+leaves its records. Tick and note times are the caller's, the host's wall
+clock, stored as sent. Detection by more than one observer is not claimed:
+every coordinator on a tenant shares one edge per artifact, so a host whose
+tree is clean can clear the edge of content another host still sees, which
+that host then counts again; and ``detection_runs`` lists the runs of every
+coordinator on the tenant, so a coordinator whose own detector never ran
+reads another's runs as coverage, and an empty answer means no coordinator
+there ran one.
+
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
 enumeration names a session this registry captured by its token and any other
@@ -214,6 +229,7 @@ from ccs.coordinator.postgres._agents import _AgentMixin
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
+from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
 from ccs.coordinator.postgres._notices import _NoticeMixin
 from ccs.coordinator.postgres._principals import _PrincipalMixin
@@ -250,6 +266,7 @@ class PostgresArtifactRegistry(
     _PrincipalMixin,
     _AgentMixin,
     _NoticeMixin,
+    _DetectionMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
@@ -280,6 +297,9 @@ class PostgresArtifactRegistry(
         # Reap handle to token, for the sessions this registry captured, so
         # its enumeration names them by token as the shipped registries do.
         self._captured: dict[str, str] = {}
+        # This registry's detector run, minted here and written only by its
+        # first tick, so a coordinator whose detector never ticks leaves no run.
+        self._detection_run_id = _new_run_id()
         with self._lock:
             self._conn = self._connect()
 
@@ -300,19 +320,25 @@ HOSTED_MEMBERS = frozenset(
         "adjust_checkpoint_pin_refcount",
         "all_session_meta",
         "artifact_ids",
+        "artifacts_with_detection_edge",
         "basis_rows",
         "bind_caller_principal",
         "capture_version_vector",
         "claim_checkpoint_registration",
         "clear_agent_transient",
+        "clear_detection_edges",
         "close",
+        "close_detection_run",
         "commit_all",
         "commit_cas",
         "commit_cas_if_basis",
         "coordinator_epoch",
         "create_checkpoint",
+        "detection_runs",
+        "detection_uncoverable",
         "evict_stale_notices",
         "evict_transfer_records",
+        "foreign_write_totals",
         "forget_agent",
         "get_agent_state",
         "get_agent_transient",
@@ -342,6 +368,9 @@ HOSTED_MEMBERS = frozenset(
         "peek_preemption_notice",
         "pop_pending_notices",
         "pop_preemption_notice",
+        "record_detection_tick",
+        "record_detection_uncoverable",
+        "record_foreign_write",
         "record_heartbeat",
         "record_last_reclamation",
         "record_preemption_notice",

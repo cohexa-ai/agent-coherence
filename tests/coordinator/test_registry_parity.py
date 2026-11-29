@@ -2,10 +2,10 @@
 # The Coherence Protocol for AI Agents
 
 """The shipped registry tests for sessions, checkpoints, transfer records,
-artifact registration, caller principals and forgetting an agent, run
-unchanged against the SQLite registry and the Postgres binding, with this
-module's own tests of heartbeats, reclamation records, holders and
-preemption notices.
+artifact registration, caller principals, forgetting an agent and
+foreign-write detection, run unchanged against the SQLite registry and the
+Postgres binding, with this module's own tests of heartbeats, reclamation
+records, holders and preemption notices.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -103,6 +103,25 @@ Left out of the same module for good:
   ``test_a_route_refusal_carries_exactly_the_two_route_reasons``,
   ``test_the_principal_store_is_a_coordinator_registry_member`` and
   ``test_no_interface_module_owns_a_table``: they take no registry.
+
+From ``test_foreign_write_instrumentation.py``, every test that takes the
+``registry`` fixture is collected. Left out:
+
+- ``test_two_runs_against_one_store_produce_two_rows``,
+  ``test_counts_and_runs_survive_close_and_reopen`` and
+  ``test_reopening_does_not_recount_an_unchanged_divergence``: they reopen a
+  SQLite file; the binding's own tests tick a run from each of two handles on
+  one store.
+- ``test_a_writer_open_creates_every_table``,
+  ``test_a_read_only_open_creates_neither_table``,
+  ``test_read_only_handle_tolerates_a_pre_instrumentation_store``,
+  ``test_a_writer_handle_raises_on_a_missing_detection_table`` and
+  ``test_detection_writes_touch_no_artifact_row``: they create, drop or read
+  the tables of a SQLite file, or open it read-only; the binding's tables are
+  the provisioning script's.
+- ``test_outcome_vocabulary_is_exactly_three`` and
+  ``test_both_backends_expose_the_same_detection_surface``: they take no
+  registry.
 """
 
 from __future__ import annotations
@@ -214,6 +233,21 @@ _COLLECTED = {
         "test_an_effect_gate_forgets_its_committer_when_it_drops_its_session",
         "test_a_dropped_sessions_committer_holding_a_write_grant_is_kept",
         "test_a_fault_in_the_committer_forget_fails_the_sweep",
+    ),
+    "tests.test_foreign_write_instrumentation": (
+        "test_an_unknown_outcome_is_refused",
+        "test_first_observation_of_a_content_counts",
+        "test_repeating_the_same_disk_hash_never_recounts",
+        "test_a_second_distinct_content_counts_again",
+        "test_the_edge_gate_is_per_artifact_not_global",
+        "test_a_new_content_under_a_different_outcome_still_counts",
+        "test_three_outcome_buckets_are_counted_independently",
+        "test_zero_detections_is_an_empty_mapping_not_an_error",
+        "test_a_fresh_store_has_no_observation_row",
+        "test_a_tick_opens_this_run_and_later_ticks_extend_it",
+        "test_distinct_counts_are_not_transposed_between_outcomes",
+        "test_a_second_note_on_the_same_run_id_overwrites_rather_than_raising",
+        "test_notes_from_separate_runs_come_back_in_observation_order",
     ),
 }
 

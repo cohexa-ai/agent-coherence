@@ -253,6 +253,52 @@ CREATE TABLE ccs_spike.pending_notices (
     FOREIGN KEY (tenant_id, artifact_id) REFERENCES ccs_spike.artifacts ON DELETE CASCADE,
     CHECK (tenant_id <> '__ccs_store__')
 );
+
+-- The detector's count of each outcome per artifact, and the artifact's
+-- edge: the disk hash and outcome it last counted there, which suppress a
+-- repeat until the edge is cleared. One row per artifact, so every
+-- coordinator on a tenant shares one edge per artifact. No foreign key: an
+-- artifact id the tenant does not hold is counted too, and a removal leaves
+-- the row.
+CREATE TABLE ccs_spike.foreign_write_counters (
+    tenant_id            text NOT NULL,
+    artifact_id          text NOT NULL,
+    foreign_count        bigint NOT NULL DEFAULT 0,
+    mediated_count       bigint NOT NULL DEFAULT 0,
+    lag_suppressed_count bigint NOT NULL DEFAULT 0,
+    last_counted_hash    text NOT NULL,
+    last_counted_outcome text NOT NULL DEFAULT '',
+    PRIMARY KEY (tenant_id, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- One row per detector run: the interval it observed, in the caller's clock
+-- (the host's wall clock), never the server's, how many ticks it saw and the
+-- most artifacts one of them covered. Each registry mints its own run id, so
+-- each coordinator writes its own runs, and a read lists every
+-- coordinator's runs on the tenant.
+CREATE TABLE ccs_spike.foreign_write_observations (
+    tenant_id       text NOT NULL,
+    run_id          text NOT NULL,
+    first_tick_unix double precision NOT NULL,
+    last_tick_unix  double precision NOT NULL,
+    tick_count      bigint NOT NULL DEFAULT 0,
+    covered_count   bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, run_id),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- One row per detector run that found nothing it could ever watch: why, and
+-- when, in the caller's clock. The calling role may read the three detection
+-- tables: they hold no secret, and every read names its tenant.
+CREATE TABLE ccs_spike.foreign_write_uncoverable (
+    tenant_id        text NOT NULL,
+    run_id           text NOT NULL,
+    reason           text NOT NULL,
+    observed_at_unix double precision NOT NULL,
+    PRIMARY KEY (tenant_id, run_id),
+    CHECK (tenant_id <> '__ccs_store__')
+);
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
 -- three legs and is called as one SELECT. It runs inside the calling
 -- statement's transaction; on an autocommit connection the whole decision is
@@ -1740,6 +1786,145 @@ BEGIN
 END;
 $ccs$;
 
+-- Record one tick of the detector's run p_run_id at p_now, the caller's
+-- clock: the first tick opens the run's interval, and a later one extends it
+-- to p_now and counts one more. The run keeps the most artifacts any of its
+-- ticks covered. A missing argument is refused before anything is written.
+CREATE FUNCTION ccs_spike.record_detection_tick(
+    p_tenant_id text,
+    p_run_id text,
+    p_now double precision,
+    p_covered_count bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_run_id IS NULL OR p_now IS NULL OR p_covered_count IS NULL THEN
+        RAISE EXCEPTION 'ccs: no run, time or covered count for a detection tick'
+            USING ERRCODE = 'CC002';
+    END IF;
+    INSERT INTO foreign_write_observations AS o
+            (tenant_id, run_id, first_tick_unix, last_tick_unix, tick_count, covered_count)
+        VALUES (p_tenant_id, p_run_id, p_now, p_now, 1, p_covered_count)
+        ON CONFLICT (tenant_id, run_id) DO UPDATE SET
+            last_tick_unix = excluded.last_tick_unix,
+            tick_count = o.tick_count + 1,
+            covered_count = greatest(o.covered_count, excluded.covered_count);
+END;
+$ccs$;
+
+-- Note that the detector's run p_run_id found nothing it could ever watch,
+-- for p_reason, at p_observed_at in the caller's clock. A second note on the
+-- same run replaces the first. A missing argument is refused before anything
+-- is written.
+CREATE FUNCTION ccs_spike.record_detection_uncoverable(
+    p_tenant_id text,
+    p_run_id text,
+    p_reason text,
+    p_observed_at double precision
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_run_id IS NULL OR p_reason IS NULL OR p_observed_at IS NULL THEN
+        RAISE EXCEPTION 'ccs: no run, reason or time for an uncoverable note'
+            USING ERRCODE = 'CC002';
+    END IF;
+    INSERT INTO foreign_write_uncoverable AS u (tenant_id, run_id, reason, observed_at_unix)
+        VALUES (p_tenant_id, p_run_id, p_reason, p_observed_at)
+        ON CONFLICT (tenant_id, run_id) DO UPDATE
+            SET reason = excluded.reason, observed_at_unix = excluded.observed_at_unix;
+END;
+$ccs$;
+
+-- Count one newly observed disk content of an artifact under p_outcome, and
+-- return whether it was counted. The artifact's edge, the hash and outcome
+-- last counted there, suppresses a repeat of the same pair: the repeat
+-- changes nothing and returns false, so content that stays on disk is
+-- counted once however many ticks see it. A record of the same pair from
+-- another coordinator waits on the row and then finds it suppressed. Each
+-- counter column takes 1 or 0 from a CASE over the fixed outcome words, so no
+-- caller's text names a column, and an outcome outside them counts in none;
+-- the binding refuses one before it calls. A missing argument is refused
+-- before anything is written.
+CREATE FUNCTION ccs_spike.record_foreign_write(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_outcome text,
+    p_disk_hash text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_artifact_id IS NULL OR p_outcome IS NULL OR p_disk_hash IS NULL THEN
+        RAISE EXCEPTION 'ccs: no artifact, outcome or disk hash for a foreign-write record'
+            USING ERRCODE = 'CC002';
+    END IF;
+    INSERT INTO foreign_write_counters AS c (
+            tenant_id,
+            artifact_id,
+            foreign_count,
+            mediated_count,
+            lag_suppressed_count,
+            last_counted_hash,
+            last_counted_outcome
+        )
+        VALUES (
+            p_tenant_id,
+            p_artifact_id,
+            CASE p_outcome WHEN 'foreign' THEN 1 ELSE 0 END,
+            CASE p_outcome WHEN 'mediated' THEN 1 ELSE 0 END,
+            CASE p_outcome WHEN 'lag_suppressed' THEN 1 ELSE 0 END,
+            p_disk_hash,
+            p_outcome
+        )
+        ON CONFLICT (tenant_id, artifact_id) DO UPDATE SET
+            foreign_count = c.foreign_count + excluded.foreign_count,
+            mediated_count = c.mediated_count + excluded.mediated_count,
+            lag_suppressed_count = c.lag_suppressed_count + excluded.lag_suppressed_count,
+            last_counted_hash = excluded.last_counted_hash,
+            last_counted_outcome = excluded.last_counted_outcome
+            WHERE c.last_counted_hash <> excluded.last_counted_hash
+               OR c.last_counted_outcome <> excluded.last_counted_outcome;
+    RETURN FOUND;
+END;
+$ccs$;
+
+-- Clear the edge of each named artifact, so its next observed content counts
+-- again; its counts stay as they are. An artifact with no row is skipped. A
+-- missing list is refused before anything is written.
+CREATE FUNCTION ccs_spike.clear_detection_edges(
+    p_tenant_id text,
+    p_artifact_ids text[]
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_artifact_ids IS NULL THEN
+        RAISE EXCEPTION 'ccs: no artifacts to clear the detection edges of'
+            USING ERRCODE = 'CC002';
+    END IF;
+    UPDATE foreign_write_counters c SET last_counted_hash = '', last_counted_outcome = ''
+        WHERE c.tenant_id = p_tenant_id AND c.artifact_id = ANY (p_artifact_ids);
+END;
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -1787,6 +1972,10 @@ REVOKE ALL ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, text
 REVOKE ALL ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.evict_stale_notices(text, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.record_detection_tick(text, text, double precision, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.record_detection_uncoverable(text, text, text, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.record_foreign_write(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.clear_detection_edges(text, text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -1835,6 +2024,10 @@ GRANT EXECUTE ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, t
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.evict_stale_notices(text, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.record_detection_tick(text, text, double precision, bigint) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.record_detection_uncoverable(text, text, text, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.record_foreign_write(text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.clear_detection_edges(text, text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
-GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices TO CURRENT_USER;
+GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

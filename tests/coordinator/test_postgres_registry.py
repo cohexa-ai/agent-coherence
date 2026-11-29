@@ -302,6 +302,20 @@ def test_version_reads_refuse_before_the_lock_or_the_store(member: str) -> None:
     assert tracker.events == []
 
 
+def test_an_unknown_foreign_write_outcome_is_refused_before_the_lock_or_the_store() -> None:
+    """An outcome outside the shipped three-word vocabulary raises
+    ``ValueError``, as on the shipped registries, before the registry lock
+    is taken or a statement is sent, so it never reaches the store's
+    function."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise something else
+    with pytest.raises(ValueError, match="probably_foreign"):
+        reg.record_foreign_write(uuid4(), "probably_foreign", "a" * 64)
+    assert tracker.events == []
+
+
 def test_retention_meta_declares_no_retention() -> None:
     assert _unbound().retention_meta() == (False, None)
 
@@ -2137,7 +2151,8 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     rows = []
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
-        "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices",
+        "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters",
+        "foreign_write_observations", "foreign_write_uncoverable",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2173,8 +2188,22 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
         cur.execute(
             f"INSERT INTO {_SCHEMA}.caller_principals VALUES (%s, %s, 'p-other', 'n-other')", (_OTHER_TENANT, agent.hex)
         )
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.foreign_write_counters VALUES (%s, %s, 1, 0, 0, %s, 'foreign')",
+            (_OTHER_TENANT, x.hex, _HASH_A),
+        )
+        cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_observations VALUES (%s, 'run', 1.5, 2.5, 2, 4)", (_OTHER_TENANT,))
+        cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_uncoverable VALUES (%s, 'run', 'other', 1.5)", (_OTHER_TENANT,))
         before = _tenant_rows(cur, _OTHER_TENANT)
     reg = store.registry()
+    # This handle's run id is the other tenant's: its runs and notes are still
+    # its tenant's own.
+    reg._detection_run_id = "run"  # noqa: SLF001
+    reg.record_detection_tick(3.5)
+    reg.record_detection_uncoverable("mine", 3.5)
+    assert reg.record_foreign_write(x, "foreign", _HASH_A) is True
+    reg.clear_detection_edges([x])
+    reg.close_detection_run()
     reg.set_agent_state(x, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
     reg.set_agent_transient(x, agent, TransientState.MWB, entered_tick=1)
     reg.set_artifact_and_content(x, _artifact(x, 2), "body", fence_agent_id=agent)
@@ -3593,6 +3622,149 @@ def test_a_null_notice_argument_is_refused_before_any_write(store, arm: str) -> 
         before = _tenant_rows(cur, _TENANT)
     sent = pg_registry._Call(
         pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, agent.hex))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- foreign-write detection --------------------------------------------------------
+
+_HASH_A, _HASH_B = "a" * 64, "b" * 64
+
+
+@pytest.mark.real_substrate
+def test_two_handles_on_one_tenant_keep_a_run_each_and_closing_one_writes_nothing(store) -> None:
+    """Each handle mints its own run id, so two coordinators ticking on one
+    tenant leave two runs, each listed through either handle, and a run keeps
+    the most artifacts any of its ticks covered. Closing a run writes
+    nothing; the handle's next tick opens a third run."""
+    first, second = store.registry(), store.registry()
+    first.record_detection_tick(100.0, covered_count=3)
+    first.record_detection_tick(105.0, covered_count=2)
+    second.record_detection_tick(200.0)
+
+    runs = first.detection_runs()
+    assert second.detection_runs() == runs
+    assert [(run.first_tick_unix, run.last_tick_unix, run.tick_count, run.covered_count) for run in runs] == [
+        (100.0, 105.0, 2, 3),
+        (200.0, 200.0, 1, 0),
+    ]
+    assert runs[0].run_id != runs[1].run_id
+
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    first.close_detection_run()
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+    first.record_detection_tick(300.0)
+    after = first.detection_runs()
+    assert after[:2] == runs and len(after) == 3
+    assert after[2].run_id not in {run.run_id for run in runs}
+    assert (after[2].first_tick_unix, after[2].tick_count) == (300.0, 1)
+
+
+@pytest.mark.real_substrate
+def test_a_handle_for_another_tenant_sees_none_of_this_tenants_detection_records(store) -> None:
+    """A handle for another tenant reads no run, note, count or edge of this
+    tenant's. The same artifact and content count again there, and clearing
+    its edge there leaves this tenant's edge and records as they were."""
+    mine, theirs, artifact = store.registry(), store.registry(_OTHER_TENANT), uuid4()
+    mine.record_detection_tick(100.0)
+    mine.record_detection_uncoverable("no_work_tree", 101.0)
+    assert mine.record_foreign_write(artifact, "foreign", _HASH_A) is True
+
+    assert theirs.detection_runs() == []
+    assert theirs.detection_uncoverable() == []
+    assert theirs.foreign_write_totals() == {}
+    assert theirs.artifacts_with_detection_edge() == set()
+
+    assert theirs.record_foreign_write(artifact, "foreign", _HASH_A) is True
+    theirs.clear_detection_edges([artifact])
+    assert mine.foreign_write_totals() == {artifact: {"foreign": 1}}
+    assert mine.artifacts_with_detection_edge() == {artifact}
+    assert [run.first_tick_unix for run in mine.detection_runs()] == [100.0]
+    assert [note.reason for note in mine.detection_uncoverable()] == ["no_work_tree"]
+
+
+@pytest.mark.real_substrate
+def test_clearing_edges_rearms_only_the_named_artifacts_and_never_changes_a_count(store) -> None:
+    """Clearing no artifact writes nothing. Clearing one drops its edge alone
+    and leaves every count, so the same content counts again there and is
+    still suppressed on the artifact left armed."""
+    reg, cleared, kept = store.registry(), uuid4(), uuid4()
+    reg.record_foreign_write(cleared, "foreign", _HASH_A)
+    reg.record_foreign_write(kept, "mediated", _HASH_B)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+
+    reg.clear_detection_edges([])
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+    reg.clear_detection_edges([cleared])
+    assert reg.artifacts_with_detection_edge() == {kept}
+    assert reg.foreign_write_totals() == {cleared: {"foreign": 1}, kept: {"mediated": 1}}
+    assert reg.record_foreign_write(cleared, "foreign", _HASH_A) is True
+    assert reg.record_foreign_write(kept, "mediated", _HASH_B) is False
+    assert reg.foreign_write_totals() == {cleared: {"foreign": 2}, kept: {"mediated": 1}}
+
+
+@pytest.mark.real_substrate
+def test_foreign_write_records_survive_the_removal_of_their_artifact(store) -> None:
+    """Removing an artifact leaves its count and its edge, so its unchanged
+    content is still suppressed, and leaves the detector's runs."""
+    reg, artifact = store.registry(), uuid4()
+    reg.register_artifact(_named(artifact, "detected.md"), "")
+    reg.record_foreign_write(artifact, "foreign", _HASH_A)
+    reg.record_detection_tick(100.0)
+
+    reg.remove_artifact(artifact)
+
+    assert not reg.has_artifact(artifact)
+    assert reg.foreign_write_totals() == {artifact: {"foreign": 1}}
+    assert reg.artifacts_with_detection_edge() == {artifact}
+    assert reg.record_foreign_write(artifact, "foreign", _HASH_A) is False
+    assert [run.tick_count for run in reg.detection_runs()] == [1]
+
+
+# Each detection function's NULL arms: the call, and its arguments after the
+# tenant given the artifact counted and the handle's run id. Sent straight to
+# the function on the binding's own connection, each must be refused as a
+# missing comparand before any write, not left to a column's NOT NULL, which
+# refuses with an untyped binding error.
+_RECORD_FOREIGN_WRITE = "record_foreign_write(%s, %s, %s, %s)"
+_RECORD_TICK = "record_detection_tick(%s, %s, %s, %s)"
+_RECORD_UNCOVERABLE = "record_detection_uncoverable(%s, %s, %s, %s)"
+_DETECTION_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "foreign-write-artifact": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (None, "foreign", _HASH_B)),
+    "foreign-write-outcome": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (artifact, None, _HASH_B)),
+    "foreign-write-hash": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (artifact, "foreign", None)),
+    "tick-run": (_RECORD_TICK, lambda artifact, run: (None, 9.5, 1)),
+    "tick-time": (_RECORD_TICK, lambda artifact, run: (run, None, 1)),
+    "tick-covered": (_RECORD_TICK, lambda artifact, run: (run, 9.5, None)),
+    "uncoverable-run": (_RECORD_UNCOVERABLE, lambda artifact, run: (None, "r", 9.5)),
+    "uncoverable-reason": (_RECORD_UNCOVERABLE, lambda artifact, run: (run, None, 9.5)),
+    "uncoverable-time": (_RECORD_UNCOVERABLE, lambda artifact, run: (run, "r", None)),
+    "clear-artifacts": ("clear_detection_edges(%s, %s)", lambda artifact, run: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_DETECTION_NULL_ARMS))
+def test_a_null_detection_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _DETECTION_NULL_ARMS[arm]
+    reg, artifact = store.registry(), uuid4()
+    reg.record_foreign_write(artifact, "foreign", _HASH_A)
+    reg.record_detection_tick(5.5)
+    reg.record_detection_uncoverable("r0", 5.5)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    run = reg._detection_run_id  # noqa: SLF001 - the arm writes on this handle's own run
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, run))
     )
     with pytest.raises(ValueError, match="missing comparand"):
         reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection

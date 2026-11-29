@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from ccs.coordinator.registry_protocol import HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
+from ccs.coordinator.registry_protocol import FOREIGN_WRITE_OUTCOMES, HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
@@ -108,6 +108,12 @@ OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 
+# The counter column each foreign-write outcome is kept in, named from the
+# shipped vocabulary. The record function's CASE and the binding's totals read
+# both name the columns through this one map, so neither can pair an outcome
+# with another outcome's column.
+FOREIGN_WRITE_COLUMNS = {outcome: f"{outcome}_count" for outcome in FOREIGN_WRITE_OUTCOMES}
+
 # The reserved key of the store-incarnation sentinel rows. No anchor row is
 # ever written for it, so no function can reach these rows.
 SENTINEL_TENANT_ID = "__ccs_store__"
@@ -147,6 +153,10 @@ _FORGET_ARG_TYPES = "text, text"
 _RECORD_NOTICE_ARG_TYPES = "text, text, text, text, double precision"
 _POP_NOTICE_ARG_TYPES = "text, text, text"
 _POP_NOTICES_ARG_TYPES = "text, text, bigint"
+_RECORD_TICK_ARG_TYPES = "text, text, double precision, bigint"
+_RECORD_UNCOVERABLE_ARG_TYPES = "text, text, text, double precision"
+_RECORD_FOREIGN_WRITE_ARG_TYPES = "text, text, text, text"
+_CLEAR_EDGES_ARG_TYPES = "text, text[]"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 

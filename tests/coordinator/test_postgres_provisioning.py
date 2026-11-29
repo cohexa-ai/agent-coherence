@@ -119,13 +119,22 @@ _FROZEN_COLUMNS = {
     "caller_principals": {"tenant_id", "identity", "principal", "mint_nonce"},
     "heartbeats": {"tenant_id", "agent", "last_tick"},
     "pending_notices": {"tenant_id", "agent", "artifact_id", "preempter", "preempted_at"},
+    "foreign_write_counters": {
+        "tenant_id", "artifact_id", "foreign_count", "mediated_count", "lag_suppressed_count", "last_counted_hash",
+        "last_counted_outcome",
+    },
+    "foreign_write_observations": {
+        "tenant_id", "run_id", "first_tick_unix", "last_tick_unix", "tick_count", "covered_count",
+    },
+    "foreign_write_uncoverable": {"tenant_id", "run_id", "reason", "observed_at_unix"},
 }
 # What the role may read: every table but the anchor, the removed names, the
 # retired ids and the caller principals, written out here rather than taken
 # from src.
 _READABLE = (
-    "agent_states", "artifacts", "commit_tokens", "heartbeats", "pending_notices", "transfer_records",
-    "workspace_checkpoint_members", "workspace_checkpoints",
+    "agent_states", "artifacts", "commit_tokens", "foreign_write_counters", "foreign_write_observations",
+    "foreign_write_uncoverable", "heartbeats", "pending_notices", "transfer_records", "workspace_checkpoint_members",
+    "workspace_checkpoints",
 )
 _PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007"}
 _TENANT_A = "tenant_a"
@@ -154,6 +163,9 @@ _SENTINEL_REFUSED_ROWS = {
     "caller_principals": "(tenant_id, identity, principal, mint_nonce) SELECT %s, %s, 'p', 'n'",
     "heartbeats": "(tenant_id, agent, last_tick) SELECT %s, %s, 0",
     "pending_notices": "(tenant_id, agent, artifact_id, preempter, preempted_at) SELECT %s, 'v', %s, 'p', 1",
+    "foreign_write_counters": "(tenant_id, artifact_id, last_counted_hash) SELECT %s, %s, 'h'",
+    "foreign_write_observations": "(tenant_id, run_id, first_tick_unix, last_tick_unix) SELECT %s, %s, 1, 1",
+    "foreign_write_uncoverable": "(tenant_id, run_id, reason, observed_at_unix) SELECT %s, %s, 'r', 1",
 }
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
@@ -251,6 +263,10 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.pop_preemption_notice(text, text, text)",
         f"{schema}.pop_pending_notices(text, text, bigint)",
         f"{schema}.evict_stale_notices(text, double precision)",
+        f"{schema}.record_detection_tick(text, text, double precision, bigint)",
+        f"{schema}.record_detection_uncoverable(text, text, text, double precision)",
+        f"{schema}.record_foreign_write(text, text, text, text)",
+        f"{schema}.clear_detection_edges(text, text[])",
         f"{schema}.schema_version()",
     )
 
@@ -294,6 +310,10 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "pop_preemption_notice",
         "pop_pending_notices",
         "evict_stale_notices",
+        "record_detection_tick",
+        "record_detection_uncoverable",
+        "record_foreign_write",
+        "clear_detection_edges",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -396,7 +416,8 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
         f"{_IT_SCHEMA}.{table}"
         for table in (
             "artifacts", "agent_states", "commit_tokens", "workspace_checkpoints", "workspace_checkpoint_members",
-            "transfer_records", "heartbeats", "pending_notices",
+            "transfer_records", "heartbeats", "pending_notices", "foreign_write_counters",
+            "foreign_write_observations", "foreign_write_uncoverable",
         )
     )
     assert table_grants == [f'GRANT SELECT ON {readable} TO "{_IT_APP}"']
@@ -516,6 +537,10 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "pop_preemption_notice",
         "pop_pending_notices",
         "evict_stale_notices",
+        "record_detection_tick",
+        "record_detection_uncoverable",
+        "record_foreign_write",
+        "clear_detection_edges",
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -656,6 +681,9 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("caller_principals", "identity"),
         ("heartbeats", "agent"),
         ("pending_notices", "agent, artifact_id"),
+        ("foreign_write_counters", "artifact_id"),
+        ("foreign_write_observations", "run_id"),
+        ("foreign_write_uncoverable", "run_id"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -733,6 +761,9 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, 'n', 'p-b', 'n-b')", (_TENANT_B,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_heartbeat(%s, 'n', 5)", (_TENANT_B,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_preemption_notice(%s, 'n', 'a1', 'h', 1)", (_TENANT_B,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_foreign_write(%s, 'a1', 'foreign', 'h')", (_TENANT_B,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_tick(%s, 'run', 1, 2)", (_TENANT_B,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_uncoverable(%s, 'run', 'r', 1)", (_TENANT_B,))
         before = _tenant_snapshot(cur, _TENANT_B)
 
         # Another tenant's writer on the same artifact id is not a holder here.
@@ -764,6 +795,14 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         assert cur.fetchall() == []
         cur.execute(f"SELECT {_IT_SCHEMA}.evict_stale_notices(%s, 10)", (_TENANT_A,))
         assert cur.fetchone() == (0,)
+        # And its detection records: the other tenant's edge on the same
+        # artifact and content suppresses nothing here, and the same run id
+        # here is another run.
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_foreign_write(%s, 'a1', 'foreign', 'h')", (_TENANT_A,))
+        assert cur.fetchone() == (True,)
+        cur.execute(f"SELECT {_IT_SCHEMA}.clear_detection_edges(%s, ARRAY['a1'])", (_TENANT_A,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_tick(%s, 'run', 3, 1)", (_TENANT_A,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_uncoverable(%s, 'run', 'mine', 3)", (_TENANT_A,))
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
 
@@ -779,10 +818,11 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (name, "p_tenant_id", "text")
         for name in (
             "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
-            "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas",
-            "commit_cas_if_basis", "create_checkpoint", "evict_stale_notices", "evict_transfer_records",
+            "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all",
+            "commit_cas", "commit_cas_if_basis", "create_checkpoint", "evict_stale_notices", "evict_transfer_records",
             "forget_agent", "get_caller_principal", "pop_pending_notices", "pop_preemption_notice",
-            "record_heartbeat", "record_last_reclamation", "record_preemption_notice", "register_artifact",
+            "record_detection_tick", "record_detection_uncoverable", "record_foreign_write", "record_heartbeat",
+            "record_last_reclamation", "record_preemption_notice", "register_artifact",
             "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
             "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
             "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
@@ -844,9 +884,10 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
         "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
-        "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-        "create_checkpoint", "evict_stale_notices", "evict_transfer_records", "forget_agent", "get_caller_principal",
-        "pop_pending_notices", "pop_preemption_notice", "record_heartbeat", "record_last_reclamation",
+        "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all", "commit_cas",
+        "commit_cas_if_basis", "create_checkpoint", "evict_stale_notices", "evict_transfer_records", "forget_agent",
+        "get_caller_principal", "pop_pending_notices", "pop_preemption_notice", "record_detection_tick",
+        "record_detection_uncoverable", "record_foreign_write", "record_heartbeat", "record_last_reclamation",
         "record_preemption_notice", "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
         "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
         "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
@@ -1001,6 +1042,22 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchall() == [("w", 5.0)]
     cur.execute(f"SELECT {schema}.evict_stale_notices('t', 10)")
     assert cur.fetchone() == (0,)
+    # Detection records are written by their functions and read from their
+    # tables.
+    cur.execute(f"SELECT {schema}.record_foreign_write('t', 'a1', 'mediated', 'h')")
+    assert cur.fetchone() == (True,)
+    cur.execute(f"SELECT {schema}.clear_detection_edges('t', ARRAY['a1'])")
+    cur.execute(
+        f"SELECT artifact_id, mediated_count, last_counted_hash FROM {schema}.foreign_write_counters "
+        "WHERE tenant_id = 't'"
+    )
+    assert cur.fetchall() == [("a1", 1, "")]
+    cur.execute(f"SELECT {schema}.record_detection_tick('t', 'run', 4, 2)")
+    cur.execute(f"SELECT run_id, tick_count, covered_count FROM {schema}.foreign_write_observations")
+    assert cur.fetchall() == [("run", 1, 2)]
+    cur.execute(f"SELECT {schema}.record_detection_uncoverable('t', 'run', 'r', 4)")
+    cur.execute(f"SELECT run_id, reason FROM {schema}.foreign_write_uncoverable")
+    assert cur.fetchall() == [("run", "r")]
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -1027,6 +1084,10 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"INSERT INTO {schema}.pending_notices VALUES ('t', 'v', 'a1', 'w', 1)",
         f"UPDATE {schema}.pending_notices SET preempter = 'forged'",
         f"DELETE FROM {schema}.pending_notices",
+        f"INSERT INTO {schema}.foreign_write_counters (tenant_id, artifact_id, last_counted_hash) VALUES ('t', 'x', 'h')",
+        f"UPDATE {schema}.foreign_write_counters SET foreign_count = 9",
+        f"DELETE FROM {schema}.foreign_write_observations",
+        f"UPDATE {schema}.foreign_write_uncoverable SET reason = 'forged'",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -1069,6 +1130,10 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT * FROM {schema}.pop_preemption_notice('t', 'x', 'a1')",
         f"SELECT * FROM {schema}.pop_pending_notices('t', 'x', NULL)",
         f"SELECT {schema}.evict_stale_notices('t', 1)",
+        f"SELECT {schema}.record_foreign_write('t', 'a1', 'foreign', 'x')",
+        f"SELECT {schema}.clear_detection_edges('t', ARRAY['a1'])",
+        f"SELECT {schema}.record_detection_tick('t', 'x', 1, 0)",
+        f"SELECT {schema}.record_detection_uncoverable('t', 'x', 'r', 1)",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1250,7 +1315,8 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
     for table in (
         "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids",
-        "caller_principals", "heartbeats", "pending_notices",
+        "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters", "foreign_write_observations",
+        "foreign_write_uncoverable",
     ):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
@@ -1362,6 +1428,15 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     assert cur.fetchall() == []
     cur.execute(f"SELECT {_IT_SCHEMA}.evict_stale_notices(%s, 1e18)", (tenant,))
     assert cur.fetchone() == (0,)
+    # No detection record can be kept there, and clearing finds no edge.
+    for call in (
+        f"SELECT {_IT_SCHEMA}.record_foreign_write(%s, %s, 'foreign', 'h')",
+        f"SELECT {_IT_SCHEMA}.record_detection_tick(%s, %s, 1, 0)",
+        f"SELECT {_IT_SCHEMA}.record_detection_uncoverable(%s, %s, 'r', 1)",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            cur.execute(call, (tenant, artifact))
+    cur.execute(f"SELECT {_IT_SCHEMA}.clear_detection_edges(%s, ARRAY[%s])", (tenant, artifact))
     assert _tenant_snapshot(cur, tenant) == before
 
 
