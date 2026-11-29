@@ -3501,10 +3501,10 @@ def _lay_store(shape: str, workspace: Path) -> None:
 @pytest.mark.parametrize(
     ("shape", "outcome", "found"),
     [
-        ("v10", "current", 10),
+        ("v10", "current", 11),
         ("absent", "fresh", None),
         ("v7", "will_migrate", 7),
-        ("v11", "newer", 11),
+        ("v12", "newer", 12),
         ("node_stamp", "foreign", None),
         ("text", "unusable", None),
         ("orphan_wal", "cannot_tell", None),
@@ -3535,7 +3535,7 @@ def test_check_store_json_prints_one_object_and_exits_with_the_outcomes_code(
         "store_check", outcome, "python",
     )
     assert rc == body["exit_code"] == _CHECK_STORE_EXIT_CODES[outcome]
-    assert body["registry_schema_version"] == 10
+    assert body["registry_schema_version"] == 11
     assert body["store_registry_schema_version"] == found
     assert body["db_path"] == str(git_workspace.resolve() / ".coherence" / "state.db")
     assert body["message"]
