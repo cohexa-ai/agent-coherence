@@ -871,18 +871,25 @@ class TestOptimisticCommits:
 
         assert _confirmed(findings) == ["stale-read"]
 
-    def test_an_optimistic_row_without_a_to_state_is_not_a_commit(self, tmp_path: Path) -> None:
-        """A partner-shaped row that names no end state shows no committed
-        version, so it is neither checked nor folded."""
+    @pytest.mark.parametrize("to_state", [None, "UNKNOWN"], ids=["missing", "unknown"])
+    def test_an_optimistic_row_without_a_known_to_state_is_not_a_commit(
+        self, tmp_path: Path, to_state: str | None
+    ) -> None:
+        """A partner-shaped row whose end state is missing or not a MESI
+        state shows no committed version, so it is neither checked nor
+        folded, and a later read of the earlier version stays clean."""
         entries = [
             _state_log_line(
                 tick=1, sequence_number=1, from_state="SHARED", to_state="SHARED",
                 trigger="commit_cas", version=5,
             ),
-            {**_state_log_line(tick=2, sequence_number=2, trigger="commit_cas", version=3), "to_state": None},
+            {**_state_log_line(tick=2, sequence_number=2, trigger="commit_cas", version=7), "to_state": to_state},
         ]
-        loaded = _make_session(tmp_path, streams=["state_log"], state_entries=entries)
+        audit = [_audit_line(tick=3, sequence_number=1, version=5)]
+        loaded = _make_session(
+            tmp_path, streams=["state_log", "content_audit_log"], state_entries=entries, audit_entries=audit
+        )
 
-        findings, _ = run_predicates(loaded, invariants=["monotonic-version"])
+        findings, _ = run_predicates(loaded, invariants=["monotonic-version", "stale-read"])
 
         assert findings == []

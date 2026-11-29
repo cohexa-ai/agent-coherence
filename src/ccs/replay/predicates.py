@@ -328,6 +328,7 @@ class MonotonicVersionPredicate(Predicate):
 #: committer's row ends ``SHARED``; each peer's row ends ``INVALID``.
 _OPTIMISTIC_COMMIT_TRIGGERS = frozenset({"commit_cas", "commit_all"})
 _OWNER_STATE_NAMES = frozenset({MESIState.MODIFIED.name, MESIState.EXCLUSIVE.name})
+_HELD_STATE_NAMES = frozenset(state.name for state in MESIState if state is not MESIState.INVALID)
 
 
 def _is_writer_commit(entry: dict[str, Any]) -> bool:
@@ -346,11 +347,10 @@ def _is_plain_writer_commit(entry: dict[str, Any]) -> bool:
 
 def _is_optimistic_commit(entry: dict[str, Any]) -> bool:
     """An optimistic win's committer row: ``commit_cas`` or ``commit_all``,
-    ending in a known state other than ``INVALID``."""
-    return entry.get("trigger") in _OPTIMISTIC_COMMIT_TRIGGERS and entry.get("to_state") not in (
-        None,
-        MESIState.INVALID.name,
-    )
+    ending in a known state other than ``INVALID``. A row with no end state
+    or an unknown one shows no committed version, as the state map ignores
+    it too."""
+    return entry.get("trigger") in _OPTIMISTIC_COMMIT_TRIGGERS and entry.get("to_state") in _HELD_STATE_NAMES
 
 
 def _make_monotonic_version_finding(
