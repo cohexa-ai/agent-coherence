@@ -16,6 +16,7 @@ from ccs.coordinator.postgres._vocab import (
     DUPLICATE_MEMBER_SQLSTATE,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
+    REGISTRATION_REFUSED_SQLSTATE,
     SENTINEL_TENANT_ID,
     _validate_schema,
 )
@@ -162,6 +163,10 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
         return ValueError(f"missing comparand for artifact {call.about}")
     if state == DUPLICATE_MEMBER_SQLSTATE:
         return ValueError(f"an artifact is named twice among {call.about}")
+    if state == REGISTRATION_REFUSED_SQLSTATE:
+        return ValueError(
+            f"artifact {call.about} cannot be registered: its id or its name is live, or its id was removed"
+        )
     if state == DUPLICATE_CHECKPOINT_SQLSTATE:
         return ValueError(
             f"create_checkpoint: duplicate checkpoint_id {call.about!r} or duplicate member path in the manifest"

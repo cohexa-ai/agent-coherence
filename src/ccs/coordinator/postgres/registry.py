@@ -13,17 +13,18 @@ processes or hosts are arbitrated by the store, not by a lock in any one
 process. Reads are single tenant-scoped statements.
 
 Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
-paths need, the session, checkpoint and transfer-record members, and the reads
-they depend on are hosted (:data:`HOSTED_MEMBERS`), and every other member of
-the base contract raises ``NotImplementedError`` naming itself. Nothing in the
-library selects this registry yet, and it is not a supported backend.
+paths need, artifact registration and removal, the session, checkpoint and
+transfer-record members, and the reads they depend on are hosted
+(:data:`HOSTED_MEMBERS`), and every other member of the base contract raises
+``NotImplementedError`` naming itself. Nothing in the library selects this
+registry yet, and it is not a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the commits and transitions
-(``_arbitration``), an artifact's body reads (``_lifecycle``), sessions,
-checkpoints and transfer records. It keeps the hosted list and defines the
-base members no family hosts yet.
+(``_arbitration``), registration, removal and an artifact's body reads
+(``_lifecycle``), sessions, checkpoints and transfer records. It keeps the
+hosted list and defines the base members no family hosts yet.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -72,6 +73,31 @@ lost:
   caller is told its write landed. A status write conditioned on the record
   read is not offered yet.
 
+Registration. Registering, resolving and removing an artifact each take a
+lock on its name in the store, so two coordinators resolving one new name get
+one id, and a registration waits out a removal of its name in flight. Two
+rules go beyond the SQLite and in-memory registries, which keep neither:
+
+- A name's owner generation starts at 0 and, once the name is removed,
+  continues one above the last generation it reached, whatever id registers
+  it next, so a generation pair read before a removal never equals one read
+  after it. The shipped registries restart a re-registered name at 0.
+- A removed id is never registered again: ``register_artifact`` raises
+  ``ValueError`` for it, as for an id or a name a live artifact has, so a
+  session pin or a recorded basis naming the id keeps naming a vanished
+  artifact.
+
+A removal deletes the artifact's anchor first, so it waits out every writer
+already holding the artifact, every later writer finds the artifact missing,
+and a basis commit naming it answers ``BasisMoved`` with the artifact
+vanished. Its agent rows, commit tokens and transfer record go with it;
+session pins and checkpoint members that name it stay. Names are matched
+exactly as given, as on a SQLite registry with no fold index: the fold
+arguments of ``resolve_or_register`` and ``lookup_artifact_id_by_name`` are
+accepted and unused, and no name kind is stored. Across hosts, an id one
+coordinator resolved can be removed by another before the caller's next
+call, which then raises ``KeyError``.
+
 Errors. The store's answer, never its message, decides what a failed call
 raises. A connection lost after a call was sent raises
 :class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state
@@ -80,10 +106,11 @@ reconnects. A server that answered with an error on a live connection rolled
 the statement back, so the outcome is known: a serialization failure, a
 deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
 landed), as does a connection that could not be opened or was lost during
-the bind check; a missing artifact raises ``KeyError``; a missing comparand or
-an artifact named twice in a batch raises ``ValueError``; any other
-error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
-raised error carries the driver's message or chains the driver's exception.
+the bind check; a missing artifact raises ``KeyError``; a missing comparand,
+an artifact named twice in a batch, or a refused registration raises
+``ValueError``; any other error raises :class:`PostgresBindingError` naming
+only its SQLSTATE. No raised error carries the driver's message or chains the
+driver's exception.
 
 Transfers. ``transfer_grants`` decides every path with the decision the
 shipped registries share, from one read of the paths, and sends the result to
@@ -190,6 +217,7 @@ HOSTED_MEMBERS = frozenset(
         "abort_guard",
         "adjust_checkpoint_pin_refcount",
         "all_session_meta",
+        "artifact_ids",
         "basis_rows",
         "capture_version_vector",
         "claim_checkpoint_registration",
@@ -220,9 +248,14 @@ HOSTED_MEMBERS = frozenset(
         "get_transient_tick",
         "get_version_record",
         "granted_at_tick",
+        "has_artifact",
         "last_observed_version_for",
         "list_checkpoints",
+        "lookup_artifact_id_by_name",
+        "register_artifact",
         "release_session",
+        "remove_artifact",
+        "resolve_or_register",
         "retention_meta",
         "session_count",
         "set_agent_state",

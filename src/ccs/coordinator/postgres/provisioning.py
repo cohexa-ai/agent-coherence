@@ -9,7 +9,8 @@ script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 ``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
 the session reads ``session_cut`` and ``session_owner``, the sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
-checkpoint writes and the transfer-record functions), and their privileges.
+checkpoint writes, the transfer-record functions, and ``register_artifact``,
+``remove_artifact`` and ``resolve_or_register``), and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -51,10 +52,11 @@ session's pins and owner come back only from ``session_cut`` and
 ``session_owner``, which take its key. The sweep's enumeration lists each
 session by its reap handle, the SHA-256 of its key, which releases the session
 but reads nothing, so the role can list, count and release sessions but read
-only one it can already name. The SELECT the role does hold is table-wide,
-across tenants. The tenant, agent and state a caller passes are
-taken as given, never checked against the caller, so grant EXECUTE only to the
-coordinator's own role.
+only one it can already name. The removed-name and retired-id tables are not
+readable either: only the registration functions read them. The SELECT the
+role does hold is table-wide, across tenants. The tenant, agent and state a
+caller passes are taken as given, never checked against the caller, so grant
+EXECUTE only to the coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
 that suits an owner-only test database, since a caller that owns the schema
 can bypass the functions altogether.
@@ -115,16 +117,28 @@ private SQLSTATE that Postgres never raises itself:
 :data:`NULL_COMPARAND_SQLSTATE` for a missing expected version,
 :data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch,
 :data:`DUPLICATE_CHECKPOINT_SQLSTATE` for a checkpoint id or member path
-written twice, and :data:`OUTSIDE_REQUEST_SQLSTATE` for a transfer that would
-write a path its request does not name. A caller matches the code, never the message. ``schema_version()`` returns
-:data:`SCHEMA_VERSION`, so a binding can refuse a store rendered by another
-version of this module.
+written twice, :data:`OUTSIDE_REQUEST_SQLSTATE` for a transfer that would
+write a path its request does not name, and
+:data:`REGISTRATION_REFUSED_SQLSTATE` for a registration whose id or name a
+live artifact has, or whose id was removed. A caller matches the code, never
+the message. ``schema_version()`` returns :data:`SCHEMA_VERSION`, so a
+binding can refuse a store rendered by another version of this module.
+
+Registration. Register, resolve and remove each take a lock on the
+artifact's name for the rest of their call, after at most one contended
+anchor: removal deletes the anchor first, registration inserts it first, and
+resolution takes the name's lock before it inserts an anchor no other call
+can hold, so the anchors and the name locks never wait on each other in a
+cycle. A name's owner generation starts at 0 and, once the name is removed,
+continues one above the last generation it reached, whatever id registers
+it next; a removed id is never registered again. Both records sit in tables
+the role cannot read, and nothing in the script prunes them.
 
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
-transfers) over the shared names in ``_vocab``, and joined here in a fixed
-order; :func:`_signatures` lists every function once, in the order REVOKE and
-GRANT name them.
+transfers, the artifact lifecycle) over the shared names in ``_vocab``, and
+joined here in a fixed order; :func:`_signatures` lists every function once,
+in the order REVOKE and GRANT name them.
 
 What this does not do. Nothing in the library applies the script. The
 internal binding in :mod:`ccs.coordinator.postgres.registry` calls the
@@ -146,6 +160,7 @@ from ccs.coordinator.postgres._ddl_commits import (
     render_core_tables,
     render_transient_functions,
 )
+from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
 from ccs.coordinator.postgres._vocab import (
@@ -162,6 +177,9 @@ from ccs.coordinator.postgres._vocab import (
     _MEMBER_RESTORE_ARG_TYPES,
     _PERSIST_ARG_TYPES,
     _REFCOUNT_ARG_TYPES,
+    _REGISTER_ARG_TYPES,
+    _REMOVE_ARG_TYPES,
+    _RESOLVE_ARG_TYPES,
     _SCHEMA_VERSION_SIG,
     _SESSION_LIST_ARG_TYPES,
     _SESSION_READ_ARG_TYPES,
@@ -187,6 +205,7 @@ from ccs.coordinator.postgres._vocab import (
     OUTCOME_VERSION_MISMATCH,
     OUTCOME_WIN,
     OUTSIDE_REQUEST_SQLSTATE,
+    REGISTRATION_REFUSED_SQLSTATE,
     SCHEMA_VERSION,
     SCHEMA_VERSION_FUNCTION,
     SENTINEL_TENANT_ID,
@@ -217,6 +236,7 @@ __all__ = [
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
     "OUTSIDE_REQUEST_SQLSTATE",
+    "REGISTRATION_REFUSED_SQLSTATE",
     "SCHEMA_VERSION",
     "SCHEMA_VERSION_FUNCTION",
     "SENTINEL_TENANT_ID",
@@ -304,6 +324,9 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.evict_transfer_records({_EVICT_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
         f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
+        f"{sch}.register_artifact({_REGISTER_ARG_TYPES})",
+        f"{sch}.remove_artifact({_REMOVE_ARG_TYPES})",
+        f"{sch}.resolve_or_register({_RESOLVE_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -316,6 +339,7 @@ def _render_tables(sch: str) -> str:
         render_commit_tables(sch),
         render_checkpoint_tables(sch),
         render_transfer_tables(sch),
+        render_lifecycle_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -330,6 +354,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_transient_functions(sch),
         render_checkpoint_functions(sch),
         render_transfer_functions(sch),
+        render_lifecycle_functions(sch),
         _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)

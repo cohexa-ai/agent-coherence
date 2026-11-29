@@ -114,14 +114,16 @@ _FROZEN_COLUMNS = {
         "tenant_id", "artifact_id", "giver", "holder", "successor", "version_at_transfer", "hold_shape", "cause",
         "superseded_successor", "status", "counterparty", "created_at", "updated_at",
     },
+    "removed_names": {"tenant_id", "name", "last_owner_generation"},
+    "retired_artifact_ids": {"tenant_id", "artifact_id"},
 }
-# What the role may read: every table but the anchor, written out here rather
-# than taken from src.
+# What the role may read: every table but the anchor, the removed names and the
+# retired ids, written out here rather than taken from src.
 _READABLE = (
     "agent_states", "artifacts", "commit_tokens", "transfer_records", "workspace_checkpoint_members",
     "workspace_checkpoints",
 )
-_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
@@ -143,6 +145,8 @@ _SENTINEL_REFUSED_ROWS = {
         "(tenant_id, artifact_id, giver, holder, successor, version_at_transfer, hold_shape, cause, status, "
         "created_at, updated_at) SELECT %s, %s, 'g', 'h', 's', 0, 'SHARED', 'handoff', 'pending', 1, 1"
     ),
+    "removed_names": "(tenant_id, name, last_owner_generation) SELECT %s, %s, 0",
+    "retired_artifact_ids": "(tenant_id, artifact_id) SELECT %s, %s",
 }
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
@@ -228,6 +232,9 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.evict_transfer_records(text, double precision)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
         f"{schema}.clear_agent_transient(text, text, text)",
+        f"{schema}.register_artifact(text, text, text, bigint, text, bigint)",
+        f"{schema}.remove_artifact(text, text)",
+        f"{schema}.resolve_or_register(text, text, text, text)",
         f"{schema}.schema_version()",
     )
 
@@ -259,6 +266,9 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "evict_transfer_records",
         "set_agent_transient",
         "clear_agent_transient",
+        "register_artifact",
+        "remove_artifact",
+        "resolve_or_register",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -416,6 +426,7 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.DUPLICATE_MEMBER_SQLSTATE,
         provisioning.DUPLICATE_CHECKPOINT_SQLSTATE,
         provisioning.OUTSIDE_REQUEST_SQLSTATE,
+        provisioning.REGISTRATION_REFUSED_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
@@ -467,6 +478,9 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "evict_transfer_records",
         "set_agent_transient",
         "clear_agent_transient",
+        "register_artifact",
+        "remove_artifact",
+        "resolve_or_register",
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -602,6 +616,8 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("session_pins", "session_key, artifact_id"),
         ("session_meta", "session_key"),
         ("commit_tokens", "artifact_id, commit_token"),
+        ("removed_names", "name"),
+        ("retired_artifact_ids", "artifact_id"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -702,7 +718,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         for name in (
             "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
             "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
-            "evict_transfer_records", "release_session", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
+            "evict_transfer_records", "register_artifact", "release_session", "remove_artifact",
+            "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
             "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
             "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
             "transfer_grants", "transfer_paths",
@@ -764,7 +781,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     assert [row[0] for row in rows] == [
         "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
         "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
-        "evict_transfer_records", "release_session", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
+        "evict_transfer_records", "register_artifact", "release_session", "remove_artifact", "resolve_or_register",
+        "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
         "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
         "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
         "transfer_grants", "transfer_paths",
@@ -880,6 +898,14 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchone() == ("w", True)
     cur.execute(f"SELECT checkpoint_id, registered_by FROM {schema}.workspace_checkpoints WHERE tenant_id = 't'")
     assert cur.fetchall() == [("c1", "w")]
+    # An artifact is registered, resolved and removed by its functions; the
+    # removed names and the retired ids stay unreadable.
+    cur.execute(f"SELECT {schema}.register_artifact('t', 'a2', 'a2.md', 1, 'h', NULL)")
+    cur.execute(f"SELECT {schema}.resolve_or_register('t', 'a3', 'a2.md', 'h')")
+    assert cur.fetchone() == ("a2",)
+    cur.execute(f"SELECT {schema}.remove_artifact('t', 'a2')")
+    cur.execute(f"SELECT artifact_id FROM {schema}.artifacts WHERE tenant_id = 't'")
+    assert cur.fetchall() == [("a1",)]
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -892,6 +918,10 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT * FROM {schema}.anchor",
         f"SELECT session_key FROM {schema}.session_pins",
         f"SELECT session_key FROM {schema}.session_meta",
+        f"INSERT INTO {schema}.removed_names VALUES ('t', 'a1', 9)",
+        f"DELETE FROM {schema}.retired_artifact_ids",
+        f"SELECT * FROM {schema}.removed_names",
+        f"SELECT * FROM {schema}.retired_artifact_ids",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -922,6 +952,9 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.set_transfer_status('t', 'a1', 'declined', NULL, 1)",
         f"SELECT {schema}.evict_transfer_records('t', 1)",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
+        f"SELECT {schema}.register_artifact('t', 'x', 'x', 1, 'h', NULL)",
+        f"SELECT {schema}.remove_artifact('t', 'a1')",
+        f"SELECT {schema}.resolve_or_register('t', 'x', 'x', 'h')",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1101,7 +1134,7 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     assert str(uuid.UUID(token)) == token
     cur.execute(f"SELECT tenant_id, artifact_id, agent, state, read_generation FROM {_IT_SCHEMA}.agent_states")
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
-    for table in ("anchor", "session_pins", "session_meta", "commit_tokens"):
+    for table in ("anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids"):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
     return token
@@ -1171,6 +1204,16 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     for table, columns_and_values in _SENTINEL_REFUSED_ROWS.items():
         with pytest.raises(psycopg.errors.CheckViolation):
             cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} {columns_and_values}", (tenant, artifact))
+    # Registration cannot reach it either: its anchor is refused there, and a
+    # resolve finds no live row under the sentinel's name; a remove finds no
+    # anchor and returns quietly.
+    for call in (
+        f"SELECT {_IT_SCHEMA}.register_artifact(%s, %s, 'x', 1, 'h', NULL)",
+        f"SELECT {_IT_SCHEMA}.resolve_or_register(%s, 'minted', %s, 'h')",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            cur.execute(call, (tenant, artifact))
+    cur.execute(f"SELECT {_IT_SCHEMA}.remove_artifact(%s, %s)", (tenant, artifact))
     assert _tenant_snapshot(cur, tenant) == before
 
 

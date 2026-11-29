@@ -1,20 +1,19 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The shipped registry tests for sessions, checkpoints and transfer records,
-run unchanged against the SQLite registry and the Postgres binding.
+"""The shipped registry tests for sessions, checkpoints, transfer records and
+artifact registration, run unchanged against the SQLite registry and the
+Postgres binding.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
 ``registry_factory`` builds for each backend: same assertions, two backends.
-The conformance kit's session scenarios take the factory itself. The Postgres
-arm carries the ``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN``
-names an owner DSN and the ``coherent-row`` extra (psycopg) is installed. It
-provisions its own ``ccs_parity_it`` schema for each test and drops it
-afterwards, so run it with ``-n 0`` against a server no other run is using.
-The binding does not host artifact registration yet, so the Postgres arm's
-registry registers an artifact by writing its rows through the owner
-connection.
+The conformance kit's session and basis scenarios take the factory itself.
+The Postgres arm carries the ``real_substrate`` mark and skips unless
+``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
+(psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
+each test and drops it afterwards, so run it with ``-n 0`` against a server no
+other run is using.
 
 The SQLite suite has no registry-level session tests outside the conformance
 kit; the binding's own session tests are in ``test_postgres_registry.py``.
@@ -32,8 +31,8 @@ Left out, with the reason each cannot run on the binding as written:
   ``test_a_record_survives_close_and_reopen``,
   ``test_a_read_only_handle_serves_the_record_and_refuses_the_mutators`` and
   ``test_a_migrated_table_enforces_the_cascade``: SQLite internals, reopen,
-  read-only handles or artifact removal; the binding's own tests cover the
-  unknown cause and the aging rule.
+  read-only handles or migrations; the binding's own tests cover the unknown
+  cause and the aging rule.
 - ``test_v3_to_v4_to_v5_walk_lands_v5_ddl_at_v5_stamp``,
   ``test_v4_to_v5_preserves_existing_data``,
   ``test_sigkill_mid_v4_to_v5_migration_leaves_bootable_pre_state`` and
@@ -99,6 +98,7 @@ _COLLECTED = {
         "test_eviction_removes_an_ended_record_once_older_than_the_age",
         "test_eviction_never_removes_a_live_record_whatever_its_age",
         "test_eviction_removes_a_pending_record_whose_version_moved",
+        "test_the_library_delete_verb_drops_the_record",
     ),
     "tests.coordinator.test_workspace_checkpoints": (
         "test_create_and_read_roundtrip",
@@ -150,31 +150,6 @@ class _SqliteArm:
         return self.tmp_path / "registry-parity.db"
 
 
-def _seeding_registry_class() -> type:
-    """The binding, with registration done by the owner connection: the
-    artifact row and its anchor, as the store's functions expect them."""
-    import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
-    from ccs.coordinator.postgres.registry import PostgresArtifactRegistry  # noqa: PLC0415
-
-    class _SeedingRegistry(PostgresArtifactRegistry):
-        def register_artifact(self, artifact: Any, content: str) -> None:
-            cfg = self._config
-            with psycopg.connect(cfg.dsn, autocommit=True) as conn, conn.transaction():
-                conn.execute(
-                    f"INSERT INTO {cfg.schema}.artifacts (tenant_id, artifact_id, name, version, content_hash, "
-                    "size_tokens, updated_at) VALUES (%s, %s, %s, %s, %s, %s, now())",
-                    (cfg.tenant, artifact.id.hex, artifact.name, artifact.version, artifact.content_hash,
-                     artifact.size_tokens),
-                )
-                conn.execute(
-                    f"INSERT INTO {cfg.schema}.anchor (tenant_id, artifact_id) VALUES (%s, %s)",
-                    (cfg.tenant, artifact.id.hex),
-                )
-
-    return _SeedingRegistry
-
-
 @dataclass
 class _PostgresArm:
     """Mints binding registries on a freshly provisioned schema."""
@@ -193,9 +168,9 @@ class _PostgresArm:
             conn.execute(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
 
     def __call__(self) -> Any:
-        from ccs.coordinator.postgres.registry import PostgresRegistryConfig  # noqa: PLC0415
+        from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
-        handle = _seeding_registry_class()(PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT))
+        handle = PostgresArtifactRegistry(PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT))
         self._handles.append(handle)
         return handle
 
@@ -243,3 +218,11 @@ def test_capture_never_mixes_a_batch(registry_factory: Any) -> None:
 
 def test_session_fail_closed_on_foreign_and_reaped(registry_factory: Any) -> None:
     kit.assert_session_fail_closed_on_foreign_and_reaped(registry_factory)
+
+
+def test_basis_rows_find_rows_by_registration_and_name(registry_factory: Any) -> None:
+    kit.assert_basis_rows_find_rows_by_registration_and_name(registry_factory)
+
+
+def test_moved_basis_reports_every_move_and_writes_nothing(registry_factory: Any) -> None:
+    kit.assert_moved_basis_reports_every_move_and_writes_nothing(registry_factory)
