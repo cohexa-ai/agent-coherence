@@ -15,8 +15,9 @@ emits structured findings for breaches of the four v1 invariants:
 - ``stale-read`` — content-audit reads of versions older than the
   latest committed version, with AMBIGUOUS carve-out for same-tick
   collisions (intra-tick ordering undetermined per §5.2).
-- ``lost-write`` — writer commits whose ``from_state`` is not in
-  ``{MODIFIED, EXCLUSIVE}``.
+- ``lost-write`` — plain writer commits whose ``from_state`` is not in
+  ``{MODIFIED, EXCLUSIVE}``. An optimistic win commits from ``SHARED`` or
+  ``INVALID`` by design, so the owner rule does not apply to it.
 
 SKIPPED dispatch (§5.3): each predicate declares its
 ``required_streams``; predicates whose requirements aren't satisfied by
@@ -32,13 +33,13 @@ Two folds shared across predicates keep the walk to a single pass:
   Single-writer scans it after every transition; lost-write reads the
   writer's pre-commit state from each surviving commit entry's
   ``from_state``.
-- ``per_artifact_latest_committed_version`` — updated only from
-  state_log entries with ``trigger="commit"`` AND
-  ``to_state ∈ {MODIFIED, EXCLUSIVE}``. Peer-invalidation transitions
-  also carry ``trigger="commit"`` (per ``coordinator/service.py:277``)
-  but resolve to ``to_state=INVALID``; counting them as commits would
-  flood every clean trace with N false-positive lost-writes per commit
-  (the LostWrite ADV-01 v1-blocker fix from document review).
+- ``per_artifact_latest_committed_version`` — updated only from writer
+  commits: a plain commit's writer row (``trigger="commit"``, ending
+  ``MODIFIED`` or ``EXCLUSIVE``) and an optimistic win's committer row
+  (``commit_cas`` or ``commit_all``, ending ``SHARED``). Each kind's
+  peer-invalidation rows carry the same trigger but end ``INVALID``;
+  counting them as commits would flood every clean trace with N
+  false-positive findings per commit.
 
 The stale-read predicate compares ``tick`` fields directly (not merge
 order) when deciding AMBIGUOUS vs CONFIRMED — the merge rule places
@@ -146,9 +147,8 @@ class _SharedState:
     # Per (agent_id, artifact_id) → current MESI state. Updated from every
     # state_log entry's to_state.
     state_by_agent_artifact: dict[tuple[str, str], MESIState] = field(default_factory=dict)
-    # Per artifact_id → latest version committed by trigger="commit" AND
-    # to_state ∈ {MODIFIED, EXCLUSIVE}. Other trigger="commit" entries
-    # (peer invalidations to INVALID) do NOT update this fold.
+    # Per artifact_id → latest version a writer commit produced (see
+    # _is_writer_commit). Peer invalidations to INVALID do NOT update it.
     latest_committed_version: dict[str, int] = field(default_factory=dict)
     # Per artifact_id → tick at which latest_committed_version was last set.
     # StaleReadPredicate needs this to decide AMBIGUOUS vs CONFIRMED.
@@ -289,13 +289,12 @@ def _make_single_writer_finding(
 class MonotonicVersionPredicate(Predicate):
     """Flag any commit whose version is not strictly greater than the prior.
 
-    Only inspects state_log entries with ``trigger="commit"`` AND
-    ``to_state ∈ {MODIFIED, EXCLUSIVE}`` — peer-invalidation
-    transitions ALSO carry ``trigger="commit"`` (per
-    ``coordinator/service.py:277``) but reach ``to_state=INVALID`` and
-    do not introduce a new version; treating them as commits would
-    spuriously fire the predicate when a peer is invalidated at the
-    same version.
+    Only inspects writer commits (:func:`_is_writer_commit`): a plain
+    commit's writer row and an optimistic win's committer row.
+    Peer-invalidation rows carry the same trigger but reach
+    ``to_state=INVALID`` and do not introduce a new version; treating them
+    as commits would spuriously fire the predicate when a peer is
+    invalidated at the same version.
 
     Delegates the comparison to
     :func:`ccs.core.invariants.check_monotonic_version`. Note that
@@ -333,18 +332,35 @@ class MonotonicVersionPredicate(Predicate):
         return ()
 
 
-def _is_writer_commit(entry: dict[str, Any]) -> bool:
-    """True iff this state_log entry is a writer self-transition commit.
+#: Triggers of an optimistic win. Every compare-and-swap kind (``write_cas``,
+#: ``write_cas_at``, ``commit_if_basis``, a snapshot session's commit) logs
+#: ``commit_cas``, and a multi-artifact publish logs ``commit_all``. The
+#: committer's row ends ``SHARED``; each peer's row ends ``INVALID``.
+_OPTIMISTIC_COMMIT_TRIGGERS = frozenset({"commit_cas", "commit_all"})
+_OWNER_STATE_NAMES = frozenset({MESIState.MODIFIED.name, MESIState.EXCLUSIVE.name})
 
-    Excludes peer-invalidation transitions that also carry
-    ``trigger="commit"`` per ``coordinator/service.py:277`` — those
-    resolve to ``to_state=INVALID`` and must not advance the
-    latest-version fold or trigger monotonic-version / lost-write.
-    """
-    if entry.get("trigger") != "commit":
-        return False
-    to_state = entry.get("to_state")
-    return to_state in {MESIState.MODIFIED.name, MESIState.EXCLUSIVE.name}
+
+def _is_writer_commit(entry: dict[str, Any]) -> bool:
+    """True iff this state_log entry records the commit that produced its
+    version: a plain commit's writer row or an optimistic win's committer
+    row. Peer rows of either kind end ``INVALID`` and do not count, or every
+    commit would look like a regression or a lost write per peer."""
+    return _is_plain_writer_commit(entry) or _is_optimistic_commit(entry)
+
+
+def _is_plain_writer_commit(entry: dict[str, Any]) -> bool:
+    """A plain ``write()`` commit's writer row: ``trigger="commit"``, ending
+    ``MODIFIED`` or ``EXCLUSIVE``."""
+    return entry.get("trigger") == "commit" and entry.get("to_state") in _OWNER_STATE_NAMES
+
+
+def _is_optimistic_commit(entry: dict[str, Any]) -> bool:
+    """An optimistic win's committer row: ``commit_cas`` or ``commit_all``,
+    ending in a known state other than ``INVALID``."""
+    return entry.get("trigger") in _OPTIMISTIC_COMMIT_TRIGGERS and entry.get("to_state") not in (
+        None,
+        MESIState.INVALID.name,
+    )
 
 
 def _make_monotonic_version_finding(
@@ -474,16 +490,17 @@ def _classify_stale_read(
 
 
 class LostWritePredicate(Predicate):
-    """Flag commit transitions from a non-owner state (M∪E required).
+    """Flag plain commit transitions from a non-owner state (M∪E required).
 
-    CRITICAL FILTER: only inspects state_log entries with
-    ``trigger="commit"`` AND ``to_state ∈ {MODIFIED, EXCLUSIVE}``. This
-    excludes peer-invalidation transitions which ALSO carry
-    ``trigger="commit"`` but reach ``to_state=INVALID`` (per
-    ``coordinator/service.py:277``). Without the filter the predicate
-    fires one false-positive finding per peer per commit on every
-    clean trace — the LostWrite ADV-01 v1-blocker fix from document
-    review.
+    CRITICAL FILTER: only inspects plain commits
+    (:func:`_is_plain_writer_commit`): ``trigger="commit"`` AND
+    ``to_state ∈ {MODIFIED, EXCLUSIVE}``. This excludes peer-invalidation
+    transitions which ALSO carry ``trigger="commit"`` but reach
+    ``to_state=INVALID``; without the filter the predicate fires one
+    false-positive finding per peer per commit on every clean trace. It
+    also excludes optimistic wins (``commit_cas``, ``commit_all``), whose
+    committer holds no owner grant by design: their version check, which
+    monotonic-version replays, is what keeps the write.
     """
 
     name = "lost-write"
@@ -497,10 +514,10 @@ class LostWritePredicate(Predicate):
     ) -> Iterable[Finding]:
         if stream_kind != _STATE_LOG:
             return ()
-        if not _is_writer_commit(entry):
+        if not _is_plain_writer_commit(entry):
             return ()
         from_state = entry.get("from_state")
-        if from_state in {MESIState.MODIFIED.name, MESIState.EXCLUSIVE.name}:
+        if from_state in _OWNER_STATE_NAMES:
             return ()
         return [_make_lost_write_finding(entry, from_state)]
 
