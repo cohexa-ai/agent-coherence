@@ -262,6 +262,13 @@ EXEMPT_MEMBERS = frozenset({
     "retention_meta",     # _retain_versions/_retention_policy: constructor-final
 })
 
+# The Postgres registry's members that answer without reaching its store, so
+# take no lock: each argues why at its entry, as above.
+POSTGRES_STORELESS_MEMBERS = frozenset({
+    "get_content_at_version",  # hash-only store: refused before any statement
+    "get_version_record",      # hash-only store: refused before any statement
+})
+
 # The full public surface, frozen (KTD4): discovery below compares against
 # these, so a NEW public member cannot appear without being enrolled — and
 # enrolling it runs it through the lock check.

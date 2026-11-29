@@ -214,6 +214,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_registry_refuses_a_pre_registered_header[postgres]"),
         (_PAR, "test_capture_never_mixes_a_batch[postgres]"),
         (_PAR, "test_session_fail_closed_on_foreign_and_reaped[postgres]"),
+        (_REG, "test_get_content_is_empty_for_a_registered_artifact_and_none_for_an_unknown_one"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

@@ -37,9 +37,20 @@ from ccs.coordinator.postgres import provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
-from ccs.core.exceptions import CasIndeterminate, CasRetryable, RegistryLockTimeout, WatchdogAbandoned
+from ccs.core.exceptions import (
+    CasIndeterminate,
+    CasRetryable,
+    RegistryLockTimeout,
+    RetentionNotDeclared,
+    WatchdogAbandoned,
+)
 from ccs.core.states import MESIState, TransientState
-from tests.test_registry_lock_coverage import _assert_member_holds_lock, _public_members
+from tests.test_registry_lock_coverage import (
+    POSTGRES_STORELESS_MEMBERS,
+    _assert_member_holds_lock,
+    _public_members,
+    _TrackingRLock,
+)
 
 _SCHEMA = "ccs_reg_it"
 _TENANT = "tenant_one"
@@ -272,6 +283,36 @@ def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
     assert isinstance(_unbound(), RegistryBase)
 
 
+def test_retain_versions_refused_at_bind(monkeypatch) -> None:
+    """The store keeps content hashes, not bodies, so a registry asked to
+    retain versions is refused before the driver is imported or a connection
+    is tried: here there is neither a driver nor a reachable server."""
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    with pytest.raises(RetentionNotDeclared) as raised:
+        PostgresArtifactRegistry(_config(), retain_versions=True)
+    assert raised.value.operation == "retain_versions"
+
+
+@pytest.mark.parametrize("member", ["get_content_at_version", "get_version_record"])
+def test_version_reads_refuse_before_the_lock_or_the_store(member: str) -> None:
+    """A store that keeps no bodies has no version to read: each version read
+    raises the typed retention error, never a not-hosted stub's, and takes
+    neither the registry lock nor the connection."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise something else
+    with pytest.raises(RetentionNotDeclared) as raised:
+        getattr(reg, member)(uuid4(), 1)
+    assert not isinstance(raised.value, NotImplementedError)
+    assert raised.value.operation == member
+    assert tracker.events == []
+
+
+def test_retention_meta_declares_no_retention() -> None:
+    assert _unbound().retention_meta() == (False, None)
+
+
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     reg = _unbound()
     reg._config = _config()  # noqa: SLF001 - the probe drives the bind check, not a store
@@ -374,7 +415,10 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
     assert _direct_writes(source)
 
 
-@pytest.mark.parametrize("member", sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"}))
+@pytest.mark.parametrize(
+    "member",
+    sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
+)
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
     reg = _unbound()
     reg._conn = _FailingConnection()  # noqa: SLF001 - the probe drives the body, not the store
@@ -559,6 +603,18 @@ def test_reads_stay_inside_the_tenant(store) -> None:
     assert reg.get_agent_state(artifact, agent) is None
     with pytest.raises(KeyError):
         reg.get_owner_generation(artifact)
+
+
+@pytest.mark.real_substrate
+def test_get_content_is_empty_for_a_registered_artifact_and_none_for_an_unknown_one(store) -> None:
+    """The store keeps content hashes, not bodies: a registered artifact's
+    body reads as empty bytes, as on SQLite, and an unknown id as None."""
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    assert reg.get_content(artifact) == b""
+    assert reg.get_content(uuid4()) is None
 
 
 @pytest.mark.real_substrate

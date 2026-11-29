@@ -21,8 +21,15 @@ library selects this registry yet, and it is not a supported backend.
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the commits and transitions
-(``_arbitration``), sessions, checkpoints and transfer records. It keeps the
-hosted list and defines the base members no family hosts yet.
+(``_arbitration``), an artifact's body reads (``_lifecycle``), sessions,
+checkpoints and transfer records. It keeps the hosted list and defines the
+base members no family hosts yet.
+
+Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
+does without retention: ``retention_meta()`` answers ``(False, None)``,
+``get_content`` answers empty bytes for a registered artifact and ``None``
+for an unknown one, and the two version reads raise
+:class:`~ccs.core.exceptions.RetentionNotDeclared`.
 
 The read-generation fence, stated exactly: An ABSENT read-generation is
 ADMITTED (version-CAS arbitrates it -- a plain OCC writer that never
@@ -90,9 +97,11 @@ enumeration names a session this registry captured by its token and any other
 by a :class:`SessionHandle`, which ``release_session`` accepts and every read
 ignores.
 
-Binding. The constructor refuses, before connecting, an unsafe schema name
-and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
-then refuses, at bind and on every reconnect, a session that is not at READ
+Binding. The constructor refuses ``retain_versions=True`` with
+:class:`~ccs.core.exceptions.RetentionNotDeclared` before it imports the
+driver, and refuses, before connecting, an unsafe schema name and a tenant
+that is empty, holds NUL, or is the store's reserved tenant. It then
+refuses, at bind and on every reconnect, a session that is not at READ
 COMMITTED, a schema whose ``schema_version()`` is not the one this module was
 written for, a session whose ``lock_timeout`` and ``statement_timeout`` are
 not the configured ones (a pooler that drops startup options), and, after the
@@ -111,6 +120,7 @@ from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
+from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
 from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
 from ccs.coordinator.postgres._sessions import _session_key as _session_key
@@ -124,6 +134,7 @@ from ccs.coordinator.postgres._wire import _require_int as _require_int
 from ccs.coordinator.postgres._wire import _session_options as _session_options
 from ccs.coordinator.postgres._wire import _tcp_bounds as _tcp_bounds
 from ccs.coordinator.registry_protocol import TransferDecision, TransferPathView, TransferRequest, decide_transfer_grant
+from ccs.core.exceptions import RetentionNotDeclared
 
 __all__ = [
     "HOSTED_MEMBERS",
@@ -134,14 +145,18 @@ __all__ = [
 ]
 
 
-class PostgresArtifactRegistry(_ArbitrationMixin, _SessionMixin, _CheckpointMixin, _TransferMixin):
+class PostgresArtifactRegistry(_ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
     call raises."""
 
     complete = False
 
-    def __init__(self, config: PostgresRegistryConfig) -> None:
+    def __init__(self, config: PostgresRegistryConfig, *, retain_versions: bool = False) -> None:
+        # The keyword the SQLite registry takes, refused before anything else:
+        # this store keeps no bodies, so it has no versions to retain.
+        if retain_versions:
+            raise RetentionNotDeclared("retain_versions")
         try:
             import psycopg  # noqa: PLC0415 - deferred so the module imports without the extra
         except ImportError as exc:
@@ -192,6 +207,8 @@ HOSTED_MEMBERS = frozenset(
         "get_artifact_and_generation",
         "get_checkpoint",
         "get_checkpoint_members",
+        "get_content",
+        "get_content_at_version",
         "get_last_reclamation",
         "get_owner_generation",
         "get_read_generation",
@@ -201,6 +218,7 @@ HOSTED_MEMBERS = frozenset(
         "get_transient_map",
         "get_transfer_record",
         "get_transient_tick",
+        "get_version_record",
         "granted_at_tick",
         "last_observed_version_for",
         "list_checkpoints",
