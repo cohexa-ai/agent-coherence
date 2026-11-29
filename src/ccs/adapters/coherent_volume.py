@@ -2689,7 +2689,10 @@ class CoherentVolume:
         not replaced the file yet: written now, it would be overwritten when
         they land. The Python coordinator refuses it, on a file it holds strict,
         with :class:`~ccs.core.exceptions.CommitLanding`, a ``StaleView``, in
-        both ``on_error`` modes; nothing is written and no grant is taken. Do
+        both ``on_error`` modes; nothing is written and no grant is taken. A
+        request the coordinator could not decide in time is answered
+        ``degraded: true`` instead, which degrade mode warns about and writes
+        through, so that write is not guarded. Do
         not mix plain and compare-and-swap writes on one file: wait about a
         second, then :meth:`read_with_version` and :meth:`write_cas_at` at the
         version that read returns. The refusal lifts when the commit's bytes
