@@ -310,7 +310,23 @@ _READABLE_TABLES = (
 # A session key is a SHA-256 digest in lowercase hex; its reap handle is the
 # SHA-256 of the key's 32 bytes. Both are rendered into the session tables.
 _KEY_IS_DIGEST_SQL = "session_key ~ '^[0-9a-f]{64}$'"
-_REAP_HANDLE_SQL = "GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED"
+
+
+def _handle_of(key_sql: str) -> str:
+    """The reap handle of the session key ``key_sql`` evaluates to."""
+    return f"encode(sha256(decode({key_sql}, 'hex')), 'hex')"
+
+
+def _session_lock(handle_sql: str) -> str:
+    """Take the session's transaction-scoped lock, keyed by tenant and reap
+    handle. A capture and a release both take it before touching the
+    session's rows: a capture that committed between a release's two deletes
+    would leave pins with no owner row, and the sweep lists sessions only by
+    their owner rows."""
+    return f"PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || {handle_sql}, 0));"
+
+
+_REAP_HANDLE_SQL = f"GENERATED ALWAYS AS ({_handle_of('session_key')}) STORED"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 _SCHEMA_DDL = """\
@@ -1028,7 +1044,8 @@ $ccs$;
 -- those values. No anchor is taken: nothing here writes an artifact. An
 -- artifact exists when its anchor does, as for every other function, so the
 -- reserved sentinel key reads as missing. Any missing id returns the lowest
--- one and writes nothing.
+-- one and writes nothing. It takes the session's lock first, the one a release
+-- takes, so a release never runs between its writes.
 CREATE FUNCTION {sch}.capture_version_vector(
     p_tenant_id text,
     p_session_key text,
@@ -1046,6 +1063,7 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
+    {lock_session_by_key}
     SELECT array_agg(w.id ORDER BY w.id COLLATE "C"),
            array_agg(a.version ORDER BY w.id COLLATE "C"),
            min(w.id COLLATE "C") FILTER (WHERE a.version IS NULL)
@@ -1134,7 +1152,8 @@ AS $ccs$
 $ccs$;
 
 -- Drop a session's pins and its owner row together, by its reap handle. A
--- handle that names nothing changes nothing.
+-- handle that names nothing changes nothing. Under the session's lock, a
+-- capture in flight lands first and its rows go too.
 CREATE FUNCTION {sch}.release_session(
     p_tenant_id text,
     p_reap_handle text
@@ -1146,6 +1165,7 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
+    {lock_session_by_handle}
     DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
     DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
 END;
@@ -1667,6 +1687,8 @@ _FUNCTION_FIELDS = {
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
     "holder_states": _HOLDER_STATES_SQL,
     "schema_version": SCHEMA_VERSION,
+    "lock_session_by_key": _session_lock(_handle_of("p_session_key")),
+    "lock_session_by_handle": _session_lock("p_reap_handle"),
 }
 
 

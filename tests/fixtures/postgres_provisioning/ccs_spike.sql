@@ -727,7 +727,8 @@ $ccs$;
 -- those values. No anchor is taken: nothing here writes an artifact. An
 -- artifact exists when its anchor does, as for every other function, so the
 -- reserved sentinel key reads as missing. Any missing id returns the lowest
--- one and writes nothing.
+-- one and writes nothing. It takes the session's lock first, the one a release
+-- takes, so a release never runs between its writes.
 CREATE FUNCTION ccs_spike.capture_version_vector(
     p_tenant_id text,
     p_session_key text,
@@ -745,6 +746,7 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || encode(sha256(decode(p_session_key, 'hex')), 'hex'), 0));
     SELECT array_agg(w.id ORDER BY w.id COLLATE "C"),
            array_agg(a.version ORDER BY w.id COLLATE "C"),
            min(w.id COLLATE "C") FILTER (WHERE a.version IS NULL)
@@ -833,7 +835,8 @@ AS $ccs$
 $ccs$;
 
 -- Drop a session's pins and its owner row together, by its reap handle. A
--- handle that names nothing changes nothing.
+-- handle that names nothing changes nothing. Under the session's lock, a
+-- capture in flight lands first and its rows go too.
 CREATE FUNCTION ccs_spike.release_session(
     p_tenant_id text,
     p_reap_handle text
@@ -845,6 +848,7 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
+    PERFORM pg_advisory_xact_lock(hashtextextended(p_tenant_id || ':' || p_reap_handle, 0));
     DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
     DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
 END;

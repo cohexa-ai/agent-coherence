@@ -115,7 +115,8 @@ Alpha — APIs may change before `v1.0`.
   checkpoint and transfer-record tables. A session is stored under the
   SHA-256 of its token and listed only by the SHA-256 of that, so no token
   reaches the store and the role cannot read a session it cannot already
-  name. Nothing in the
+  name. A capture and a release of one session take the same lock, so a
+  release never leaves pins behind the owner row it removed. Nothing in the
   library applies the script, it is not a supported backend, and its schema
   may change without a migration. The module docstring states how to apply it
   and who may call the functions; the Real Postgres job runs its tests.

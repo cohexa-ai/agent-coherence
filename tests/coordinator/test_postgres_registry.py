@@ -1828,6 +1828,36 @@ def test_release_drops_only_the_released_session_and_is_idempotent(store) -> Non
 
 
 @pytest.mark.real_substrate
+def test_a_release_that_meets_a_capture_in_flight_leaves_no_pin_unlisted(store) -> None:
+    """A peer captures under the token while the release runs. The release
+    waits for the capture and then drops what it wrote, so no pin outlives the
+    owner row the sweep lists sessions by."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    x, y = _sorted_ids(2)
+    owner = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    reg = store.registry()
+    reg.capture_version_vector([x], "s1", owner=owner, created_at_tick=1)
+    results: list = []
+    with psycopg.connect(store.dsn) as peer:
+        peer.execute(
+            f"SELECT * FROM {_SCHEMA}.capture_version_vector(%s, %s, %s, %s, %s)",
+            (_TENANT, _key("s1"), [y.hex], owner.hex, 2),
+        )
+        thread = _in_thread(results, lambda: reg.release_session("s1"))
+        _waiting_backend(store.dsn, _backend_pid(reg), time.monotonic() + 5)
+        peer.commit()
+        thread.join(10)
+    assert results == [None]
+    assert (reg.session_count(), reg.all_session_meta()) == (0, {})
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((), ())
+
+
+@pytest.mark.real_substrate
 def test_release_removes_pins_captured_without_an_owner(store) -> None:
     (x,) = _sorted_ids(1)
     with store.owner() as conn, conn.cursor() as cur:
