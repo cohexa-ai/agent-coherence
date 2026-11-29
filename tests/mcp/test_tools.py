@@ -39,6 +39,7 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
@@ -281,6 +282,26 @@ def test_the_registered_status_description_names_the_registry_schema_version() -
     assert "null" in clause, clause
 
 
+#: FROZEN duplicate of the field ``swg_status`` reports the commit-landing
+#: refusal's presence in.
+_GUARD_FIELD = "guards_commit_landing"
+
+
+def test_the_registered_status_description_names_guards_commit_landing_and_what_null_means() -> None:
+    """The registered ``swg_status`` description names
+    ``guards_commit_landing`` and, in the same clause, its three values: true
+    when a swg_write is refused ``commit_landing``, false when the coordinator
+    lets it through, and null as cannot tell. Prevents a model reading null
+    as false, or never learning that its coordinator lets such a write land
+    under a peer's commit."""
+    description = _registered_descriptions()["swg_status"]
+
+    assert _GUARD_FIELD in description
+    clause = description.split(_GUARD_FIELD, 1)[1].split(")", 1)[0]
+    for word in ("true", "false", "null", "commit_landing", "cannot tell"):
+        assert word in clause, (word, clause)
+
+
 #: FROZEN duplicate of the four handoff tools' registered names (#185).
 _HANDOFF_TOOLS = ("swg_transfer", "swg_accept", "swg_decline", "swg_withdraw")
 
@@ -416,9 +437,10 @@ _TOOL_NAMES = (
 #: server's lock rules out.
 _NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
 #: The tools whose refusals map through the shared table alone.
-_SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire", "swg_write_cas")
+_SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire")
 #: Constructor arguments for the refusal types that take more than a message.
 _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
+    CommitLanding: ("data/x.md", 3, 42),
     GiverFenced: ("data/x.md", "6b0f3c1e-4a5d-5b7e-9c2f-1d3e5a7b9c0d", 3),
     OtherHolder: ("data/x.md", "5d0f3c9a8b7e4d21a6c3b2e1f0d9c8b7"),
     LinkOutOfManaged: ("data/l/x.md", "data/l", "other/x.md"),
@@ -488,6 +510,7 @@ def _answers() -> dict[str, list[dict]]:
         "swg_write": [write_deny_result(exc, mode) for exc in writes for mode in get_args(OnHeld)],
         "swg_release": [release_deny_result(exc) for exc in every],
         **{tool: [deny_result(exc) for exc in every] for tool in _SHARED_TABLE_TOOLS},
+        "swg_write_cas": [deny.write_cas_deny_result(exc) for exc in every],
         **_handoff_answers(every),
     }
     results["swg_write_cas"].append(cas_exhausted_result("detail"))
@@ -520,9 +543,38 @@ def test_the_write_description_names_every_reason_swg_write_can_answer() -> None
     reasons |= {reason for reason, _ in _client_errors("_do_write")}
     description = _registered_descriptions()["swg_write"]
 
-    assert {"other_holder", "link_out_of_managed", "invalid_path"} <= reasons  # the derivation reached them
+    assert {"other_holder", "link_out_of_managed", "invalid_path", "commit_landing"} <= reasons  # reached them
     assert [reason for reason in sorted(reasons) if not _names(description, reason)] == []
     assert _names(description, "opted_in")
+
+
+def test_the_write_description_says_where_commit_landing_is_answered() -> None:
+    """``commit_landing`` is answered in both modes, and only by this
+    package's coordinator; its clause names the recovery verb and its steps.
+    Prevents a displace-mode agent believing only refuse mode meets it, and
+    an agent on the Claude Code plugin's coordinator, which lets the write
+    through to be overwritten, reading the refusal's absence as safety."""
+    description = _flat(_registered_descriptions()["swg_write"])
+
+    clause = description.split("commit_landing", 1)[1].split(";", 1)[0]
+
+    for words in ("in both modes", "on this package's coordinator only", "nothing was written",
+                  "recover=read_then_merge", "swg_read", "swg_write_cas"):
+        assert words in clause, (words, clause)
+
+
+def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() -> None:
+    """An agent that follows only the ``read_then_merge`` verb, not the
+    refusal's next step, learns there that after ``commit_landing`` its
+    swg_read answers ``stale_view`` until the peer's commit lands, and to
+    wait and read again. Prevents a verb-only agent taking that read's
+    refusal for a reason to stop."""
+    text = _flat(INSTRUCTIONS)
+
+    clause = text.split("read_then_merge:", 1)[1].split("reacquire_and_reread:", 1)[0]
+
+    for words in ("commit_landing", "stale_view", "wait about a second", "swg_read again"):
+        assert words in clause, (words, clause)
 
 
 def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_answers_it() -> None:

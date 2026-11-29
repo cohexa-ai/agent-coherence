@@ -55,6 +55,15 @@ a later Node coordinator, whose answer carries no such field: that
 coordinator's own ``schema_version`` counts a different ledger and is never
 read in its place.
 
+``guards_commit_landing`` is the volume's own three-state answer
+(:attr:`~ccs.adapters.coherent_volume.CoherentVolume.guards_commit_landing`),
+read when it attached: ``True`` when, on the paths it enforces, the
+coordinator refuses a plain write made while another session's
+compare-and-swap commit of the file has not reached disk (#670), so
+``swg_write`` answers ``commit_landing``; ``False``
+when it lets that write through, as the Node coordinator does; ``None`` when
+the volume could not tell, never ``False``.
+
 ``session_agent_id`` is this session's session-level agent id: the value
 another session names as the successor when it hands this session a path
 (#185). It is derived from the volume's session id through the coordinator
@@ -134,6 +143,7 @@ def build_status(volume: CoherentVolume, config: SessionConfig) -> dict:
         "caller_principal_absent_total": _counter(status_doc, "caller_principal_absent_total"),
         "caller_principal_refused_total": _counter(status_doc, "caller_principal_refused_total"),
         "registry_schema_version": _counter(status_doc, "registry_schema_version"),
+        "guards_commit_landing": volume.guards_commit_landing,
         "managed": list(config.managed),
         "on_held": config.on_held,
         "held": _held(per_path, holders),

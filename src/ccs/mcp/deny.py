@@ -37,10 +37,13 @@ Two input types (plan §"Deny reason-flow"):
 
 Some tools map through their own function first. ``swg_write`` goes through
 :func:`write_deny_result`, whose rows differ where a write may leave a grant
-standing or its bytes on disk, or meets a refuse-mode answer; ``swg_release``
-through :func:`release_deny_result`, whose unconfirmed release is safe to
-send again; and the handoff tools through :func:`handoff_deny_result`.
-Anything else falls to :func:`deny_result`.
+standing or its bytes on disk, or meets a refuse-mode answer or another
+session's compare-and-swap still reaching disk; ``swg_write_cas`` through
+:func:`write_cas_deny_result`, whose unconfirmed commit names the committer's
+own way to put its bytes on disk; ``swg_release`` through
+:func:`release_deny_result`, whose unconfirmed release is safe to send again;
+and the handoff tools through :func:`handoff_deny_result`. Anything else
+falls to :func:`deny_result`.
 
 The ``reason`` token is NEVER substring-matched off the message (the
 typed-signal-not-substring house rule).
@@ -77,6 +80,7 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
     CoordinatorFailed,
@@ -685,6 +689,43 @@ WRITE_STALE_VIEW_NEXT_STEP = (
     "write against. " + WRITE_RELEASE_SENTENCE
 )
 
+# Another session's compare-and-swap commit of the file is recorded and its
+# bytes have not replaced the file yet (#670, #248). Only write() raises it,
+# in both modes, and the refusal took no grant, so no release sentence. A
+# resend made once the bytes land is admitted and overwrites them as an
+# ordinary last write, so the flag is false; the verb is the existing merge
+# onto the compare-and-swap path, which also brings the agent under the
+# per-session conflict bound. The words stand alone, since a text-only client
+# sees only them and the detail: the read with no reacquire (the read row's
+# reacquire is harmless here but drops every hold), the version only from a
+# read that returned content (a version named anywhere else may be the
+# unlanded one, and a compare-and-swap there races the peer's disk write),
+# every other route forbidden (nothing refuses the agent's own tools, and the
+# landing rename overwrites them), and the bound in words as the
+# coordinator's COMMIT_LANDING_TTL_SEC, a test keeps the two in step. Past it
+# a plain write heals a commit that never reached disk, the same rule the
+# read tool's description gives. No number appears: one reads as a version.
+COMMIT_LANDING_RECOVER = "read_then_merge"
+COMMIT_LANDING_NEXT_STEP = (
+    "Nothing was written and no write grant was taken: another session's compare-and-swap "
+    "commit of this file is recorded, but its bytes have not reached disk yet, and a write "
+    "made now would be overwritten when they land. Do not send this swg_write again as it "
+    "is, and do not write the file with your own file tools, a shell or another server: "
+    "nothing refuses those, and the landing commit overwrites them. Instead, wait about a "
+    "second, then call swg_read on the path again; no swg_reacquire is needed. Until the "
+    "commit lands, swg_read answers stale_view: wait about a second before each new "
+    "swg_read. Once swg_read returns content, merge your change into that content, then "
+    "call swg_write_cas with the version that same swg_read returned, never a version from "
+    "anywhere else, such as swg_status or an earlier read. swg_write_cas drops every hold "
+    "this session has, on every path, as swg_reacquire does. This refusal lasts until the "
+    "commit lands, and never longer than about a minute: if swg_read still answers "
+    "stale_view after about a minute of this, that commit never reached disk, so call "
+    "swg_reacquire on the path, merge your change into the bytes it returns, and swg_write "
+    "that once, which heals the file. The committing session can be this server's previous "
+    "run, if this server restarted within the last minute: a restarted server is a new "
+    "session, so its own earlier commit refuses it too, for at most about a minute."
+)
+
 # A write failure no row recognises (a 4xx, a degraded answer, an admit with a
 # collision warning): nothing confirms what it did, and its grant may stand. A
 # collision's detail sends a library caller to a new volume; the words forbid
@@ -720,6 +761,9 @@ _WRITE_GONE_REFUSE = _Terminal(
 _WRITE_TERMINALS: dict[type, _Terminal] = {
     CommitUnconfirmed: _Terminal(CommitUnconfirmed.reason, WRITE_AGAIN_RECOVER, False, WRITE_AGAIN_NEXT_STEP),
     StaleView: _Terminal(StaleView.reason, "reacquire", True, WRITE_STALE_VIEW_NEXT_STEP),
+    # A StaleView subclass: by exact type it needs its own row, and without
+    # one it fails closed rather than inheriting the retryable reacquire.
+    CommitLanding: _Terminal(CommitLanding.reason, COMMIT_LANDING_RECOVER, False, COMMIT_LANDING_NEXT_STEP),
 }
 _WRITE_UNRECOGNIZED = _Terminal(
     _UNRECOGNIZED.reason, _UNRECOGNIZED.recover, False, WRITE_UNRECOGNIZED_NEXT_STEP
@@ -752,6 +796,49 @@ def _write_terminal(exc: BaseException, on_held: OnHeld) -> _Terminal | None:
             return _WRITE_ANSWERED_UNUSABLE
         return _WRITE_GONE_REFUSE if on_held == "refuse" else _WRITE_GONE
     return _WRITE_TERMINALS.get(type(exc))
+
+
+# --- swg_write_cas's own row --------------------------------------------------
+#
+# A compare-and-swap whose commit was not confirmed never put its bytes on
+# disk. It may be recorded, and then every other session's plain write of the
+# file is refused commit_landing for up to the bound while this session's own
+# is admitted at once (#670); or it may never have reached the coordinator,
+# where a peer may have committed since and nothing refuses a plain write over
+# that commit. The verb and flag stay the shared row's. The words give the
+# committer's branch by what a re-read shows: a refused read, or exactly the
+# bytes the change was based on, means writing the sent bytes with swg_write
+# from this server; any other bytes are a peer's commit to merge into.
+WRITE_CAS_UNCONFIRMED_NEXT_STEP = (
+    "This compare-and-swap may have been recorded without its bytes reaching disk, or may "
+    "never have reached the coordinator, and this answer cannot tell which. Do not send the "
+    "same swg_write_cas again. Call swg_read on the path. If it returns any content other "
+    "than exactly the content your change was based on, someone else committed: merge your "
+    "change into that content and call swg_write_cas with the version that swg_read "
+    "returned. If it answers stale_view, or returns exactly the content your change was "
+    "based on, and swg_status reports guards_commit_landing true, call swg_write on the path "
+    "now with the content you sent, from this same server: your own write is not held back "
+    "by your commit, and it puts your change on disk. If that swg_write answers "
+    "commit_landing, another session's commit is the one still reaching disk: follow that "
+    "answer's next_step instead and do not come back to this one. If guards_commit_landing "
+    "is not true, wait about a second and swg_read again, for up to about a minute, before "
+    "you write. Do not write the file with your own file tools, a shell or another server: "
+    "nothing stops those writes landing over another session's commit."
+)
+_WRITE_CAS_UNCONFIRMED = _Terminal(
+    CommitUnconfirmed.reason,
+    _TERMINALS[CommitUnconfirmed].recover,
+    _TERMINALS[CommitUnconfirmed].retryable,
+    WRITE_CAS_UNCONFIRMED_NEXT_STEP,
+)
+
+
+def write_cas_deny_result(exc: BaseException) -> CallToolResult:
+    """:func:`deny_result` for ``swg_write_cas``, except that an unconfirmed
+    commit (exact type, like ``_TERMINALS``) adds the committer's next step."""
+    if type(exc) is CommitUnconfirmed:
+        return _result(_WRITE_CAS_UNCONFIRMED, str(exc))
+    return deny_result(exc)
 
 
 # --- swg_release's own rows ---------------------------------------------------

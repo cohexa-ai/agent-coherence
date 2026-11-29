@@ -16,11 +16,13 @@ before any tool binding.
 from __future__ import annotations
 
 import json
+import re
 from uuid import UUID
 
 import pytest
 
 import ccs.mcp.deny as deny
+from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
 from ccs.core.exceptions import (
     GIVER_FENCED_REASON,
     HANDOFF_REASONS,
@@ -31,6 +33,7 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
     CoordinatorFailed,
@@ -801,6 +804,9 @@ _WRITE_ROWS = {
     ),
     "unrecognized": (CoherenceError("plain prose"), "refuse", "internal_error", "none", False, False),
     "giver": (GiverFenced("data/x", _SUCCESSOR, 3), "refuse", _GIVER_REASON, _GIVER_RECOVER, False, False),
+    "commit-landing": (
+        CommitLanding("data/x", 3, 42), "refuse", "commit_landing", "read_then_merge", False, False,
+    ),
 }
 #: FROZEN: the words that open the release sentence.
 _RELEASE_WORDS = "If you stop here instead, call swg_release on the path first"
@@ -836,10 +842,10 @@ def test_every_swg_write_row_names_tools_and_the_release_where_a_grant_may_stand
 
 def test_swg_write_rows_leave_the_shared_rows_as_they_were():
     """The other tools keep the shared table: a commit that may have landed
-    stays ``read_then_retry`` with no next step for ``swg_write_cas``, a stale
-    view stays bare for ``swg_read``, and the coordinator-failed and
-    unreachable rows keep their words, whatever attribute the exception
-    carries, since only ``write()`` sets them."""
+    stays ``read_then_retry`` with no next step there (``swg_write_cas`` adds
+    its own, below), a stale view stays bare for ``swg_read``, and the
+    coordinator-failed and unreachable rows keep their words, whatever
+    attribute the exception carries, since only ``write()`` sets them."""
     unconfirmed = deny_result(CommitUnconfirmed("p")).structuredContent
     stale = deny_result(StaleView("p")).structuredContent
     own = deny_result(CoordinatorFailed("p", needs_reacquire=True)).structuredContent
@@ -922,6 +928,144 @@ def test_a_subclass_does_not_inherit_a_swg_write_row(exc):
     sc = write_deny_result(narrower, "refuse").structuredContent
 
     assert (sc["reason"], sc["recover"]) == ("internal_error", "none")
+
+
+def test_a_subclass_of_the_commit_landing_refusal_does_not_inherit_its_row():
+    """The commit-landing refusal takes a path, a version and a bound, not a
+    message, so it has its own case: a narrower type fails closed too."""
+    narrower = type("Narrower", (CommitLanding,), {})("data/x", 3, 42)
+
+    sc = write_deny_result(narrower, "refuse").structuredContent
+
+    assert (sc["reason"], sc["recover"]) == ("internal_error", "none")
+
+
+# --- a peer's compare-and-swap still reaching disk ------------------------------
+
+#: FROZEN: what the commit-landing next step must keep saying. Each phrase
+#: either gives a step of the recovery or stops a move that loses a write: a
+#: resend, a write that goes around the guard, or a compare-and-swap at a
+#: version no read returned with content.
+_COMMIT_LANDING_PHRASES = (
+    "Nothing was written",
+    "have not reached disk yet",
+    "Do not send this swg_write again",
+    "your own file tools, a shell or another server",
+    "wait about a second",
+    "call swg_read on the path again",
+    "no swg_reacquire is needed",
+    "merge your change into that content",
+    "call swg_write_cas with the version that same swg_read returned",
+    "never a version from anywhere else",
+    "swg_write_cas drops every hold this session has",
+    "still answers stale_view after about a minute",
+    "heals the file",
+    "this server's previous run",
+)
+
+
+@pytest.mark.parametrize("on_held", ["refuse", "displace"])
+def test_a_commit_landing_refusal_answers_read_then_merge_in_both_modes(on_held):
+    """Another session's compare-and-swap of the file is recorded and its
+    bytes are not on disk: in either mode the write was refused and took no
+    grant, so the row is ``read_then_merge``, never retryable, with no
+    release sentence. Prevents an agent that resends on the flag, and one
+    sent to release a grant it never took."""
+    exc = CommitLanding("data/x", 3, 42)
+
+    result = write_deny_result(exc, on_held)
+
+    sc = result.structuredContent
+    assert (sc["reason"], sc["recover"], sc["retryable"]) == ("commit_landing", "read_then_merge", False)
+    assert [item.text for item in result.content] == [str(exc), sc["next_step"]]
+    assert _RELEASE_WORDS not in sc["next_step"]
+    assert set(sc) == {"reason", "recover", "retryable", "detail", "next_step"}, "no version or bound field"
+
+
+def test_the_commit_landing_next_step_stands_alone_and_bounds_the_wait():
+    """A client that shows only text sees the detail and this next step, so
+    the step carries the whole recovery: wait about a second, swg_read again
+    with no swg_reacquire, merge, and swg_write_cas at the version that read
+    returned, in that order; that swg_write_cas drops every hold; that no
+    other route is safe; the bound as an absolute time, after which swg_write
+    heals; and that the committer may be this server's previous run. It
+    names no version, no issue and no library call.
+
+    Prevents an agent that polls forever, resends its write, writes through
+    its own file tools, or compare-and-swaps at a version it never read."""
+    words = write_deny_result(CommitLanding("data/x", 3, 42), "refuse").structuredContent["next_step"]
+
+    for phrase in _COMMIT_LANDING_PHRASES:
+        assert phrase in words, phrase
+    assert COMMIT_LANDING_TTL_SEC == 60.0, "the bound moved: reword 'about a minute' in the commit-landing next step"
+    steps = ["wait about a second", "call swg_read on the path again", "merge your change into that content",
+             "call swg_write_cas with the version", "still answers stale_view after about a minute",
+             "heals the file"]
+    assert [words.find(step) for step in steps] == sorted(words.find(step) for step in steps)
+    heal = words[words.index("still answers stale_view after about a minute"):words.index("heals the file")]
+    assert "swg_reacquire" in heal and "swg_write that once" in heal, heal
+    assert re.search(r"\d", words) is None, "a number in the words reads as a version to write at"
+    assert "#" not in words
+    for forbidden in _WRITE_FORBIDDEN:
+        assert forbidden not in words.lower(), forbidden
+
+
+@pytest.mark.parametrize(
+    "tool", ["swg_read", "swg_gate", "swg_reacquire", "swg_write_cas"],
+)
+def test_only_swg_write_answers_the_commit_landing_refusal(tool):
+    """Only ``write()`` raises it, so only swg_write has its row. Every other
+    tool that maps a refusal through the shared table fails closed on it.
+    Prevents a refusal another tool never meets inheriting a recovery it was
+    never reviewed for, such as ``stale_view``'s retryable reacquire."""
+    mapper = deny.write_cas_deny_result if tool == "swg_write_cas" else deny_result
+
+    sc = mapper(CommitLanding("data/x", 3, 42)).structuredContent
+
+    assert (sc["reason"], sc["recover"], sc["retryable"]) == ("internal_error", "none", False)
+
+
+#: FROZEN: the committer's branch of an unconfirmed swg_write_cas, in the
+#: order the agent meets its conditions.
+_COMMITTER_BRANCH_STEPS = (
+    "Call swg_read on the path",
+    "If it returns any content other than exactly the content your change was based on, someone else committed",
+    "merge your change into that content and call swg_write_cas with the version that swg_read returned",
+    "If it answers stale_view, or returns exactly the content your change was based on, "
+    "and swg_status reports guards_commit_landing true",
+    "call swg_write on the path now with the content you sent, from this same server",
+    "If that swg_write answers commit_landing",
+    "follow that answer's next_step instead and do not come back to this one",
+    "If guards_commit_landing is not true, wait about a second and swg_read again, for up to about a minute",
+)
+
+
+def test_an_unconfirmed_swg_write_cas_names_the_committers_branch():
+    """swg_write_cas's own commit may be recorded with its bytes not on disk,
+    where only its own plain write is admitted, or may never have reached the
+    coordinator, where a peer may have committed since. The row keeps
+    ``read_then_retry`` and adds a next step: re-read; write the bytes with
+    swg_write from this server only if the read is refused or shows the bytes
+    the change was based on; otherwise merge and compare-and-swap. No other
+    route. Prevents a committer that writes blindly over a peer, and one that
+    waits out the bound while every other writer is refused."""
+    exc = CommitUnconfirmed("commit could not be confirmed")
+
+    result = deny.write_cas_deny_result(exc)
+
+    sc = result.structuredContent
+    assert (sc["reason"], sc["recover"], sc["retryable"]) == ("commit_unconfirmed", "read_then_retry", False)
+    words = sc["next_step"]
+    assert [item.text for item in result.content] == [str(exc), words]
+    for step in _COMMITTER_BRANCH_STEPS:
+        assert step in words, step
+    assert [words.find(step) for step in _COMMITTER_BRANCH_STEPS] == sorted(
+        words.find(step) for step in _COMMITTER_BRANCH_STEPS
+    )
+    assert "your own file tools, a shell or another server" in words
+    assert re.search(r"\d", words) is None
+    for forbidden in _WRITE_FORBIDDEN:
+        assert forbidden not in words.lower(), forbidden
 
 
 

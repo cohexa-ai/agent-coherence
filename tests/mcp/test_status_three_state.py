@@ -30,6 +30,9 @@ from tests.coordinator_helpers import serve_in_process
 
 
 class _StubVolume:
+    #: The volume's commit-landing answer; these tests do not read it.
+    guards_commit_landing: bool | None = None
+
     def __init__(
         self,
         attached: bool,

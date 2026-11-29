@@ -185,3 +185,20 @@ def test_a_release_of_an_earlier_attempts_path_clears_its_grant_on_node(
     status = build_status(volume, SessionConfig(root=node_root, managed=_MANAGED, on_held="refuse"))
     assert sorted(status["per_path"][_STRANDED]) == ["status", "version"], "no holder keys"
     assert status["held"] == []
+
+
+def test_status_reports_that_node_does_not_guard_a_commits_landing(
+    open_volume: VolumeFactory, node_root: Path
+) -> None:
+    """Node does not refuse a plain write made while another session's
+    compare-and-swap commit has not reached disk, so ``swg_status`` reports
+    ``guards_commit_landing`` false there, never null and never true.
+
+    Prevents an agent on the plugin's coordinator believing a swg_write that
+    succeeds inside that window is safe from the landing commit (#670)."""
+    volume = open_volume()
+    volume.write(_MINE, b"mine")
+
+    status = build_status(volume, SessionConfig(root=node_root, managed=_MANAGED))
+
+    assert status["guards_commit_landing"] is False
