@@ -792,9 +792,9 @@ class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
     Raised by ``CoordinatorService.commit``. The message is the refusal's
     prose, ``commit_not_allowed ...`` (naming the reclaim trigger and tick
     when a sweep reclaimed the grant). A registry whose writers run in
-    several processes raises it too, from the persist or the committer's
-    promotion, when another process preempted the committer after the
-    service's own check; the pair then comes from the store's deciding read.
+    several processes raises it too, from the persist, when another process
+    preempted the committer after the service's own check; the pair then
+    comes from the store's deciding read.
 
     :attr:`captured_generation` is the read_generation the coordinator
     recorded at the committer's last claim; :attr:`owner_generation` is the

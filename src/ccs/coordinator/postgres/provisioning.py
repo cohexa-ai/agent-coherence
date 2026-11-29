@@ -4,10 +4,12 @@
 """The Postgres binding's provisioning schema, emitted as SQL text.
 
 :func:`render_provisioning_sql` returns the schema the binding needs as one
-script: the tables, the ``SECURITY DEFINER`` arbitration function, the
-grant-transition function, and their privileges. This module only emits text,
-as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
-database driver and nothing in the library applies the script.
+script: the tables, the ``SECURITY DEFINER`` functions a binding calls
+(``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
+``set_artifact_and_content``, the transient pair and
+``capture_version_vector``), and their privileges. This module only emits
+text, as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports
+no database driver and nothing in the library applies the script.
 
 Applying the script. Send it whole, as one batch with no parameters: a single
 ``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
@@ -39,10 +41,12 @@ the functions, SELECT on the store's tables and USAGE on the schema, nothing
 more: no write privilege on any table, so every change goes through a
 function, and no CREATE in the schema, which would let it shadow a table
 inside the functions' pinned ``search_path``. EXECUTE is the only
-authorization for a change, and reading needs no more than the functions
-already reveal. The
-tenant, agent and state a caller passes are taken as given, never checked
-against the caller, so grant EXECUTE only to the coordinator's own role.
+authorization for a change. SELECT is table-wide: the role reads every
+tenant's rows, including each session's token and owner and every commit
+token, none of which a function returns, so treat the role's credentials as
+holding every live session token. The tenant, agent and state a caller passes
+are taken as given, never checked against the caller, so grant EXECUTE only
+to the coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
 that suits an owner-only test database, since a caller that owns the schema
 can bypass the functions altogether.
@@ -60,8 +64,9 @@ One writer. A partial unique index admits at most one MODIFIED or EXCLUSIVE
 holder per tenant and artifact, and a CHECK admits only the four state names.
 The grant transition turns a violation of that index into ``other_holder``
 and leaves the grants as they were; any other error is raised. It returns
-``win`` or ``other_holder`` and never demotes a holder, so a caller must read
-its result.
+``win``, ``other_holder``, or ``not_held`` when a commit would promote an agent
+that no longer holds the artifact, and never demotes a holder, so a caller
+must read its result.
 
 Commits. ``commit_cas`` decides from one read taken under the anchor and
 returns that read's generation pair with every outcome. A win moves the
@@ -98,34 +103,40 @@ since a copy of the database carries it too.
 
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:
-:data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row, and
-:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version. A caller
-matches the code, never the message. ``schema_version()`` returns
+:data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row,
+:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version, and
+:data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch. A
+caller matches the code, never the message. ``schema_version()`` returns
 :data:`SCHEMA_VERSION`, so a binding can refuse a store rendered by another
 version of this module.
 
-What this does not do. Nothing in the library applies the script or calls the
-functions yet, it is not a supported backend, and the schema may change
-without a migration until a binding ships on it. ``tenant_id`` partitions the
-keys but does not isolate tenants: any role with EXECUTE acts in any tenant.
-The one-writer rule binds roles that hold only EXECUTE; the schema's owner, or
-a superuser, can drop the index or write around the functions.
+What this does not do. Nothing in the library applies the script. The
+internal binding in :mod:`ccs.coordinator.postgres.registry` calls the
+functions, but nothing selects that binding yet; it is not a supported
+backend, and the schema may change without a migration until a binding ships
+on it. ``tenant_id`` partitions the keys but does not isolate tenants: any
+role with EXECUTE acts in any tenant. The one-writer rule binds roles that
+hold only EXECUTE; the schema's owner, or a superuser, can drop the index or
+write around the functions.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
 )
+from ccs.core.states import MESIState, TransientState
 
 __all__ = [
     "ARBITRATION_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
+    "DUPLICATE_MEMBER_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_BASIS_MOVED",
     "OUTCOME_CORRUPTION",
@@ -192,9 +203,7 @@ OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
 OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
 OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
 OUTCOME_CORRUPTION = "corruption"
-# A commit's promotion of an agent that no longer holds the artifact.
 OUTCOME_NOT_HELD = "not_held"
-# A commit under a basis that moved: nothing written.
 OUTCOME_BASIS_MOVED = "basis_moved"
 
 _OUTCOME_FIELDS = {
@@ -204,7 +213,7 @@ _OUTCOME_FIELDS = {
     "corruption": OUTCOME_CORRUPTION,
 }
 
-# The two functions a binding calls. Their names and parameter names are final
+# Function names a binding uses. Their names and parameter names are final
 # once anything binds to them: renaming a function means DROP and CREATE, which
 # resets its privileges to PUBLIC.
 ARBITRATION_FUNCTION = "commit_cas"
@@ -219,9 +228,10 @@ SCHEMA_VERSION = 1
 # Postgres uses, so no server error can be mistaken for one of these.
 MISSING_ARTIFACT_SQLSTATE = "CC001"
 NULL_COMPARAND_SQLSTATE = "CC002"
+DUPLICATE_MEMBER_SQLSTATE = "CC003"
 
 # The reserved key of the store-incarnation sentinel rows. No anchor row is
-# ever written for it, so neither function can reach these rows.
+# ever written for it, so no function can reach these rows.
 SENTINEL_TENANT_ID = "__ccs_store__"
 STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
 
@@ -237,17 +247,20 @@ _BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
+
+
+def _sql_names(states: Iterable[MESIState | TransientState]) -> str:
+    """The states' names as a parenthesised SQL list, the names every
+    registry stores them under."""
+    return "(" + ", ".join(f"'{state.name}'" for state in states) + ")"
+
+
 # The M/E holder predicate, one fragment shared by every statement that asks
 # whether another agent holds the artifact for writing.
-_HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
+_HOLDER_STATES_SQL = _sql_names((MESIState.MODIFIED, MESIState.EXCLUSIVE))
+_STATES_SQL = _sql_names(MESIState)
+_TRANSIENT_STATES_SQL = _sql_names(TransientState)
 
-# The four stable state names, as the sqlite registry stores them.
-_STATES_SQL = "('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')"
-
-# The six transient state names, as the sqlite registry stores them.
-_TRANSIENT_STATES_SQL = "('ISG', 'IED', 'EIA', 'SIA', 'MWB', 'MSA')"
-
-# The tables the role may read. It writes none of them.
 _READABLE_TABLES = ("artifacts", "agent_states", "session_pins", "session_meta", "commit_tokens")
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
@@ -296,16 +309,16 @@ CREATE TABLE {sch}.agent_states (
     CHECK (transient_state IN {transient_states})
 );
 
--- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
--- functions turn a violation into other_holder; any other write that would
--- add a second holder fails.
+-- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. The grant
+-- transition turns a violation into other_holder; a commit never adds a
+-- holder, and any other write that would add a second one fails.
 CREATE UNIQUE INDEX {one_writer_index} ON {sch}.agent_states (tenant_id, artifact_id)
     WHERE state IN {holder_states};
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
 -- lock whichever agent_states rows they touch. The reserved sentinel tenant
--- may hold no anchor row, so neither function can ever reach its rows.
+-- may hold no anchor row, so no function can ever reach its rows.
 CREATE TABLE {sch}.anchor (
     tenant_id     text NOT NULL,
     artifact_id   text NOT NULL,
@@ -632,6 +645,12 @@ BEGIN
        OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
         RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
             USING ERRCODE = '{null_comparand}';
+    END IF;
+    -- A member named twice would be decided twice at one version and then
+    -- moved twice; refuse the batch first.
+    IF cardinality(p_artifact_ids) <> (SELECT count(*) FROM (SELECT DISTINCT unnest(p_artifact_ids)) d) THEN
+        RAISE EXCEPTION 'ccs: an artifact is named twice in the batch'
+            USING ERRCODE = '{duplicate_member}';
     END IF;
     SELECT array_agg(i ORDER BY p_artifact_ids[i] COLLATE "C") INTO v_order
         FROM generate_subscripts(p_artifact_ids, 1) AS i;
@@ -1105,6 +1124,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         version_mismatch=OUTCOME_VERSION_MISMATCH,
         other_holder=OUTCOME_OTHER_HOLDER,
         null_comparand=NULL_COMPARAND_SQLSTATE,
+        duplicate_member=DUPLICATE_MEMBER_SQLSTATE,
         holder_states=_HOLDER_STATES_SQL,
         win=OUTCOME_WIN,
         not_held=OUTCOME_NOT_HELD,

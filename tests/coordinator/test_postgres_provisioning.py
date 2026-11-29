@@ -104,7 +104,7 @@ _FROZEN_COLUMNS = {
 # What the role may read: every table but the anchor, written out here rather
 # than taken from src.
 _READABLE = ("agent_states", "artifacts", "commit_tokens", "session_meta", "session_pins")
-_PRIVATE_CODES = {"CC001", "CC002"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 
@@ -335,7 +335,11 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         found = re.search(r"USING ERRCODE = '(\w+)'", statement)
         assert found is not None, statement
         codes.add(found.group(1))
-    assert codes == _PRIVATE_CODES == {provisioning.MISSING_ARTIFACT_SQLSTATE, provisioning.NULL_COMPARAND_SQLSTATE}
+    assert codes == _PRIVATE_CODES == {
+        provisioning.MISSING_ARTIFACT_SQLSTATE,
+        provisioning.NULL_COMPARAND_SQLSTATE,
+        provisioning.DUPLICATE_MEMBER_SQLSTATE,
+    }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
     assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 1

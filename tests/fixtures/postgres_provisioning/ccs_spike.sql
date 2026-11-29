@@ -50,16 +50,16 @@ CREATE TABLE ccs_spike.agent_states (
     CHECK (transient_state IN ('ISG', 'IED', 'EIA', 'SIA', 'MWB', 'MSA'))
 );
 
--- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
--- functions turn a violation into other_holder; any other write that would
--- add a second holder fails.
+-- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. The grant
+-- transition turns a violation into other_holder; a commit never adds a
+-- holder, and any other write that would add a second one fails.
 CREATE UNIQUE INDEX agent_states_one_me_holder ON ccs_spike.agent_states (tenant_id, artifact_id)
     WHERE state IN ('MODIFIED', 'EXCLUSIVE');
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
 -- lock whichever agent_states rows they touch. The reserved sentinel tenant
--- may hold no anchor row, so neither function can ever reach its rows.
+-- may hold no anchor row, so no function can ever reach its rows.
 CREATE TABLE ccs_spike.anchor (
     tenant_id     text NOT NULL,
     artifact_id   text NOT NULL,
@@ -343,6 +343,12 @@ BEGIN
        OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
         RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
             USING ERRCODE = 'CC002';
+    END IF;
+    -- A member named twice would be decided twice at one version and then
+    -- moved twice; refuse the batch first.
+    IF cardinality(p_artifact_ids) <> (SELECT count(*) FROM (SELECT DISTINCT unnest(p_artifact_ids)) d) THEN
+        RAISE EXCEPTION 'ccs: an artifact is named twice in the batch'
+            USING ERRCODE = 'CC003';
     END IF;
     SELECT array_agg(i ORDER BY p_artifact_ids[i] COLLATE "C") INTO v_order
         FROM generate_subscripts(p_artifact_ids, 1) AS i;
