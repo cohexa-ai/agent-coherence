@@ -581,9 +581,10 @@ directory.
 | Store copy | `<temp>/ccs-store-check-<random>/state.db`, with a copy of `state.db-wal` or `state.db-journal` when the store's is not empty, and the files SQLite makes beside the copy while the check opens it. `<temp>` is the system temporary directory: `$TMPDIR` when it is set, usually `/tmp` otherwise | directory `0700`, files `0600` | Each check that finds a store to copy. Removed when the check returns |
 
 The copy holds everything `state.db` holds: the caller principal and mint
-nonce of each session that claimed one, and, with
-[retention](#durable-version-retention-opt-in) on, version bodies. Treat it
-like `state.db`. A check that ends without returning, because it was killed
+nonce of each session that claimed one, any
+[effect-outcome records](#effect-outcome-records) with their settle evidence
+verbatim, and, with [retention](#durable-version-retention-opt-in) on, version
+bodies. Treat it like `state.db`. A check that ends without returning, because it was killed
 (`kill`, which sends `SIGTERM`, or `SIGKILL`, for example from a host's
 timeout), leaves the directory behind; one stopped with Ctrl-C does not. When
 you purge a store's content, also remove any `ccs-store-check-*` directory left
@@ -607,6 +608,39 @@ A lock file that already exists is made `0600` when it is opened. Deleting the
 file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
+
+### Effect-outcome records
+
+Registry schema 11 adds an `effect_records` table to every SQLite store. A
+record is written only when a caller in process begins or settles a key
+through `CoordinatorService` on a `SqliteArtifactRegistry` (see
+[Effect-outcome record](guide.md#effect-outcome-record)); no HTTP route or MCP
+tool reads or writes one.
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, and the settle evidence verbatim with its SHA-256 |
+
+What this means for sensitive content:
+
+- **Evidence is stored verbatim.** The store keeps settle evidence byte for
+  byte, and `get_effect_record` returns it. Evidence should carry references,
+  such as a provider's charge, deployment or message id, never credentials,
+  tokens or personal data. No refusal and no exception carries evidence, and a
+  record's `repr` leaves it out, but a record read back and pickled carries it.
+- **Keys, owner ids and basis paths are stored as given.** A key or a basis
+  path that names a person or holds a secret puts it in the store, so choose
+  keys that do neither.
+- **No retention and no purge.** This release keeps every record for as long
+  as the store exists: there is no retention bound, no expiry and no way to
+  delete one record. To remove records, remove the store together with its
+  `-wal` and `-shm` sidecars, and any [store-check copy](#store-check-copy) a
+  killed check left behind.
+- **Deleting or restoring the store forgets keys.** Deleting `state.db`, or
+  putting back an older copy of it, loses every record begun since, and a
+  later begin of a forgotten key is admitted, so its effect can fire again.
+  Before restoring a copy, reconcile every effect begun after the copy was
+  taken.
 
 ### Durable version retention (opt-in)
 

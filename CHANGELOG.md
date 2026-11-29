@@ -140,6 +140,43 @@ Alpha — APIs may change before `v1.0`.
   `CommitUnconfirmed` raised when the connection is lost during a write, so
   the outcome is unknown and the caller re-reads first. The Real Postgres job
   runs the binding's tests.
+- **An effect-outcome record: a caller that drives a side effect outside the
+  library (a payment, a deploy, a message) records it under a key it owns
+  before the effect runs, so a retry after a timeout or a crash learns that the
+  effect may already have fired instead of firing it again.**
+  `CoordinatorService.effect_begin(key, *, payload_digest, basis_members,
+  caller, begun_at)` stores an `unknown` record holding the payload's SHA-256
+  digest (never the payload), every input the decision read as 1 to 64
+  `EffectBasisMember`s (`ccs.core.basis`), the caller's UUID as the owner and
+  the time, and answers `EffectBeginAdmitted`. Of two begins racing on one key,
+  exactly one is admitted. A begin on a key already recorded writes nothing
+  and answers `EffectBeginRefused` with the stored record and a reason:
+  `effect_outcome_unknown` while the record is `unknown`, whatever the digest;
+  `effect_already_confirmed` or `effect_key_rejected` for the same digest on a
+  settled record; `effect_payload_mismatch` for another digest on one. A
+  caller branches on the outcome's type, never on the record's state.
+  `effect_settle(key, *, caller, settled_as, evidence, settled_at)` moves an
+  `unknown` record to `confirmed` or `rejected` and keeps the evidence, one
+  JSON text of up to 4,096 UTF-8 bytes, verbatim. It refuses, in this order,
+  `effect_not_found`, `effect_not_owner` and `effect_already_settled`, which
+  reports the stored state and the evidence's SHA-256, never the evidence.
+  `get_effect_record(key)` reads a record back, or `None` for a key never
+  begun. The states describe the effect, which lives outside the library: the
+  store keeps what the caller reports and never verifies it. On
+  `SqliteArtifactRegistry` a begin or settle that returned has been synced at
+  `synchronous=FULL`, on macOS under `fullfsync` too, and an admission says
+  `durable=True`; the in-memory registry keeps records for the life of its
+  process and says `durable=False`. An input outside its bounds raises
+  `EffectInputInvalid` before anything is stored, and a registry that keeps no
+  effect records raises `EffectRecordUnsupported`; the service never keeps a
+  record in its own process instead. The verbs live on a separate, optional
+  registry capability, `EffectRecordStore` in
+  `ccs.coordinator.registry_protocol`, so `RegistryBase` is unchanged and a
+  registry written against it needs nothing new. There is no HTTP route or
+  MCP tool for the record. The guide's "Effect-outcome record" section
+  documents every reason and what a caller does with it, and
+  `tests/test_effect_records_docs.py` checks its reason table against
+  `EFFECT_REASONS`.
 
 ### Changed
 
@@ -245,6 +282,17 @@ Alpha — APIs may change before `v1.0`.
     answers it got before. The routes this leaves open are under **Known
     limitations**, and the guide's "Mixing plain and compare-and-swap writers"
     section documents the refusal, the recovery and those routes.
+- **Registry schema version 11 (forward-only).** Every SQLite store gains one
+  table, `effect_records`, for the effect-outcome record (under **Added**); no
+  other table changes. The coordinator migrates `.coherence/state.db`, and
+  `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
+  writer open, from version 10 or any earlier version, and there is no down
+  step: releases through 0.16.x refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
+  store with `schema_older` until a writer of this release opens it. Back up
+  `.coherence/` before the first start of this release; the guide's
+  "Upgrading from 0.16.1" section gives the steps.
 
 ### Fixed
 
