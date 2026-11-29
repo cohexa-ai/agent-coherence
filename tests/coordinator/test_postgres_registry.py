@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import inspect
 import os
+import pkgutil
 import re
 import sys
 import threading
@@ -25,6 +27,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from uuid import UUID, uuid4
 
 import pytest
@@ -53,8 +56,35 @@ def _unbound() -> PostgresArtifactRegistry:
     return object.__new__(PostgresArtifactRegistry)
 
 
+def _surface_members(surface: str) -> set[str]:
+    return {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == surface}
+
+
 def _base_members() -> set[str]:
-    return {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
+    return _surface_members("base")
+
+
+def _defines(name: str) -> bool:
+    """Whether the class really defines ``name``: present, and not a stub."""
+    member = getattr(PostgresArtifactRegistry, name, None)
+    return member is not None and "Not hosted yet" not in (inspect.getdoc(member) or "")
+
+
+# The renderer's modules: the script's assembly, its vocabulary, and every
+# ``_ddl_`` family. Every other module of the package is the binding's.
+_RENDERER_MODULES = frozenset({"provisioning", "_vocab"})
+
+
+def _binding_modules() -> list[ModuleType]:
+    """Every module of the binding, checked to include each module the
+    registry class is built from, so a scan over them cannot miss a family."""
+    package = importlib.import_module("ccs.coordinator.postgres")
+    names = sorted(info.name for info in pkgutil.iter_modules(package.__path__))
+    binding = [name for name in names if name not in _RENDERER_MODULES and not name.startswith("_ddl_")]
+    modules = [importlib.import_module(f"{package.__name__}.{name}") for name in binding]
+    built_from = {cls.__module__ for cls in PostgresArtifactRegistry.__mro__ if cls is not object}
+    assert built_from <= {module.__name__ for module in modules}, "a module the registry is built from goes unscanned"
+    return modules
 
 
 # --- structure and inputs (default suite) ---------------------------------------
@@ -72,8 +102,9 @@ def test_class_defines_every_base_member_and_declares_itself_incomplete() -> Non
     for name in _base_members():
         assert hasattr(PostgresArtifactRegistry, name), name
     assert isinstance(reg, RegistryBase)
-    assert not isinstance(reg, SqliteExtended)
-    assert not isinstance(reg, ForeignWriteDetection)
+    hosted = pg_registry.HOSTED_MEMBERS
+    assert isinstance(reg, SqliteExtended) is (_surface_members("sqlite_extended") <= hosted)
+    assert isinstance(reg, ForeignWriteDetection) is (_surface_members("detection") <= hosted)
 
 
 def test_unhosted_members_raise_naming_themselves() -> None:
@@ -85,10 +116,13 @@ def test_unhosted_members_raise_naming_themselves() -> None:
             getattr(reg, name)(uuid4(), uuid4())
 
 
-def test_hosted_members_are_real_base_members() -> None:
-    assert pg_registry.HOSTED_MEMBERS <= _base_members()
-    for name in pg_registry.HOSTED_MEMBERS:
-        assert "Not hosted yet" not in (inspect.getdoc(getattr(PostgresArtifactRegistry, name)) or ""), name
+def test_hosted_members_are_the_classified_members_the_class_defines() -> None:
+    """Every hosted name is a classified member the class defines for real,
+    and every classified member it defines for real is listed as hosted, so
+    the protocol checks above follow the list."""
+    hosted = pg_registry.HOSTED_MEMBERS
+    assert hosted <= set(MEMBER_CLASSIFICATION)
+    assert {name for name in MEMBER_CLASSIFICATION if _defines(name)} == hosted
 
 
 @pytest.mark.parametrize("schema", ["public", "PUBLIC", "pg_x", "a;b", "", "a" * 64])
@@ -266,19 +300,20 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
-    """Every read the module sends names the binding's tenant, except the bind
-    check, which reads the sentinel's reserved tenant; every function call
-    passes the tenant as its first argument."""
-    statements = {name: value for name, value in vars(pg_registry).items() if name.startswith("_SQL_")}
-    calls = {name: value for name, value in vars(pg_registry).items() if name.startswith("_CALL_")}
+    """Every read a binding module sends names the binding's tenant, except
+    the bind check, which reads the sentinel's reserved tenant; every function
+    call passes the tenant as its first argument."""
+    constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
+    statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
+    calls = {f"{module}.{name}": value for module, name, value in constants if name.startswith("_CALL_")}
     assert statements and calls, "no SQL constants found"
-    for name, sql in statements.items():
+    for where, (name, sql) in statements.items():
         if name == "_SQL_BIND_CHECK":
             assert "tenant_id = %s" in sql
             continue
-        assert re.search(r"\btenant_id = %s", sql), name
-    for name, sql in calls.items():
-        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), name
+        assert re.search(r"\btenant_id = %s", sql), where
+    for where, sql in calls.items():
+        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), where
 
 
 def test_session_keys_and_reap_handles_are_digests_of_the_token() -> None:
@@ -318,7 +353,8 @@ def test_no_direct_protected_column_mutation() -> None:
     functions: no string it holds writes a table or assigns a version, owner
     generation, commit token, state or claim. The live half is the privilege
     arm in the provisioning tests, where the calling role cannot write."""
-    assert _direct_writes(Path(inspect.getfile(pg_registry)).read_text()) == []
+    for module in _binding_modules():
+        assert _direct_writes(Path(inspect.getfile(module)).read_text()) == [], module.__name__
 
 
 @pytest.mark.parametrize(

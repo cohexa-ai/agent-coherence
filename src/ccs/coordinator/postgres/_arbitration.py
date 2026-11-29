@@ -1,0 +1,399 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""The binding's arbitration family: the optimistic commits (one artifact,
+one artifact under a basis, a batch), the pessimistic persist, and the state
+transitions, each one call to one of the store's functions."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+from uuid import UUID, uuid4
+
+from ccs.coordinator.postgres._connection import _ConnectionMixin
+from ccs.coordinator.postgres._vocab import (
+    OUTCOME_BASIS_MOVED,
+    OUTCOME_CORRUPTION,
+    OUTCOME_NOT_HELD,
+    OUTCOME_OTHER_HOLDER,
+    OUTCOME_STALE_READ_GENERATION,
+    OUTCOME_VERSION_MISMATCH,
+    OUTCOME_WIN,
+)
+from ccs.coordinator.postgres._wire import _key, _require_int, _unknown_outcome
+from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    EPOCH_BUMP_TRIGGERS,
+    SWEEP_RECLAIM_TRIGGERS,
+    BasisCasResult,
+    BasisMoved,
+    BasisRow,
+    CasResult,
+    MultiCasResult,
+    basis_comparands,
+    refusal_with_generation_pair,
+    require_basis_bindable,
+)
+from ccs.core.basis import canonical_registration
+from ccs.core.exceptions import (
+    COMMIT_UNCONFIRMED_REASON,
+    STALE_READ_GENERATION_REASON,
+    CommitNotAllowed,
+    CommitUnconfirmed,
+    OtherHolder,
+    StaleReadGeneration,
+)
+from ccs.core.states import MESIState, TransientState
+from ccs.core.types import (
+    Artifact,
+    CasCorruption,
+    CommitAllEntry,
+    MultiCommitConflict,
+    MultiCommitResult,
+)
+
+_SQL_BASIS_ROWS = (
+    "SELECT artifact_id, name, version FROM {sch}.artifacts "
+    "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
+)
+
+_CALL_SET_AGENT_STATE = (
+    "SELECT outcome, holder, captured_generation, owner_gen "
+    "FROM {sch}.set_agent_state(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_SET_TRANSIENT = "SELECT {sch}.set_agent_transient(%s, %s, %s, %s, %s)"
+_CALL_PERSIST = (
+    "SELECT outcome, captured_generation, owner_gen "
+    "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_COMMIT_IF_BASIS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
+    "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_COMMIT_ALL = (
+    "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
+    "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_COMMIT_CAS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
+)
+
+
+@dataclass(frozen=True)
+class _CasWrite:
+    """An optimistic commit's request, checked before anything is sent."""
+
+    expected_version: int
+    content_hash: str
+    size_tokens: int | None
+
+    def __post_init__(self) -> None:
+        _require_int("expected_version", self.expected_version)
+        if self.size_tokens is not None:
+            _require_int("size_tokens", self.size_tokens)
+        if not isinstance(self.content_hash, str):
+            raise ValueError(f"content_hash must be a string, not {self.content_hash!r}")
+
+
+_REFUSALS = frozenset(
+    {OUTCOME_VERSION_MISMATCH, OUTCOME_OTHER_HOLDER, OUTCOME_STALE_READ_GENERATION}
+)
+
+
+def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> CasResult:
+    """The shipped outcome of one arbitration row: the won artifact and the
+    agents it invalidated, a refusal carrying its deciding pair, or corruption."""
+    outcome, current, captured, owner, invalidated, name, size_tokens = row
+    if outcome == OUTCOME_WIN:
+        artifact = Artifact(
+            id=UUID(hex=_key(artifact_id)),
+            name=name,
+            version=current,
+            content_hash=content_hash,
+            size_tokens=size_tokens,
+        )
+        return artifact, [UUID(hex=agent) for agent in invalidated]
+    if outcome == OUTCOME_CORRUPTION:
+        return CasCorruption(current)
+    if outcome in _REFUSALS:
+        return refusal_with_generation_pair(outcome, current, (captured, owner))
+    raise _unknown_outcome(outcome)
+
+
+_COMMIT_TRIGGER = "commit"
+
+
+@dataclass(frozen=True)
+class _TransitionFlags:
+    """What a transition's trigger means, decided here from the shipped
+    trigger sets so the store never keeps a second copy of them."""
+
+    bumps_epoch: bool
+    reclaims: bool
+    captures_claim: bool
+    promotes_commit: bool
+
+    @classmethod
+    def for_trigger(cls, trigger: str) -> _TransitionFlags:
+        return cls(
+            bumps_epoch=trigger in EPOCH_BUMP_TRIGGERS,
+            reclaims=trigger in SWEEP_RECLAIM_TRIGGERS,
+            captures_claim=trigger in CLAIM_CAPTURE_TRIGGERS,
+            promotes_commit=trigger == _COMMIT_TRIGGER,
+        )
+
+
+def _transition_refusal(artifact_id: UUID, agent_id: UUID, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one transition row, or None for a win."""
+    outcome, holder, _captured, _owner = row
+    if outcome == OUTCOME_WIN:
+        return None
+    if outcome == OUTCOME_OTHER_HOLDER:
+        return OtherHolder(artifact_id, UUID(hex=holder) if holder else None)
+    if outcome == OUTCOME_NOT_HELD:
+        # Only a commit's promotion is refused this way, and the coordinator
+        # promotes after its persist landed: "nothing landed" would be false.
+        return CommitUnconfirmed(
+            f"{COMMIT_UNCONFIRMED_REASON} agent={agent_id} artifact={artifact_id} "
+            "(the write grant changed before the promotion)"
+        )
+    return _unknown_outcome(outcome)
+
+
+def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one persist row, or None when it landed."""
+    outcome, captured, owner = row
+    if outcome == OUTCOME_WIN:
+        return None
+    if outcome == OUTCOME_STALE_READ_GENERATION:
+        return StaleReadGeneration(
+            f"{STALE_READ_GENERATION_REASON} agent={agent_id} artifact={artifact_id} "
+            f"read_gen={captured} owner_gen={owner}",
+            captured_generation=captured,
+            owner_generation=owner,
+        )
+    if outcome == OUTCOME_NOT_HELD:
+        return CommitNotAllowed(
+            f"commit_not_allowed agent={agent_id} artifact={artifact_id} (write grant revoked)",
+            captured_generation=captured,
+            owner_generation=owner,
+        )
+    return _unknown_outcome(outcome)
+
+
+def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> MultiCasResult:
+    """The shipped outcome of a batch: corruption outranks every refusal, any
+    refusal refuses the batch, and otherwise every member won."""
+    refusals = {}
+    versions, invalidated = {}, {}
+    for member, outcome, current, captured, owner, peers in rows:
+        artifact_id = members[member]
+        if outcome == OUTCOME_CORRUPTION:
+            return CasCorruption(current)
+        if outcome == OUTCOME_WIN:
+            versions[artifact_id] = current
+            if peers:
+                invalidated[artifact_id] = tuple(UUID(hex=agent) for agent in peers)
+        elif outcome in _REFUSALS:
+            refusals[artifact_id] = refusal_with_generation_pair(outcome, current, (captured, owner))
+        else:
+            raise _unknown_outcome(outcome)
+    if refusals:
+        return MultiCommitConflict(per_artifact=refusals)
+    return MultiCommitResult(versions=versions, invalidated=invalidated)
+
+
+class _ArbitrationMixin(_ConnectionMixin):
+    """The commits, the persist and the transitions."""
+
+    # -- commits ----------------------------------------------------------------
+
+    def commit_cas(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> CasResult:
+        """One optimistic commit, arbitrated by the store in one call: the
+        version, another agent's write grant and the committer's fence claim,
+        in that order after corruption. A win invalidates every other copy and
+        leaves the committer SHARED; a refusal carries the pair that decided
+        it. ``content``, ``tick`` and ``trigger`` are accepted and unused: the
+        store keeps hashes, not bodies, and keeps no state log."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
+        (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
+        return _cas_result(artifact_id, row, content_hash)
+
+    def commit_cas_if_basis(
+        self,
+        basis: Mapping[UUID, int],
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> BasisCasResult:
+        """``commit_cas`` on the target only while every basis id, and the
+        target at ``expected_version``, is unchanged, compared in the same
+        call under the anchors of all of them. Any moved or vanished id
+        returns ``BasisMoved`` naming every one, and nothing is written."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        comparands = basis_comparands(basis, artifact_id, write.expected_version)
+        keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            write.expected_version,
+            content_hash,
+            uuid4().hex,
+            size_tokens,
+            list(keyed),
+            list(keyed.values()),
+        )
+        (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
+        if row[0] == OUTCOME_BASIS_MOVED:
+            return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
+        return _cas_result(artifact_id, row[:7], content_hash)
+
+    def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
+        """Every row whose registration (its id, dashed) or exact name is
+        asked, each once, in one tenant-scoped read."""
+        row_ids = sorted({UUID(canonical_registration(value)).hex for value in registrations})
+        wanted = sorted(set(names))
+        require_basis_bindable(len(row_ids) + len(wanted))
+        if not row_ids and not wanted:
+            return []
+        rows = self._read(_SQL_BASIS_ROWS, row_ids, wanted)
+        return [
+            BasisRow(artifact_id=UUID(hex=row_id), name=name, version=version, registration=str(UUID(hex=row_id)))
+            for row_id, name, version in rows
+        ]
+
+    def commit_all(
+        self,
+        agent_id: UUID,
+        writes: Mapping[UUID, CommitAllEntry],
+        *,
+        tick: int = 0,
+        trigger: str = "commit_all",
+    ) -> MultiCasResult:
+        """Commit every member or none, in one call: the store takes the
+        members' anchors in one shared order, decides each member as
+        ``commit_cas`` does, and applies all of them only when none was
+        refused. ``tick`` and ``trigger`` are accepted and unused."""
+        if not writes:
+            raise ValueError("commit_all needs at least one write")
+        members = {_key(artifact_id): UUID(hex=_key(artifact_id)) for artifact_id in writes}
+        checked = [
+            _CasWrite(entry.expected_version, entry.content_hash, entry.size_tokens) for entry in writes.values()
+        ]
+        params = (
+            _key(agent_id),
+            list(members),
+            [write.expected_version for write in checked],
+            [write.content_hash for write in checked],
+            [write.size_tokens for write in checked],
+            [uuid4().hex for _ in checked],
+        )
+        rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
+        return _multi_result(members, rows)
+
+    def set_artifact_and_content(
+        self,
+        artifact_id: UUID,
+        artifact: Artifact,
+        content: str,
+        *,
+        last_writer: UUID | None = None,
+        fence_agent_id: UUID | None = None,
+    ) -> None:
+        """Persist the artifact as given, in one call. With ``fence_agent_id``
+        the store first applies the read-generation fence, raising
+        ``StaleReadGeneration`` with the pair it compared, then refuses an
+        agent whose write grant another writer revoked with
+        ``CommitNotAllowed``; neither writes anything. ``content`` is accepted
+        and unused: the store keeps the hash, not the body. A missing artifact
+        raises ``KeyError``."""
+        size = None if artifact.size_tokens is None else _require_int("size_tokens", artifact.size_tokens)
+        params = (
+            _key(artifact_id),
+            None if fence_agent_id is None else _key(fence_agent_id),
+            artifact.name,
+            _require_int("version", artifact.version),
+            artifact.content_hash,
+            size,
+            None if last_writer is None else _key(last_writer),
+            uuid4().hex,
+        )
+        (row,) = self._mutate(_CALL_PERSIST, artifact_id, params)
+        refusal = _persist_refusal(artifact_id, fence_agent_id, row)
+        if refusal is not None:
+            raise refusal
+
+    # -- transitions --------------------------------------------------------------
+
+    def set_agent_state(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        state: MESIState,
+        *,
+        trigger: str = "unknown",
+        tick: int = 0,
+        content_hash: str | None = None,
+        observed: bool = True,
+    ) -> None:
+        """Move the agent to ``state`` in one call, with every rule the
+        trigger carries applied by the store under the anchor. Raises
+        ``OtherHolder`` when another agent holds the artifact for writing, and
+        ``CommitUnconfirmed`` when a commit would promote an agent that no
+        longer holds the artifact for writing, since the commit's persist ran
+        first; neither changes anything.
+        ``content_hash`` is accepted and unused: this registry keeps no state
+        log."""
+        flags = _TransitionFlags.for_trigger(trigger)
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            MESIState(state).name,
+            trigger,
+            _require_int("tick", tick),
+            flags.bumps_epoch,
+            flags.reclaims,
+            flags.captures_claim,
+            flags.promotes_commit,
+            bool(observed),
+        )
+        (row,) = self._mutate(_CALL_SET_AGENT_STATE, artifact_id, params)
+        refusal = _transition_refusal(artifact_id, agent_id, row)
+        if refusal is not None:
+            raise refusal
+
+    def set_agent_transient(
+        self, artifact_id: UUID, agent_id: UUID, transient_state: TransientState, *, entered_tick: int
+    ) -> None:
+        """Mark the agent's in-flight transition; creates an INVALID row when
+        the agent has none. KeyError when the artifact does not exist."""
+        name = TransientState(transient_state).name
+        params = (_key(artifact_id), _key(agent_id), name, _require_int("entered_tick", entered_tick))
+        self._mutate(_CALL_SET_TRANSIENT, artifact_id, params)
+
+    def clear_agent_transient(self, artifact_id: UUID, agent_id: UUID) -> None:
+        """Clear the agent's transient; a missing artifact or row changes nothing."""
+        self._mutate(_CALL_CLEAR_TRANSIENT, artifact_id, (_key(artifact_id), _key(agent_id)))
