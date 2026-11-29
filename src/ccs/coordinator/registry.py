@@ -22,11 +22,10 @@ from typing import (
 )
 from uuid import UUID, uuid4
 
-from ccs.core.basis import BASIS_MAX_MEMBERS, EffectBasisMember, canonical_registration
+from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNKNOWN_ARTIFACT_REASON,
-    EffectInputInvalid,
     StaleReadGeneration,
     WatchdogAbandoned,
 )
@@ -78,6 +77,8 @@ from .registry_protocol import (
     UncoverableRun,
     acquire_by_deadline,
     basis_comparands,
+    check_effect_basis_members,
+    check_effect_owner,
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
@@ -181,30 +182,6 @@ def _forget_on_record(record: ArtifactRecord, agent_id: UUID) -> int:
     ):
         per_agent.pop(agent_id, None)
     return int(had_row)
-
-
-def _checked_effect_basis(basis_members: object) -> tuple[EffectBasisMember, ...]:
-    """The basis in the caller's order, or :class:`EffectInputInvalid` for one a
-    record cannot hold: not a sequence, empty, past :data:`BASIS_MAX_MEMBERS`,
-    a member that is not an :class:`EffectBasisMember`, or a path or a
-    registration named twice (one input would then carry two reads)."""
-    if isinstance(basis_members, (str, bytes)) or not isinstance(basis_members, Sequence):
-        raise EffectInputInvalid("basis_members", "a basis is a sequence of effect basis members")
-    members = tuple(basis_members)
-    if not 1 <= len(members) <= BASIS_MAX_MEMBERS:
-        raise EffectInputInvalid("basis_members", f"a basis names 1 to {BASIS_MAX_MEMBERS} members")
-    if not all(isinstance(member, EffectBasisMember) for member in members):
-        raise EffectInputInvalid("basis_members", "every basis member must be an EffectBasisMember")
-    paths = [member.path for member in members]
-    registrations = [m.registration for m in members if m.registration is not None]
-    if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
-        raise EffectInputInvalid("basis_members", "a basis names each path and each registration once")
-    return members
-
-
-def _check_effect_owner(owner: object) -> None:
-    if not isinstance(owner, UUID):
-        raise EffectInputInvalid("owner", "the owner must be the caller principal's identity UUID")
 
 
 class ArtifactRegistry:
@@ -1596,8 +1573,8 @@ class ArtifactRegistry:
         with self._lock:
             check_effect_key(key)
             check_payload_digest(payload_digest)
-            basis = _checked_effect_basis(basis_members)
-            _check_effect_owner(owner)
+            basis = check_effect_basis_members(basis_members)
+            check_effect_owner(owner)
             refused = decide_effect_begin(self._effect_records.get(key), payload_digest)
             if refused is not None:
                 return refused
@@ -1628,7 +1605,7 @@ class ArtifactRegistry:
         land. A refusal writes nothing and never carries the evidence."""
         with self._lock:
             check_effect_key(key)
-            _check_effect_owner(owner)
+            check_effect_owner(owner)
             check_settled_as(settled_as)
             check_effect_evidence(evidence)
             answer = decide_effect_settle(

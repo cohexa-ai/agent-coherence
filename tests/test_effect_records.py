@@ -9,9 +9,7 @@ and a read returns the record. A begin on a recorded key is refused, never
 admitted again: that refusal is what stops a blind second fire.
 
 Every test runs on the shared ``registry`` fixture, so both registries answer
-the same scenarios. The SQLite arm is marked as an expected failure until the
-SQLite registry hosts the effect verbs; the mark is strict, so a left-over mark
-fails once they land.
+the same scenarios.
 
 The tests are in two groups:
 
@@ -88,20 +86,6 @@ EFFECT_VERBS = frozenset({"effect_begin", "effect_settle", "get_effect_record"})
 
 _RACE_ROUNDS = 25
 _JOIN_TIMEOUT = 10.0
-
-
-_SQLITE_AWAITS = pytest.mark.xfail(
-    strict=True,
-    reason="the SQLite registry does not host the effect verbs yet; the change "
-    "that adds them removes this mark",
-)
-
-
-@pytest.fixture(autouse=True)
-def _sqlite_arm_awaits_its_effect_verbs(request: pytest.FixtureRequest) -> None:
-    callspec = getattr(request.node, "callspec", None)
-    if callspec is not None and callspec.params.get("registry") == "sqlite":
-        request.applymarker(_SQLITE_AWAITS)
 
 
 def _begin(
@@ -623,9 +607,7 @@ def test_only_settle_can_produce_confirmed(registry) -> None:
     assert _effect_row_count(registry) == len(seeded)
 
 
-@pytest.mark.parametrize(
-    "backend", ["memory", pytest.param("sqlite", marks=_SQLITE_AWAITS)]
-)
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_effect_verbs_write_no_state_log_entry_and_keep_the_sequence(
     backend: str, tmp_path: Path
 ) -> None:

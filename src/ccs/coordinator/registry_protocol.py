@@ -51,7 +51,7 @@ from typing import (
 )
 from uuid import UUID
 
-from ccs.core.basis import EffectBasisMember
+from ccs.core.basis import BASIS_MAX_MEMBERS, EffectBasisMember
 from ccs.core.exceptions import (
     CHECKPOINT_ALREADY_REGISTERED_REASON,
     CHECKPOINT_NOT_THE_RECEIVER_REASON,
@@ -70,6 +70,7 @@ from ccs.core.exceptions import (
     HANDOFF_SUCCESSOR_UNKNOWN_REASON,
     HANDOFF_VERSION_UNCONFIRMED_REASON,
     CheckpointRegistrationRefused,
+    EffectInputInvalid,
     ForgetRefused,
     RegistryLockTimeout,
 )
@@ -946,8 +947,36 @@ def forget_refusal(agent_id: UUID, artifact_id: UUID) -> ForgetRefused:
 # ---------------------------------------------------------------------------
 # Effect-outcome record decisions. Both registries call these with the record
 # they hold for a key, inside the hold or transaction that applies the answer,
-# so the begin and settle rules cannot drift between them.
+# so the begin and settle rules cannot drift between them. The two input checks
+# below are shared the same way: both registries refuse the same basis and the
+# same owner before anything is stored.
 # ---------------------------------------------------------------------------
+
+
+def check_effect_basis_members(basis_members: object) -> tuple[EffectBasisMember, ...]:
+    """The basis in the caller's order, or :class:`EffectInputInvalid` for one a
+    record cannot hold: not a sequence, empty, past :data:`BASIS_MAX_MEMBERS`,
+    a member that is not an :class:`EffectBasisMember`, or a path or a
+    registration named twice (one input would then carry two reads)."""
+    if isinstance(basis_members, (str, bytes)) or not isinstance(basis_members, Sequence):
+        raise EffectInputInvalid("basis_members", "a basis is a sequence of effect basis members")
+    members = tuple(basis_members)
+    if not 1 <= len(members) <= BASIS_MAX_MEMBERS:
+        raise EffectInputInvalid("basis_members", f"a basis names 1 to {BASIS_MAX_MEMBERS} members")
+    if not all(isinstance(member, EffectBasisMember) for member in members):
+        raise EffectInputInvalid("basis_members", "every basis member must be an EffectBasisMember")
+    paths = [member.path for member in members]
+    registrations = [m.registration for m in members if m.registration is not None]
+    if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
+        raise EffectInputInvalid("basis_members", "a basis names each path and each registration once")
+    return members
+
+
+def check_effect_owner(owner: object) -> None:
+    """Raise :class:`EffectInputInvalid` unless ``owner`` is a UUID: the caller
+    principal's identity, which only a settle by the same identity matches."""
+    if not isinstance(owner, UUID):
+        raise EffectInputInvalid("owner", "the owner must be the caller principal's identity UUID")
 
 
 def decide_effect_begin(

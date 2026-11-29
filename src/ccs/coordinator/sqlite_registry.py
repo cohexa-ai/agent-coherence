@@ -89,10 +89,13 @@ unlocked.
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import logging
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import warnings
@@ -120,7 +123,7 @@ try:
 except ImportError:  # pragma: no cover - Windows has no flock
     fcntl = None  # type: ignore[assignment]
 
-from ccs.core.basis import canonical_registration
+from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     CROSS_RUNTIME_SCHEMA_REASON,
     REGISTRY_META_INCOMPLETE_REASON,
@@ -140,15 +143,25 @@ from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.path_fold import FoldProfile, tidy_path
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_STATE_UNKNOWN,
     TRANSFER_STATUS_WITHDRAWN,
     Artifact,
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_evidence,
+    check_effect_key,
+    check_payload_digest,
+    check_settled_as,
 )
 
 from .fold_merge import (
@@ -195,6 +208,10 @@ from .registry_protocol import (
     UncoverableRun,
     acquire_by_deadline,
     basis_comparands,
+    check_effect_basis_members,
+    check_effect_owner,
+    decide_effect_begin,
+    decide_effect_settle,
     decide_transfer_grant,
     forget_refusal,
     moved_basis_ids,
@@ -640,6 +657,62 @@ CREATE TABLE effect_records (
     evidence_sha256 TEXT
 )
 """
+
+# The insert-if-absent a begin admits with: ``rowcount`` 1 is the admission, 0
+# a recorded key. ``ON CONFLICT(key) DO NOTHING`` rather than ``INSERT OR
+# IGNORE``: only the key conflict is the refusal; a NOT NULL violation still
+# raises.
+_EFFECT_BEGIN_SQL = (
+    "INSERT INTO effect_records (key, payload_digest, state, owner, basis, "
+    "basis_digest, begun_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
+)
+# The settle, fenced on the record still being unknown: a settled record never
+# changes again.
+_EFFECT_SETTLE_SQL = (
+    "UPDATE effect_records SET state = ?, settled_at = ?, evidence = ?, "
+    "evidence_sha256 = ? WHERE key = ? AND state = ?"
+)
+# Column order is ``_effect_record_from_row``'s contract.
+_EFFECT_READ_SQL = (
+    "SELECT key, payload_digest, state, owner, basis, begun_at, settled_at, "
+    "evidence, evidence_sha256 FROM effect_records WHERE key = ?"
+)
+
+# The durable transaction's settings as literal statements: a PRAGMA takes no
+# bound parameter, so a level read back from the connection is restored through
+# these maps rather than interpolated.
+_SYNCHRONOUS_PRAGMAS = {
+    0: "PRAGMA synchronous=OFF",
+    1: "PRAGMA synchronous=NORMAL",
+    2: "PRAGMA synchronous=FULL",
+    3: "PRAGMA synchronous=EXTRA",
+}
+_FULLFSYNC_PRAGMAS = {0: "PRAGMA fullfsync=OFF", 1: "PRAGMA fullfsync=ON"}
+# On macOS a plain fsync() returns before the drive has flushed its write cache;
+# only F_FULLFSYNC waits for it, and SQLite issues that only when asked.
+_FULL_SYNC_BARRIER = sys.platform == "darwin"
+
+
+def _effect_basis_text(basis: tuple[EffectBasisMember, ...]) -> str:
+    """The basis as stored: each member's wire form in the caller's order, as
+    canonical JSON (sorted keys, compact separators, ASCII-only)."""
+    return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
+
+
+def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
+    key, payload_digest, state, owner, basis, begun_at, settled_at, evidence, evidence_sha256 = row
+    return EffectRecord(
+        key=key,
+        payload_digest=payload_digest,
+        state=state,
+        owner=UUID(hex=owner),
+        basis=tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis)),
+        begun_at=begun_at,
+        settled_at=settled_at,
+        evidence_sha256=evidence_sha256,
+        evidence=evidence,
+    )
+
 
 # The liveness join: a record's columns, then its artifact's version and last
 # update, read by ONE statement so the version a record is judged against is
@@ -1533,7 +1606,9 @@ class SqliteArtifactRegistry:
     ) -> None:
         """The steps of a writer open past the connect."""
         # WAL for concurrent readers + bounded busy_timeout for write contention.
-        # synchronous=NORMAL is durable enough for non-financial use.
+        # synchronous=NORMAL is durable enough for non-financial use; an
+        # effect-record write raises it to FULL for its own transaction
+        # (_durable_txn), since its caller acts on the answer.
         #
         # busy_timeout=1500ms per v0.1.1 KTD-K REVISED ordering rule (lowered
         # from 2000ms). SQLite's busy_timeout is per-LOCK-ACQUISITION retry
@@ -1552,6 +1627,12 @@ class SqliteArtifactRegistry:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=1500")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        if _FULL_SYNC_BARRIER:
+            # An effect record commits under fullfsync (_durable_txn); a later
+            # checkpoint copies it into the main file and lets the WAL frames
+            # holding it be overwritten, so the checkpoint needs the same
+            # barrier, or a drive that reorders writes can lose the record.
+            self._conn.execute("PRAGMA checkpoint_fullfsync=ON")
         self._conn.execute("PRAGMA foreign_keys=ON")
         # Tighten the sidecars again post-WAL-enable: if SQLite created them at
         # the journal_mode switch above (before our pre-touch could win the
@@ -3344,6 +3425,53 @@ class SqliteArtifactRegistry:
                 f"rejected. Open it read-write (the embedder) to mutate."
             )
 
+    @contextmanager
+    def _durable_txn(self) -> Iterator[None]:
+        """One ``BEGIN IMMEDIATE`` whose ``COMMIT`` is synced at
+        ``synchronous=FULL`` (on macOS under ``fullfsync`` too), for a write
+        whose caller acts on the answer: at the store's NORMAL, a commit
+        acknowledged just before a power loss can be lost.
+
+        SQLite refuses to change the level inside a transaction, and the level
+        belongs to the one connection every handler thread shares. So, under
+        the registry lock, the current settings are read, the durable ones set,
+        and only then the transaction begun; the settings read first come back
+        once it has committed or rolled back. They are left alone when a
+        failed ``ROLLBACK`` leaves the transaction open: the restore would fail
+        there and hide the error that got it there.
+
+        Refuses with ``RuntimeError`` before issuing any statement when a
+        transaction is already open on the connection: joined, it could not
+        raise the level, and its ``ROLLBACK`` would discard the open
+        transaction's work. A raise rather than an ``assert``, which ``-O``
+        strips."""
+        with self._lock:
+            if self._conn.in_transaction:
+                raise RuntimeError(
+                    "a durable transaction cannot start while another is already "
+                    "open on this connection"
+                )
+            restore = [_SYNCHRONOUS_PRAGMAS[self._conn.execute("PRAGMA synchronous").fetchone()[0]]]
+            if _FULL_SYNC_BARRIER:
+                restore.append(
+                    _FULLFSYNC_PRAGMAS[self._conn.execute("PRAGMA fullfsync").fetchone()[0]]
+                )
+            try:
+                self._conn.execute("PRAGMA synchronous=FULL")
+                if _FULL_SYNC_BARRIER:
+                    self._conn.execute("PRAGMA fullfsync=ON")
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+            finally:
+                if not self._conn.in_transaction:
+                    for statement in restore:
+                        self._conn.execute(statement)
+
     def _capture_version_sql(
         self, artifact_id: UUID, version: int, content: bytes | str
     ) -> None:
@@ -3993,6 +4121,129 @@ class SqliteArtifactRegistry:
                 (identity.hex,),
             ).fetchone()
         return row[0] if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records
+    # ------------------------------------------------------------------
+    #
+    # The begin and the settle each check their inputs inside the hold and
+    # before any SQL, then run ONE _durable_txn: the caller acts on the answer,
+    # so it is on disk before it returns. A refusal is answered from the record
+    # read in that transaction and never goes through _deny: it is no grant
+    # conflict. None of them emits a state-log entry or takes a sequence
+    # number: an effect record is not coherence state, and replay never sees
+    # it.
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``; see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        The insert-if-absent and the read of a recorded key share one durable
+        transaction under ``_lock``, so of two racing begins exactly one is
+        admitted. An admission reports ``durable=True``: it returns only after
+        its commit is synced, and the record survives a restart."""
+        self._guard_writable()
+        with self._lock:
+            check_effect_key(key)
+            check_payload_digest(payload_digest)
+            basis = check_effect_basis_members(basis_members)
+            check_effect_owner(owner)
+            basis_text = _effect_basis_text(basis)
+            basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
+            with self._durable_txn():
+                inserted = self._conn.execute(
+                    _EFFECT_BEGIN_SQL,
+                    (
+                        key,
+                        payload_digest,
+                        EFFECT_STATE_UNKNOWN,
+                        owner.hex,
+                        basis_text,
+                        basis_digest,
+                        begun_at,
+                    ),
+                ).rowcount
+                if inserted == 1:
+                    record = EffectRecord(
+                        key=key,
+                        payload_digest=payload_digest,
+                        state=EFFECT_STATE_UNKNOWN,
+                        owner=owner,
+                        basis=basis,
+                        begun_at=begun_at,
+                    )
+                    return EffectBeginAdmitted(record, durable=True)
+                refused = decide_effect_begin(self._read_effect_record(key), payload_digest)
+        if refused is None:
+            raise RuntimeError("an effect key conflicted on insert yet has no record")
+        return refused
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        owner: UUID,
+        settled_as: str,
+        evidence: str,
+        settled_at: float,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome the caller reconciled for ``key``; see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        The record is read, decided and written in one durable transaction,
+        and the write is fenced on the record still being ``unknown``. A
+        refusal writes nothing and never carries the evidence."""
+        self._guard_writable()
+        with self._lock:
+            check_effect_key(key)
+            check_effect_owner(owner)
+            check_settled_as(settled_as)
+            check_effect_evidence(evidence)
+            with self._durable_txn():
+                answer = decide_effect_settle(
+                    self._read_effect_record(key),
+                    owner=owner,
+                    settled_as=settled_as,
+                    evidence=evidence,
+                    settled_at=settled_at,
+                )
+                if isinstance(answer, EffectSettled):
+                    settled = answer.record
+                    written = self._conn.execute(
+                        _EFFECT_SETTLE_SQL,
+                        (
+                            settled.state,
+                            settled.settled_at,
+                            settled.evidence,
+                            settled.evidence_sha256,
+                            key,
+                            EFFECT_STATE_UNKNOWN,
+                        ),
+                    ).rowcount
+                    if written != 1:
+                        # Rolled back: a settle that changed no row must not
+                        # answer as one that landed.
+                        raise RuntimeError("the effect record was not unknown at its settle")
+        return answer
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The record for ``key``, evidence included, or ``None`` for a key
+        never begun. A plain read, so it serves a read-only open too."""
+        with self._lock:
+            return self._read_effect_record(key)
+
+    def _read_effect_record(self, key: str) -> EffectRecord | None:
+        # The caller holds _lock (and, for the begin and settle, the transaction).
+        row = self._conn.execute(_EFFECT_READ_SQL, (key,)).fetchone()
+        return _effect_record_from_row(row) if row is not None else None
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)
