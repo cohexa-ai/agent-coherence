@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import math
 import secrets
 import string
 import threading
@@ -19,6 +20,7 @@ from typing import Callable, Iterable, Iterator, Literal, Mapping, Optional, Seq
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
+from ccs.core import commit_landing
 from ccs.core.basis import (
     ANSWER_HOLD,
     ANSWER_PROCEED,
@@ -33,6 +35,7 @@ from ccs.core.basis import (
     TargetRefusal,
     classify_member,
 )
+from ccs.core.commit_landing import FileProbe, ProbeFailed
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_CLAIMED_REASON,
@@ -66,6 +69,7 @@ from ccs.core.exceptions import (
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
+    CommitLanding,
     CommitNotAllowed,
     ForgetRefused,
     GiverFenced,
@@ -476,6 +480,7 @@ class _BasisWrite:
     content_hash: str
     size_tokens: int | None
     issued_at_tick: int
+    landing_claim: LandingClaim | None = None
 
 
 @dataclass(frozen=True)
@@ -489,6 +494,58 @@ class _CasAdmission:
     identity: UUID
     admitted: TransferRecord | None
     victim_states: dict[UUID, MESIState]
+
+
+@dataclass(frozen=True)
+class LandingClaim:
+    """A compare-and-swap committer's word that it writes the committed bytes
+    to the file after its win (#670).
+
+    ``committer`` is the caller's session-level identity, the one a plain
+    write's ``caller`` is compared with; ``probe`` is the committer's probe of
+    the file taken before it committed, or :class:`ProbeFailed` when that
+    probe raised. A win that carries one marks the artifact (see
+    :meth:`CoordinatorService.write`). Only the coordinator's routes pass one,
+    for requests that name a file: an in-process caller's bytes are already on
+    disk, or no client writes them later."""
+
+    committer: UUID
+    probe: FileProbe | ProbeFailed
+
+
+@dataclass(frozen=True)
+class _LandingMark:
+    """A win whose bytes may not have replaced the file yet: its committer,
+    the version it recorded, the committer's probe from before the commit (or
+    :class:`ProbeFailed`) and the :func:`time.monotonic` instant the mark was
+    set."""
+
+    committer: UUID
+    version: int
+    committer_probe: FileProbe | ProbeFailed
+    set_at: float
+
+
+@dataclass(frozen=True)
+class _LandingCheck:
+    """What a commit-landing check that refused nothing found: the rows whose
+    marks an admit drops, and whether one of them would have refused the
+    writer had the bound not lifted it."""
+
+    lifted: tuple[UUID, ...] = ()
+    expired: bool = False
+
+
+class WriteSignals(list[InvalidationSignal]):
+    """What :meth:`CoordinatorService.write` returns: the invalidation
+    signals, plus whether this admit passed a commit-landing mark that only
+    the bound had lifted (``commit_landing_expired_admit``)."""
+
+    def __init__(
+        self, signals: Iterable[InvalidationSignal] = (), *, commit_landing_expired_admit: bool = False
+    ) -> None:
+        super().__init__(signals)
+        self.commit_landing_expired_admit = commit_landing_expired_admit
 
 
 class CallerPrincipalUncached(Exception):
@@ -666,6 +723,15 @@ class CoordinatorService:
         self._caller_principal_lock = threading.Lock()
         self._caller_principals: dict[UUID, str | None] = {}
         self._caller_principal_binds = 0
+        # Commit-landing marks (#670), ``{artifact_id: _LandingMark}``: a
+        # compare-and-swap win recorded before its bytes replace the file.
+        # Read and written only inside a ``registry.abort_guard`` hold, the
+        # one registry lock every compare-and-swap commit and the plain-write
+        # acquire take, so a mark and a check are totally ordered without a
+        # lock of their own, and never peeked at outside it (correctness
+        # never rides the GIL). In memory only: a restart loses every mark,
+        # and no store or protocol changes.
+        self._commit_landing_marks: dict[UUID, _LandingMark] = {}
 
     def register_artifact(
         self,
@@ -2084,6 +2150,7 @@ class CoordinatorService:
         resolve: BasisResolve | None = None,
         abort: threading.Event | None = None,
         deadline: float | None = None,
+        landing_claim: LandingClaim | None = None,
     ) -> BasisCommitResult:
         """Compare-and-swap ``target`` only while every member of ``basis``
         is still what the caller read.
@@ -2116,7 +2183,10 @@ class CoordinatorService:
           its invalidation signals, with the handoff labelled as a commit does.
 
         ``abort`` is the handler watchdog's: set before the registry lock is
-        won, nothing runs (``WatchdogAbandoned``)."""
+        won, nothing runs (``WatchdogAbandoned``).
+
+        ``landing_claim`` marks a win for the commit-landing check, inside the
+        same hold, as :meth:`commit_cas` does."""
         registration_required = resolve is None
         members = _validated_basis(basis, registration_required=registration_required)
         compared = _with_target(
@@ -2130,6 +2200,7 @@ class CoordinatorService:
             content_hash=_commit_hash(content, content_hash),
             size_tokens=size_tokens,
             issued_at_tick=issued_at_tick,
+            landing_claim=landing_claim,
         )
         with self._basis_hold(abort=abort, deadline=deadline):
             resolved = self._resolve_basis(compared, resolve)
@@ -2165,6 +2236,7 @@ class CoordinatorService:
             refusal = _target_refusal(write.target.path, result)
             return BasisCommitResult(BasisCommitAnswer(answer=ANSWER_HOLD, target=refusal))
         updated, signals = self._settle_cas_win(admission, result, write.issued_at_tick)
+        self._mark_commit_landing(target_id, updated.version, write.landing_claim)
         won = BasisCommitAnswer(
             answer=ANSWER_PROCEED, committed=CommittedTarget(write.target.path, updated.version)
         )
@@ -2515,7 +2587,8 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         caller: UUID | None = None,
         if_unheld: bool = False,
-    ) -> list[InvalidationSignal]:
+        editor_probe: FileProbe | ProbeFailed | None = None,
+    ) -> WriteSignals:
         """Request write ownership by invalidating peers and granting EXCLUSIVE.
 
         Wrapped in :meth:`registry.abort_guard` (finding A6): if the handler
@@ -2534,7 +2607,31 @@ class CoordinatorService:
         with :class:`OtherHolder`, and nothing changes. The check runs inside
         the same hold as the grant, so two such writers never both win, among
         the writers of this one service: a second read-write registry on the
-        same store is outside that hold."""
+        same store is outside that hold.
+
+        ``editor_probe`` is the writer's probe of its file, taken outside the
+        hold, or :class:`ProbeFailed`; ``None`` (the default) skips the
+        commit-landing check (#670), as for an in-process writer. With one,
+        the write is refused with :class:`CommitLanding`, before the
+        other-holder check and before anything changes, while a commit-landing
+        mark on the artifact or another row of its fold bucket is in force and
+        ``caller`` (or ``agent_id``) is not the mark's committer. The
+        committer's own write is never refused. A mark is in force until the
+        first of: the artifact's version moves; a probe taken after the mark
+        was set shows a different file than the committer's probe did (a
+        failed probe shows nothing, and a mark whose committer's probe failed
+        is lifted by no probe); ``COMMIT_LANDING_TTL_SEC`` passes since it was
+        set. The refusal's ``expires_in_sec`` is the whole-second ceiling of
+        the time left.
+
+        Returns the invalidation signals as a :class:`WriteSignals`, a list.
+        Its ``commit_landing_expired_admit`` is True when this admit passed a
+        mark that would have refused it and that only the bound lifted: the
+        one sign that a commit never landed, or landed after the bound and
+        overwrote this write. An admit drops the lifted marks it passed, so
+        each is reported once; a refused write drops none, and the
+        committer's own admit leaves a mark only the bound lifted for the
+        next writer it would have refused."""
         with self.registry.abort_guard(abort):
             return self._write_impl(
                 agent_id=agent_id,
@@ -2542,6 +2639,7 @@ class CoordinatorService:
                 issued_at_tick=issued_at_tick,
                 caller=caller,
                 if_unheld=if_unheld,
+                editor_probe=editor_probe,
             )
 
     def _write_impl(
@@ -2552,18 +2650,30 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         caller: UUID | None = None,
         if_unheld: bool = False,
-    ) -> list[InvalidationSignal]:
+        editor_probe: FileProbe | ProbeFailed | None = None,
+    ) -> WriteSignals:
         artifact = self._require_artifact(artifact_id)
         identity = caller if caller is not None else agent_id
         # Before the acquire: a giver's re-acquire must never invalidate
         # the successor's read and then meet it as another holder. Every row
         # of the fold bucket, since the acquire demotes the writers of all.
         self._refuse_bucket_giver(artifact_id, identity)
+        # Before the first state write too, so a refusal changes nothing.
+        landing = (
+            _LandingCheck()
+            if editor_probe is None
+            else self._refuse_commit_landing(artifact, identity, editor_probe)
+        )
         admitted = self._live_transfer_record(artifact_id)
         if if_unheld:
             # Before the first state write, so a refusal changes nothing,
             # transfer labels included.
             self._refuse_other_holder(artifact_id, agent_id)
+        # Every refusal has passed. Only an admit drops the lifted marks, so
+        # one the bound lifted is still there for the next admit to count if
+        # this write was refused.
+        for row_id in landing.lifted:
+            del self._commit_landing_marks[row_id]
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2602,7 +2712,7 @@ class CoordinatorService:
         self.registry.clear_agent_transient(artifact_id, agent_id)
         self._validate_single_writer(artifact_id)
         self._label_live_transfer(admitted, identity)
-        return signals
+        return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
 
     def upgrade(
         self,
@@ -2779,11 +2889,17 @@ class CoordinatorService:
         content: bytes | str | None = None,
         abort: threading.Event | None = None,
         caller: UUID | None = None,
+        landing_claim: LandingClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit under the A6 abort guard (see _commit_cas_impl).
 
         ``caller`` is the caller's session-level identity; ``None``
-        compares ``agent_id`` itself, so a library agent is unchanged."""
+        compares ``agent_id`` itself, so a library agent is unchanged.
+
+        ``landing_claim`` marks a win, inside the same hold, so that until
+        its bytes reach the file another session's plain write that brings a
+        probe is refused (see :meth:`write`). A newer win on the artifact
+        replaces the mark. Without a claim nothing is marked."""
         with self.registry.abort_guard(abort):
             return self._commit_cas_impl(
                 agent_id=agent_id,
@@ -2794,6 +2910,7 @@ class CoordinatorService:
                 size_tokens=size_tokens,
                 content=content,
                 caller=caller,
+                landing_claim=landing_claim,
             )
 
     def _commit_cas_impl(
@@ -2807,6 +2924,7 @@ class CoordinatorService:
         size_tokens: int | None = None,
         content: bytes | str | None = None,
         caller: UUID | None = None,
+        landing_claim: LandingClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit via an atomic version-checked CAS.
 
@@ -2887,7 +3005,9 @@ class CoordinatorService:
             # Typed retry-eligible conflict: no mutation happened in the
             # registry, so emit no invalidation signals and surface it as-is.
             return result
-        return self._settle_cas_win(admission, result, issued_at_tick)
+        updated, signals = self._settle_cas_win(admission, result, issued_at_tick)
+        self._mark_commit_landing(artifact_id, updated.version, landing_claim)
+        return updated, signals
 
     def _admit_cas(
         self, artifact_id: UUID, agent_id: UUID, caller: UUID | None
@@ -2969,6 +3089,7 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
         caller: UUID | None = None,
+        landing_claims: Mapping[UUID, LandingClaim] | None = None,
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         """Atomic multi-artifact publish (SB-18) under the A6 abort guard.
 
@@ -2983,10 +3104,18 @@ class CoordinatorService:
         compares ``agent_id`` itself. A member the caller handed off under a live
         record refuses the whole batch with :class:`GiverFenced`; a WIN labels
         each member's live record completed or overtaken.
+
+        ``landing_claims`` maps a member's artifact id to its claim: a WIN
+        marks each claimed member inside the same hold, as :meth:`commit_cas`
+        marks its artifact. A member without a claim is not marked.
         """
         with self.registry.abort_guard(abort):
             return self._commit_all_impl(
-                agent_id=agent_id, writes=writes, issued_at_tick=issued_at_tick, caller=caller
+                agent_id=agent_id,
+                writes=writes,
+                issued_at_tick=issued_at_tick,
+                caller=caller,
+                landing_claims=landing_claims or {},
             )
 
     def _commit_all_impl(
@@ -2996,6 +3125,7 @@ class CoordinatorService:
         writes: Mapping[UUID, CommitAllEntry],
         issued_at_tick: int = 0,
         caller: UUID | None = None,
+        landing_claims: Mapping[UUID, LandingClaim],
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         if not writes:
             raise CoherenceError("commit_all requires a non-empty write-set")
@@ -3056,6 +3186,7 @@ class CoordinatorService:
                     )
                 )
             self._validate_single_writer(art_id)
+            self._mark_commit_landing(art_id, new_version, landing_claims.get(art_id))
         for record in admitted.values():
             self._label_live_transfer(record, identity)
         return result, signals
@@ -3068,6 +3199,7 @@ class CoordinatorService:
         caller: UUID,
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
+        landing_claims: Mapping[UUID, LandingClaim] | None = None,
     ) -> (
         tuple[MultiCommitResult, list[InvalidationSignal]]
         | MultiCommitConflict
@@ -3089,6 +3221,9 @@ class CoordinatorService:
         ``artifact_not_in_cut`` (the whole batch is rejected). Outcome maps
         ``commit_all`` verbatim (WIN → ``(result, signals)``; HELD →
         ``MultiCommitConflict``; corruption RAISES).
+
+        ``landing_claims`` passes to :meth:`commit_all` unchanged: a claim
+        names the caller as committer, never the token-derived committer id.
         """
         if not writes:
             raise CoherenceError("session_commit_all requires a non-empty write-set")
@@ -3127,6 +3262,7 @@ class CoordinatorService:
             issued_at_tick=issued_at_tick,
             abort=abort,
             caller=caller,
+            landing_claims=landing_claims,
         )
 
     def create_workspace_checkpoint(
@@ -3879,6 +4015,53 @@ class CoordinatorService:
                 if peer_id != agent_id and state in _M_OR_E_STATES:
                     raise OtherHolder(artifact_id, peer_id)
 
+    def _mark_commit_landing(
+        self, artifact_id: UUID, version: int, claim: LandingClaim | None
+    ) -> None:
+        """Mark a compare-and-swap win that carries a landing claim, replacing
+        any earlier mark on the artifact. Caller holds the win's own abort
+        guard, so no plain write's check runs between the win and its mark."""
+        if claim is not None:
+            self._commit_landing_marks[artifact_id] = _LandingMark(
+                claim.committer, version, claim.probe, time.monotonic()
+            )
+
+    def _refuse_commit_landing(
+        self, artifact: Artifact, identity: UUID, probe: FileProbe | ProbeFailed
+    ) -> _LandingCheck:
+        """Raise :class:`CommitLanding` when a mark on ``artifact``, or on
+        another row of its fold bucket, is in force and ``identity`` is not
+        its committer. Otherwise answer the lifted marks the write drops once
+        admitted, and whether one that would have refused ``identity`` was
+        lifted by the bound alone. Changes nothing. Caller holds the abort
+        guard."""
+        # Most writes meet no mark at all: skip the fold-bucket query then.
+        if not self._commit_landing_marks:
+            return _LandingCheck()
+        now = time.monotonic()
+        # Read at check time, so the bound has one home.
+        bound = commit_landing.COMMIT_LANDING_TTL_SEC
+        lifted: list[UUID] = []
+        expired = False
+        for row_id in (artifact.id, *self._fold_bucket_peers(artifact.id)):
+            mark = self._commit_landing_marks.get(row_id)
+            if mark is None:
+                continue
+            if _landing_shown(mark, self.registry.get_artifact(row_id), probe):
+                lifted.append(row_id)
+            elif mark.committer == identity:
+                # Never refused by its own mark, so its admit past the bound
+                # is no sign the commit failed to land: the mark stays for
+                # the next writer it would have refused to count.
+                continue
+            elif now - mark.set_at >= bound:
+                lifted.append(row_id)
+                expired = True
+            else:
+                expires_in_sec = math.ceil(bound - (now - mark.set_at))
+                raise CommitLanding(artifact.name, mark.version, expires_in_sec)
+        return _LandingCheck(tuple(lifted), expired)
+
     def _fold_bucket_peers(self, artifact_id: UUID) -> list[UUID]:
         """The artifact's fold-bucket siblings; none on a registry that keeps
         names exact (the in-memory one keeps no index)."""
@@ -4406,6 +4589,28 @@ def _verb_answer(record: TransferRecord, *, reason: str | None = None) -> Transf
         reason=reason,
         status=record.status,
         counterparty=record.counterparty,
+    )
+
+
+def _landing_shown(
+    mark: _LandingMark, row: Artifact | None, probe: FileProbe | ProbeFailed
+) -> bool:
+    """Whether a rule other than the bound lifts ``mark``: its row's version
+    moved (or the row is gone), or ``probe`` was taken after the mark was set
+    and shows a different file than the committer's probe did. Every volume
+    compare-and-swap renames a fresh file over the target, so a landing always
+    changes the file's identity. A probe taken before the mark cannot show
+    that commit landing, and a failed probe shows nothing. When the
+    committer's own probe failed there is nothing to compare with, so no probe
+    lifts the mark. A content hash never lifts a mark: bytes identical to the
+    file's would match before the rename."""
+    if row is None or row.version != mark.version:
+        return True
+    return (
+        isinstance(probe, FileProbe)
+        and isinstance(mark.committer_probe, FileProbe)
+        and probe.taken_at > mark.set_at
+        and probe != mark.committer_probe
     )
 
 

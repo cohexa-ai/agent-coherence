@@ -27,6 +27,20 @@ read/write/reacquire contract (Unit 2) builds on it: :meth:`CoherentVolume.read`
 registers a SHARED view, :meth:`CoherentVolume.write` acquires EXCLUSIVE (or
 fails closed on a stale-view deny), and :meth:`CoherentVolume.reacquire`
 recovers from the sticky strict deny. The ``install()`` shim (Unit 3) is next.
+
+**A compare-and-swap commit lands after it is recorded (#670, #248).** A
+compare-and-swap (``write_cas``, ``write_cas_at``, ``atomic_publish``,
+``commit_if_basis``) is confirmed at the coordinator first and renamed over the
+file afterwards. A plain :meth:`CoherentVolume.write` from another volume made
+between the two would be overwritten by that rename while both calls reported
+success, so every ``write()`` asks the coordinator to refuse it inside that
+window. The Python coordinator refuses it, on the files it holds strict, with
+:class:`~ccs.core.exceptions.CommitLanding` and nothing written, until the
+commit's bytes land, a later commit moves the version, or the commit-landing
+bound passes. The committer's own writes are never refused by its own commit.
+The Node coordinator, and Python coordinators from before the guard, admit
+such a write as before; :attr:`CoherentVolume.guards_commit_landing` says which
+kind the volume attached to.
 """
 
 from __future__ import annotations
@@ -102,6 +116,7 @@ from ccs.core.basis import (
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_CLAIMED_REASON,
+    COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
     GIVER_FENCED_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -120,6 +135,7 @@ from ccs.core.exceptions import (
     CoherenceDegradedWarning,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
     CoordinatorFailed,
@@ -391,6 +407,46 @@ _PUBLISH_HELD_REASON = (
     "written). reacquire() and rebuild the publish from the fresh versions."
 )
 
+# The committer's own branch of every compare-and-swap commit's
+# CommitUnconfirmed (#670), the rule the MCP swg_write_cas next step gives. A
+# commit recorded at the coordinator whose bytes never reached disk refuses
+# other sessions' plain writes until the commit-landing bound passes, but
+# never the committer's own: its plain write() of the bytes heals the file.
+# The commit may instead never have reached the coordinator, which the
+# committer cannot tell, and a peer may have committed since. Landed, the
+# peer's bytes come back from the re-read, and nothing refuses a plain write
+# over them, so they go to a merge and a compare-and-swap. Still landing, the
+# peer's commit refuses the committer's write with CommitLanding on a guarding
+# coordinator, whose text then applies; a coordinator that does not guard
+# (the Node one, or a Python one from before the guard) admits that write and
+# the peer's bytes overwrite it, so there the committer waits out the bound
+# before writing. The second form is a multi-member publish's, whose members
+# are each such a commit.
+_OWN_CAS_UNLANDED_BRANCH = (
+    "If a re-read returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on, someone else committed: merge your change into "
+    "them and compare-and-swap at the version that read returned. If a re-read "
+    "is refused, or returns exactly the bytes your change was based on, and "
+    "this volume's guards_commit_landing is True, write your bytes now with a "
+    "plain write() from this volume: your own commit does not hold it back. If "
+    "that write() raises CommitLanding, another session's commit is landing: "
+    "follow its message instead. If guards_commit_landing is not True, wait "
+    "about a second between reads, for up to about a minute, before you write."
+)
+_OWN_PUBLISH_UNLANDED_BRANCH = (
+    "If a re-read of a member returns bytes that are neither the publish's nor "
+    "exactly the bytes this publish was based on for it, someone else "
+    "committed: merge the publish's change into them and compare-and-swap at "
+    "the version that read returned. If a re-read of a member is refused, or "
+    "returns exactly the bytes this publish was based on for it, and this "
+    "volume's guards_commit_landing is True, write the bytes this publish sent "
+    "for it now with a plain write() from this volume: the publish's own commit "
+    "does not hold it back. If that write() raises CommitLanding, another "
+    "session's commit is landing: follow its message instead. If "
+    "guards_commit_landing is not True, wait about a second between reads, for "
+    "up to about a minute, before you write."
+)
+
 # What a multi-member atomic_publish raises (CommitUnconfirmed) when the batch
 # commit is not confirmed, or is answered with nothing this client can
 # classify: whether it landed at the coordinator is unknown, and CAS-first
@@ -399,13 +455,13 @@ _PUBLISH_UNCONFIRMED_MESSAGE = (
     "atomic_publish commit was not confirmed (the coordinator answered that "
     "its commit is unconfirmed); whether the batch landed at the coordinator "
     "is unknown, and no file was written. Re-read every member, and retry only "
-    "if the publish is absent."
+    "if the publish is absent. " + _OWN_PUBLISH_UNLANDED_BRANCH
 )
 _PUBLISH_UNCLASSIFIABLE_MESSAGE = (
     "atomic_publish commit was answered with no outcome this client can "
     "classify (not a win, and no reason); whether the batch landed at the "
     "coordinator is unknown, and no file was written. Re-read every member, "
-    "and retry only if the publish is absent."
+    "and retry only if the publish is absent. " + _OWN_PUBLISH_UNLANDED_BRANCH
 )
 
 
@@ -426,7 +482,7 @@ def _publish_unanswered_message(status: int | None = None) -> str:
         f"atomic_publish commit could not be confirmed: the coordinator {_coordinator_answered(status)}, "
         "so whether the batch landed at the coordinator is unknown, and no file "
         "was written. Re-read every member, and retry only if the publish is "
-        "absent."
+        f"absent. {_OWN_PUBLISH_UNLANDED_BRANCH}"
     )
 
 
@@ -571,7 +627,8 @@ def _unconfirmed_basis_commit_message(rel: str) -> str:
     return (
         f"commit of {rel} under its basis was not confirmed (the coordinator answered "
         "that its outcome is unknown); whether it landed is unknown, and the write did "
-        "not touch disk. Re-read the target, and retry only if the commit is absent."
+        "not touch disk. Re-read the target, and retry only if the commit is absent. "
+        f"{_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -583,7 +640,7 @@ def _unclassifiable_basis_commit_message(rel: str) -> str:
         f"commit of {rel} under its basis was answered with nothing this client can "
         "classify (no proceed or hold it can read); whether it landed is unknown, and "
         "the write did not touch disk. Re-read the target, and retry only if the "
-        "commit is absent."
+        f"commit is absent. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -624,7 +681,7 @@ def _publish_failed_message(reason: str) -> str:
         "whether the batch landed at the coordinator is unknown, and no file was "
         "written. Re-read every member, and retry only if the publish is absent: "
         "judge by the content read back, not the versions, which can move to this "
-        "batch while the old bytes are still on disk."
+        f"batch while the old bytes are still on disk. {_OWN_PUBLISH_UNLANDED_BRANCH}"
     )
 
 
@@ -650,7 +707,7 @@ def _unanswered_cas_message(rel: str, status: int | None = None) -> str:
     return (
         f"OCC commit of {rel} could not be confirmed: the coordinator {_coordinator_answered(status)}, "
         "so whether it landed is unknown, and the write did not touch disk. "
-        "Re-read, and retry only if it is absent."
+        f"Re-read, and retry only if it is absent. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -677,7 +734,7 @@ def _failed_cas_message(rel: str, reason: str) -> str:
         "so whether it landed is unknown, and the write did not touch disk. "
         "Re-read, and retry only if it is absent: judge by the content read back, "
         "not the version, which can move to this commit while the old bytes are "
-        "still on disk."
+        f"still on disk. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -853,6 +910,15 @@ def _fold_view_of(status: object) -> _FoldView:
         )
     profile = status.get("fold_profile")
     return _FoldView(_FOLD_PROFILES.get(profile, "none") if isinstance(profile, str) else "none")
+
+
+def _guards_commit_landing_of(status: object) -> bool | None:
+    """Whether a default-tier ``/status`` answer advertises the commit-landing
+    refusal (#670): only a JSON ``true`` does. ``None`` for an answer that is
+    not a JSON object, which says nothing either way."""
+    if not isinstance(status, dict):
+        return None
+    return status.get("pre_edit_commit_landing") is True
 
 
 #: How to make a coordinator a volume starts enforce the volume's globs.
@@ -1100,7 +1166,7 @@ def _unclassifiable_cas_message(rel: str) -> str:
         f"OCC commit of {rel} was answered with no outcome this client can "
         "classify (not a win, and no reason); whether it landed at the "
         "coordinator is unknown, and the write did not touch disk. Re-read, "
-        "and retry only if it is absent."
+        f"and retry only if it is absent. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -1127,17 +1193,33 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 
 # Split-pair read refusal. Byte-stable (no path/version interpolation) so a
 # model's retry loop sees identical text each attempt (KTD-P).
+# "About a minute" is the commit-landing bound (COMMIT_LANDING_TTL_SEC, #670),
+# which a test pins: within it a peer's commit still reaching disk may yet
+# land, and past it a refusal is bytes no commit will replace. Its last
+# sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
+# since a committer re-reading after a CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
     "stale read refused: the bytes on disk are not the content the coordinator "
     "records at its current version, so no version is returned for them. A "
     "peer's commit still reaching disk clears on its own: reacquire() and read "
-    "again, retrying with backoff for a few seconds. Only a refusal that "
-    "outlasts that means the bytes on disk were never recorded (an out-of-band "
-    "edit, a commit whose disk write failed, or a write() whose commit did not "
-    "reach the coordinator), and reading again does not clear it: write() the "
-    "bytes reacquire() returned, or your merge of them, to record them, and read "
-    "again. A write made while a peer's commit is still reaching disk is "
-    "overwritten when that commit lands."
+    "again, retrying with backoff for up to about a minute. Until that commit "
+    "lands, or that minute passes, a plain write() of the file is refused with "
+    "CommitLanding; a coordinator without that guard admits it, and the commit "
+    "overwrites it when it lands. Only a refusal that outlasts the minute means "
+    "the bytes on disk were never recorded (an out-of-band edit, a commit whose "
+    "disk write failed, or a write() whose commit did not reach the "
+    "coordinator), and reading again does not clear it: write() the bytes "
+    "reacquire() returned, or your merge of them, to record them, and read "
+    "again. If your own compare-and-swap of this file raised CommitUnconfirmed, "
+    "a read that returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on means someone else committed: merge your change "
+    "into them and compare-and-swap at the version that read returned. While "
+    "reads are refused, or when a read returns exactly the bytes your change "
+    "was based on, write your bytes now with a plain write() from the same "
+    "volume, but only if this volume's guards_commit_landing is True; if that "
+    "raises CommitLanding, another session's commit is landing: follow its "
+    "message instead. If guards_commit_landing is not True, wait about a "
+    "second between reads, for up to about a minute, before you write."
 )
 
 
@@ -1594,6 +1676,10 @@ class CoherentVolume:
         # What the latest operator view said about the opted-in refusal. Only
         # refuse mode reads it, right after the view that set it.
         self._advertises_if_unheld = False
+        # Whether the coordinator this volume attached to refuses a write inside
+        # another session's compare-and-swap landing window (#670), from the
+        # default /status every attach reads; None when that read failed.
+        self._guards_commit_landing: bool | None = None
         self._on_error = on_error
         self._on_stale_read = on_stale_read
         self._on_stale_write = on_stale_write
@@ -1759,6 +1845,9 @@ class CoherentVolume:
         self._read_incarnations.clear()
         self._read_handoffs.clear()
         self._endpoint = None
+        # What the parent's attach read; the child answers for itself once
+        # it re-attaches.
+        self._guards_commit_landing = None
         self._needs_reattach = True
         self._last_committed_hash.clear()
         self._last_observed_hash.clear()  # SB-23: child re-seeds its own baselines
@@ -1898,6 +1987,30 @@ class CoherentVolume:
         return self._endpoint is not None
 
     @property
+    def guards_commit_landing(self) -> bool | None:
+        """Whether the coordinator this volume attached to refuses a
+        :meth:`write` made while another session's compare-and-swap commit of
+        the file has not reached disk (#670), raising
+        :class:`~ccs.core.exceptions.CommitLanding`: it advertises
+        ``pre_edit_commit_landing`` on its default ``/status``.
+
+        ``True``: it does, on the files it holds strict. ``False``: it does
+        not (the Node coordinator, or a Python coordinator from before the
+        guard), so such a write is admitted and is overwritten when the
+        commit lands. ``None``: cannot tell, because this volume's attach
+        could not read that status, or it has not attached (including after a
+        fork, until the child's first request attaches it again). Read at
+        every attach, whatever the volume's managed globs; an attach never
+        fails for it. Read-only; sends nothing.
+
+        A ``remote_endpoint`` volume reports ``False`` once its attach reads
+        the status, whatever the coordinator advertises: it sends its paths
+        as keys, and the coordinator guards only writes of the files it holds,
+        so neither its plain writes nor its compare-and-swap commits are part
+        of the guard, even between two remote volumes."""
+        return self._guards_commit_landing
+
+    @property
     def principal_claim_outcome(self) -> PrincipalClaimOutcome:
         """What this session's last caller-principal claim settled — the
         ``PrincipalClaim`` vocabulary, plus :data:`PRINCIPAL_CLAIM_NOT_ATTEMPTED`
@@ -1971,6 +2084,8 @@ class CoherentVolume:
         A remote coordinator's disk is not this volume's, so its records stay
         keyed exactly and its paths are sent as keys; a local attach keys them
         by the profile the coordinator advertises."""
+        # Cannot tell until this attach reads the coordinator's status.
+        self._guards_commit_landing = None
         if self._remote_endpoint is not None:
             self._attach_remote()
         else:
@@ -2014,6 +2129,10 @@ class CoherentVolume:
             self._endpoint = None
             return
         self._endpoint = endpoint
+        # This volume names its files as keys, and the coordinator marks and
+        # checks only file-named commits, so none of its writes is guarded
+        # whatever the status advertises (#670).
+        self._guards_commit_landing = False
         self._claim_principal()
 
     # --- spawn-with-strict --------------------------------------------------
@@ -2146,13 +2265,17 @@ class CoherentVolume:
         """The fold fields of the default ``/status`` tier, which every
         coordinator serves; the operator tier the glob check reads is not
         served by a Node coordinator of plugin 0.6.0 or earlier. Only the
-        failure's type is named, never its text."""
+        failure's type is named, never its text. The same answer says whether
+        the coordinator guards a commit's landing window
+        (:attr:`guards_commit_landing`), which a volume with no managed globs,
+        whose attach reads no operator view, needs too."""
         try:
             status = _coordinator_get(self._endpoint, "/status")
         except CoordinatorUnavailable as exc:
             return _FoldView("none", f"{type(exc).__name__} reading /status", unanswered=True)
         except Exception as exc:  # any other failure to read it is "cannot tell"
             return _FoldView("none", f"{type(exc).__name__} reading /status")
+        self._guards_commit_landing = _guards_commit_landing_of(status)
         return _fold_view_of(status)
 
     def _enforcement_failure(self, enforcement: ManagedGlobEnforcement) -> str:
@@ -2559,6 +2682,29 @@ class CoherentVolume:
         gives it back, or :meth:`reacquire` or another verb that starts a new
         attempt releases it.
 
+        **Inside a peer's commit-landing window (#670).** Every write, on any
+        path, asks the coordinator to refuse it while another session's
+        compare-and-swap commit of the file (``write_cas``, ``write_cas_at``,
+        ``atomic_publish``, ``commit_if_basis``) is recorded but its bytes have
+        not replaced the file yet: written now, it would be overwritten when
+        they land. The Python coordinator refuses it, on a file it holds strict,
+        with :class:`~ccs.core.exceptions.CommitLanding`, a ``StaleView``, in
+        both ``on_error`` modes; nothing is written and no grant is taken. A
+        request the coordinator could not decide in time is answered
+        ``degraded: true`` instead, which degrade mode warns about and writes
+        through, so that write is not guarded. Do
+        not mix plain and compare-and-swap writes on one file: wait about a
+        second, then :meth:`read_with_version` and :meth:`write_cas_at` at the
+        version that read returns. The refusal lifts when the commit's bytes
+        land, when a later commit moves the version, or when the commit-landing
+        bound (``COMMIT_LANDING_TTL_SEC``, about a minute) passes; past it a plain
+        write heals a commit that never reached disk. This volume's own
+        compare-and-swap commits never refuse its own writes, including after
+        :meth:`reacquire`, a ``CommitUnconfirmed`` or a
+        ``PublishMaterializationError``. The Node coordinator and Python
+        coordinators from before the guard admit the write as before;
+        :attr:`guards_commit_landing` says which this volume attached to.
+
         Also prevents the **foreign-edit clobber** (content-CAS, write surface):
         on a managed (strict) path, if the file on disk changed out-of-band since
         this instance last read/wrote it, the write is denied with
@@ -2650,7 +2796,13 @@ class CoherentVolume:
         # pre-edit: acquire EXCLUSIVE, or be denied because we are INVALID. A
         # principal refusal proves no grant was taken too — the coordinator
         # refuses before any mutation — so it withdraws the record like a deny.
-        pre_edit: dict[str, object] = {"session_id": self._session_id, "path": rel}
+        # Every write asks to be refused while another session's compare-and-
+        # swap of the file has not landed (#670), on any path: which paths are
+        # strict is the coordinator's policy, and a coordinator that does not
+        # know the key admits as before. A refusal took no grant either.
+        pre_edit: dict[str, object] = {
+            "session_id": self._session_id, "path": rel, "on_commit_landing": "refuse",
+        }
         if opts_in:
             pre_edit["if_unheld"] = True
         try:
@@ -2660,7 +2812,7 @@ class CoherentVolume:
             raise
         if isinstance(resp, dict) and resp.get("ok") is False and (
             resp.get("status") == "stale"
-            or resp.get("reason") in (GIVER_FENCED_REASON, OTHER_HOLDER_REASON)
+            or resp.get("reason") in (GIVER_FENCED_REASON, OTHER_HOLDER_REASON, COMMIT_LANDING_REASON)
         ):
             withdraw_record()
         if resp is not None:
@@ -3881,7 +4033,9 @@ class CoherentVolume:
         """
         reason = resp.get("reason")
         if reason == COMMIT_UNCONFIRMED_REASON:
-            raise CommitUnconfirmed(self._deny_reason(resp))
+            # The coordinator's own text first, verbatim, then the committer's
+            # branch (#670), which no coordinator text carries.
+            raise CommitUnconfirmed(f"{self._deny_reason(resp).rstrip('.')}. {_OWN_CAS_UNLANDED_BRANCH}")
         if not isinstance(reason, str):
             raise CommitUnconfirmed(_unclassifiable_cas_message(rel))
         if _is_failure_envelope(resp):
@@ -5855,7 +6009,9 @@ class CoherentVolume:
         (``degraded: true``) with ``ok`` not false is an infra failure and routes
         through ``on_error``. ``unavailable`` is both: an opted-in request's deny,
         so it raises here. Only an opted-in request is answered it or a pre-edit
-        ``other_holder``, and refuse mode is strict-only.
+        ``other_holder``, and refuse mode is strict-only. A pre-edit
+        ``commit_landing`` raises :class:`~ccs.core.exceptions.CommitLanding`
+        in both modes.
         """
         if not isinstance(resp, dict):
             return
@@ -5878,6 +6034,12 @@ class CoherentVolume:
             # takes the CAS retry, but that classification never sees this answer.
             if resp.get("reason") == OTHER_HOLDER_REASON:
                 raise self._other_holder_refusal(resp, rel)
+            # Another session's compare-and-swap of the file has not landed
+            # (#670): typed, so a caller tells it from a stale view by value.
+            if resp.get("reason") == COMMIT_LANDING_REASON:
+                raise CommitLanding(
+                    rel, _wire_int(resp, "committed_version"), _wire_int(resp, "expires_in_sec")
+                )
             if resp.get("reason") == UNAVAILABLE_REASON:
                 raise CoordinatorFailed(_undecided_grant_message(rel))
             raise StaleView(self._deny_reason(resp))

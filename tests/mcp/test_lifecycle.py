@@ -405,10 +405,12 @@ def test_a_refuse_mode_start_a_coordinator_cannot_honour_ends_on_one_line_and_ex
 def test_a_displace_mode_write_sends_only_the_requests_it_always_sent(
     tmp_path: Path, monkeypatch, wire: _Wire, on_held: str | None
 ) -> None:
-    """Without refuse mode, ``swg_write`` asks the coordinator what it asked
-    before the option existed: a pre-edit with no ``if_unheld``, then the
+    """Without refuse mode, ``swg_write`` sends no ``if_unheld``: a pre-edit
+    carrying only what every write sends (its session, path and attempt, and
+    the ``on_commit_landing`` request every write makes, #670), then the
     post-edit, and nothing else. Prevents a server started without the option
-    opting its writes in, or paying an extra request for the option."""
+    opting its writes in to ``if_unheld``, or paying an extra request for the
+    option."""
     monkeypatch.setenv("SWG_ROOT", str(tmp_path))
     monkeypatch.setenv("SWG_MANAGED", "data/**")
     if on_held is None:
@@ -427,7 +429,8 @@ def test_a_displace_mode_write_sends_only_the_requests_it_always_sent(
 
     assert structured == {"ok": True, "path": "data/shared.txt"}
     assert routes == [_PRE_EDIT, _POST_EDIT]
-    assert sorted(pre_edit) == ["agent_id", "path", "session_id"]
+    assert sorted(pre_edit) == ["agent_id", "on_commit_landing", "path", "session_id"]
+    assert pre_edit["on_commit_landing"] == "refuse"
     assert (tmp_path / "data/shared.txt").read_bytes() == b"v2"
 
 

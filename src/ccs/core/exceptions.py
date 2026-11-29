@@ -8,6 +8,8 @@ from __future__ import annotations
 from typing import Protocol, TypeGuard
 from uuid import UUID
 
+from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
+
 # Wire-stable reason string for the retry-eligible OCC precondition where a peer
 # invalidated the caller in the window BETWEEN its fresh read and its CAS. Defined
 # ONCE here so the coordinator server's response mapping
@@ -650,6 +652,10 @@ STALE_VIEW_REASON = "stale_view"
 #: effect fence's hold for the same answer carries it as well, beside
 #: ``hold_cause`` :data:`HOLD_SPLIT_PAIR`.
 SPLIT_PAIR_REASON = "split_pair"
+#: The instance reason of :class:`CommitLanding`: a plain write refused because
+#: another session's compare-and-swap commit of the file has not reached disk
+#: yet (#670). The MCP mapper keys it by its class like any other stale view.
+COMMIT_LANDING_REASON = "commit_landing"
 COMMIT_PREEMPTED_REASON = "commit_preempted"
 VIEW_WEDGED_REASON = "view_wedged"
 COMMIT_UNCONFIRMED_REASON = "commit_unconfirmed"
@@ -1308,6 +1314,40 @@ class StaleView(CoherenceError):
     #: instances AND when the coordinator never confirmed a generation.
     expected_generation: int | None = None
     current_generation: int | None = None
+
+
+class CommitLanding(StaleView):
+    """A plain write was refused, and nothing was written, because another
+    session's compare-and-swap commit of the file is recorded but its bytes have
+    not replaced the file yet: writing now would be overwritten by that commit.
+
+    Carries :data:`COMMIT_LANDING_REASON` on the class; consumers classify by
+    type or ``.reason``, never by the message. ``path`` names the file,
+    ``committed_version`` the version the commit recorded and ``expires_in_sec``
+    how long the refusal can last. The constructor never parses its arguments.
+    The message leaves out the version (it is relayed verbatim to a model, where
+    a version reads as a value to compare-and-swap at) and tells the caller to
+    wait a moment, so an ``except StaleView`` retry loop does not spin through
+    the window.
+    """
+
+    reason = COMMIT_LANDING_REASON
+
+    def __init__(self, path: object, committed_version: object, expires_in_sec: object) -> None:
+        super().__init__(
+            f"{COMMIT_LANDING_REASON}: nothing was written. Another session's compare-and-swap commit "
+            "of this file has not reached disk yet. Do not mix plain write() with compare-and-swap "
+            "writes (write_cas, write_cas_at, atomic_publish, commit_if_basis) on one file. "
+            "Wait about a second, then read_with_version() and write_cas_at() at the version that read "
+            f"returns. If reads still refuse after {COMMIT_LANDING_TTL_SEC:g} seconds, the commit never "
+            "reached disk and a plain write() heals it."
+        )
+        self.path = path
+        self.committed_version = committed_version
+        self.expires_in_sec = expires_in_sec
+
+    def __reduce__(self) -> tuple[type[CommitLanding], tuple[object, object, object]]:
+        return (type(self), (self.path, self.committed_version, self.expires_in_sec))
 
 
 class CommitPreempted(_CarriesGenerationPair, CoherenceError):

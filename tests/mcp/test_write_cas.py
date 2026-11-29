@@ -16,6 +16,7 @@ import pytest
 
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
 from ccs.core.exceptions import CasVersionConflict
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION
 from ccs.mcp.server import (
@@ -462,9 +463,23 @@ def test_read_description_names_the_write_recovery_for_a_lasting_refusal() -> No
     # Whole word: "swg_write_cas" is already in the description and says nothing
     # about recovering from a refused read.
     assert re.search(r"\bswg_write\b", _READ_DESC)
-    # ...and only after retrying, since a peer's commit still reaching disk
-    # clears on its own and a write made inside that window is overwritten.
-    assert "few seconds" in _READ_DESC
+    # ...and only after retrying for the commit-landing bound, since a peer's
+    # commit still reaching disk clears on its own within it.
+    assert COMMIT_LANDING_TTL_SEC == 60.0, "the bound moved: reword 'about a minute' in the read description"
+    assert "about a minute" in _READ_DESC and "few seconds" not in _READ_DESC
+
+
+def test_read_description_says_which_coordinator_refuses_a_write_made_sooner() -> None:
+    """A write made while a peer's commit is still reaching disk is refused
+    ``commit_landing`` on this package's coordinator and is overwritten
+    without that guard, as on the Claude Code plugin's coordinator. The last
+    sentence says both, and where ``swg_status`` tells them apart. Prevents a
+    description that is false on one coordinator or the other."""
+    last = " ".join(_READ_DESC.split(" SINGLE-HOST", 1)[0].split()).rsplit(". ", 1)[-1]
+
+    for words in ("commit_landing", "this package's coordinator", "the Claude Code plugin's",
+                  "overwritten", "guards_commit_landing"):
+        assert words in last, (words, last)
 
 
 def test_read_description_names_a_write_whose_commit_did_not_reach_the_coordinator() -> None:
