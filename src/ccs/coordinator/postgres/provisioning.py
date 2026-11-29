@@ -6,8 +6,9 @@
 :func:`render_provisioning_sql` returns the schema the binding needs as one
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
-``set_artifact_and_content``, the transient pair, ``capture_version_vector``
-and the session reads ``session_cut`` and ``session_owner``), and their
+``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
+the session reads ``session_cut`` and ``session_owner``, and the sweep's
+``session_handles``, ``session_total`` and ``release_session``), and their
 privileges. This module only emits
 text, as :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports
 no database driver and nothing in the library applies the script.
@@ -42,11 +43,15 @@ the functions, SELECT on the artifact, agent-state and commit-token tables and
 USAGE on the schema, nothing more: no write privilege on any table, so every
 change goes through a function, and no CREATE in the schema, which would let
 it shadow a table inside the functions' pinned ``search_path``. EXECUTE is the
-only authorization for a change. The session tables are not readable: a
+only authorization for a change. Sessions are keyed by the SHA-256 of their
+token, computed by the binding, so no token reaches the store and a key that
+is not such a digest is refused. The session tables are not readable: a
 session's pins and owner come back only from ``session_cut`` and
-``session_owner``, which take its token, so the role cannot list the session
-tokens, which callers hold as bearer values. The SELECT it does hold is
-table-wide, across tenants. The tenant, agent and state a caller passes are
+``session_owner``, which take its key. The sweep's enumeration lists each
+session by its reap handle, the SHA-256 of its key, which releases the session
+but reads nothing, so the role can list, count and release sessions but read
+only one it can already name. The SELECT the role does hold is table-wide,
+across tenants. The tenant, agent and state a caller passes are
 taken as given, never checked against the caller, so grant EXECUTE only to the
 coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
@@ -248,6 +253,7 @@ _COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
 _BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
 _SESSION_READ_ARG_TYPES = "text, text"
+_SESSION_LIST_ARG_TYPES = "text"
 _CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
 
 
@@ -265,6 +271,10 @@ _STATES_SQL = _sql_names(MESIState)
 _TRANSIENT_STATES_SQL = _sql_names(TransientState)
 
 _READABLE_TABLES = ("artifacts", "agent_states", "commit_tokens")
+# A session key is a SHA-256 digest in lowercase hex; its reap handle is the
+# SHA-256 of the key's 32 bytes. Both are rendered into the session tables.
+_KEY_IS_DIGEST_SQL = "session_key ~ '^[0-9a-f]{64}$'"
+_REAP_HANDLE_SQL = "GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 _SCHEMA_DDL = """\
@@ -334,23 +344,33 @@ CREATE TABLE {sch}.anchor (
 -- with the session's owner binding below. Neither table admits the reserved
 -- tenant: a capture of nothing finds no missing artifact there, so only these
 -- checks keep it from writing an owner row under the sentinel's tenant.
+-- A session is keyed by the SHA-256 of its token, which the binding computes,
+-- so no token reaches the store; anything but a digest is refused. The key
+-- reads a session's rows. The reap handle, the SHA-256 of the key, is all the
+-- enumeration lists: it releases a session but reads nothing.
 CREATE TABLE {sch}.session_pins (
     tenant_id     text NOT NULL,
-    session_token text NOT NULL,
+    session_key   text NOT NULL,
     artifact_id   text NOT NULL,
     version       bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token, artifact_id),
-    CHECK (tenant_id <> '{sentinel_tenant}')
+    reap_handle   text NOT NULL {reap_handle},
+    PRIMARY KEY (tenant_id, session_key, artifact_id),
+    CHECK (tenant_id <> '{sentinel_tenant}'),
+    CHECK ({key_is_digest})
 );
+CREATE INDEX session_pins_by_handle ON {sch}.session_pins (tenant_id, reap_handle);
 
 CREATE TABLE {sch}.session_meta (
     tenant_id       text NOT NULL,
-    session_token   text NOT NULL,
+    session_key     text NOT NULL,
     owner           text NOT NULL,
     created_at_tick bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token),
-    CHECK (tenant_id <> '{sentinel_tenant}')
+    reap_handle     text NOT NULL {reap_handle},
+    PRIMARY KEY (tenant_id, session_key),
+    CHECK (tenant_id <> '{sentinel_tenant}'),
+    CHECK ({key_is_digest})
 );
+CREATE INDEX session_meta_by_handle ON {sch}.session_meta (tenant_id, reap_handle);
 
 -- Every commit token a write landed with, and the version it wrote, recorded
 -- in the same call that moved the artifact. The artifact row keeps only the
@@ -903,7 +923,7 @@ $ccs$;
 -- one and writes nothing.
 CREATE FUNCTION {sch}.capture_version_vector(
     p_tenant_id text,
-    p_session_token text,
+    p_session_key text,
     p_artifact_ids text[],
     p_owner text,
     p_created_at_tick bigint,
@@ -931,26 +951,26 @@ BEGIN
         cut_versions := NULL;
         RETURN;
     END IF;
-    INSERT INTO session_pins AS p (tenant_id, session_token, artifact_id, version)
-        SELECT p_tenant_id, p_session_token, c.id, c.version
+    INSERT INTO session_pins AS p (tenant_id, session_key, artifact_id, version)
+        SELECT p_tenant_id, p_session_key, c.id, c.version
         FROM unnest(cut_ids, cut_versions) AS c(id, version)
         ORDER BY c.id COLLATE "C"
-        ON CONFLICT (tenant_id, session_token, artifact_id) DO UPDATE SET version = excluded.version;
+        ON CONFLICT (tenant_id, session_key, artifact_id) DO UPDATE SET version = excluded.version;
     IF p_owner IS NOT NULL THEN
-        INSERT INTO session_meta AS m (tenant_id, session_token, owner, created_at_tick)
-            VALUES (p_tenant_id, p_session_token, p_owner, coalesce(p_created_at_tick, 0))
-            ON CONFLICT (tenant_id, session_token) DO UPDATE
+        INSERT INTO session_meta AS m (tenant_id, session_key, owner, created_at_tick)
+            VALUES (p_tenant_id, p_session_key, p_owner, coalesce(p_created_at_tick, 0))
+            ON CONFLICT (tenant_id, session_key) DO UPDATE
                 SET owner = excluded.owner, created_at_tick = excluded.created_at_tick;
     END IF;
 END;
 $ccs$;
 
 -- Read one session's pins or its owner. The role cannot read the session
--- tables, so it learns a session's rows only by naming its token; nothing
--- here lists tokens.
+-- tables, so it learns a session's rows only by naming its key; nothing here
+-- lists keys.
 CREATE FUNCTION {sch}.session_cut(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (artifact_id text, version bigint)
 LANGUAGE sql
@@ -959,12 +979,12 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
     SELECT p.artifact_id, p.version FROM session_pins p
-        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+        WHERE p.tenant_id = p_tenant_id AND p.session_key = p_session_key
 $ccs$;
 
 CREATE FUNCTION {sch}.session_owner(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (owner text, created_at_tick bigint)
 LANGUAGE sql
@@ -973,7 +993,54 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
     SELECT m.owner, m.created_at_tick FROM session_meta m
-        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+        WHERE m.tenant_id = p_tenant_id AND m.session_key = p_session_key
+$ccs$;
+
+-- The sweep's view of a tenant's sessions: each owner row's reap handle,
+-- owner and creation tick, and how many there are. A handle releases a
+-- session; it reads nothing.
+CREATE FUNCTION {sch}.session_handles(
+    p_tenant_id text
+)
+RETURNS TABLE (reap_handle text, owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT m.reap_handle, m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id
+        ORDER BY m.reap_handle COLLATE "C"
+$ccs$;
+
+CREATE FUNCTION {sch}.session_total(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+    SELECT count(*) FROM session_meta m WHERE m.tenant_id = p_tenant_id
+$ccs$;
+
+-- Drop a session's pins and its owner row together, by its reap handle. A
+-- handle that names nothing changes nothing.
+CREATE FUNCTION {sch}.release_session(
+    p_tenant_id text,
+    p_reap_handle text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
+    DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
+END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
@@ -1118,6 +1185,9 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.capture_version_vector({_CAPTURE_ARG_TYPES})",
         f"{sch}.session_cut({_SESSION_READ_ARG_TYPES})",
         f"{sch}.session_owner({_SESSION_READ_ARG_TYPES})",
+        f"{sch}.session_handles({_SESSION_LIST_ARG_TYPES})",
+        f"{sch}.session_total({_SESSION_LIST_ARG_TYPES})",
+        f"{sch}.release_session({_SESSION_READ_ARG_TYPES})",
         f"{sch}.set_agent_transient({_SET_TRANSIENT_ARG_TYPES})",
         f"{sch}.clear_agent_transient({_CLEAR_TRANSIENT_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
@@ -1177,6 +1247,8 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         one_writer_index=_ONE_WRITER_INDEX,
         holder_states=_HOLDER_STATES_SQL,
         sentinel_tenant=SENTINEL_TENANT_ID,
+        reap_handle=_REAP_HANDLE_SQL,
+        key_is_digest=_KEY_IS_DIGEST_SQL,
     )
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)

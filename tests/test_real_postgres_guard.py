@@ -126,6 +126,12 @@ MUST_PASS = frozenset(
         (_REG, "test_writes_in_one_tenant_leave_another_tenants_rows_alone"),
         (_REG, "test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing"),
         (_REG, "test_a_bind_blocked_by_a_locked_table_times_out_as_retryable"),
+        (_REG, "test_release_drops_only_the_released_session_and_is_idempotent"),
+        (_REG, "test_release_removes_pins_captured_without_an_owner"),
+        (_REG, "test_enumeration_names_this_registrys_sessions_by_token_and_others_by_handle"),
+        (_REG, "test_a_string_that_equals_a_handle_releases_nothing"),
+        (_REG, "test_the_session_count_and_enumeration_stay_inside_the_tenant"),
+        (_REG, "test_no_token_reaches_the_store"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

@@ -15,6 +15,7 @@ races two processes opens its registries inside each child.
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import os
 import re
@@ -248,13 +249,14 @@ def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     assert "unexpectedly" not in str(raised.value)
 
 
-@pytest.mark.parametrize("token", [None, 7, "bearer\x00secret"])
+@pytest.mark.parametrize("token", [None, 7, "bearer\x00secret", "bearer\ud800secret"])
 def test_session_members_refuse_an_unusable_token_before_sending(token: object) -> None:
     reg = _unbound()
     calls = (
         lambda: reg.capture_version_vector([], token),
         lambda: reg.get_session_cut(token),
         lambda: reg.get_session_meta(token),
+        lambda: reg.release_session(token),
     )
     for call in calls:
         with pytest.raises(ValueError, match="unusable session token") as raised:
@@ -276,7 +278,17 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
             continue
         assert re.search(r"\btenant_id = %s", sql), name
     for name, sql in calls.items():
-        assert re.search(r"FROM \{sch\}\.\w+\(%s,", sql) or re.search(r"SELECT \{sch\}\.\w+\(%s,", sql), name
+        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), name
+
+
+def test_session_keys_and_reap_handles_are_digests_of_the_token() -> None:
+    """The store is keyed by the token's SHA-256 and lists only the SHA-256
+    of that key, so neither value it holds is the bearer token."""
+    key = hashlib.sha256(b"bearer-token").hexdigest()
+    assert pg_registry._session_key("bearer-token") == key
+    assert pg_registry._reap_handle(key) == hashlib.sha256(bytes.fromhex(key)).hexdigest()
+    handle = pg_registry.SessionHandle(pg_registry._reap_handle(key))
+    assert isinstance(handle, str) and handle == pg_registry._reap_handle(key)
 
 
 _DIRECT_WRITE = re.compile(r"\b(?:INSERT\s+INTO|DELETE\s+FROM|TRUNCATE|MERGE\s+INTO|COPY\s+\S+\s+FROM|UPDATE\s+\S+\s+SET)\b")
@@ -1685,15 +1697,25 @@ def test_basis_rows_finds_rows_by_registration_or_name_each_once(store) -> None:
         reg.basis_rows(["not-a-uuid"], [])
 
 
+def _key(token: str) -> str:
+    """What the store keys a session by: the token's SHA-256, never the token."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _handle(token: str) -> str:
+    """What the store lists a session by: the SHA-256 of its key."""
+    return hashlib.sha256(bytes.fromhex(_key(token))).hexdigest()
+
+
 def _session_rows(cur, tenant: str = _TENANT) -> tuple:
     """Every pin and owner row one tenant holds, in a stable order."""
     cur.execute(
-        f"SELECT session_token, artifact_id, version FROM {_SCHEMA}.session_pins WHERE tenant_id = %s ORDER BY 1, 2",
+        f"SELECT session_key, artifact_id, version FROM {_SCHEMA}.session_pins WHERE tenant_id = %s ORDER BY 1, 2",
         (tenant,),
     )
     pins = tuple(cur.fetchall())
     cur.execute(
-        f"SELECT session_token, owner, created_at_tick FROM {_SCHEMA}.session_meta WHERE tenant_id = %s ORDER BY 1",
+        f"SELECT session_key, owner, created_at_tick FROM {_SCHEMA}.session_meta WHERE tenant_id = %s ORDER BY 1",
         (tenant,),
     )
     return pins, tuple(cur.fetchall())
@@ -1715,8 +1737,8 @@ def test_a_capture_pins_the_cut_and_binds_the_owner(store) -> None:
     assert (other.get_session_cut("s1"), other.get_session_meta("s1")) == (None, None)
     with store.owner() as conn, conn.cursor() as cur:
         assert _session_rows(cur) == (
-            (("s1", x.hex, 1), ("s1", y.hex, 4), ("s1", z.hex, 7)),
-            (("s1", owner.hex, 5),),
+            ((_key("s1"), x.hex, 1), (_key("s1"), y.hex, 4), (_key("s1"), z.hex, 7)),
+            ((_key("s1"), owner.hex, 5),),
         )
 
 
@@ -1761,7 +1783,7 @@ def test_a_capture_takes_any_iterable_and_pins_each_artifact_once(store) -> None
     reg = store.registry()
     assert reg.capture_version_vector((value for value in (y, x, y, x)), "s1") == {x: 1, y: 2}
     with store.owner() as conn, conn.cursor() as cur:
-        assert _session_rows(cur) == ((("s1", x.hex, 1), ("s1", y.hex, 2)), ())
+        assert _session_rows(cur) == (((_key("s1"), x.hex, 1), (_key("s1"), y.hex, 2)), ())
 
 
 @pytest.mark.real_substrate
@@ -1777,6 +1799,106 @@ def test_capturing_again_under_a_token_moves_its_pins_and_owner(store) -> None:
     assert reg.capture_version_vector([x, y], "s1", owner=second, created_at_tick=2) == {x: 2, y: 1}
     assert reg.get_session_cut("s1") == {x: 2, y: 1}
     assert reg.get_session_meta("s1") == (second, 2)
+
+
+def _two_sessions(store, owner: UUID) -> tuple[PostgresArtifactRegistry, UUID]:
+    """A registry that captured ``kept`` (pins and owner) and ``gone`` (pins,
+    owner, and a second artifact)."""
+    x, y = _sorted_ids(2)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed(cur, y)
+    reg = store.registry()
+    reg.capture_version_vector([x], "kept", owner=owner, created_at_tick=3)
+    reg.capture_version_vector([x, y], "gone", owner=owner, created_at_tick=4)
+    return reg, x
+
+
+@pytest.mark.real_substrate
+def test_release_drops_only_the_released_session_and_is_idempotent(store) -> None:
+    owner = uuid4()
+    reg, x = _two_sessions(store, owner)
+    reg.release_session("gone")
+    assert (reg.get_session_cut("gone"), reg.get_session_meta("gone")) == (None, None)
+    assert (reg.get_session_cut("kept"), reg.get_session_meta("kept")) == ({x: 1}, (owner, 3))
+    reg.release_session("gone")
+    reg.release_session("never-captured")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == (((_key("kept"), x.hex, 1),), ((_key("kept"), owner.hex, 3),))
+
+
+@pytest.mark.real_substrate
+def test_release_removes_pins_captured_without_an_owner(store) -> None:
+    (x,) = _sorted_ids(1)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+    reg = store.registry()
+    reg.capture_version_vector([x], "pins-only")
+    assert (reg.get_session_cut("pins-only"), reg.session_count()) == ({x: 1}, 0)
+    reg.release_session("pins-only")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _session_rows(cur) == ((), ())
+
+
+@pytest.mark.real_substrate
+def test_enumeration_names_this_registrys_sessions_by_token_and_others_by_handle(store) -> None:
+    """The sweep's enumeration keys a session this registry captured by its
+    token, and any other session by a handle that releases it but reads
+    nothing."""
+    owner = uuid4()
+    reg, _ = _two_sessions(store, owner)
+    assert reg.all_session_meta() == {"kept": (owner, 3), "gone": (owner, 4)}
+    peer = store.registry()
+    listed = peer.all_session_meta()
+    assert listed == {_handle("kept"): (owner, 3), _handle("gone"): (owner, 4)}
+    assert all(isinstance(name, pg_registry.SessionHandle) for name in listed)
+    handle = next(name for name in listed if name == _handle("gone"))
+    assert (peer.get_session_cut(handle), peer.get_session_meta(handle)) == (None, None)
+    peer.release_session(handle)
+    assert reg.all_session_meta() == {"kept": (owner, 3)}
+    assert reg.get_session_cut("gone") is None
+
+
+@pytest.mark.real_substrate
+def test_a_string_that_equals_a_handle_releases_nothing(store) -> None:
+    owner = uuid4()
+    reg, x = _two_sessions(store, owner)
+    reg.release_session(_handle("kept"))
+    assert reg.get_session_cut("kept") == {x: 1}
+    assert reg.session_count() == 2
+
+
+@pytest.mark.real_substrate
+def test_the_session_count_and_enumeration_stay_inside_the_tenant(store) -> None:
+    owner = uuid4()
+    reg, _ = _two_sessions(store, owner)
+    other = store.registry(_OTHER_TENANT)
+    other.capture_version_vector([], "elsewhere", owner=owner, created_at_tick=9)
+    assert (reg.session_count(), other.session_count()) == (2, 1)
+    assert other.all_session_meta() == {"elsewhere": (owner, 9)}
+    other.release_session(pg_registry.SessionHandle(_handle("kept")))
+    assert reg.session_count() == 2
+
+
+@pytest.mark.real_substrate
+def test_no_token_reaches_the_store(store) -> None:
+    """Every session row holds digests only, and a raw token sent as a key
+    is refused by the store itself."""
+    owner = uuid4()
+    _two_sessions(store, owner)
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT session_key, reap_handle FROM {_SCHEMA}.session_pins UNION ALL "
+                    f"SELECT session_key, reap_handle FROM {_SCHEMA}.session_meta")
+        stored = {value for row in cur.fetchall() for value in row}
+        assert stored == {_key("kept"), _key("gone"), _handle("kept"), _handle("gone")}
+        import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+        for raw in ("raw-token", "abcd", _key("kept").upper()):
+            with pytest.raises(psycopg.errors.DatabaseError):
+                cur.execute(
+                    f"SELECT * FROM {_SCHEMA}.capture_version_vector(%s, %s, ARRAY[]::text[], 'w', 0)",
+                    (_TENANT, raw),
+                )
 
 
 @pytest.mark.real_substrate
@@ -1911,8 +2033,9 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
             _seed(cur, y, tenant=tenant)
             _seed_state(cur, x, agent, {"state": "SHARED", "read_generation": 0}, tenant=tenant)
         cur.execute(
-            f"INSERT INTO {_SCHEMA}.session_pins VALUES (%s, 's1', %s, 1), (%s, 's1', %s, 1)",
-            (_TENANT, x.hex, _OTHER_TENANT, x.hex),
+            f"INSERT INTO {_SCHEMA}.session_pins (tenant_id, session_key, artifact_id, version) "
+            "VALUES (%s, %s, %s, 1), (%s, %s, %s, 1)",
+            (_TENANT, _key("s1"), x.hex, _OTHER_TENANT, _key("s1"), x.hex),
         )
         cur.execute(f"INSERT INTO {_SCHEMA}.commit_tokens VALUES (%s, %s, 'k0', 1)", (_OTHER_TENANT, x.hex))
         before = _tenant_rows(cur, _OTHER_TENANT)
@@ -1925,6 +2048,7 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.commit_all(agent, {x: _entry(3), y: _entry(1)})
     _basis_commit(reg, {y: 2}, x, agent, 4)
     reg.capture_version_vector([x, y], "s1", owner=agent, created_at_tick=1)
+    reg.release_session("s1")
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5

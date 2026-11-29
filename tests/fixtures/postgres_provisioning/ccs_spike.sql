@@ -72,23 +72,33 @@ CREATE TABLE ccs_spike.anchor (
 -- with the session's owner binding below. Neither table admits the reserved
 -- tenant: a capture of nothing finds no missing artifact there, so only these
 -- checks keep it from writing an owner row under the sentinel's tenant.
+-- A session is keyed by the SHA-256 of its token, which the binding computes,
+-- so no token reaches the store; anything but a digest is refused. The key
+-- reads a session's rows. The reap handle, the SHA-256 of the key, is all the
+-- enumeration lists: it releases a session but reads nothing.
 CREATE TABLE ccs_spike.session_pins (
     tenant_id     text NOT NULL,
-    session_token text NOT NULL,
+    session_key   text NOT NULL,
     artifact_id   text NOT NULL,
     version       bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token, artifact_id),
-    CHECK (tenant_id <> '__ccs_store__')
+    reap_handle   text NOT NULL GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED,
+    PRIMARY KEY (tenant_id, session_key, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (session_key ~ '^[0-9a-f]{64}$')
 );
+CREATE INDEX session_pins_by_handle ON ccs_spike.session_pins (tenant_id, reap_handle);
 
 CREATE TABLE ccs_spike.session_meta (
     tenant_id       text NOT NULL,
-    session_token   text NOT NULL,
+    session_key     text NOT NULL,
     owner           text NOT NULL,
     created_at_tick bigint NOT NULL,
-    PRIMARY KEY (tenant_id, session_token),
-    CHECK (tenant_id <> '__ccs_store__')
+    reap_handle     text NOT NULL GENERATED ALWAYS AS (encode(sha256(decode(session_key, 'hex')), 'hex')) STORED,
+    PRIMARY KEY (tenant_id, session_key),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (session_key ~ '^[0-9a-f]{64}$')
 );
+CREATE INDEX session_meta_by_handle ON ccs_spike.session_meta (tenant_id, reap_handle);
 
 -- Every commit token a write landed with, and the version it wrote, recorded
 -- in the same call that moved the artifact. The artifact row keeps only the
@@ -648,7 +658,7 @@ $ccs$;
 -- one and writes nothing.
 CREATE FUNCTION ccs_spike.capture_version_vector(
     p_tenant_id text,
-    p_session_token text,
+    p_session_key text,
     p_artifact_ids text[],
     p_owner text,
     p_created_at_tick bigint,
@@ -676,26 +686,26 @@ BEGIN
         cut_versions := NULL;
         RETURN;
     END IF;
-    INSERT INTO session_pins AS p (tenant_id, session_token, artifact_id, version)
-        SELECT p_tenant_id, p_session_token, c.id, c.version
+    INSERT INTO session_pins AS p (tenant_id, session_key, artifact_id, version)
+        SELECT p_tenant_id, p_session_key, c.id, c.version
         FROM unnest(cut_ids, cut_versions) AS c(id, version)
         ORDER BY c.id COLLATE "C"
-        ON CONFLICT (tenant_id, session_token, artifact_id) DO UPDATE SET version = excluded.version;
+        ON CONFLICT (tenant_id, session_key, artifact_id) DO UPDATE SET version = excluded.version;
     IF p_owner IS NOT NULL THEN
-        INSERT INTO session_meta AS m (tenant_id, session_token, owner, created_at_tick)
-            VALUES (p_tenant_id, p_session_token, p_owner, coalesce(p_created_at_tick, 0))
-            ON CONFLICT (tenant_id, session_token) DO UPDATE
+        INSERT INTO session_meta AS m (tenant_id, session_key, owner, created_at_tick)
+            VALUES (p_tenant_id, p_session_key, p_owner, coalesce(p_created_at_tick, 0))
+            ON CONFLICT (tenant_id, session_key) DO UPDATE
                 SET owner = excluded.owner, created_at_tick = excluded.created_at_tick;
     END IF;
 END;
 $ccs$;
 
 -- Read one session's pins or its owner. The role cannot read the session
--- tables, so it learns a session's rows only by naming its token; nothing
--- here lists tokens.
+-- tables, so it learns a session's rows only by naming its key; nothing here
+-- lists keys.
 CREATE FUNCTION ccs_spike.session_cut(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (artifact_id text, version bigint)
 LANGUAGE sql
@@ -704,12 +714,12 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
     SELECT p.artifact_id, p.version FROM session_pins p
-        WHERE p.tenant_id = p_tenant_id AND p.session_token = p_session_token
+        WHERE p.tenant_id = p_tenant_id AND p.session_key = p_session_key
 $ccs$;
 
 CREATE FUNCTION ccs_spike.session_owner(
     p_tenant_id text,
-    p_session_token text
+    p_session_key text
 )
 RETURNS TABLE (owner text, created_at_tick bigint)
 LANGUAGE sql
@@ -718,7 +728,54 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
     SELECT m.owner, m.created_at_tick FROM session_meta m
-        WHERE m.tenant_id = p_tenant_id AND m.session_token = p_session_token
+        WHERE m.tenant_id = p_tenant_id AND m.session_key = p_session_key
+$ccs$;
+
+-- The sweep's view of a tenant's sessions: each owner row's reap handle,
+-- owner and creation tick, and how many there are. A handle releases a
+-- session; it reads nothing.
+CREATE FUNCTION ccs_spike.session_handles(
+    p_tenant_id text
+)
+RETURNS TABLE (reap_handle text, owner text, created_at_tick bigint)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT m.reap_handle, m.owner, m.created_at_tick FROM session_meta m
+        WHERE m.tenant_id = p_tenant_id
+        ORDER BY m.reap_handle COLLATE "C"
+$ccs$;
+
+CREATE FUNCTION ccs_spike.session_total(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT count(*) FROM session_meta m WHERE m.tenant_id = p_tenant_id
+$ccs$;
+
+-- Drop a session's pins and its owner row together, by its reap handle. A
+-- handle that names nothing changes nothing.
+CREATE FUNCTION ccs_spike.release_session(
+    p_tenant_id text,
+    p_reap_handle text
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    DELETE FROM session_pins p WHERE p.tenant_id = p_tenant_id AND p.reap_handle = p_reap_handle;
+    DELETE FROM session_meta m WHERE m.tenant_id = p_tenant_id AND m.reap_handle = p_reap_handle;
+END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
@@ -793,6 +850,9 @@ REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text
 REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_cut(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_owner(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_handles(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.session_total(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.release_session(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
@@ -816,6 +876,9 @@ GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, t
 GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_cut(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_owner(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_handles(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.session_total(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.release_session(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_transient(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;

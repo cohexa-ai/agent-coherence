@@ -65,6 +65,12 @@ an artifact named twice in a batch raises ``ValueError``; any other
 error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
 raised error carries the driver's message or chains the driver's exception.
 
+Sessions. The store keys a session by the SHA-256 of its token and lists it
+only by the SHA-256 of that key, so no token leaves this process. The sweep's
+enumeration names a session this registry captured by its token and any other
+by a :class:`SessionHandle`, which ``release_session`` accepts and every read
+ignores.
+
 Binding. The constructor refuses, before connecting, an unsafe schema name
 and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
 then refuses, at bind and on every reconnect, a session that is not at READ
@@ -79,6 +85,7 @@ registry stores them, and states are stored by name.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 from collections.abc import Iterable, Iterator, Mapping
@@ -134,7 +141,13 @@ from ccs.core.types import (
 if TYPE_CHECKING:
     from threading import Event
 
-__all__ = ["HOSTED_MEMBERS", "PostgresArtifactRegistry", "PostgresBindingError", "PostgresRegistryConfig"]
+__all__ = [
+    "HOSTED_MEMBERS",
+    "PostgresArtifactRegistry",
+    "PostgresBindingError",
+    "PostgresRegistryConfig",
+    "SessionHandle",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +224,9 @@ _CALL_PERSIST = (
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_SESSION_CUT = "SELECT artifact_id, version FROM {sch}.session_cut(%s, %s)"
 _CALL_SESSION_OWNER = "SELECT owner, created_at_tick FROM {sch}.session_owner(%s, %s)"
+_CALL_SESSION_HANDLES = "SELECT reap_handle, owner, created_at_tick FROM {sch}.session_handles(%s)"
+_CALL_SESSION_TOTAL = "SELECT {sch}.session_total(%s)"
+_CALL_RELEASE_SESSION = "SELECT {sch}.release_session(%s, %s)"
 _CALL_CAPTURE = (
     "SELECT missing, cut_ids, cut_versions FROM {sch}.capture_version_vector(%s, %s, %s, %s, %s)"
 )
@@ -314,11 +330,37 @@ def _require_int(name: str, value: object) -> int:
 
 
 def _require_token(token: object) -> str:
-    # Postgres text cannot hold a NUL; the token itself stays out of the
-    # message, since a session token is a bearer value.
+    # Postgres text cannot hold a NUL, and a token is hashed as UTF-8; the
+    # token itself stays out of the message, since it is a bearer value.
     if not isinstance(token, str) or "\x00" in token:
         raise ValueError("unusable session token")
+    try:
+        token.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("unusable session token") from None
     return token
+
+
+class SessionHandle(str):
+    """A session named by its reap handle rather than its token, as
+    :meth:`PostgresArtifactRegistry.all_session_meta` lists a session that
+    registry did not capture. ``release_session`` releases the session it
+    names; a read under it finds nothing. Recognised by type, never by its
+    text, so a string that arrives from a caller is always read as a token."""
+
+    __slots__ = ()
+
+
+def _session_key(token: str) -> str:
+    """What the store keys a session by: the SHA-256 of its token, so the
+    token itself never reaches the store."""
+    return hashlib.sha256(_require_token(token).encode("utf-8")).hexdigest()
+
+
+def _reap_handle(key: str) -> str:
+    """What the store lists a session by: the SHA-256 of its key's bytes,
+    matching the store's own generated column."""
+    return hashlib.sha256(bytes.fromhex(key)).hexdigest()
 
 
 def _require_tenant(tenant: object) -> str:
@@ -505,6 +547,9 @@ class PostgresArtifactRegistry:
         self._lock = threading.RLock()
         self._incarnation = None
         self._conn: Any = None
+        # Reap handle to token, for the sessions this registry captured, so
+        # its enumeration names them by token as the shipped registries do.
+        self._captured: dict[str, str] = {}
         with self._lock:
             self._conn = self._connect()
 
@@ -605,8 +650,8 @@ class PostgresArtifactRegistry:
 
     def _read_session(self, template: str, session_token: str) -> list[tuple[Any, ...]]:
         # Not labelled with the token: an error names no bearer value.
-        token = _require_token(session_token)
-        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, token)))
+        key = _session_key(session_token)
+        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, key)))
 
     def _mutate(self, template: str, about: object, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
         """One call to a definer function, the tenant passed first."""
@@ -724,12 +769,15 @@ class PostgresArtifactRegistry:
         read, so it never mixes a batch's members from before and after it. A
         missing artifact returns ``VersionedReadRejection`` naming the lowest
         missing id, and nothing is written."""
-        token = _require_token(session_token)
+        session_key = _session_key(session_token)
         keys = sorted({_key(artifact_id) for artifact_id in read_set})
         tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
-        params = (token, keys, None if owner is None else _key(owner), tick)
+        params = (session_key, keys, None if owner is None else _key(owner), tick)
         about = [UUID(hex=key) for key in keys]
-        ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
+        with self._lock:
+            ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
+            if missing is None:
+                self._captured[_reap_handle(session_key)] = session_token
         if missing is not None:
             return VersionedReadRejection(
                 reason=UNKNOWN_ARTIFACT_REASON,
@@ -749,6 +797,35 @@ class PostgresArtifactRegistry:
         """The session's owner and creation tick, or None when it has none."""
         rows = self._read_session(_CALL_SESSION_OWNER, session_token)
         return (UUID(hex=rows[0][0]), rows[0][1]) if rows else None
+
+    def release_session(self, session_token: str) -> None:
+        """Drop the session's pins and owner row in one call; an unknown
+        token or handle changes nothing. Takes a token, or a
+        :class:`SessionHandle` from :meth:`all_session_meta`."""
+        if isinstance(session_token, SessionHandle):
+            handle = str(session_token)
+        else:
+            handle = _reap_handle(_session_key(session_token))
+        with self._lock:
+            self._mutate(_CALL_RELEASE_SESSION, None, (handle,))
+            self._captured.pop(handle, None)
+
+    def all_session_meta(self) -> dict[str, tuple[UUID, int]]:
+        """Every session with an owner in this tenant, as ``{name: (owner,
+        created_at_tick)}``. A session this registry captured is named by its
+        token; any other by a :class:`SessionHandle`, since the store keeps no
+        token to return."""
+        with self._lock:
+            rows = self._read(_CALL_SESSION_HANDLES)
+            return {self._session_name(handle): (UUID(hex=owner), tick) for handle, owner, tick in rows}
+
+    def _session_name(self, handle: str) -> str:
+        return self._captured.get(handle) or SessionHandle(handle)
+
+    def session_count(self) -> int:
+        """How many sessions in this tenant have an owner row."""
+        ((count,),) = self._read(_CALL_SESSION_TOTAL)
+        return count
 
     def commit_all(
         self,
@@ -957,6 +1034,7 @@ class PostgresArtifactRegistry:
 HOSTED_MEMBERS = frozenset(
     {
         "abort_guard",
+        "all_session_meta",
         "basis_rows",
         "capture_version_vector",
         "clear_agent_transient",
@@ -978,7 +1056,9 @@ HOSTED_MEMBERS = frozenset(
         "get_transient_tick",
         "granted_at_tick",
         "last_observed_version_for",
+        "release_session",
         "retention_meta",
+        "session_count",
         "set_agent_state",
         "set_agent_transient",
         "set_artifact_and_content",

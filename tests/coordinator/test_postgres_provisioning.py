@@ -14,6 +14,7 @@ roles, dropped before and after each test, so run them one at a time
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import os
 import re
@@ -97,8 +98,8 @@ _FROZEN_COLUMNS = {
         "granted_at_tick", "last_reclaim_trigger", "last_reclaim_tick", "last_observed_version",
     },
     "anchor": {"tenant_id", "artifact_id", "forced_writes"},
-    "session_pins": {"tenant_id", "session_token", "artifact_id", "version"},
-    "session_meta": {"tenant_id", "session_token", "owner", "created_at_tick"},
+    "session_pins": {"tenant_id", "session_key", "artifact_id", "version", "reap_handle"},
+    "session_meta": {"tenant_id", "session_key", "owner", "created_at_tick", "reap_handle"},
     "commit_tokens": {"tenant_id", "artifact_id", "commit_token", "won_version"},
 }
 # What the role may read: every table but the anchor, written out here rather
@@ -107,6 +108,9 @@ _READABLE = ("agent_states", "artifacts", "commit_tokens")
 _PRIVATE_CODES = {"CC001", "CC002", "CC003"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
+# A session key as the binding sends it: a SHA-256 digest, never a token.
+_KEY = hashlib.sha256(b"s1").hexdigest()
+_HANDLE = hashlib.sha256(bytes.fromhex(_KEY)).hexdigest()
 
 
 def _top_level_sql(script: str) -> str:
@@ -172,6 +176,9 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.capture_version_vector(text, text, text[], text, bigint)",
         f"{schema}.session_cut(text, text)",
         f"{schema}.session_owner(text, text)",
+        f"{schema}.session_handles(text)",
+        f"{schema}.session_total(text)",
+        f"{schema}.release_session(text, text)",
         f"{schema}.set_agent_transient(text, text, text, text, bigint)",
         f"{schema}.clear_agent_transient(text, text, text)",
         f"{schema}.schema_version()",
@@ -190,6 +197,9 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "capture_version_vector",
         "session_cut",
         "session_owner",
+        "session_handles",
+        "session_total",
+        "release_session",
         "set_agent_transient",
         "clear_agent_transient",
         provisioning.SCHEMA_VERSION_FUNCTION,
@@ -377,6 +387,9 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "capture_version_vector",
         "session_cut",
         "session_owner",
+        "session_handles",
+        "session_total",
+        "release_session",
         "set_agent_transient",
         "clear_agent_transient",
     ):
@@ -511,8 +524,8 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("artifacts", "artifact_id"),
         ("agent_states", "artifact_id, agent"),
         ("anchor", "artifact_id"),
-        ("session_pins", "session_token, artifact_id"),
-        ("session_meta", "session_token"),
+        ("session_pins", "session_key, artifact_id"),
+        ("session_meta", "session_key"),
         ("commit_tokens", "artifact_id, commit_token"),
     )
     for table, order in tables:
@@ -613,7 +626,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (name, "p_tenant_id", "text")
         for name in (
             "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-            "session_cut", "session_owner", "set_agent_state", "set_agent_transient", "set_artifact_and_content",
+            "release_session", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
+            "set_agent_transient", "set_artifact_and_content",
         )
     ]
     cur.execute(
@@ -671,8 +685,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
         "capture_version_vector", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
-        "schema_version", "session_cut", "session_owner", "set_agent_state", "set_agent_transient",
-        "set_artifact_and_content",
+        "release_session", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
+        "set_agent_state", "set_agent_transient", "set_artifact_and_content",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -765,12 +779,20 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchone() == ("win", 2)
     cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
     assert cur.fetchone() == (2,)
-    # A session's rows come back only by naming its token.
-    cur.execute(f"SELECT * FROM {schema}.capture_version_vector('t', 's1', ARRAY['a1'], 'w', 0)")
-    cur.execute(f"SELECT * FROM {schema}.session_cut('t', 's1')")
+    # A session's rows come back only by naming its key; the enumeration
+    # names it by a handle, which releases it but reads nothing.
+    cur.execute(f"SELECT * FROM {schema}.capture_version_vector('t', %s, ARRAY['a1'], 'w', 0)", (_KEY,))
+    cur.execute(f"SELECT * FROM {schema}.session_cut('t', %s)", (_KEY,))
     assert cur.fetchall() == [("a1", 2)]
-    cur.execute(f"SELECT * FROM {schema}.session_owner('t', 's1')")
+    cur.execute(f"SELECT * FROM {schema}.session_owner('t', %s)", (_KEY,))
     assert cur.fetchall() == [("w", 0)]
+    cur.execute(f"SELECT * FROM {schema}.session_handles('t')")
+    assert cur.fetchall() == [(_HANDLE, "w", 0)]
+    cur.execute(f"SELECT {schema}.session_total('t')")
+    assert cur.fetchone() == (1,)
+    cur.execute(f"SELECT {schema}.release_session('t', %s)", (_HANDLE,))
+    cur.execute(f"SELECT {schema}.session_total('t')")
+    assert cur.fetchone() == (0,)
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -778,8 +800,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"INSERT INTO {schema}.commit_tokens VALUES ('t', 'a1', 'forged', 9)",
         f"INSERT INTO {schema}.anchor (tenant_id, artifact_id) VALUES ('t', 'a2')",
         f"SELECT * FROM {schema}.anchor",
-        f"SELECT session_token FROM {schema}.session_pins",
-        f"SELECT session_token FROM {schema}.session_meta",
+        f"SELECT session_key FROM {schema}.session_pins",
+        f"SELECT session_key FROM {schema}.session_meta",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -801,6 +823,9 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT * FROM {schema}.capture_version_vector('t', 's', ARRAY['a1'], 'x', 0)",
         f"SELECT * FROM {schema}.session_cut('t', 's1')",
         f"SELECT * FROM {schema}.session_owner('t', 's1')",
+        f"SELECT * FROM {schema}.session_handles('t')",
+        f"SELECT {schema}.session_total('t')",
+        f"SELECT {schema}.release_session('t', 'h')",
         f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
         f"SELECT {schema}.schema_version()",
     ):
@@ -1036,18 +1061,18 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     # A capture finds the sentinel missing and pins nothing; a capture of
     # nothing would bind an owner there, and the session tables refuse it.
     cur.execute(
-        f"SELECT missing, cut_ids FROM {_IT_SCHEMA}.capture_version_vector(%s, 's', ARRAY[%s], 'intruder', 1)",
-        (tenant, artifact),
+        f"SELECT missing, cut_ids FROM {_IT_SCHEMA}.capture_version_vector(%s, %s, ARRAY[%s], 'intruder', 1)",
+        (tenant, _KEY, artifact),
     )
     assert cur.fetchone() == (artifact, None)
     with pytest.raises(psycopg.errors.CheckViolation):
         cur.execute(
-            f"SELECT * FROM {_IT_SCHEMA}.capture_version_vector(%s, 's', ARRAY[]::text[], 'intruder', 1)",
-            (tenant,),
+            f"SELECT * FROM {_IT_SCHEMA}.capture_version_vector(%s, %s, ARRAY[]::text[], 'intruder', 1)",
+            (tenant, _KEY),
         )
     for table in ("session_pins", "session_meta", "commit_tokens"):
         with pytest.raises(psycopg.errors.CheckViolation):
-            cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} SELECT %s, 's', 'x', 1", (tenant,))
+            cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} SELECT %s, %s, 'x', 1", (tenant, _KEY))
     assert _tenant_snapshot(cur, tenant) == before
 
 

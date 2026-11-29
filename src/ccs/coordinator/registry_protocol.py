@@ -968,6 +968,11 @@ class RegistryBase(Protocol):
         ...
 
     def all_session_meta(self) -> "dict[str, tuple[UUID, int]]":
+        """Every session with an owner, as ``{name: (owner, created_at_tick)}``,
+        for the session sweep. The name is the session's token, which
+        ``release_session`` accepts. A backend that keeps no tokens names a
+        session it did not capture by a handle that ``release_session`` also
+        accepts and that no read takes in place of the token."""
         ...
 
     def artifact_ids(self) -> list[UUID]:
