@@ -14,7 +14,8 @@ process. Reads are single tenant-scoped statements.
 
 Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
 paths need, artifact registration and removal, the session, checkpoint and
-transfer-record members, and the reads they depend on are hosted
+transfer-record members, caller principals, and the reads they depend on are
+hosted
 (:data:`HOSTED_MEMBERS`), and every other member of the base contract raises
 ``NotImplementedError`` naming itself. Nothing in the library selects this
 registry yet, and it is not a supported backend.
@@ -23,8 +24,9 @@ Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the commits and transitions
 (``_arbitration``), registration, removal and an artifact's body reads
-(``_lifecycle``), sessions, checkpoints and transfer records. It keeps the
-hosted list and defines the base members no family hosts yet.
+(``_lifecycle``), sessions, checkpoints, transfer records and caller
+principals. It keeps the hosted list and defines the base members no family
+hosts yet.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -116,7 +118,28 @@ Transfers. ``transfer_grants`` decides every path with the decision the
 shipped registries share, from one read of the paths, and sends the result to
 one function that takes each path's anchor and writes only if the paths are
 as decided; paths that moved in between are decided again, a few times at
-most. The holder's move goes through the grant transition.
+most. The holder's move goes through the grant transition. A successor is
+known when the caller resolved it, when a principal is bound to it in the
+tenant, or when it holds a grant row there.
+
+Caller principals. The first principal and mint nonce claimed for an
+identity in the tenant are bound and never rebound: a claim inserts the pair
+if the identity has none and then, in a statement of its own, reads the pair
+bound, so a claim that met a concurrent first claim on another host waits for
+it and returns the winner's pair. The store's principal table is not
+readable by the calling role; a principal comes back only from the two
+functions that take its identity. This registry declares, through
+``is_principal_store_shared``, that other coordinators bind principals in its
+store, so a coordinator service keeps only bound answers in its cache and
+reads the store again for an identity it last found unbound; a principal
+bound through one coordinator is then honoured by every other. Residual: any
+holder of the coordinator role can recover the bound principal and mint
+nonce of every identity it names, since a claim of a bound identity returns
+the pair bound to it, and identities are readable in agent rows across
+tenants. The unreadable table stops a table-wide read only. Session rows are
+read only by naming a digest of a secret token; principals have no such
+protection, and closing this needs a store-side check that never returns a
+principal to a caller lacking it, a change to the principal members.
 
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
@@ -148,6 +171,7 @@ from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
+from ccs.coordinator.postgres._principals import _PrincipalMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
 from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
 from ccs.coordinator.postgres._sessions import _session_key as _session_key
@@ -172,12 +196,18 @@ __all__ = [
 ]
 
 
-class PostgresArtifactRegistry(_ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin):
+class PostgresArtifactRegistry(
+    _ArbitrationMixin, _LifecycleMixin, _SessionMixin, _CheckpointMixin, _TransferMixin, _PrincipalMixin
+):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
     call raises."""
 
     complete = False
+    # Coordinators on other hosts bind principals in this store, so an
+    # identity a service found unbound can be bound without that service
+    # binding it; the service reads this once and caches bound answers only.
+    is_principal_store_shared = True
 
     def __init__(self, config: PostgresRegistryConfig, *, retain_versions: bool = False) -> None:
         # The keyword the SQLite registry takes, refused before anything else:
@@ -219,6 +249,7 @@ HOSTED_MEMBERS = frozenset(
         "all_session_meta",
         "artifact_ids",
         "basis_rows",
+        "bind_caller_principal",
         "capture_version_vector",
         "claim_checkpoint_registration",
         "clear_agent_transient",
@@ -233,6 +264,7 @@ HOSTED_MEMBERS = frozenset(
         "get_agent_transient",
         "get_artifact",
         "get_artifact_and_generation",
+        "get_caller_principal",
         "get_checkpoint",
         "get_checkpoint_members",
         "get_content",

@@ -9,8 +9,9 @@ script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 ``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
 the session reads ``session_cut`` and ``session_owner``, the sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
-checkpoint writes, the transfer-record functions, and ``register_artifact``,
-``remove_artifact`` and ``resolve_or_register``), and their privileges.
+checkpoint writes, the transfer-record functions, ``register_artifact``,
+``remove_artifact`` and ``resolve_or_register``, and ``bind_caller_principal``
+and ``get_caller_principal``), and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
 database driver and nothing in the library applies the script.
@@ -53,8 +54,17 @@ session's pins and owner come back only from ``session_cut`` and
 session by its reap handle, the SHA-256 of its key, which releases the session
 but reads nothing, so the role can list, count and release sessions but read
 only one it can already name. The removed-name and retired-id tables are not
-readable either: only the registration functions read them. The SELECT the
-role does hold is table-wide, across tenants. The tenant, agent and state a
+readable either: only the registration functions read them. Nor is the
+caller-principal table: a principal comes back only from
+``bind_caller_principal`` and ``get_caller_principal``, which take its
+identity, and nothing lists identities. That is less than the session tables
+get. A session is read only by naming its key, the digest of a secret token;
+an identity is no secret, since an identity is the agent id of a session's
+own writes and the role reads agent rows across tenants, and a bind of an
+identity already bound returns the principal and mint nonce bound to it. So
+any role holding EXECUTE can recover the principal and mint nonce of every
+identity it names; the unreadable table stops only a table-wide read. The
+SELECT the role does hold is table-wide, across tenants. The tenant, agent and state a
 caller passes are taken as given, never checked against the caller, so grant
 EXECUTE only to the coordinator's own role.
 Passing ``"CURRENT_USER"`` as the role grants to the provisioning user itself;
@@ -114,7 +124,8 @@ since a copy of the database carries it too.
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:
 :data:`MISSING_ARTIFACT_SQLSTATE` when the artifact has no anchor row,
-:data:`NULL_COMPARAND_SQLSTATE` for a missing expected version,
+:data:`NULL_COMPARAND_SQLSTATE` for a missing argument a function needs,
+such as an expected version or a principal to bind,
 :data:`DUPLICATE_MEMBER_SQLSTATE` for an artifact named twice in one batch,
 :data:`DUPLICATE_CHECKPOINT_SQLSTATE` for a checkpoint id or member path
 written twice, :data:`OUTSIDE_REQUEST_SQLSTATE` for a transfer that would
@@ -134,9 +145,17 @@ continues one above the last generation it reached, whatever id registers
 it next; a removed id is never registered again. Both records sit in tables
 the role cannot read, and nothing in the script prunes them.
 
+Caller principals. The first principal and mint nonce claimed for an
+identity in a tenant are bound and never rebound or deleted. A bind inserts
+the pair if the identity has none and then, in a statement of its own, reads
+the pair bound, so a bind that met a concurrent first claim waits for it and
+returns the winner's pair. A transfer counts a successor with a principal
+bound in the tenant as known, from the same read its apply checks again.
+
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
-transfers, the artifact lifecycle) over the shared names in ``_vocab``, and
+transfers, the artifact lifecycle, caller principals) over the shared names in
+``_vocab``, and
 joined here in a fixed order; :func:`_signatures` lists every function once,
 in the order REVOKE and GRANT name them.
 
@@ -161,11 +180,13 @@ from ccs.coordinator.postgres._ddl_commits import (
     render_transient_functions,
 )
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
+from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
 from ccs.coordinator.postgres._vocab import (
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
+    _BIND_PRINCIPAL_ARG_TYPES,
     _CAPTURE_ARG_TYPES,
     _CHECKPOINT_STATUS_ARG_TYPES,
     _CLAIM_ARG_TYPES,
@@ -173,6 +194,7 @@ from ccs.coordinator.postgres._vocab import (
     _COMMIT_ALL_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
     _EVICT_ARG_TYPES,
+    _GET_PRINCIPAL_ARG_TYPES,
     _MEMBER_PIN_ARG_TYPES,
     _MEMBER_RESTORE_ARG_TYPES,
     _PERSIST_ARG_TYPES,
@@ -327,6 +349,8 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.register_artifact({_REGISTER_ARG_TYPES})",
         f"{sch}.remove_artifact({_REMOVE_ARG_TYPES})",
         f"{sch}.resolve_or_register({_RESOLVE_ARG_TYPES})",
+        f"{sch}.bind_caller_principal({_BIND_PRINCIPAL_ARG_TYPES})",
+        f"{sch}.get_caller_principal({_GET_PRINCIPAL_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -340,6 +364,7 @@ def _render_tables(sch: str) -> str:
         render_checkpoint_tables(sch),
         render_transfer_tables(sch),
         render_lifecycle_tables(sch),
+        render_principal_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -355,6 +380,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_checkpoint_functions(sch),
         render_transfer_functions(sch),
         render_lifecycle_functions(sch),
+        render_principal_functions(sch),
         _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)

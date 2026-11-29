@@ -1195,10 +1195,23 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "service_with_durable_fallback",
         "The first-claim-wins binding a request's caller principal is checked "
         "against (sqlite schema v8, its own table). The SERVICE-level map is a "
-        "positive-only cache in front of the durable table. If not re-homed, a "
+        "cache in front of the durable table. On a store other coordinators "
+        "bind into, which the registry declares (is_principal_store_shared), "
+        "it is a positive-only cache: a bound answer is kept, since a binding "
+        "is never rebound, and an unbound one is read from the store each "
+        "time, so a principal bound through one coordinator is honored by "
+        "every coordinator whatever it looked up first. On a single-writer "
+        "store it also keeps an unbound answer until the service binds that "
+        "identity itself, since no other writer binds there. If not re-homed, a "
         "failover forgets which identities are bound, so the next claimant of a "
         "bound identity would be issued a fresh principal and first-claim-wins "
-        "would silently become last-failover-wins.",
+        "would silently become last-failover-wins. Declared residual on the "
+        "shared Postgres store: any holder of the coordinator role can recover "
+        "the bound principal and mint nonce of every identity it names, and "
+        "identities are readable in agent rows across tenants. Its principal "
+        "table is unreadable by that role, which stops a table-wide read only; "
+        "this is weaker than the session rows, which come back only to a caller "
+        "naming a digest of the session's secret token.",
     ),
     StateItem(
         "transfer records (one per artifact: giver, holder, successor, version "

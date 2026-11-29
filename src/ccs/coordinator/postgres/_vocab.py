@@ -138,6 +138,8 @@ _EVICT_ARG_TYPES = "text, double precision"
 _REGISTER_ARG_TYPES = "text, text, text, bigint, text, bigint"
 _REMOVE_ARG_TYPES = "text, text"
 _RESOLVE_ARG_TYPES = "text, text, text, text"
+_BIND_PRINCIPAL_ARG_TYPES = "text, text, text, text"
+_GET_PRINCIPAL_ARG_TYPES = "text, text"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 

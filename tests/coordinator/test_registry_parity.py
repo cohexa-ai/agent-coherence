@@ -1,13 +1,15 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The shipped registry tests for sessions, checkpoints, transfer records and
-artifact registration, run unchanged against the SQLite registry and the
-Postgres binding.
+"""The shipped registry tests for sessions, checkpoints, transfer records,
+artifact registration and caller principals, run unchanged against the SQLite
+registry and the Postgres binding.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
 ``registry_factory`` builds for each backend: same assertions, two backends.
+The caller-principal module's ``svc`` fixture comes with its tests, under the
+same name, so its service is built over this module's registry.
 The conformance kit's session and basis scenarios take the factory itself.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
@@ -24,8 +26,6 @@ Left out, with the reason each cannot run on the binding as written:
   ``test_a_supersession_moves_no_row_and_logs_nothing`` and
   ``test_a_raise_mid_apply_rolls_every_path_back``: they observe or inject
   faults through a state log, and the binding keeps none.
-- ``test_a_principal_binding_or_a_grant_row_makes_a_successor_known``: the
-  binding does not host caller principals yet.
 - ``test_a_stored_cause_this_build_does_not_know_is_read_back``,
   ``test_sqlite_eviction_ages_from_the_artifacts_last_update_when_later``,
   ``test_a_record_survives_close_and_reopen``,
@@ -48,6 +48,48 @@ Left out, with the reason each cannot run on the binding as written:
   file and served bytes, and the binding is hash-only, so a session read goes
   to the data plane. The binding's own tests read one session from two
   registries.
+
+From ``test_caller_principal.py``, waiting for members the binding does not
+host yet:
+
+- ``test_a_write_with_a_valid_principal_records_the_composite_writer``,
+  ``test_a_different_principal_records_a_different_writer``,
+  ``test_attribution_admits_no_principal_only_while_the_identity_is_unbound``,
+  ``test_two_subagents_of_one_session_keep_distinct_writers`` and
+  ``test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid``: they
+  read the recorded writer through ``last_writer_for``, and the last one also
+  runs the stable-grant sweep, which reads ``last_heartbeat_tick``.
+- ``test_a_session_sweep_past_the_age_ceiling_leaves_the_principal_row``: the
+  session sweep reaches ``forget_agent``.
+
+Left out of the same module for good:
+
+- ``test_a_miss_is_cached_and_this_services_own_claim_replaces_it``,
+  ``test_cached_only_never_reads_the_store``,
+  ``test_a_bind_attempt_that_raises_drops_a_cached_unbound_answer`` and
+  ``test_an_unbound_answer_read_before_a_bind_is_not_cached_after_it``: they
+  patch the registry's reads and binds to pin the service's cache over a
+  store only one coordinator binds into. The binding declares that other
+  coordinators bind into its store, so its service caches bound answers only;
+  the binding's own tests run two coordinators on one store.
+- ``test_an_unbound_answer_read_before_a_peer_binds_does_not_refuse_the_holder``,
+  ``test_an_unbound_answer_read_before_a_peer_binds_does_not_admit_an_absent_principal``
+  and ``test_in_memory_binding_is_process_scoped_as_declared``: they build
+  in-memory registries themselves.
+- ``test_the_bound_predicate_reads_the_durable_store_after_a_restart``,
+  ``test_sqlite_binding_survives_a_restart_through_the_durable_tier`` and the
+  schema-step tests (``test_fresh_db_is_created_with_the_principal_table``,
+  ``test_v7_db_gains_the_principal_table_and_keeps_its_data``,
+  ``test_v6_origin_walk_lands_the_table_at_the_head_stamp``,
+  ``test_upgraded_and_fresh_principal_tables_are_identical``,
+  ``test_a_crash_before_the_v8_stamp_leaves_a_bootable_v7`` and
+  ``test_a_v8_stamp_without_the_principal_table_is_refused``): SQLite reopen
+  and migrations.
+- ``test_mint_nonce_shape_is_pinned_on_both_sides_of_each_bound``,
+  ``test_refusal_reasons_are_distinct_and_never_a_hold``,
+  ``test_a_route_refusal_carries_exactly_the_two_route_reasons``,
+  ``test_the_principal_store_is_a_coordinator_registry_member`` and
+  ``test_no_interface_module_owns_a_table``: they take no registry.
 """
 
 from __future__ import annotations
@@ -62,6 +104,7 @@ from typing import Any
 import pytest
 
 from tests.backend_conformance import kit
+from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 
 _SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
@@ -99,6 +142,26 @@ _COLLECTED = {
         "test_eviction_never_removes_a_live_record_whatever_its_age",
         "test_eviction_removes_a_pending_record_whose_version_moved",
         "test_the_library_delete_verb_drops_the_record",
+        "test_a_principal_binding_or_a_grant_row_makes_a_successor_known",
+    ),
+    "tests.coordinator.test_caller_principal": (
+        "test_first_claim_mints_and_a_second_claim_without_the_nonce_is_refused",
+        "test_a_claim_presenting_no_nonce_is_refused_and_binds_nothing",
+        "test_a_claim_with_no_nonce_on_a_bound_identity_does_not_become_it",
+        "test_a_lost_mint_response_is_recovered_by_the_same_nonce",
+        "test_after_a_lost_response_a_different_nonce_still_does_not_become_it",
+        "test_concurrent_first_claims_bind_one_principal",
+        "test_one_nonce_does_not_carry_across_identities",
+        "test_a_peer_naming_another_identity_without_its_principal_is_refused",
+        "test_a_well_formed_principal_is_foreign_to_every_identity_but_its_own",
+        "test_an_unclaimed_identity_admits_no_principal",
+        "test_a_caller_naming_a_peer_session_gets_no_attributed_identity",
+        "test_the_binding_is_readable_through_a_public_predicate",
+        "test_releasing_a_session_leaves_the_principal_row",
+        "test_principals_are_invisible_to_the_session_enumeration_and_count",
+        "test_minting_principals_does_not_consume_snapshot_session_slots",
+        "test_bind_returns_the_bound_pair_and_never_rebinds",
+        "test_bind_keys_by_identity",
     ),
     "tests.coordinator.test_workspace_checkpoints": (
         "test_create_and_read_roundtrip",

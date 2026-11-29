@@ -116,9 +116,11 @@ _FROZEN_COLUMNS = {
     },
     "removed_names": {"tenant_id", "name", "last_owner_generation"},
     "retired_artifact_ids": {"tenant_id", "artifact_id"},
+    "caller_principals": {"tenant_id", "identity", "principal", "mint_nonce"},
 }
-# What the role may read: every table but the anchor, the removed names and the
-# retired ids, written out here rather than taken from src.
+# What the role may read: every table but the anchor, the removed names, the
+# retired ids and the caller principals, written out here rather than taken
+# from src.
 _READABLE = (
     "agent_states", "artifacts", "commit_tokens", "transfer_records", "workspace_checkpoint_members",
     "workspace_checkpoints",
@@ -147,6 +149,7 @@ _SENTINEL_REFUSED_ROWS = {
     ),
     "removed_names": "(tenant_id, name, last_owner_generation) SELECT %s, %s, 0",
     "retired_artifact_ids": "(tenant_id, artifact_id) SELECT %s, %s",
+    "caller_principals": "(tenant_id, identity, principal, mint_nonce) SELECT %s, %s, 'p', 'n'",
 }
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
@@ -235,6 +238,8 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.register_artifact(text, text, text, bigint, text, bigint)",
         f"{schema}.remove_artifact(text, text)",
         f"{schema}.resolve_or_register(text, text, text, text)",
+        f"{schema}.bind_caller_principal(text, text, text, text)",
+        f"{schema}.get_caller_principal(text, text)",
         f"{schema}.schema_version()",
     )
 
@@ -269,6 +274,8 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "bind_caller_principal",
+        "get_caller_principal",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -481,6 +488,8 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "bind_caller_principal",
+        "get_caller_principal",
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -618,6 +627,7 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("commit_tokens", "artifact_id, commit_token"),
         ("removed_names", "name"),
         ("retired_artifact_ids", "artifact_id"),
+        ("caller_principals", "identity"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -692,6 +702,7 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         _seed_state(cur, _TENANT_B, "a1", ("h", "EXCLUSIVE", 0))
         _seed_state(cur, _TENANT_B, "a2", ("w", "SHARED", 0))
         _seed_state(cur, _TENANT_B, "a3", ("n", "EXCLUSIVE", 0))
+        cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, 'n', 'p-b', 'n-b')", (_TENANT_B,))
         before = _tenant_snapshot(cur, _TENANT_B)
 
         # Another tenant's writer on the same artifact id is not a holder here.
@@ -702,6 +713,10 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         # holder holds nothing here, for a grant or a commit.
         assert _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE")) == "win"
         assert _commit(cur, _TENANT_A, "a3", "n") == ("win", 2)
+        # So is the same identity's principal: binding it here binds this
+        # tenant's own pair.
+        cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, 'n', 'p-a', 'n-a')", (_TENANT_A,))
+        assert cur.fetchone() == ("p-a", "n-a")
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
 
@@ -716,10 +731,10 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
-            "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
-            "evict_transfer_records", "register_artifact", "release_session", "remove_artifact",
-            "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
+            "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
+            "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas",
+            "commit_cas_if_basis", "create_checkpoint", "evict_transfer_records", "get_caller_principal",
+            "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
             "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
             "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
             "transfer_grants", "transfer_paths",
@@ -779,10 +794,10 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "adjust_checkpoint_pin_refcount", "capture_version_vector", "claim_checkpoint_registration",
-        "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis", "create_checkpoint",
-        "evict_transfer_records", "register_artifact", "release_session", "remove_artifact", "resolve_or_register",
-        "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
+        "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
+        "claim_checkpoint_registration", "clear_agent_transient", "commit_all", "commit_cas", "commit_cas_if_basis",
+        "create_checkpoint", "evict_transfer_records", "get_caller_principal", "register_artifact",
+        "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
         "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
         "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
         "transfer_grants", "transfer_paths",
@@ -906,6 +921,14 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.remove_artifact('t', 'a2')")
     cur.execute(f"SELECT artifact_id FROM {schema}.artifacts WHERE tenant_id = 't'")
     assert cur.fetchall() == [("a1",)]
+    # A principal is bound and read back only through its functions, by
+    # naming its identity; the table itself stays unreadable.
+    cur.execute(f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p1', 'n1')")
+    assert cur.fetchone() == ("p1", "n1")
+    cur.execute(f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p2', 'n2')")
+    assert cur.fetchone() == ("p1", "n1")
+    cur.execute(f"SELECT {schema}.get_caller_principal('t', 'i1')")
+    assert cur.fetchone() == ("p1",)
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -922,6 +945,10 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"DELETE FROM {schema}.retired_artifact_ids",
         f"SELECT * FROM {schema}.removed_names",
         f"SELECT * FROM {schema}.retired_artifact_ids",
+        f"SELECT * FROM {schema}.caller_principals",
+        f"SELECT identity FROM {schema}.caller_principals WHERE tenant_id = 't'",
+        f"INSERT INTO {schema}.caller_principals VALUES ('t', 'i2', 'p', 'n')",
+        f"UPDATE {schema}.caller_principals SET principal = 'forged'",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -955,6 +982,8 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.register_artifact('t', 'x', 'x', 1, 'h', NULL)",
         f"SELECT {schema}.remove_artifact('t', 'a1')",
         f"SELECT {schema}.resolve_or_register('t', 'x', 'x', 'h')",
+        f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p', 'n')",
+        f"SELECT {schema}.get_caller_principal('t', 'i1')",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1134,7 +1163,10 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     assert str(uuid.UUID(token)) == token
     cur.execute(f"SELECT tenant_id, artifact_id, agent, state, read_generation FROM {_IT_SCHEMA}.agent_states")
     assert cur.fetchall() == [(*_SENTINEL_KEY, token, "INVALID", None)]
-    for table in ("anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids"):
+    for table in (
+        "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids",
+        "caller_principals",
+    ):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
     return token
@@ -1214,6 +1246,11 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         with pytest.raises(psycopg.errors.CheckViolation):
             cur.execute(call, (tenant, artifact))
     cur.execute(f"SELECT {_IT_SCHEMA}.remove_artifact(%s, %s)", (tenant, artifact))
+    # Nor can a principal be bound there, and none is read back.
+    with pytest.raises(psycopg.errors.CheckViolation):
+        cur.execute(f"SELECT * FROM {_IT_SCHEMA}.bind_caller_principal(%s, %s, 'p', 'n')", (tenant, artifact))
+    cur.execute(f"SELECT {_IT_SCHEMA}.get_caller_principal(%s, %s)", (tenant, artifact))
+    assert cur.fetchone() == (None,)
     assert _tenant_snapshot(cur, tenant) == before
 
 

@@ -183,8 +183,8 @@ CREATE TABLE ccs_spike.transfer_records (
     CHECK (tenant_id <> '__ccs_store__')
 );
 
--- A transfer counts a successor as known when it has a grant row on any
--- artifact; this index serves that lookup.
+-- A transfer counts a successor that holds a grant row on any artifact as
+-- known; this index serves that lookup.
 CREATE INDEX agent_states_by_agent ON ccs_spike.agent_states (tenant_id, agent);
 
 -- What a removal leaves behind. The last owner generation each removed name
@@ -205,6 +205,20 @@ CREATE TABLE ccs_spike.retired_artifact_ids (
     tenant_id   text NOT NULL,
     artifact_id text NOT NULL,
     PRIMARY KEY (tenant_id, artifact_id),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- Caller principals: the first principal and mint nonce claimed for each
+-- identity in a tenant, never rebound and never deleted. No foreign key: an
+-- identity is not an artifact, so a removal leaves its principal. The calling
+-- role cannot read this table; a principal comes back only from the functions
+-- below, by naming its identity, and nothing here lists identities.
+CREATE TABLE ccs_spike.caller_principals (
+    tenant_id  text NOT NULL,
+    identity   text NOT NULL,
+    principal  text NOT NULL,
+    mint_nonce text NOT NULL,
+    PRIMARY KEY (tenant_id, identity),
     CHECK (tenant_id <> '__ccs_store__')
 );
 -- The arbitration function: one SECURITY DEFINER plpgsql function owns all
@@ -1089,9 +1103,10 @@ $ccs$;
 -- What a transfer decides on, one entry per requested path in request order:
 -- the artifact's version (NULL when it has no anchor), its transfer record,
 -- the presented holder's state, and whether another agent holds the path for
--- writing; and whether the successor holds a grant row anywhere in the
--- tenant. The binding decides from this document and the apply below checks
--- it again under the anchors.
+-- writing; and whether the successor is known: it has a principal bound in
+-- the tenant, or holds a grant row on any artifact there. The binding decides
+-- from this document and the apply below checks it again under the anchors,
+-- so a principal bound in between makes the apply decide again.
 CREATE FUNCTION ccs_spike.transfer_paths(
     p_tenant_id text,
     p_artifact_ids text[],
@@ -1105,7 +1120,8 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
     SELECT jsonb_build_object(
-        'known', EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
+        'known', EXISTS (SELECT 1 FROM caller_principals c WHERE c.tenant_id = p_tenant_id AND c.identity = p_successor)
+                 OR EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
         'paths', coalesce(jsonb_agg(jsonb_build_object(
             'version', a.version,
             'record', CASE WHEN t.artifact_id IS NULL THEN NULL ELSE to_jsonb(t) - 'tenant_id' END,
@@ -1386,6 +1402,54 @@ BEGIN
 END;
 $ccs$;
 
+-- Bind a principal and its mint nonce to an identity on its first claim,
+-- and return the pair bound to it, this claim's or an earlier one's. The
+-- insert and the read are two statements: a claim that meets a concurrent
+-- first claim's row waits for that claim to commit, and the read, a fresh
+-- statement after the wait, sees the winner's pair. A single statement would
+-- read from before the wait and find nothing. A missing identity, principal
+-- or nonce is refused before anything is written.
+CREATE FUNCTION ccs_spike.bind_caller_principal(
+    p_tenant_id text,
+    p_identity text,
+    p_principal text,
+    p_mint_nonce text,
+    OUT bound_principal text,
+    OUT bound_nonce text
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_identity IS NULL OR p_principal IS NULL OR p_mint_nonce IS NULL THEN
+        RAISE EXCEPTION 'ccs: no identity, principal or mint nonce to bind'
+            USING ERRCODE = 'CC002';
+    END IF;
+    INSERT INTO caller_principals (tenant_id, identity, principal, mint_nonce)
+        VALUES (p_tenant_id, p_identity, p_principal, p_mint_nonce)
+        ON CONFLICT (tenant_id, identity) DO NOTHING;
+    SELECT c.principal, c.mint_nonce INTO bound_principal, bound_nonce
+        FROM caller_principals c WHERE c.tenant_id = p_tenant_id AND c.identity = p_identity;
+END;
+$ccs$;
+
+-- The principal bound to one identity, or NULL when none is.
+CREATE FUNCTION ccs_spike.get_caller_principal(
+    p_tenant_id text,
+    p_identity text
+)
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT c.principal FROM caller_principals c WHERE c.tenant_id = p_tenant_id AND c.identity = p_identity
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -1424,6 +1488,8 @@ REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PU
 REVOKE ALL ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.remove_artifact(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.get_caller_principal(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -1463,6 +1529,8 @@ GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO C
 GRANT EXECUTE ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.remove_artifact(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.get_caller_principal(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

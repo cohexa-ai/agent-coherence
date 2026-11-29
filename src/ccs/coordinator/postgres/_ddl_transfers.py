@@ -34,17 +34,18 @@ CREATE TABLE {sch}.transfer_records (
     CHECK (tenant_id <> '{sentinel_tenant}')
 );
 
--- A transfer counts a successor as known when it has a grant row on any
--- artifact; this index serves that lookup.
+-- A transfer counts a successor that holds a grant row on any artifact as
+-- known; this index serves that lookup.
 CREATE INDEX agent_states_by_agent ON {sch}.agent_states (tenant_id, agent);"""
 
 _TRANSFER_FUNCTIONS_DDL = """\
 -- What a transfer decides on, one entry per requested path in request order:
 -- the artifact's version (NULL when it has no anchor), its transfer record,
 -- the presented holder's state, and whether another agent holds the path for
--- writing; and whether the successor holds a grant row anywhere in the
--- tenant. The binding decides from this document and the apply below checks
--- it again under the anchors.
+-- writing; and whether the successor is known: it has a principal bound in
+-- the tenant, or holds a grant row on any artifact there. The binding decides
+-- from this document and the apply below checks it again under the anchors,
+-- so a principal bound in between makes the apply decide again.
 CREATE FUNCTION {sch}.transfer_paths(
     p_tenant_id text,
     p_artifact_ids text[],
@@ -58,7 +59,8 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
     SELECT jsonb_build_object(
-        'known', EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
+        'known', EXISTS (SELECT 1 FROM caller_principals c WHERE c.tenant_id = p_tenant_id AND c.identity = p_successor)
+                 OR EXISTS (SELECT 1 FROM agent_states k WHERE k.tenant_id = p_tenant_id AND k.agent = p_successor),
         'paths', coalesce(jsonb_agg(jsonb_build_object(
             'version', a.version,
             'record', CASE WHEN t.artifact_id IS NULL THEN NULL ELSE to_jsonb(t) - 'tenant_id' END,

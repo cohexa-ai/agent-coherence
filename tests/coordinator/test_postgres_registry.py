@@ -2142,7 +2142,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     rows = []
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
-        "retired_artifact_ids",
+        "retired_artifact_ids", "caller_principals",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2169,6 +2169,9 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
         cur.execute(f"INSERT INTO {_SCHEMA}.commit_tokens VALUES (%s, %s, 'k0', 1)", (_OTHER_TENANT, x.hex))
         cur.execute(f"INSERT INTO {_SCHEMA}.removed_names VALUES (%s, %s, 5)", (_OTHER_TENANT, f"{y.hex}.md"))
         cur.execute(f"INSERT INTO {_SCHEMA}.retired_artifact_ids VALUES (%s, %s)", (_OTHER_TENANT, agent.hex))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.caller_principals VALUES (%s, %s, 'p-other', 'n-other')", (_OTHER_TENANT, agent.hex)
+        )
         before = _tenant_rows(cur, _OTHER_TENANT)
     reg = store.registry()
     reg.set_agent_state(x, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
@@ -2183,6 +2186,7 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     reg.register_artifact(_named(z, f"{z.hex}.md"), "")
     reg.resolve_or_register(f"{x.hex}.md", "h")
     reg.remove_artifact(y)
+    reg.bind_caller_principal(agent, "p-mine", "n-mine")
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5
@@ -2611,8 +2615,9 @@ def test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_co
 
 @pytest.mark.real_substrate
 def test_a_grant_row_in_the_tenant_makes_a_successor_known(store) -> None:
-    """Until caller principals are hosted, a successor the caller did not
-    resolve is known only by a grant row it holds in the same tenant."""
+    """A successor the caller did not resolve, with no principal bound, is
+    known by a grant row it holds in the same tenant, and not by one it holds
+    in another."""
     from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
     from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
 
@@ -3125,3 +3130,159 @@ def test_registration_stays_inside_the_tenant(store) -> None:
     replacement = uuid4()
     mine.register_artifact(_named(replacement, "shared.md"), "")
     assert (mine.get_owner_generation(replacement), theirs.get_owner_generation(artifact)) == (1, 0)
+
+
+# --- caller principals ------------------------------------------------------------
+
+
+def _principal_rows(cur, tenant: str = _TENANT) -> list[tuple]:
+    """Every principal row one tenant holds, read by the owner."""
+    cur.execute(
+        f"SELECT identity, principal, mint_nonce FROM {_SCHEMA}.caller_principals WHERE tenant_id = %s ORDER BY 1",
+        (tenant,),
+    )
+    return cur.fetchall()
+
+
+@pytest.mark.real_substrate
+def test_a_principal_bound_through_one_coordinator_is_honoured_by_one_that_looked_first(store) -> None:
+    """Two coordinators on one store and tenant, each on its own binding.
+    Coordinator B asks first whether an identity is bound and is told it is
+    not; A then claims it. B accepts A's principal for the identity and
+    refuses a request naming it with no principal as absent. A B that first
+    looks after the claim would read the binding either way, so B looks
+    first."""
+    import secrets  # noqa: PLC0415
+
+    from ccs.adapters.claude_code.coordinator_server import PresentedCaller, caller_principal_identity  # noqa: PLC0415
+    from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+    from ccs.core.exceptions import CALLER_PRINCIPAL_ABSENT_REASON, CallerPrincipalRefused  # noqa: PLC0415
+
+    a, b = CoordinatorService(store.registry()), CoordinatorService(store.registry())
+    sid = str(uuid4())
+    identity = caller_principal_identity(sid)
+    absent = PresentedCaller(session_id=sid, subagent_id=None, principal=None)
+    assert b.is_caller_principal_bound(identity) is False
+
+    principal = a.claim_caller_principal(identity=identity, mint_nonce=secrets.token_urlsafe(32))
+
+    b.validate_caller_principal(identity=identity, principal=principal)
+    with pytest.raises(CallerPrincipalRefused) as refused:
+        absent.attributed_agent_id(b)
+    assert refused.value.reason == CALLER_PRINCIPAL_ABSENT_REASON
+
+
+@pytest.mark.real_substrate
+def test_a_first_claim_waited_out_by_a_second_returns_the_first_pair(store) -> None:
+    """A first claim holds its insert open; a second claim of the same
+    identity, through a binding, waits for it to commit and returns the first
+    claim's pair, never its own and never nothing. Every binding then reads
+    the first principal."""
+    identity = uuid4()
+    loser, reader = store.registry(lock_timeout_ms=30000), store.registry()
+    results: list[object] = []
+    with _open_transaction(store) as winner:
+        winner.execute(
+            f"SELECT * FROM {_SCHEMA}.bind_caller_principal(%s, %s, %s, %s)",
+            (_TENANT, identity.hex, "p-first", "n-first"),
+        )
+        thread = _in_thread(results, lambda: loser.bind_caller_principal(identity, "p-late", "n-late"))
+        _require_wait(store, loser, thread, "the second claim")
+        winner.commit()
+    thread.join(10)
+    assert results == [("p-first", "n-first")]
+    assert reader.get_caller_principal(identity) == "p-first"
+
+
+def _race_first_claims(claimants: dict[str, PostgresArtifactRegistry], identity: UUID) -> dict[str, object]:
+    """One round: each binding claims ``identity`` with its own pair, all
+    started together. Returns what each answered, or raised."""
+    results: dict[str, object] = {}
+    start = threading.Barrier(len(claimants))
+
+    def _claim(role: str, reg: PostgresArtifactRegistry) -> None:
+        start.wait()
+        try:
+            results[role] = reg.bind_caller_principal(identity, f"p-{role}", f"n-{role}")
+        except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+            results[role] = exc
+
+    threads = [threading.Thread(target=_claim, args=item) for item in claimants.items()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    return results
+
+
+@pytest.mark.real_substrate
+def test_concurrent_first_claims_through_two_bindings_bind_one_principal(store) -> None:
+    """Rounds of two first claims of one identity, each through its own
+    binding, started together: both return the same pair, and it is the one
+    the store holds."""
+    claimants = {"a": store.registry(lock_timeout_ms=30000), "b": store.registry(lock_timeout_ms=30000)}
+    for round_no in range(8):
+        identity = uuid4()
+        results = _race_first_claims(claimants, identity)
+        bound = claimants["a"].get_caller_principal(identity)
+        assert bound in ("p-a", "p-b"), (round_no, results)
+        winner = (bound, f"n-{bound[2:]}")
+        assert results == {"a": winner, "b": winner}, (round_no, results)
+
+
+# Each argument of a bind, sent as NULL: the call, and its arguments after
+# the tenant given a fresh identity.
+_PRINCIPAL_NULL_ARMS: dict[str, Callable[[UUID], tuple]] = {
+    "identity": lambda fresh: (None, "p-secret", "n-secret"),
+    "principal": lambda fresh: (fresh.hex, None, "n-secret"),
+    "mint-nonce": lambda fresh: (fresh.hex, "p-secret", None),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_PRINCIPAL_NULL_ARMS))
+def test_a_null_bind_argument_is_refused_and_binds_nothing(store, arm: str) -> None:
+    """A bind missing its identity, principal or mint nonce raises
+    ``ValueError`` and binds nothing, and the error carries neither secret.
+    The principal and the nonce go through the member; the identity, which
+    the member always sends, is sent straight to the function on the
+    binding's own connection."""
+    reg = store.registry()
+    fresh = uuid4()
+    arguments = _PRINCIPAL_NULL_ARMS[arm](fresh)
+    if arm == "identity":
+        sent = pg_registry._Call(
+            pg_registry._Kind.MUTATE, None, f"SELECT * FROM {_SCHEMA}.bind_caller_principal(%s, %s, %s, %s)",
+            (_TENANT, *arguments),
+        )
+        with pytest.raises(ValueError, match="missing comparand") as raised:
+            reg._run(sent)  # noqa: SLF001 - the argument a binding never sends, sent on its connection
+    else:
+        with pytest.raises(ValueError, match="missing comparand") as raised:
+            reg.bind_caller_principal(fresh, *arguments[1:])
+    for secret in ("p-secret", "n-secret"):
+        assert secret not in str(raised.value) and secret not in repr(raised.value)
+    assert reg.get_caller_principal(fresh) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _principal_rows(cur) == []
+
+
+@pytest.mark.real_substrate
+def test_principals_stay_inside_the_tenant(store) -> None:
+    """One identity bound in one tenant is unbound in another: that tenant
+    reads no principal for it, binds its own, and a transfer there does not
+    count it as known."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+    from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
+
+    identity = uuid4()
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+    assert mine.bind_caller_principal(identity, "p-mine", "n-mine") == ("p-mine", "n-mine")
+    assert theirs.get_caller_principal(identity) is None
+    artifact, holder = _held(store, tenant=_OTHER_TENANT)
+    request = TransferRequest(giver=uuid4(), successor=identity, holders={artifact: holder})
+    (refused,) = theirs.transfer_grants(request, tick=2, now_unix=1000.0)
+    assert (refused.transferred, refused.reason) == (False, HANDOFF_SUCCESSOR_UNKNOWN_REASON)
+
+    assert theirs.bind_caller_principal(identity, "p-theirs", "n-theirs") == ("p-theirs", "n-theirs")
+    assert (mine.get_caller_principal(identity), theirs.get_caller_principal(identity)) == ("p-mine", "p-theirs")
