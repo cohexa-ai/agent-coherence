@@ -88,8 +88,9 @@ Alpha — APIs may change before `v1.0`.
   **Real Postgres** job, not a required check, starts a Postgres 17 server
   pinned by image digest and runs the `real_substrate` tests in
   `tests/adapters/test_coherent_row.py`,
-  `tests/conformance/test_tier_honesty.py` and
-  `tests/coordinator/test_postgres_provisioning.py` with only
+  `tests/conformance/test_tier_honesty.py`,
+  `tests/coordinator/test_postgres_provisioning.py` and
+  `tests/coordinator/test_postgres_registry.py` with only
   `CCS_TEST_PG_DSN` set. These tests skip themselves without their variables,
   so a guard (`tools/real_postgres_guard.py`) reads the run's JUnit report and
   fails the job unless every test it lists as must-pass passed and only two
@@ -104,13 +105,31 @@ Alpha — APIs may change before `v1.0`.
 - **An internal provisioning script for a Postgres coordinator binding that
   does not ship yet.**
   `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
-  returns one SQL script: the tables, the arbitration and grant-transition
-  functions, an index that admits one writer per artifact, and the grants
-  that let `role` call the functions. Nothing in the library applies the
-  script or calls the functions, it is not a supported backend, and its
-  schema may change without a migration. The module docstring states how to
-  apply it and who may call the functions; the Real Postgres job runs its
-  tests.
+  returns one SQL script: the tables, the functions that commit, move
+  grants, persist, mark transients and pin session cuts, a record of every
+  commit token with the version it wrote (so a caller whose commit went
+  unanswered can learn whether it landed after later commits), an index that
+  admits one writer per artifact, and the grants that let `role` call the
+  functions and read the artifact, grant and commit-token tables. A
+  session's pins and owner come back only from functions that take its
+  token, so the role cannot list session tokens. Nothing in the
+  library applies the script, it is not a supported backend, and its schema
+  may change without a migration. The module docstring states how to apply it
+  and who may call the functions; the Real Postgres job runs its tests.
+- **An internal Postgres registry binding that nothing selects yet.**
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` hosts the
+  coordinator registry's atomic members on a store that script provisioned:
+  the compare-and-set commit and its batch and basis forms, grant
+  transitions, the fenced persist, transient marks and session capture, each
+  one call to the script's functions, plus the reads they depend on. It
+  declares itself incomplete, every other registry member raises
+  `NotImplementedError`, nothing in the library constructs it, and it is not
+  a supported backend; it needs the `coherent-row` extra. Two errors are new
+  in `ccs.core.exceptions`: `CasRetryable` (nothing landed, such as after a
+  deadlock or a lock timeout; retry) and `CasIndeterminate`, a
+  `CommitUnconfirmed` raised when the connection is lost during a write, so
+  the outcome is unknown and the caller re-reads first. The Real Postgres job
+  runs the binding's tests.
 
 ### Changed
 

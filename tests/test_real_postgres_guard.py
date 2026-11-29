@@ -36,6 +36,7 @@ _TOOL_PATH = _REPO_ROOT / "tools" / "real_postgres_guard.py"
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
 _PROV = "tests.coordinator.test_postgres_provisioning"
+_REG = "tests.coordinator.test_postgres_registry"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
 MUST_PASS = frozenset(
@@ -52,6 +53,79 @@ MUST_PASS = frozenset(
         (_PROV, "test_function_hardening_search_path_pinned_and_no_public_execute"),
         (_PROV, "test_schema_forbids_two_me_holders"),
         (_PROV, "test_sentinel_rows_present_after_provision"),
+        (_PROV, "test_names_and_transients_are_constrained"),
+        (_REG, "test_bind_refuses_a_session_not_at_read_committed"),
+        (_REG, "test_bind_refuses_a_schema_of_another_version"),
+        (_REG, "test_reconnect_refuses_a_different_store_incarnation"),
+        (_REG, "test_reads_return_the_rows_keyed_by_uuid"),
+        (_REG, "test_reads_stay_inside_the_tenant"),
+        (_REG, "test_abort_guard_bounds_its_wait_and_honours_the_abort"),
+        (_REG, "test_a_connect_failure_is_retryable"),
+        (_REG, "test_a_lost_connection_during_a_read_is_retryable_then_reconnects"),
+        (_REG, "test_classifier_maps_real_driver_errors"),
+        (_REG, "test_commit_cas_win_bumps_version_and_ends_the_committer_shared"),
+        (_REG, "test_commit_cas_behind_is_a_version_mismatch_that_moves_nothing"),
+        (_REG, "test_commit_cas_across_a_holder_is_other_holder_that_moves_nothing[EXCLUSIVE]"),
+        (_REG, "test_commit_cas_across_a_holder_is_other_holder_that_moves_nothing[MODIFIED]"),
+        (_REG, "test_commit_cas_with_a_superseded_claim_is_stale_then_behind"),
+        (_REG, "test_commit_cas_admits_an_absent_claim"),
+        (_REG, "test_commit_cas_corruption_outranks_a_holder"),
+        (_REG, "test_the_pair_read_returns_both_halves_from_one_row"),
+        (_REG, "test_commit_cas_on_a_missing_artifact_raises_key_error"),
+        (_REG, "test_commit_cas_refuses_a_missing_expected_version_before_sending"),
+        (_REG, "test_commit_cas_keeps_the_size_unless_given_and_the_winner_commits_again"),
+        (_REG, "test_indeterminate_raises_typed_never_returns"),
+        (_REG, "test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing"),
+        (_REG, "test_commit_cas_grant_leg_outranks_the_fence"),
+        (_REG, "test_an_acquire_captures_the_owner_generation_and_records_the_tick"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[invalidate-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[handoff-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[reclaim_heartbeat-True]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[write-False]"),
+        (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[commit-False]"),
+        (_REG, "test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it"),
+        (_REG, "test_a_fetch_captures_a_claim_but_a_peer_fetch_never_refreshes_a_holder"),
+        (_REG, "test_an_unobserved_transition_keeps_the_observed_version"),
+        (_REG, "test_a_second_writer_is_refused_naming_the_holder"),
+        (_REG, "test_a_commit_cannot_promote_an_agent_that_no_longer_holds_the_artifact"),
+        (_REG, "test_transients_mark_create_and_clear"),
+        (_REG, "test_refusal_pairs_come_from_the_deciding_read_under_a_racing_peer"),
+        (_REG, "test_a_holder_persists_the_next_version_as_given"),
+        (_REG, "test_a_shared_agent_with_a_current_claim_persists_the_unchanged_version"),
+        (_REG, "test_the_fence_refuses_a_superseded_claim_first"),
+        (_REG, "test_a_preempted_holder_cannot_overwrite_the_preempting_commit"),
+        (_REG, "test_a_late_promotion_cannot_take_back_a_preempted_artifact"),
+        (_REG, "test_a_persist_on_a_missing_artifact_raises_key_error"),
+        (_REG, "test_commit_all_lands_every_member_and_invalidates_each_members_peers"),
+        (_REG, "test_one_refused_member_refuses_the_batch_and_names_each_refusal"),
+        (_REG, "test_commit_all_corruption_outranks_conflicts_and_a_missing_member_outranks_both"),
+        (_REG, "test_commit_all_refuses_a_missing_comparand_and_an_empty_batch"),
+        (_REG, "test_commit_all_locks_in_sorted_order"),
+        (_REG, "test_opposite_order_batches_never_deadlock"),
+        (_REG, "test_a_deadlock_is_retryable_and_lands_nothing"),
+        (_REG, "test_a_batch_of_more_than_sixty_four_members_lands_in_one_call"),
+        (_REG, "test_an_unchanged_basis_commits_and_a_moved_or_vanished_one_writes_nothing"),
+        (_REG, "test_a_basis_listing_the_target_behaves_as_unlisted_and_bad_requests_fail_first"),
+        (_REG, "test_racing_basis_commits_on_each_others_basis_have_one_winner"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[commit_cas]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[commit_all]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[persist]"),
+        (_REG, "test_a_writer_on_a_basis_member_waits_for_the_basis_commit[grant]"),
+        (_REG, "test_a_basis_member_moved_before_the_lock_is_seen_moved"),
+        (_REG, "test_basis_rows_finds_rows_by_registration_or_name_each_once"),
+        (_REG, "test_a_capture_pins_the_cut_and_binds_the_owner"),
+        (_REG, "test_a_capture_with_a_missing_artifact_names_the_lowest_and_writes_nothing"),
+        (_REG, "test_a_capture_of_nothing_pins_nothing_and_binds_an_owner_only_when_given"),
+        (_REG, "test_a_capture_takes_any_iterable_and_pins_each_artifact_once"),
+        (_REG, "test_capturing_again_under_a_token_moves_its_pins_and_owner"),
+        (_REG, "test_a_capture_never_mixes_a_batch_from_before_and_after_it"),
+        (_REG, "test_a_failed_session_read_never_names_the_token"),
+        (_REG, "test_every_won_commit_leaves_its_token_with_the_version_it_won"),
+        (_REG, "test_a_persist_records_its_token_at_the_version_it_wrote"),
+        (_REG, "test_an_absent_claim_still_loses_to_a_peers_commit"),
+        (_REG, "test_writes_in_one_tenant_leave_another_tenants_rows_alone"),
+        (_REG, "test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing"),
+        (_REG, "test_a_bind_blocked_by_a_locked_table_times_out_as_retryable"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -69,6 +143,7 @@ JOB_FILES = (
     "tests/adapters/test_coherent_row.py",
     "tests/conformance/test_tier_honesty.py",
     "tests/coordinator/test_postgres_provisioning.py",
+    "tests/coordinator/test_postgres_registry.py",
 )
 
 PASSED = ""
@@ -146,18 +221,17 @@ def _node(key: tuple[str, str]) -> str:
     return f"{key[0]}::{key[1]}"
 
 
-def test_the_tables_are_the_pinned_twelve_and_two(guard):
-    assert len(guard.MUST_PASS) == 12
-    assert len(guard.ALLOWED_SKIP) == 2
+def test_the_tables_are_the_pinned_literal_copies(guard):
     assert guard.MUST_PASS == MUST_PASS
     assert dict(guard.ALLOWED_SKIP) == ALLOWED_SKIP
+    assert len(guard.ALLOWED_SKIP) == 2
 
 
-def test_twelve_passes_and_two_expected_skips_pass(judge):
+def test_every_gated_pass_and_the_expected_skips_pass(judge):
     exit_code, lines = judge(_healthy())
     assert exit_code == 0
     assert lines[0].startswith("PASS")
-    assert "12 passed" in lines[0]
+    assert f"{len(MUST_PASS)} passed" in lines[0]
     assert "2 skipped" in lines[0]
 
 

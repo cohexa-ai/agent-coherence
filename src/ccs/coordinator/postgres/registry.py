@@ -1,0 +1,1009 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""A registry on a shared Postgres store, for coordinators on several hosts.
+
+:class:`PostgresArtifactRegistry` hosts the coordinator's atomic members on the
+schema :func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql`
+renders. Every change is one call to one of that schema's ``SECURITY DEFINER``
+functions, sent as its own autocommit statement. Each function takes the
+anchor row of every artifact it changes before it reads that artifact, and
+re-checks everything it decides on under that lock, so writers in different
+processes or hosts are arbitrated by the store, not by a lock in any one
+process. Reads are single tenant-scoped statements.
+
+Incomplete. ``complete`` is ``False``: the members the coordinator's atomic
+paths need are hosted (:data:`HOSTED_MEMBERS`), and every other member raises
+``NotImplementedError`` naming itself. Nothing in the library selects this
+registry yet, and it is not a supported backend.
+
+The read-generation fence, stated exactly: An ABSENT read-generation is
+ADMITTED (version-CAS arbitrates it -- a plain OCC writer that never
+established a fence claim). A PRESENT read-generation equal to the owner
+generation WINS. Only a PRESENT and superseded read-generation is REJECTED. A
+reclaim-zombie is never absent, so admit-on-absent removes no coverage.
+
+Across hosts, each call is atomic, not each sequence of calls. The
+coordinator's own multi-call paths (write, fetch, invalidate, release, and
+the not-held refusal's generation pair) were atomic only because one process
+held its registry lock across them. ``abort_guard`` still takes this
+registry's in-process lock, with its deadline and abort semantics, but a
+writer on another host does not wait for it. The store keeps the single
+writer and refuses a stale persist; what remains is reported, not silently
+lost:
+
+- A persist can land and a later call in the same commit (the peer
+  invalidation, or the committer's promotion) then fail on a timeout or a
+  lost connection; the version has moved and the error describes only the
+  call that raised it.
+- A peer on another host can revoke or downgrade the committer's grant
+  between its persist and its promotion. The store then refuses the
+  promotion, and since the coordinator persists before it promotes, the
+  refusal raises :class:`~ccs.core.exceptions.CommitUnconfirmed`: the write
+  may have landed, so the caller re-reads.
+- A commit the store refuses after the coordinator marked the committer's
+  transient (the persist's write-grant refusal, or a refused promotion)
+  leaves that transient for the transient sweep to clear.
+- Two writers on two hosts can both pass a write's holder check; the second
+  revokes the first's fresh grant, and the first writer's later persist or
+  commit is refused.
+- A grant refused with ``OtherHolder`` leaves the path's earlier writes
+  (transients, peers moved to INVALID) for the transient sweep to clear.
+- A sweep re-reads and then reclaims in separate calls, so a grant renewed in
+  between can be reclaimed; the fence then refuses the victim's next commit.
+
+Errors. The store's answer, never its message, decides what a failed call
+raises. A connection lost after a call was sent raises
+:class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state
+and :class:`~ccs.core.exceptions.CasRetryable` for a read, and the next call
+reconnects. A server that answered with an error on a live connection rolled
+the statement back, so the outcome is known: a serialization failure, a
+deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
+landed), as does a connection that could not be opened or was lost during
+the bind check; a missing artifact raises ``KeyError``; a missing comparand or
+an artifact named twice in a batch raises ``ValueError``; any other
+error raises :class:`PostgresBindingError` naming only its SQLSTATE. No
+raised error carries the driver's message or chains the driver's exception.
+
+Binding. The constructor refuses, before connecting, an unsafe schema name
+and a tenant that is empty, holds NUL, or is the store's reserved tenant. It
+then refuses, at bind and on every reconnect, a session that is not at READ
+COMMITTED, a schema whose ``schema_version()`` is not the one this module was
+written for, a session whose ``lock_timeout`` and ``statement_timeout`` are
+not the configured ones (a pooler that drops startup options), and, after the
+first bind, a store whose incarnation id has changed. The timeouts are
+connection options, so they bound the bind check itself; a lock or statement
+timeout there raises ``CasRetryable``. Keys are ``UUID.hex``, as the SQLite
+registry stores them, and states are stored by name.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, Any, NamedTuple
+from uuid import UUID, uuid4
+
+from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.postgres import provisioning as _prov
+from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    EPOCH_BUMP_TRIGGERS,
+    SWEEP_RECLAIM_TRIGGERS,
+    BasisCasResult,
+    BasisMoved,
+    BasisRow,
+    CaptureResult,
+    CasResult,
+    MultiCasResult,
+    ReclamationSlot,
+    RetentionPolicy,
+    acquire_by_deadline,
+    basis_comparands,
+    note_guard_won,
+    refusal_with_generation_pair,
+    require_basis_bindable,
+)
+from ccs.core.basis import canonical_registration
+from ccs.core.exceptions import (
+    COMMIT_UNCONFIRMED_REASON,
+    STALE_READ_GENERATION_REASON,
+    UNKNOWN_ARTIFACT_REASON,
+    CasIndeterminate,
+    CasRetryable,
+    CommitNotAllowed,
+    CommitUnconfirmed,
+    OtherHolder,
+    StaleReadGeneration,
+    WatchdogAbandoned,
+)
+from ccs.core.states import MESIState, TransientState
+from ccs.core.types import (
+    Artifact,
+    CasCorruption,
+    CommitAllEntry,
+    MultiCommitConflict,
+    MultiCommitResult,
+    VersionedReadRejection,
+)
+
+if TYPE_CHECKING:
+    from threading import Event
+
+__all__ = ["HOSTED_MEMBERS", "PostgresArtifactRegistry", "PostgresBindingError", "PostgresRegistryConfig"]
+
+logger = logging.getLogger(__name__)
+
+_BIGINT_MIN = -(2**63)
+_BIGINT_MAX = 2**63 - 1
+
+_SERIALIZATION_FAILURE = "40001"
+_DEADLOCK_DETECTED = "40P01"
+_QUERY_CANCELED = "57014"
+_LOCK_NOT_AVAILABLE = "55P03"
+_NO_DATA_FOUND = "P0002"
+
+# The server rolled the statement back on each of these, so nothing landed.
+_RETRYABLE_SQLSTATES = frozenset({_SERIALIZATION_FAILURE, _DEADLOCK_DETECTED, _QUERY_CANCELED, _LOCK_NOT_AVAILABLE})
+_MISSING_SQLSTATES = frozenset({_prov.MISSING_ARTIFACT_SQLSTATE, _NO_DATA_FOUND})
+
+_SQL_BIND_CHECK = (
+    "SELECT current_setting('transaction_isolation'), "
+    "(SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'), "
+    "(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'), "
+    "{sch}.schema_version(), "
+    "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s)"
+)
+_SQL_ARTIFACT = (
+    "SELECT name, version, content_hash, size_tokens, owner_generation "
+    "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
+)
+_SQL_AGENT_ROW = (
+    "SELECT state, transient_state, transient_tick, read_generation, granted_at_tick, "
+    "last_reclaim_trigger, last_reclaim_tick, last_observed_version "
+    "FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s AND agent = %s"
+)
+_SQL_BASIS_ROWS = (
+    "SELECT artifact_id, name, version FROM {sch}.artifacts "
+    "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
+)
+_SQL_AGENT_ROWS = (
+    "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
+)
+
+
+class _ArtifactRow(NamedTuple):
+    """One row of ``_SQL_ARTIFACT``, in its column order."""
+
+    name: str
+    version: int
+    content_hash: str | None
+    size_tokens: int | None
+    owner_generation: int
+
+
+class _AgentRow(NamedTuple):
+    """One row of ``_SQL_AGENT_ROW``, in its column order."""
+
+    state: str
+    transient_state: str | None
+    transient_tick: int | None
+    read_generation: int | None
+    granted_at_tick: int | None
+    last_reclaim_trigger: str | None
+    last_reclaim_tick: int | None
+    last_observed_version: int | None
+
+
+_CALL_SET_AGENT_STATE = (
+    "SELECT outcome, holder, captured_generation, owner_gen "
+    "FROM {sch}.set_agent_state(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_SET_TRANSIENT = "SELECT {sch}.set_agent_transient(%s, %s, %s, %s, %s)"
+_CALL_PERSIST = (
+    "SELECT outcome, captured_generation, owner_gen "
+    "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
+_CALL_SESSION_CUT = "SELECT artifact_id, version FROM {sch}.session_cut(%s, %s)"
+_CALL_SESSION_OWNER = "SELECT owner, created_at_tick FROM {sch}.session_owner(%s, %s)"
+_CALL_CAPTURE = (
+    "SELECT missing, cut_ids, cut_versions FROM {sch}.capture_version_vector(%s, %s, %s, %s, %s)"
+)
+_CALL_COMMIT_IF_BASIS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
+    "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_COMMIT_ALL = (
+    "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
+    "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s)"
+)
+_CALL_COMMIT_CAS = (
+    "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
+    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
+)
+
+
+class PostgresBindingError(RuntimeError):
+    """The store refused to bind, or refused a call for a reason that is not
+    an arbitration outcome: a session not at READ COMMITTED, a schema of
+    another version, a store whose incarnation changed, or a server error the
+    binding has no typed outcome for. ``sqlstate`` names the server's code
+    when there was one; the driver's message is never included."""
+
+    def __init__(self, message: str, sqlstate: str | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+@dataclass(frozen=True)
+class PostgresRegistryConfig:
+    """Where the registry's store is and how long a call may wait. The DSN is
+    left out of the repr, since it can carry a password."""
+
+    dsn: str = field(repr=False)
+    schema: str
+    tenant: str
+    lock_timeout_ms: int = 1500
+    statement_timeout_ms: int = 3500
+    connect_timeout_s: int = 5
+
+    def __post_init__(self) -> None:
+        _prov._validate_schema(self.schema)  # noqa: SLF001 - one validator for the schema name
+        _require_tenant(self.tenant)
+        for name in ("lock_timeout_ms", "statement_timeout_ms", "connect_timeout_s"):
+            if _require_int(name, getattr(self, name)) <= 0:
+                raise ValueError(f"{name} must be positive")
+
+
+class _Kind(Enum):
+    """Whether a call only reads, which decides what a lost answer means."""
+
+    READ = "read"
+    MUTATE = "mutate"
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One statement: what it is about (for the error), and how to send it."""
+
+    kind: _Kind
+    about: object
+    sql: str
+    params: tuple[object, ...]
+
+
+# A link that stops answering must fail the call, not hold the registry lock
+# until the kernel gives up: keepalives probe an idle socket, and
+# tcp_user_timeout bounds unacknowledged sends a little past the server's own
+# statement timeout (Linux; other platforms ignore it).
+_KEEPALIVE_IDLE_S = 10
+_KEEPALIVE_INTERVAL_S = 5
+_KEEPALIVE_COUNT = 3
+_TCP_SLACK_MS = 2000
+
+
+def _session_options(cfg: PostgresRegistryConfig, dsn_options: str | None) -> str:
+    """The DSN's own startup options, then the timeouts, in force before the
+    first statement takes any lock. A later ``-c`` wins, and a value without a
+    unit is milliseconds."""
+    timeouts = f"-c lock_timeout={cfg.lock_timeout_ms} -c statement_timeout={cfg.statement_timeout_ms}"
+    return f"{dsn_options} {timeouts}" if dsn_options else timeouts
+
+
+def _tcp_bounds(cfg: PostgresRegistryConfig) -> dict[str, int]:
+    return {
+        "keepalives": 1,
+        "keepalives_idle": _KEEPALIVE_IDLE_S,
+        "keepalives_interval": _KEEPALIVE_INTERVAL_S,
+        "keepalives_count": _KEEPALIVE_COUNT,
+        "tcp_user_timeout": cfg.statement_timeout_ms + _TCP_SLACK_MS,
+    }
+
+
+def _require_int(name: str, value: object) -> int:
+    """An int in bigint range; a bool, a None or a float is refused."""
+    if isinstance(value, bool) or not isinstance(value, int) or not _BIGINT_MIN <= value <= _BIGINT_MAX:
+        raise ValueError(f"{name} must be an int in bigint range, not {value!r}")
+    return value
+
+
+def _require_token(token: object) -> str:
+    # Postgres text cannot hold a NUL; the token itself stays out of the
+    # message, since a session token is a bearer value.
+    if not isinstance(token, str) or "\x00" in token:
+        raise ValueError("unusable session token")
+    return token
+
+
+def _require_tenant(tenant: object) -> str:
+    if not isinstance(tenant, str) or not tenant or "\x00" in tenant or tenant == _prov.SENTINEL_TENANT_ID:
+        raise ValueError(f"unusable tenant: {tenant!r}")
+    return tenant
+
+
+@dataclass(frozen=True)
+class _CasWrite:
+    """An optimistic commit's request, checked before anything is sent."""
+
+    expected_version: int
+    content_hash: str
+    size_tokens: int | None
+
+    def __post_init__(self) -> None:
+        _require_int("expected_version", self.expected_version)
+        if self.size_tokens is not None:
+            _require_int("size_tokens", self.size_tokens)
+        if not isinstance(self.content_hash, str):
+            raise ValueError(f"content_hash must be a string, not {self.content_hash!r}")
+
+
+_REFUSALS = frozenset(
+    {_prov.OUTCOME_VERSION_MISMATCH, _prov.OUTCOME_OTHER_HOLDER, _prov.OUTCOME_STALE_READ_GENERATION}
+)
+
+
+def _unknown_outcome(outcome: object) -> PostgresBindingError:
+    return PostgresBindingError(f"the store returned an unknown outcome {outcome!r}")
+
+
+def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> CasResult:
+    """The shipped outcome of one arbitration row: the won artifact and the
+    agents it invalidated, a refusal carrying its deciding pair, or corruption."""
+    outcome, current, captured, owner, invalidated, name, size_tokens = row
+    if outcome == _prov.OUTCOME_WIN:
+        artifact = Artifact(
+            id=UUID(hex=_key(artifact_id)),
+            name=name,
+            version=current,
+            content_hash=content_hash,
+            size_tokens=size_tokens,
+        )
+        return artifact, [UUID(hex=agent) for agent in invalidated]
+    if outcome == _prov.OUTCOME_CORRUPTION:
+        return CasCorruption(current)
+    if outcome in _REFUSALS:
+        return refusal_with_generation_pair(outcome, current, (captured, owner))
+    raise _unknown_outcome(outcome)
+
+
+_COMMIT_TRIGGER = "commit"
+
+
+@dataclass(frozen=True)
+class _TransitionFlags:
+    """What a transition's trigger means, decided here from the shipped
+    trigger sets so the store never keeps a second copy of them."""
+
+    bumps_epoch: bool
+    reclaims: bool
+    captures_claim: bool
+    promotes_commit: bool
+
+    @classmethod
+    def for_trigger(cls, trigger: str) -> _TransitionFlags:
+        return cls(
+            bumps_epoch=trigger in EPOCH_BUMP_TRIGGERS,
+            reclaims=trigger in SWEEP_RECLAIM_TRIGGERS,
+            captures_claim=trigger in CLAIM_CAPTURE_TRIGGERS,
+            promotes_commit=trigger == _COMMIT_TRIGGER,
+        )
+
+
+def _transition_refusal(artifact_id: UUID, agent_id: UUID, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one transition row, or None for a win."""
+    outcome, holder, _captured, _owner = row
+    if outcome == _prov.OUTCOME_WIN:
+        return None
+    if outcome == _prov.OUTCOME_OTHER_HOLDER:
+        return OtherHolder(artifact_id, UUID(hex=holder) if holder else None)
+    if outcome == _prov.OUTCOME_NOT_HELD:
+        # Only a commit's promotion is refused this way, and the coordinator
+        # promotes after its persist landed: "nothing landed" would be false.
+        return CommitUnconfirmed(
+            f"{COMMIT_UNCONFIRMED_REASON} agent={agent_id} artifact={artifact_id} "
+            "(the write grant changed before the promotion)"
+        )
+    return _unknown_outcome(outcome)
+
+
+def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, ...]) -> Exception | None:
+    """The typed refusal of one persist row, or None when it landed."""
+    outcome, captured, owner = row
+    if outcome == _prov.OUTCOME_WIN:
+        return None
+    if outcome == _prov.OUTCOME_STALE_READ_GENERATION:
+        return StaleReadGeneration(
+            f"{STALE_READ_GENERATION_REASON} agent={agent_id} artifact={artifact_id} "
+            f"read_gen={captured} owner_gen={owner}",
+            captured_generation=captured,
+            owner_generation=owner,
+        )
+    if outcome == _prov.OUTCOME_NOT_HELD:
+        return CommitNotAllowed(
+            f"commit_not_allowed agent={agent_id} artifact={artifact_id} (write grant revoked)",
+            captured_generation=captured,
+            owner_generation=owner,
+        )
+    return _unknown_outcome(outcome)
+
+
+def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> MultiCasResult:
+    """The shipped outcome of a batch: corruption outranks every refusal, any
+    refusal refuses the batch, and otherwise every member won."""
+    refusals = {}
+    versions, invalidated = {}, {}
+    for member, outcome, current, captured, owner, peers in rows:
+        artifact_id = members[member]
+        if outcome == _prov.OUTCOME_CORRUPTION:
+            return CasCorruption(current)
+        if outcome == _prov.OUTCOME_WIN:
+            versions[artifact_id] = current
+            if peers:
+                invalidated[artifact_id] = tuple(UUID(hex=agent) for agent in peers)
+        elif outcome in _REFUSALS:
+            refusals[artifact_id] = refusal_with_generation_pair(outcome, current, (captured, owner))
+        else:
+            raise _unknown_outcome(outcome)
+    if refusals:
+        return MultiCommitConflict(per_artifact=refusals)
+    return MultiCommitResult(versions=versions, invalidated=invalidated)
+
+
+def _key(value: UUID | str) -> str:
+    """The stored key of an artifact or agent id: its 32-digit hex form,
+    whatever spelling the caller passed."""
+    return (value if isinstance(value, UUID) else UUID(str(value))).hex
+
+
+def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
+    """The typed outcome of a driver error, decided by whether the connection
+    survived it, its SQLSTATE and the call's kind, never by its message.
+
+    A server that answered with an error on a live connection rolled the
+    statement back, so that outcome is known. Only a connection lost after
+    the call was sent leaves a change's outcome unknown."""
+    state = getattr(exc, "sqlstate", None)
+    if lost:
+        cause = state or "connection_lost"
+        return CasRetryable(call.about, cause) if call.kind is _Kind.READ else CasIndeterminate(call.about, cause)
+    if state in _RETRYABLE_SQLSTATES:
+        return CasRetryable(call.about, state)
+    if state in _MISSING_SQLSTATES:
+        return KeyError(f"artifact {call.about} not in registry")
+    if state == _prov.NULL_COMPARAND_SQLSTATE:
+        return ValueError(f"missing comparand for artifact {call.about}")
+    if state == _prov.DUPLICATE_MEMBER_SQLSTATE:
+        return ValueError(f"an artifact is named twice among {call.about}")
+    return PostgresBindingError(f"the store refused the call (sqlstate {state})", state)
+
+
+class PostgresArtifactRegistry:
+    """The coordinator's registry on a shared Postgres store. See the module
+    docstring for what it hosts, what it refuses at bind, and what a failed
+    call raises."""
+
+    complete = False
+    # A class default, so the property below answers before __init__ ran:
+    # Python 3.11's isinstance against the protocol calls every property.
+    _incarnation: str | None = None
+
+    def __init__(self, config: PostgresRegistryConfig) -> None:
+        try:
+            import psycopg  # noqa: PLC0415 - deferred so the module imports without the extra
+        except ImportError as exc:
+            raise ImportError(
+                "the Postgres registry needs the coherent-row extra: pip install 'agent-coherence[coherent-row]'"
+            ) from exc
+        self._pg: Any = psycopg
+        self._config = config
+        self._lock = threading.RLock()
+        self._incarnation = None
+        self._conn: Any = None
+        with self._lock:
+            self._conn = self._connect()
+
+    # -- connection -------------------------------------------------------------
+
+    def _sql(self, template: str) -> str:
+        return template.format(sch=self._config.schema)
+
+    def _connect(self) -> Any:
+        """A new autocommit connection that passed the bind checks."""
+        cfg = self._config
+        try:
+            conn = self._pg.connect(
+                cfg.dsn,
+                autocommit=True,
+                connect_timeout=cfg.connect_timeout_s,
+                options=_session_options(cfg, self._pg.conninfo.conninfo_to_dict(cfg.dsn).get("options")),
+                **_tcp_bounds(cfg),
+            )
+        except self._pg.Error:
+            raise CasRetryable(None, "connect") from None
+        try:
+            self._check_session(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _check_session(self, conn: Any) -> None:
+        """Refuse a session or schema this registry was not written for, in
+        one statement bounded by the connection's own timeouts."""
+        params = (_prov.SENTINEL_TENANT_ID, _prov.STORE_INCARNATION_ARTIFACT_ID)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(self._sql(_SQL_BIND_CHECK), params)
+                isolation, lock_ms, statement_ms, version, token = cur.fetchone()
+        except self._pg.Error as exc:
+            lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
+            if lost or exc.sqlstate in _RETRYABLE_SQLSTATES:
+                raise CasRetryable(None, "bind") from None
+            raise PostgresBindingError(
+                f"the store failed the bind check (sqlstate {exc.sqlstate})", exc.sqlstate
+            ) from None
+        self._require_timeouts(lock_ms, statement_ms)
+        self._accept_session(isolation, version, token)
+
+    def _require_timeouts(self, lock_ms: int, statement_ms: int) -> None:
+        cfg = self._config
+        if (lock_ms, statement_ms) != (cfg.lock_timeout_ms, cfg.statement_timeout_ms):
+            raise PostgresBindingError(
+                f"the session's timeouts are lock {lock_ms} ms and statement {statement_ms} ms, "
+                f"not the configured {cfg.lock_timeout_ms} ms and {cfg.statement_timeout_ms} ms"
+            )
+
+    def _accept_session(self, isolation: str, version: int, token: str | None) -> None:
+        if isolation != "read committed":
+            raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
+        if version != _prov.SCHEMA_VERSION:
+            raise PostgresBindingError(f"schema version {version}, this registry needs {_prov.SCHEMA_VERSION}")
+        if token is None:
+            raise PostgresBindingError("the store has no incarnation id")
+        incarnation = UUID(token).hex
+        if self._incarnation is not None and incarnation != self._incarnation:
+            raise PostgresBindingError("the store's incarnation changed since this registry bound to it")
+        self._incarnation = incarnation
+
+    def _live_connection(self) -> Any:
+        if self._conn is None or self._conn.closed:
+            self._conn = self._connect()
+        return self._conn
+
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except self._pg.Error:
+                logger.debug("closing a lost Postgres connection failed", exc_info=True)
+
+    def _run(self, call: _Call) -> list[tuple[Any, ...]]:
+        """Send one statement on this registry's connection and return its
+        rows, raising the typed outcome of any failure."""
+        with self._lock:
+            conn = self._live_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(call.sql, call.params)
+                    return cur.fetchall() if cur.description else []
+            except self._pg.Error as exc:
+                # The driver marks a connection it lost as closed, and the
+                # next call reconnects through _live_connection.
+                lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
+                raise _classify(exc, call, lost) from None
+
+    def _read(self, template: str, *params: object) -> list[tuple[Any, ...]]:
+        about = params[0] if params else None
+        return self._run(_Call(_Kind.READ, about, self._sql(template), (self._config.tenant, *params)))
+
+    def _read_session(self, template: str, session_token: str) -> list[tuple[Any, ...]]:
+        # Not labelled with the token: an error names no bearer value.
+        token = _require_token(session_token)
+        return self._run(_Call(_Kind.READ, None, self._sql(template), (self._config.tenant, token)))
+
+    def _mutate(self, template: str, about: object, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
+        """One call to a definer function, the tenant passed first."""
+        return self._run(_Call(_Kind.MUTATE, about, self._sql(template), (self._config.tenant, *params)))
+
+    def close(self) -> None:
+        """Close the connection. A later call reconnects."""
+        with self._lock:
+            self._drop_connection()
+
+    # -- guard ------------------------------------------------------------------
+
+    @contextmanager
+    def abort_guard(self, abort: Event | None = None, *, deadline: float | None = None) -> Iterator[None]:
+        """Hold this registry's lock across the caller's sequence, as the
+        shipped registries do: bounded by ``deadline``, and refusing with
+        ``WatchdogAbandoned`` when ``abort`` is set once the lock is won. The
+        lock serializes this process's calls only; see the module docstring."""
+        acquire_by_deadline(self._lock, deadline)
+        try:
+            if abort is not None and abort.is_set():
+                raise WatchdogAbandoned(
+                    "handler watchdog timed out while this mutation was blocked "
+                    "on the registry lock; aborting before it lands."
+                )
+            note_guard_won(abort)
+            yield
+        finally:
+            self._lock.release()
+
+    # -- commits ----------------------------------------------------------------
+
+    def commit_cas(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> CasResult:
+        """One optimistic commit, arbitrated by the store in one call: the
+        version, another agent's write grant and the committer's fence claim,
+        in that order after corruption. A win invalidates every other copy and
+        leaves the committer SHARED; a refusal carries the pair that decided
+        it. ``content``, ``tick`` and ``trigger`` are accepted and unused: the
+        store keeps hashes, not bodies, and keeps no state log."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
+        (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
+        return _cas_result(artifact_id, row, content_hash)
+
+    def commit_cas_if_basis(
+        self,
+        basis: Mapping[UUID, int],
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> BasisCasResult:
+        """``commit_cas`` on the target only while every basis id, and the
+        target at ``expected_version``, is unchanged, compared in the same
+        call under the anchors of all of them. Any moved or vanished id
+        returns ``BasisMoved`` naming every one, and nothing is written."""
+        write = _CasWrite(expected_version, content_hash, size_tokens)
+        comparands = basis_comparands(basis, artifact_id, write.expected_version)
+        keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            write.expected_version,
+            content_hash,
+            uuid4().hex,
+            size_tokens,
+            list(keyed),
+            list(keyed.values()),
+        )
+        (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
+        if row[0] == _prov.OUTCOME_BASIS_MOVED:
+            return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
+        return _cas_result(artifact_id, row[:7], content_hash)
+
+    def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
+        """Every row whose registration (its id, dashed) or exact name is
+        asked, each once, in one tenant-scoped read."""
+        row_ids = sorted({UUID(canonical_registration(value)).hex for value in registrations})
+        wanted = sorted(set(names))
+        require_basis_bindable(len(row_ids) + len(wanted))
+        if not row_ids and not wanted:
+            return []
+        rows = self._read(_SQL_BASIS_ROWS, row_ids, wanted)
+        return [
+            BasisRow(artifact_id=UUID(hex=row_id), name=name, version=version, registration=str(UUID(hex=row_id)))
+            for row_id, name, version in rows
+        ]
+
+    def capture_version_vector(
+        self,
+        read_set: Iterable[UUID],
+        session_token: str,
+        *,
+        owner: UUID | None = None,
+        created_at_tick: int | None = None,
+    ) -> CaptureResult:
+        """Pin a consistent cut of ``read_set`` under ``session_token`` and,
+        given an ``owner``, bind the session to it, in one call: the cut is one
+        read, so it never mixes a batch's members from before and after it. A
+        missing artifact returns ``VersionedReadRejection`` naming the lowest
+        missing id, and nothing is written."""
+        token = _require_token(session_token)
+        keys = sorted({_key(artifact_id) for artifact_id in read_set})
+        tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
+        params = (token, keys, None if owner is None else _key(owner), tick)
+        about = [UUID(hex=key) for key in keys]
+        ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, about, params)
+        if missing is not None:
+            return VersionedReadRejection(
+                reason=UNKNOWN_ARTIFACT_REASON,
+                artifact_id=UUID(hex=missing),
+                requested_version=0,
+                current_version=None,
+                coordinator_epoch=self.coordinator_epoch,
+            )
+        return {UUID(hex=member): version for member, version in zip(ids or (), versions or ())}
+
+    def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
+        """The session's pinned versions, or None when it has no pins."""
+        rows = self._read_session(_CALL_SESSION_CUT, session_token)
+        return {UUID(hex=member): version for member, version in rows} or None
+
+    def get_session_meta(self, session_token: str) -> tuple[UUID, int] | None:
+        """The session's owner and creation tick, or None when it has none."""
+        rows = self._read_session(_CALL_SESSION_OWNER, session_token)
+        return (UUID(hex=rows[0][0]), rows[0][1]) if rows else None
+
+    def commit_all(
+        self,
+        agent_id: UUID,
+        writes: Mapping[UUID, CommitAllEntry],
+        *,
+        tick: int = 0,
+        trigger: str = "commit_all",
+    ) -> MultiCasResult:
+        """Commit every member or none, in one call: the store takes the
+        members' anchors in one shared order, decides each member as
+        ``commit_cas`` does, and applies all of them only when none was
+        refused. ``tick`` and ``trigger`` are accepted and unused."""
+        if not writes:
+            raise ValueError("commit_all needs at least one write")
+        members = {_key(artifact_id): UUID(hex=_key(artifact_id)) for artifact_id in writes}
+        checked = [
+            _CasWrite(entry.expected_version, entry.content_hash, entry.size_tokens) for entry in writes.values()
+        ]
+        params = (
+            _key(agent_id),
+            list(members),
+            [write.expected_version for write in checked],
+            [write.content_hash for write in checked],
+            [write.size_tokens for write in checked],
+            [uuid4().hex for _ in checked],
+        )
+        rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
+        return _multi_result(members, rows)
+
+    def set_artifact_and_content(
+        self,
+        artifact_id: UUID,
+        artifact: Artifact,
+        content: str,
+        *,
+        last_writer: UUID | None = None,
+        fence_agent_id: UUID | None = None,
+    ) -> None:
+        """Persist the artifact as given, in one call. With ``fence_agent_id``
+        the store first applies the read-generation fence, raising
+        ``StaleReadGeneration`` with the pair it compared, then refuses an
+        agent whose write grant another writer revoked with
+        ``CommitNotAllowed``; neither writes anything. ``content`` is accepted
+        and unused: the store keeps the hash, not the body. A missing artifact
+        raises ``KeyError``."""
+        size = None if artifact.size_tokens is None else _require_int("size_tokens", artifact.size_tokens)
+        params = (
+            _key(artifact_id),
+            None if fence_agent_id is None else _key(fence_agent_id),
+            artifact.name,
+            _require_int("version", artifact.version),
+            artifact.content_hash,
+            size,
+            None if last_writer is None else _key(last_writer),
+            uuid4().hex,
+        )
+        (row,) = self._mutate(_CALL_PERSIST, artifact_id, params)
+        refusal = _persist_refusal(artifact_id, fence_agent_id, row)
+        if refusal is not None:
+            raise refusal
+
+    # -- transitions --------------------------------------------------------------
+
+    def set_agent_state(
+        self,
+        artifact_id: UUID,
+        agent_id: UUID,
+        state: MESIState,
+        *,
+        trigger: str = "unknown",
+        tick: int = 0,
+        content_hash: str | None = None,
+        observed: bool = True,
+    ) -> None:
+        """Move the agent to ``state`` in one call, with every rule the
+        trigger carries applied by the store under the anchor. Raises
+        ``OtherHolder`` when another agent holds the artifact for writing, and
+        ``CommitUnconfirmed`` when a commit would promote an agent that no
+        longer holds the artifact for writing, since the commit's persist ran
+        first; neither changes anything.
+        ``content_hash`` is accepted and unused: this registry keeps no state
+        log."""
+        flags = _TransitionFlags.for_trigger(trigger)
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            MESIState(state).name,
+            trigger,
+            _require_int("tick", tick),
+            flags.bumps_epoch,
+            flags.reclaims,
+            flags.captures_claim,
+            flags.promotes_commit,
+            bool(observed),
+        )
+        (row,) = self._mutate(_CALL_SET_AGENT_STATE, artifact_id, params)
+        refusal = _transition_refusal(artifact_id, agent_id, row)
+        if refusal is not None:
+            raise refusal
+
+    def set_agent_transient(
+        self, artifact_id: UUID, agent_id: UUID, transient_state: TransientState, *, entered_tick: int
+    ) -> None:
+        """Mark the agent's in-flight transition; creates an INVALID row when
+        the agent has none. KeyError when the artifact does not exist."""
+        name = TransientState(transient_state).name
+        params = (_key(artifact_id), _key(agent_id), name, _require_int("entered_tick", entered_tick))
+        self._mutate(_CALL_SET_TRANSIENT, artifact_id, params)
+
+    def clear_agent_transient(self, artifact_id: UUID, agent_id: UUID) -> None:
+        """Clear the agent's transient; a missing artifact or row changes nothing."""
+        self._mutate(_CALL_CLEAR_TRANSIENT, artifact_id, (_key(artifact_id), _key(agent_id)))
+
+    # -- reads ------------------------------------------------------------------
+
+    @property
+    def coordinator_epoch(self) -> str:
+        """The store's incarnation id, read at bind: the same for every
+        registry bound to the same store, different after a re-provision."""
+        return self._incarnation or ""
+
+    def retention_meta(self) -> tuple[bool, RetentionPolicy | None]:
+        """Hash-only: the store keeps no artifact bodies, so no retention."""
+        return (False, None)
+
+    def _artifact_row(self, artifact_id: UUID) -> _ArtifactRow | None:
+        rows = self._read(_SQL_ARTIFACT, _key(artifact_id))
+        return _ArtifactRow(*rows[0]) if rows else None
+
+    def _agent_row(self, artifact_id: UUID, agent_id: UUID) -> _AgentRow | None:
+        rows = self._read(_SQL_AGENT_ROW, _key(artifact_id), _key(agent_id))
+        return _AgentRow(*rows[0]) if rows else None
+
+    def get_artifact(self, artifact_id: UUID) -> Artifact | None:
+        """The artifact's metadata, or None when this tenant has no such artifact."""
+        found = self.get_artifact_and_generation(artifact_id)
+        return found[0] if found else None
+
+    def get_artifact_and_generation(self, artifact_id: UUID) -> tuple[Artifact, int] | None:
+        """The artifact and its owner generation from one row read, or None."""
+        row = self._artifact_row(artifact_id)
+        if row is None:
+            return None
+        artifact = Artifact(
+            id=UUID(hex=_key(artifact_id)),
+            name=row.name,
+            version=row.version,
+            content_hash=row.content_hash or None,
+            size_tokens=row.size_tokens,
+        )
+        return artifact, row.owner_generation
+
+    def get_owner_generation(self, artifact_id: UUID) -> int:
+        """The artifact's owner generation; KeyError when it does not exist."""
+        row = self._artifact_row(artifact_id)
+        if row is None:
+            raise KeyError(f"artifact {artifact_id} not in registry")
+        return row.owner_generation
+
+    def get_state_map(self, artifact_id: UUID) -> dict[UUID, MESIState]:
+        """Every agent's stable state on the artifact, INVALID rows included."""
+        rows = self._read(_SQL_AGENT_ROWS, _key(artifact_id))
+        return {UUID(hex=agent): MESIState[state] for agent, state, _ in rows}
+
+    def get_transient_map(self, artifact_id: UUID) -> dict[UUID, TransientState]:
+        """Every agent's transient state on the artifact, where one is set."""
+        rows = self._read(_SQL_AGENT_ROWS, _key(artifact_id))
+        return {UUID(hex=agent): TransientState[transient] for agent, _, transient in rows if transient}
+
+    def get_agent_state(self, artifact_id: UUID, agent_id: UUID) -> MESIState | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return MESIState[row.state] if row else None
+
+    def get_agent_transient(self, artifact_id: UUID, agent_id: UUID) -> TransientState | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return TransientState[row.transient_state] if row and row.transient_state else None
+
+    def get_transient_tick(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row.transient_tick if row else None
+
+    def get_read_generation(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        """The generation the agent captured at its last claim, or None when it
+        never established one."""
+        row = self._agent_row(artifact_id, agent_id)
+        return row.read_generation if row else None
+
+    def granted_at_tick(self, agent_id: UUID, artifact_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row.granted_at_tick if row else None
+
+    def get_last_reclamation(self, agent_id: UUID, artifact_id: UUID) -> ReclamationSlot | None:
+        row = self._agent_row(artifact_id, agent_id)
+        if row is None or row.last_reclaim_trigger is None:
+            return None
+        return (row.last_reclaim_trigger, row.last_reclaim_tick)
+
+    def last_observed_version_for(self, artifact_id: UUID, agent_id: UUID) -> int | None:
+        row = self._agent_row(artifact_id, agent_id)
+        return row.last_observed_version if row else None
+
+
+#: The ``RegistryBase`` members this registry hosts. Every other base member
+#: raises ``NotImplementedError`` naming itself.
+HOSTED_MEMBERS = frozenset(
+    {
+        "abort_guard",
+        "basis_rows",
+        "capture_version_vector",
+        "clear_agent_transient",
+        "commit_all",
+        "commit_cas",
+        "commit_cas_if_basis",
+        "coordinator_epoch",
+        "get_agent_state",
+        "get_agent_transient",
+        "get_artifact",
+        "get_artifact_and_generation",
+        "get_last_reclamation",
+        "get_owner_generation",
+        "get_read_generation",
+        "get_session_cut",
+        "get_session_meta",
+        "get_state_map",
+        "get_transient_map",
+        "get_transient_tick",
+        "granted_at_tick",
+        "last_observed_version_for",
+        "retention_meta",
+        "set_agent_state",
+        "set_agent_transient",
+        "set_artifact_and_content",
+    }
+)
+
+
+def _unhosted(name: str) -> Any:
+    def member(self: PostgresArtifactRegistry, *args: object, **kwargs: object) -> Any:
+        raise NotImplementedError(f"{name} is not hosted by the Postgres registry yet")
+
+    member.__name__ = member.__qualname__ = name
+    member.__doc__ = "Not hosted yet: raises NotImplementedError."
+    return member
+
+
+def _stub_unhosted_members() -> None:
+    """Define every base member this registry does not host, so the class is a
+    structural ``RegistryBase`` whose gaps fail loudly at call time."""
+    base = {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
+    missing = [name for name in HOSTED_MEMBERS if name not in vars(PostgresArtifactRegistry)]
+    if missing:
+        raise TypeError(f"hosted members not defined: {sorted(missing)}")
+    for name in sorted(base - HOSTED_MEMBERS):
+        setattr(PostgresArtifactRegistry, name, _unhosted(name))
+
+
+_stub_unhosted_members()

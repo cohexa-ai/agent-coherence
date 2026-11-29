@@ -653,6 +653,10 @@ SPLIT_PAIR_REASON = "split_pair"
 COMMIT_PREEMPTED_REASON = "commit_preempted"
 VIEW_WEDGED_REASON = "view_wedged"
 COMMIT_UNCONFIRMED_REASON = "commit_unconfirmed"
+#: The class reason of :class:`CasRetryable`: the store refused one registry
+#: call in a way that proves the call changed nothing, so re-reading and
+#: retrying it is safe.
+CAS_RETRYABLE_REASON = "cas_retryable"
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -787,7 +791,10 @@ class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
 
     Raised by ``CoordinatorService.commit``. The message is the refusal's
     prose, ``commit_not_allowed ...`` (naming the reclaim trigger and tick
-    when a sweep reclaimed the grant).
+    when a sweep reclaimed the grant). A registry whose writers run in
+    several processes raises it too, from the persist, when another process
+    preempted the committer after the service's own check; the pair then
+    comes from the store's deciding read.
 
     :attr:`captured_generation` is the read_generation the coordinator
     recorded at the committer's last claim; :attr:`owner_generation` is the
@@ -1047,6 +1054,10 @@ class OtherHolder(CoherenceError):
     artifact comes free. The holder lets go when it releases the artifact, hands
     it on, or is reclaimed: by the Python coordinator's sweep, or, on the Node
     coordinator, by an opted-in request once the grant is 30 minutes old.
+
+    A registry whose writers run in several processes also raises it when a
+    grant into EXCLUSIVE or MODIFIED meets another agent's grant that a
+    different process recorded first; nothing changed hands then either.
 
     Carries :data:`OTHER_HOLDER_REASON` on the class, so a consumer classifies
     it by type or ``.reason``, never by the message, plus ``holder_agent_id``,
@@ -1451,6 +1462,59 @@ class CommitUnconfirmed(CoherenceError):
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON
+
+
+class CasRetryable(CoherenceError):
+    """The store refused one registry call in a way that proves the call
+    changed nothing: a serialization failure, a deadlock, a lock or statement
+    timeout, a connection that could not be opened, or a lost connection
+    during a read. Re-read, then retry now, as a version conflict asks.
+
+    It speaks for the call that raised it only. A caller that composes several
+    registry calls must not read it as "the whole operation landed nothing":
+    an earlier call in the same operation may have landed.
+
+    ``artifact_id`` names what the call was about (one id, several, or
+    ``None``); ``cause`` is a short token such as an SQLSTATE, never the
+    driver's message. Rebuilds from those two fields, so it pickles whole.
+    """
+
+    reason = CAS_RETRYABLE_REASON
+
+    def __init__(self, artifact_id: object, cause: str) -> None:
+        super().__init__(
+            f"{CAS_RETRYABLE_REASON} artifact={artifact_id} cause={cause} (nothing landed; re-read and retry)"
+        )
+        self.artifact_id = artifact_id
+        self.cause = cause
+
+    def __reduce__(self) -> tuple[type[CasRetryable], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.cause))
+
+
+class CasIndeterminate(CommitUnconfirmed):
+    """A registry call that changes state lost its answer after it reached the
+    store, so it may or may not have landed. It is not retry-eligible on its
+    own: re-read what the call would have changed first. For a commit that is
+    the artifact's commit token; for a grant or transient change, the agent's
+    row; for a session capture, the session's pins.
+
+    An unconfirmed commit, so it carries :data:`COMMIT_UNCONFIRMED_REASON`.
+    ``artifact_id`` and ``cause`` are as on :class:`CasRetryable`; the message
+    never carries the driver's text. Rebuilds from its two fields, so it
+    pickles whole.
+    """
+
+    def __init__(self, artifact_id: object, cause: str) -> None:
+        super().__init__(
+            f"{COMMIT_UNCONFIRMED_REASON} artifact={artifact_id} cause={cause} "
+            "(outcome unknown; re-read before retrying)"
+        )
+        self.artifact_id = artifact_id
+        self.cause = cause
+
+    def __reduce__(self) -> tuple[type[CasIndeterminate], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.cause))
 
 
 class CoordinatorUnreachable(CoherenceError):
