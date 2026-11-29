@@ -5,7 +5,7 @@
 
 Every real-substrate test skips itself when its environment variable is unset,
 so a pytest exit of 0 proves nothing on its own: a job that lost its database
-would report eight skips and stay green. This gate reads the job's JUnit report
+would report every gated test as skipped and stay green. This gate reads the job's JUnit report
 and requires each test in MUST_PASS to have passed, allows each test in
 ALLOWED_SKIP to skip only for its stated reason, and fails on anything else.
 
@@ -52,6 +52,7 @@ MAX_NAMED = 20
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
+_PROV = "tests.coordinator.test_postgres_provisioning"
 MUST_PASS = frozenset(
     {
         (_ROW, "test_it_concurrent_lost_update_one_winner_then_converge"),
@@ -60,6 +61,12 @@ MUST_PASS = frozenset(
         (_ROW, "test_it_unknown_write_reconciles_on_token_identity"),
         (_ROW, "test_it_xmin_wraparound_is_the_missed_conflict_hazard"),
         (_TIERS, "test_real_postgres_native_cas_conformance"),
+        (_PROV, "test_provisioning_is_one_transaction"),
+        (_PROV, "test_provisioning_has_no_body_column"),
+        (_PROV, "test_tenant_id_is_leading_parameter"),
+        (_PROV, "test_function_hardening_search_path_pinned_and_no_public_execute"),
+        (_PROV, "test_schema_forbids_two_me_holders"),
+        (_PROV, "test_sentinel_rows_present_after_provision"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

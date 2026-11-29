@@ -617,7 +617,9 @@ jobs:
           python -m pip install -e ".[dev,coherent-row]"
 
       # Only the owner DSN is set: the limited-role test and the real S3 arm
-      # need a role and a bucket this job does not have, and skip.
+      # need a role and a bucket this job does not have, and skip. The
+      # provisioning tests create and drop their own NOLOGIN roles, which this
+      # superuser DSN allows on a server that lives only as long as the job.
       - name: Run the gated tests against Postgres
         timeout-minutes: 10
         env:
@@ -627,6 +629,7 @@ jobs:
           --junitxml=real-postgres/junit.xml
           tests/adapters/test_coherent_row.py
           tests/conformance/test_tier_honesty.py
+          tests/coordinator/test_postgres_provisioning.py
 
       # Runs after a pytest failure too, so the log names every test that
       # did not do what the guard requires.
