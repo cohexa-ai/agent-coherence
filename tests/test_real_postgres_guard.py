@@ -137,6 +137,15 @@ MUST_PASS = frozenset(
         (_REG, "test_a_registration_claim_waits_for_a_rival_and_answers_its_holder"),
         (_REG, "test_checkpoints_and_members_list_in_binary_order"),
         (_REG, "test_checkpoints_stay_inside_the_tenant"),
+        (_REG, "test_transfer_grants_goes_through_anchor"),
+        (_REG, "test_a_transfer_blocked_by_a_held_anchor_is_retryable_and_writes_nothing"),
+        (_REG, "test_views_that_move_before_the_apply_are_decided_again"),
+        (_REG, "test_views_that_keep_moving_end_retryable_with_nothing_written"),
+        (_REG, "test_a_transfer_write_outside_the_request_is_refused"),
+        (_REG, "test_a_status_write_takes_the_anchor_and_needs_a_record"),
+        (_REG, "test_eviction_ages_from_the_artifacts_last_update_when_later"),
+        (_REG, "test_a_record_with_a_cause_this_build_does_not_know_reads_relabels_and_evicts"),
+        (_REG, "test_transfer_records_stay_inside_the_tenant"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

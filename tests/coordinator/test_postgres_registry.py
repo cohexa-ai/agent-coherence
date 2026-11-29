@@ -2237,3 +2237,214 @@ def test_checkpoints_stay_inside_the_tenant(store) -> None:
     assert reg.get_checkpoint("cp-1").registered_by is None
     with store.owner() as conn, conn.cursor() as cur:
         assert (_checkpoint_rows(cur), _checkpoint_rows(cur, _OTHER_TENANT)) == ((1, 3), (1, 3))
+
+
+# --- transfer records -------------------------------------------------------------
+
+
+def _forced_writes(cur, artifact: UUID) -> int | None:
+    cur.execute(
+        f"SELECT forced_writes FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s",
+        (_TENANT, artifact.hex),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _held(store, state: str = "EXCLUSIVE", tenant: str = _TENANT) -> tuple[UUID, UUID]:
+    """One artifact at version 3 that ``holder`` holds in ``state``."""
+    artifact, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, tenant=tenant, version=3)
+        _seed_state(cur, artifact, holder, {"state": state, "read_generation": 0, "granted_at_tick": 1}, tenant)
+    return artifact, holder
+
+
+def _hand_off(reg, holders: dict, giver: UUID | None = None, successor: UUID | None = None):
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    request = TransferRequest(
+        giver=giver or uuid4(), successor=successor or uuid4(), holders=holders, successor_known=True
+    )
+    return reg.transfer_grants(request, tick=2, now_unix=1000.0)
+
+
+def _transfer_record_count(cur, tenant: str = _TENANT) -> int:
+    cur.execute(f"SELECT count(*) FROM {_SCHEMA}.transfer_records WHERE tenant_id = %s", (tenant,))
+    return cur.fetchone()[0]
+
+
+def test_a_status_no_record_may_carry_is_refused_before_sending() -> None:
+    with pytest.raises(ValueError, match="cannot be stored"):
+        _unbound().set_transfer_status(uuid4(), "superseded")
+
+
+@pytest.mark.real_substrate
+def test_transfer_grants_goes_through_anchor(store) -> None:
+    """A transfer takes every path's anchor with a forced write before it
+    decides, a refused path's too, and moves the holder through the grant
+    transition."""
+    artifact, holder = _held(store)
+    refused, _ = _held(store)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = (_forced_writes(cur, artifact), _forced_writes(cur, refused))
+    reg = store.registry()
+    outcomes = _hand_off(reg, {artifact: holder, refused: uuid4()})
+    assert [outcome.transferred for outcome in outcomes] == [True, False]
+    with store.owner() as conn, conn.cursor() as cur:
+        after = (_forced_writes(cur, artifact), _forced_writes(cur, refused))
+    assert after[0] > before[0] and after[1] > before[1], (before, after)
+    assert reg.get_agent_state(artifact, holder) is MESIState.INVALID
+    assert reg.get_owner_generation(artifact) == 1
+
+
+@pytest.mark.real_substrate
+def test_a_transfer_blocked_by_a_held_anchor_is_retryable_and_writes_nothing(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, holder = _held(store)
+    reg = store.registry(lock_timeout_ms=300)
+    with psycopg.connect(store.dsn) as blocker:
+        blocker.execute(
+            f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+            (_TENANT, artifact.hex),
+        )
+        with pytest.raises(CasRetryable):
+            _hand_off(reg, {artifact: holder})
+        blocker.rollback()
+    assert reg.get_transfer_record(artifact) is None
+    assert reg.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
+
+
+def _move_after_reading(monkeypatch, store, artifact: UUID, rounds: int) -> list[int]:
+    """Make a peer move ``artifact`` once per decision, for the first
+    ``rounds`` decisions: after the binding read the paths, before it applies."""
+    decided = []
+    peer = store.registry()
+    real = pg_registry.decide_transfer_grant
+
+    def decide(request, view, **kwargs):
+        if view.artifact_id == artifact:
+            decided.append(view.current_version)
+            if len(decided) <= rounds:
+                _commit(peer, artifact, uuid4(), view.current_version)
+        return real(request, view, **kwargs)
+
+    monkeypatch.setattr(pg_registry, "decide_transfer_grant", decide)
+    return decided
+
+
+@pytest.mark.real_substrate
+def test_views_that_move_before_the_apply_are_decided_again(store, monkeypatch) -> None:
+    """A peer's commit lands between the read and the apply: the store
+    refuses the stale decision, and the next decision sees the holder
+    invalidated and refuses the path."""
+    from ccs.core.exceptions import HANDOFF_NOT_HELD_REASON  # noqa: PLC0415
+
+    artifact, holder = _held(store, "SHARED")
+    decided = _move_after_reading(monkeypatch, store, artifact, rounds=1)
+    reg = store.registry()
+    (outcome,) = _hand_off(reg, {artifact: holder})
+    assert decided == [3, 4]
+    assert (outcome.transferred, outcome.reason) == (False, HANDOFF_NOT_HELD_REASON)
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_views_that_keep_moving_end_retryable_with_nothing_written(store, monkeypatch) -> None:
+    artifact, holder = _held(store, "SHARED")
+    decided = _move_after_reading(monkeypatch, store, artifact, rounds=99)
+    reg = store.registry()
+    with pytest.raises(CasRetryable):
+        _hand_off(reg, {artifact: holder})
+    assert len(decided) == 3
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_transfer_write_outside_the_request_is_refused(store) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, holder = _held(store)
+    other, other_holder = _held(store)
+    reg = store.registry()
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(
+            f"SELECT {_SCHEMA}.transfer_paths(%s, %s, %s, %s)::text", (_TENANT, [artifact.hex], [holder.hex], "s")
+        )
+        (seen,) = cur.fetchone()
+        for writes, moves in ((f'[{{"artifact_id": "{other.hex}"}}]', []), ("[]", [other.hex])):
+            with pytest.raises(psycopg.DatabaseError) as raised:
+                cur.execute(
+                    f"SELECT * FROM {_SCHEMA}.transfer_grants(%s, %s, %s, 's', %s::jsonb, %s::jsonb, %s, 0, true)",
+                    (_TENANT, [artifact.hex], [holder.hex], seen, writes, moves),
+                )
+            assert raised.value.sqlstate == provisioning.OUTSIDE_REQUEST_SQLSTATE
+        assert _transfer_record_count(cur) == 0
+    assert reg.get_agent_state(other, other_holder) is MESIState.EXCLUSIVE
+
+
+@pytest.mark.real_substrate
+def test_a_status_write_takes_the_anchor_and_needs_a_record(store) -> None:
+    artifact, holder = _held(store)
+    reg = store.registry()
+    with pytest.raises(KeyError):
+        reg.set_transfer_status(artifact, "declined")
+    _hand_off(reg, {artifact: holder})
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _forced_writes(cur, artifact)
+    reg.set_transfer_status(artifact, "declined", now_unix=2000.0)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _forced_writes(cur, artifact) == before + 1
+    record, live = reg.get_transfer_record(artifact)
+    assert (record.status, record.updated_at, live) == ("declined", 2000.0, False)
+
+
+@pytest.mark.real_substrate
+def test_eviction_ages_from_the_artifacts_last_update_when_later(store) -> None:
+    """An ended record whose artifact moved recently stays until the move
+    is older than the age too."""
+    artifact, holder = _held(store)
+    reg = store.registry()
+    _hand_off(reg, {artifact: holder})
+    reg.set_transfer_status(artifact, "declined", now_unix=1000.0)
+    _commit(reg, artifact, uuid4(), 3)
+    moved_at = time.time()
+    assert reg.evict_transfer_records(max_age_sec=60, now_unix=1100.0) == 0
+    assert reg.evict_transfer_records(max_age_sec=60, now_unix=moved_at + 120) == 1
+    assert reg.get_transfer_record(artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_record_with_a_cause_this_build_does_not_know_reads_relabels_and_evicts(store) -> None:
+    artifact, holder = _held(store)
+    reg = store.registry()
+    _hand_off(reg, {artifact: holder})
+    with store.owner() as conn:
+        conn.execute(f"UPDATE {_SCHEMA}.transfer_records SET cause = 'reclaimed_later' WHERE tenant_id = %s", (_TENANT,))
+    record, live = reg.get_transfer_record(artifact)
+    assert (record.cause, live) == ("reclaimed_later", True)
+    reg.set_transfer_status(artifact, "withdrawn", now_unix=1000.0)
+    assert reg.get_transfer_record(artifact)[0].cause == "reclaimed_later"
+    assert reg.evict_transfer_records(max_age_sec=1, now_unix=time.time() + 60) == 1
+
+
+@pytest.mark.real_substrate
+def test_transfer_records_stay_inside_the_tenant(store) -> None:
+    artifact, holder = _held(store)
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, tenant=_OTHER_TENANT, version=3)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 0}, _OTHER_TENANT)
+    reg, other = store.registry(), store.registry(_OTHER_TENANT)
+    _hand_off(reg, {artifact: holder})
+    assert other.get_transfer_record(artifact) is None
+    with pytest.raises(KeyError):
+        other.set_transfer_status(artifact, "declined")
+    # Ended and old in the first tenant, so only the tenant keeps it from
+    # the other tenant's eviction.
+    reg.set_transfer_status(artifact, "declined", now_unix=1000.0)
+    assert other.evict_transfer_records(max_age_sec=0, now_unix=time.time() + 60) == 0
+    assert reg.get_transfer_record(artifact)[0].status == "declined"
+    assert other.get_agent_state(artifact, holder) is MESIState.EXCLUSIVE
+    with store.owner() as conn, conn.cursor() as cur:
+        assert (_transfer_record_count(cur), _transfer_record_count(cur, _OTHER_TENANT)) == (1, 0)

@@ -90,6 +90,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -102,6 +103,7 @@ from ccs.coordinator.postgres import provisioning as _prov
 from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
+    HANDOFF_TRIGGER,
     SWEEP_RECLAIM_TRIGGERS,
     BasisCasResult,
     BasisMoved,
@@ -113,11 +115,18 @@ from ccs.coordinator.registry_protocol import (
     MultiCasResult,
     ReclamationSlot,
     RetentionPolicy,
+    TransferDecision,
+    TransferPathView,
+    TransferRecord,
+    TransferRequest,
     acquire_by_deadline,
     basis_comparands,
+    decide_transfer_grant,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
+    require_storable_transfer_status,
+    transfer_record_live,
 )
 from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import (
@@ -139,6 +148,7 @@ from ccs.core.types import (
     CommitAllEntry,
     MultiCommitConflict,
     MultiCommitResult,
+    TransferGrantOutcome,
     VersionedReadRejection,
 )
 
@@ -202,6 +212,11 @@ _SQL_CHECKPOINT = (
 _SQL_CHECKPOINTS = (
     f"SELECT {_CHECKPOINT_COLUMNS} FROM {{sch}}.workspace_checkpoints WHERE tenant_id = %s "
     'ORDER BY created_at, checkpoint_id COLLATE "C"'
+)
+_SQL_TRANSFER_RECORD = (
+    "SELECT to_jsonb(t) - 'tenant_id', a.version FROM {sch}.transfer_records t "
+    "JOIN {sch}.artifacts a ON a.tenant_id = t.tenant_id AND a.artifact_id = t.artifact_id "
+    "WHERE t.tenant_id = %s AND t.artifact_id = %s"
 )
 _SQL_CHECKPOINT_MEMBERS = (
     "SELECT member_path, artifact_id, native_token, fingerprint, captured_at, absent, dirty_during_window, "
@@ -271,6 +286,12 @@ _CALL_MEMBER_RESTORE = "SELECT {sch}.set_checkpoint_member_restore(%s, %s, %s, %
 _CALL_MEMBER_PIN = "SELECT {sch}.set_checkpoint_member_pin(%s, %s, %s, %s, %s)"
 _CALL_REFCOUNT = "SELECT outcome, current_count FROM {sch}.adjust_checkpoint_pin_refcount(%s, %s, %s)"
 _CALL_CLAIM = "SELECT holder, newly_claimed FROM {sch}.claim_checkpoint_registration(%s, %s, %s)"
+_CALL_TRANSFER_PATHS = "SELECT {sch}.transfer_paths(%s, %s, %s, %s)::text"
+_CALL_TRANSFER_GRANTS = (
+    "SELECT outcome, views FROM {sch}.transfer_grants(%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)"
+)
+_CALL_TRANSFER_STATUS = "SELECT {sch}.set_transfer_status(%s, %s, %s, %s, %s)"
+_CALL_EVICT_TRANSFERS = "SELECT {sch}.evict_transfer_records(%s, %s)"
 
 
 class PostgresBindingError(RuntimeError):
@@ -613,6 +634,100 @@ def _checkpoint_missing(checkpoint_id: str) -> KeyError:
 
 def _member_missing(checkpoint_id: str, member_path: str) -> KeyError:
     return KeyError(f"member {member_path!r} of checkpoint {checkpoint_id!r} not in registry")
+
+
+# How many decisions a transfer makes before it gives up on paths that keep
+# moving between its read and its apply.
+_TRANSFER_DECISIONS = 3
+# What the handoff trigger means for the holder's INVALID move, from the
+# shipped trigger sets, as for every other transition.
+_HANDOFF_FLAGS = _TransitionFlags.for_trigger(HANDOFF_TRIGGER)
+
+
+@dataclass(frozen=True)
+class _Transfer:
+    """One transfer request, its clock, and its paths in request order."""
+
+    request: TransferRequest
+    now: float
+    artifact_ids: tuple[UUID, ...]
+    holders: tuple[UUID, ...]
+
+    @classmethod
+    def of(cls, request: TransferRequest, now: float) -> _Transfer:
+        artifact_ids = tuple(UUID(hex=_key(artifact_id)) for artifact_id in request.holders)
+        holders = tuple(UUID(hex=_key(holder)) for holder in request.holders.values())
+        return cls(request, now, artifact_ids, holders)
+
+    def params(self) -> tuple[list[str], list[str], str]:
+        """The paths and successor as the store's functions take them."""
+        ids = [artifact_id.hex for artifact_id in self.artifact_ids]
+        return ids, [holder.hex for holder in self.holders], _key(self.request.successor)
+
+
+def _transfer_record(row: Mapping[str, Any]) -> TransferRecord:
+    """A stored record as the shipped registries return it; a cause this
+    build does not know is read back as stored."""
+    return TransferRecord(
+        artifact_id=UUID(hex=row["artifact_id"]),
+        giver=UUID(hex=row["giver"]),
+        holder=UUID(hex=row["holder"]),
+        successor=UUID(hex=row["successor"]),
+        version_at_transfer=row["version_at_transfer"],
+        hold_shape=MESIState[row["hold_shape"]],
+        cause=row["cause"],
+        superseded_successor=_uuid(row["superseded_successor"]),
+        status=row["status"],
+        counterparty=_uuid(row["counterparty"]),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _transfer_view(artifact_id: UUID, holder: UUID, path: Mapping[str, Any]) -> TransferPathView:
+    version = path["version"]
+    record = _transfer_record(path["record"]) if path["record"] else None
+    state = path["holder_state"]
+    return TransferPathView(
+        artifact_id=artifact_id,
+        holder=holder,
+        current_version=version,
+        record=record,
+        live=record is not None and version is not None and transfer_record_live(record, version),
+        holder_state=MESIState[state] if state else None,
+        other_write_holder=path["other_write_holder"],
+    )
+
+
+def _transfer_decisions(transfer: _Transfer, seen: str) -> list[TransferDecision]:
+    """Every path decided with the shared decision, from one read of them."""
+    document = json.loads(seen)
+    known = transfer.request.successor_known or document["known"]
+    views = map(_transfer_view, transfer.artifact_ids, transfer.holders, document["paths"])
+    return [
+        decide_transfer_grant(transfer.request, view, successor_known=known, now_unix=transfer.now)
+        for view in views
+    ]
+
+
+def _record_json(record: TransferRecord) -> dict[str, Any]:
+    return {
+        **dataclasses.asdict(record),
+        "artifact_id": _hex(record.artifact_id),
+        "giver": _hex(record.giver),
+        "holder": _hex(record.holder),
+        "successor": _hex(record.successor),
+        "superseded_successor": _hex(record.superseded_successor),
+        "counterparty": _hex(record.counterparty),
+        "hold_shape": MESIState(record.hold_shape).name,
+    }
+
+
+def _transfer_writes(transfer: _Transfer, decisions: list[TransferDecision]) -> tuple[str, list[str]]:
+    """The records the decisions write, and the paths whose holder moves."""
+    writes = [_record_json(decision.write) for decision in decisions if decision.write is not None]
+    moves = [a.hex for a, decision in zip(transfer.artifact_ids, decisions) if decision.move_holder]
+    return json.dumps(writes), moves
 
 
 def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
@@ -1137,6 +1252,83 @@ class PostgresArtifactRegistry:
             raise _checkpoint_missing(checkpoint_id)
         return UUID(hex=holder), newly_claimed
 
+    # -- transfer records -----------------------------------------------------------
+
+    def transfer_grants(
+        self,
+        request: TransferRequest,
+        *,
+        tick: int = 0,
+        now_unix: float | None = None,
+    ) -> list[TransferGrantOutcome]:
+        """Decide every path with the shared transfer decision, then apply the
+        admitted ones in one call that takes each path's anchor first and
+        writes only while the paths are as decided. Paths that moved in
+        between are decided again, up to a bound, then ``CasRetryable``. The
+        moved holder goes INVALID through the grant transition; no state log
+        is kept."""
+        with self._lock:
+            transfer = _Transfer.of(request, time.time() if now_unix is None else now_unix)
+            tick = _require_int("tick", tick)
+            seen = self._transfer_read(transfer)
+            for _ in range(_TRANSFER_DECISIONS):
+                decisions = _transfer_decisions(transfer, seen)
+                moved = self._transfer_apply(transfer, (seen, decisions), tick)
+                if moved is None:
+                    return [decision.outcome for decision in decisions]
+                seen = moved
+            raise CasRetryable(list(transfer.artifact_ids), "transfer_moved")
+
+    def _transfer_read(self, transfer: _Transfer) -> str:
+        ((views,),) = self._read(_CALL_TRANSFER_PATHS, *transfer.params())
+        return views
+
+    def _transfer_apply(self, transfer: _Transfer, decided: tuple, tick: int) -> str | None:
+        """Apply the decisions; None when they landed, else the fresh read."""
+        seen, decisions = decided
+        writes, moves = _transfer_writes(transfer, decisions)
+        params = (*transfer.params(), seen, writes, moves, tick, _HANDOFF_FLAGS.bumps_epoch)
+        ((outcome, fresh),) = self._mutate(_CALL_TRANSFER_GRANTS, list(transfer.artifact_ids), params)
+        if outcome == _prov.OUTCOME_WIN:
+            return None
+        if outcome == _prov.OUTCOME_MOVED:
+            return fresh
+        raise _unknown_outcome(outcome)
+
+    def get_transfer_record(self, artifact_id: UUID) -> tuple[TransferRecord, bool] | None:
+        """The path's record and whether it is live, from one read that joins
+        the artifact's version."""
+        rows = self._read(_SQL_TRANSFER_RECORD, _key(artifact_id))
+        if not rows:
+            return None
+        record = _transfer_record(rows[0][0])
+        return record, transfer_record_live(record, rows[0][1])
+
+    def set_transfer_status(
+        self,
+        artifact_id: UUID,
+        status: str,
+        *,
+        counterparty: UUID | None = None,
+        now_unix: float | None = None,
+    ) -> None:
+        """Relabel the path's record after its anchor. ``ValueError`` for a
+        status no record may carry, ``KeyError`` when there is no record."""
+        require_storable_transfer_status(status)
+        now = time.time() if now_unix is None else now_unix
+        params = (_key(artifact_id), status, _hex(counterparty), now)
+        ((found,),) = self._mutate(_CALL_TRANSFER_STATUS, artifact_id, params)
+        if not found:
+            raise KeyError(f"no transfer record for artifact {artifact_id}")
+
+    def evict_transfer_records(self, *, max_age_sec: float, now_unix: float | None = None) -> int:
+        """Delete every record that is not live and is older than
+        ``max_age_sec``, aged from the later of its own update and its
+        artifact's; returns how many."""
+        now = time.time() if now_unix is None else now_unix
+        ((count,),) = self._mutate(_CALL_EVICT_TRANSFERS, None, (now - max_age_sec,))
+        return count
+
     # -- reads ------------------------------------------------------------------
 
     @property
@@ -1242,6 +1434,7 @@ HOSTED_MEMBERS = frozenset(
         "commit_cas_if_basis",
         "coordinator_epoch",
         "create_checkpoint",
+        "evict_transfer_records",
         "get_agent_state",
         "get_agent_transient",
         "get_artifact",
@@ -1255,6 +1448,7 @@ HOSTED_MEMBERS = frozenset(
         "get_session_meta",
         "get_state_map",
         "get_transient_map",
+        "get_transfer_record",
         "get_transient_tick",
         "granted_at_tick",
         "last_observed_version_for",
@@ -1268,6 +1462,8 @@ HOSTED_MEMBERS = frozenset(
         "set_checkpoint_member_pin",
         "set_checkpoint_member_restore",
         "set_checkpoint_restore_status",
+        "set_transfer_status",
+        "transfer_grants",
     }
 )
 
