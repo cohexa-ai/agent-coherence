@@ -127,8 +127,11 @@ MUTANT_ARBITRATE_SQL = (
     f"FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
 )
 
-# (artifact, agent, state, read_generation)
-GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s)"
+# (artifact, agent, state). The store applies the transition rules itself: a
+# grant into EXCLUSIVE or MODIFIED captures the owner generation as the claim.
+GRANT_TRANSITION_SQL = (
+    f"SELECT outcome FROM {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s)"
+)
 
 # The pair-read accessor: BOTH halves from one single-row statement (KTD3).
 # (artifact)
@@ -163,10 +166,10 @@ LOCK_ARTIFACT_ROW_SQL = (
 
 # --- seeding / inspection scaffolding (single-threaded, pre-barrier — KTD4) --
 
-# (artifact_id, version, owner_generation)
+# (artifact_id, version, owner_generation). The artifact is named for its id.
 INSERT_ARTIFACT_SQL = (
-    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (tenant_id, artifact_id, version, owner_generation) "
-    f"VALUES ('{SPIKE_TENANT}', %s, %s, %s)"
+    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version, owner_generation) "
+    f"SELECT '{SPIKE_TENANT}', s.a, s.a, s.v, s.g FROM (VALUES (%s, %s::bigint, %s::bigint)) AS s(a, v, g)"
 )
 
 # (artifact)

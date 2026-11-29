@@ -157,8 +157,9 @@ check takes several minutes per bin, so run it when you change
 One more check, **Real Postgres**, runs on every pull request but is not
 required. It starts a Postgres server pinned by image digest and runs the
 `real_substrate` tests in `tests/adapters/test_coherent_row.py`,
-`tests/conformance/test_tier_honesty.py` and
-`tests/coordinator/test_postgres_provisioning.py` with only `CCS_TEST_PG_DSN`
+`tests/conformance/test_tier_honesty.py`,
+`tests/coordinator/test_postgres_provisioning.py` and
+`tests/coordinator/test_postgres_registry.py` with only `CCS_TEST_PG_DSN`
 set. Those tests skip themselves without their variables, so a guard,
 `tools/real_postgres_guard.py`, then reads the run's JUnit report: each test it
 lists as must-pass has to have passed, and each test it allows to skip has to
@@ -169,14 +170,14 @@ merging themselves.
 To run it locally, use a Postgres you can throw away and a separate virtual
 environment for psycopg, so the main `.venv` keeps matching what the default
 CI jobs install. The provisioning tests create and drop NOLOGIN roles named
-`ccs_prov_it_*`, which belong to the whole server, so do not point them at a
-shared one:
+`ccs_prov_it_*`, which belong to the whole server, and the registry tests
+create and drop a `ccs_reg_it` schema, so do not point them at a shared one:
 
 ```bash
 docker run -d --name ccs-pg-local -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17.12-trixie
 until docker exec ccs-pg-local pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 python3 -m venv /tmp/ccs-pg-venv && /tmp/ccs-pg-venv/bin/pip install -e ".[dev,coherent-row]"
-CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_provisioning.py
+CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py
 python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```

@@ -50,9 +50,13 @@ The follow-up-read stub (:class:`_FollowUpReadRegistry`) gives the two
 refusal-pair races their teeth. It decides every refusal on the right snapshot,
 then re-reads the owner leg alone, or both legs, after a 0.5 ms window at one
 entry point. The sequential scenarios cannot see that; the race for its entry
-point MUST FAIL it as a snapshot violation. A starving stub
-(:class:`_StarvedMutatorRegistry`) keeps a race's mutator from running beside
-its actor, and the race MUST FAIL it as starved, not as a snapshot violation.
+point MUST FAIL it as a snapshot violation. The per-artifact capture stub
+(:class:`_PerArtifactCaptureRegistry`) gives the cut race its teeth: it builds
+each cut from one read per artifact, yielding between them, and the race MUST
+FAIL it as a mixed cut while the sequential session scenario still passes it.
+A starving stub (:class:`_StarvedMutatorRegistry`) keeps a race's mutator from
+running beside its actor, and the race MUST FAIL it as starved, not as a
+violation.
 
 The forget stub (:class:`_ForgetDroppingRegistry`) gives the forget scenario
 its teeth, once per obligation: it forgets past a held write grant, deletes
@@ -664,10 +668,13 @@ class _FollowUpReadRegistry:
             ) from None
 
 
+_CUT = "capture"
+
 _RACES = {
     _CAS: kit.assert_commit_refusal_pairs_come_from_the_decision_snapshot,
     _BATCH: kit.assert_commit_refusal_pairs_come_from_the_decision_snapshot,
     _FENCE: kit.assert_fenced_persist_raise_pair_comes_from_the_decision_snapshot,
+    _CUT: kit.assert_capture_never_mixes_a_batch,
 }
 _ENTRY_IN_MESSAGE = {
     _CAS: "commit_cas's",
@@ -706,17 +713,12 @@ def test_follow_up_read_stub_passes_the_sequential_pair_scenarios() -> None:
             scenario(_OneStoreFactory(partial(_FollowUpReadRegistry, entry, legs)))  # type: ignore[arg-type]
 
 
-# The thread each race's actor runs in, by the name of its mutator's thread.
-_ACTOR_OF_MUTATOR = {
-    kit.COMMIT_RACE_MUTATOR_THREAD: kit.COMMIT_RACE_COMMITTER_THREAD,
-    kit.FENCE_RACE_MUTATOR_THREAD: kit.FENCE_RACE_ZOMBIE_THREAD,
-}
-
-
-class _StarvedMutatorRegistry:
-    """A correct backend on a runner that never schedules a race's mutator
-    while the actor runs: the mutator's first move waits for the actor's
-    thread to finish, so every refusal lands on the race's starting state."""
+class _PerArtifactCaptureRegistry:
+    """A degraded backend whose session capture reads each artifact's version
+    in its own step, yielding between them, as a binding would that built the
+    cut from single-artifact reads. It records the pins and owner through the
+    real in-memory registry, so every sequential session check passes it:
+    only a race can see the cut it returns mix two batches."""
 
     def __init__(self) -> None:
         self._inner = ArtifactRegistry(retain_versions=True)
@@ -724,15 +726,69 @@ class _StarvedMutatorRegistry:
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
-    def set_agent_state(self, *args: object, **kwargs: object) -> None:
+    def capture_version_vector(self, read_set: object, session_token: str, **kwargs: object) -> object:
+        cut: dict[UUID, int] = {}
+        for artifact_id in read_set:  # type: ignore[attr-defined]
+            artifact = self._inner.get_artifact(artifact_id)
+            if artifact is None:
+                return self._inner.capture_version_vector([artifact_id], session_token, **kwargs)  # type: ignore[arg-type]
+            cut[artifact_id] = artifact.version
+            time.sleep(_FOLLOW_UP_WINDOW_SECONDS)
+        self._inner.capture_version_vector(cut, session_token, **kwargs)  # type: ignore[arg-type]
+        return cut
+
+
+def test_per_artifact_capture_stub_fails_the_cut_race() -> None:
+    """THE TEETH for the cut rule: a capture read one artifact at a time MUST
+    FAIL the cut race as a mixed cut, never as a starved run."""
+    with pytest.raises(AssertionError) as excinfo:
+        kit.assert_capture_never_mixes_a_batch(_OneStoreFactory(_PerArtifactCaptureRegistry))
+    message = str(excinfo.value)
+    assert kit.CUT_VIOLATION in message, message
+    assert kit.STARVED_RACE not in message
+
+
+def test_per_artifact_capture_stub_passes_the_sequential_session_scenario() -> None:
+    """The per-artifact read is invisible without concurrency, so the race is
+    what catches it."""
+    kit.assert_session_fail_closed_on_foreign_and_reaped(_OneStoreFactory(_PerArtifactCaptureRegistry))
+
+
+# The thread each race's actor runs in, by the name of its mutator's thread.
+_ACTOR_OF_MUTATOR = {
+    kit.COMMIT_RACE_MUTATOR_THREAD: kit.COMMIT_RACE_COMMITTER_THREAD,
+    kit.FENCE_RACE_MUTATOR_THREAD: kit.FENCE_RACE_ZOMBIE_THREAD,
+    kit.CUT_RACE_MUTATOR_THREAD: kit.CUT_RACE_CAPTURER_THREAD,
+}
+
+
+class _StarvedMutatorRegistry:
+    """A correct backend on a runner that never schedules a race's mutator
+    while the actor runs: the mutator's first move waits for the actor's
+    thread to finish, so every attempt lands on the race's starting state."""
+
+    def __init__(self) -> None:
+        self._inner = ArtifactRegistry(retain_versions=True)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+    def _wait_for_the_actor(self) -> None:
         actor = _ACTOR_OF_MUTATOR.get(threading.current_thread().name)
         for thread in threading.enumerate():
             if thread.name == actor:
                 thread.join()
+
+    def set_agent_state(self, *args: object, **kwargs: object) -> None:
+        self._wait_for_the_actor()
         self._inner.set_agent_state(*args, **kwargs)  # type: ignore[arg-type]
 
+    def commit_all(self, *args: object, **kwargs: object) -> object:
+        self._wait_for_the_actor()
+        return self._inner.commit_all(*args, **kwargs)  # type: ignore[arg-type]
 
-@pytest.mark.parametrize("race", [_CAS, _FENCE], ids=["commit_race", "fence_race"])
+
+@pytest.mark.parametrize("race", [_CAS, _FENCE, _CUT], ids=["commit_race", "fence_race", "cut_race"])
 def test_starved_race_fails_as_starved_not_as_a_snapshot_violation(race: str) -> None:
     """A run whose mutator never ran beside the actor proves nothing, so it
     must FAIL rather than pass, and with its own message: a correct backend
@@ -743,6 +799,7 @@ def test_starved_race_fails_as_starved_not_as_a_snapshot_violation(race: str) ->
     message = str(excinfo.value)
     assert kit.STARVED_RACE in message, message
     assert kit.SNAPSHOT_VIOLATION not in message
+    assert kit.CUT_VIOLATION not in message
 
 
 # Every per-identity map an in-memory record keeps: one row's worth of state.
