@@ -248,6 +248,19 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **`agent-coherence-replay` now checks compare-and-swap commits
+  ([#613](https://github.com/Cohexa-ai/agent-coherence/issues/613)).**
+  Replay used to count a version as committed only when a plain write
+  committed it. A version won by `write_cas`, `write_cas_at`, `atomic_publish`,
+  `commit_if_basis` or a snapshot session's commit is logged as `commit_cas`
+  or `commit_all`, and replay skipped those rows. So a version regression or a
+  stale read among those commits replayed clean, with exit 0. Monotonic-version
+  now checks those versions, and stale-read compares later reads with them.
+  Lost-write still applies its owner-state rule to plain writes only, because a
+  compare-and-swap winner commits without a write grant by design. A
+  compare-and-swap that reads its comparand in the same tick it commits can now
+  show that read as an AMBIGUOUS stale-read entry. Such entries are counted in
+  the summary and leave the exit code unchanged.
 - **A policy file nested more than 64 levels deep is refused before the parser
   reaches Python's recursion limit (#696).** A policy file is a flat list of
   patterns. The Python coordinator now counts how deep a file's lists and

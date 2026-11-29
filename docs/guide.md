@@ -7760,6 +7760,17 @@ single-writer, monotonic-version, stale-read, lost-write — without re-executin
 any agents. Capture rides on the existing `state_log` and `content_audit_log`
 callback seams via `CCSStore.record_to(path)`.
 
+Replay counts a version as committed when a plain write commits it or a
+compare-and-swap wins it. That covers `write_cas`, `write_cas_at`,
+`atomic_publish`, `commit_if_basis` and a snapshot session's commit, which the
+state log records as `commit_cas` or `commit_all`. Monotonic-version checks
+every committed version, and stale-read compares each read with the latest one.
+Lost-write checks plain writes only: a compare-and-swap winner holds no write
+grant by design, and its version check is what protects the write. A
+compare-and-swap usually reads its comparand in the same tick it commits, so
+that read of the earlier version can show as an AMBIGUOUS stale-read. AMBIGUOUS
+entries are counted in the summary but do not change the exit code.
+
 ### Capture and replay (LangGraph quickstart)
 
 ```python
