@@ -328,7 +328,7 @@ def test_missing_artifact_is_a_loud_error_not_a_typed_outcome(conn) -> None:
 
 
 def test_function_hardening_search_path_pinned_and_no_public_execute(conn) -> None:
-    for fn in ("spike_commit_cas", "spike_grant_transition", "spike_bump_owner_generation"):
+    for fn in ("commit_cas", "grant_transition", "spike_bump_owner_generation"):
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT prosecdef, proconfig, proacl::text[] FROM pg_proc "

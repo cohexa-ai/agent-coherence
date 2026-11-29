@@ -1,13 +1,10 @@
 CREATE SCHEMA ccs_spike;
 
--- version + owner_generation are CO-LOCATED on one row (KTD3): the pair-read
--- is a single-row SELECT, untearable by construction — splitting them would
--- manufacture a torn-pair proof obligation the spike does not need.
--- commit_token is present-but-unreconciled (R10): build-phase reconciliation
--- would re-read it after an unknown-outcome driver error; the spike only
--- proves the column travels in the same atomic step.
+-- version and owner_generation sit on one row, so the arbitration function
+-- reads both in one single-row SELECT that cannot return a torn pair.
+-- commit_token travels in the same atomic step as the version it names.
 CREATE TABLE ccs_spike.artifacts (
-    id               text PRIMARY KEY,
+    artifact_id      text PRIMARY KEY,
     version          bigint NOT NULL,
     owner_generation bigint NOT NULL DEFAULT 0,
     content_hash     text,
@@ -15,26 +12,26 @@ CREATE TABLE ccs_spike.artifacts (
 );
 
 CREATE TABLE ccs_spike.agent_states (
-    artifact        text NOT NULL,
+    artifact_id     text NOT NULL,
     agent           text NOT NULL,
     state           text NOT NULL,
     read_generation bigint,
-    PRIMARY KEY (artifact, agent)
+    PRIMARY KEY (artifact_id, agent)
 );
 
--- The forcing-write target: every arbitration call and every grant transition
--- UPDATEs this artifact's anchor row FIRST, so they all serialize on one row
--- lock regardless of which agent_states rows they touch (KTD3).
+-- The forced-write target: every arbitration call and every grant transition
+-- updates this artifact's anchor row first, so they all serialize on one row
+-- lock whichever agent_states rows they touch.
 CREATE TABLE ccs_spike.anchor (
-    artifact      text PRIMARY KEY,
+    artifact_id   text PRIMARY KEY,
     forced_writes bigint NOT NULL DEFAULT 0
 );
--- The construction under test (KTD1): one SECURITY DEFINER VOLATILE plpgsql
--- function owning all three legs, invoked as one SELECT. It runs INSIDE the
--- invoking statement's transaction (plpgsql cannot commit); with an autocommit
--- client the whole ladder is one self-contained transaction.
-CREATE FUNCTION ccs_spike.spike_commit_cas(
-    p_artifact text,
+-- The arbitration function: one SECURITY DEFINER plpgsql function owns all
+-- three legs and is called as one SELECT. It runs inside the calling
+-- statement's transaction; on an autocommit connection the whole decision is
+-- one transaction.
+CREATE FUNCTION ccs_spike.commit_cas(
+    p_artifact_id text,
     p_agent text,
     p_expected_version bigint,
     p_content_hash text,
@@ -47,32 +44,32 @@ LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
-AS $spike$
+AS $ccs$
 DECLARE
     v_version bigint;
     v_owner_generation bigint;
     v_read_generation bigint;
 BEGIN
-    -- Lock chain first: force a write on this artifact's anchor row. Acquiring
-    -- it serializes this call against every concurrent grant transition —
-    -- including INSERTs of NEW agent_states rows that row locks on existing
-    -- rows cannot see. A DENIED call still commits this bump by design: the
-    -- no-mutation guarantee is scoped to artifacts + agent_states.
+    -- Lock chain first: a forced write on this artifact's anchor row
+    -- serializes this call against every concurrent grant transition,
+    -- including inserts of new agent_states rows that no lock on existing
+    -- rows can see. A denied call still commits this write by design: the
+    -- no-mutation guarantee covers artifacts and agent_states only.
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact = p_artifact;
+        WHERE artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
 
-    -- Pair-read: version + owner_generation from ONE single-row read (KTD3).
-    -- STRICT: a missing artifact is a loud error, never a typed outcome.
+    -- Version and owner_generation from one single-row read. STRICT: a
+    -- missing artifact is a loud error, never a typed outcome.
     SELECT a.version, a.owner_generation
         INTO STRICT v_version, v_owner_generation
-        FROM artifacts a WHERE a.id = p_artifact;
+        FROM artifacts a WHERE a.artifact_id = p_artifact_id;
 
-    -- Leg 1: version-CAS. Corruption (comparand AHEAD of stored) outranks
-    -- everything; behind is the ordinary conflict. Checked before the grant
-    -- read, so corruption structurally outranks other_holder (KTD8).
+    -- Version leg. An expected version ahead of the stored one is corruption
+    -- and outranks everything, another holder included; one behind is the
+    -- ordinary conflict.
     IF p_expected_version > v_version THEN
         outcome := 'corruption'; current_version := v_version; RETURN;
     END IF;
@@ -80,12 +77,11 @@ BEGIN
         outcome := 'version_mismatch'; current_version := v_version; RETURN;
     END IF;
 
-    -- Leg 2: grant arbitration. This statement takes a FRESH snapshot: if the
-    -- anchor UPDATE above waited out a peer's grant-transition commit, the
-    -- rows read here are the peer's COMMITTED rows — the mechanism the naive
-    -- single-statement construction structurally lacks.
+    -- Grant leg. This statement takes a fresh snapshot: if the anchor update
+    -- above waited out a peer's grant transition, the rows read here are the
+    -- peer's committed rows, which a single-statement construction cannot see.
     PERFORM 1 FROM agent_states s
-        WHERE s.artifact = p_artifact
+        WHERE s.artifact_id = p_artifact_id
           AND s.agent <> p_agent
           AND s.state IN ('MODIFIED', 'EXCLUSIVE')
         FOR UPDATE;
@@ -93,40 +89,39 @@ BEGIN
         outcome := 'other_holder'; current_version := v_version; RETURN;
     END IF;
 
-    -- Leg 3: read-generation fence. Contract verbatim: an ABSENT
-    -- read_generation (no row, or NULL) is ADMITTED — version-CAS arbitrates;
-    -- ONLY a PRESENT-and-superseded read_generation is rejected. Reachable
-    -- only with the version UNMOVED, which is the shipped precedence pin.
+    -- Fence leg. An absent read_generation (no row, or NULL) is admitted and
+    -- the version decides; only a present read_generation behind the
+    -- artifact's owner_generation is refused. Reached only with the version
+    -- unmoved.
     SELECT s.read_generation INTO v_read_generation
         FROM agent_states s
-        WHERE s.artifact = p_artifact AND s.agent = p_agent
+        WHERE s.artifact_id = p_artifact_id AND s.agent = p_agent
         FOR UPDATE;
     IF v_read_generation IS NOT NULL AND v_read_generation < v_owner_generation THEN
         outcome := 'stale_read_generation'; current_version := v_version; RETURN;
     END IF;
 
-    -- WIN: payload, commit token, and the committer's grant land in the SAME
-    -- transaction as the decision.
+    -- Win: the content hash, the commit token and the committer's grant land
+    -- in the same transaction as the decision.
     UPDATE artifacts
         SET version = version + 1,
             content_hash = p_content_hash,
             commit_token = p_commit_token
-        WHERE id = p_artifact;
-    INSERT INTO agent_states (artifact, agent, state, read_generation)
-        VALUES (p_artifact, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (artifact, agent) DO UPDATE
+        WHERE artifact_id = p_artifact_id;
+    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
+        VALUES (p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+        ON CONFLICT (artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
     outcome := 'win'; current_version := v_version + 1;
 END;
-$spike$;
+$ccs$;
 
--- The ONLY sanctioned way any test code changes a grant: the anchor
--- forced-write and the agent_states upsert in ONE transaction, SAME lock
--- order as the arbitration function (anchor first). KTD3's lock-chain
--- discipline applies to scaffolding too — a grant written outside this chain
--- would be invisible to a concurrently-arbitrating call and prove nothing.
-CREATE FUNCTION ccs_spike.spike_grant_transition(
-    p_artifact text,
+-- The only sanctioned way to change a grant: the anchor forced write and the
+-- agent_states upsert in one transaction, in the same lock order as the
+-- arbitration function (anchor first). A grant written outside this chain is
+-- invisible to an arbitration call running at the same time.
+CREATE FUNCTION ccs_spike.grant_transition(
+    p_artifact_id text,
     p_agent text,
     p_state text,
     p_read_generation bigint
@@ -136,23 +131,23 @@ LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
-AS $spike$
+AS $ccs$
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact = p_artifact;
+        WHERE artifact_id = p_artifact_id;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
-    INSERT INTO agent_states (artifact, agent, state, read_generation)
-        VALUES (p_artifact, p_agent, p_state, p_read_generation)
-        ON CONFLICT (artifact, agent) DO UPDATE
+    INSERT INTO agent_states (artifact_id, agent, state, read_generation)
+        VALUES (p_artifact_id, p_agent, p_state, p_read_generation)
+        ON CONFLICT (artifact_id, agent) DO UPDATE
             SET state = excluded.state, read_generation = excluded.read_generation;
 END;
-$spike$;
+$ccs$;
 
--- R6 (RD-79 defensive floor): revoke and re-grant in the SAME transaction as
--- creation, throwaway schema or not. PUBLIC gets no EXECUTE window, ever.
-REVOKE ALL ON FUNCTION ccs_spike.spike_commit_cas(text, text, bigint, text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.spike_grant_transition(text, text, text, bigint) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ccs_spike.spike_commit_cas(text, text, bigint, text, text) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.spike_grant_transition(text, text, text, bigint) TO CURRENT_USER;
+-- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
+-- has an EXECUTE window.
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.grant_transition(text, text, text, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.grant_transition(text, text, text, bigint) TO CURRENT_USER;

@@ -37,6 +37,8 @@ from __future__ import annotations
 
 from ccs.coordinator.postgres.provisioning import (
     _HOLDER_STATES_SQL,
+    ARBITRATION_FUNCTION,
+    GRANT_TRANSITION_FUNCTION,
     OUTCOME_CORRUPTION,
     OUTCOME_OTHER_HOLDER,
     OUTCOME_STALE_READ_GENERATION,
@@ -103,7 +105,7 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
 
 # (artifact, agent, expected_version, content_hash, commit_token)
 ARBITRATE_SQL = (
-    f"SELECT outcome, current_version FROM {SPIKE_SCHEMA}.spike_commit_cas(%s, %s, %s, %s, %s)"
+    f"SELECT outcome, current_version FROM {SPIKE_SCHEMA}.{ARBITRATION_FUNCTION}(%s, %s, %s, %s, %s)"
 )
 
 # Same signature against the teeth-check mutant (grant leg removed).
@@ -113,11 +115,13 @@ MUTANT_ARBITRATE_SQL = (
 )
 
 # (artifact, agent, state, read_generation)
-GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.spike_grant_transition(%s, %s, %s, %s)"
+GRANT_TRANSITION_SQL = f"SELECT {SPIKE_SCHEMA}.{GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s)"
 
 # The pair-read accessor: BOTH halves from one single-row statement (KTD3).
 # (artifact)
-PAIR_READ_SQL = f"SELECT version, owner_generation FROM {SPIKE_SCHEMA}.artifacts WHERE id = %s"
+PAIR_READ_SQL = (
+    f"SELECT version, owner_generation FROM {SPIKE_SCHEMA}.artifacts WHERE artifact_id = %s"
+)
 
 # The negative control (U2, §9.2's predicted loser): version-CAS and the grant
 # check assembled into ONE statement whose single snapshot predates any lock
@@ -127,11 +131,11 @@ PAIR_READ_SQL = f"SELECT version, owner_generation FROM {SPIKE_SCHEMA}.artifacts
 NAIVE_COMMIT_CAS_SQL = f"""\
 UPDATE {SPIKE_SCHEMA}.artifacts a
    SET version = a.version + 1, content_hash = %s, commit_token = %s
- WHERE a.id = %s
+ WHERE a.artifact_id = %s
    AND a.version = %s
    AND NOT EXISTS (
        SELECT 1 FROM {SPIKE_SCHEMA}.agent_states s
-        WHERE s.artifact = a.id
+        WHERE s.artifact_id = a.artifact_id
           AND s.agent <> %s
           AND s.state IN {_HOLDER_STATES_SQL})"""
 
@@ -140,18 +144,18 @@ UPDATE {SPIKE_SCHEMA}.artifacts a
 # statement still passes its version qual on the EvalPlanQual re-check.
 # (artifact)
 LOCK_ARTIFACT_ROW_SQL = (
-    f"UPDATE {SPIKE_SCHEMA}.artifacts SET content_hash = content_hash WHERE id = %s"
+    f"UPDATE {SPIKE_SCHEMA}.artifacts SET content_hash = content_hash WHERE artifact_id = %s"
 )
 
 # --- seeding / inspection scaffolding (single-threaded, pre-barrier — KTD4) --
 
-# (id, version, owner_generation)
+# (artifact_id, version, owner_generation)
 INSERT_ARTIFACT_SQL = (
-    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (id, version, owner_generation) VALUES (%s, %s, %s)"
+    f"INSERT INTO {SPIKE_SCHEMA}.artifacts (artifact_id, version, owner_generation) VALUES (%s, %s, %s)"
 )
 
 # (artifact)
-INSERT_ANCHOR_SQL = f"INSERT INTO {SPIKE_SCHEMA}.anchor (artifact) VALUES (%s)"
+INSERT_ANCHOR_SQL = f"INSERT INTO {SPIKE_SCHEMA}.anchor (artifact_id) VALUES (%s)"
 
 # Fence-precondition scaffold: supersede outstanding read_generations by
 # bumping the artifact's owner_generation, as the shipped sweep/invalidate
@@ -166,17 +170,17 @@ BUMP_OWNER_GENERATION_SQL = f"SELECT {SPIKE_SCHEMA}.spike_bump_owner_generation(
 # (artifact)
 READ_ARTIFACT_SQL = (
     f"SELECT version, owner_generation, content_hash, commit_token "
-    f"FROM {SPIKE_SCHEMA}.artifacts WHERE id = %s"
+    f"FROM {SPIKE_SCHEMA}.artifacts WHERE artifact_id = %s"
 )
 
 # (artifact)
 READ_AGENT_STATES_SQL = (
     f"SELECT agent, state, read_generation FROM {SPIKE_SCHEMA}.agent_states "
-    f"WHERE artifact = %s ORDER BY agent"
+    f"WHERE artifact_id = %s ORDER BY agent"
 )
 
 # (artifact)
-READ_ANCHOR_SQL = f"SELECT forced_writes FROM {SPIKE_SCHEMA}.anchor WHERE artifact = %s"
+READ_ANCHOR_SQL = f"SELECT forced_writes FROM {SPIKE_SCHEMA}.anchor WHERE artifact_id = %s"
 
 # Per-attempt reset for the cross-process cases: rows only, schema untouched.
 RESET_ROWS_SQL = f"TRUNCATE {SPIKE_SCHEMA}.artifacts, {SPIKE_SCHEMA}.agent_states, {SPIKE_SCHEMA}.anchor"
@@ -187,7 +191,7 @@ RESET_ROWS_SQL = f"TRUNCATE {SPIKE_SCHEMA}.artifacts, {SPIKE_SCHEMA}.agent_state
 # statement_timeout cancel a real intra-function write to roll back.
 # (artifact, agent)
 LOCK_AGENT_STATE_ROW_SQL = (
-    f"SELECT 1 FROM {SPIKE_SCHEMA}.agent_states WHERE artifact = %s AND agent = %s FOR UPDATE"
+    f"SELECT 1 FROM {SPIKE_SCHEMA}.agent_states WHERE artifact_id = %s AND agent = %s FOR UPDATE"
 )
 
 
@@ -212,12 +216,12 @@ SET search_path = {sch}, pg_temp
 AS $spike$
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
-        WHERE artifact = p_artifact;
+        WHERE artifact_id = p_artifact;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'spike: no anchor row for artifact %', p_artifact;
     END IF;
     UPDATE artifacts SET owner_generation = owner_generation + 1
-        WHERE id = p_artifact;
+        WHERE artifact_id = p_artifact;
 END;
 $spike$;
 

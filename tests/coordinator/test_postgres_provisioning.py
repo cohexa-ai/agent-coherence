@@ -37,12 +37,11 @@ _IT_SCHEMA = "ccs_prov_it"
 # The grant leg as the real arbitration function renders it, frozen here so a
 # template edit that changes what the mutant strips shows up as a difference.
 _FROZEN_GRANT_LEG = """\
--- Leg 2: grant arbitration. This statement takes a FRESH snapshot: if the
-    -- anchor UPDATE above waited out a peer's grant-transition commit, the
-    -- rows read here are the peer's COMMITTED rows — the mechanism the naive
-    -- single-statement construction structurally lacks.
+-- Grant leg. This statement takes a fresh snapshot: if the anchor update
+    -- above waited out a peer's grant transition, the rows read here are the
+    -- peer's committed rows, which a single-statement construction cannot see.
     PERFORM 1 FROM agent_states s
-        WHERE s.artifact = p_artifact
+        WHERE s.artifact_id = p_artifact_id
           AND s.agent <> p_agent
           AND s.state IN ('MODIFIED', 'EXCLUSIVE')
         FOR UPDATE;
@@ -54,6 +53,7 @@ _MUTANT_LEG = "-- MUTANT: the grant-arbitration leg is deliberately removed."
 _DOLLAR_BODY_RE = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
 _TRANSACTION_CONTROL_RE = re.compile(r"\b(BEGIN|COMMIT|SAVEPOINT|CONCURRENTLY)\b", re.IGNORECASE)
+_INTERNAL_LABEL_RE = re.compile(r"\b(S\d+-\d+|RD-\d+|FR-\d+)\b")
 
 
 def _top_level_sql(script: str) -> str:
@@ -109,14 +109,26 @@ def test_outcome_vocabulary_aliases_the_shipped_reasons() -> None:
 
 
 def test_mutant_differs_from_the_real_function_only_by_the_grant_leg() -> None:
-    real = _function_ddl(provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA), "spike_commit_cas")
+    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA)
+    real = _function_ddl(rendered, provisioning.ARBITRATION_FUNCTION)
     mutant = _function_ddl(pg_spike_sql.build_mutant_arbitration_ddl(), pg_spike_sql.MUTANT_FN_NAME)
 
     assert _FROZEN_GRANT_LEG in real
     expected = real.replace(_FROZEN_GRANT_LEG, _MUTANT_LEG).replace(
-        "spike_commit_cas(", f"{pg_spike_sql.MUTANT_FN_NAME}(", 1
+        f".{provisioning.ARBITRATION_FUNCTION}(", f".{pg_spike_sql.MUTANT_FN_NAME}(", 1
     )
     assert mutant == expected
+
+
+def test_rendered_sql_is_ascii_and_free_of_internal_labels() -> None:
+    """Operators read the rendered script in the catalog, and a non-ASCII byte
+    breaks a LATIN1 database."""
+    rendered = provisioning.render_provisioning_sql("ccs_check")
+
+    assert rendered.isascii()
+    assert "spike" not in rendered.lower()
+    assert "KTD" not in rendered
+    assert _INTERNAL_LABEL_RE.search(rendered) is None
 
 
 def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
