@@ -23,14 +23,23 @@ CREATE TABLE ccs_spike.artifacts (
     PRIMARY KEY (tenant_id, artifact_id)
 );
 
+-- state holds one of the four stable state names, so a short code such as
+-- 'M' fails loudly instead of slipping past the index below.
 CREATE TABLE ccs_spike.agent_states (
     tenant_id       text NOT NULL,
     artifact_id     text NOT NULL,
     agent           text NOT NULL,
     state           text NOT NULL,
     read_generation bigint,
-    PRIMARY KEY (tenant_id, artifact_id, agent)
+    PRIMARY KEY (tenant_id, artifact_id, agent),
+    CHECK (state IN ('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID'))
 );
+
+-- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
+-- functions turn a violation into other_holder; any other write that would
+-- add a second holder fails.
+CREATE UNIQUE INDEX agent_states_one_me_holder ON ccs_spike.agent_states (tenant_id, artifact_id)
+    WHERE state IN ('MODIFIED', 'EXCLUSIVE');
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
@@ -65,6 +74,7 @@ DECLARE
     v_version bigint;
     v_owner_generation bigint;
     v_read_generation bigint;
+    v_constraint text;
 BEGIN
     -- Lock chain first: a forced write on this artifact's anchor row
     -- serializes this call against every concurrent grant transition,
@@ -119,16 +129,26 @@ BEGIN
     END IF;
 
     -- Win: the content hash, the commit token and the committer's grant land
-    -- in the same transaction as the decision.
-    UPDATE artifacts
-        SET version = version + 1,
-            content_hash = p_content_hash,
-            commit_token = p_commit_token
-        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
-    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
+    -- in the same transaction as the decision. Both writes sit in one block,
+    -- so a holder that only the index sees (one written around the anchor
+    -- chain) denies the commit without moving the version.
+    BEGIN
+        UPDATE artifacts
+            SET version = version + 1,
+                content_hash = p_content_hash,
+                commit_token = p_commit_token
+            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    EXCEPTION WHEN unique_violation THEN
+        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+        IF v_constraint IS DISTINCT FROM 'agent_states_one_me_holder' THEN
+            RAISE;
+        END IF;
+        outcome := 'other_holder'; current_version := v_version; RETURN;
+    END;
     outcome := 'win'; current_version := v_version + 1;
 END;
 $ccs$;
@@ -136,7 +156,9 @@ $ccs$;
 -- The only sanctioned way to change a grant: the anchor forced write and the
 -- agent_states upsert in one transaction, in the same lock order as the
 -- arbitration function (anchor first). A grant written outside this chain is
--- invisible to an arbitration call running at the same time.
+-- invisible to an arbitration call running at the same time. Returns win, or
+-- other_holder when another agent holds the artifact for writing; it never
+-- demotes that holder.
 CREATE FUNCTION ccs_spike.grant_transition(
     p_tenant_id text,
     p_artifact_id text,
@@ -144,22 +166,42 @@ CREATE FUNCTION ccs_spike.grant_transition(
     p_state text,
     p_read_generation bigint
 )
-RETURNS void
+RETURNS text
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
+DECLARE
+    v_constraint text;
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
-    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
-        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
+    -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
+    -- only those pay for the block, which Postgres runs as a subtransaction.
+    IF p_state IN ('MODIFIED', 'EXCLUSIVE') THEN
+        BEGIN
+            INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+                ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                    SET state = excluded.state, read_generation = excluded.read_generation;
+        EXCEPTION WHEN unique_violation THEN
+            GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+            IF v_constraint IS DISTINCT FROM 'agent_states_one_me_holder' THEN
+                RAISE;
+            END IF;
+            RETURN 'other_holder';
+        END;
+    ELSE
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    END IF;
+    RETURN 'win';
 END;
 $ccs$;
 

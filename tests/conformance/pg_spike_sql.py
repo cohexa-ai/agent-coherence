@@ -53,6 +53,7 @@ from ccs.coordinator.postgres.provisioning import (
 __all__ = [
     "ARBITRATE_SQL",
     "BUMP_OWNER_GENERATION_SQL",
+    "DROP_ONE_WRITER_INDEX_SQL",
     "GRANT_TRANSITION_SQL",
     "INSERT_ANCHOR_SQL",
     "INSERT_ARTIFACT_SQL",
@@ -194,6 +195,12 @@ READ_AGENT_STATES_SQL = (
 
 # (artifact)
 READ_ANCHOR_SQL = f"SELECT forced_writes FROM {SPIKE_SCHEMA}.anchor WHERE artifact_id = %s"
+
+# The teeth check's positive control: with the one-writer index gone, only the
+# grant leg stands between a committer and a peer's grant. Run only inside a
+# transaction that is rolled back. The index name is written out, not taken
+# from the library, so a rename shows up here as a failure.
+DROP_ONE_WRITER_INDEX_SQL = f"DROP INDEX {SPIKE_SCHEMA}.agent_states_one_me_holder"
 
 # Per-attempt reset for the cross-process cases: rows only, schema untouched.
 RESET_ROWS_SQL = f"TRUNCATE {SPIKE_SCHEMA}.artifacts, {SPIKE_SCHEMA}.agent_states, {SPIKE_SCHEMA}.anchor"

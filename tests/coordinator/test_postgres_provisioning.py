@@ -12,6 +12,7 @@ their own ``ccs_prov_it`` schema, dropped before and after each test.
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 from pathlib import Path
@@ -24,6 +25,7 @@ from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
 )
+from ccs.core.states import MESIState
 from tests.conformance import pg_spike_sql
 
 _GOLDEN = Path(__file__).resolve().parents[1] / "fixtures" / "postgres_provisioning" / "ccs_spike.sql"
@@ -63,6 +65,10 @@ _FROZEN_GRANT_LEG = """\
         outcome := 'other_holder'; current_version := v_version; RETURN;
     END IF;"""
 _MUTANT_LEG = "-- MUTANT: the grant-arbitration leg is deliberately removed."
+# The holder states, written out here rather than taken from src, so a change
+# to the shared fragment shows up as a difference.
+_FROZEN_HOLDER_STATES = "('MODIFIED', 'EXCLUSIVE')"
+_ONE_WRITER_INDEX = "agent_states_one_me_holder"
 
 _DOLLAR_BODY_RE = re.compile(r"\$(\w*)\$.*?\$\1\$", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"--[^\n]*")
@@ -243,6 +249,28 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
     assert sum(f"TABLE {_IT_SCHEMA}." in s for s in statements) == len(_FROZEN_COLUMNS)
 
 
+def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
+    """The index, the grant leg and grant transition's trap all name the same
+    holder states, and the state CHECK admits exactly the core state names."""
+    script = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    index = re.search(
+        rf"CREATE UNIQUE INDEX {_ONE_WRITER_INDEX} ON {_IT_SCHEMA}\.agent_states \(tenant_id, artifact_id\)"
+        r"\s+WHERE state IN (\(.*?\));",
+        script,
+    )
+    grant_leg = re.search(r"AND s\.state IN (\(.*?\))\s+FOR UPDATE;", _function_ddl(script, "commit_cas"))
+    trap_gate = re.search(r"IF p_state IN (\(.*?\)) THEN", _function_ddl(script, "grant_transition"))
+    assert index and grant_leg and trap_gate
+    assert [index.group(1), grant_leg.group(1), trap_gate.group(1)] == [_FROZEN_HOLDER_STATES] * 3
+
+    for name in ("commit_cas", "grant_transition"):
+        assert f"IS DISTINCT FROM '{_ONE_WRITER_INDEX}'" in _function_ddl(script, name), name
+
+    check = re.search(r"CHECK \(state IN \((.*?)\)\)", script)
+    assert check is not None
+    assert check.group(1).split(", ") == [f"'{state.name}'" for state in MESIState]
+
+
 def test_rendered_functions_lead_with_tenant_id() -> None:
     rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
 
@@ -387,12 +415,24 @@ def _commit(cur, tenant: str, artifact: str, agent: str) -> tuple[str, int]:
     return cur.fetchone()
 
 
-def _grant(cur, tenant: str, artifact: str, holder: tuple[str, str, int | None]) -> None:
+def _grant(cur, tenant: str, artifact: str, holder: tuple[str | None, str | None, int | None]) -> str:
     agent, state, read_generation = holder
     cur.execute(
         f"SELECT {_IT_SCHEMA}.{provisioning.GRANT_TRANSITION_FUNCTION}(%s, %s, %s, %s, %s)",
         (tenant, artifact, agent, state, read_generation),
     )
+    (outcome,) = cur.fetchone()
+    return outcome
+
+
+def _mutant_commit(cur, key: tuple[str, str], agent: str) -> tuple[str, int]:
+    """A commit through the arbitration function with its grant leg removed."""
+    cur.execute(
+        f"SELECT outcome, current_version FROM {_IT_SCHEMA}.{pg_spike_sql.MUTANT_FN_NAME}"
+        "(%s, %s, %s, 1, 'hash', 'token')",
+        (*key, agent),
+    )
+    return cur.fetchone()
 
 
 @pytest.mark.real_substrate
@@ -440,7 +480,8 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         # Another tenant's superseded read is not this agent's read here.
         assert _commit(cur, _TENANT_A, "a2", "w") == ("win", 2)
         # The same agent name in two tenants is two agents.
-        _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE", 0))
+        # Nor is the other tenant's holder a holder here, for a grant.
+        assert _grant(cur, _TENANT_A, "a3", ("n", "EXCLUSIVE", 0)) == "win"
         assert _commit(cur, _TENANT_A, "a3", "n") == ("win", 2)
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
@@ -602,3 +643,122 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(call)
     cur.execute("RESET ROLE")
+
+
+@pytest.mark.real_substrate
+def test_schema_forbids_two_me_holders(pg_dsn) -> None:
+    """At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. A
+    direct write of a second one fails on the index, both functions turn the
+    violation into other_holder without moving anything, other faults stay
+    loud, and the holder's own upgrades are not refused."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(pg_spike_sql.build_mutant_arbitration_ddl(_IT_SCHEMA))
+        _assert_direct_second_holder_refused(cur)
+        _assert_grant_transition_refuses_second_holder(cur)
+        _assert_mutant_commit_refused_by_the_index(cur)
+        _assert_faults_stay_loud(cur)
+        _assert_holder_keeps_its_own_upgrades(cur)
+    _assert_index_is_what_refuses(pg_dsn)
+
+
+def _assert_direct_second_holder_refused(cur) -> None:
+    """A second holder written straight into the table, as a new row or by
+    upgrading a SHARED row, fails on the one-writer index."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    pairs = itertools.product(("EXCLUSIVE", "MODIFIED"), repeat=2)
+    for number, (holder, intruder) in enumerate(pairs):
+        artifact = f"direct{number}"
+        _seed_artifact(cur, _TENANT_A, artifact)
+        _seed_state(cur, _TENANT_A, artifact, ("h", holder, 0))
+        _seed_state(cur, _TENANT_A, artifact, ("s", "SHARED", 0))
+        writes = (
+            (f"INSERT INTO {_IT_SCHEMA}.agent_states (tenant_id, artifact_id, agent, state) VALUES (%s, %s, 'i', %s)",
+             (_TENANT_A, artifact, intruder)),
+            (f"UPDATE {_IT_SCHEMA}.agent_states SET state = %s WHERE tenant_id = %s AND artifact_id = %s AND agent = 's'",
+             (intruder, _TENANT_A, artifact)),
+        )
+        for statement, params in writes:
+            with pytest.raises(psycopg.errors.UniqueViolation) as raised:
+                cur.execute(statement, params)
+            assert raised.value.diag.constraint_name == _ONE_WRITER_INDEX, (holder, intruder, statement)
+
+
+def _decided_rows(cur, tenant: str) -> tuple:
+    """A tenant's artifacts and agent_states rows: what a deny must not move."""
+    return _tenant_snapshot(cur, tenant)[:2]
+
+
+def _assert_grant_transition_refuses_second_holder(cur) -> None:
+    """A newcomer, and an existing SHARED agent, asking for MODIFIED or
+    EXCLUSIVE while another agent holds the artifact get other_holder."""
+    _seed_artifact(cur, _TENANT_B, "granted")
+    assert _grant(cur, _TENANT_B, "granted", ("h", "EXCLUSIVE", 0)) == "win"
+    assert _grant(cur, _TENANT_B, "granted", ("s", "SHARED", 0)) == "win"
+    before = _decided_rows(cur, _TENANT_B)
+    for agent, state in itertools.product(("newcomer", "s"), ("EXCLUSIVE", "MODIFIED")):
+        assert _grant(cur, _TENANT_B, "granted", (agent, state, 0)) == "other_holder", (agent, state)
+    assert _decided_rows(cur, _TENANT_B) == before
+
+
+def _assert_mutant_commit_refused_by_the_index(cur) -> None:
+    """With no grant leg, the index still denies a commit across a holder, and
+    the denied commit moves neither the version nor the content hash."""
+    _seed_artifact(cur, _TENANT_A, "mutant")
+    assert _grant(cur, _TENANT_A, "mutant", ("h", "EXCLUSIVE", 0)) == "win"
+    assert _mutant_commit(cur, (_TENANT_A, "mutant"), "w") == ("other_holder", 1)
+    cur.execute(
+        f"SELECT version, content_hash FROM {_IT_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = 'mutant'",
+        (_TENANT_A,),
+    )
+    assert cur.fetchone() == (1, None)
+    cur.execute(
+        f"SELECT agent FROM {_IT_SCHEMA}.agent_states WHERE tenant_id = %s AND artifact_id = 'mutant'",
+        (_TENANT_A,),
+    )
+    assert cur.fetchall() == [("h",)]
+
+
+def _assert_faults_stay_loud(cur) -> None:
+    """Only the one-writer index turns into other_holder. A missing state, a
+    missing agent inside the guarded block, and a short state code all raise."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _seed_artifact(cur, _TENANT_A, "faults")
+    assert _grant(cur, _TENANT_A, "faults", ("h", "EXCLUSIVE", 0)) == "win"
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        _grant(cur, _TENANT_A, "faults", ("n", None, 0))
+    with pytest.raises(psycopg.errors.NotNullViolation):
+        _grant(cur, _TENANT_A, "faults", (None, "EXCLUSIVE", 0))
+    with pytest.raises(psycopg.errors.CheckViolation):
+        _grant(cur, _TENANT_A, "faults", ("n", "M", 0))
+
+
+def _assert_holder_keeps_its_own_upgrades(cur) -> None:
+    _seed_artifact(cur, _TENANT_A, "own")
+    assert _grant(cur, _TENANT_A, "own", ("h", "EXCLUSIVE", 0)) == "win"
+    assert _grant(cur, _TENANT_A, "own", ("h", "MODIFIED", 0)) == "win"
+    assert _commit(cur, _TENANT_A, "own", "h") == ("win", 2)
+
+
+def _assert_index_is_what_refuses(dsn: str) -> None:
+    """With the index dropped inside one transaction, a second holder writes
+    straight in and the grant-leg-free commit wins. The rollback restores it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(dsn, autocommit=False) as conn:
+        try:
+            with conn.cursor() as cur:
+                _seed_artifact(cur, _TENANT_B, "control")
+                _seed_state(cur, _TENANT_B, "control", ("h", "EXCLUSIVE", 0))
+                cur.execute(f"DROP INDEX {_IT_SCHEMA}.{_ONE_WRITER_INDEX}")
+                _seed_state(cur, _TENANT_B, "control", ("i", "EXCLUSIVE", 0))
+                assert _mutant_commit(cur, (_TENANT_B, "control"), "w") == ("win", 2)
+        finally:
+            conn.rollback()
+        with conn.cursor() as cur:
+            cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s", (_IT_SCHEMA,))
+            assert (_ONE_WRITER_INDEX,) in cur.fetchall()

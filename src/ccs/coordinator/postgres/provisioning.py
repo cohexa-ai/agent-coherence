@@ -47,6 +47,22 @@ prefix. The schema may not be ``public``. The role may not be ``public``,
 which names a special role after ``TO``. The role is then double-quoted; the
 schema is left bare, so each function's pinned setting reads exactly
 ``search_path=<schema>, pg_temp``. Mixed-case role names are refused.
+
+One writer. A partial unique index admits at most one MODIFIED or EXCLUSIVE
+holder per tenant and artifact, and a CHECK admits only the four state names.
+Both functions turn a violation of that index into ``other_holder`` and leave
+the artifact and the grants as they were; any other error is raised. The
+grant transition returns ``win`` or ``other_holder`` and never demotes a
+holder, so a caller must read its result.
+
+Cost. ``commit_cas`` makes its two winning writes in an exception block, which
+Postgres runs as a subtransaction, so a winning call uses a second
+transaction ID; a denied call never enters the block. A grant transition to
+MODIFIED or EXCLUSIVE enters the same kind of block and is expected to use
+two; one to SHARED or INVALID skips it. On Postgres 17 the block added about
+50 to 70 microseconds of server time to a win, within the noise of a client
+round trip. The effect of the extra transaction IDs under load is
+unmeasured.
 """
 
 from __future__ import annotations
@@ -140,6 +156,9 @@ _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 # whether another agent holds the artifact for writing.
 _HOLDER_STATES_SQL = "('MODIFIED', 'EXCLUSIVE')"
 
+# The four stable state names, as the sqlite registry stores them.
+_STATES_SQL = "('MODIFIED', 'EXCLUSIVE', 'SHARED', 'INVALID')"
+
 _SCHEMA_DDL = """\
 CREATE SCHEMA {sch};
 
@@ -158,14 +177,23 @@ CREATE TABLE {sch}.artifacts (
     PRIMARY KEY (tenant_id, artifact_id)
 );
 
+-- state holds one of the four stable state names, so a short code such as
+-- 'M' fails loudly instead of slipping past the index below.
 CREATE TABLE {sch}.agent_states (
     tenant_id       text NOT NULL,
     artifact_id     text NOT NULL,
     agent           text NOT NULL,
     state           text NOT NULL,
     read_generation bigint,
-    PRIMARY KEY (tenant_id, artifact_id, agent)
+    PRIMARY KEY (tenant_id, artifact_id, agent),
+    CHECK (state IN {states})
 );
+
+-- At most one MODIFIED or EXCLUSIVE holder per tenant and artifact. Both
+-- functions turn a violation into other_holder; any other write that would
+-- add a second holder fails.
+CREATE UNIQUE INDEX {one_writer_index} ON {sch}.agent_states (tenant_id, artifact_id)
+    WHERE state IN {holder_states};
 
 -- The forced-write target: every arbitration call and every grant transition
 -- updates this artifact's anchor row first, so they all serialize on one row
@@ -191,6 +219,17 @@ _GRANT_LEG_SQL = f"""\
         outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;
     END IF;"""
 
+# The one-writer trap, ending a block that writes agent_states. A violation of
+# the one-writer index rolls the block back and becomes the deny; any other
+# error, another unique violation included, is a fault and stays loud.
+_ONE_WRITER_TRAP_SQL = f"""\
+EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+    IF v_constraint IS DISTINCT FROM '{_ONE_WRITER_INDEX}' THEN
+        RAISE;
+    END IF;
+    {{deny}}"""
+
 _ARBITRATION_FN_DDL = """\
 CREATE FUNCTION {sch}.{fn_name}(
     p_tenant_id text,
@@ -212,6 +251,7 @@ DECLARE
     v_version bigint;
     v_owner_generation bigint;
     v_read_generation bigint;
+    v_constraint text;
 BEGIN
     -- Lock chain first: a forced write on this artifact's anchor row
     -- serializes this call against every concurrent grant transition,
@@ -255,16 +295,21 @@ BEGIN
     END IF;
 
     -- Win: the content hash, the commit token and the committer's grant land
-    -- in the same transaction as the decision.
-    UPDATE artifacts
-        SET version = version + 1,
-            content_hash = p_content_hash,
-            commit_token = p_commit_token
-        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
-    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
-        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
+    -- in the same transaction as the decision. Both writes sit in one block,
+    -- so a holder that only the index sees (one written around the anchor
+    -- chain) denies the commit without moving the version.
+    BEGIN
+        UPDATE artifacts
+            SET version = version + 1,
+                content_hash = p_content_hash,
+                commit_token = p_commit_token
+            WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', v_owner_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    {trap}
+    END;
     outcome := '{win}'; current_version := v_version + 1;
 END;
 $ccs$;"""
@@ -279,7 +324,9 @@ _FUNCTIONS_DDL = """\
 -- The only sanctioned way to change a grant: the anchor forced write and the
 -- agent_states upsert in one transaction, in the same lock order as the
 -- arbitration function (anchor first). A grant written outside this chain is
--- invisible to an arbitration call running at the same time.
+-- invisible to an arbitration call running at the same time. Returns win, or
+-- other_holder when another agent holds the artifact for writing; it never
+-- demotes that holder.
 CREATE FUNCTION {sch}.{transition_fn}(
     p_tenant_id text,
     p_artifact_id text,
@@ -287,22 +334,37 @@ CREATE FUNCTION {sch}.{transition_fn}(
     p_state text,
     p_read_generation bigint
 )
-RETURNS void
+RETURNS text
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
+DECLARE
+    v_constraint text;
 BEGIN
     UPDATE anchor SET forced_writes = forced_writes + 1
         WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id;
     END IF;
-    INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
-        ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
-            SET state = excluded.state, read_generation = excluded.read_generation;
+    -- Only a MODIFIED or EXCLUSIVE state can violate the one-writer index, so
+    -- only those pay for the block, which Postgres runs as a subtransaction.
+    IF p_state IN {holder_states} THEN
+        BEGIN
+            INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+                VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+                ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                    SET state = excluded.state, read_generation = excluded.read_generation;
+        {transition_trap}
+        END;
+    ELSE
+        INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, p_state, p_read_generation)
+            ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
+                SET state = excluded.state, read_generation = excluded.read_generation;
+    END IF;
+    RETURN '{win}';
 END;
 $ccs$;
 
@@ -329,11 +391,20 @@ _HEADER = """\
 -- tables or functions it creates."""
 
 
+def _one_writer_trap(deny: str, indent: int) -> str:
+    """The trap for a placeholder ``indent`` spaces in, ending in ``deny``."""
+    first, *rest = _ONE_WRITER_TRAP_SQL.format(deny=deny).splitlines()
+    return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
 def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
     """One template for the real arbitration function and any variant of it
     that a test builds by replacing the grant leg."""
     _validate_identifier(fn_name)
-    return _ARBITRATION_FN_DDL.format(sch=sch, fn_name=fn_name, grant_leg=grant_leg, **_OUTCOME_FIELDS)
+    deny = f"outcome := '{OUTCOME_OTHER_HOLDER}'; current_version := v_version; RETURN;"
+    return _ARBITRATION_FN_DDL.format(
+        sch=sch, fn_name=fn_name, grant_leg=grant_leg, trap=_one_writer_trap(deny, 4), **_OUTCOME_FIELDS
+    )
 
 
 def render_provisioning_sql(schema: str, role: str) -> str:
@@ -348,7 +419,13 @@ def render_provisioning_sql(schema: str, role: str) -> str:
         sch=sch,
         arbitration_fn=_arbitration_fn_ddl(sch, ARBITRATION_FUNCTION, _GRANT_LEG_SQL),
         transition_fn=GRANT_TRANSITION_FUNCTION,
+        transition_trap=_one_writer_trap(f"RETURN '{OUTCOME_OTHER_HOLDER}';", 8),
+        holder_states=_HOLDER_STATES_SQL,
+        win=OUTCOME_WIN,
         **signatures,
     )
+    tables = _SCHEMA_DDL.format(
+        sch=sch, states=_STATES_SQL, one_writer_index=_ONE_WRITER_INDEX, holder_states=_HOLDER_STATES_SQL
+    )
     grants = _GRANTS_DDL.format(sch=sch, role=_render_role(role), **signatures)
-    return f"{_HEADER}\n\n{_SCHEMA_DDL.format(sch=sch)}\n{functions}\n\n{grants}"
+    return f"{_HEADER}\n\n{tables}\n{functions}\n\n{grants}"
