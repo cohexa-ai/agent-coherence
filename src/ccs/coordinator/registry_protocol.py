@@ -99,9 +99,9 @@ from ccs.core.types import (
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
-    _utf8_or_none,
     check_evidence_digest,
     check_settled_as,
+    utf8_bytes_or_none,
 )
 
 from .fold_merge import NameKind
@@ -977,7 +977,7 @@ def check_effect_basis_members(basis_members: object) -> tuple[EffectBasisMember
     # bound by SQLite and would read as stale in memory, and a NUL is refused
     # as check_effect_key refuses one. Both are checked here, before any row
     # is read, so both registries answer alike.
-    encoded_paths = [_utf8_or_none(path) for path in paths]
+    encoded_paths = [utf8_bytes_or_none(path) for path in paths]
     if any(encoded is None or b"\x00" in encoded for encoded in encoded_paths):
         raise EffectInputInvalid("basis_members", "every basis path must be UTF-8 text with no NUL")
     registrations = [m.registration for m in members if m.registration is not None]

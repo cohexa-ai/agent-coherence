@@ -4136,15 +4136,6 @@ class SqliteArtifactRegistry:
     # ------------------------------------------------------------------
     # Effect-outcome records
     # ------------------------------------------------------------------
-    #
-    # The begin and the settle each check their inputs inside the hold and
-    # before any SQL, then run ONE _durable_txn: the caller acts on the answer,
-    # so it is on disk before it returns. A refusal is answered from the record,
-    # or for a fresh key from the basis rows, read in that transaction, and
-    # never goes through _deny: it is no grant conflict. None of them emits
-    # a state-log entry or takes a sequence
-    # number: an effect record is not coherence state, and replay never sees
-    # it.
 
     def effect_begin(
         self,
@@ -4183,8 +4174,6 @@ class SqliteArtifactRegistry:
             )
             with self._durable_txn():
                 stored = self._read_effect_record(key)
-                # A recorded key answers by its record, so the basis is read
-                # only when there is none.
                 stale = () if stored is not None else self._stale_effect_basis(basis)
                 refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
                 # Library #623 will append this begin's decision-record entry
@@ -4194,9 +4183,6 @@ class SqliteArtifactRegistry:
                 # ROLLBACK, although today it has written nothing: the entry
                 # is meant to commit with it.
                 if refused is None:
-                    # The exactly-one backstop: the read above found no
-                    # record, so a conflict here raises and rolls the
-                    # transaction back rather than admit twice.
                     inserted = self._conn.execute(
                         _EFFECT_BEGIN_SQL,
                         (
@@ -4272,8 +4258,6 @@ class SqliteArtifactRegistry:
                         ),
                     ).rowcount
                     if written != 1:
-                        # Rolled back: a settle that changed no row must not
-                        # answer as one that landed.
                         raise RuntimeError("the effect record was not unknown at its settle")
         return answer
 

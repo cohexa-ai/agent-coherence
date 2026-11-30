@@ -791,7 +791,7 @@ EFFECT_SETTLED_STATES: frozenset[str] = frozenset({EFFECT_STATE_CONFIRMED, EFFEC
 EFFECT_KEY_MAX_BYTES = 255
 
 
-def _utf8_or_none(text: str) -> bytes | None:
+def utf8_bytes_or_none(text: str) -> bytes | None:
     # Callers raise their typed error after this returns, outside the handler: a
     # UnicodeEncodeError holds the whole input, and an error raised inside the
     # handler keeps it on __context__, even with ``from None``.
@@ -807,7 +807,7 @@ def check_effect_key(key: object) -> str:
     bound = f"an effect key must be a string of 1 to {EFFECT_KEY_MAX_BYTES} UTF-8 bytes with no NUL"
     if not isinstance(key, str):
         raise EffectInputInvalid("key", bound)
-    encoded = _utf8_or_none(key)
+    encoded = utf8_bytes_or_none(key)
     if encoded is None or not 0 < len(encoded) <= EFFECT_KEY_MAX_BYTES or b"\x00" in encoded:
         raise EffectInputInvalid("key", bound)
     return key

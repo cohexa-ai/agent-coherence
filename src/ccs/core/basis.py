@@ -115,7 +115,6 @@ def _check_version(value: object) -> int:
 
 
 def _check_generation(value: object) -> int | None:
-    # None says no generation was read and stays None: 0 is a real generation.
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):

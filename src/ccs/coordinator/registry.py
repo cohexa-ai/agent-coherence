@@ -1549,12 +1549,6 @@ class ArtifactRegistry:
     # ------------------------------------------------------------------
     # Effect-outcome records
     # ------------------------------------------------------------------
-    #
-    # Each verb is ONE ``_lock`` hold: the inputs are checked, the stored
-    # record is read, the shared rule in registry_protocol decides, and only
-    # then is a record written. None of them emits a state-log entry or takes
-    # a sequence number: an effect record is not coherence state, and replay
-    # never sees it.
 
     def effect_begin(
         self,
@@ -1580,8 +1574,6 @@ class ArtifactRegistry:
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
             stored = self._effect_records.get(key)
-            # A recorded key answers by its record, so the basis is read only
-            # when there is none.
             stale = () if stored is not None else self._stale_effect_basis(basis)
             refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
             # Library #623 will append this begin's decision-record entry
