@@ -207,10 +207,11 @@ READ_ANCHOR_SQL = f"SELECT forced_writes FROM {SPIKE_SCHEMA}.anchor WHERE artifa
 DROP_ONE_WRITER_INDEX_SQL = f"DROP INDEX {SPIKE_SCHEMA}.agent_states_one_me_holder"
 
 # Per-attempt reset for the cross-process cases: rows only, schema untouched.
-# Transfer records reference artifacts, so they go in the same statement.
+# Transfer records and pending notices reference artifacts, so they go in the
+# same statement.
 RESET_ROWS_SQL = (
     f"TRUNCATE {SPIKE_SCHEMA}.artifacts, {SPIKE_SCHEMA}.agent_states, {SPIKE_SCHEMA}.anchor, "
-    f"{SPIKE_SCHEMA}.transfer_records"
+    f"{SPIKE_SCHEMA}.transfer_records, {SPIKE_SCHEMA}.pending_notices"
 )
 
 # Timeout-forcing scaffold: a raw row lock on one agent_states row that stays

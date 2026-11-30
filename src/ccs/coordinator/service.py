@@ -706,13 +706,18 @@ class CoordinatorService:
         # for one the durable store answered UNBOUND — the negative tier, which
         # is what lets a client that never claims (an older one, KTD15) be
         # admitted by the require-class routes without a registry read on every
-        # request. Both are safe to keep because a binding is never rebound and
-        # this service is the only writer of bindings in a coordinator process
-        # (it binds only in :meth:`claim_caller_principal`): a bound entry never
-        # goes stale, and an UNBOUND one goes stale only when this service binds
-        # the identity — which replaces it (see :meth:`_record_bind_attempt`).
-        # A second writer of bindings into the same store would not be seen
-        # here; a second read-write open of a SQLite store is refused (#453).
+        # request. A bound entry is safe to keep everywhere, because a binding
+        # is never rebound. An UNBOUND one is safe only where this service is
+        # the only writer of bindings in the store (it binds only in
+        # :meth:`claim_caller_principal`): it goes stale only when this service
+        # binds the identity — which replaces it (see
+        # :meth:`_record_bind_attempt`); a second read-write open of a SQLite
+        # store is refused (#453). A registry whose store other coordinators
+        # bind into declares it (``is_principal_store_shared``), read once
+        # here: there an UNBOUND answer is never cached, since a peer's bind
+        # would not be seen, so the cache is positive-only and a lookup of an
+        # unbound identity reads the store each time.
+        self._is_principal_store_shared = bool(getattr(registry, "is_principal_store_shared", False))
         # ``_caller_principal_binds`` counts finished bind
         # attempts, so a lookup whose durable read raced one never caches the
         # UNBOUND answer it read before that bind. Deliberately separate from
@@ -1715,21 +1720,25 @@ class CoordinatorService:
         The fact the require-class routes branch on when a request presents NO
         principal (caller-principal plan, U6 / R16): an identity nobody has
         claimed belongs to a caller that predates the principal and is admitted
-        as before, while a bound one is refused as absent. A False answer from
-        the store is cached (the negative tier), and this service's own claim of
-        the identity replaces it, so an identity bound after a False answer
-        reads True at once. ``cached_only`` raises
-        :class:`CallerPrincipalUncached` where the store would be read. The
-        principal itself never leaves the service through here."""
+        as before, while a bound one is refused as absent. On a store only this
+        service binds into, a False answer from the store is cached (the
+        negative tier), and this service's own claim of the identity replaces
+        it, so an identity bound after a False answer reads True at once; on a
+        store other coordinators bind into, a False answer is read from the
+        store each time, so a peer's claim reads True at once too.
+        ``cached_only`` raises :class:`CallerPrincipalUncached` where the store
+        would be read. The principal itself never leaves the service through
+        here."""
         return self._bound_caller_principal(identity, cached_only=cached_only) is not None
 
     def _bound_caller_principal(
         self, identity: UUID, *, cached_only: bool = False
     ) -> str | None:
         """The principal bound to ``identity``, or ``None`` when it is unbound:
-        the cache, else the durable store, whose answer is cached either way —
-        a bound one because bindings are never rebound, an UNBOUND one until
-        this service binds the identity (:meth:`_record_bind_attempt`)."""
+        the cache, else the durable store. A bound answer is cached because
+        bindings are never rebound; an UNBOUND one only on a store this
+        service alone binds into, until it binds the identity
+        (:meth:`_record_bind_attempt`)."""
         with self._caller_principal_lock:
             if identity in self._caller_principals:
                 return self._caller_principals[identity]
@@ -1742,7 +1751,7 @@ class CoordinatorService:
         with self._caller_principal_lock:
             if durable is not None:
                 self._caller_principals[identity] = durable
-            elif self._caller_principal_binds == binds_before:
+            elif self._caller_principal_binds == binds_before and not self._is_principal_store_shared:
                 # setdefault, not assignment: a lookup that read the store after
                 # a bind may already have cached the bound principal, and this
                 # older UNBOUND answer must not replace it.
@@ -4350,10 +4359,15 @@ class CoordinatorService:
         Returns [] when the artifact is absent (silent no-op for the caller).
 
         The existence check, the holder enumeration and the removal run under
-        one :meth:`registry.abort_guard` hold (U5), so the emitted signals
-        match the holders that actually existed at the instant of removal — a
-        grant established between the enumeration and the remove can neither
-        be missed nor phantom-signalled.
+        one :meth:`registry.abort_guard` hold. On a registry only this process
+        writes, that hold makes the emitted signals match the holders that
+        existed at the instant of removal — a grant established between the
+        enumeration and the remove can neither be missed nor phantom-signalled.
+        On a store coordinators on other hosts share, the hold serializes this
+        process only: a grant made on another host between the enumeration and
+        the removal gets no signal, a holder released there in between is
+        still signalled, and a commit landing in between leaves the signals
+        naming the version read before it.
         """
         with self.registry.abort_guard():
             if not self.registry.has_artifact(artifact_id):

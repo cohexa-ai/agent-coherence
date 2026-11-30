@@ -89,8 +89,9 @@ Alpha — APIs may change before `v1.0`.
   pinned by image digest and runs the `real_substrate` tests in
   `tests/adapters/test_coherent_row.py`,
   `tests/conformance/test_tier_honesty.py`,
-  `tests/coordinator/test_postgres_provisioning.py` and
-  `tests/coordinator/test_postgres_registry.py` with only
+  `tests/coordinator/test_postgres_provisioning.py`,
+  `tests/coordinator/test_postgres_registry.py` and
+  `tests/coordinator/test_registry_parity.py` with only
   `CCS_TEST_PG_DSN` set. These tests skip themselves without their variables,
   so a guard (`tools/real_postgres_guard.py`) reads the run's JUnit report and
   fails the job unless every test it lists as must-pass passed and only two
@@ -107,39 +108,63 @@ Alpha — APIs may change before `v1.0`.
   `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
   returns one SQL script: the tables, the functions that commit, move
   grants, persist, mark transients, pin and release session cuts, store
-  workspace checkpoint manifests and hand grants on with transfer records, a
-  record of every commit token with the version it wrote (so a caller whose
-  commit went unanswered can learn whether it landed after later commits),
-  an index that admits one writer per artifact, and the grants that let
-  `role` call the functions and read the artifact, grant, commit-token,
-  checkpoint and transfer-record tables. A session is stored under the
-  SHA-256 of its token and listed only by the SHA-256 of that, so no token
-  reaches the store and the role cannot read a session it cannot already
-  name. A capture and a release of one session take the same lock, so a
-  release never leaves pins behind the owner row it removed. Nothing in the
-  library applies the script, it is not a supported backend, and its schema
-  may change without a migration. The module docstring states how to apply it
-  and who may call the functions; the Real Postgres job runs its tests.
+  workspace checkpoint manifests, hand grants on with transfer records,
+  register and remove artifacts, bind caller principals, record heartbeats
+  and reclamations, forget agents, queue preemption notices, record foreign
+  writes and count refused commits, a record of every commit token with the
+  version it wrote (so a caller whose commit went unanswered can learn
+  whether it landed after later commits), an index that admits one writer
+  per artifact, and the grants that let `role` call the functions and read
+  the artifact, grant, commit-token, checkpoint, transfer-record, heartbeat,
+  notice, foreign-write and conflict-count tables. The caller-principal
+  table and the records of removed names and ids stay unreadable to `role`.
+  A session is stored under the SHA-256 of its token and listed only by the
+  SHA-256 of that, so no token reaches the store and the role cannot read a
+  session it cannot already name. A capture and a release of one session
+  take the same lock, so a release never leaves pins behind the owner row it
+  removed. Nothing in the library applies the script, it is not a supported
+  backend, and its schema may change without a migration. The module
+  docstring states how to apply it and who may call the functions; the Real
+  Postgres job runs its tests.
 - **An internal Postgres registry binding that nothing selects yet.**
-  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` hosts the
-  coordinator registry's atomic members on a store that script provisioned:
-  the compare-and-set commit and its batch and basis forms, grant
-  transitions, the fenced persist, transient marks and session capture, each
-  one call to the script's functions, plus the reads they depend on. It also
-  hosts session release and the session sweep's count and listing, the
-  workspace checkpoint members, and the transfer records: a transfer is
-  decided by the same function the shipped registries use and applied in
-  one call that takes each path's anchor and writes only if the paths are
-  unchanged since the decision. A new parity suite runs the shipped
-  registry tests for these members against both SQLite and the binding. It
-  declares itself incomplete, every other registry member raises
-  `NotImplementedError`, nothing in the library constructs it, and it is not
-  a supported backend; it needs the `coherent-row` extra. Two errors are new
-  in `ccs.core.exceptions`: `CasRetryable` (nothing landed, such as after a
-  deadlock or a lock timeout; retry) and `CasIndeterminate`, a
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` hosts every
+  member of the coordinator registry on a store that script provisioned,
+  and declares itself complete: the compare-and-set commit and its batch
+  and basis forms, grant transitions, the fenced persist, transient marks,
+  sessions and the session sweep's count and listing, the workspace
+  checkpoint members, the transfer records, artifact registration and
+  removal, caller principals, heartbeats, reclamation records, forgetting an
+  agent, preemption notices, foreign-write detection, conflict counts, the
+  extended reads and the status snapshot. Each change is one call to the
+  script's functions. A transfer is decided by the same function the shipped
+  registries use and applied in one call that takes each path's anchor and
+  writes only if the paths are unchanged since the decision. When several
+  coordinators share the store, it serializes what one coordinator's lock
+  serialized for registration, removal, principal claims and notices: one
+  name gets one id, a removal waits out every writer already holding the
+  artifact, the first principal claimed for an identity is honoured by every
+  coordinator, and a notice is delivered at most once. The module docstring
+  names the one Postgres primary every coordinator then depends on, the clock
+  each stored time comes from, and what remains across coordinators. The
+  store keeps content hashes, not bodies, so the binding refuses
+  `retain_versions=True` and its two version reads. A parity suite runs the
+  shipped registry tests for these members, and its own tests where none
+  ship, against both SQLite and the binding. Nothing in the library
+  constructs it, and it is not a supported backend; it needs the
+  `coherent-row` extra. Three errors are new in
+  `ccs.core.exceptions`: `CasRetryable` (nothing landed, such as after a
+  deadlock or a lock timeout; retry), `CasIndeterminate`, a
   `CommitUnconfirmed` raised when the connection is lost during a write, so
-  the outcome is unknown and the caller re-reads first. The Real Postgres job
-  runs the binding's tests.
+  the outcome is unknown and the caller re-reads first, and
+  `RetentionNotDeclared`, a `CoherenceError` raised by a registry that keeps
+  no bodies when it is asked to keep or read a version's body. One service
+  change comes with it: on a registry that declares that other coordinators
+  bind caller principals in its store (`is_principal_store_shared`),
+  `CoordinatorService` caches only bound principal answers and reads the
+  store again for an identity it last found unbound, so a principal bound
+  through another coordinator is honoured at once. The shipped registries
+  declare nothing, so their caching is unchanged. The Real Postgres job runs
+  the binding's tests.
 
 ### Changed
 
