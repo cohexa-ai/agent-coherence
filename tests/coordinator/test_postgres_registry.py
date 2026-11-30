@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from types import ModuleType
 from uuid import UUID, uuid4
@@ -4067,3 +4068,131 @@ def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) 
 
     assert fired == []
     assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+
+
+# --- extended reads, the status snapshot and close ------------------------------------
+
+
+def _status_rows(reg: PostgresArtifactRegistry, name: str) -> dict[str, UUID]:
+    """Through ``reg``: an artifact a writer holds for writing, granted at
+    tick 5; a second one carrying a transfer record and a reader's row with a
+    reclaim slot; heartbeats for the writer and for an agent with no row."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    held, handed = uuid4(), uuid4()
+    writer, reader, handing, idle = uuid4(), uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(held, f"{name}/held.md"), "")
+    reg.register_artifact(_named(handed, f"{name}/handed.md"), "")
+    reg.set_agent_state(held, writer, MESIState.EXCLUSIVE, trigger="write", tick=5)
+    reg.set_agent_state(handed, reader, MESIState.SHARED, trigger="fetch", tick=6)
+    reg.record_last_reclamation(reader, handed, "reclaim_heartbeat", 7)
+    reg.set_agent_state(handed, handing, MESIState.SHARED, trigger="fetch", tick=1)
+    handoff = TransferRequest(giver=uuid4(), successor=uuid4(), holders={handed: handing}, successor_known=True)
+    reg.transfer_grants(handoff, tick=2, now_unix=1000.0)
+    reg.record_heartbeat(writer, 11)
+    reg.record_heartbeat(idle, 13)
+    return {"held": held, "handed": handed, "writer": writer, "reader": reader, "handing": handing, "idle": idle}
+
+
+@pytest.mark.real_substrate
+def test_a_status_snapshot_is_one_statement_whatever_its_flags_and_scope(store, monkeypatch) -> None:
+    """Every flag combination, unscoped, scoped to named agents and scoped to
+    none, sends exactly one statement, where the shipped registries read
+    their parts under one lock hold."""
+    reg = store.registry()
+    rows = _status_rows(reg, "counted")
+    sent: list[object] = []
+    send = reg._run  # noqa: SLF001 - the probe counts the statements the member sends
+    monkeypatch.setattr(reg, "_run", lambda call: sent.append(call) or send(call))
+
+    for transfers, reclamations, grant_detail in product((False, True), repeat=3):
+        for scope in (None, [rows["writer"]], ()):
+            sent.clear()
+            answer = reg.status_snapshot(
+                agent_ids=scope,
+                include_transfers=transfers,
+                include_reclamations=reclamations,
+                include_grant_detail=grant_detail,
+            )
+            assert len(sent) == 1, (transfers, reclamations, grant_detail, scope)
+            assert rows["held"] in answer[0]
+
+
+@pytest.mark.real_substrate
+def test_a_status_snapshot_reads_only_its_own_tenant(store) -> None:
+    """Unscoped with every flag set, a handle for another tenant, holding an
+    artifact under the id of one of this tenant's, reads its own rows and
+    none of this tenant's artifacts, agents, transfer records, reclaim slots,
+    grant ticks or heartbeat ticks. Every part of the statement names the
+    tenant itself: the heartbeat part lists agents that have no state row, so
+    it cannot take its tenant from a join on the agent rows."""
+    every_part = {"include_transfers": True, "include_reclamations": True, "include_grant_detail": True}
+    mine = _status_rows(store.registry(), "mine")
+    _, _, own_transfers, own_reclaims, (own_granted, own_heartbeats) = store.registry().status_snapshot(**every_part)
+    assert own_transfers and own_reclaims and own_granted and set(own_heartbeats) == {mine["writer"], mine["idle"]}
+    theirs, shared, their_agent = store.registry(_OTHER_TENANT), mine.pop("held"), uuid4()
+    theirs.register_artifact(_named(shared, "theirs/held.md"), "")
+    theirs.record_heartbeat(their_agent, 3)
+
+    answer = theirs.status_snapshot(**every_part)
+
+    artifacts, states, transfers, reclaims, (granted, heartbeats) = answer
+    assert set(artifacts) == {shared} and artifacts[shared]["name"] == "theirs/held.md"
+    assert states == {shared: {}}
+    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: 3})
+    text = repr(answer)
+    for leaked in mine.values():
+        assert str(leaked) not in text and leaked.hex not in text
+
+
+@pytest.mark.real_substrate
+def test_a_call_after_close_reconnects_and_answers(store) -> None:
+    """Declared divergence: the SQLite registry's close is terminal, while
+    this registry's drops its connection, and the next call opens a new one
+    and answers."""
+    reg, artifact = store.registry(), uuid4()
+    reg.register_artifact(_named(artifact, "closed.md"), "")
+    dropped, before = reg._conn, _backend_pid(reg)  # noqa: SLF001 - the connection close drops
+
+    reg.close()
+
+    assert dropped.closed
+    assert reg.get_artifact(artifact).name == "closed.md"
+    assert _backend_pid(reg) != before
+
+
+@pytest.mark.real_substrate
+def test_two_coordinators_resolving_one_path_get_one_id(store, monkeypatch) -> None:
+    """Two coordinator services, each over its own binding on one tenant,
+    resolve one never-seen path through the service's resolve path and get
+    one id, and each then reads the path as registered. The second service
+    starts first, and a scan of the names in its own process would be held
+    until the first has resolved, so a scan would register the path a second
+    time; the store's resolve takes no such scan."""
+    from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+
+    first_reg, second_reg = store.registry(), store.registry()
+    first, second = CoordinatorService(first_reg), CoordinatorService(second_reg)
+    scanned, resolved = threading.Event(), threading.Event()
+    listed = second_reg.artifact_ids
+
+    def held_scan() -> list[UUID]:
+        ids = listed()
+        scanned.set()
+        resolved.wait(10)
+        return ids
+
+    monkeypatch.setattr(second_reg, "artifact_ids", held_scan)
+    results: list[object] = []
+    thread = _in_thread(results, lambda: second._resolve_workspace_member_artifact("notes/plan.md", "fp-1"))  # noqa: SLF001
+    deadline = time.monotonic() + 10
+    while not scanned.wait(0.01) and thread.is_alive() and time.monotonic() < deadline:
+        pass
+    one = first._resolve_workspace_member_artifact("notes/plan.md", "fp-1")  # noqa: SLF001
+    resolved.set()
+    thread.join(10)
+
+    assert not scanned.is_set()
+    assert isinstance(one, UUID) and results == [one]
+    assert first.workspace_member_registered("notes/plan.md", "fp-1")
+    assert second.workspace_member_registered("notes/plan.md", "fp-1")

@@ -267,6 +267,7 @@ EXEMPT_MEMBERS = frozenset({
 POSTGRES_STORELESS_MEMBERS = frozenset({
     "get_content_at_version",  # hash-only store: refused before any statement
     "get_version_record",      # hash-only store: refused before any statement
+    "fold_bucket_peers",       # names kept exact, no fold index: always no peers
 })
 
 # The full public surface, frozen (KTD4): discovery below compares against

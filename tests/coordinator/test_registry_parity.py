@@ -5,7 +5,8 @@
 artifact registration, caller principals, forgetting an agent, foreign-write
 detection, conflict counts and the basis commit, run unchanged against the
 SQLite registry and the Postgres binding, with this module's own tests of
-heartbeats, reclamation records, holders and preemption notices.
+heartbeats, reclamation records, holders, preemption notices, the extended
+reads and the status snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -65,17 +66,7 @@ Left out, with the reason each cannot run on the binding as written:
   ``registry`` fixture for notices, so this module's own notice tests cover
   the five notice members on both backends.
 
-From ``test_caller_principal.py``, waiting for members the binding does not
-host yet:
-
-- ``test_a_write_with_a_valid_principal_records_the_composite_writer``,
-  ``test_a_different_principal_records_a_different_writer``,
-  ``test_attribution_admits_no_principal_only_while_the_identity_is_unbound``,
-  ``test_two_subagents_of_one_session_keep_distinct_writers`` and
-  ``test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid``: they
-  read the recorded writer through ``last_writer_for``.
-
-Left out of the same module for good:
+Left out of ``test_caller_principal.py``:
 
 - ``test_a_miss_is_cached_and_this_services_own_claim_replaces_it``,
   ``test_cached_only_never_reads_the_store``,
@@ -154,14 +145,16 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from itertools import product
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.coordinator.registry_protocol import TransferRequest
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact
 from tests.backend_conformance import kit
@@ -224,6 +217,11 @@ _COLLECTED = {
         "test_bind_returns_the_bound_pair_and_never_rebinds",
         "test_bind_keys_by_identity",
         "test_a_session_sweep_past_the_age_ceiling_leaves_the_principal_row",
+        "test_a_write_with_a_valid_principal_records_the_composite_writer",
+        "test_a_different_principal_records_a_different_writer",
+        "test_attribution_admits_no_principal_only_while_the_identity_is_unbound",
+        "test_two_subagents_of_one_session_keep_distinct_writers",
+        "test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid",
     ),
     "tests.coordinator.test_workspace_checkpoints": (
         "test_create_and_read_roundtrip",
@@ -575,3 +573,207 @@ def test_notices_at_one_time_order_by_artifact_id_descending(registry: Any) -> N
     assert registry.pop_pending_notices(victim, consume_limit=1) == [(high, by_high, 50.0), (low, by_low, 50.0)]
     assert registry.peek_preemption_notice(victim, low) == (by_low, 50.0)
     assert registry.peek_preemption_notice(victim, high) is None
+
+
+# --- extended reads ----------------------------------------------------------------
+
+
+def test_artifacts_held_by_agent_filters_by_state(registry: Any) -> None:
+    """The artifacts the agent holds in any of the states named, from any
+    iterable of them; none for no states, and none for an agent with no rows.
+
+    Prevents a session's stop releasing files it only read, or a peer's."""
+    written, read, dropped, peers = (_registered(registry, f"{name}.md") for name in ("written", "read", "dropped", "peers"))
+    agent, peer = uuid4(), uuid4()
+    registry.set_agent_state(written, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    registry.set_agent_state(read, agent, MESIState.SHARED, trigger="fetch", tick=2)
+    registry.set_agent_state(dropped, agent, MESIState.INVALID, tick=3)
+    registry.set_agent_state(peers, peer, MESIState.EXCLUSIVE, trigger="write", tick=4)
+
+    assert registry.artifacts_held_by_agent(agent, [MESIState.MODIFIED, MESIState.EXCLUSIVE]) == [written]
+    readable = registry.artifacts_held_by_agent(agent, iter([MESIState.SHARED, MESIState.EXCLUSIVE]))
+    assert len(readable) == 2 and set(readable) == {written, read}
+    assert registry.artifacts_held_by_agent(agent, []) == []
+    assert registry.artifacts_held_by_agent(uuid4(), [MESIState.EXCLUSIVE]) == []
+
+
+def test_a_prefix_lists_the_names_under_it_and_the_name_itself(registry: Any) -> None:
+    """``""``, ``"."`` and ``"./"`` list every name. Any other prefix lists
+    the names under it as a directory, a trailing slash ignored and ``%`` and
+    ``_`` taken literally, an ASCII letter matching in either case as SQL
+    ``LIKE`` matches it on SQLite, plus the name equal to the prefix, matched
+    exactly.
+
+    Prevents a search root such as ``100%`` or ``a_b`` reporting tracked files
+    it never scans, and a sibling such as ``docsx/`` passing for ``docs/``."""
+    names = [
+        "docs",
+        "docs/a.md",
+        "docs/sub/b.md",
+        "Docs/c.md",
+        "docsx/d.md",
+        "100%/e.md",
+        "100x/f.md",
+        "a_b/g.md",
+        "axb/h.md",
+        "readme.md",
+    ]
+    for name in names:
+        _registered(registry, name)
+
+    for whole in ("", ".", "./"):
+        assert sorted(registry.artifact_names_under_prefix(whole)) == sorted(names)
+    for directory in ("docs", "docs/"):
+        listed = sorted(registry.artifact_names_under_prefix(directory))
+        assert listed == ["Docs/c.md", "docs", "docs/a.md", "docs/sub/b.md"]
+    assert registry.artifact_names_under_prefix("100%") == ["100%/e.md"]
+    assert registry.artifact_names_under_prefix("a_b") == ["a_b/g.md"]
+    assert registry.artifact_names_under_prefix("readme.md") == ["readme.md"]
+    assert registry.artifact_names_under_prefix("README.md") == []
+
+
+def test_updated_at_is_a_float_and_none_for_an_unknown_artifact(registry: Any) -> None:
+    """Prevents a caller that compares the stamp with its own float clock
+    getting a timestamp object, or a time for an artifact the store does not
+    hold."""
+    artifact_id = _registered(registry, "stamped.md")
+
+    assert isinstance(registry.get_artifact_updated_at(artifact_id), float)
+    assert registry.get_artifact_updated_at(uuid4()) is None
+
+
+def test_last_writer_for_names_the_last_committer(registry: Any) -> None:
+    """Nobody before a commit lands, then whoever committed last; nobody for
+    an artifact the store does not hold.
+
+    Prevents a stale-read warning naming the wrong session as the writer."""
+    artifact_id, first, second = _registered(registry, "written.md"), uuid4(), uuid4()
+    assert registry.last_writer_for(artifact_id) is None
+
+    registry.commit_cas(artifact_id, first, expected_version=1, content_hash="h1")
+    assert registry.last_writer_for(artifact_id) == first
+
+    registry.commit_cas(artifact_id, second, expected_version=2, content_hash="h2")
+    assert registry.last_writer_for(artifact_id) == second
+    assert registry.last_writer_for(uuid4()) is None
+
+
+# --- the status snapshot -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _StatusScene:
+    """The rows the status-snapshot tests seed: a writer holds ``held`` for
+    writing, granted at tick 5, with its heartbeat at 11; a reader holds
+    ``read`` with a reclaim slot; ``handed`` carries a transfer record;
+    ``committed`` has a writer on record; an idle agent has a heartbeat at 13
+    and no row."""
+
+    held: UUID
+    read: UUID
+    handed: UUID
+    committed: UUID
+    writer: UUID
+    reader: UUID
+    idle: UUID
+
+
+def _seed_status_scene(registry: Any) -> _StatusScene:
+    held, read, handed, committed = (
+        _registered(registry, f"status/{name}.md") for name in ("held", "read", "handed", "committed")
+    )
+    writer, reader, idle, handing = uuid4(), uuid4(), uuid4(), uuid4()
+    registry.set_agent_state(held, writer, MESIState.EXCLUSIVE, trigger="write", tick=5)
+    registry.set_agent_state(read, reader, MESIState.SHARED, trigger="fetch", tick=6)
+    registry.record_last_reclamation(reader, read, "reclaim_heartbeat", 7)
+    registry.set_agent_state(handed, handing, MESIState.SHARED, trigger="fetch", tick=1)
+    handoff = TransferRequest(giver=uuid4(), successor=uuid4(), holders={handed: handing}, successor_known=True)
+    registry.transfer_grants(handoff, tick=2, now_unix=1000.0)
+    registry.commit_cas(committed, uuid4(), expected_version=1, content_hash="h1")
+    registry.record_heartbeat(writer, 11)
+    registry.record_heartbeat(idle, 13)
+    return _StatusScene(held, read, handed, committed, writer, reader, idle)
+
+
+def _artifact_rows(registry: Any, with_generation: bool) -> dict[UUID, dict[str, Any]]:
+    """Each artifact's metadata as the per-row reads give it."""
+    rows: dict[UUID, dict[str, Any]] = {}
+    for artifact_id in registry.artifact_ids():
+        artifact = registry.get_artifact(artifact_id)
+        rows[artifact_id] = {
+            "name": artifact.name,
+            "version": artifact.version,
+            "last_writer_id": registry.last_writer_for(artifact_id),
+            "updated_at": registry.get_artifact_updated_at(artifact_id),
+        }
+        if with_generation:
+            rows[artifact_id]["owner_generation"] = registry.get_owner_generation(artifact_id)
+    return rows
+
+
+def _expected_snapshot(registry: Any, scene: _StatusScene, flags: tuple[bool, bool, bool]) -> tuple[Any, ...]:
+    """What the per-row reads predict for one flag combination: two elements,
+    three with transfers, four with reclamations and five with the grant
+    detail, an element whose own flag is off answering empty."""
+    transfers, reclamations, grant_detail = flags
+    states = {artifact_id: registry.get_state_map(artifact_id) for artifact_id in registry.artifact_ids()}
+    answer: list[Any] = [_artifact_rows(registry, grant_detail), states]
+    if transfers or reclamations or grant_detail:
+        answer.append({scene.handed: registry.get_transfer_record(scene.handed)} if transfers else {})
+    if reclamations or grant_detail:
+        answer.append({scene.read: {scene.reader: ("reclaim_heartbeat", 7)}} if reclamations else {})
+    if grant_detail:
+        answer.append(({scene.held: {scene.writer: 5}}, {scene.writer: 11, scene.idle: 13}))
+    return tuple(answer)
+
+
+def test_each_status_snapshot_flag_combination_answers_its_shape_at_fixed_positions(registry: Any) -> None:
+    """Unscoped, each of the eight flag combinations answers what the per-row
+    reads give: the artifact rows and the state maps, then the transfer
+    records, the reclaim slots and the grant detail, each at its own position
+    whatever the other flags, empty when its own flag is off. The grant
+    detail adds each artifact's owner generation and lists the heartbeat of
+    an agent that has no row.
+
+    Prevents /status reading a transfer record where it expects reclaim
+    slots, or losing the heartbeat of an agent that holds nothing."""
+    scene = _seed_status_scene(registry)
+    assert registry.get_transfer_record(scene.handed) is not None
+
+    for flags in product((False, True), repeat=3):
+        transfers, reclamations, grant_detail = flags
+        answer = registry.status_snapshot(
+            include_transfers=transfers, include_reclamations=reclamations, include_grant_detail=grant_detail
+        )
+        assert answer == _expected_snapshot(registry, scene, flags), flags
+
+
+def _narrowed(by_artifact: Mapping[UUID, Mapping[UUID, Any]], agents: set[UUID]) -> dict[UUID, dict[UUID, Any]]:
+    """Per-artifact maps cut to the named agents, an artifact left with none
+    of them dropped."""
+    cut = {artifact_id: {a: v for a, v in inner.items() if a in agents} for artifact_id, inner in by_artifact.items()}
+    return {artifact_id: inner for artifact_id, inner in cut.items() if inner}
+
+
+def test_a_scoped_status_snapshot_narrows_the_agent_rows_and_nothing_else(registry: Any) -> None:
+    """Scoped to named agents, the state maps, reclaim slots and grant ticks
+    are those agents' alone while every artifact keeps its entry; the artifact
+    rows, transfer records and heartbeats are the unscoped ones. An empty
+    iterable names no agent, never every agent.
+
+    Prevents the session-start builder rendering another session's holders,
+    or an empty scope reading the whole ledger."""
+    scene = _seed_status_scene(registry)
+    flags = {"include_transfers": True, "include_reclamations": True, "include_grant_detail": True}
+    whole = registry.status_snapshot(**flags)
+
+    for scope in ([scene.writer], (scene.reader,), ()):
+        named = set(scope)
+        artifacts, states, transfers, reclaims, (granted, heartbeats) = registry.status_snapshot(agent_ids=scope, **flags)
+        assert (artifacts, transfers, heartbeats) == (whole[0], whole[2], whole[4][1])
+        assert states == {aid: {a: s for a, s in inner.items() if a in named} for aid, inner in whole[1].items()}
+        assert (reclaims, granted) == (_narrowed(whole[3], named), _narrowed(whole[4][0], named))
+
+    assert registry.status_snapshot(agent_ids=[scene.writer])[1][scene.held] == {scene.writer: MESIState.EXCLUSIVE}
+    plain, nobody = registry.status_snapshot(), registry.status_snapshot(agent_ids=iter(()))
+    assert nobody == (plain[0], {artifact_id: {} for artifact_id in plain[0]})

@@ -16,11 +16,11 @@ Incomplete. ``complete`` is ``False``. Every member of the base contract is
 hosted: artifact registration and removal, the session, checkpoint and
 transfer-record members, caller principals, heartbeats, reclamation records,
 forgetting an agent, and the reads they depend on. So is every member of the
-foreign-write detection surface, so the class satisfies that protocol. Of the
-SQLite-extended surface only the members :data:`HOSTED_MEMBERS` lists are
-defined, the preemption notices among them, so the class does not satisfy
-that protocol yet. Nothing in the library selects this registry yet, and it
-is not a supported backend.
+foreign-write detection surface and of the SQLite-extended surface, the
+preemption notices, the extended reads and the status snapshot among them,
+so the class satisfies both of those protocols; :data:`HOSTED_MEMBERS` lists
+them. Nothing in the library selects this registry yet, and it is not a
+supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
@@ -29,8 +29,9 @@ guard and the core reads (``_connection``), the conflict counts and callbacks
 counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
-(``_agents``), preemption notices (``_notices``), and foreign-write
-detection (``_detection``). It keeps the hosted list.
+(``_agents``), preemption notices (``_notices``), foreign-write detection
+(``_detection``), and the extended reads and the status snapshot
+(``_snapshot``). It keeps the hosted list.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -217,6 +218,23 @@ propagates with the count already in the store. Neither is a member of the
 registry protocols. Declared divergence: a refusal whose answer is lost after
 it landed raises ``CasIndeterminate``, so it is counted and fires no callback.
 
+Extended reads and status. An agent's holdings, the names under a prefix,
+an artifact's update time and its last writer are each one tenant-scoped
+read. A prefix matches the names under it as the SQLite registry's ``LIKE``
+matches them, ``%`` and ``_`` literally and ASCII letters in either case, and
+the name equal to it exactly. No fold index is kept, so ``fold_bucket_peers``
+answers no peers without reading the store. ``status_snapshot`` reads every
+part of its answer, each part scoped to the tenant, in one statement, where
+the SQLite registry reads its parts under one lock hold; it is not offered as
+a consistent read of several artifacts across hosts. Its ``updated_at`` and
+``get_artifact_updated_at`` answer the server's clock in seconds since the
+epoch.
+
+Close. ``close`` drops the connection, and a later call opens a new one and
+answers, where the SQLite registry's close is terminal. Residual: a handler
+that outlives a coordinator's shutdown drain reconnects and can still write
+to the store.
+
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
 enumeration names a session this registry captured by its token and any other
@@ -256,6 +274,7 @@ from ccs.coordinator.postgres._principals import _PrincipalMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
 from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
 from ccs.coordinator.postgres._sessions import _session_key as _session_key
+from ccs.coordinator.postgres._snapshot import _SnapshotMixin
 from ccs.coordinator.postgres._transfers import _TransferMixin
 from ccs.coordinator.postgres._wire import PostgresBindingError, PostgresRegistryConfig
 from ccs.coordinator.postgres._wire import _Call as _Call
@@ -287,6 +306,7 @@ class PostgresArtifactRegistry(
     _AgentMixin,
     _NoticeMixin,
     _DetectionMixin,
+    _SnapshotMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module
     docstring for what it hosts, what it refuses at bind, and what a failed
@@ -343,6 +363,8 @@ HOSTED_MEMBERS = frozenset(
         "adjust_checkpoint_pin_refcount",
         "all_session_meta",
         "artifact_ids",
+        "artifact_names_under_prefix",
+        "artifacts_held_by_agent",
         "artifacts_with_detection_edge",
         "basis_rows",
         "bind_caller_principal",
@@ -361,12 +383,14 @@ HOSTED_MEMBERS = frozenset(
         "detection_uncoverable",
         "evict_stale_notices",
         "evict_transfer_records",
+        "fold_bucket_peers",
         "foreign_write_totals",
         "forget_agent",
         "get_agent_state",
         "get_agent_transient",
         "get_artifact",
         "get_artifact_and_generation",
+        "get_artifact_updated_at",
         "get_caller_principal",
         "get_checkpoint",
         "get_checkpoint_members",
@@ -386,6 +410,7 @@ HOSTED_MEMBERS = frozenset(
         "has_artifact",
         "last_heartbeat_tick",
         "last_observed_version_for",
+        "last_writer_for",
         "list_checkpoints",
         "lookup_artifact_id_by_name",
         "peek_preemption_notice",
@@ -410,6 +435,7 @@ HOSTED_MEMBERS = frozenset(
         "set_checkpoint_member_restore",
         "set_checkpoint_restore_status",
         "set_transfer_status",
+        "status_snapshot",
         "transfer_grants",
         "valid_holders",
     }

@@ -56,6 +56,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     session_to_agent_id,
 )
 from ccs.coordinator.registry import ArtifactRegistry
+from ccs.coordinator.registry_protocol import SqliteExtended
 from ccs.coordinator.service import (
     CallerPrincipalUncached,
     CoordinatorService,
@@ -112,10 +113,11 @@ def _refusal(svc: CoordinatorService, identity: UUID, principal: object) -> str:
 
 
 def _last_writer(registry, artifact_id: UUID) -> UUID | None:
-    """The recorded ``last_writer_id``. The in-memory registry has no public
-    accessor for it (``last_writer_for`` is on the sqlite-extended surface), so
-    that arm reads the record the accessor would read."""
-    if isinstance(registry, SqliteArtifactRegistry):
+    """The recorded ``last_writer_id``, through ``last_writer_for`` on every
+    registry with the sqlite-extended surface. The in-memory registry has no
+    public accessor for it, so that arm reads the record the accessor would
+    read."""
+    if isinstance(registry, SqliteExtended):
         return registry.last_writer_for(artifact_id)
     return registry._records[artifact_id].last_writer  # noqa: SLF001
 

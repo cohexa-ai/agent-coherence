@@ -742,7 +742,11 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
-        "networked backend's equivalent is disconnect, outside the boundary.",
+        "networked backend's equivalent is disconnect, outside the boundary. "
+        "The SQLite registry's close is terminal. The Postgres registry's "
+        "drops its connection and its next call reconnects, so a call made "
+        "after close, such as one from a handler that outlived a shutdown "
+        "drain, still reaches the store.",
     ),
     MemberContract(
         "peek_preemption_notice",

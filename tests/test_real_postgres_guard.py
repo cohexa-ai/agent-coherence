@@ -375,6 +375,21 @@ MUST_PASS = frozenset(
         (_REG, "test_a_base_exception_from_a_callback_propagates_with_the_count_already_durable[commit_cas]"),
         (_REG, "test_a_base_exception_from_a_callback_propagates_with_the_count_already_durable[commit_cas_if_basis]"),
         (_REG, "test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback"),
+        (_REG, "test_a_status_snapshot_is_one_statement_whatever_its_flags_and_scope"),
+        (_REG, "test_a_status_snapshot_reads_only_its_own_tenant"),
+        (_REG, "test_a_call_after_close_reconnects_and_answers"),
+        (_REG, "test_two_coordinators_resolving_one_path_get_one_id"),
+        (_PAR, "test_artifacts_held_by_agent_filters_by_state[postgres]"),
+        (_PAR, "test_a_prefix_lists_the_names_under_it_and_the_name_itself[postgres]"),
+        (_PAR, "test_updated_at_is_a_float_and_none_for_an_unknown_artifact[postgres]"),
+        (_PAR, "test_last_writer_for_names_the_last_committer[postgres]"),
+        (_PAR, "test_each_status_snapshot_flag_combination_answers_its_shape_at_fixed_positions[postgres]"),
+        (_PAR, "test_a_scoped_status_snapshot_narrows_the_agent_rows_and_nothing_else[postgres]"),
+        (_PAR, "test_a_write_with_a_valid_principal_records_the_composite_writer[postgres]"),
+        (_PAR, "test_a_different_principal_records_a_different_writer[postgres]"),
+        (_PAR, "test_attribution_admits_no_principal_only_while_the_identity_is_unbound[postgres]"),
+        (_PAR, "test_two_subagents_of_one_session_keep_distinct_writers[postgres]"),
+        (_PAR, "test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid[postgres]"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

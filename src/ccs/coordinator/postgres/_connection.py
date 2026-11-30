@@ -198,7 +198,8 @@ class _ConnectionMixin:
         return self._run(_Call(_Kind.MUTATE, about, self._sql(template), (self._config.tenant, *params)))
 
     def close(self) -> None:
-        """Close the connection. A later call reconnects."""
+        """Close the connection. A later call reconnects, where the SQLite
+        registry's close is terminal (see the registry module's docstring)."""
         with self._lock:
             self._drop_connection()
 
