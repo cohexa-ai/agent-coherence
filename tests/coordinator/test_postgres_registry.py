@@ -39,7 +39,9 @@ from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres import provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
+from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
@@ -116,6 +118,19 @@ def test_class_declares_itself_complete_and_satisfies_every_registry_protocol() 
     assert isinstance(reg, RegistryBase)
     assert isinstance(reg, SqliteExtended)
     assert isinstance(reg, ForeignWriteDetection)
+
+
+def test_only_the_binding_declares_its_principal_store_shared(tmp_path: Path) -> None:
+    """Coordinators on other hosts bind principals in this store, so a
+    service on it must not cache an identity it found unbound. The service
+    reads the declaration with a False default, so a binding that dropped it
+    would cache those answers with no other test noticing; the shipped
+    registries, each the only writer of its principals, keep the cache."""
+    assert PostgresArtifactRegistry.is_principal_store_shared is True
+    assert _unbound().is_principal_store_shared is True
+    with SqliteArtifactRegistry(tmp_path / "principals.db") as sqlite_registry:
+        for shipped in (sqlite_registry, ArtifactRegistry()):
+            assert not getattr(shipped, "is_principal_store_shared", False), type(shipped).__name__
 
 
 def test_every_classified_member_resolves_on_the_class_and_none_is_a_stub() -> None:
@@ -319,6 +334,18 @@ def test_an_unknown_foreign_write_outcome_is_refused_before_the_lock_or_the_stor
 
 def test_retention_meta_declares_no_retention() -> None:
     assert _unbound().retention_meta() == (False, None)
+
+
+def test_fold_bucket_peers_answers_none_without_the_lock_or_the_store() -> None:
+    """The store keeps names exactly as given and builds no fold index, so no
+    artifact shares a fold bucket: the answer is empty, and is given without
+    taking the registry lock or sending a statement."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise
+    assert reg.fold_bucket_peers(uuid4()) == []
+    assert tracker.events == []
 
 
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:

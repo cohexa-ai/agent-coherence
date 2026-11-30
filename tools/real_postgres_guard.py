@@ -477,6 +477,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_commit_refusal_pairs_come_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_declared_liveness_source_matches_contract[postgres]"),
+        (_PROV, "test_every_cascading_foreign_key_has_an_index_leading_with_its_columns"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

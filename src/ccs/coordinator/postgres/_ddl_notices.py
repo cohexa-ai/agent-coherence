@@ -3,8 +3,8 @@
 
 """The notice family of the provisioning script: the preemption notices
 queued for each agent, at most one per artifact and gone with the artifact,
-and the functions that record, pop and evict them, every write of one agent's
-notices under that agent's lock."""
+the index that removal reads, and the functions that record, pop and evict
+them, every write of one agent's notices under that agent's lock."""
 
 from __future__ import annotations
 
@@ -28,7 +28,13 @@ CREATE TABLE {sch}.pending_notices (
     PRIMARY KEY (tenant_id, agent, artifact_id),
     FOREIGN KEY (tenant_id, artifact_id) REFERENCES {sch}.artifacts ON DELETE CASCADE,
     CHECK (tenant_id <> '{sentinel_tenant}')
-);"""
+);
+
+-- An artifact's removal deletes its notices through the foreign key, while it
+-- holds the artifact's row. The primary key puts the agent before the
+-- artifact, so without this index that delete reads every notice the tenant
+-- has queued.
+CREATE INDEX pending_notices_by_artifact ON {sch}.pending_notices (tenant_id, artifact_id);"""
 
 _NOTICE_FUNCTIONS_DDL = """\
 -- Queue a notice that p_preempter preempted p_agent on the artifact at

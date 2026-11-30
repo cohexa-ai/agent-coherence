@@ -761,6 +761,64 @@ def test_provisioning_has_no_body_column(pg_dsn) -> None:
     assert "content_hash" in live["artifacts"]
 
 
+def _cascading_foreign_keys(cur) -> list[tuple[str, str, tuple[str, ...]]]:
+    """Each foreign key in the test schema that deletes with its parent: its
+    table, its name, and its columns in key order."""
+    cur.execute(
+        "SELECT t.relname::text, c.conname::text, array("
+        "  SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(num, ord)"
+        "  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.num ORDER BY k.ord) "
+        "FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = %s AND c.contype = 'f' AND c.confdeltype = 'c' ORDER BY 1, 2",
+        (_IT_SCHEMA,),
+    )
+    return [(table, name, tuple(columns)) for table, name, columns in cur.fetchall()]
+
+
+def _index_key_columns(cur) -> dict[str, list[tuple[str | None, ...]]]:
+    """Each index in the test schema that covers its whole table, by table,
+    as its key columns in index order. A partial index is left out, since it
+    serves only the rows its predicate names, and so are included columns,
+    which no search can use; an expression column reads as None."""
+    cur.execute(
+        "SELECT t.relname::text, array("
+        "  SELECT a.attname::text FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(num, ord)"
+        "  LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.num"
+        "  WHERE k.ord <= i.indnkeyatts ORDER BY k.ord) "
+        "FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = %s AND i.indpred IS NULL",
+        (_IT_SCHEMA,),
+    )
+    by_table: dict[str, list[tuple[str | None, ...]]] = {}
+    for table, columns in cur.fetchall():
+        by_table.setdefault(table, []).append(tuple(columns))
+    return by_table
+
+
+@pytest.mark.real_substrate
+def test_every_cascading_foreign_key_has_an_index_leading_with_its_columns(pg_dsn) -> None:
+    """A parent's delete finds the children its foreign key cascades to
+    through an index whose leading columns are the key's, in order, not by
+    scanning the child table while it holds the parent's row. Postgres 17
+    cannot skip a leading column, so an index that starts with any other
+    column does not serve the cascade."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cascades = _cascading_foreign_keys(cur)
+        indexes = _index_key_columns(cur)
+
+    # The catalog read must see the store's cascades, or an empty list would pass.
+    assert {"pending_notices", "transfer_records", "workspace_checkpoint_members"} <= {row[0] for row in cascades}
+    unserved = [
+        (table, name, columns)
+        for table, name, columns in cascades
+        if not any(index[: len(columns)] == columns for index in indexes.get(table, []))
+    ]
+    assert unserved == []
+
+
 @pytest.mark.real_substrate
 def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
     """Both functions take the tenant first, every key starts with it, and a

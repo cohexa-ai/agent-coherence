@@ -458,6 +458,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_commit_refusal_pairs_come_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_declared_liveness_source_matches_contract[postgres]"),
+        (_PROV, "test_every_cascading_foreign_key_has_an_index_leading_with_its_columns"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

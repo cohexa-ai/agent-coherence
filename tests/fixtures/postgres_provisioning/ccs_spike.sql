@@ -254,6 +254,12 @@ CREATE TABLE ccs_spike.pending_notices (
     CHECK (tenant_id <> '__ccs_store__')
 );
 
+-- An artifact's removal deletes its notices through the foreign key, while it
+-- holds the artifact's row. The primary key puts the agent before the
+-- artifact, so without this index that delete reads every notice the tenant
+-- has queued.
+CREATE INDEX pending_notices_by_artifact ON ccs_spike.pending_notices (tenant_id, artifact_id);
+
 -- The detector's count of each outcome per artifact, and the artifact's
 -- edge: the disk hash and outcome it last counted there, which suppress a
 -- repeat until the edge is cleared. One row per artifact, so every
