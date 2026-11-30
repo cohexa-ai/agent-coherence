@@ -15,8 +15,13 @@ evidence and no secret, and a refusal carries the stored record whole.
 from __future__ import annotations
 
 import hashlib
+import math
+import os
 import pickle
+import subprocess
+import sys
 from dataclasses import FrozenInstanceError, fields
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
@@ -59,6 +64,7 @@ from ccs.core.types import (
     EffectSettled,
     EffectSettleRefused,
     check_effect_key,
+    check_effect_timestamp,
     check_evidence_digest,
     check_payload_digest,
     check_settled_as,
@@ -545,3 +551,66 @@ def test_evidence_digest_outside_its_shape_is_refused_typed(digest: object) -> N
     with pytest.raises(EffectInputInvalid) as caught:
         check_evidence_digest(digest)
     assert caught.value.input_name == "evidence_digest"
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [1_700_000_000.5, 1_700_000_000, 0, -1.5, 2**53, -(2**53), 1e300],
+    ids=["float", "int", "zero", "negative", "int-at-2-53", "int-at-minus-2-53", "large-float"],
+)
+def test_effect_timestamp_within_its_bounds_is_returned_unchanged(timestamp: float) -> None:
+    assert check_effect_timestamp(timestamp, "begun_at") is timestamp
+
+
+@pytest.mark.parametrize("input_name", ["begun_at", "settled_at"])
+@pytest.mark.parametrize(
+    "timestamp",
+    [None, math.nan, math.inf, -math.inf, True, False, "1", 2**53 + 1, -(2**53) - 1, 2**63, 10**400],
+    ids=[
+        "none", "nan", "plus-inf", "minus-inf", "true", "false", "string",
+        "int-past-2-53", "int-past-minus-2-53", "int-past-64-bits", "int-past-float",
+    ],
+)
+def test_effect_timestamp_outside_its_bounds_is_refused_typed(timestamp: object, input_name: str) -> None:
+    """A bool is an int to Python and NaN compares unequal to itself; an int
+    past 2**53 reads back rounded from SQLite, and one past signed 64 bits is
+    one SQLite cannot bind. Each is refused as the
+    named input, not stored by one registry and raised raw by another."""
+    with pytest.raises(EffectInputInvalid) as caught:
+        check_effect_timestamp(timestamp, input_name)
+    assert caught.value.input_name == input_name
+    assert caught.value.__context__ is None
+
+
+def test_an_int_subclass_timestamp_is_answered_at_once() -> None:
+    """An IntEnum or other int subclass is bounded like an int, and answered
+    at once: a ``range`` membership test scans such a value element by
+    element while holding the GIL, so it runs in a child with a timeout and
+    a regression fails here instead of hanging the suite."""
+    script = (
+        "import enum\n"
+        "from ccs.core.exceptions import EffectInputInvalid\n"
+        "from ccs.core.types import check_effect_timestamp\n"
+        "class Stamp(int): pass\n"
+        "class At(enum.IntEnum):\n    NOW = 1_700_000_000\n    FAR = 2**60\n"
+        "assert check_effect_timestamp(Stamp(1_700_000_000), 'begun_at') == 1_700_000_000\n"
+        "assert check_effect_timestamp(At.NOW, 'begun_at') is At.NOW\n"
+        "for bad in (Stamp(2**60), At.FAR):\n"
+        "    try:\n        check_effect_timestamp(bad, 'settled_at')\n"
+        "    except EffectInputInvalid:\n        pass\n"
+        "    else:\n        raise AssertionError('not refused')\n"
+    )
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    done = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_effect_timestamp_refusal_never_repeats_the_value() -> None:
+    marker = "tok_live_SECRET42"
+    with pytest.raises(EffectInputInvalid) as caught:
+        check_effect_timestamp(marker, "settled_at")
+    assert marker not in str(caught.value)
+    assert marker not in repr(caught.value)

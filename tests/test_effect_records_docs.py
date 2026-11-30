@@ -14,21 +14,31 @@ The record lives in one store, so the guide must never tell a reader it works
 across hosts or stays available when that store does not. The second test
 fails on any such wording in the section, or anywhere else in the guide that
 talks about the record.
+
+The section's headline example is the code a reader copies, so the third test
+runs it on a SQLite store and checks that the basis member it records carries
+the registration its input was read under.
 """
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from ccs.coordinator.service import CoordinatorService
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import EFFECT_REASONS
+from ccs.core.hashing import compute_content_hash
+from ccs.core.types import EFFECT_STATE_CONFIRMED, EffectRecord
 
 _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 
 _SECTION_HEADING = "## Effect-outcome record"
 _REASON_TABLE_HEADING = "### Refusals and what to do"
+_EXAMPLE_HEADING = "### Begin, settle and read"
 
 # Words that only a claim about more than one host or about availability would
 # use. ``HA`` is matched case-sensitively, so the English "ha" never trips it.
@@ -119,3 +129,53 @@ def test_no_cross_host_or_availability_wording_about_the_record(guide: str) -> N
         if _AVAILABILITY_WORDING.search(unit) or _HA.search(unit)
     ]
     assert not offending, f"the guide claims cross-host or availability behaviour for the record: {offending}"
+
+
+def _first_python_block(section: str, heading: str) -> str:
+    """The first ```python block under ``heading`` in ``section``."""
+    assert f"\n{heading}\n" in section, f"the effect-outcome record section has no {heading!r}"
+    body = section.split(f"\n{heading}\n", 1)[1].split("\n### ", 1)[0]
+    assert "```python\n" in body, f"{heading!r} has no python example"
+    return body.split("```python\n", 1)[1].split("\n```", 1)[0]
+
+
+def test_the_headline_example_runs_and_records_each_input_with_its_registration(
+    guide: str, tmp_path: Path
+) -> None:
+    """The example runs as written on the durable store, and the basis member
+    it records carries the registration its input was read under: a member
+    without one cannot see its input deleted and registered again at the same
+    path and version, so the example a reader copies must not be that form."""
+    example = _first_python_block(_effect_section(guide), _EXAMPLE_HEADING)
+    charges: list[str] = []
+    proofs: dict[str, str] = {}
+
+    def charge(_payload: str, *, idempotency_key: str) -> SimpleNamespace:
+        charges.append(idempotency_key)
+        return SimpleNamespace(id="ch_0042", status="succeeded")
+
+    with SqliteArtifactRegistry(tmp_path / "guide-example.db") as registry:
+        service = CoordinatorService(registry)
+        invoice = service.register_artifact(
+            name="billing/invoice-0042.md", content="v1", content_hash=compute_content_hash("v1")
+        )
+        namespace: dict[str, object] = {
+            "service": service,
+            "invoice_id": invoice.id,
+            "provider": SimpleNamespace(charge=charge),
+            "store_proof": proofs.__setitem__,
+        }
+        exec(compile(example, "docs/guide.md effect example", "exec"), namespace)  # noqa: S102
+        read = service.basis_member(invoice.id)
+
+    record = namespace["record"]
+    assert isinstance(record, EffectRecord)
+    assert record.state == EFFECT_STATE_CONFIRMED
+    assert charges == [record.key]
+    (member,) = record.basis
+    assert member.registration is not None
+    assert (member.path, member.version, member.registration) == (
+        read.member.path,
+        read.member.version,
+        read.member.registration,
+    )

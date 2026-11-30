@@ -159,7 +159,10 @@ Alpha — APIs may change before `v1.0`.
   the store in the same atomic step as the insert, and a member whose version,
   registration or carried owner generation moved, or whose path has no record,
   refuses it `effect_basis_stale` with `record=None` and `stale_members`
-  holding every stale member in request order, and nothing is stored.
+  holding every stale member in request order, and nothing is stored. A
+  member without a registration is found by its path alone, so it cannot see
+  its input deleted and registered again at the same path and version: pass
+  the registration, as `CoordinatorService.basis_member` reads it.
   `effect_settle(key, *, caller, settled_as, evidence_digest, settled_at)`
   moves an `unknown` record to `confirmed` or `rejected` and stores the
   settler's identity and `evidence_digest`, the SHA-256 the caller computed
@@ -178,10 +181,12 @@ Alpha — APIs may change before `v1.0`.
   begun. The states describe the effect, which lives outside the library: the
   store keeps what the settler reports and never verifies it. On
   `SqliteArtifactRegistry` a begin or settle that returned has been synced at
-  `synchronous=FULL`, on macOS under `fullfsync` too, and an admission says
-  `durable=True`; the in-memory registry keeps records for the life of its
-  process and says `durable=False`. An input outside its bounds raises
-  `EffectInputInvalid` before anything is stored, and a registry that keeps no
+  `synchronous=FULL`, on macOS under `fullfsync` too, and an admission over a
+  file-backed store says `durable=True`; the in-memory registry keeps records
+  for the life of its process and says `durable=False`, as does a SQLite store
+  kept in memory (`:memory:`). An input outside its bounds, the begin and
+  settle times included, raises `EffectInputInvalid` before anything is stored
+  (a read checks its key the same way), and a registry that keeps no
   effect records raises `EffectRecordUnsupported`; the service never keeps a
   record in its own process instead. The verbs live on a separate, optional
   registry capability, `EffectRecordStore` in

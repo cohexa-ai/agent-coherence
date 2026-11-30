@@ -1018,11 +1018,12 @@ def stale_effect_basis_members(
     that row still carries the member's path; otherwise by its path, and only
     when exactly one row carries it (the in-memory registry lets two records
     share a name, and a member without a registration cannot say which it
-    read). It is stale when the basis check's classifier gives it a reason
-    (no record, another registration, another version), or when it carries
-    an owner generation and the row's differs: the grant was reclaimed or
-    released with the version unchanged. ``None`` says no generation was read
-    and is never compared."""
+    read, nor see its input deleted and registered again at the same path
+    and version). It is stale when the basis check's classifier gives it a
+    reason (no record, another registration, another version), or when it
+    carries an owner generation and the row's differs: the grant was reclaimed
+    or released with the version unchanged. ``None`` says no generation was
+    read and is never compared."""
     return tuple(
         member for member in basis if _effect_member_is_stale(member, rows, owner_generations)
     )
@@ -1800,7 +1801,9 @@ class EffectRecordStore(Protocol):
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
         """Return the record for ``key``, or ``None`` for a key never begun
-        (``not_attempted`` is never stored). A plain read."""
+        (``not_attempted`` is never stored). A plain read. A key outside the
+        effect key bound raises :class:`~ccs.core.exceptions.EffectInputInvalid`,
+        which never repeats the key."""
         ...
 
 

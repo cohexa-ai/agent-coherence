@@ -4268,6 +4268,8 @@ class CoordinatorService:
 
         Raises:
             EffectRecordUnsupported: as for :meth:`effect_begin`.
+            EffectInputInvalid: a key outside the effect key bound; the
+                error never repeats the key.
         """
         store = self._effect_store()
         with self.registry.abort_guard(abort):

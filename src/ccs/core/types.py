@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 from typing import Literal, Mapping, Optional
 from uuid import UUID, uuid4
@@ -19,7 +20,7 @@ from .exceptions import (
     EffectInputInvalid,
 )
 from .states import MESIState, TransientState
-from .substrate import _SHA256_HEX_RE
+from .substrate import SHA256_HEX_RE
 
 
 @dataclass(frozen=True)
@@ -814,7 +815,7 @@ def check_effect_key(key: object) -> str:
 
 
 def _check_sha256_hex(digest: object, input_name: str) -> str:
-    if not isinstance(digest, str) or _SHA256_HEX_RE.match(digest) is None:
+    if not isinstance(digest, str) or SHA256_HEX_RE.match(digest) is None:
         raise EffectInputInvalid(input_name, f"{input_name} must be 64 lowercase hex characters (SHA-256)")
     return digest
 
@@ -841,6 +842,37 @@ def check_settled_as(settled_as: object) -> str:
             "settled_as", f"settled_as must be {EFFECT_STATE_CONFIRMED!r} or {EFFECT_STATE_REJECTED!r}"
         )
     return settled_as
+
+
+# An int within this bound is exact as a float, so it reads back unchanged from
+# the REAL column SQLite stores it in.
+_EFFECT_TIMESTAMP_INT_BOUND = 2**53
+
+
+def check_effect_timestamp(value: object, input_name: str) -> float:
+    """Return ``value`` unchanged when it is wall-clock epoch seconds a record
+    can hold: a finite ``float``, or an ``int`` within ``±2**53``, never a
+    ``bool``. Else raise :class:`EffectInputInvalid` naming ``input_name``
+    (``begun_at`` or ``settled_at``), whose message never repeats the value.
+
+    SQLite binds NaN as NULL, cannot bind an int past signed 64 bits and reads
+    an int past ``2**53`` back rounded, so without this one registry would
+    store what the other raises on or changes. The int bound is two
+    comparisons, never a ``range`` membership, which scans for an ``int``
+    subclass such as an ``IntEnum``."""
+    if isinstance(value, bool) or not (
+        (isinstance(value, float) and math.isfinite(value))
+        or (
+            isinstance(value, int)
+            and -_EFFECT_TIMESTAMP_INT_BOUND <= value <= _EFFECT_TIMESTAMP_INT_BOUND
+        )
+    ):
+        raise EffectInputInvalid(
+            input_name,
+            f"{input_name} must be finite wall-clock epoch seconds: a float, "
+            "or an int within plus or minus 2**53, and not a bool",
+        )
+    return value
 
 
 def _key_sha256(key: str) -> str:
@@ -906,9 +938,10 @@ class EffectBeginAdmitted:
     and the record an ``effect_outcome_unknown`` refusal carries look alike.
 
     ``durable`` says whether the record survives a process restart: ``True`` on
-    the SQLite registry, ``False`` on the in-memory one, which admits the same
-    key again after a restart. A caller guarding an effect that must not happen
-    twice can refuse a non-durable admission.
+    the SQLite registry over a file-backed store, ``False`` on the in-memory
+    registry and on a SQLite store kept in memory (``:memory:``), each of which
+    admits the same key again after a restart. A caller guarding an effect that
+    must not happen twice can refuse a non-durable admission.
     """
 
     record: EffectRecord
@@ -934,7 +967,12 @@ class EffectBeginRefused:
 
     Branch on the outcome's type and ``reason``, never on ``record.state``.
     Every refusal is this one type, so a caller that stops on any refusal
-    never fires on a stale basis.
+    never fires on a key that is already recorded, nor on a basis with a
+    member the begin found stale. The begin sees only what each member
+    carries: a member without a registration is found by its path alone, so
+    its input deleted and registered again at the same path and version is
+    not stale unless the version, or an owner generation the member carries,
+    also moved. Pass the registration the input was read under to see it.
     """
 
     reason: str

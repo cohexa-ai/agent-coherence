@@ -25,17 +25,23 @@ here:
 - the exactly-one backstop: a begin whose in-transaction read missed the
   key's record conflicts on insert, raises and rolls back, and the first
   owner's record stands;
-- a settle with no evidence digest runs no statement at all;
+- the settle's fence: a settle whose in-transaction read returned a stale
+  ``unknown`` record changes no row, raises and rolls back, and the settled
+  record stands;
+- a settle with no evidence digest, and a begin or a settle with a timestamp
+  outside its bound, runs no statement at all;
 - killed right after it acknowledges a begin, or a settle, the store answers
   the next caller from the acknowledged record, and a named reconciler settles
   the key the dead owner began;
 - the named divergence: a fresh in-memory registry admits the same key again,
-  where a reopened SQLite store refuses it.
+  where a reopened SQLite store refuses it, and an admission's ``durable``
+  says which one a store is: a SQLite store kept in memory reports ``False``.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import signal
 import sqlite3
 import sys
@@ -99,13 +105,14 @@ def _begin(
     *,
     owner: UUID = _OWNER,
     basis: tuple[EffectBasisMember, ...] | None = None,
+    begun_at: object = _BEGUN_AT,
 ) -> EffectBeginAdmitted | EffectBeginRefused:
     return registry.effect_begin(
         _KEY,
         payload_digest=_DIGEST,
         basis_members=_basis(registry) if basis is None else basis,
         owner=owner,
-        begun_at=_BEGUN_AT,
+        begun_at=begun_at,
     )
 
 
@@ -123,13 +130,14 @@ def _settle(
     reconciler: UUID | None = None,
     settled_as: str = EFFECT_STATE_CONFIRMED,
     evidence_digest: object = _EVIDENCE_DIGEST,
+    settled_at: object = _SETTLED_AT,
 ) -> EffectSettled | EffectSettleRefused:
     return registry.effect_settle(
         _KEY,
         settler=settler,
         settled_as=settled_as,
         evidence_digest=evidence_digest,
-        settled_at=_SETTLED_AT,
+        settled_at=settled_at,
         reconciler=reconciler,
     )
 
@@ -415,6 +423,72 @@ def test_an_insert_that_conflicts_raises_and_rolls_back_rather_than_admit_twice(
         assert _pragma(registry, "synchronous") == level_before
 
 
+def test_a_settle_whose_record_is_no_longer_unknown_raises_and_rolls_back_rather_than_settle_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The settle's fence: should the in-transaction read ever return the
+    ``unknown`` record of a key already settled, the update ``WHERE state =
+    'unknown'`` changes no row, and the settle raises and rolls back rather
+    than overwrite the settled record."""
+    with SqliteArtifactRegistry(tmp_path / "settle-fence.db") as registry:
+        assert isinstance(_begin(registry), EffectBeginAdmitted)
+        unknown = registry.get_effect_record(_KEY)
+        assert isinstance(_settle(registry), EffectSettled)
+        settled = registry.get_effect_record(_KEY)
+        level_before = _pragma(registry, "synchronous")
+
+        with monkeypatch.context() as patched, _watched(registry) as (statements, _probe):
+            patched.setattr(registry, "_read_effect_record", lambda _key: unknown)
+            with pytest.raises(RuntimeError, match="was not unknown"):
+                _settle(
+                    registry,
+                    settled_as=EFFECT_STATE_REJECTED,
+                    evidence_digest=hashlib.sha256(b"no deployment").hexdigest(),
+                )
+
+        update = _last_before(
+            statements, len(statements), lambda sql: sql.lstrip().upper().startswith("UPDATE")
+        )
+        after_update = [sql.strip().upper() for sql in statements[update + 1 :]]
+        assert "ROLLBACK" in after_update
+        assert not any(sql.startswith("COMMIT") for sql in after_update)
+        assert settled.state == EFFECT_STATE_CONFIRMED
+        assert registry.get_effect_record(_KEY) == settled
+        assert _row_count(registry) == 1
+        assert not registry._conn.in_transaction  # noqa: SLF001
+        assert _pragma(registry, "synchronous") == level_before
+
+
+_BAD_TIMESTAMPS = [None, math.nan, math.inf, -math.inf, True, "1", 2**53 + 1]
+_BAD_TIMESTAMP_IDS = ["none", "nan", "plus-inf", "minus-inf", "bool", "string", "int-past-2-53"]
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+@pytest.mark.parametrize("timestamp", _BAD_TIMESTAMPS, ids=_BAD_TIMESTAMP_IDS)
+def test_a_timestamp_outside_its_bound_runs_no_statement(
+    tmp_path: Path, verb: str, timestamp: object
+) -> None:
+    """Refused before any SQL, so neither a NOT NULL failure nor a NaN bound
+    as NULL reaches the store: no transaction is opened and no row is read or
+    written."""
+    with SqliteArtifactRegistry(tmp_path / "timestamp.db") as registry:
+        basis = _register_input(registry)
+        if verb == "settle":
+            assert isinstance(_begin(registry, basis=basis), EffectBeginAdmitted)
+        stored = registry.get_effect_record(_KEY)
+
+        with _watched(registry) as (statements, _probe):
+            with pytest.raises(EffectInputInvalid) as caught:
+                if verb == "begin":
+                    _begin(registry, basis=basis, begun_at=timestamp)
+                else:
+                    _settle(registry, settled_at=timestamp)
+
+        assert caught.value.input_name == ("begun_at" if verb == "begin" else "settled_at")
+        assert statements == []
+        assert registry.get_effect_record(_KEY) == stored
+
+
 @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])
 @pytest.mark.parametrize("evidence_digest", [None, "", _EVIDENCE_DIGEST.upper(), _EVIDENCE_DIGEST[:-1]])
 def test_a_settle_without_an_evidence_digest_runs_no_statement(
@@ -552,3 +626,39 @@ def test_a_fresh_in_memory_registry_admits_the_key_again_where_a_reopened_store_
         refused = _begin(reopened)
         assert isinstance(refused, EffectBeginRefused)
         assert refused.reason == EFFECT_OUTCOME_UNKNOWN_REASON
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["store.db", ":memory:", "file::memory:", "file:store?mode=memory"],
+    ids=["file", "memory", "uri-memory", "uri-mode-memory"],
+)
+def test_a_sqlite_admission_is_durable_exactly_when_a_reopened_store_refuses_the_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """``durable`` is the restart's own answer, never the registry's type. A
+    store SQLite keeps in memory forgets the key when it closes: ``:memory:``,
+    and a ``file:`` URI naming memory, which a SQLite built to read URI
+    filenames opens as one although the writer passes no ``uri=True``. On a
+    build that does not, that name is a file, and the key survives."""
+    monkeypatch.chdir(tmp_path)  # a relative name opens, and leaves its files, here
+    with SqliteArtifactRegistry(path) as store:
+        first = _begin(store)
+    with SqliteArtifactRegistry(path) as reopened:
+        again = _begin(reopened)
+
+    assert isinstance(first, EffectBeginAdmitted)
+    assert first.durable is not isinstance(again, EffectBeginAdmitted)
+
+
+def test_a_sqlite_store_kept_in_memory_admits_with_durable_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The guide's guard, ``if not begun.durable``, then refuses to fire on a
+    ``:memory:`` store, which admits the same key again after a restart."""
+    monkeypatch.chdir(tmp_path)
+    with SqliteArtifactRegistry(":memory:") as store:
+        outcome = _begin(store)
+
+    assert isinstance(outcome, EffectBeginAdmitted)
+    assert outcome.durable is False

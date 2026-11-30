@@ -46,6 +46,7 @@ from ccs.core.types import (
     TransferGrantOutcome,
     VersionedReadRejection,
     check_effect_key,
+    check_effect_timestamp,
     check_evidence_digest,
     check_payload_digest,
     check_settled_as,
@@ -1573,6 +1574,7 @@ class ArtifactRegistry:
             check_payload_digest(payload_digest)
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
+            check_effect_timestamp(begun_at, "begun_at")
             stored = self._effect_records.get(key)
             stale = () if stored is not None else self._stale_effect_basis(basis)
             refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
@@ -1624,6 +1626,7 @@ class ArtifactRegistry:
                 check_effect_identity(reconciler, "reconciler")
             check_settled_as(settled_as)
             check_evidence_digest(evidence_digest)
+            check_effect_timestamp(settled_at, "settled_at")
             answer = decide_effect_settle(
                 self._effect_records.get(key),
                 settler=settler,
@@ -1637,8 +1640,11 @@ class ArtifactRegistry:
             return answer
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
-        """The record for ``key``, or ``None`` for a key never begun here."""
+        """The record for ``key``, or ``None`` for a key never begun here. A
+        key no begin could record raises :class:`EffectInputInvalid`, as on
+        SQLite."""
         with self._lock:
+            check_effect_key(key)
             return self._effect_records.get(key)
 
     # ------------------------------------------------------------------

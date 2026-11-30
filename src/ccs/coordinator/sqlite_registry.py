@@ -159,6 +159,7 @@ from ccs.core.types import (
     TransferGrantOutcome,
     VersionedReadRejection,
     check_effect_key,
+    check_effect_timestamp,
     check_evidence_digest,
     check_payload_digest,
     check_settled_as,
@@ -1546,6 +1547,9 @@ class SqliteArtifactRegistry:
         # loser dispatches on a version it then never migrates.
         self.migrated_from_version: int | None = None
         self._writer_lock: _WriterLock | None = None
+        # Whether the store is a file, as the writer open reads it from the
+        # connection; an effect admission reports it as ``durable``.
+        self._file_backed = False
         # One identity per file: None until the coordinator's start builds it
         # (build_fold_index); until then, and on every other handle, file
         # names are looked up exactly as given.
@@ -1616,6 +1620,13 @@ class SqliteArtifactRegistry:
         self, instance_id: str | None, on_migrated: Callable[[int], None] | None
     ) -> None:
         """The steps of a writer open past the connect."""
+        # Read from the connection, not the path: besides ':memory:', a SQLite
+        # built to read URI filenames opens 'file::memory:' or '?mode=memory'
+        # in memory although the connect passes no uri=True, and names no file.
+        (main_file,) = self._conn.execute(
+            "SELECT file FROM pragma_database_list WHERE name = 'main'"
+        ).fetchone()
+        self._file_backed = main_file != ""
         # WAL for concurrent readers + bounded busy_timeout for write contention.
         # synchronous=NORMAL is durable enough for non-financial use; an
         # effect-record write raises it to FULL for its own transaction
@@ -4154,14 +4165,16 @@ class SqliteArtifactRegistry:
         two racing begins exactly one is admitted and no writer, in this
         process or another, lands between the compare and the admission. A
         refusal runs no insert: the transaction ends with nothing written. An
-        admission reports ``durable=True``: it returns only after its commit
-        is synced, and the record survives a restart."""
+        admission returns only after its commit is synced, and reports
+        ``durable`` as whether the store is a file: a store SQLite keeps in
+        memory forgets the record when it closes, so it reports ``False``."""
         self._guard_writable()
         with self._lock:
             check_effect_key(key)
             check_payload_digest(payload_digest)
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
+            check_effect_timestamp(begun_at, "begun_at")
             basis_text = _effect_basis_text(basis)
             basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
             record = EffectRecord(
@@ -4198,7 +4211,7 @@ class SqliteArtifactRegistry:
                     ).rowcount
                     if inserted != 1:
                         raise RuntimeError("an effect key with no record conflicted on insert")
-        return EffectBeginAdmitted(record, durable=True) if refused is None else refused
+        return EffectBeginAdmitted(record, durable=self._file_backed) if refused is None else refused
 
     def _stale_effect_basis(
         self, basis: tuple[EffectBasisMember, ...]
@@ -4235,6 +4248,7 @@ class SqliteArtifactRegistry:
                 check_effect_identity(reconciler, "reconciler")
             check_settled_as(settled_as)
             check_evidence_digest(evidence_digest)
+            check_effect_timestamp(settled_at, "settled_at")
             with self._durable_txn():
                 answer = decide_effect_settle(
                     self._read_effect_record(key),
@@ -4263,8 +4277,11 @@ class SqliteArtifactRegistry:
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
         """The record for ``key``, or ``None`` for a key never begun. A plain
-        read, so it serves a read-only open too."""
+        read, so it serves a read-only open too. The key is checked first: one
+        SQLite cannot bind (a lone surrogate) would raise an encoding error
+        that holds the whole key."""
         with self._lock:
+            check_effect_key(key)
             return self._read_effect_record(key)
 
     def _read_effect_record(self, key: str) -> EffectRecord | None:

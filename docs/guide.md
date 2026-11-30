@@ -1651,7 +1651,8 @@ whose `flock` does not work, which logs one warning) does the open proceed
 without the lock, and a second writer is not refused there
 ([#453](https://github.com/Cohexa-ai/agent-coherence/issues/453)).
 
-**Effect-outcome records.** On `SqliteArtifactRegistry`, each begin and each
+**Effect-outcome records.** On a file-backed `SqliteArtifactRegistry` store,
+each begin and each
 settle of an [effect-outcome record](#effect-outcome-record) commits in a
 transaction of its own at `synchronous=FULL`, where the store's other writes
 run at `NORMAL`, so a begin or settle that returned has been synced to disk.
@@ -1662,8 +1663,9 @@ record into the main file waits for the drive as well. The guarantee goes no
 further than the storage underneath: a drive, controller or virtual disk that
 acknowledges a flush it has not done, and a store on a network filesystem,
 are outside it. Keep a store that holds effect records on a local disk. The
-in-memory `ArtifactRegistry` keeps effect records only for the life of its
-process, and a begin it admits says so with `durable=False`.
+in-memory `ArtifactRegistry`, and a `SqliteArtifactRegistry` opened on
+`:memory:`, keep effect records only for the life of the process, and a
+begin either admits says so with `durable=False`.
 
 ### Reading a version
 
@@ -4663,8 +4665,9 @@ admitted again, so a retry learns that the first attempt may already have fired
 instead of firing it again.
 
 The record is offered in process, on `CoordinatorService`, and kept by the
-registry: on disk by `SqliteArtifactRegistry`, and for the life of the process
-by the in-memory `ArtifactRegistry`. There is no HTTP route or MCP tool for it.
+registry: on disk by a file-backed `SqliteArtifactRegistry` store, and for the
+life of the process by the in-memory `ArtifactRegistry` or a SQLite store
+opened on `:memory:`. There is no HTTP route or MCP tool for it.
 
 ### States
 
@@ -4710,7 +4713,11 @@ INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoic
 key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
 payload = json.dumps({"invoice": "0042", "amount": 1200, "currency": "EUR"}, sort_keys=True)
 digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-basis = [EffectBasisMember("billing/invoice-0042.md", 7)]  # every input the decision read, as read
+# Every input the decision read, as read: basis_member gives each its registration,
+# without which a begin cannot see the input deleted and registered again at
+# the same path and version.
+invoice = service.basis_member(invoice_id)  # the artifact id of billing/invoice-0042.md
+basis = [EffectBasisMember(**invoice.member.to_wire())]
 
 begun = service.effect_begin(key, payload_digest=digest, basis_members=basis,
                              caller=INVOICER, begun_at=time.time())
@@ -4762,18 +4769,21 @@ is stale when no record of its path carries it any more: the input was
 deleted, or registered again under a new id (the coordinator always mints
 one; on the durable store the registration is the row id). A member without
 one is found by its path, and is stale when no record, or more than one,
-carries that path. A member found is stale when its record's version
-moved, or when the member carries an `owner_generation` and the record's moved
-with the version unchanged (a write grant on the input was reclaimed or
-released); `owner_generation=None` is never compared. Any stale member refuses
-the begin `effect_basis_stale`: the refusal carries `record=None` and
-`stale_members`, every stale member as you passed it, in your order, and
-nothing is stored, so the key stays fresh. Read those inputs again, decide
-again, and begin again. To record an input as the basis check does, read it
-with `CoordinatorService.basis_member(artifact_id)` and convert its member:
-`EffectBasisMember(**read.member.to_wire())`. A key that is already recorded
-answers by its record first, whatever the basis, so a retry whose inputs moved
-still learns that the first attempt may have fired.
+carries that path. **A member without a registration cannot see its input
+deleted and registered again at the same path and version**: the begin is
+admitted unless the version, or an owner generation the member carries, also
+moved, so pass the registration. A member found is stale when its
+record's version moved, or when the member carries an `owner_generation` and
+the record's moved with the version unchanged (a write grant on the input was
+reclaimed or released); `owner_generation=None` is never compared. Any
+stale member refuses the begin `effect_basis_stale`: the refusal carries
+`record=None` and `stale_members`, every stale member as you passed it, in
+your order, and nothing is stored, so the key stays fresh. Read those inputs
+again, decide again, and begin again. To record an input as the basis check
+does, read it with `CoordinatorService.basis_member(artifact_id)` and convert
+its member: `EffectBasisMember(**read.member.to_wire())`. A key that is
+already recorded answers by its record first, whatever the basis, so a retry
+whose inputs moved still learns that the first attempt may have fired.
 
 **Branch on the outcome's type, never on `record.state`.** An admission and an
 `effect_outcome_unknown` refusal both carry an `unknown` record, and the two
@@ -4795,9 +4805,10 @@ is named, or `effect_not_owner` while none is; then `effect_already_settled`.
 Two settles of one key never both land.
 
 **Read.** `get_effect_record(key)` returns the record, or `None` for a key
-never begun: `not_attempted` is never stored. On SQLite it also works on a
-read-only open. A record holds no raw evidence and no secret, so a refusal
-carries the stored record whole.
+never begun: `not_attempted` is never stored. A key outside its
+[bound](#input-bounds) raises `EffectInputInvalid`, as it does for a begin or
+a settle. On SQLite it also works on a read-only open. A record holds no raw
+evidence and no secret, so a refusal carries the stored record whole.
 
 ### Refusals and what to do
 
@@ -4820,7 +4831,7 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
 | `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
-| `effect_input_invalid` | raised by begin or settle | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
+| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
 **A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
@@ -4867,13 +4878,14 @@ variable or route.
 ### Durable and in-memory admissions
 
 `EffectBeginAdmitted.durable` says whether the record survives a process
-restart. It is `True` on `SqliteArtifactRegistry`, whose begin is synced to
-disk before it returns (see [Durability](#durability) for the limits), and
-`False` on the in-memory `ArtifactRegistry`, the registry `CCSStore` and the
-framework adapters run on. That registry keeps records only for the life of
-its process: after a restart every key is unrecorded, and a begin of a key
-whose effect may already have fired is admitted again. A caller guarding an
-effect that must not happen twice, one its provider would not deduplicate,
+restart. It is `True` on a file-backed `SqliteArtifactRegistry` store, whose
+begin is synced to disk before it returns (see [Durability](#durability) for
+the limits). It is `False` on the in-memory `ArtifactRegistry`, the registry
+`CCSStore` and the framework adapters run on, and on a SQLite store kept in
+memory, such as `SqliteArtifactRegistry(":memory:")`. Neither keeps a record
+past its process: after a restart every key is unrecorded, and a begin of a
+key whose effect may already have fired is admitted again. A caller guarding
+an effect that must not happen twice, one its provider would not deduplicate,
 refuses a non-durable admission and does not fire.
 
 ### Keys
@@ -4905,8 +4917,8 @@ record (see [security.md](security.md#effect-outcome-records)).
 
 ### Input bounds
 
-Each input is checked before anything is stored, and a value outside its bound
-raises `EffectInputInvalid`:
+Each input is checked before anything is stored (a read checks its key too),
+and a value outside its bound raises `EffectInputInvalid`:
 
 | Input | Bound |
 |---|---|
@@ -4916,6 +4928,8 @@ raises `EffectInputInvalid`:
 | `caller` | a `uuid.UUID` |
 | `settled_as` | `"confirmed"` or `"rejected"` |
 | `evidence_digest` | 64 lowercase hex digits: a SHA-256, for `"confirmed"` and `"rejected"` alike |
+| `begun_at` | wall-clock epoch seconds: a finite float, or an int within ±2**53 (exact as a float); never a bool, `None`, NaN or an infinity |
+| `settled_at` | the same bound as `begun_at` |
 
 `EFFECT_KEY_MAX_BYTES` is in `ccs.core.types`, and `BASIS_MAX_MEMBERS` is in
 `ccs.core.basis`.

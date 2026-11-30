@@ -39,7 +39,6 @@ import pytest
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import EffectRecordStore, RegistryBase
 from ccs.coordinator.service import CoordinatorService
-from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     EFFECT_BASIS_STALE_REASON,
@@ -60,6 +59,7 @@ from ccs.core.types import (
     EffectSettleRefused,
 )
 from tests.effect_basis_helpers import BasisInput, current_basis
+from tests.test_effect_records import keeps_a_file
 from tests.test_registry_protocol_parity import BASE_METHODS, BASE_PROPERTIES
 
 _KEY = "deploy-release-9"
@@ -165,7 +165,7 @@ def test_an_admitted_begin_is_the_registry_answer_itself(
     assert len(answers) == 1
     assert outcome is answers[0]
     assert isinstance(outcome, EffectBeginAdmitted)
-    assert outcome.durable is isinstance(service.registry, SqliteArtifactRegistry)
+    assert outcome.durable is keeps_a_file(service.registry)
     record = outcome.record
     assert (record.key, record.payload_digest, record.state) == (_KEY, _DIGEST, EFFECT_STATE_UNKNOWN)
     assert (record.owner, record.basis, record.begun_at) == (_CALLER, basis, _BEGUN_AT)

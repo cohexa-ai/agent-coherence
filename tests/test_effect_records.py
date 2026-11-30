@@ -12,7 +12,13 @@ A begin on a fresh key compares every basis member with the store in its
 admission step: a member whose version, registration or carried owner
 generation moved, or whose path has no record, refuses the begin
 ``effect_basis_stale`` with every stale member, and nothing is stored. A
-recorded key answers by its record first, whatever the basis.
+recorded key answers by its record first, whatever the basis. A member
+without a registration is found by its path alone: an input deleted and
+registered again at the same path and version is not stale to it, the limit
+the guide states.
+
+Every input, the timestamps and the read's key included, is checked before
+anything is stored or read, and a refusal never repeats the value.
 
 A settle stores the settler's identity and the evidence digest the caller
 computed over its own proof; the library never receives the proof itself.
@@ -37,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import math
 import sys
 import threading
 import warnings
@@ -122,10 +129,11 @@ def _begin(
     digest: object = _DIGEST,
     basis: object = _CURRENT,
     owner: object = _OWNER,
+    begun_at: object = _BEGUN_AT,
 ) -> EffectBeginAdmitted | EffectBeginRefused:
     basis_members = _basis(registry) if basis is _CURRENT else basis
     return registry.effect_begin(
-        key, payload_digest=digest, basis_members=basis_members, owner=owner, begun_at=_BEGUN_AT
+        key, payload_digest=digest, basis_members=basis_members, owner=owner, begun_at=begun_at
     )
 
 
@@ -137,13 +145,14 @@ def _settle(
     reconciler: object = None,
     settled_as: object = EFFECT_STATE_CONFIRMED,
     evidence_digest: object = _EVIDENCE_DIGEST,
+    settled_at: object = _SETTLED_AT,
 ) -> EffectSettled | EffectSettleRefused:
     return registry.effect_settle(
         key,
         settler=settler,
         settled_as=settled_as,
         evidence_digest=evidence_digest,
-        settled_at=_SETTLED_AT,
+        settled_at=settled_at,
         reconciler=reconciler,
     )
 
@@ -249,6 +258,19 @@ def _race_two_begins(
     return outcomes, overlapped.is_set()
 
 
+# Timestamps a begin and a settle refuse: (id, value). A bool is an int to
+# Python; SQLite binds NaN as NULL, cannot bind an int past signed 64 bits and
+# reads one past 2**53 back rounded.
+_BAD_TIMESTAMPS: list[tuple[str, object]] = [
+    ("none", None),
+    ("nan", math.nan),
+    ("plus-inf", math.inf),
+    ("minus-inf", -math.inf),
+    ("bool", True),
+    ("string", "1"),
+    ("int-past-2-53", 2**53 + 1),
+]
+
 # Inputs a begin refuses before anything is stored: (refused input, the
 # arguments that carry it).
 _BAD_BEGIN_INPUTS: list[tuple[str, dict[str, object]]] = [
@@ -283,6 +305,7 @@ _BAD_BEGIN_INPUTS: list[tuple[str, dict[str, object]]] = [
     ),
     ("owner", {"owner": str(_OWNER)}),
     ("owner", {"owner": None}),
+    *[("begun_at", {"begun_at": value}) for _name, value in _BAD_TIMESTAMPS],
 ]
 _BAD_BEGIN_IDS = [
     "key-empty", "key-one-past", "key-multibyte-one-past", "key-nul", "key-lone-surrogate",
@@ -290,7 +313,38 @@ _BAD_BEGIN_IDS = [
     "digest-none", "basis-none", "basis-empty", "basis-one-past", "basis-string",
     "basis-gate-member", "basis-duplicate-path", "basis-path-lone-surrogate", "basis-path-nul",
     "basis-duplicate-registration", "owner-string", "owner-none",
+    *[f"begun-at-{name}" for name, _value in _BAD_TIMESTAMPS],
 ]
+
+# Keys every verb refuses, the read included: (id, key).
+_BAD_KEYS: list[tuple[str, object]] = [
+    (case_id, arguments["key"])
+    for case_id, (refused, arguments) in zip(_BAD_BEGIN_IDS, _BAD_BEGIN_INPUTS)
+    if refused == "key"
+]
+
+# Refused keys and basis paths that carry a marker standing for a secret
+# passed in the wrong argument: (id, value). The refusal must repeat neither.
+_SECRET_MARKER = "tok_live_SECRET42"
+_ECHO_KEYS: list[tuple[str, str]] = [
+    ("lone-surrogate", f"{_SECRET_MARKER}\ud800"),
+    ("nul", f"{_SECRET_MARKER}\x00"),
+    ("one-past", _SECRET_MARKER + "k" * EFFECT_KEY_MAX_BYTES),
+]
+_ECHO_PATHS: list[tuple[str, str]] = [
+    ("lone-surrogate", f"{_SECRET_MARKER}/\udcff.json"),
+    ("nul", f"{_SECRET_MARKER}/\x00.json"),
+]
+
+
+def _assert_no_echo(error: EffectInputInvalid, value: str) -> None:
+    """``error`` says nothing of ``value`` and chains no error that holds it
+    (a ``UnicodeEncodeError`` keeps the whole input in ``.object``)."""
+    for text in (str(error), repr(error), *map(str, error.args)):
+        assert value not in text
+        assert _SECRET_MARKER not in text
+    assert error.__context__ is None
+    assert error.__cause__ is None
 
 # Inputs a settle refuses before anything is read or written.
 _BAD_SETTLE_INPUTS: list[tuple[str, dict[str, object]]] = [
@@ -303,11 +357,13 @@ _BAD_SETTLE_INPUTS: list[tuple[str, dict[str, object]]] = [
     ("settled_as", {"settled_as": "CONFIRMED"}),
     ("evidence_digest", {"evidence_digest": "g" * 64}),
     ("evidence_digest", {"evidence_digest": _EVIDENCE_DIGEST.encode()}),
+    *[("settled_at", {"settled_at": value}) for _name, value in _BAD_TIMESTAMPS],
 ]
 _BAD_SETTLE_IDS = [
     "key-one-past", "settler-string", "settler-none", "reconciler-string",
     "settled-as-unknown", "settled-as-not-attempted", "settled-as-uppercase",
     "evidence-digest-not-hex", "evidence-digest-bytes",
+    *[f"settled-at-{name}" for name, _value in _BAD_TIMESTAMPS],
 ]
 
 # A settle with no evidence digest, for either outcome: a ``rejected`` settle
@@ -579,6 +635,19 @@ class TestEffectRecordContract:
 
         assert isinstance(_begin(registry), EffectBeginAdmitted)
 
+    @pytest.mark.parametrize("key", [key for _id, key in _BAD_KEYS], ids=[i for i, _key in _BAD_KEYS])
+    def test_a_read_of_a_key_outside_its_bound_is_refused_typed(self, registry, key) -> None:
+        """The read checks the key as the begin and the settle do: a key no
+        begin could record is refused, never answered ``None`` by one registry
+        and a raw encoding error by another."""
+        stored = _admitted(registry)
+
+        with pytest.raises(EffectInputInvalid) as caught:
+            registry.get_effect_record(key)
+
+        assert caught.value.input_name == "key"
+        assert registry.get_effect_record(_KEY) == stored
+
     # -- basis ---------------------------------------------------------------
 
     @pytest.mark.parametrize("count", [1, BASIS_MAX_MEMBERS])
@@ -670,6 +739,39 @@ class TestEffectRecordContract:
         assert outcome.reason == EFFECT_BASIS_STALE_REASON
         assert outcome.stale_members == (basis[1],)
         assert registry.get_effect_record(_KEY) is None
+
+    def test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(
+        self, registry
+    ) -> None:
+        """The limit the guide states for a member without a registration (the
+        registration stays optional): its input is deleted and registered again
+        under a new id at the same path and version. The member that carries
+        the registration it was read under is refused stale. The member without
+        one is found by its path alone, its version matches, and so does the
+        owner generation it read (a new record starts where the old one did),
+        so the begin is admitted. Passing the registration is what sees it."""
+        read = current_basis(
+            registry,
+            BasisInput("invoice.md", 5, with_registration=True),
+            BasisInput("invoice.md", 5, with_generation=True),
+        )
+        with_registration, without_registration = read
+        assert without_registration.registration is None
+        _register_again(registry, "invoice.md")
+        (row,) = registry.basis_rows((), ("invoice.md",))
+        assert row.version == 5
+        assert row.registration != with_registration.registration
+        assert registry.get_owner_generation(row.artifact_id) == without_registration.owner_generation
+
+        refused = _begin(registry, "with-registration", basis=(with_registration,))
+        admitted = _begin(registry, "without-registration", basis=(without_registration,))
+
+        assert isinstance(refused, EffectBeginRefused)
+        assert refused.reason == EFFECT_BASIS_STALE_REASON
+        assert refused.stale_members == (with_registration,)
+        assert registry.get_effect_record("with-registration") is None
+        assert isinstance(admitted, EffectBeginAdmitted)
+        assert admitted.record.basis == (without_registration,)
 
     def test_a_member_whose_path_has_no_record_is_stale(self, registry) -> None:
         basis = (*_basis(registry), EffectBasisMember("never-registered.md", 1))
@@ -807,6 +909,34 @@ class TestEffectRecordContract:
         assert caught.value.input_name == refused
         assert registry.get_effect_record(_KEY) == stored
 
+    @pytest.mark.parametrize("verb", ["begin", "settle", "read"])
+    @pytest.mark.parametrize("key", [key for _id, key in _ECHO_KEYS], ids=[i for i, _key in _ECHO_KEYS])
+    def test_a_refused_key_is_never_repeated_by_its_error(self, registry, verb, key) -> None:
+        """Neither the message nor the repr carries the key, and no encoding
+        error that holds it is chained on: a secret passed as a key cannot
+        reach a log through the refusal."""
+        call = {
+            "begin": lambda: _begin(registry, key),
+            "settle": lambda: _settle(registry, key),
+            "read": lambda: registry.get_effect_record(key),
+        }[verb]
+
+        with pytest.raises(EffectInputInvalid) as caught:
+            call()
+
+        assert caught.value.input_name == "key"
+        _assert_no_echo(caught.value, key)
+
+    @pytest.mark.parametrize("path", [path for _id, path in _ECHO_PATHS], ids=[i for i, _p in _ECHO_PATHS])
+    def test_a_refused_basis_path_is_never_repeated_by_its_error(self, registry, path) -> None:
+        basis = (*_basis(registry), EffectBasisMember(path, 1))
+
+        with pytest.raises(EffectInputInvalid) as caught:
+            _begin(registry, basis=basis)
+
+        assert caught.value.input_name == "basis_members"
+        _assert_no_echo(caught.value, path)
+
 
 # ---------------------------------------------------------------------------
 # Per-registry checks: each registry's own store, construction, and every
@@ -867,11 +997,27 @@ def test_the_store_holds_the_settler_the_evidence_digest_and_the_key_digest(
         assert not {"evidence", "evidence_sha256"} & columns
 
 
+def keeps_a_file(registry: Any) -> bool:
+    """Whether the registry's store is a file, as the store itself reports it:
+    SQLite names no file for a store it keeps in memory, and the in-memory
+    registry has none. Never the registry's type: a SQLite store opened on
+    ``:memory:`` forgets every record when it closes. It asks the store the
+    way the registry does, so the restart test in
+    tests/coordinator/test_effect_records_durability.py is the independent
+    check of the durable flag."""
+    if isinstance(registry, ArtifactRegistry):
+        return False
+    (file_name,) = registry._conn.execute(  # noqa: SLF001 -- the store under test
+        "SELECT file FROM pragma_database_list WHERE name = 'main'"
+    ).fetchone()
+    return file_name != ""
+
+
 def test_the_admission_says_whether_the_record_survives_a_restart(registry) -> None:
     outcome = _begin(registry)
 
     assert isinstance(outcome, EffectBeginAdmitted)
-    assert outcome.durable is (not isinstance(registry, ArtifactRegistry))
+    assert outcome.durable is keeps_a_file(registry)
 
 
 def test_a_refused_begin_adds_no_row(registry) -> None:

@@ -674,7 +674,12 @@ atomic step, before the insert. Nothing was stored and the key stays fresh.
 The refusal carries no record and every stale member as the caller passed it,
 in request order, never only the first. Do not fire: re-read every input that
 moved, decide again, and begin again. A key that is already recorded answers
-by its record instead, whatever the basis."""
+by its record instead, whatever the basis.
+
+A member without a registration is found by its path alone, so it cannot see
+its input deleted and registered again at the same path and version: the
+begin is admitted unless the version, or an owner generation the member
+carries, also moved. Pass the registration the input was read under."""
 
 EFFECT_NOT_FOUND_REASON = "effect_not_found"
 """A settle of a key that has no record. Checked first; nothing was written."""
@@ -1790,9 +1795,9 @@ class EffectRecordUnsupported(CoherenceError):
 
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
-    digest, the basis members, an identity, the settled state or the
-    evidence digest. Raised
-    before anything is stored, so nothing changed.
+    digest, the basis members, an identity, the settled state, the evidence
+    digest or a timestamp. Raised before anything is stored, so nothing
+    changed.
 
     ``input_name`` names the refused input. The message describes the bound and
     never echoes the value, so a value passed in the wrong argument cannot
