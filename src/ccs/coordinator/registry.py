@@ -22,7 +22,7 @@ from typing import (
 )
 from uuid import UUID, uuid4
 
-from ccs.core.basis import canonical_registration
+from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNKNOWN_ARTIFACT_REASON,
@@ -31,14 +31,25 @@ from ccs.core.exceptions import (
 )
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_STATE_UNKNOWN,
     Artifact,
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_key,
+    check_effect_timestamp,
+    check_evidence_digest,
+    check_payload_digest,
+    check_settled_as,
 )
 
 # The registry contract return types (ReclamationSlot / CasResult / CaptureResult)
@@ -67,13 +78,19 @@ from .registry_protocol import (
     UncoverableRun,
     acquire_by_deadline,
     basis_comparands,
+    check_effect_basis_members,
+    check_effect_identity,
+    decide_effect_begin,
+    decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_lookup,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
     require_storable_transfer_status,
+    stale_effect_basis_members,
     transfer_record_live,
 )
 from .retention import RetentionPolicy, collectible_versions
@@ -299,6 +316,13 @@ class ArtifactRegistry:
         # cannot see it. PROCESS-SCOPED like everything here (a fresh instance
         # has no bindings — the declared restart loss). Guarded by ``_lock``.
         self._caller_principals: dict[UUID, tuple[str, str]] = {}
+        # Effect-outcome records: ``{key: record}``, one per caller-owned effect
+        # key. The in-memory mirror of the sqlite ``effect_records`` table, its
+        # own store so no other member can reach it. PROCESS-SCOPED like
+        # everything here: a fresh instance has no records and admits the same
+        # key again, which is why every admission here reports
+        # ``durable=False``. Guarded by ``_lock``.
+        self._effect_records: dict[str, EffectRecord] = {}
         # Conflict-outcome instrumentation (guarantee-ladder U5 / R-4): counts
         # keyed by (artifact_id, agent_id, reason) for the three typed deny
         # reasons, incremented at the SAME branch that constructs the returned
@@ -1522,6 +1546,106 @@ class ArtifactRegistry:
         with self._lock:
             bound = self._caller_principals.get(identity)
         return bound[0] if bound is not None else None
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``; see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        The basis is compared with the records, and the ``unknown`` record
+        inserted, in the hold that found no record, so of two racing begins
+        exactly one is admitted and no writer lands between the compare and
+        the admission. An admission reports ``durable=False``: the record
+        lives as long as this instance, and a fresh one admits the same key
+        again."""
+        with self._lock:
+            check_effect_key(key)
+            check_payload_digest(payload_digest)
+            basis = check_effect_basis_members(basis_members)
+            check_effect_identity(owner, "owner")
+            check_effect_timestamp(begun_at, "begun_at")
+            stored = self._effect_records.get(key)
+            stale = () if stored is not None else self._stale_effect_basis(basis)
+            refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
+            # Library #623 will append this begin's decision-record entry
+            # here, in this hold, whichever way it was decided; nothing is
+            # appended today.
+            if refused is not None:
+                return refused
+            record = EffectRecord(
+                key=key,
+                payload_digest=payload_digest,
+                state=EFFECT_STATE_UNKNOWN,
+                owner=owner,
+                basis=basis,
+                begun_at=begun_at,
+            )
+            self._effect_records[key] = record
+            return EffectBeginAdmitted(record, durable=False)
+
+    def _stale_effect_basis(
+        self, basis: tuple[EffectBasisMember, ...]
+    ) -> tuple[EffectBasisMember, ...]:
+        """The members of ``basis`` the records no longer back. The caller
+        holds ``_lock``, which ``basis_rows`` re-enters, so the rows are read
+        in the hold that applies the answer."""
+        rows = self.basis_rows(*effect_basis_lookup(basis))
+        generations = {row.artifact_id: self._records[row.artifact_id].owner_generation for row in rows}
+        return stale_effect_basis_members(basis, rows, generations)
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome reconciled for ``key``; see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        The record is read and replaced in one hold, so two settles never both
+        land. A refusal writes nothing."""
+        with self._lock:
+            check_effect_key(key)
+            check_effect_identity(settler, "settler")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
+            check_settled_as(settled_as)
+            check_evidence_digest(evidence_digest)
+            check_effect_timestamp(settled_at, "settled_at")
+            answer = decide_effect_settle(
+                self._effect_records.get(key),
+                settler=settler,
+                reconciler=reconciler,
+                settled_as=settled_as,
+                evidence_digest=evidence_digest,
+                settled_at=settled_at,
+            )
+            if isinstance(answer, EffectSettled):
+                self._effect_records[key] = answer.record
+            return answer
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The record for ``key``, or ``None`` for a key never begun here. A
+        key no begin could record raises :class:`EffectInputInvalid`, as on
+        SQLite."""
+        with self._lock:
+            check_effect_key(key)
+            return self._effect_records.get(key)
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)

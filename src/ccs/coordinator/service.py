@@ -21,15 +21,17 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
 from ccs.core import commit_landing
-from ccs.core.basis import (
+from ccs.core.basis import (  # BASIS_MAX_MEMBERS is re-exported: callers import it from here
     ANSWER_HOLD,
     ANSWER_PROCEED,
+    BASIS_MAX_MEMBERS,
     RECOVERY_REDERIVE,
     BasisCheckAnswer,
     BasisCommitAnswer,
     BasisMember,
     CheckedMember,
     CommittedTarget,
+    EffectBasisMember,
     MovedMember,
     ResolvedRow,
     TargetRefusal,
@@ -71,6 +73,7 @@ from ccs.core.exceptions import (
     CoherenceError,
     CommitLanding,
     CommitNotAllowed,
+    EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -94,8 +97,13 @@ from ccs.core.types import (
     CommitAllEntry,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
     EffectFired,
     EffectHeld,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     FetchRequest,
     FetchResponse,
     InvalidationSignal,
@@ -119,6 +127,7 @@ from .registry_protocol import (
     BasisRow,
     CheckpointMember,
     CheckpointRecord,
+    EffectRecordStore,
     RegistryBase,
     SqliteExtended,
     TransferRecord,
@@ -420,11 +429,6 @@ class ReleaseRequest:
     issued_at_tick: int
 
 
-#: The most members one basis may name. A basis is read and compared while the
-#: service and registry locks are held, so its size bounds how long every other
-#: caller waits; it stays far under what one registry statement may bind.
-BASIS_MAX_MEMBERS = 64
-
 #: A lookup-only resolver for the basis check and commit, run once per member
 #: (and once for a commit's target) inside their hold: the id of the row the
 #: member's path reaches, or ``None``, and whether the path is tracked. See
@@ -623,8 +627,16 @@ class CoordinatorService:
         registry: RegistryBase,
         *,
         session_caps: SessionCapsConfig | None = None,
+        effect_reconciler: UUID | None = None,
     ):
         self.registry = registry
+        # The one identity that settles effect-outcome records, or ``None``.
+        # While one is named, only it may settle any key, from any process that
+        # builds its service with it, and every other settler, the key's owner
+        # included, is refused; with none named, a key's owner settles it.
+        # Passed to the registry on every settle rather than stored there, so
+        # the registry keeps no settle authority of its own.
+        self.effect_reconciler = effect_reconciler
         # Snapshot session resource bounds (SB-17 / TX-1, Unit 7 / R14). Defaults
         # to the security-calibrated :class:`SessionCapsConfig` (max_sessions,
         # max_read_set_cardinality, absolute_age_ticks); a deployment or test may
@@ -4158,6 +4170,122 @@ class CoordinatorService:
                 return _verb_answer(record)
             self.registry.set_transfer_status(artifact_id, status)
             return _verb_answer(replace(record, status=status, counterparty=None))
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records: a caller-owned key names one external effect
+    # (a payment, a deploy, a message). A begin records it before the effect
+    # runs, a settle records the outcome the caller reconciled after it, and
+    # a read returns the record. The registry decides every answer; these
+    # verbs add no decision of their own.
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        caller: UUID,
+        begun_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``, before it runs.
+
+        ``caller`` is the caller principal's session-level identity, as the
+        transfer verbs take it. It becomes the record's owner, the identity
+        that may settle the key while no reconciler is named (see
+        :meth:`effect_settle`). ``begun_at`` is wall-clock epoch seconds. The
+        answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        Branch on its type, never on ``record.state``.
+
+        ``abort`` is the handler watchdog's: set before the registry lock is
+        won, nothing is written (``WatchdogAbandoned``) and the key stays
+        fresh.
+
+        Raises:
+            EffectRecordUnsupported: the registry keeps no effect records.
+                Nothing reached it, and no record is kept here instead.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_begin(
+                key,
+                payload_digest=payload_digest,
+                basis_members=basis_members,
+                owner=caller,
+                begun_at=begun_at,
+            )
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        caller: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome ``caller`` reconciled for ``key``, after the
+        effect: ``settled_as`` (``confirmed`` or ``rejected``) at
+        ``settled_at`` (wall-clock epoch seconds), with ``evidence_digest``,
+        the lowercase SHA-256 hex digest ``caller`` computed over its own
+        proof that the effect was applied or, for ``rejected``, was not. The
+        proof itself never reaches the library.
+
+        ``caller`` is the settler, stored on the record. While
+        :attr:`effect_reconciler` is named, only it may settle
+        (``effect_reconciler_only`` otherwise); with none named, only the
+        identity that began the key may (``effect_not_owner`` otherwise). The
+        answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        ``abort`` as for :meth:`effect_begin`: set before the lock is won,
+        the record is left as it was.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_settle(
+                key,
+                settler=caller,
+                settled_as=settled_as,
+                evidence_digest=evidence_digest,
+                settled_at=settled_at,
+                reconciler=self.effect_reconciler,
+            )
+
+    def get_effect_record(
+        self, key: str, *, abort: threading.Event | None = None
+    ) -> EffectRecord | None:
+        """The record for ``key``, or ``None`` for a key never begun, as the
+        registry returned it. Read-only. ``abort`` as for
+        :meth:`effect_begin`.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+            EffectInputInvalid: a key outside the effect key bound; the
+                error never repeats the key.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.get_effect_record(key)
+
+    def _effect_store(self) -> EffectRecordStore:
+        """The registry as an effect-record store, or
+        :class:`EffectRecordUnsupported` before any call reaches it. Never a
+        record kept in this process instead: one lost with the process would
+        admit the same key again."""
+        registry = self.registry
+        if not isinstance(registry, EffectRecordStore):
+            raise EffectRecordUnsupported(
+                f"the registry in use ({type(registry).__name__}) keeps no effect records"
+            )
+        return registry
 
     def invalidate(
         self,

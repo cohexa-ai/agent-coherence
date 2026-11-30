@@ -808,9 +808,11 @@ def _principal_table_shape(db_path: Path) -> list[tuple]:
 
 def _revert_to_v7_shape(db_path: Path) -> None:
     """A current db rewound to what a v7 build produced: no principal table,
-    no v9 transfer-record table, and no v10 checkpoint columns (#191)."""
+    no v9 transfer-record table, no v10 checkpoint columns (#191), and no v11
+    effect table."""
     conn = sqlite3.connect(str(db_path))
     try:
+        conn.execute("DROP TABLE IF EXISTS effect_records")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(workspace_checkpoints)")}
         for column in ("receiver", "registered_by"):
             if column in columns:
@@ -839,8 +841,8 @@ def test_fresh_db_is_created_with_the_principal_table(tmp_path: Path) -> None:
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 10
-    assert _user_version(db) == 10
+    assert SCHEMA_USER_VERSION == 11
+    assert _user_version(db) == 11
     assert "caller_principals" in _tables(db)
 
 
@@ -859,7 +861,7 @@ def test_v7_db_gains_the_principal_table_and_keeps_its_data(tmp_path: Path) -> N
             identity=identity, mint_nonce=_nonce()
         )
         assert reg.get_caller_principal(identity) == principal
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
 
 
 def test_v6_origin_walk_lands_the_table_at_the_head_stamp(tmp_path: Path) -> None:
@@ -877,7 +879,7 @@ def test_v6_origin_walk_lands_the_table_at_the_head_stamp(tmp_path: Path) -> Non
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert "caller_principals" in _tables(db)
 
 
@@ -933,7 +935,7 @@ def test_a_crash_before_the_v8_stamp_leaves_a_bootable_v7(tmp_path: Path) -> Non
     assert "caller_principals" not in _tables(db)
     with SqliteArtifactRegistry(db):
         pass
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert "caller_principals" in _tables(db)
 
 
@@ -950,6 +952,8 @@ def test_a_v8_stamp_without_the_principal_table_is_refused(tmp_path: Path, stamp
             pass
     conn = sqlite3.connect(str(forged))
     try:
+        if stamp < 11:
+            conn.execute("DROP TABLE effect_records")
         if stamp < 10:
             conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN receiver")
             conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN registered_by")

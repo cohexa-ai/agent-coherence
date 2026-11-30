@@ -34,9 +34,10 @@ registry classes themselves (the registries import this module's Protocols under
 
 from __future__ import annotations
 
+import hmac
 import time
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Event
 from typing import (
     Any,
@@ -50,9 +51,19 @@ from typing import (
 )
 from uuid import UUID
 
+from ccs.core.basis import BASIS_MAX_MEMBERS, EffectBasisMember, ResolvedRow, classify_member
 from ccs.core.exceptions import (
     CHECKPOINT_ALREADY_REGISTERED_REASON,
     CHECKPOINT_NOT_THE_RECEIVER_REASON,
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_NOT_FOUND_REASON,
+    EFFECT_NOT_OWNER_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_HELD_REASON,
@@ -61,11 +72,15 @@ from ccs.core.exceptions import (
     HANDOFF_SUCCESSOR_UNKNOWN_REASON,
     HANDOFF_VERSION_UNCONFIRMED_REASON,
     CheckpointRegistrationRefused,
+    EffectInputInvalid,
     ForgetRefused,
     RegistryLockTimeout,
 )
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_SETTLED_STATES,
+    EFFECT_STATE_CONFIRMED,
+    EFFECT_STATE_UNKNOWN,
     TRANSFER_STATUS_DECLINED,
     TRANSFER_STATUS_PENDING,
     TRANSFER_STATUS_SUPERSEDED,
@@ -75,10 +90,18 @@ from ccs.core.types import (
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_evidence_digest,
+    check_settled_as,
+    utf8_bytes_or_none,
 )
 
 from .fold_merge import NameKind
@@ -925,6 +948,218 @@ def forget_refusal(agent_id: UUID, artifact_id: UUID) -> ForgetRefused:
     )
 
 
+# ---------------------------------------------------------------------------
+# Effect-outcome record decisions. Both registries call these with the record
+# they hold for a key, inside the hold or transaction that applies the answer,
+# so the begin and settle rules cannot drift between them. The two input checks
+# below are shared the same way: both registries refuse the same basis and the
+# same identities before anything is stored, and so is the basis re-check: each
+# registry reads the rows the basis names inside the begin's hold or
+# transaction, and the stale members are decided from them here.
+# ---------------------------------------------------------------------------
+
+
+def check_effect_basis_members(basis_members: object) -> tuple[EffectBasisMember, ...]:
+    """The basis in the caller's order, or :class:`EffectInputInvalid` for one a
+    record cannot hold: not a sequence, empty, past :data:`BASIS_MAX_MEMBERS`,
+    a member that is not an :class:`EffectBasisMember`, a path that does not
+    encode as UTF-8 or holds a NUL (the rule the key follows), or a path or a
+    registration named twice (one input would then carry two reads)."""
+    if isinstance(basis_members, (str, bytes)) or not isinstance(basis_members, Sequence):
+        raise EffectInputInvalid("basis_members", "a basis is a sequence of effect basis members")
+    members = tuple(basis_members)
+    if not 1 <= len(members) <= BASIS_MAX_MEMBERS:
+        raise EffectInputInvalid("basis_members", f"a basis names 1 to {BASIS_MAX_MEMBERS} members")
+    if not all(isinstance(member, EffectBasisMember) for member in members):
+        raise EffectInputInvalid("basis_members", "every basis member must be an EffectBasisMember")
+    paths = [member.path for member in members]
+    # A lone surrogate (``os.fsdecode`` of a non-UTF-8 file name) cannot be
+    # bound by SQLite and would read as stale in memory, and a NUL is refused
+    # as check_effect_key refuses one. Both are checked here, before any row
+    # is read, so both registries answer alike.
+    encoded_paths = [utf8_bytes_or_none(path) for path in paths]
+    if any(encoded is None or b"\x00" in encoded for encoded in encoded_paths):
+        raise EffectInputInvalid("basis_members", "every basis path must be UTF-8 text with no NUL")
+    registrations = [m.registration for m in members if m.registration is not None]
+    if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
+        raise EffectInputInvalid("basis_members", "a basis names each path and each registration once")
+    return members
+
+
+def check_effect_identity(identity: object, input_name: str) -> None:
+    """Raise :class:`EffectInputInvalid`, naming ``input_name``, unless
+    ``identity`` is a UUID: a caller principal's identity, the only form a
+    settle compares (the owner, the settler and a named reconciler)."""
+    if not isinstance(identity, UUID):
+        raise EffectInputInvalid(input_name, f"{input_name} must be a caller principal's identity UUID")
+
+
+def effect_basis_lookup(basis: Sequence[EffectBasisMember]) -> tuple[list[str], list[str]]:
+    """The ``(registrations, names)`` to hand :meth:`RegistryBase.basis_rows`
+    for ``basis``: every registration a member carries and every member's
+    path, the rows :func:`stale_effect_basis_members` decides from."""
+    registrations = [member.registration for member in basis if member.registration is not None]
+    return registrations, [member.path for member in basis]
+
+
+def stale_effect_basis_members(
+    basis: Sequence[EffectBasisMember],
+    rows: Sequence[BasisRow],
+    owner_generations: Mapping[UUID, int],
+) -> tuple[EffectBasisMember, ...]:
+    """Every member of ``basis`` the store no longer backs, as passed and in
+    request order, never only the first. Pure.
+
+    ``rows`` is what :meth:`RegistryBase.basis_rows` returned for
+    :func:`effect_basis_lookup` of ``basis``, and ``owner_generations`` the
+    current owner generation of each of those rows, both read in the begin's
+    own hold or transaction. A member is found as the basis check finds one in
+    process: by its registration when it carries one, and then only while
+    that row still carries the member's path; otherwise by its path, and only
+    when exactly one row carries it (the in-memory registry lets two records
+    share a name, and a member without a registration cannot say which it
+    read, nor see its input deleted and registered again at the same path
+    and version). It is stale when the basis check's classifier gives it a
+    reason (no record, another registration, another version), or when it
+    carries an owner generation and the row's differs: the grant was reclaimed
+    or released with the version unchanged. ``None`` says no generation was
+    read and is never compared."""
+    return tuple(
+        member for member in basis if _effect_member_is_stale(member, rows, owner_generations)
+    )
+
+
+def _effect_member_is_stale(
+    member: EffectBasisMember, rows: Sequence[BasisRow], owner_generations: Mapping[UUID, int]
+) -> bool:
+    row, name_held = _effect_member_row(member, rows)
+    reason = classify_member(
+        recorded_version=member.version,
+        recorded_registration=member.registration,
+        is_tracked=True,
+        row=None if row is None else ResolvedRow(row.version, row.registration),
+        name_held_by_other_record=name_held,
+    )
+    if reason is not None or row is None:
+        return True
+    return (
+        member.owner_generation is not None
+        and owner_generations.get(row.artifact_id) != member.owner_generation
+    )
+
+
+def _effect_member_row(
+    member: EffectBasisMember, rows: Sequence[BasisRow]
+) -> tuple[BasisRow | None, bool]:
+    """The row ``member`` read, or ``None`` with whether some other record
+    carries its path (a replacement rather than a vanish)."""
+    if member.registration is not None:
+        found = next((row for row in rows if row.registration == member.registration), None)
+        if found is not None and found.name == member.path:
+            return found, False
+        return None, found is not None or any(row.name == member.path for row in rows)
+    named = [row for row in rows if row.name == member.path]
+    return (named[0], False) if len(named) == 1 else (None, bool(named))
+
+
+def decide_effect_begin(
+    stored: EffectRecord | None,
+    payload_digest: str,
+    *,
+    stale_members: Sequence[EffectBasisMember],
+) -> EffectBeginRefused | None:
+    """Decide a begin on a key from the record already stored for it and the
+    basis members the store no longer backs. Pure.
+
+    The stored record answers first. Any stored record refuses, carrying that
+    record, so the caller sees the stored digest, whatever the basis: a retry
+    whose inputs moved since the first attempt must still learn that the
+    first attempt may have fired.
+
+    - stored ``unknown``, whatever ``payload_digest`` is:
+      ``effect_outcome_unknown``. The first attempt may already have fired, and
+      a retry that re-derived its payload must not read as another effect;
+    - stored ``confirmed`` or ``rejected`` with another digest:
+      ``effect_payload_mismatch``;
+    - stored ``confirmed`` with the same digest: ``effect_already_confirmed``;
+    - stored ``rejected`` with the same digest: ``effect_key_rejected``.
+
+    Only the two settled states are read as settled; any other stored state
+    answers ``effect_outcome_unknown``.
+
+    Only when ``stored`` is ``None`` is the basis consulted:
+    ``stale_members`` (from :func:`stale_effect_basis_members`) non-empty
+    refuses ``effect_basis_stale``, carrying every one of them and no record,
+    and the registry stores nothing; empty admits (``None``), and the
+    registry then inserts the ``unknown`` record. A registry reads the basis
+    only when its read found no record, and passes ``()`` otherwise.
+    """
+    if stored is None:
+        if stale_members:
+            return EffectBeginRefused(EFFECT_BASIS_STALE_REASON, stale_members=tuple(stale_members))
+        return None
+    if stored.state not in EFFECT_SETTLED_STATES:
+        return EffectBeginRefused(EFFECT_OUTCOME_UNKNOWN_REASON, stored)
+    if stored.payload_digest != payload_digest:
+        return EffectBeginRefused(EFFECT_PAYLOAD_MISMATCH_REASON, stored)
+    if stored.state == EFFECT_STATE_CONFIRMED:
+        return EffectBeginRefused(EFFECT_ALREADY_CONFIRMED_REASON, stored)
+    return EffectBeginRefused(EFFECT_KEY_REJECTED_REASON, stored)
+
+
+def decide_effect_settle(
+    stored: EffectRecord | None,
+    *,
+    settler: UUID,
+    reconciler: UUID | None,
+    settled_as: str,
+    evidence_digest: str,
+    settled_at: float,
+) -> EffectSettled | EffectSettleRefused:
+    """Decide a settle of a key from the record stored for it. Pure.
+
+    ``settled_as`` must be ``confirmed`` or ``rejected``, and
+    ``evidence_digest`` a lowercase SHA-256 hex digest for either
+    (:class:`~ccs.core.exceptions.EffectInputInvalid` otherwise, before
+    anything else is read), so a settle never produces any other state and
+    never a settled record without its proof's digest. Then, in order:
+
+    - no stored record: ``effect_not_found``, carrying no record;
+    - the settle authority. While a ``reconciler`` is named, ``settler`` must
+      be it, else ``effect_reconciler_only``: the owner is then refused like
+      any other identity. With none named, ``settler`` must be the identity
+      that began the key, else ``effect_not_owner``. Either comparison is
+      constant-time on the UUIDs' bytes;
+    - the stored record is not ``unknown``: ``effect_already_settled``,
+      carrying the stored state, settler and evidence digest.
+
+    Every refusal carries the stored record. Otherwise the answer is
+    :class:`EffectSettled` with the record to write: the stored one moved to
+    ``settled_as`` at ``settled_at``, settled by ``settler`` with
+    ``evidence_digest``, and everything the begin recorded unchanged.
+    """
+    check_settled_as(settled_as)
+    check_evidence_digest(evidence_digest)
+    if stored is None:
+        return EffectSettleRefused(EFFECT_NOT_FOUND_REASON)
+    if reconciler is not None:
+        if not hmac.compare_digest(reconciler.bytes, settler.bytes):
+            return EffectSettleRefused(EFFECT_RECONCILER_ONLY_REASON, stored)
+    elif not hmac.compare_digest(stored.owner.bytes, settler.bytes):
+        return EffectSettleRefused(EFFECT_NOT_OWNER_REASON, stored)
+    if stored.state != EFFECT_STATE_UNKNOWN:
+        return EffectSettleRefused(EFFECT_ALREADY_SETTLED_REASON, stored)
+    return EffectSettled(
+        replace(
+            stored,
+            state=settled_as,
+            settled_at=settled_at,
+            settled_by=settler,
+            evidence_digest=evidence_digest,
+        )
+    )
+
+
 @runtime_checkable
 class RegistryBase(Protocol):
     """The registry contract the service layer (:class:`CoordinatorService`)
@@ -1471,6 +1706,104 @@ class ForeignWriteDetection(Protocol):
     def record_foreign_write(
         self, artifact_id: UUID, outcome: str, disk_hash: str
     ) -> bool:
+        ...
+
+
+@runtime_checkable
+class EffectRecordStore(Protocol):
+    """The effect-outcome record's own surface, deliberately NOT part of
+    :class:`RegistryBase` or :class:`SqliteExtended`.
+
+    Both of those are ``runtime_checkable`` and ``isinstance``-checked, and a
+    structural check passes only when EVERY member is present. Folding these
+    verbs in would stop every backend that implements the coordination surface
+    but keeps no effect records from satisfying them, the reason
+    :class:`ForeignWriteDetection` stands apart too. A backend may implement
+    this surface independently. The service answers an effect verb on a
+    registry without it with
+    :class:`~ccs.core.exceptions.EffectRecordUnsupported`, and never keeps a
+    record in its own process instead: a record lost with that process would
+    admit the same key again.
+
+    A record names one external effect (a payment, a deploy, a message) under
+    a caller-owned key. Its states describe that effect, which lives outside
+    the library: the registry stores what the caller reports and never
+    verifies it. No other registry member writes an effect record, and only
+    :meth:`effect_settle` produces ``confirmed`` or ``rejected``. No hold or
+    transaction spans the effect itself: a begin commits before the effect
+    runs, and a settle is fenced after it.
+
+    The key, the payload digest, the settled state and the evidence digest
+    are strings side by side, so every argument after ``key`` is
+    keyword-only: a positional swap would store one as another.
+
+    Every record stores the SHA-256 of its key beside the key. No record holds
+    raw settle evidence: a settle carries only the digest the caller computed
+    over its own proof.
+    """
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``, before it runs.
+
+        Inserts an ``unknown`` record holding ``payload_digest`` (the payload
+        itself is never stored), ``basis_members`` in order, ``owner`` (the
+        caller principal's identity) and ``begun_at`` (wall-clock epoch
+        seconds), only when ``key`` has no record. One atomic step (sqlite:
+        one ``BEGIN IMMEDIATE``; in memory: one lock hold), so of two begins
+        racing on a key exactly one is admitted, and committed before it
+        answers. A recorded key is refused as :func:`decide_effect_begin`
+        decides, writing nothing and reading no basis row, whatever the
+        basis. On a key with no record, the same atomic step first re-checks
+        the basis: the rows :func:`effect_basis_lookup` names and their owner
+        generations are read inside it, and any member
+        :func:`stale_effect_basis_members` finds stale refuses
+        ``effect_basis_stale``, carrying every stale member and no record,
+        and nothing is stored.
+
+        Branch on the outcome's type, never on ``record.state``: an admission
+        and an ``effect_outcome_unknown`` refusal carry records that look
+        alike. :attr:`EffectBeginAdmitted.durable` says whether the record
+        survives a process restart."""
+        ...
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome reconciled for ``key``, after the effect: move
+        its ``unknown`` record to ``settled_as`` (``confirmed`` or
+        ``rejected``) at ``settled_at``, storing ``settler`` and
+        ``evidence_digest`` (the lowercase SHA-256 hex digest the settler
+        computed over its own proof; required for either outcome).
+
+        ``reconciler`` is the identity the coordinator names as the one
+        settler of every key, passed on each call, or ``None`` when it names
+        none: then only the key's owner settles it. Decided by
+        :func:`decide_effect_settle` from the record read in the same atomic
+        step that writes it, and the write is fenced on the record still
+        being ``unknown``, so two settles never both land and a settled
+        record never changes again. A refusal writes nothing."""
+        ...
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """Return the record for ``key``, or ``None`` for a key never begun
+        (``not_attempted`` is never stored). A plain read. A key outside the
+        effect key bound raises :class:`~ccs.core.exceptions.EffectInputInvalid`,
+        which never repeats the key."""
         ...
 
 
