@@ -1,21 +1,24 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The shipped registry tests for checkpoints and their registration claim,
-transfer records, caller principals, forgetting an agent, foreign-write
-detection, conflict counts, the basis commit and the read-generation fence,
-run unchanged against the SQLite registry and the Postgres binding, with
-the conformance kit's session, basis and forget scenarios and this module's
-own tests of heartbeats, reclamation records, holders, preemption notices,
-the extended reads and the status snapshot.
+"""The shipped registry tests for checkpoints, their registration claim and
+the coordinator service's restore registration, transfer records, caller
+principals, forgetting an agent, foreign-write detection, conflict counts,
+the basis commit and the read-generation fence, run unchanged against the
+SQLite registry and the Postgres binding, with the conformance kit's commit,
+fence, epoch, session, basis, forget and liveness-source scenarios and this
+module's own tests of heartbeats, reclamation records, holders, preemption
+notices, the extended reads and the status snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
 ``registry_factory`` builds for each backend: same assertions, two backends.
-The caller-principal module's ``svc`` fixture comes with its tests, under the
-same name, so its service is built over this module's registry.
-The conformance kit's session, basis and forget scenarios take the factory
-itself.
+The caller-principal module's ``svc`` fixture and the workspace-registration
+module's ``service`` fixture come with their tests, under the same names, so
+each service is built over this module's registry.
+The conformance kit's scenarios take the factory itself. The liveness-source
+scenario checks that the store keeps the heartbeat tick the caller sent, as
+given, which the binding does as the shipped registries do.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
 (psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
@@ -170,16 +173,9 @@ SQLite file directly. Left out:
   ``test_reclaim_trigger_constants_are_equal_across_registries``: they take
   no registry.
 
-Not collected, though nothing in them needs what the binding lacks:
-
-- Every test in ``test_workspace_registration.py`` not named above: they
-  drive the coordinator service's restore registration through that
-  module's ``service`` fixture, which this module does not import.
-- The kit's commit, fence, epoch and liveness-source scenarios, which
-  ``tests/backend_conformance/test_shipped_backends.py`` runs on the shipped
-  registries; the binding's own tests in ``test_postgres_registry.py`` cover
-  its commits, fence and grant transitions, races between processes
-  included.
+From ``test_workspace_registration.py``, every test that takes the
+``registry`` or ``service`` fixture is collected; the three it leaves out
+build their own registries, as named above.
 """
 
 from __future__ import annotations
@@ -200,6 +196,7 @@ from ccs.core.states import MESIState
 from ccs.core.types import Artifact
 from tests.backend_conformance import kit
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
+from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 
 _SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
@@ -282,7 +279,42 @@ _COLLECTED = {
         "test_pin_refcount_never_negative",
         "test_pin_refcount_unknown_checkpoint_raises",
     ),
-    "tests.coordinator.test_workspace_registration": ("test_registry_refuses_a_pre_registered_header",),
+    "tests.coordinator.test_workspace_registration": (
+        "test_empty_writes_typed_empty_never_calls_commit_all",
+        "test_unknown_checkpoint_raises_typed_checkpoint_unknown",
+        "test_duplicate_paths_and_blank_fingerprint_rejected",
+        "test_first_observation_mints_hash_only_at_v1_and_skips",
+        "test_known_artifact_commits_forward_and_invalidates_peer",
+        "test_hash_identical_member_skipped_no_bump",
+        "test_pessimistic_holder_refuses_batch_all_or_nothing",
+        "test_superseded_controller_refused_by_fence",
+        "test_abort_event_fails_commit_path_closed",
+        "test_registered_status_accepted_and_round_trips",
+        "test_workspace_member_registered_pure_read_never_mints",
+        "test_non_member_path_refused_before_any_mint",
+        "test_non_member_path_never_bumps_a_known_artifact",
+        "test_member_at_foreign_fingerprint_refused",
+        "test_member_captured_without_fingerprint_matches_nothing",
+        "test_membership_refusal_is_all_or_nothing",
+        "test_owner_authorizes_nothing_any_controller_may_register",
+        "test_second_controller_refused_already_registered",
+        "test_same_controller_retry_is_idempotent_and_says_so",
+        "test_empty_write_set_claims_the_checkpoint",
+        "test_named_receiver_binds_the_registration",
+        "test_receiver_check_precedes_membership",
+        "test_claim_survives_a_held_registration",
+        "test_concurrent_claim_loser_refused_before_resolution",
+        "test_abort_event_fails_the_claim_closed",
+        "test_already_registered_precedes_membership",
+        "test_concurrent_own_retry_reports_retry_from_the_claim",
+        "test_non_receiver_cannot_drive_restore_progress",
+        "test_rival_of_the_registrant_cannot_drive_restore_progress",
+        "test_progress_controller_gate_unknown_checkpoint_is_keyerror",
+        "test_abort_event_fails_a_gated_progress_write_closed",
+        "test_a_claim_cannot_land_between_the_progress_gate_and_its_write",
+        "test_registry_claim_first_wins_and_never_rebinds",
+        "test_registry_refuses_a_pre_registered_header",
+    ),
     "tests.coordinator.test_forget_agent": (
         "test_forgetting_an_ended_identity_removes_its_rows_and_heartbeat",
         "test_forgetting_removes_the_identitys_queued_notices",
@@ -464,6 +496,72 @@ def test_moved_basis_reports_every_move_and_writes_nothing(registry_factory: Any
 
 def test_forget_agent_forgets_only_an_ended_identity(registry_factory: Any) -> None:
     kit.assert_forget_agent_forgets_only_an_ended_identity(registry_factory)
+
+
+# These two race writers on handles of their own, and the SQLite arm's
+# handles share one file, whose single-writer lock would refuse the second:
+# as in the shipped-backends suite, they run without it, so what they prove is
+# what the store's own transactions arbitrate.
+@pytest.mark.usefixtures("two_writer_store")
+def test_cas_arbitration_one_winner(registry_factory: Any) -> None:
+    kit.assert_cas_arbitration_one_winner(registry_factory)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_single_writer_under_contention(registry_factory: Any) -> None:
+    kit.assert_single_writer_under_contention(registry_factory)
+
+
+def test_fence_rejects_superseded_read_generation(registry_factory: Any) -> None:
+    kit.assert_fence_rejects_superseded_read_generation(registry_factory)
+
+
+def test_peer_fetch_does_not_rearm_superseded_read_generation(registry_factory: Any) -> None:
+    kit.assert_peer_fetch_does_not_rearm_superseded_read_generation(registry_factory)
+
+
+def test_epoch_moves_on_voluntary_release(registry_factory: Any) -> None:
+    kit.assert_epoch_moves_on_voluntary_release(registry_factory)
+
+
+def test_epoch_moves_on_handoff(registry_factory: Any) -> None:
+    kit.assert_epoch_moves_on_handoff(registry_factory)
+
+
+def test_sweep_reclaim_records_its_cause(registry_factory: Any) -> None:
+    kit.assert_sweep_reclaim_records_its_cause(registry_factory)
+
+
+def test_version_and_generation_pair_is_untearable(registry_factory: Any) -> None:
+    kit.assert_version_and_generation_pair_is_untearable(registry_factory)
+
+
+def test_fence_admits_absent_read_generation(registry_factory: Any) -> None:
+    kit.assert_fence_admits_absent_read_generation(registry_factory)
+
+
+def test_commit_cas_refusals_carry_the_generation_pair(registry_factory: Any) -> None:
+    kit.assert_commit_cas_refusals_carry_the_generation_pair(registry_factory)
+
+
+def test_commit_all_refusals_carry_each_members_generation_pair(registry_factory: Any) -> None:
+    kit.assert_commit_all_refusals_carry_each_members_generation_pair(registry_factory)
+
+
+def test_fenced_persist_raise_carries_the_generation_pair(registry_factory: Any) -> None:
+    kit.assert_fenced_persist_raise_carries_the_generation_pair(registry_factory)
+
+
+def test_commit_refusal_pairs_come_from_the_decision_snapshot(registry_factory: Any) -> None:
+    kit.assert_commit_refusal_pairs_come_from_the_decision_snapshot(registry_factory)
+
+
+def test_fenced_persist_raise_pair_comes_from_the_decision_snapshot(registry_factory: Any) -> None:
+    kit.assert_fenced_persist_raise_pair_comes_from_the_decision_snapshot(registry_factory)
+
+
+def test_declared_liveness_source_matches_contract(registry_factory: Any) -> None:
+    kit.assert_declared_liveness_source_matches_contract(registry_factory)
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------
