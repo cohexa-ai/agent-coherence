@@ -104,7 +104,7 @@ class _LifecycleMixin(_ConnectionMixin):
     def get_content(self, artifact_id: UUID) -> bytes | None:
         """Empty bytes for an artifact this tenant has, None for any other:
         the store keeps no bodies, so empty bytes stand for the body."""
-        return b"" if self._read(_SQL_ARTIFACT_EXISTS, _key(artifact_id)) else None
+        return b"" if self.has_artifact(artifact_id) else None
 
     def get_content_at_version(self, artifact_id: UUID, version: int) -> NoReturn:
         """Refused: no version's body is retained. Raises

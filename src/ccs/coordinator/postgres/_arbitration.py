@@ -238,7 +238,11 @@ class _ArbitrationMixin(_CounterMixin):
         write = _CasWrite(expected_version, content_hash, size_tokens)
         params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
-        result = _cas_result(artifact_id, row, content_hash)
+        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row, content_hash))
+
+    def _fire_if_refused(self, artifact_id: UUID, agent_id: UUID, result: CasResult) -> CasResult:
+        """``result``, after firing this process's conflict callbacks when it is
+        a refusal: one rule for the single and the basis commit."""
         if isinstance(result, ConflictDetail):
             self._fire_conflict_callbacks([(artifact_id, agent_id, result.reason)])
         return result
@@ -278,10 +282,7 @@ class _ArbitrationMixin(_CounterMixin):
         (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
         if row[0] == OUTCOME_BASIS_MOVED:
             return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
-        result = _cas_result(artifact_id, row[:7], content_hash)
-        if isinstance(result, ConflictDetail):
-            self._fire_conflict_callbacks([(artifact_id, agent_id, result.reason)])
-        return result
+        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row[:7], content_hash))
 
     def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
         """Every row whose registration (its id, dashed) or exact name is
