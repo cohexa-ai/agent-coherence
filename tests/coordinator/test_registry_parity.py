@@ -1,12 +1,13 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The shipped registry tests for sessions, checkpoints, transfer records,
-artifact registration, caller principals, forgetting an agent, foreign-write
+"""The shipped registry tests for checkpoints and their registration claim,
+transfer records, caller principals, forgetting an agent, foreign-write
 detection, conflict counts, the basis commit and the read-generation fence,
 run unchanged against the SQLite registry and the Postgres binding, with
-this module's own tests of heartbeats, reclamation records, holders,
-preemption notices, the extended reads and the status snapshot.
+the conformance kit's session, basis and forget scenarios and this module's
+own tests of heartbeats, reclamation records, holders, preemption notices,
+the extended reads and the status snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -37,21 +38,40 @@ Left out, with the reason each cannot run on the binding as written:
   ``test_a_migrated_table_enforces_the_cascade``: SQLite internals, reopen,
   read-only handles or migrations; the binding's own tests cover the unknown
   cause and the aging rule.
-- ``test_v3_to_v4_to_v5_walk_lands_v5_ddl_at_v5_stamp``,
+- ``test_fresh_db_is_created_at_the_head_with_the_transfer_table``,
+  ``test_a_migrated_transfer_table_equals_a_fresh_one``,
+  ``test_v7_origin_walk_lands_the_transfer_table_at_the_head_stamp``,
+  ``test_a_crash_before_the_v9_stamp_leaves_a_bootable_v8`` and
+  ``test_a_v9_stamp_without_the_transfer_table_is_refused``: SQLite schema
+  steps; the binding's tables are the provisioning script's.
+- ``test_fresh_v5_init_complete``,
+  ``test_v3_to_v4_to_v5_walk_lands_v5_ddl_at_v5_stamp``,
   ``test_v4_to_v5_preserves_existing_data``,
-  ``test_sigkill_mid_v4_to_v5_migration_leaves_bootable_pre_state`` and
-  ``test_sqlite_checkpoint_survives_reopen``: SQLite migrations and reopen.
+  ``test_sigkill_mid_v4_to_v5_migration_leaves_bootable_pre_state``,
+  ``test_v5_stamp_without_checkpoint_tables_is_refused``,
+  ``test_node_v3_db_still_refused`` and
+  ``test_sqlite_checkpoint_survives_reopen``: SQLite schema steps, migrations
+  and reopen.
 - ``test_memory_eviction_ages_from_the_records_own_update_alone``,
   ``test_inmemory_checkpoints_are_process_scoped`` and
   ``test_parity_same_sequence_same_observable_state``: they build in-memory
   registries themselves.
-- The other registration-claim tests in ``test_workspace_registration.py``:
-  they create the checkpoint through the coordinator service; the binding's
-  own test races two claimants.
+- ``test_in_memory_first_observation_race_mints_one_artifact``,
+  ``test_concurrent_claimants_have_exactly_one_winner`` and
+  ``test_receiver_and_claim_survive_a_restart`` in
+  ``test_workspace_registration.py``: they build in-memory or SQLite
+  registries themselves, to gate a name scan, race claimants over one
+  in-memory registry or one SQLite file, or reopen one. The binding's own
+  tests race two registration claimants and two coordinators resolving one
+  path.
 - The kit's restart-survival scenario: its surviving branch needs a store
   file and served bytes, and the binding is hash-only, so a session read goes
   to the data plane. The binding's own tests read one session from two
   registries.
+- The kit's scenario that a peer cannot land between the basis compare and
+  the commit: it wraps the registry's named compare step, and the binding
+  compares inside the store's commit function, which has no such step. The
+  binding's own tests race basis commits on each other's basis.
 - ``test_a_restart_forgets_no_committer_on_its_own``,
   ``test_a_forget_that_fails_partway_changes_nothing`` and
   ``test_a_read_only_registry_refuses_to_forget``: they build SQLite
@@ -149,6 +169,17 @@ SQLite file directly. Left out:
   ``test_stale_read_generation_treats_a_malformed_pair_as_absent`` and
   ``test_reclaim_trigger_constants_are_equal_across_registries``: they take
   no registry.
+
+Not collected, though nothing in them needs what the binding lacks:
+
+- Every test in ``test_workspace_registration.py`` not named above: they
+  drive the coordinator service's restore registration through that
+  module's ``service`` fixture, which this module does not import.
+- The kit's commit, fence, epoch and liveness-source scenarios, which
+  ``tests/backend_conformance/test_shipped_backends.py`` runs on the shipped
+  registries; the binding's own tests in ``test_postgres_registry.py`` cover
+  its commits, fence and grant transitions, races between processes
+  included.
 """
 
 from __future__ import annotations

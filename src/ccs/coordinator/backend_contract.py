@@ -304,15 +304,31 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "base",
         "Seeds a new artifact + initial content (register_artifact). A durable "
-        "insert, individually atomic, but not part of a single-writer RMW — an "
-        "artifact has no competing writer at first observation.",
+        "insert, individually atomic, but not part of a single-writer RMW — on "
+        "the shipped registries an artifact has no competing writer at first "
+        "observation, since one process's registry lock orders every "
+        "registration. On a store several coordinators share, two of them can "
+        "first observe one name at once, so the shared Postgres registry "
+        "serializes each name instead: registering, resolving and removing take "
+        "a per-name lock in the store, so one name gets one live id and a "
+        "registration waits out a removal of that name in flight.",
     ),
     MemberContract(
         "remove_artifact",
         MemberClass.INDEPENDENT,
         "base",
         "Deletes an artifact (delete). Individually durable; not part of the "
-        "version-CAS/grant boundary (delete does not arbitrate a writer).",
+        "version-CAS/grant boundary (delete does not arbitrate a writer): on the "
+        "shipped registries one process's registry lock orders it against "
+        "every writer. A store several coordinators share has no such lock, so "
+        "the shared Postgres registry removes anchor-first: it deletes the "
+        "artifact's anchor row before anything else, which serializes the "
+        "removal with every writer of that artifact as a commit's own anchor "
+        "does — a writer already holding the anchor finishes first, and every "
+        "later one finds the artifact missing. It still arbitrates no writer: "
+        "the removal deletes the artifact whoever holds it. The holder signals "
+        "service.delete sends are read in an earlier call, so on a shared store "
+        "they can miss a grant made through another coordinator in between.",
     ),
     MemberContract(
         "record_heartbeat",

@@ -49,7 +49,7 @@ EXIT_FAIL = 1
 EXIT_CANNOT_TELL = 2
 # Above the must-pass table, so a run without a database names every gated
 # test, yet bounded: a report from the wrong run can name many more.
-MAX_NAMED = 400
+MAX_NAMED = 500
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
