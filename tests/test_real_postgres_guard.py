@@ -390,6 +390,23 @@ MUST_PASS = frozenset(
         (_PAR, "test_attribution_admits_no_principal_only_while_the_identity_is_unbound[postgres]"),
         (_PAR, "test_two_subagents_of_one_session_keep_distinct_writers[postgres]"),
         (_PAR, "test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid[postgres]"),
+        (_REG, "test_every_member_implemented"),
+        (_PAR, "test_parity_owner_generation_bumps_on_reclaim_only[postgres]"),
+        (_PAR, "test_parity_read_generation_captured_at_claim[postgres]"),
+        (_PAR, "test_parity_commit_cas_fence_rejects_superseded_reader[postgres]"),
+        (_PAR, "test_parity_absent_read_generation_admits_version_cas_arbitrates[postgres]"),
+        (_PAR, "test_parity_sweep_reclaim_refusal_names_the_lost_token[postgres]"),
+        (_PAR, "test_parity_version_mismatch_still_names_the_lost_token[postgres]"),
+        (_PAR, "test_parity_other_holder_refusal_carries_an_equal_pair[postgres]"),
+        (_PAR, "test_parity_refusal_reports_a_claim_ahead_of_the_owner_as_is[postgres]"),
+        (_PAR, "test_parity_pessimistic_fence_raise_carries_the_pair[postgres]"),
+        (_PAR, "test_parity_pessimistic_fence_rejects_superseded_committer[postgres]"),
+        (_PAR, "test_transient_timeout_eviction_bumps_and_fences[postgres]"),
+        (_PAR, "test_commit_fence_raise_clears_mwb_transient[postgres]"),
+        (_PAR, "test_parity_version_and_generation_is_one_pair[postgres]"),
+        (_PAR, "test_parity_fetch_downgrade_preserves_superseded_read_generation[postgres]"),
+        (_PAR, "test_parity_own_fetch_read_captures_current_epoch[postgres]"),
+        (_PAR, "test_parity_fetch_regrant_within_me_leaves_read_generation_unchanged[postgres]"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

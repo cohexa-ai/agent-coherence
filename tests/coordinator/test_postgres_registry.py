@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -52,6 +53,7 @@ from tests.test_registry_lock_coverage import (
     POSTGRES_STORELESS_MEMBERS,
     _assert_member_holds_lock,
     _public_members,
+    _synth_value,
     _TrackingRLock,
 )
 
@@ -70,18 +72,13 @@ def _unbound() -> PostgresArtifactRegistry:
     return object.__new__(PostgresArtifactRegistry)
 
 
-def _surface_members(surface: str) -> set[str]:
-    return {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == surface}
-
-
-def _base_members() -> set[str]:
-    return _surface_members("base")
-
-
-def _defines(name: str) -> bool:
-    """Whether the class really defines ``name``: present, and not a stub."""
-    member = getattr(PostgresArtifactRegistry, name, None)
-    return member is not None and "Not hosted yet" not in (inspect.getdoc(member) or "")
+def _function_of(member: object) -> Any:
+    """The plain function behind a member as the class holds it: a
+    property's getter, or the function a decorator such as
+    ``contextmanager`` wrapped."""
+    if isinstance(member, property):
+        member = member.fget
+    return inspect.unwrap(member)
 
 
 # The renderer's modules: the script's assembly, its vocabulary, and every
@@ -110,24 +107,27 @@ def test_module_imports_without_the_driver_and_names_the_extra(monkeypatch) -> N
         PostgresArtifactRegistry(_config())
 
 
-def test_class_defines_every_base_member_and_declares_itself_incomplete() -> None:
+def test_class_declares_itself_complete_and_satisfies_every_registry_protocol() -> None:
+    """Python 3.11 checks a runtime protocol by reading every member,
+    properties included, so the check runs on an instance that never ran
+    ``__init__``, as a caller's check on a half-built registry would."""
     reg = _unbound()
-    assert PostgresArtifactRegistry.complete is False
-    for name in _base_members():
-        assert hasattr(PostgresArtifactRegistry, name), name
+    assert PostgresArtifactRegistry.complete is True
     assert isinstance(reg, RegistryBase)
-    hosted = pg_registry.HOSTED_MEMBERS
-    assert isinstance(reg, SqliteExtended) is (_surface_members("sqlite_extended") <= hosted)
-    assert isinstance(reg, ForeignWriteDetection) is (_surface_members("detection") <= hosted)
+    assert isinstance(reg, SqliteExtended)
+    assert isinstance(reg, ForeignWriteDetection)
 
 
-def test_hosted_members_are_the_classified_members_the_class_defines() -> None:
-    """Every hosted name is a classified member the class defines for real,
-    and every classified member it defines for real is listed as hosted, so
-    the protocol checks above follow the list."""
-    hosted = pg_registry.HOSTED_MEMBERS
-    assert hosted <= set(MEMBER_CLASSIFICATION)
-    assert {name for name in MEMBER_CLASSIFICATION if _defines(name)} == hosted
+def test_every_classified_member_resolves_on_the_class_and_none_is_a_stub() -> None:
+    """Each member of the registry contract is defined by one of the
+    binding's own modules, not inherited from elsewhere, and none of them
+    names ``NotImplementedError``, the error a stub standing in for a member
+    raises. The live twin calls every member on a provisioned store."""
+    binding = {module.__name__ for module in _binding_modules()}
+    for name in sorted(MEMBER_CLASSIFICATION):
+        member = _function_of(inspect.getattr_static(PostgresArtifactRegistry, name))
+        assert member.__module__ in binding, name
+        assert "NotImplementedError" not in member.__code__.co_names, name
 
 
 @pytest.mark.parametrize("schema", ["public", "PUBLIC", "pg_x", "a;b", "", "a" * 64])
@@ -425,7 +425,7 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
 
 @pytest.mark.parametrize(
     "member",
-    sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
+    sorted(set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
     reg = _unbound()
@@ -4196,3 +4196,57 @@ def test_two_coordinators_resolving_one_path_get_one_id(store, monkeypatch) -> N
     assert isinstance(one, UUID) and results == [one]
     assert first.workspace_member_registered("notes/plan.md", "fp-1")
     assert second.workspace_member_registered("notes/plan.md", "fp-1")
+
+
+# --- completeness -------------------------------------------------------------------
+
+
+def _live_argument(param: inspect.Parameter) -> object:
+    """The lock probe's synthesized argument, except a transfer request,
+    which the probe leaves a string because the lock is taken before the
+    request is read: a real one, naming a path the store does not hold."""
+    if param.name == "request":
+        from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+        return TransferRequest(giver=uuid4(), successor=uuid4(), holders={uuid4(): uuid4()}, successor_known=True)
+    return _synth_value(param)
+
+
+def _error_from(reg: PostgresArtifactRegistry, name: str) -> Exception | None:
+    """What ``name`` raised when called with the lock probe's synthesized
+    arguments, or ``None`` when it answered. A property is read, and
+    ``abort_guard`` is entered, as the lock probe drives them."""
+    try:
+        if _public_members(PostgresArtifactRegistry)[name] == "property":
+            getattr(reg, name)
+        elif name == "abort_guard":
+            with reg.abort_guard():
+                pass
+        else:
+            method = getattr(reg, name)
+            parameters = inspect.signature(method).parameters.values()
+            named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            method(**{p.name: _live_argument(p) for p in parameters if p.default is p.empty and p.kind in named})
+    except Exception as exc:  # noqa: BLE001 - the test reads what each member raised
+        return exc
+    return None
+
+
+@pytest.mark.real_substrate
+def test_every_member_implemented(store) -> None:
+    """Every member of the registry contract, called on a provisioned store
+    with synthesized arguments, runs a body of its own: the two version
+    reads raise the typed retention error, no member raises
+    ``NotImplementedError``, and every other member either answers or
+    raises ``KeyError`` for a record the store does not hold, so every
+    statement the store received was one its schema can run."""
+    reg = store.registry()
+
+    raised = {name: _error_from(reg, name) for name in sorted(MEMBER_CLASSIFICATION)}
+
+    retention = {name for name, error in raised.items() if isinstance(error, RetentionNotDeclared)}
+    assert retention == {"get_content_at_version", "get_version_record"}
+    assert [name for name, error in raised.items() if isinstance(error, NotImplementedError)] == []
+    refused = {name: type(error).__name__ for name, error in raised.items() if error is not None}
+    others = {name: kind for name, kind in refused.items() if name not in retention}
+    assert set(others.values()) <= {"KeyError"}, others

@@ -3,10 +3,10 @@
 
 """The shipped registry tests for sessions, checkpoints, transfer records,
 artifact registration, caller principals, forgetting an agent, foreign-write
-detection, conflict counts and the basis commit, run unchanged against the
-SQLite registry and the Postgres binding, with this module's own tests of
-heartbeats, reclamation records, holders, preemption notices, the extended
-reads and the status snapshot.
+detection, conflict counts, the basis commit and the read-generation fence,
+run unchanged against the SQLite registry and the Postgres binding, with
+this module's own tests of heartbeats, reclamation records, holders,
+preemption notices, the extended reads and the status snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -139,6 +139,16 @@ every test that takes the ``registry`` fixture is collected. Left out:
   each builds the registry it names; the kit's basis scenario above and the
   binding's own tests cover its registrations and a writer racing a basis
   commit.
+
+From ``test_fencing.py``, every test that takes the ``registry`` fixture is
+collected. Its two helpers that move a generation behind the registry's back
+write the binding's store through an owner connection, as they write the
+SQLite file directly. Left out:
+
+- ``test_conflict_detail_pair_is_compared_but_not_in_repr``,
+  ``test_stale_read_generation_treats_a_malformed_pair_as_absent`` and
+  ``test_reclaim_trigger_constants_are_equal_across_registries``: they take
+  no registry.
 """
 
 from __future__ import annotations
@@ -293,6 +303,24 @@ _COLLECTED = {
         "test_distinct_counts_are_not_transposed_between_outcomes",
         "test_a_second_note_on_the_same_run_id_overwrites_rather_than_raising",
         "test_notes_from_separate_runs_come_back_in_observation_order",
+    ),
+    "tests.test_fencing": (
+        "test_parity_owner_generation_bumps_on_reclaim_only",
+        "test_parity_read_generation_captured_at_claim",
+        "test_parity_commit_cas_fence_rejects_superseded_reader",
+        "test_parity_absent_read_generation_admits_version_cas_arbitrates",
+        "test_parity_sweep_reclaim_refusal_names_the_lost_token",
+        "test_parity_version_mismatch_still_names_the_lost_token",
+        "test_parity_other_holder_refusal_carries_an_equal_pair",
+        "test_parity_refusal_reports_a_claim_ahead_of_the_owner_as_is",
+        "test_parity_pessimistic_fence_raise_carries_the_pair",
+        "test_parity_pessimistic_fence_rejects_superseded_committer",
+        "test_transient_timeout_eviction_bumps_and_fences",
+        "test_commit_fence_raise_clears_mwb_transient",
+        "test_parity_version_and_generation_is_one_pair",
+        "test_parity_fetch_downgrade_preserves_superseded_read_generation",
+        "test_parity_own_fetch_read_captures_current_epoch",
+        "test_parity_fetch_regrant_within_me_leaves_read_generation_unchanged",
     ),
 }
 

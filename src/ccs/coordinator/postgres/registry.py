@@ -12,15 +12,15 @@ re-checks everything it decides on under that lock, so writers in different
 processes or hosts are arbitrated by the store, not by a lock in any one
 process. Reads are single tenant-scoped statements.
 
-Incomplete. ``complete`` is ``False``. Every member of the base contract is
-hosted: artifact registration and removal, the session, checkpoint and
-transfer-record members, caller principals, heartbeats, reclamation records,
-forgetting an agent, and the reads they depend on. So is every member of the
-foreign-write detection surface and of the SQLite-extended surface, the
-preemption notices, the extended reads and the status snapshot among them,
-so the class satisfies both of those protocols; :data:`HOSTED_MEMBERS` lists
-them. Nothing in the library selects this registry yet, and it is not a
-supported backend.
+Complete. ``complete`` is ``True``: the class hosts every member of the
+registry contract. That is every base member: artifact registration and
+removal, the session, checkpoint and transfer-record members, caller
+principals, heartbeats, reclamation records, forgetting an agent, and the
+reads they depend on. It is every member of the foreign-write detection
+surface and of the SQLite-extended surface too, the preemption notices, the
+extended reads and the status snapshot among them, so the class satisfies
+all three registry protocols. Nothing in the library selects this registry
+yet, and it is not a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
@@ -31,7 +31,8 @@ counts), registration, removal and an artifact's body reads
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), preemption notices (``_notices``), foreign-write detection
 (``_detection``), and the extended reads and the status snapshot
-(``_snapshot``). It keeps the hosted list.
+(``_snapshot``). This module adds the constructor and the transfer
+decision, looked up here on every transfer.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -262,7 +263,6 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
-from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres._agents import _AgentMixin
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
@@ -288,7 +288,6 @@ from ccs.coordinator.registry_protocol import TransferDecision, TransferPathView
 from ccs.core.exceptions import RetentionNotDeclared
 
 __all__ = [
-    "HOSTED_MEMBERS",
     "PostgresArtifactRegistry",
     "PostgresBindingError",
     "PostgresRegistryConfig",
@@ -312,7 +311,7 @@ class PostgresArtifactRegistry(
     docstring for what it hosts, what it refuses at bind, and what a failed
     call raises."""
 
-    complete = False
+    complete = True
     # Coordinators on other hosts bind principals in this store, so an
     # identity a service found unbound can be bound without that service
     # binding it; the service reads this once and caches bound answers only.
@@ -352,120 +351,3 @@ class PostgresArtifactRegistry(
         every transfer decides."""
         return decide_transfer_grant(request, view, **context)
 
-
-#: The classified members this registry hosts: every base member, and the
-#: members of the other surfaces listed here. A member of another surface that
-#: is not listed is not defined, so the class satisfies that surface's protocol
-#: only once every member of it is listed here.
-HOSTED_MEMBERS = frozenset(
-    {
-        "abort_guard",
-        "adjust_checkpoint_pin_refcount",
-        "all_session_meta",
-        "artifact_ids",
-        "artifact_names_under_prefix",
-        "artifacts_held_by_agent",
-        "artifacts_with_detection_edge",
-        "basis_rows",
-        "bind_caller_principal",
-        "capture_version_vector",
-        "claim_checkpoint_registration",
-        "clear_agent_transient",
-        "clear_detection_edges",
-        "close",
-        "close_detection_run",
-        "commit_all",
-        "commit_cas",
-        "commit_cas_if_basis",
-        "coordinator_epoch",
-        "create_checkpoint",
-        "detection_runs",
-        "detection_uncoverable",
-        "evict_stale_notices",
-        "evict_transfer_records",
-        "fold_bucket_peers",
-        "foreign_write_totals",
-        "forget_agent",
-        "get_agent_state",
-        "get_agent_transient",
-        "get_artifact",
-        "get_artifact_and_generation",
-        "get_artifact_updated_at",
-        "get_caller_principal",
-        "get_checkpoint",
-        "get_checkpoint_members",
-        "get_content",
-        "get_content_at_version",
-        "get_last_reclamation",
-        "get_owner_generation",
-        "get_read_generation",
-        "get_session_cut",
-        "get_session_meta",
-        "get_state_map",
-        "get_transient_map",
-        "get_transfer_record",
-        "get_transient_tick",
-        "get_version_record",
-        "granted_at_tick",
-        "has_artifact",
-        "last_heartbeat_tick",
-        "last_observed_version_for",
-        "last_writer_for",
-        "list_checkpoints",
-        "lookup_artifact_id_by_name",
-        "peek_preemption_notice",
-        "pop_pending_notices",
-        "pop_preemption_notice",
-        "record_detection_tick",
-        "record_detection_uncoverable",
-        "record_foreign_write",
-        "record_heartbeat",
-        "record_last_reclamation",
-        "record_preemption_notice",
-        "register_artifact",
-        "release_session",
-        "remove_artifact",
-        "resolve_or_register",
-        "retention_meta",
-        "session_count",
-        "set_agent_state",
-        "set_agent_transient",
-        "set_artifact_and_content",
-        "set_checkpoint_member_pin",
-        "set_checkpoint_member_restore",
-        "set_checkpoint_restore_status",
-        "set_transfer_status",
-        "status_snapshot",
-        "transfer_grants",
-        "valid_holders",
-    }
-)
-
-
-def _unhosted(name: str) -> Any:
-    def member(self: PostgresArtifactRegistry, *args: object, **kwargs: object) -> Any:
-        raise NotImplementedError(f"{name} is not hosted by the Postgres registry yet")
-
-    member.__name__ = member.__qualname__ = name
-    member.__doc__ = "Not hosted yet: raises NotImplementedError."
-    return member
-
-
-def _defined_by_the_class(name: str) -> bool:
-    """Whether the class or one of the family mixins it is built from defines
-    ``name``; ``object`` defines nothing this registry hosts."""
-    return any(name in vars(cls) for cls in PostgresArtifactRegistry.__mro__ if cls is not object)
-
-
-def _stub_unhosted_members() -> None:
-    """Define every base member this registry does not host, so the class is a
-    structural ``RegistryBase`` whose gaps fail loudly at call time."""
-    base = {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
-    missing = [name for name in HOSTED_MEMBERS if not _defined_by_the_class(name)]
-    if missing:
-        raise TypeError(f"hosted members not defined: {sorted(missing)}")
-    for name in sorted(base - HOSTED_MEMBERS):
-        setattr(PostgresArtifactRegistry, name, _unhosted(name))
-
-
-_stub_unhosted_members()
