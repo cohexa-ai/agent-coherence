@@ -19,6 +19,12 @@ here:
 - the durable transaction refuses to run inside one already open: it would
   neither change the level nor own its commit;
 - a read-only open reads a record and refuses the begin and the settle;
+- the begin reads its basis inside its own transaction, after ``BEGIN
+  IMMEDIATE`` and before the insert, and a stale basis runs no insert and
+  leaves no transaction open;
+- the exactly-one backstop: a begin whose in-transaction read missed the
+  key's record conflicts on insert, raises and rolls back, and the first
+  owner's record stands;
 - a settle with no evidence digest runs no statement at all;
 - killed right after it acknowledges a begin, or a settle, the store answers
   the next caller from the acknowledged record, and a named reconciler settles
@@ -46,6 +52,7 @@ from ccs.coordinator.sqlite_registry import ReadOnlyMutationError, SqliteArtifac
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
     EFFECT_RECONCILER_ONLY_REASON,
@@ -60,13 +67,15 @@ from ccs.core.types import (
     EffectSettleRefused,
 )
 from ccs.testing.process_harness import ContenderSpec, run_kill_after_ack
+from tests.effect_basis_helpers import BasisInput, current_basis
 
 _KEY = "deploy-release-9"
 _DIGEST = hashlib.sha256(b"deploy release 9 to production").hexdigest()
 _OWNER = UUID(int=71)
 _OTHER_OWNER = UUID(int=72)
 _RECONCILER = UUID(int=73)
-_BASIS = (EffectBasisMember("release/9.json", 4, owner_generation=1),)
+# The input the decision reads, as the store holds it at the begin.
+_INPUT = BasisInput("release/9.json", 4, with_generation=True)
 _BEGUN_AT = 1_700_000_100.0
 _SETTLED_AT = 1_700_000_160.5
 _EVIDENCE_DIGEST = hashlib.sha256(b'{"deployment": "d-9", "status": "live"}').hexdigest()
@@ -81,10 +90,30 @@ _NEEDS_SIGKILL = pytest.mark.skipif(
 )
 
 
-def _begin(registry: Any, *, owner: UUID = _OWNER) -> EffectBeginAdmitted | EffectBeginRefused:
+def _basis(registry: Any) -> tuple[EffectBasisMember, ...]:
+    return current_basis(registry, _INPUT)
+
+
+def _begin(
+    registry: Any,
+    *,
+    owner: UUID = _OWNER,
+    basis: tuple[EffectBasisMember, ...] | None = None,
+) -> EffectBeginAdmitted | EffectBeginRefused:
     return registry.effect_begin(
-        _KEY, payload_digest=_DIGEST, basis_members=_BASIS, owner=owner, begun_at=_BEGUN_AT
+        _KEY,
+        payload_digest=_DIGEST,
+        basis_members=_basis(registry) if basis is None else basis,
+        owner=owner,
+        begun_at=_BEGUN_AT,
     )
+
+
+def _register_input(registry: Any) -> tuple[EffectBasisMember, ...]:
+    """Register the input and read its member back before a watched window,
+    and hand the member to the verb, so the window holds the verb's
+    statements alone."""
+    return _basis(registry)
 
 
 def _settle(
@@ -164,8 +193,10 @@ def _write_index(statements: list[str], verb: str) -> int:
     return next(i for i, s in enumerate(statements) if s.lstrip().startswith(_WRITE_PREFIX[verb]))
 
 
-def _run_verb(registry: SqliteArtifactRegistry, verb: str) -> object:
-    return _begin(registry) if verb == "begin" else _settle(registry)
+def _run_verb(
+    registry: SqliteArtifactRegistry, verb: str, basis: tuple[EffectBasisMember, ...]
+) -> object:
+    return _begin(registry, basis=basis) if verb == "begin" else _settle(registry)
 
 
 # ---------------------------------------------------------------------------
@@ -179,12 +210,13 @@ def test_the_effect_write_commits_at_full_and_the_previous_level_comes_back(
     tmp_path: Path, verb: str, previous: str, previous_level: int
 ) -> None:
     with SqliteArtifactRegistry(tmp_path / "level.db") as registry:
+        basis = _register_input(registry)
         registry._conn.execute(f"PRAGMA synchronous={previous}")  # noqa: SLF001
         if verb == "settle":
-            assert isinstance(_begin(registry), EffectBeginAdmitted)
+            assert isinstance(_begin(registry, basis=basis), EffectBeginAdmitted)
 
         with _watched(registry) as (statements, probe):
-            outcome = _run_verb(registry, verb)
+            outcome = _run_verb(registry, verb, basis)
 
         assert isinstance(outcome, (EffectBeginAdmitted, EffectSettled))
         write = _write_index(statements, verb)
@@ -239,13 +271,14 @@ def test_on_macos_the_effect_write_and_every_checkpoint_use_the_full_sync_barrie
     tmp_path: Path, verb: str
 ) -> None:
     with SqliteArtifactRegistry(tmp_path / "barrier.db") as registry:
+        basis = _register_input(registry)
         assert _pragma(registry, "checkpoint_fullfsync") == 1
         assert _pragma(registry, "fullfsync") == 0
         if verb == "settle":
-            _begin(registry)
+            _begin(registry, basis=basis)
 
         with _watched(registry) as (statements, probe):
-            _run_verb(registry, verb)
+            _run_verb(registry, verb, basis)
 
         begin = _last_before(statements, _write_index(statements, verb), "BEGIN IMMEDIATE".__eq__)
         assert "PRAGMA fullfsync=ON" in statements[:begin], statements
@@ -259,6 +292,7 @@ def test_the_durable_transaction_refuses_to_join_one_already_open(tmp_path: Path
     with SqliteArtifactRegistry(tmp_path / "nested.db") as registry:
         conn = registry._conn  # noqa: SLF001
         statements: list[str] = []
+        basis = _basis(registry)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, basis, "
@@ -268,7 +302,7 @@ def test_the_durable_transaction_refuses_to_join_one_already_open(tmp_path: Path
         conn.set_trace_callback(statements.append)
         try:
             with pytest.raises(RuntimeError, match="already open"):
-                _begin(registry)
+                _begin(registry, basis=basis)
         finally:
             conn.set_trace_callback(None)
 
@@ -295,6 +329,90 @@ def test_a_read_only_open_reads_a_record_and_refuses_the_writers(tmp_path: Path)
         with pytest.raises(ReadOnlyMutationError):
             _settle(read_only)
         assert read_only.get_effect_record(_KEY) == stored
+
+
+def _is_basis_read(statement: str) -> bool:
+    return statement.lstrip().startswith("SELECT") and " FROM artifacts " in f"{statement} "
+
+
+def _move_version(registry: SqliteArtifactRegistry) -> None:
+    (row,) = registry.basis_rows((), (_INPUT.path,))
+    won = registry.commit_cas(
+        row.artifact_id, UUID(int=99), expected_version=row.version, content_hash="peer", tick=2
+    )
+    assert isinstance(won, tuple), f"precondition: the peer's commit must win, got {won!r}"
+
+
+def test_the_begin_reads_its_basis_inside_its_own_transaction(tmp_path: Path) -> None:
+    """After ``BEGIN IMMEDIATE`` and before the insert, on the transaction's
+    own connection: no writer, in this process or another, lands between the
+    compare and the admission."""
+    with SqliteArtifactRegistry(tmp_path / "in-txn.db") as registry:
+        basis = _basis(registry)
+
+        with _watched(registry) as (statements, _probe):
+            outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginAdmitted)
+        write = _write_index(statements, "begin")
+        begin = _last_before(statements, write, "BEGIN IMMEDIATE".__eq__)
+        reads = [index for index, statement in enumerate(statements) if _is_basis_read(statement)]
+        assert reads, statements
+        assert all(begin < index < write for index in reads), statements
+
+
+def test_a_stale_begin_runs_no_insert_and_leaves_no_transaction_open(tmp_path: Path) -> None:
+    """The basis is compared in the begin's transaction; stale, it ends with
+    nothing written, no transaction left open and the level restored."""
+    with SqliteArtifactRegistry(tmp_path / "stale.db") as registry:
+        basis = _basis(registry)
+        _move_version(registry)
+
+        with _watched(registry) as (statements, probe):
+            outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == basis
+        assert not any(s.lstrip().startswith(_WRITE_PREFIX["begin"]) for s in statements), statements
+        assert probe.at_the_write == []
+        begin = statements.index("BEGIN IMMEDIATE")
+        assert any(_is_basis_read(s) for s in statements[begin:]), statements
+        assert statements[begin + 1 :].count("COMMIT") + statements[begin + 1 :].count("ROLLBACK") == 1
+        assert not registry._conn.in_transaction  # noqa: SLF001
+        assert _pragma(registry, "synchronous") == 1
+        assert _row_count(registry) == 0
+        assert registry.get_effect_record(_KEY) is None
+
+
+def test_an_insert_that_conflicts_raises_and_rolls_back_rather_than_admit_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exactly-one backstop: should the in-transaction read ever miss the
+    key's record, the insert's ``ON CONFLICT(key) DO NOTHING`` changes no row,
+    and the begin raises and rolls back rather than admit a second owner."""
+    with SqliteArtifactRegistry(tmp_path / "backstop.db") as registry:
+        basis = _basis(registry)
+        assert isinstance(_begin(registry, basis=basis), EffectBeginAdmitted)
+        stored = registry.get_effect_record(_KEY)
+        level_before = _pragma(registry, "synchronous")
+
+        with monkeypatch.context() as patched, _watched(registry) as (statements, _probe):
+            patched.setattr(registry, "_read_effect_record", lambda _key: None)
+            with pytest.raises(RuntimeError, match="conflicted on insert"):
+                _begin(registry, owner=_OTHER_OWNER, basis=basis)
+
+        insert = _last_before(
+            statements, len(statements), lambda sql: sql.lstrip().upper().startswith("INSERT")
+        )
+        after_insert = [sql.strip().upper() for sql in statements[insert + 1 :]]
+        assert "ROLLBACK" in after_insert
+        assert not any(sql.startswith("COMMIT") for sql in after_insert)
+        assert _row_count(registry) == 1
+        assert registry.get_effect_record(_KEY) == stored
+        assert stored.owner == _OWNER
+        assert not registry._conn.in_transaction  # noqa: SLF001
+        assert _pragma(registry, "synchronous") == level_before
 
 
 @pytest.mark.parametrize("settled_as", [EFFECT_STATE_CONFIRMED, EFFECT_STATE_REJECTED])

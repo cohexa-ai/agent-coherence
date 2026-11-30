@@ -8,9 +8,14 @@ the record they hold for a key, so the rule cannot drift between them. Pinned
 here for every stored state against the same and another payload digest (a
 begin) and the owner, a named reconciler and anyone else (a settle):
 
-- a begin on a key with no record is admitted; on a recorded key it is refused.
-  An ``unknown`` record answers ``effect_outcome_unknown`` whatever the digest,
+- a begin on a recorded key is refused by its record, whatever the basis. An
+  ``unknown`` record answers ``effect_outcome_unknown`` whatever the digest,
   because the first attempt may already have fired;
+- a begin on a key with no record is admitted when every basis member is
+  current, and refused ``effect_basis_stale`` with every stale member, in
+  request order, when any is not. A member is stale when its version or
+  registration moved, its path has no record, or, when it carries an owner
+  generation, the generation moved;
 - a settle is refused in order: not found, then the settle authority, then
   already settled. While a reconciler is named only it may settle, and anyone
   else, the owner included, is refused ``effect_reconciler_only``; with none
@@ -27,11 +32,18 @@ from uuid import UUID
 
 import pytest
 
-from ccs.coordinator.registry_protocol import decide_effect_begin, decide_effect_settle
+from ccs.coordinator.registry_protocol import (
+    BasisRow,
+    decide_effect_begin,
+    decide_effect_settle,
+    effect_basis_lookup,
+    stale_effect_basis_members,
+)
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_KEY_REJECTED_REASON,
     EFFECT_NOT_FOUND_REASON,
     EFFECT_NOT_OWNER_REASON,
@@ -113,7 +125,19 @@ def _settle(
 
 @pytest.mark.parametrize("digest", [_DIGEST, _OTHER_DIGEST])
 def test_begin_on_a_key_with_no_record_is_admitted(digest: str) -> None:
-    assert decide_effect_begin(None, digest) is None
+    assert decide_effect_begin(None, digest, stale_members=()) is None
+
+
+@pytest.mark.parametrize("stale", [_BASIS[:1], _BASIS[1:], _BASIS], ids=["first", "second", "both"])
+def test_begin_on_a_key_with_no_record_and_a_stale_basis_is_refused_with_every_stale_member(
+    stale: tuple[EffectBasisMember, ...],
+) -> None:
+    decided = decide_effect_begin(None, _DIGEST, stale_members=stale)
+
+    assert isinstance(decided, EffectBeginRefused)
+    assert decided.reason == EFFECT_BASIS_STALE_REASON
+    assert decided.record is None
+    assert decided.stale_members == stale
 
 
 # (stored state, digest the new begin carries, the reason it must answer).
@@ -135,7 +159,7 @@ _BEGIN_MATRIX = [
 def test_begin_on_a_recorded_key_is_refused(state: str, digest: str, reason: str) -> None:
     stored = _stored(state)
 
-    decided = decide_effect_begin(stored, digest)
+    decided = decide_effect_begin(stored, digest, stale_members=())
 
     assert isinstance(decided, EffectBeginRefused)
     assert decided.reason == reason
@@ -145,14 +169,155 @@ def test_begin_on_a_recorded_key_is_refused(state: str, digest: str, reason: str
     assert decided.record.payload_digest == _DIGEST
 
 
+@pytest.mark.parametrize(
+    ("state", "digest", "reason"),
+    _BEGIN_MATRIX,
+    ids=[f"{s}-{'same' if d == _DIGEST else 'other'}" for s, d, _ in _BEGIN_MATRIX],
+)
+def test_a_recorded_key_answers_by_its_record_whatever_the_basis(
+    state: str, digest: str, reason: str
+) -> None:
+    """The record answers first: a retry whose inputs moved since the first
+    attempt must still learn that the first attempt may have fired."""
+    stored = _stored(state)
+
+    decided = decide_effect_begin(stored, digest, stale_members=_BASIS)
+
+    assert isinstance(decided, EffectBeginRefused)
+    assert decided.reason == reason
+    assert decided.record == stored
+    assert decided.stale_members == ()
+
+
 def test_an_unknown_record_never_answers_a_payload_mismatch() -> None:
     """A retry after a timeout often decides again and sends a new payload. A
     mismatch there would hide that the first attempt may have fired and invite
     a new key and a second fire."""
-    decided = decide_effect_begin(_stored(EFFECT_STATE_UNKNOWN), _OTHER_DIGEST)
+    decided = decide_effect_begin(_stored(EFFECT_STATE_UNKNOWN), _OTHER_DIGEST, stale_members=())
 
     assert decided is not None
     assert decided.reason != EFFECT_PAYLOAD_MISMATCH_REASON
+
+
+# ---------------------------------------------------------------------------
+# which basis members are stale
+# ---------------------------------------------------------------------------
+
+_PLAN_ID = UUID(int=1001)
+_BUDGET_ID = UUID(int=1002)
+_PLAN_REGISTRATION = str(UUID(int=2001))
+_BUDGET_REGISTRATION = str(UUID(int=2002))
+# The store as the caller read it: plan.md at 3, generation 0; budget.md at 7,
+# generation 2.
+_ROWS = (
+    BasisRow(_PLAN_ID, "plan.md", 3, _PLAN_REGISTRATION),
+    BasisRow(_BUDGET_ID, "budget.md", 7, _BUDGET_REGISTRATION),
+)
+_GENERATIONS = {_PLAN_ID: 0, _BUDGET_ID: 2}
+
+
+def _stale(
+    basis: tuple[EffectBasisMember, ...],
+    rows: tuple[BasisRow, ...] = _ROWS,
+    generations: dict[UUID, int] = _GENERATIONS,
+) -> tuple[EffectBasisMember, ...]:
+    return stale_effect_basis_members(basis, rows, generations)
+
+
+def test_a_basis_the_store_still_backs_has_no_stale_member() -> None:
+    basis = (
+        EffectBasisMember("plan.md", 3, owner_generation=0, registration=_PLAN_REGISTRATION),
+        EffectBasisMember("budget.md", 7, owner_generation=2),
+        EffectBasisMember("budget.md", 7, registration=_BUDGET_REGISTRATION),
+    )
+
+    assert _stale(basis[:2]) == ()
+    assert _stale(basis[2:]) == ()
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        EffectBasisMember("plan.md", 2),
+        EffectBasisMember("plan.md", 4),
+        EffectBasisMember("plan.md", 2, registration=_PLAN_REGISTRATION),
+    ],
+    ids=["moved-up", "lower-than-read", "moved-with-registration"],
+)
+def test_a_member_whose_version_moved_is_stale(member: EffectBasisMember) -> None:
+    assert _stale((member,)) == (member,)
+
+
+def test_an_owner_generation_move_with_the_version_unchanged_is_stale() -> None:
+    member = EffectBasisMember("budget.md", 7, owner_generation=1)
+
+    assert _stale((member,)) == (member,)
+
+
+def test_a_member_that_read_no_generation_is_not_compared_on_one() -> None:
+    """``None`` says no generation was read; ``0`` is a real one, compared."""
+    assert _stale((EffectBasisMember("budget.md", 7),)) == ()
+    zero = EffectBasisMember("budget.md", 7, owner_generation=0)
+    assert _stale((zero,)) == (zero,)
+
+
+@pytest.mark.parametrize(
+    ("member", "rows"),
+    [
+        (EffectBasisMember("plan.md", 3, registration=str(UUID(int=9))), _ROWS),
+        (EffectBasisMember("plan.md", 3, registration=_BUDGET_REGISTRATION), _ROWS),
+        (
+            EffectBasisMember("plan.md", 3, registration=_PLAN_REGISTRATION),
+            (BasisRow(_PLAN_ID, "renamed.md", 3, _PLAN_REGISTRATION),),
+        ),
+    ],
+    ids=["registered-again", "another-records-registration", "record-carries-another-name"],
+)
+def test_a_registration_mismatch_is_stale(member: EffectBasisMember, rows: tuple[BasisRow, ...]) -> None:
+    assert _stale((member,), rows) == (member,)
+
+
+@pytest.mark.parametrize("registration", [None, str(UUID(int=9))], ids=["by-name", "by-registration"])
+def test_a_member_whose_path_has_no_record_is_stale(registration: str | None) -> None:
+    member = EffectBasisMember("gone.md", 1, registration=registration)
+
+    assert _stale((member,)) == (member,)
+
+
+def test_a_name_that_two_records_carry_backs_no_member_without_its_registration() -> None:
+    """The in-memory registry lets two records share a name. A member that
+    carries no registration cannot say which of them it read, so neither backs
+    it; its registration does."""
+    twin = BasisRow(UUID(int=1003), "plan.md", 3, str(UUID(int=2003)))
+    rows = (*_ROWS, twin)
+    by_name = EffectBasisMember("plan.md", 3)
+    by_registration = EffectBasisMember("plan.md", 3, registration=_PLAN_REGISTRATION)
+
+    assert _stale((by_name,), rows) == (by_name,)
+    assert _stale((by_registration,), rows) == ()
+
+
+def test_every_stale_member_is_returned_in_request_order() -> None:
+    """Never only the first: the caller re-derives from every input that moved.
+    The request order is kept, not the store's or the paths' order."""
+    basis = (
+        EffectBasisMember("plan.md", 2),
+        EffectBasisMember("gone.md", 1),
+        EffectBasisMember("budget.md", 7, owner_generation=2),
+        EffectBasisMember("budget.md", 7, owner_generation=1, name_kind="key"),
+    )
+
+    assert _stale(basis[:3]) == basis[:2]
+    assert _stale((basis[3], basis[1], basis[0])) == (basis[3], basis[1], basis[0])
+
+
+def test_the_lookup_asks_for_every_registration_given_and_every_path() -> None:
+    basis = (
+        EffectBasisMember("plan.md", 3, registration=_PLAN_REGISTRATION),
+        EffectBasisMember("budget.md", 7),
+    )
+
+    assert effect_basis_lookup(basis) == ([_PLAN_REGISTRATION], ["plan.md", "budget.md"])
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,9 @@ Scenarios that need a real store run on the shared ``registry`` fixture, so
 both registries answer them:
 
 - each verb's answer, admitted or refused, is the object the registry returned;
+- an input a peer writer moved between the caller's read (``basis_member``)
+  and its begin refuses the begin ``effect_basis_stale``, and a begin on the
+  input read again is admitted;
 - the named reconciler, or none, reaches the registry on every settle;
 - a begin whose watchdog fired while it waited for the registry lock writes no
   record, and a settle under an aborted guard leaves the record ``unknown``;
@@ -29,7 +32,7 @@ import hashlib
 import threading
 from collections.abc import Callable
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -39,6 +42,7 @@ from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
     EFFECT_RECONCILER_ONLY_REASON,
@@ -46,6 +50,7 @@ from ccs.core.exceptions import (
     EffectRecordUnsupported,
     WatchdogAbandoned,
 )
+from ccs.core.hashing import compute_content_hash
 from ccs.core.types import (
     EFFECT_STATE_CONFIRMED,
     EFFECT_STATE_UNKNOWN,
@@ -54,6 +59,7 @@ from ccs.core.types import (
     EffectSettled,
     EffectSettleRefused,
 )
+from tests.effect_basis_helpers import BasisInput, current_basis
 from tests.test_registry_protocol_parity import BASE_METHODS, BASE_PROPERTIES
 
 _KEY = "deploy-release-9"
@@ -61,7 +67,10 @@ _DIGEST = hashlib.sha256(b"deploy release 9 to prod").hexdigest()
 _CALLER = UUID(int=91)
 _OTHER_CALLER = UUID(int=92)
 _RECONCILER = UUID(int=93)
-_BASIS = (EffectBasisMember("release/9.json", 4, owner_generation=1),)
+# The input the decision reads, as the registry holds it at the begin.
+_INPUT = BasisInput("release/9.json", 4, with_generation=True)
+# The basis of a begin refused before it reaches any registry.
+_UNCHECKED_BASIS = (EffectBasisMember("release/9.json", 4, owner_generation=1),)
 _BEGUN_AT = 1_700_000_100.5
 _SETTLED_AT = 1_700_000_103.75
 _EVIDENCE_DIGEST = hashlib.sha256(b'{"deploy_id": "d-9", "status": "live"}').hexdigest()
@@ -74,20 +83,31 @@ def service(registry: Any) -> CoordinatorService:
     return CoordinatorService(registry)
 
 
+def _basis(service: CoordinatorService) -> tuple[EffectBasisMember, ...]:
+    return current_basis(service.registry, _INPUT)
+
+
 def _begin(
     service: CoordinatorService,
     *,
     caller: UUID = _CALLER,
     abort: threading.Event | None = None,
+    basis: tuple[EffectBasisMember, ...] | None = None,
 ) -> Any:
     return service.effect_begin(
         _KEY,
         payload_digest=_DIGEST,
-        basis_members=_BASIS,
+        basis_members=_basis(service) if basis is None else basis,
         caller=caller,
         begun_at=_BEGUN_AT,
         abort=abort,
     )
+
+
+def _begin_unchecked(service: CoordinatorService) -> Any:
+    """A begin whose basis reads nothing from the registry, for a service
+    that must refuse before anything reaches it."""
+    return _begin(service, basis=_UNCHECKED_BASIS)
 
 
 def _settle(
@@ -137,9 +157,10 @@ def _spy(
 def test_an_admitted_begin_is_the_registry_answer_itself(
     service: CoordinatorService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    basis = _basis(service)
     answers = _spy(monkeypatch, service.registry, "effect_begin")
 
-    outcome = _begin(service)
+    outcome = _begin(service, basis=basis)
 
     assert len(answers) == 1
     assert outcome is answers[0]
@@ -147,7 +168,7 @@ def test_an_admitted_begin_is_the_registry_answer_itself(
     assert outcome.durable is isinstance(service.registry, SqliteArtifactRegistry)
     record = outcome.record
     assert (record.key, record.payload_digest, record.state) == (_KEY, _DIGEST, EFFECT_STATE_UNKNOWN)
-    assert (record.owner, record.basis, record.begun_at) == (_CALLER, _BASIS, _BEGUN_AT)
+    assert (record.owner, record.basis, record.begun_at) == (_CALLER, basis, _BEGUN_AT)
 
 
 def test_a_refused_begin_is_the_registry_answer_itself(
@@ -163,6 +184,41 @@ def test_a_refused_begin_is_the_registry_answer_itself(
     assert isinstance(outcome, EffectBeginRefused)
     assert outcome.reason == EFFECT_OUTCOME_UNKNOWN_REASON
     assert outcome.record == first.record
+
+
+def test_an_input_a_writer_moved_after_the_callers_read_refuses_the_begin(
+    service: CoordinatorService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller reads its input with ``basis_member``, decides, and begins;
+    a peer commits that input in between. The begin is the registry's stale
+    refusal, carrying the member as read, and stores nothing; on the input
+    read again, the same key is admitted."""
+    artifact_id = service.register_artifact(
+        name="release/9.json", content="v1", content_hash=compute_content_hash("v1")
+    ).id
+    read = EffectBasisMember(**service.basis_member(artifact_id).member.to_wire())
+    won = service.commit_cas(
+        agent_id=uuid4(),
+        artifact_id=artifact_id,
+        expected_version=read.version,
+        content_hash=compute_content_hash("peer"),
+        content="peer",
+    )
+    assert isinstance(won, tuple), f"precondition: the peer's commit must win, got {won!r}"
+    answers = _spy(monkeypatch, service.registry, "effect_begin")
+
+    outcome = _begin(service, basis=(read,))
+
+    assert outcome is answers[0]
+    assert isinstance(outcome, EffectBeginRefused)
+    assert (outcome.reason, outcome.record, outcome.stale_members) == (
+        EFFECT_BASIS_STALE_REASON,
+        None,
+        (read,),
+    )
+    assert _read(service) is None
+    again = EffectBasisMember(**service.basis_member(artifact_id).member.to_wire())
+    assert isinstance(_begin(service, basis=(again,)), EffectBeginAdmitted)
 
 
 def test_a_settle_is_the_registry_answer_itself(service: CoordinatorService, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,10 +329,11 @@ def test_a_begin_whose_watchdog_fired_while_it_waited_writes_no_record(
     still fresh for the caller's next begin."""
     abort = threading.Event()
     raised: list[BaseException] = []
+    basis = _basis(service)
 
     def run() -> None:
         try:
-            _begin(service, abort=abort)
+            _begin(service, abort=abort, basis=basis)
         except WatchdogAbandoned as exc:
             raised.append(exc)
 
@@ -340,7 +397,7 @@ for _name in BASE_PROPERTIES:
     setattr(_CoordinationOnlyRegistry, _name, _forwarded_property(_name))
 
 _VERBS: dict[str, Callable[[CoordinatorService], Any]] = {
-    "effect_begin": _begin,
+    "effect_begin": _begin_unchecked,
     "effect_settle": _settle,
     "get_effect_record": _read,
 }
@@ -379,10 +436,10 @@ def test_a_refused_begin_leaves_no_record_in_the_service_either(
     service, backend = coordination_only
 
     with pytest.raises(EffectRecordUnsupported):
-        _begin(service)
+        _begin_unchecked(service)
 
     with pytest.raises(EffectRecordUnsupported):
         _read(service)
     with pytest.raises(EffectRecordUnsupported):
-        _begin(service)
+        _begin_unchecked(service)
     assert backend.calls == []

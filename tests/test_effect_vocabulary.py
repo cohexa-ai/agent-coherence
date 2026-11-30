@@ -28,6 +28,7 @@ from ccs.core.exceptions import (
     CAS_RETRYABLE_REASON,
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_BEGIN_REFUSAL_REASONS,
     EFFECT_INPUT_INVALID_REASON,
     EFFECT_KEY_REJECTED_REASON,
@@ -75,6 +76,7 @@ _REASON_LITERALS = [
     (EFFECT_ALREADY_CONFIRMED_REASON, "effect_already_confirmed"),
     (EFFECT_KEY_REJECTED_REASON, "effect_key_rejected"),
     (EFFECT_PAYLOAD_MISMATCH_REASON, "effect_payload_mismatch"),
+    (EFFECT_BASIS_STALE_REASON, "effect_basis_stale"),
     (EFFECT_NOT_FOUND_REASON, "effect_not_found"),
     (EFFECT_NOT_OWNER_REASON, "effect_not_owner"),
     (EFFECT_RECONCILER_ONLY_REASON, "effect_reconciler_only"),
@@ -109,19 +111,21 @@ def test_every_effect_reason_is_pinned_and_distinct() -> None:
     for constant, literal in _REASON_LITERALS:
         assert constant == literal
     values = [constant for constant, _ in _REASON_LITERALS]
-    assert len(set(values)) == len(values) == 10
+    assert len(set(values)) == len(values) == 11
     assert EFFECT_REASONS == set(values)
 
 
 def test_begin_and_settle_refusals_are_separate_closed_sets() -> None:
-    """A begin refusal says the key is already recorded; a settle refusal
-    says the settle changed nothing. A client reading one as the other would
-    branch into the wrong recovery."""
+    """A begin refusal says the key is already recorded, or that the basis
+    moved and nothing was stored; a settle refusal says the settle changed
+    nothing. A client reading one as the other would branch into the wrong
+    recovery."""
     assert EFFECT_BEGIN_REFUSAL_REASONS == {
         "effect_outcome_unknown",
         "effect_already_confirmed",
         "effect_key_rejected",
         "effect_payload_mismatch",
+        "effect_basis_stale",
     }
     assert EFFECT_SETTLE_REFUSAL_REASONS == {
         "effect_not_found",
@@ -316,7 +320,11 @@ def test_begin_admitted_says_whether_the_record_survives_a_restart() -> None:
     assert EffectBeginAdmitted(record, durable=False).durable is False
 
 
-@pytest.mark.parametrize("reason", sorted(EFFECT_BEGIN_REFUSAL_REASONS))
+# Every begin refusal but the stale basis answers a recorded key by its record.
+_RECORDED_KEY_REASONS = sorted(EFFECT_BEGIN_REFUSAL_REASONS - {EFFECT_BASIS_STALE_REASON})
+
+
+@pytest.mark.parametrize("reason", _RECORDED_KEY_REASONS)
 def test_begin_refused_carries_the_stored_record_whole_and_pickles_whole(reason: str) -> None:
     record = _record()
     refused = EffectBeginRefused(reason, record)
@@ -329,6 +337,67 @@ def test_begin_refused_carries_the_stored_record_whole_and_pickles_whole(reason:
 def test_begin_refused_refuses_a_reason_outside_its_closed_set() -> None:
     with pytest.raises(ValueError):
         EffectBeginRefused(EFFECT_NOT_OWNER_REASON, _record())
+
+
+_STALE = (
+    EffectBasisMember("orders/17.json", 3, owner_generation=2),
+    EffectBasisMember("budget.md", 7, registration=str(UUID(int=7))),
+)
+
+
+def test_a_stale_basis_refusal_carries_every_stale_member_in_order_and_no_record() -> None:
+    """The key has no record, so there is none to carry: the members the store
+    no longer backs are the answer, as the caller passed them, in its order."""
+    refused = EffectBeginRefused(EFFECT_BASIS_STALE_REASON, stale_members=_STALE)
+
+    assert refused.reason == EFFECT_BASIS_STALE_REASON
+    assert refused.record is None
+    assert refused.stale_members == _STALE
+    assert pickle.loads(pickle.dumps(refused)) == refused
+
+
+def test_a_stale_basis_refusal_keeps_its_members_as_a_tuple() -> None:
+    refused = EffectBeginRefused(EFFECT_BASIS_STALE_REASON, stale_members=list(_STALE))  # type: ignore[arg-type]
+
+    assert refused.stale_members == _STALE
+    assert isinstance(refused.stale_members, tuple)
+
+
+@pytest.mark.parametrize("reason", _RECORDED_KEY_REASONS)
+def test_a_recorded_key_refusal_carries_no_stale_member(reason: str) -> None:
+    assert EffectBeginRefused(reason, _record()).stale_members == ()
+
+
+@pytest.mark.parametrize(
+    ("reason", "record", "stale_members"),
+    [
+        (EFFECT_BASIS_STALE_REASON, None, ()),
+        (EFFECT_BASIS_STALE_REASON, "record", _STALE),
+        (EFFECT_BASIS_STALE_REASON, "record", ()),
+        (EFFECT_BASIS_STALE_REASON, None, ("orders/17.json",)),
+        (EFFECT_OUTCOME_UNKNOWN_REASON, None, ()),
+        (EFFECT_OUTCOME_UNKNOWN_REASON, None, _STALE),
+        (EFFECT_OUTCOME_UNKNOWN_REASON, "record", _STALE),
+        (EFFECT_ALREADY_CONFIRMED_REASON, "record", _STALE[:1]),
+    ],
+    ids=[
+        "stale-no-member", "stale-with-record-and-members", "stale-with-record-only",
+        "stale-member-not-an-effect-basis-member", "unknown-no-record", "unknown-members-no-record",
+        "unknown-record-and-members", "confirmed-record-and-member",
+    ],
+)
+def test_begin_refused_carries_a_record_or_stale_members_never_both_never_neither(
+    reason: str, record: object, stale_members: tuple[object, ...]
+) -> None:
+    """A stale basis carries its members and no record; every other begin
+    refusal carries the record and no member. One type for every refusal, so
+    a caller that stops on any refusal never fires on a stale basis."""
+    with pytest.raises(ValueError):
+        EffectBeginRefused(
+            reason,
+            _record() if record == "record" else None,
+            stale_members=stale_members,  # type: ignore[arg-type]
+        )
 
 
 def test_settled_carries_the_settled_record() -> None:

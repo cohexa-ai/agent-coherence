@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 
 from .basis import EffectBasisMember
 from .exceptions import (
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_BEGIN_REFUSAL_REASONS,
     EFFECT_NOT_FOUND_REASON,
     EFFECT_SETTLE_REFUSAL_REASONS,
@@ -916,21 +917,43 @@ class EffectBeginAdmitted:
 
 @dataclass(frozen=True)
 class EffectBeginRefused:
-    """A begin was refused because the key is already recorded. Nothing was
-    written, and the effect must not run on this answer.
+    """A begin was refused. Nothing was written, and the effect must not run on
+    this answer.
 
     ``reason`` is one of
-    :data:`~ccs.core.exceptions.EFFECT_BEGIN_REFUSAL_REASONS`; ``record`` is the
-    stored record, which shows the stored payload digest and state. Branch on
-    the outcome's type and ``reason``, never on ``record.state``.
+    :data:`~ccs.core.exceptions.EFFECT_BEGIN_REFUSAL_REASONS`:
+
+    - ``effect_basis_stale``: the key has no record, and the store no longer
+      backs the basis. ``record`` is ``None``, and ``stale_members`` holds
+      every stale member as the caller passed it, in request order, never
+      only the first. The key stays fresh: re-read each, decide again, and
+      begin again.
+    - every other reason: the key is already recorded, and it answers by its
+      record whatever the basis. ``record`` is the stored record, which shows
+      the stored payload digest and state, and ``stale_members`` is empty.
+
+    Branch on the outcome's type and ``reason``, never on ``record.state``.
+    Every refusal is this one type, so a caller that stops on any refusal
+    never fires on a stale basis.
     """
 
     reason: str
-    record: EffectRecord
+    record: EffectRecord | None = None
+    stale_members: tuple[EffectBasisMember, ...] = ()
 
     def __post_init__(self) -> None:
         if self.reason not in EFFECT_BEGIN_REFUSAL_REASONS:
             raise ValueError(f"unknown effect begin refusal reason {self.reason!r}")
+        members = tuple(self.stale_members)
+        if not all(isinstance(member, EffectBasisMember) for member in members):
+            raise ValueError("every stale member must be an EffectBasisMember")
+        object.__setattr__(self, "stale_members", members)
+        stale = self.reason == EFFECT_BASIS_STALE_REASON
+        if stale != (self.record is None) or stale != bool(members):
+            raise ValueError(
+                "a stale-basis refusal carries its stale members and no record, and "
+                "every other begin refusal carries the record and no stale member"
+            )
 
 
 @dataclass(frozen=True)

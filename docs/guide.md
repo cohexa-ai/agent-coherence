@@ -4688,7 +4688,7 @@ changes again. The state names are constants in `ccs.core.types`, collected in
 
 | Call | Returns |
 |---|---|
-| `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record)` |
+| `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
 | `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence_digest, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
 | `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key never begun |
 
@@ -4710,7 +4710,7 @@ INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoic
 key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
 payload = json.dumps({"invoice": "0042", "amount": 1200, "currency": "EUR"}, sort_keys=True)
 digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-basis = [EffectBasisMember("billing/invoice-0042.md", 7)]  # every input the decision read
+basis = [EffectBasisMember("billing/invoice-0042.md", 7)]  # every input the decision read, as read
 
 begun = service.effect_begin(key, payload_digest=digest, basis_members=basis,
                              caller=INVOICER, begun_at=time.time())
@@ -4731,8 +4731,9 @@ record = service.get_effect_record(key)  # None for a key never begun
 ```
 
 **Begin.** `effect_begin` inserts an `unknown` record only when the key has no
-record, in one step: of two begins racing on one key exactly one is admitted,
-and the record is committed before the call returns. The record holds:
+record and every basis member is still current, in one step: of two begins
+racing on one key exactly one is admitted, and the record is committed before
+the call returns. The record holds:
 
 - `key`, the caller's name for the effect, and beside it `key_sha256`, the
   SHA-256 of the key's UTF-8 bytes, derived from the key;
@@ -4744,17 +4745,41 @@ and the record is committed before the call returns. The record holds:
   basis-check `BasisMember` follows, and a `BasisMember` converts to one
   without loss: `EffectBasisMember(**member.to_wire())`. `owner_generation`
   is `None` when no generation was read, never `0`, which is a real
-  generation. The basis is stored as given and never compared with the store:
-  it records why the effect was decided. To learn whether those inputs are
-  still current before you fire, use the [basis check](#basis-check);
+  generation. A begin on a fresh key compares the basis with the store (see
+  below), and the admitted begin's basis is stored as given: it records why
+  the effect was decided;
 - `owner`, the `caller` UUID: while no reconciler is named, only a settle
   that passes the same UUID can settle the key;
 - `begun_at`, wall-clock epoch seconds.
 
+**The basis is re-checked at begin.** On a key with no record, the begin
+compares every basis member with the store in the same step as the insert. It
+uses the [basis check](#basis-check)'s classifier for version and
+registration, plus the owner generation when the member carries one; unlike
+`check_basis` in process, a member without a registration is accepted and
+found by its path. A member that carries a `registration` is found by it, and
+is stale when no record of its path carries it any more: the input was
+deleted, or registered again under a new id (the coordinator always mints
+one; on the durable store the registration is the row id). A member without
+one is found by its path, and is stale when no record, or more than one,
+carries that path. A member found is stale when its record's version
+moved, or when the member carries an `owner_generation` and the record's moved
+with the version unchanged (a write grant on the input was reclaimed or
+released); `owner_generation=None` is never compared. Any stale member refuses
+the begin `effect_basis_stale`: the refusal carries `record=None` and
+`stale_members`, every stale member as you passed it, in your order, and
+nothing is stored, so the key stays fresh. Read those inputs again, decide
+again, and begin again. To record an input as the basis check does, read it
+with `CoordinatorService.basis_member(artifact_id)` and convert its member:
+`EffectBasisMember(**read.member.to_wire())`. A key that is already recorded
+answers by its record first, whatever the basis, so a retry whose inputs moved
+still learns that the first attempt may have fired.
+
 **Branch on the outcome's type, never on `record.state`.** An admission and an
 `effect_outcome_unknown` refusal both carry an `unknown` record, and the two
 look alike. A refusal's `record` is the stored one, which shows the stored
-digest; nothing was written, and the effect must not run on that answer.
+digest, except on `effect_basis_stale`, where it is `None`: the key has no
+record. Nothing was written, and the effect must not run on any refusal.
 
 **Settle.** Once you know the effect's outcome, `effect_settle` moves the
 `unknown` record to `settled_as`, `"confirmed"` or `"rejected"`, at
@@ -4790,6 +4815,7 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
+| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
@@ -4886,7 +4912,7 @@ raises `EffectInputInvalid`:
 |---|---|
 | `key` | a string of 1 to 255 UTF-8 bytes (`EFFECT_KEY_MAX_BYTES`), with no NUL |
 | `payload_digest` | 64 lowercase hex digits: a SHA-256 |
-| `basis_members` | 1 to 64 `EffectBasisMember`s (`BASIS_MAX_MEMBERS`), naming each path and each registration once |
+| `basis_members` | 1 to 64 `EffectBasisMember`s (`BASIS_MAX_MEMBERS`), naming each path and each registration once, each path UTF-8 text with no NUL (a name `os.fsdecode` gave a non-UTF-8 file is refused) |
 | `caller` | a `uuid.UUID` |
 | `settled_as` | `"confirmed"` or `"rejected"` |
 | `evidence_digest` | 64 lowercase hex digits: a SHA-256, for `"confirmed"` and `"rejected"` alike |
@@ -4903,6 +4929,8 @@ raises `EffectInputInvalid`:
   settles the key.
 - **Nothing is held while the effect runs.** A begin commits before the effect
   and a settle after it, so no lock or transaction spans the effect.
+- **One instant.** The basis is compared when the begin is admitted; an input
+  that moves after that, while the effect runs, is not seen.
 - **One store.** A record lives in the store the registry opens, as durably as
   that store (see [Durability](#durability)); the in-memory registry forgets
   every record when its process ends.

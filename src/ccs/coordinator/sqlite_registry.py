@@ -213,12 +213,14 @@ from .registry_protocol import (
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_lookup,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
     require_storable_transfer_status,
+    stale_effect_basis_members,
     transfer_record_live,
 )
 from .retention import RetentionPolicy, collectible_versions
@@ -663,9 +665,12 @@ CREATE TABLE effect_records (
 )
 """
 
-# The insert-if-absent a begin admits with: ``rowcount`` 1 is the admission, 0
-# a recorded key. ``ON CONFLICT(key) DO NOTHING`` rather than ``INSERT OR
-# IGNORE``: only the key conflict is the refusal; a NOT NULL violation still
+# The insert-if-absent a begin admits with: ``rowcount`` 1 is the admission.
+# 0 cannot happen under ``BEGIN IMMEDIATE`` once the read in the same
+# transaction found no record for the key; it is kept as the exactly-one
+# backstop, on which the begin raises and the transaction rolls back rather
+# than admit twice. ``ON CONFLICT(key) DO NOTHING`` rather than ``INSERT OR
+# IGNORE``: only the key conflict is absorbed; a NOT NULL violation still
 # raises.
 _EFFECT_BEGIN_SQL = (
     "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, basis, "
@@ -4134,9 +4139,10 @@ class SqliteArtifactRegistry:
     #
     # The begin and the settle each check their inputs inside the hold and
     # before any SQL, then run ONE _durable_txn: the caller acts on the answer,
-    # so it is on disk before it returns. A refusal is answered from the record
-    # read in that transaction and never goes through _deny: it is no grant
-    # conflict. None of them emits a state-log entry or takes a sequence
+    # so it is on disk before it returns. A refusal is answered from the record,
+    # or for a fresh key from the basis rows, read in that transaction, and
+    # never goes through _deny: it is no grant conflict. None of them emits
+    # a state-log entry or takes a sequence
     # number: an effect record is not coherence state, and replay never sees
     # it.
 
@@ -4152,10 +4158,13 @@ class SqliteArtifactRegistry:
         """Record the intent to run the effect named by ``key``; see
         :meth:`EffectRecordStore.effect_begin
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
-        The insert-if-absent and the read of a recorded key share one durable
-        transaction under ``_lock``, so of two racing begins exactly one is
-        admitted. An admission reports ``durable=True``: it returns only after
-        its commit is synced, and the record survives a restart."""
+        The read of the key's record, the basis compare and the
+        insert-if-absent share one durable transaction under ``_lock``, so of
+        two racing begins exactly one is admitted and no writer, in this
+        process or another, lands between the compare and the admission. A
+        refusal runs no insert: the transaction ends with nothing written. An
+        admission reports ``durable=True``: it returns only after its commit
+        is synced, and the record survives a restart."""
         self._guard_writable()
         with self._lock:
             check_effect_key(key)
@@ -4173,25 +4182,48 @@ class SqliteArtifactRegistry:
                 begun_at=begun_at,
             )
             with self._durable_txn():
-                inserted = self._conn.execute(
-                    _EFFECT_BEGIN_SQL,
-                    (
-                        key,
-                        record.key_sha256,
-                        payload_digest,
-                        EFFECT_STATE_UNKNOWN,
-                        owner.hex,
-                        basis_text,
-                        basis_digest,
-                        begun_at,
-                    ),
-                ).rowcount
-                if inserted == 1:
-                    return EffectBeginAdmitted(record, durable=True)
-                refused = decide_effect_begin(self._read_effect_record(key), payload_digest)
-        if refused is None:
-            raise RuntimeError("an effect key conflicted on insert yet has no record")
-        return refused
+                stored = self._read_effect_record(key)
+                # A recorded key answers by its record, so the basis is read
+                # only when there is none.
+                stale = () if stored is not None else self._stale_effect_basis(basis)
+                refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
+                # Library #623 will append this begin's decision-record entry
+                # here, in this transaction, whichever way it was decided;
+                # nothing is appended today. That is why a refusal (a recorded
+                # key, or a stale basis) still ends in COMMIT rather than
+                # ROLLBACK, although today it has written nothing: the entry
+                # is meant to commit with it.
+                if refused is None:
+                    # The exactly-one backstop: the read above found no
+                    # record, so a conflict here raises and rolls the
+                    # transaction back rather than admit twice.
+                    inserted = self._conn.execute(
+                        _EFFECT_BEGIN_SQL,
+                        (
+                            key,
+                            record.key_sha256,
+                            payload_digest,
+                            EFFECT_STATE_UNKNOWN,
+                            owner.hex,
+                            basis_text,
+                            basis_digest,
+                            begun_at,
+                        ),
+                    ).rowcount
+                    if inserted != 1:
+                        raise RuntimeError("an effect key with no record conflicted on insert")
+        return EffectBeginAdmitted(record, durable=True) if refused is None else refused
+
+    def _stale_effect_basis(
+        self, basis: tuple[EffectBasisMember, ...]
+    ) -> tuple[EffectBasisMember, ...]:
+        """The members of ``basis`` the store no longer backs. The caller
+        holds ``_lock`` and the begin's open transaction: the rows and their
+        owner generations are read on that connection, inside it, so the
+        compare sees what the insert that follows commits against."""
+        rows = self.basis_rows(*effect_basis_lookup(basis))
+        generations = self._select_owner_generations([row.artifact_id.hex for row in rows])
+        return stale_effect_basis_members(basis, rows, generations)
 
     def effect_settle(
         self,
@@ -6494,6 +6526,18 @@ class SqliteArtifactRegistry:
             f"SELECT id, name, version FROM artifacts WHERE {' OR '.join(clauses)}",
             (*row_ids, *names),
         ).fetchall()
+
+    def _select_owner_generations(self, row_ids: Sequence[str]) -> dict[UUID, int]:
+        """The owner generation of every row whose id (hex) is listed. The
+        caller holds the lock and has kept the list within the statement
+        cap, as :meth:`basis_rows` does for the rows it came from."""
+        if not row_ids:
+            return {}
+        rows = self._conn.execute(
+            f"SELECT id, owner_generation FROM artifacts WHERE id {_in_clause(row_ids)}",
+            tuple(row_ids),
+        ).fetchall()
+        return {UUID(hex=row_id): generation for row_id, generation in rows}
 
     def commit_all(
         self,

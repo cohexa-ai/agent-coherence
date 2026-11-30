@@ -8,6 +8,12 @@ before the effect runs, a settle records the outcome the caller reconciled,
 and a read returns the record. A begin on a recorded key is refused, never
 admitted again: that refusal is what stops a blind second fire.
 
+A begin on a fresh key compares every basis member with the store in its
+admission step: a member whose version, registration or carried owner
+generation moved, or whose path has no record, refuses the begin
+``effect_basis_stale`` with every stale member, and nothing is stored. A
+recorded key answers by its record first, whatever the basis.
+
 A settle stores the settler's identity and the evidence digest the caller
 computed over its own proof; the library never receives the proof itself.
 While a reconciler is named, only it may settle; with none named, the owner
@@ -18,9 +24,11 @@ the same scenarios.
 
 The tests are in two groups:
 
-- :class:`TestEffectRecordContract` uses the effect verbs alone: no raw SQL,
-  no registry construction, no state log. Another backend's parity module can
-  collect it by name and supply its own ``registry`` fixture.
+- :class:`TestEffectRecordContract` uses the effect verbs, and the
+  ``RegistryBase`` members that register and move the inputs a basis reads:
+  no raw SQL, no registry construction, no state log. Another backend's
+  parity module can collect it by name and supply its own ``registry``
+  fixture.
 - The module-level tests below it read each registry's own store, construct
   registries, or drive every other registry member, so they stay here.
 """
@@ -32,6 +40,7 @@ import inspect
 import sys
 import threading
 import warnings
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -45,6 +54,7 @@ from ccs.core.basis import BASIS_MAX_MEMBERS, BasisMember, EffectBasisMember
 from ccs.core.exceptions import (
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
     EFFECT_KEY_REJECTED_REASON,
     EFFECT_NOT_FOUND_REASON,
     EFFECT_NOT_OWNER_REASON,
@@ -66,7 +76,8 @@ from ccs.core.types import (
     EffectSettled,
     EffectSettleRefused,
 )
-from tests.test_registry_lock_coverage import _public_members, _synth_value
+from tests.effect_basis_helpers import BasisInput, current_basis, register_input
+from tests.test_registry_lock_coverage import _public_members, _synth_value, _TrackingRLock
 
 _KEY = "charge-order-17"
 _DIGEST = hashlib.sha256(b"charge order 17: 12 EUR").hexdigest()
@@ -74,10 +85,17 @@ _OTHER_DIGEST = hashlib.sha256(b"charge order 17: 13 EUR").hexdigest()
 _OWNER = UUID(int=42)
 _OTHER_OWNER = UUID(int=43)
 _RECONCILER = UUID(int=44)
-_BASIS = (
-    EffectBasisMember("orders/17.json", 3, owner_generation=2),
-    EffectBasisMember("budget.md", 7, registration=str(UUID(int=7))),
+# The inputs the decision reads: one member carries the owner generation it
+# read, the other the registration. A begin reads them back from the registry
+# it runs on (``_basis``), so they are current unless a test moves one.
+_INPUTS = (
+    BasisInput("orders/17.json", 3, with_generation=True),
+    BasisInput("budget.md", 7, with_registration=True),
 )
+# A member refused before any lookup, where no registry is at hand.
+_UNCHECKED_MEMBER = EffectBasisMember("orders/17.json", 3, owner_generation=2)
+# The default basis of ``_begin``: the inputs as the registry holds them now.
+_CURRENT: Any = object()
 _BEGUN_AT = 1_700_000_000.5
 _SETTLED_AT = 1_700_000_004.25
 # The digest the caller computed over its own proof; the proof never reaches
@@ -91,16 +109,23 @@ _RACE_ROUNDS = 25
 _JOIN_TIMEOUT = 10.0
 
 
+def _basis(registry: Any) -> tuple[EffectBasisMember, ...]:
+    """The inputs, registered when they have no record yet, as the registry
+    holds them now."""
+    return current_basis(registry, *_INPUTS)
+
+
 def _begin(
     registry: Any,
     key: object = _KEY,
     *,
     digest: object = _DIGEST,
-    basis: object = _BASIS,
+    basis: object = _CURRENT,
     owner: object = _OWNER,
 ) -> EffectBeginAdmitted | EffectBeginRefused:
+    basis_members = _basis(registry) if basis is _CURRENT else basis
     return registry.effect_begin(
-        key, payload_digest=digest, basis_members=basis, owner=owner, begun_at=_BEGUN_AT
+        key, payload_digest=digest, basis_members=basis_members, owner=owner, begun_at=_BEGUN_AT
     )
 
 
@@ -136,8 +161,51 @@ def _settled(registry: Any, settled_as: str, key: str = _KEY) -> EffectRecord:
     return outcome.record
 
 
-def _members(count: int) -> tuple[EffectBasisMember, ...]:
+def _member_inputs(count: int) -> tuple[BasisInput, ...]:
+    return tuple(BasisInput(f"inputs/{index}.md", index + 1) for index in range(count))
+
+
+def _unchecked_members(count: int) -> tuple[EffectBasisMember, ...]:
+    """Members for a basis refused before any lookup."""
     return tuple(EffectBasisMember(f"inputs/{index}.md", index + 1) for index in range(count))
+
+
+def _row(registry: Any, path: str) -> Any:
+    (row,) = registry.basis_rows((), (path,))
+    return row
+
+
+def _move_version(registry: Any, path: str) -> None:
+    """A peer writer that holds no grant commits a new version of ``path``."""
+    row = _row(registry, path)
+    won = registry.commit_cas(
+        row.artifact_id, uuid4(), expected_version=row.version, content_hash=f"peer-{row.version}", tick=2
+    )
+    assert isinstance(won, tuple), f"precondition: the peer's commit must win, got {won!r}"
+
+
+def _move_owner_generation(registry: Any, path: str) -> None:
+    """A write grant on ``path`` is taken and reclaimed: the owner generation
+    moves and the version does not."""
+    row = _row(registry, path)
+    generation = registry.get_owner_generation(row.artifact_id)
+    holder = uuid4()
+    registry.set_agent_state(row.artifact_id, holder, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    registry.set_agent_state(row.artifact_id, holder, MESIState.INVALID, trigger="reclaim_heartbeat", tick=2)
+    assert registry.get_owner_generation(row.artifact_id) != generation, (
+        "precondition: the owner generation must move"
+    )
+    assert _row(registry, path).version == row.version, "precondition: the version must not move"
+
+
+def _register_again(registry: Any, path: str) -> None:
+    """``path`` is deleted and registered again at the version it had: a new
+    record under the old name, with a new registration."""
+    row = _row(registry, path)
+    registry.remove_artifact(row.artifact_id)
+    registry.register_artifact(
+        Artifact(id=uuid4(), name=path, version=row.version, content_hash=f"h-{path}"), content=""
+    )
 
 
 def _race_two_begins(
@@ -145,6 +213,7 @@ def _race_two_begins(
 ) -> tuple[list[EffectBeginAdmitted | EffectBeginRefused], bool]:
     """Two begins on ``key`` from one barrier, by two owners. Returns both
     outcomes and whether the two calls were ever in flight together."""
+    basis = _basis(registry)  # read before the threads: registering is not what races
     barrier = threading.Barrier(2, timeout=5)
     outcomes: list[Any] = [None, None]
     failures: list[BaseException] = []
@@ -160,7 +229,9 @@ def _race_two_begins(
                 if in_flight["n"] > 1:
                     overlapped.set()
             try:
-                outcomes[slot] = _begin(registry, key, digest=digests[slot], owner=UUID(int=100 + slot))
+                outcomes[slot] = _begin(
+                    registry, key, digest=digests[slot], basis=basis, owner=UUID(int=100 + slot)
+                )
             finally:
                 with in_flight_lock:
                     in_flight["n"] -= 1
@@ -194,10 +265,13 @@ _BAD_BEGIN_INPUTS: list[tuple[str, dict[str, object]]] = [
     ("payload_digest", {"digest": None}),
     ("basis_members", {"basis": None}),
     ("basis_members", {"basis": []}),
-    ("basis_members", {"basis": _members(BASIS_MAX_MEMBERS + 1)}),
+    ("basis_members", {"basis": _unchecked_members(BASIS_MAX_MEMBERS + 1)}),
     ("basis_members", {"basis": "x"}),
     ("basis_members", {"basis": (BasisMember("orders/17.json", 3),)}),
-    ("basis_members", {"basis": (_BASIS[0], EffectBasisMember("orders/17.json", 4))}),
+    ("basis_members", {"basis": (_UNCHECKED_MEMBER, EffectBasisMember("orders/17.json", 4))}),
+    # A path ``os.fsdecode`` gives a non-UTF-8 file name: SQLite cannot bind it.
+    ("basis_members", {"basis": (_UNCHECKED_MEMBER, EffectBasisMember("orders/\udcff.json", 3))}),
+    ("basis_members", {"basis": (EffectBasisMember("orders/17\x00.json", 3),)}),
     (
         "basis_members",
         {
@@ -214,8 +288,8 @@ _BAD_BEGIN_IDS = [
     "key-empty", "key-one-past", "key-multibyte-one-past", "key-nul", "key-lone-surrogate",
     "key-none", "digest-uppercase", "digest-short", "digest-long", "digest-not-hex",
     "digest-none", "basis-none", "basis-empty", "basis-one-past", "basis-string",
-    "basis-gate-member", "basis-duplicate-path", "basis-duplicate-registration",
-    "owner-string", "owner-none",
+    "basis-gate-member", "basis-duplicate-path", "basis-path-lone-surrogate", "basis-path-nul",
+    "basis-duplicate-registration", "owner-string", "owner-none",
 ]
 
 # Inputs a settle refuses before anything is read or written.
@@ -255,7 +329,9 @@ class TestEffectRecordContract:
     # -- begin ---------------------------------------------------------------
 
     def test_a_fresh_key_is_admitted_and_recorded_unknown(self, registry) -> None:
-        outcome = _begin(registry)
+        basis = _basis(registry)
+
+        outcome = _begin(registry, basis=basis)
 
         assert isinstance(outcome, EffectBeginAdmitted)
         assert outcome.record == EffectRecord(
@@ -263,7 +339,7 @@ class TestEffectRecordContract:
             payload_digest=_DIGEST,
             state=EFFECT_STATE_UNKNOWN,
             owner=_OWNER,
-            basis=_BASIS,
+            basis=basis,
             begun_at=_BEGUN_AT,
         )
         assert registry.get_effect_record(_KEY) == outcome.record
@@ -507,18 +583,24 @@ class TestEffectRecordContract:
 
     @pytest.mark.parametrize("count", [1, BASIS_MAX_MEMBERS])
     def test_a_basis_of_one_to_the_bound_is_admitted(self, registry, count) -> None:
-        record = _admitted(registry, basis=_members(count))
+        basis = current_basis(registry, *_member_inputs(count))
 
-        assert record.basis == _members(count)
+        record = _admitted(registry, basis=basis)
+
+        assert record.basis == basis
+        assert len(basis) == count
 
     def test_the_basis_keeps_its_order_and_members_without_a_registration_coexist(
         self, registry
     ) -> None:
-        basis = (
-            EffectBasisMember("z.md", 4),
-            EffectBasisMember("a.md", 9, owner_generation=0, name_kind="key"),
-            EffectBasisMember("m.md", 2, registration=str(UUID(int=5))),
+        basis = current_basis(
+            registry,
+            BasisInput("z.md", 4),
+            BasisInput("a.md", 9, with_generation=True, name_kind="key"),
+            BasisInput("m.md", 2, with_registration=True),
         )
+        assert basis[1].owner_generation == 0
+        assert basis[2].registration is not None
 
         _admitted(registry, basis=list(basis))
 
@@ -527,13 +609,164 @@ class TestEffectRecordContract:
         assert isinstance(stored.basis, tuple)
 
     def test_the_stored_basis_is_the_first_admissions(self, registry) -> None:
-        _admitted(registry)
+        basis = _basis(registry)
+        _admitted(registry, basis=basis)
 
-        outcome = _begin(registry, basis=_members(2))
+        outcome = _begin(registry, basis=current_basis(registry, *_member_inputs(2)))
 
         assert isinstance(outcome, EffectBeginRefused)
-        assert outcome.record.basis == _BASIS
-        assert registry.get_effect_record(_KEY).basis == _BASIS
+        assert outcome.record.basis == basis
+        assert registry.get_effect_record(_KEY).basis == basis
+
+    # -- the basis re-check --------------------------------------------------
+
+    def test_a_begin_whose_input_version_moved_is_refused_stale_and_stores_nothing(
+        self, registry
+    ) -> None:
+        basis = _basis(registry)
+        _move_version(registry, basis[0].path)
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert not isinstance(outcome, EffectBeginAdmitted)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.record is None
+        assert outcome.stale_members == (basis[0],)
+        assert registry.get_effect_record(_KEY) is None
+
+    def test_an_owner_generation_move_with_the_version_unchanged_is_stale(self, registry) -> None:
+        """A write grant on the input was reclaimed with no new version: the
+        member that read a generation no longer describes the input."""
+        basis = _basis(registry)
+        _move_owner_generation(registry, basis[0].path)
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == (basis[0],)
+        assert registry.get_effect_record(_KEY) is None
+
+    def test_a_member_that_read_no_generation_is_not_compared_on_one(self, registry) -> None:
+        basis = _basis(registry)
+        assert basis[1].owner_generation is None
+        _move_owner_generation(registry, basis[1].path)
+
+        assert isinstance(_begin(registry, basis=basis), EffectBeginAdmitted)
+
+    def test_a_member_whose_record_was_registered_again_is_stale(self, registry) -> None:
+        """Deleted and registered again at the same version: the version alone
+        cannot tell, the registration can."""
+        basis = _basis(registry)
+        _register_again(registry, basis[1].path)
+        again = _basis(registry)[1]
+        assert again.version == basis[1].version
+        assert again.registration != basis[1].registration
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == (basis[1],)
+        assert registry.get_effect_record(_KEY) is None
+
+    def test_a_member_whose_path_has_no_record_is_stale(self, registry) -> None:
+        basis = (*_basis(registry), EffectBasisMember("never-registered.md", 1))
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == (basis[2],)
+        assert registry.get_effect_record(_KEY) is None
+
+    def test_every_stale_member_is_returned_in_request_order(self, registry) -> None:
+        """Never only the first, and in the caller's order, not the paths' nor
+        the registry's rows': the caller re-derives from every input that
+        moved."""
+        register_input(registry, "a.md")
+        register_input(registry, "d.md")
+        basis = current_basis(
+            registry,
+            BasisInput("c.md"),
+            BasisInput("b.md"),
+            BasisInput("a.md", with_generation=True),
+            BasisInput("d.md", with_registration=True),
+        )
+        request_order = [member.path for member in basis]
+        row_order = [row.name for row in registry.basis_rows((), request_order)]
+        assert row_order != request_order, "precondition: the rows must come back in another order"
+        _move_version(registry, "c.md")
+        _move_owner_generation(registry, "a.md")
+        _register_again(registry, "d.md")
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == (basis[0], basis[2], basis[3])
+
+    @pytest.mark.parametrize(
+        ("settled_as", "reason"),
+        [
+            (None, EFFECT_OUTCOME_UNKNOWN_REASON),
+            (EFFECT_STATE_CONFIRMED, EFFECT_ALREADY_CONFIRMED_REASON),
+            (EFFECT_STATE_REJECTED, EFFECT_KEY_REJECTED_REASON),
+        ],
+        ids=["unknown", "confirmed", "rejected"],
+    )
+    def test_a_recorded_key_answers_by_its_record_whatever_the_basis(
+        self, registry, settled_as, reason
+    ) -> None:
+        """A retry whose inputs moved since the first attempt still learns
+        what the record says, above all that the first attempt may have
+        fired."""
+        basis = _basis(registry)
+        stored = _admitted(registry, basis=basis) if settled_as is None else _settled(registry, settled_as)
+        _move_version(registry, basis[0].path)
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == reason
+        assert outcome.record == stored
+        assert outcome.stale_members == ()
+        assert registry.get_effect_record(_KEY) == stored
+
+    def test_an_input_a_writer_moves_after_the_callers_read_refuses_the_begin(
+        self, registry
+    ) -> None:
+        """The caller reads its inputs, decides, and begins; a writer on
+        another thread commits one of them in between."""
+        basis = _basis(registry)
+        writer = threading.Thread(target=_move_version, args=(registry, basis[1].path), daemon=True)
+        writer.start()
+        writer.join(timeout=_JOIN_TIMEOUT)
+        assert not writer.is_alive(), "the writer never returned"
+
+        outcome = _begin(registry, basis=basis)
+
+        assert isinstance(outcome, EffectBeginRefused)
+        assert outcome.reason == EFFECT_BASIS_STALE_REASON
+        assert outcome.stale_members == (basis[1],)
+        assert registry.get_effect_record(_KEY) is None
+
+    def test_a_stale_begin_leaves_the_key_fresh_for_a_begin_on_the_current_basis(
+        self, registry
+    ) -> None:
+        stale = _basis(registry)
+        _move_version(registry, stale[0].path)
+        refused = _begin(registry, basis=stale)
+        assert isinstance(refused, EffectBeginRefused)
+        assert refused.reason == EFFECT_BASIS_STALE_REASON
+        current = _basis(registry)
+
+        outcome = _begin(registry, basis=current)
+
+        assert isinstance(outcome, EffectBeginAdmitted)
+        assert outcome.record.basis == current
+        assert registry.get_effect_record(_KEY) == outcome.record
 
     # -- input bounds --------------------------------------------------------
 
@@ -652,6 +885,158 @@ def test_a_refused_begin_adds_no_row(registry) -> None:
     assert _effect_row_count(registry) == 1
 
 
+def test_a_stale_begin_adds_no_row(registry) -> None:
+    basis = _basis(registry)
+    _move_version(registry, basis[0].path)
+
+    outcome = _begin(registry, basis=basis)
+
+    assert isinstance(outcome, EffectBeginRefused)
+    assert _effect_row_count(registry) == 0
+
+
+class _UnreadableRecords(Mapping[Any, Any]):
+    """The in-memory records map, for a begin that must not read it: every
+    read is noted and raises."""
+
+    def __init__(self, read: Callable[..., Any]) -> None:
+        self._read = read
+
+    def __getitem__(self, key: Any) -> Any:
+        return self._read(key)
+
+    def __iter__(self) -> Iterator[Any]:
+        return self._read()
+
+    def __len__(self) -> int:
+        return self._read()
+
+
+def _forbid_basis_lookup(registry: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace every read the basis re-check makes with one that is noted and
+    raises: ``basis_rows`` on both registries, and the owner generations
+    (SQLite's ``_select_owner_generations``, the in-memory records map).
+    Returns the reads made."""
+    reads: list[str] = []
+
+    def forbidden(name: str) -> Callable[..., Any]:
+        def read(*_args: Any, **_kwargs: Any) -> Any:
+            reads.append(name)
+            raise AssertionError(f"the begin read {name}")
+
+        return read
+
+    monkeypatch.setattr(registry, "basis_rows", forbidden("basis_rows"))
+    if isinstance(registry, SqliteArtifactRegistry):
+        monkeypatch.setattr(registry, "_select_owner_generations", forbidden("owner generations"))
+    else:
+        monkeypatch.setattr(registry, "_records", _UnreadableRecords(forbidden("records")))
+    return reads
+
+
+@pytest.mark.parametrize(
+    ("settled_as", "reason"),
+    [
+        (None, EFFECT_OUTCOME_UNKNOWN_REASON),
+        (EFFECT_STATE_CONFIRMED, EFFECT_ALREADY_CONFIRMED_REASON),
+        (EFFECT_STATE_REJECTED, EFFECT_KEY_REJECTED_REASON),
+    ],
+    ids=["unknown", "confirmed", "rejected"],
+)
+def test_a_recorded_key_answers_by_its_record_without_reading_the_basis(
+    registry, monkeypatch: pytest.MonkeyPatch, settled_as, reason
+) -> None:
+    """The record answers first, and the basis is looked up only when the key
+    has none: a begin on a recorded key reads no basis row."""
+    basis = _basis(registry)
+    stored = _admitted(registry, basis=basis) if settled_as is None else _settled(registry, settled_as)
+    reads = _forbid_basis_lookup(registry, monkeypatch)
+
+    outcome = _begin(registry, basis=basis, owner=_OTHER_OWNER)
+
+    assert isinstance(outcome, EffectBeginRefused)
+    assert outcome.reason == reason
+    assert outcome.record == stored
+    assert outcome.stale_members == ()
+    assert reads == []
+    assert registry.get_effect_record(_KEY) == stored
+
+
+def test_a_begin_outside_the_bounds_is_refused_before_any_basis_lookup(
+    registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a fresh key, every bound is checked before the re-check reads a
+    row: a basis path SQLite cannot bind never reaches it, and the in-memory
+    registry never reads one as stale."""
+    basis = _basis(registry)
+    reads = _forbid_basis_lookup(registry, monkeypatch)
+
+    for refused, arguments in _BAD_BEGIN_INPUTS:
+        with pytest.raises(EffectInputInvalid) as caught:
+            _begin(registry, **{"basis": basis, **arguments})
+        assert caught.value.input_name == refused
+
+    assert reads == []
+    assert _effect_row_count(registry) == 0
+
+
+def test_in_memory_a_name_two_records_carry_backs_a_member_only_by_its_registration() -> None:
+    """The in-memory registry lets two records share a name. A member without
+    a registration cannot say which of them it read, so it is stale; a member
+    that carries one record's registration is found by it and admitted."""
+    registry = ArtifactRegistry()
+    for _ in range(2):
+        registry.register_artifact(
+            Artifact(id=uuid4(), name="shared.md", version=1, content_hash="h-shared"), content=""
+        )
+    rows = registry.basis_rows((), ("shared.md",))
+    assert len(rows) == 2, "precondition: two records carry the name"
+    by_path = EffectBasisMember("shared.md", 1)
+    by_registration = EffectBasisMember("shared.md", 1, registration=rows[1].registration)
+
+    stale = _begin(registry, "by-path", basis=(by_path,))
+    admitted = _begin(registry, "by-registration", basis=(by_registration,))
+
+    assert isinstance(stale, EffectBeginRefused)
+    assert stale.reason == EFFECT_BASIS_STALE_REASON
+    assert stale.stale_members == (by_path,)
+    assert registry.get_effect_record("by-path") is None
+    assert isinstance(admitted, EffectBeginAdmitted)
+    assert admitted.record.basis == (by_registration,)
+    assert _effect_row_count(registry) == 1
+
+
+def _depth(events: list[str]) -> int:
+    return events.count("acquire") - events.count("release")
+
+
+def test_one_hold_spans_the_basis_read_and_the_insert(
+    registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The basis rows are read inside the hold that inserts the record, so no
+    writer in this process lands between the compare and the admission."""
+    basis = _basis(registry)
+    tracker = _TrackingRLock()
+    registry._lock = tracker  # noqa: SLF001 -- the seam under test
+    read_at_depth: list[int] = []
+    real_basis_rows = registry.basis_rows
+
+    def basis_rows(*args: Any, **kwargs: Any) -> Any:
+        read_at_depth.append(_depth(tracker.events))
+        return real_basis_rows(*args, **kwargs)
+
+    monkeypatch.setattr(registry, "basis_rows", basis_rows)
+
+    outcome = _begin(registry, basis=basis)
+
+    assert isinstance(outcome, EffectBeginAdmitted)
+    assert len(read_at_depth) == 1, "the begin did not read the basis rows once"
+    assert read_at_depth[0] >= 1, "the basis rows were read outside the begin's hold"
+    depths = [_depth(tracker.events[: index + 1]) for index in range(len(tracker.events))]
+    assert 0 not in depths[:-1], f"the hold was released before the insert: {tracker.events}"
+    assert depths[-1] == 0
+
+
 def test_a_begin_race_stores_one_row(registry) -> None:
     outcomes, _overlapped = _race_two_begins(registry, _KEY, (_DIGEST, _OTHER_DIGEST))
 
@@ -712,11 +1097,17 @@ def test_effect_verbs_write_no_state_log_entry_and_keep_the_sequence(
         artifact = Artifact(id=uuid4(), name="plan.md", version=1)
         registry.register_artifact(artifact, "v1")
         registry.set_agent_state(artifact.id, uuid4(), MESIState.SHARED, trigger="fetch", tick=1)
+        stale = _basis(registry)
+        _move_version(registry, stale[0].path)
+        basis = _basis(registry)
         entries_before, sequence_before = len(emitted), registry._seq  # noqa: SLF001
         assert sequence_before > 0
 
-        _admitted(registry)
-        _begin(registry)
+        _admitted(registry, basis=basis)
+        _begin(registry, basis=basis)
+        refused = _begin(registry, "stale-key", basis=stale)
+        assert isinstance(refused, EffectBeginRefused)
+        assert refused.reason == EFFECT_BASIS_STALE_REASON
         _settle(registry, settler=_OTHER_OWNER)
         _settle(registry, reconciler=_RECONCILER)
         _settle(registry)

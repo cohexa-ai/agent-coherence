@@ -155,6 +155,11 @@ Alpha — APIs may change before `v1.0`.
   `effect_already_confirmed` or `effect_key_rejected` for the same digest on a
   settled record; `effect_payload_mismatch` for another digest on one. A
   caller branches on the outcome's type, never on the record's state.
+  On a key with no record the begin first re-checks every basis member against
+  the store in the same atomic step as the insert, and a member whose version,
+  registration or carried owner generation moved, or whose path has no record,
+  refuses it `effect_basis_stale` with `record=None` and `stale_members`
+  holding every stale member in request order, and nothing is stored.
   `effect_settle(key, *, caller, settled_as, evidence_digest, settled_at)`
   moves an `unknown` record to `confirmed` or `rejected` and stores the
   settler's identity and `evidence_digest`, the SHA-256 the caller computed

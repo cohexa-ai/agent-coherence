@@ -637,7 +637,9 @@ protocol corpus's coverage check, matches against."""
 # A caller that drives an external side effect (a payment, a deploy, a message)
 # records it under a key it owns before the effect runs, and settles it after it
 # reconciles the outcome. A begin on a key that is already recorded is refused,
-# never admitted again: that refusal is what stops a blind second fire.
+# never admitted again: that refusal is what stops a blind second fire. A begin
+# on a fresh key whose inputs moved since the caller read them is refused too,
+# and stores nothing.
 # Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` or by membership,
 # never by a substring of a message; add, never rename. The library never
 # receives settle evidence, only a digest the caller computed over its own
@@ -661,6 +663,18 @@ EFFECT_PAYLOAD_MISMATCH_REASON = "effect_payload_mismatch"
 ``rejected``: the key names another effect. The refusal carries the record with
 the stored digest. An ``unknown`` record answers
 :data:`EFFECT_OUTCOME_UNKNOWN_REASON` instead, whatever the digest."""
+
+EFFECT_BASIS_STALE_REASON = "effect_basis_stale"
+"""A begin on a key with no record whose basis the store no longer backs: a
+member's version or registration moved; its path has no record or, for a
+member without a registration, more than one record carries its path (pass
+the member's registration); or, when the member carries an owner generation,
+the generation moved with the version unchanged. Compared in the begin's
+atomic step, before the insert. Nothing was stored and the key stays fresh.
+The refusal carries no record and every stale member as the caller passed it,
+in request order, never only the first. Do not fire: re-read every input that
+moved, decide again, and begin again. A key that is already recorded answers
+by its record instead, whatever the basis."""
 
 EFFECT_NOT_FOUND_REASON = "effect_not_found"
 """A settle of a key that has no record. Checked first; nothing was written."""
@@ -697,10 +711,12 @@ EFFECT_BEGIN_REFUSAL_REASONS: frozenset[str] = frozenset(
         EFFECT_ALREADY_CONFIRMED_REASON,
         EFFECT_KEY_REJECTED_REASON,
         EFFECT_PAYLOAD_MISMATCH_REASON,
+        EFFECT_BASIS_STALE_REASON,
     }
 )
-"""The reasons a refused begin carries. None of them is an admission: the key
-is already recorded."""
+"""The reasons a refused begin carries. None of them is an admission: every
+one but :data:`EFFECT_BASIS_STALE_REASON` says the key is already recorded,
+and that one says the basis moved and nothing was stored."""
 
 EFFECT_SETTLE_REFUSAL_REASONS: frozenset[str] = frozenset(
     {
@@ -1774,7 +1790,8 @@ class EffectRecordUnsupported(CoherenceError):
 
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
-    digest, an identity, the settled state or the evidence digest. Raised
+    digest, the basis members, an identity, the settled state or the
+    evidence digest. Raised
     before anything is stored, so nothing changed.
 
     ``input_name`` names the refused input. The message describes the bound and

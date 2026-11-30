@@ -82,12 +82,14 @@ from .registry_protocol import (
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_lookup,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
     require_storable_transfer_status,
+    stale_effect_basis_members,
     transfer_record_live,
 )
 from .retention import RetentionPolicy, collectible_versions
@@ -1566,16 +1568,25 @@ class ArtifactRegistry:
         """Record the intent to run the effect named by ``key``; see
         :meth:`EffectRecordStore.effect_begin
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
-        The ``unknown`` record is inserted in the hold that found no record,
-        so of two racing begins exactly one is admitted. An admission reports
-        ``durable=False``: the record lives as long as this instance, and a
-        fresh one admits the same key again."""
+        The basis is compared with the records, and the ``unknown`` record
+        inserted, in the hold that found no record, so of two racing begins
+        exactly one is admitted and no writer lands between the compare and
+        the admission. An admission reports ``durable=False``: the record
+        lives as long as this instance, and a fresh one admits the same key
+        again."""
         with self._lock:
             check_effect_key(key)
             check_payload_digest(payload_digest)
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
-            refused = decide_effect_begin(self._effect_records.get(key), payload_digest)
+            stored = self._effect_records.get(key)
+            # A recorded key answers by its record, so the basis is read only
+            # when there is none.
+            stale = () if stored is not None else self._stale_effect_basis(basis)
+            refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
+            # Library #623 will append this begin's decision-record entry
+            # here, in this hold, whichever way it was decided; nothing is
+            # appended today.
             if refused is not None:
                 return refused
             record = EffectRecord(
@@ -1588,6 +1599,16 @@ class ArtifactRegistry:
             )
             self._effect_records[key] = record
             return EffectBeginAdmitted(record, durable=False)
+
+    def _stale_effect_basis(
+        self, basis: tuple[EffectBasisMember, ...]
+    ) -> tuple[EffectBasisMember, ...]:
+        """The members of ``basis`` the records no longer back. The caller
+        holds ``_lock``, which ``basis_rows`` re-enters, so the rows are read
+        in the hold that applies the answer."""
+        rows = self.basis_rows(*effect_basis_lookup(basis))
+        generations = {row.artifact_id: self._records[row.artifact_id].owner_generation for row in rows}
+        return stale_effect_basis_members(basis, rows, generations)
 
     def effect_settle(
         self,

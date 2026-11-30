@@ -912,13 +912,19 @@ _EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
         "Records the intent to run one external effect under a caller-owned "
         "key, before it runs: an insert-if-absent of an unknown record, with a "
         "recorded key refused as decide_effect_begin decides from the stored "
-        "record. A backend must make the insert and the conflict check one "
-        "atomic step, so that of two racing begins on a key exactly one is "
-        "admitted, and must make it durable before it answers, because the "
-        "caller runs the effect on that answer. Not part of the single-writer "
-        "step: it arbitrates no writer, reads no grant and moves no version. "
-        "It commits before the effect runs, so its critical section never "
-        "spans the external call.",
+        "record, whatever the basis. A backend must make the insert and the "
+        "conflict check one atomic step, so that of two racing begins on a key "
+        "exactly one is admitted, and must make it durable before it answers, "
+        "because the caller runs the effect on that answer. Inside that same "
+        "atomic step, before the insert, a begin on a key with no record "
+        "re-checks every basis member against the backend's current rows "
+        "(version, registration, and the owner generation where the member "
+        "carries one; stale_effect_basis_members decides) and refuses "
+        "effect_basis_stale, storing nothing, when any is stale. Not part of "
+        "the single-writer step: it arbitrates no writer, reads no grant state "
+        "(only each basis row's owner-generation counter, read-only) and "
+        "moves no version. It commits before the effect runs, so its critical "
+        "section never spans the external call.",
     ),
     MemberContract(
         "effect_settle",
