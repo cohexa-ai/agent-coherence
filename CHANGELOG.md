@@ -402,9 +402,32 @@ Alpha — APIs may change before `v1.0`.
   `docs/reproduce.md` and the pre-registration now say so. The README points
   to the full-grid command, since `tools/run_cost_sweep.py` with no flags runs
   a smaller grid.
+- **Docstrings, comments and doc lines match the code and the measurement they
+  describe ([#615](https://github.com/Cohexa-ai/agent-coherence/issues/615)).**
+  `TlsConfigError`'s docstring says its `reason` is the human message, not a
+  token. The OpenAI Agents adapter's docstring says the crash-recovery sweep
+  that reclaims a stranded grant is on by default. The HTTP coordinator's
+  module docstring says the lifecycle module constructs the server, and the
+  MCP deny table's comment gives the reason a bare retry after
+  `other_holder` is safe: the retried compare-and-swap is checked against the
+  same expected version. The README's TLA+ paragraph says `make tla-check` runs
+  nine of the ten specs and leaves out `AtomicPublish`, that CI checks the
+  specs as written, and that the mutant recipes are applied by hand. The guide
+  now records how models responded to one of the `.coherence/hook_on_held`
+  setting's denies, the one for a coordinator that does not answer, measured
+  with this package's hook client. The deny that names a holder and the
+  plugin's Node hook client are not measured yet, and the setting stays off by
+  default. The 0.16.1 entry, which says no response was measured, is left as
+  released.
 
 ### Fixed
 
+- **`StaleReadGeneration` carries its `reason` token
+  ([#615](https://github.com/Cohexa-ai/agent-coherence/issues/615)).**
+  Its docstring said it carries `"stale_read_generation"` so a client matches
+  it exactly, but the class had no `reason` attribute. It now has that
+  class-level `reason`, as `ViewWedged` and the module's other reason-carrying
+  errors do.
 - **`CoherentRow` refuses a value column that does not hold bytes
   ([#651](https://github.com/Cohexa-ai/agent-coherence/issues/651)).**
   `read()` and the reconciliation of an unconfirmed write converted the stored

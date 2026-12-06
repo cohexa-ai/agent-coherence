@@ -904,6 +904,8 @@ class StaleReadGeneration(_CarriesGenerationPair, CoherenceError):
     and never enter the message, which stays whatever the raise site wrote;
     both are ``None`` (the class default) when no valid pair was passed."""
 
+    reason = STALE_READ_GENERATION_REASON
+
 
 class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
     """The coordinator refused a pessimistic commit because the committer does
@@ -1553,7 +1555,7 @@ class TlsVerificationFailed(CoherenceError):
 
 
 class TlsConfigError(CoherenceError):
-    """The TLS client configuration is unusable (Unit-1 factory guard).
+    """The TLS client configuration is unusable (the SSL-context factory's guard).
 
     Raised at SSL-context build time for an operator misconfiguration of the
     CA-trust anchor: ``CCS_REMOTE_CA_FILE`` names a path that is missing,
@@ -1564,7 +1566,9 @@ class TlsConfigError(CoherenceError):
     the built context ever fails its own hardening invariant
     (``check_hostname`` + ``CERT_REQUIRED``) — that guards against a future edit
     silently weakening verification. Carries the CA ``path`` (when applicable)
-    and a human ``reason``."""
+    and ``reason``. Unlike the snake_case ``reason`` token other classes in
+    this module carry, this ``reason`` is the human message, the same text as
+    ``str(exc)``: match this error by its type, never by ``reason``."""
 
     def __init__(self, reason: str, *, path: str | None = None) -> None:
         super().__init__(reason)

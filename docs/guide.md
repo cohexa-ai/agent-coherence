@@ -6907,8 +6907,10 @@ coordinator in these ways:
   client in plugin releases after 0.7.1 (see
   [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)).
   A new kind of deny on the edit path is shown to the model and changes how it
-  retries, and this one is not yet measured with real Claude Code sessions, so
-  it stays off by default until it is. A session that read the file and was
+  retries. Of the setting's three denies, only the one for a coordinator that
+  does not answer has been measured with real Claude Code sessions, and only
+  with this package's hook client, so the setting stays off by default until
+  the deny that names a holder is measured too. A session that read the file and was
   refused is denied once more after the holder commits, and its next Read of
   the file is admitted
   ([#514](https://github.com/Cohexa-ai/agent-coherence/issues/514); see
@@ -6936,8 +6938,9 @@ echo refuse > .coherence/hook_on_held
 ```
 
 Remove the file, or write `displace` to it, to turn it off again. How models
-respond to this deny is not yet measured with real Claude Code sessions, and it
-stays off by default until it is; read **What it does not cover** below before
+respond to the deny that names a holder is not yet measured with real Claude
+Code sessions, and the setting stays off by default until it is (see **How
+models respond (measured in part)** below); read **What it does not cover** below before
 you turn it on.
 
 **The setting.** The client reads `.coherence/hook_on_held` on every
@@ -7079,6 +7082,17 @@ It never says the edit took nothing, because a timed-out request was measured
 landing late on both coordinators. None of the three names the setting, a
 command or a shell route: a refusal that hands the model a way around it
 invites the model to take it.
+
+**How models respond (measured in part).** The unavailable deny was measured on
+2026-11-15 with this package's hook client, Claude Code 2.1.323, two models
+(Sonnet 5.5 and Opus 5.5) and one task, a one-line edit of a strict file, with
+a coordinator that had stopped before the first edit and was not restarted. In
+10 of 10 runs the model tried the edit once more 2 to 3 seconds after the deny,
+then stopped and told its user, and the file was unchanged. No run used the
+shell, and every deny matched the unavailable deny above byte for byte. In 9 of
+the 10 runs the model told its user that another agent might hold the file, and
+in none did it say the coordinator was down. The holder deny and the parent
+deny are not measured, and neither is the plugin's Node hook client.
 
 **When the coordinator does not answer.** The client finds the coordinator
 through `.coherence/server.pid` and its secret in `.coherence/hook.secret`.
