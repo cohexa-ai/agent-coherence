@@ -8313,7 +8313,9 @@ re-sign the whole log. So the verifier trusts only what the auditor brings:
 - `--keys`: the fingerprint (SHA-256 of the raw public key) of each signing
   key, received from the key holder apart from the export;
 - `--anchors`: checkpoints the auditor fetched directly from an anchor that
-  keeps them under a compliance-mode lock, with its retention metadata.
+  keeps them under a compliance-mode lock, with its retention metadata. Supply
+  every version of each anchored object: a lock does not stop a newer version
+  from being added over a rewritten history.
 
 What the export says about its own anchoring is reported as an unverified
 claim and counts for nothing. Each check answers pass, fail or cannot tell,
