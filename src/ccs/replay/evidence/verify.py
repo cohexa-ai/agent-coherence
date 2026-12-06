@@ -546,7 +546,8 @@ def _check_anchors(context: _Context) -> CheckResult:
     if covered:
         findings.append(Finding(PASS, f"{_span(0, covered)} are covered by anchored checkpoints", 0, covered))
     if covered < size:
-        findings.append(Finding(CANNOT_TELL, f"{_span(covered, size)} lie after the last anchored checkpoint "
+        verb = "lies" if size - covered == 1 else "lie"
+        findings.append(Finding(CANNOT_TELL, f"{_span(covered, size)} {verb} after the last anchored checkpoint "
                                              f"counted: nothing shows they were not rewritten or that the log did "
                                              f"not hold more", covered, size))
     return CheckResult("anchors", tuple(findings))

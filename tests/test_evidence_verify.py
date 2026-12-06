@@ -237,7 +237,9 @@ def test_edited_record_payload_fails_at_that_leaf() -> None:
 def test_tail_truncated_after_the_last_anchor_cannot_tell_for_the_unanchored_span() -> None:
     report = _verify("truncated.export.json", anchors="anchors_through_10.json")
     _all_pass_except(report, anchors="cannot_tell")
-    assert [(f.first_seq, f.end_seq) for f in _findings(report, "anchors", "cannot_tell")] == [(10, 11)]
+    [finding] = _findings(report, "anchors", "cannot_tell")
+    assert (finding.first_seq, finding.end_seq) == (10, 11)
+    assert finding.message.startswith("leaf 10 lies after the last anchored checkpoint")
     assert report.verdict == "cannot_tell"
 
 
