@@ -291,8 +291,8 @@ withheld leaf it carries.
 Any leaf a subset leaves out may be a gap entry, so the `gaps` check answers
 "cannot tell" for every subset export, and a subset never verifies with exit
 code 0. Only a full export can show that none of its leaves is a gap entry.
-A left-out leaf may also be an earlier tombstone for a withheld record the
-subset carries, so a subset cannot show every party that ordered a
+A left-out leaf may also be another tombstone that names a withheld record
+the subset carries, so a subset cannot show every party that ordered a
 redaction; only a full export shows them all. The `records` check therefore
 answers "cannot tell" for each withheld leaf a subset carries, naming it.
 
