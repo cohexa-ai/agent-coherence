@@ -71,16 +71,19 @@ jobs:
       # must keep the stored formats of vX.Y.0: the store versions and the
       # tables, columns and indexes the store sources create. The check
       # fetches vX.Y.0 itself, since this checkout holds only the tag that
-      # runs. The pre-release and Latest marks are decided again in the
-      # github-release job, just before the release is created (--no-latest
-      # skips the tag lookup here).
+      # runs. The tagged commit must be on main or on the tag's own
+      # release/X.Y.x line, read through gh's compare API; when GitHub does
+      # not answer, the release stops. The pre-release and Latest marks are
+      # decided again in the github-release job, just before the release is
+      # created (--no-latest skips the tag lookup here).
       - name: Verify tag matches package version
         id: release-tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -m pip install packaging
-          python tools/check_release_tag.py --no-latest --check-stored-formats
+          python tools/check_release_tag.py --no-latest --check-stored-formats --check-ancestry
 
       - name: Install build tooling
         run: |

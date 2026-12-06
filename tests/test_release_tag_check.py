@@ -1035,6 +1035,183 @@ def test_base_tag_fetch_leaves_a_full_clone_full(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# A release tag is on main or on its own release/X.Y.x line
+# ---------------------------------------------------------------------------
+
+_GH_COMPARE_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    # gh api repos/R/compare/BASE...HEAD --jq .status
+    echo "$*" >> "$AC_STUB_GH_LOG"
+    basehead="${2#*/compare/}"
+    base="${basehead%%...*}"
+    answer=""
+    for pair in $AC_STUB_COMPARE; do
+      case "$pair" in "$base="*) answer="${pair#*=}" ;; esac
+    done
+    case "$answer" in
+      404) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+      ""|fail) echo "gh: Server Error (HTTP 502)" >&2; exit 1 ;;
+      blank) exit 0 ;;
+      *) printf '%s\\n' "$answer" ;;
+    esac
+    """
+)
+
+_LINE = "release%2F0.17.x"
+_needs_bash_for_gh = pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
+
+
+def _stub_gh_compare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: dict[str, str]) -> Path:
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "gh").write_text(_GH_COMPARE_STUB)
+    (stub_bin / "gh").chmod(0o755)
+    gh_log = tmp_path / "gh.log"
+    gh_log.touch()
+    monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("AC_STUB_GH_LOG", str(gh_log))
+    monkeypatch.setenv("AC_STUB_COMPARE", " ".join(f"{base}={answer}" for base, answer in answers.items()))
+    return gh_log
+
+
+def _tagged_repo(tmp_path: Path, tag: str = "v0.17.1") -> tuple[Path, str]:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    return root, _commit_tag(root, tag)
+
+
+def _ancestry_main(tmp_path: Path, root: Path, tag: str = "v0.17.1", *extra: str) -> int:
+    return _release_main(tmp_path, root, tag, "--check-ancestry", "--repo", "example/agent-coherence", *extra)
+
+
+def _compare_call(base: str, sha: str) -> str:
+    return f"api repos/example/agent-coherence/compare/{base}...{sha} --jq .status"
+
+
+@_needs_bash_for_gh
+@pytest.mark.parametrize("status", ["behind", "identical"])
+def test_tag_on_main_passes_after_one_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: str
+) -> None:
+    root, sha = _tagged_repo(tmp_path)
+    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {"main": status})
+    assert _ancestry_main(tmp_path, root) == 0
+    assert gh_log.read_text().splitlines() == [_compare_call("main", sha)]
+    assert "is on main" in capsys.readouterr().out
+
+
+@_needs_bash_for_gh
+@pytest.mark.parametrize("main_status", ["ahead", "diverged"])
+@pytest.mark.parametrize("line_status", ["behind", "identical"])
+def test_tag_on_its_own_release_line_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    main_status: str,
+    line_status: str,
+) -> None:
+    root, sha = _tagged_repo(tmp_path)
+    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {"main": main_status, _LINE: line_status})
+    assert _ancestry_main(tmp_path, root) == 0
+    assert gh_log.read_text().splitlines() == [_compare_call("main", sha), _compare_call(_LINE, sha)]
+    assert "is on release/0.17.x" in capsys.readouterr().out
+
+
+@_needs_bash_for_gh
+@pytest.mark.parametrize(
+    "answers",
+    [
+        pytest.param({"main": "ahead", _LINE: "404"}, id="no-such-line"),
+        pytest.param({"main": "diverged", _LINE: "ahead"}, id="ahead-of-the-line"),
+        pytest.param({"main": "ahead", _LINE: "diverged"}, id="off-the-line"),
+    ],
+)
+def test_tag_on_neither_main_nor_its_line_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answers: dict[str, str],
+) -> None:
+    root, sha = _tagged_repo(tmp_path)
+    _stub_gh_compare(tmp_path, monkeypatch, answers)
+    output = tmp_path / "github_output"
+    output.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert _ancestry_main(tmp_path, root) == 1
+    err = capsys.readouterr().err
+    assert "on neither main nor release/0.17.x" in err
+    assert sha[:12] in err
+    assert output.read_text() == ""
+
+
+@_needs_bash_for_gh
+@pytest.mark.parametrize(
+    "answers",
+    [
+        pytest.param({"main": "fail"}, id="main-lookup-fails"),
+        pytest.param({"main": "404"}, id="main-not-found"),
+        # A 404 for main is GitHub not knowing main or the commit: a line's
+        # answer is not trusted after it.
+        pytest.param({"main": "404", _LINE: "behind"}, id="main-not-found-line-behind"),
+        pytest.param({"main": "blank"}, id="main-answers-nothing"),
+        pytest.param({"main": "null"}, id="main-answers-no-status"),
+        pytest.param({"main": "ahead", _LINE: "fail"}, id="line-lookup-fails"),
+        pytest.param({"main": "ahead", _LINE: "blank"}, id="line-answers-nothing"),
+        pytest.param({"main": "ahead", _LINE: "unexpected"}, id="line-answers-unknown-status"),
+    ],
+)
+def test_ancestry_that_cannot_be_read_is_refused_as_could_not_tell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answers: dict[str, str],
+) -> None:
+    root, _sha = _tagged_repo(tmp_path)
+    _stub_gh_compare(tmp_path, monkeypatch, answers)
+    assert _ancestry_main(tmp_path, root) == 1
+    assert "Could not tell" in capsys.readouterr().err
+
+
+def test_ancestry_without_gh_is_refused_as_could_not_tell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _sha = _tagged_repo(tmp_path)
+    monkeypatch.setattr(tool.shutil, "which", lambda _name: None)
+    assert _ancestry_main(tmp_path, root) == 1
+    assert "Could not tell" in capsys.readouterr().err
+
+
+def test_ancestry_without_a_repository_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _sha = _tagged_repo(tmp_path)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    monkeypatch.setattr(tool, "fetch_compare_status", _no_lookup)
+    assert _release_main(tmp_path, root, "v0.17.1", "--check-ancestry") == 1
+    assert "No repository" in capsys.readouterr().err
+
+
+def test_ancestry_of_a_tag_missing_from_the_checkout_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root, _sha = _tagged_repo(tmp_path, "v0.17.0")
+    monkeypatch.setattr(tool, "fetch_compare_status", _no_lookup)
+    assert _ancestry_main(tmp_path, root) == 1
+    assert "v0.17.1 is not in this checkout" in capsys.readouterr().err
+
+
+@_needs_bash_for_gh
+def test_both_release_checks_pass_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = _tag_checkout(tmp_path, _release_origin(tmp_path), "v0.17.1")
+    _stub_gh_compare(tmp_path, monkeypatch, {"main": "behind"})
+    assert _ancestry_main(tmp_path, work, "v0.17.1", "--check-stored-formats") == 0
+
+
+# ---------------------------------------------------------------------------
 # release.yml wiring
 # ---------------------------------------------------------------------------
 
@@ -1077,12 +1254,20 @@ def test_release_build_job_gates_the_tag_and_leaves_latest_to_the_release_job() 
     assert "latest" not in (build.get("outputs") or {})
 
 
-def test_release_build_job_checks_the_stored_formats_before_the_build() -> None:
-    """A patch release keeps its line's stored formats; the check runs in the
-    step that gates the tag, before anything is built."""
+def test_release_build_job_checks_formats_and_ancestry_with_a_token() -> None:
+    """A patch release keeps its line's stored formats, and a release tag is
+    on main or on its own line, before anything is built. The ancestry
+    lookup reads this repository through gh, which needs a token."""
     step = _step(_jobs(_RELEASE_WORKFLOW)["build"], step_id="release-tag")
     check = next(line for line in step["run"].splitlines() if "tools/check_release_tag.py" in line)
-    assert check.split() == ["python", "tools/check_release_tag.py", "--no-latest", "--check-stored-formats"]
+    assert check.split() == [
+        "python",
+        "tools/check_release_tag.py",
+        "--no-latest",
+        "--check-stored-formats",
+        "--check-ancestry",
+    ]
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
 def test_release_tag_check_runs_before_anything_is_built() -> None:

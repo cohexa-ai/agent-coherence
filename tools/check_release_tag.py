@@ -37,18 +37,27 @@ nothing to compare. When the checkout lacks ``vX.Y.0``, the tool fetches
 that one tag from ``origin``, and refuses when it still cannot read it. A
 store change therefore ships in a minor release.
 
+With ``--check-ancestry``, the tag's commit must be on ``main`` or on the
+tag's own ``release/X.Y.x`` line. GitHub's compare API answers (through
+``gh``, against ``--repo``): ``identical`` or ``behind`` means on the
+branch. A line GitHub does not have is one the commit is not on; any other
+failed or unreadable answer, a missing repository included, is a refusal
+that says it could not tell.
+
 Usage:
     RELEASE_TAG=v0.15.0 python tools/check_release_tag.py
     python tools/check_release_tag.py --tag v0.15.0rc1
     python tools/check_release_tag.py --tag v0.15.0 --no-latest
-    python tools/check_release_tag.py --tag v0.17.1 --no-latest --check-stored-formats
+    python tools/check_release_tag.py --tag v0.17.1 --no-latest --check-stored-formats --check-ancestry
     python tools/check_release_tag.py --support-line release/0.17.x
 
 When ``GITHUB_OUTPUT`` is set, a successful tag check appends
 ``prerelease=true|false`` and, unless ``--no-latest`` is given,
-``latest=true|false`` to it for later steps and jobs. The tag lookup runs
-``gh`` against ``--repo`` (default: ``$GITHUB_REPOSITORY``); with no
-repository nothing is looked up.
+``latest=true|false`` to it for later steps and jobs; a refused tag writes
+nothing. The tag and compare lookups run ``gh`` against ``--repo``
+(default: ``$GITHUB_REPOSITORY``). With no repository the tags are not
+looked up and the release is not marked Latest, while ``--check-ancestry``
+refuses.
 """
 
 from __future__ import annotations
@@ -65,6 +74,7 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 from packaging.version import InvalidVersion, Version
 
@@ -605,6 +615,79 @@ def check_release_formats(root: Path, tag: str) -> tuple[str | None, list[str]]:
     return base_tag, compare_stored_formats(root, base_tag, tag)
 
 
+# ---------------------------------------------------------------------------
+# A release tag is on main or on its own release/X.Y.x line
+# ---------------------------------------------------------------------------
+
+#: GitHub's compare statuses, for a head compared with a base branch: the
+#: head is on the branch when the branch is level with it or past it.
+_ON_BRANCH = frozenset({"identical", "behind"})
+_OFF_BRANCH = frozenset({"ahead", "diverged"})
+#: The answer for a base branch GitHub does not have (HTTP 404).
+NO_SUCH_BRANCH = "no-such-branch"
+
+
+def fetch_compare_status(repo: str, base: str, head: str) -> str | None:
+    """GitHub's status of commit ``head`` compared with branch ``base``:
+    identical, behind, ahead or diverged; ``NO_SUCH_BRANCH`` when GitHub
+    answers 404; None when it cannot tell."""
+    if shutil.which("gh") is None:
+        return None
+    # A branch name's slash is sent encoded, so it stays one path segment.
+    endpoint = f"repos/{repo}/compare/{quote(base, safe='')}...{head}"
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, each value is one argument
+            ["gh", "api", endpoint, "--jq", ".status"],
+            capture_output=True,
+            text=True,
+            timeout=_LOOKUP_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return NO_SUCH_BRANCH if "HTTP 404" in proc.stderr else None
+    status = proc.stdout.strip()
+    return status if status in _ON_BRANCH | _OFF_BRANCH else None
+
+
+def _tag_commit(root: Path, tag: str) -> str:
+    resolved = _git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    if resolved.returncode != 0:
+        raise ReleaseTagError(f"Release tag {tag} is not in this checkout: could not tell which commit it names")
+    return resolved.stdout.strip()
+
+
+def check_tag_ancestry(root: Path, tag: str, repo: str | None) -> str:
+    """The branch the tag's commit is on: ``main``, or else the tag's own
+    ``release/X.Y.x`` line. Refuses a commit on neither, and refuses when it
+    cannot tell; a missing line is one the commit is not on, but GitHub
+    must know ``main``."""
+    if not repo:
+        raise ReleaseTagError("No repository to check the tag's commit against: pass --repo or set GITHUB_REPOSITORY")
+    commit = _tag_commit(root, tag)
+    version = Version(tag.removeprefix("v"))
+    line = f"release/{version.major}.{version.minor}.x"
+    for branch in ("main", line):
+        status = fetch_compare_status(repo, branch, commit)
+        if status in _ON_BRANCH:
+            return branch
+        if status is None:
+            raise ReleaseTagError(
+                f"Could not tell whether {tag} ({commit}) is on {branch}: GitHub's comparison of "
+                f"{repo} could not be read. Run the release again once GitHub answers."
+            )
+        if status == NO_SUCH_BRANCH and branch == "main":
+            raise ReleaseTagError(
+                f"Could not tell whether {tag} ({commit}) is on main: {repo} on GitHub has no "
+                "such comparison, so it lacks main or this commit. Push the commit, then tag it."
+            )
+    raise ReleaseTagError(
+        f"{tag} ({commit}) is on neither main nor {line}: a release tag must be on main "
+        "or on its own release/X.Y.x line."
+    )
+
+
 def _moved_error(where: str, base_tag: str, moved: list[str], rule: str) -> ReleaseTagError:
     lines = [f"{where} changes a stored format of {base_tag}:", *(f"  {line}" for line in moved), rule]
     return ReleaseTagError("\n".join(lines))
@@ -648,6 +731,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-stored-formats",
         action="store_true",
         help="refuse a patch release (vX.Y.Z, Z >= 1) whose stored formats differ from vX.Y.0's",
+    )
+    parser.add_argument(
+        "--check-ancestry",
+        action="store_true",
+        help="refuse a tag whose commit is on neither main nor its own release/X.Y.x line (reads --repo)",
     )
     parser.add_argument("--repo-root", type=Path, default=_REPO_ROOT, help=argparse.SUPPRESS)
     return parser
@@ -712,6 +800,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Release tag {args.tag} matches package version {kind.version}, {label}")
         if args.check_stored_formats:
             _check_release_formats(args.repo_root, args.tag)
+        if args.check_ancestry:
+            print(f"{args.tag} is on {check_tag_ancestry(args.repo_root, args.tag, args.repo)}")
     except ReleaseTagError as exc:
         print(exc, file=sys.stderr)
         return 1
