@@ -137,7 +137,7 @@ def _compile_glob_pattern(pattern: str) -> Callable[[str], bool] | None:
     # One parser for the ``**`` grammar: the matcher is built from the same
     # tokens the strict-coverage overlap search reads (#261).
     tokens = _glob_tokens(pattern)
-    if sum(token[0] in (*_RUN_KINDS, _DIR_RUN) for token in tokens) > _REGEX_RUN_LIMIT:
+    if sum(token[0] in _SKIPPABLE_RUN_KINDS for token in tokens) > _REGEX_RUN_LIMIT:
         return partial(_tokens_match, tokens)
     regex = _glob_regex(tokens)
     return lambda path: regex.match(path) is not None
@@ -613,6 +613,9 @@ _LIT = "lit"
 _CLASS = "class"
 _TOKEN_REGEX = {_ANY_RUN: ".*", _DIR_RUN: "(?:.*/)?", _SEG_RUN: "[^/]*", _SEG_ONE: "[^/]"}
 _RUN_KINDS = (_ANY_RUN, _SEG_RUN)
+_SKIPPABLE_RUN_KINDS = (_ANY_RUN, _DIR_RUN, _SEG_RUN)
+"""Runs the automaton may skip on entering: each may match nothing, and a
+directory run zero directories."""
 _LINE_RUN_KINDS = (_ANY_RUN, _DIR_RUN)
 """Runs whose regex is built on ``.``, which stops at a newline."""
 _REGEX_RUN_LIMIT = 2
@@ -767,13 +770,12 @@ def _token_accepts(token: tuple, ch: str | None) -> bool:
 
 
 def _closure(states: frozenset[int], tokens: list[tuple]) -> frozenset[int]:
-    """``states`` as entered, with every state a run skips to. A directory
-    run entered here may match zero directories, so it skips too."""
+    """``states`` as entered, with every state a run skips to."""
     out = set(states)
     stack = list(states)
     while stack:
         i = stack.pop()
-        if i < len(tokens) and tokens[i][0] in (*_RUN_KINDS, _DIR_RUN) and i + 1 not in out:
+        if i < len(tokens) and tokens[i][0] in _SKIPPABLE_RUN_KINDS and i + 1 not in out:
             out.add(i + 1)
             stack.append(i + 1)
     return frozenset(out)
