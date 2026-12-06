@@ -493,6 +493,7 @@ MUST_PASS = frozenset(
         (_SEL, "test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_on_it"),
         (_SEL, "test_a_pin_copied_into_another_root_is_refused_as_moved"),
         (_SEL, "test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin"),
+        (_SEL, "test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_nothing_and_serves"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

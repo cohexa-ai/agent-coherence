@@ -132,6 +132,7 @@ from ccs.adapters.claude_code.regular_file import (
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, lock_link_refusal, policy_link_refusal
 from ccs.coordinator.backend_selection import (
+    POSTGRES_BACKEND,
     SQLITE_BACKEND,
     RegistryArguments,
     open_selected_registry,
@@ -179,6 +180,7 @@ from ccs.core.clock import monotonic_seconds
 from ccs.core.commit_landing import FileProbe, ProbeFailed, probe_file
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
+    BIND_CAUSE_FOLD_PROFILE,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
     CHECKPOINT_UNKNOWN_REASON,
@@ -208,6 +210,7 @@ from ccs.core.exceptions import (
     SESSION_INVALIDATED_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    BackendBindRefused,
     CallerPrincipalRefused,
     CasIndeterminate,
     CasRetryable,
@@ -1210,6 +1213,25 @@ def _merge_one_group(
     )
 
 
+def _refuse_a_disk_postgres_cannot_key(backend: str, fold_profile: _fs_profile.FoldProfileResult) -> None:
+    """Refuse a Postgres start unless the probe classified the workspace disk
+    as folding no names. A Postgres store keeps no fold index and keys each
+    file by the name as sent, so on a disk that folds, two spellings of one
+    file would be two records with separate write grants."""
+    if backend != POSTGRES_BACKEND:
+        return
+    if fold_profile.status == "classified" and fold_profile.profile == "none":
+        return
+    if fold_profile.status == "classified":
+        found = f"folds names (fold profile {fold_profile.profile})"
+    else:
+        found = f"could not be classified ({fold_profile.reason})"
+    raise BackendBindRefused(
+        BIND_CAUSE_FOLD_PROFILE,
+        f"the workspace disk {found}, and a Postgres-backed coordinator needs a disk that folds no names",
+    )
+
+
 def prepare_fold_index(
     registry: SqliteArtifactRegistry, root: Path, fold_profile: _fs_profile.FoldProfileResult
 ) -> None:
@@ -1249,7 +1271,10 @@ class CoordinatorHTTPServer:
     calls :meth:`serve_in_thread` to start a daemon-thread serving loop. The
     ``port`` attribute is populated once the OS picks one (port=0 binding).
     ``fold_profile`` is the workspace disk's fold profile, found once at
-    construction (:mod:`ccs.adapters.claude_code.fs_profile`)."""
+    construction (:mod:`ccs.adapters.claude_code.fs_profile`).
+    ``holds_workspace_lock`` says the caller holds the workspace lock for the
+    coordinator's life, as the lifecycle does: a Postgres store has no writer
+    lock of its own, so without it the disk probe runs unlocked."""
 
     def __init__(
         self,
@@ -1261,8 +1286,10 @@ class CoordinatorHTTPServer:
         state_log: Callable[[dict[str, Any]], None] | None = None,
         instance_id: str | None = None,
         on_migrated: Callable[[int], None] | None = None,
+        holds_workspace_lock: bool = False,
     ) -> None:
         self.coordinator_root = Path(coordinator_root).resolve()
+        self._holds_workspace_lock = holds_workspace_lock
         # #498: before the store open, the policy load and the secret read
         # below, any of which would follow a link in .coherence. Lifecycle
         # checks first; this catches a link made since, and a direct build.
@@ -1633,10 +1660,14 @@ class CoordinatorHTTPServer:
 
     def _finish_construction(self, port: int) -> None:
         """The steps of the constructor past the store open."""
-        # After the store open, whose writer lock lets the probe sweep what a
-        # crashed start left, and before the port exists, so every request is
-        # answered with the profile known.
+        # After the store open, whose writer lock (for Postgres, the caller's
+        # workspace lock) lets the probe sweep what a crashed start left, and
+        # before the port exists, so every request is answered with the
+        # profile known.
         self.fold_profile = self._probe_fold_profile()
+        # Before the index, the service, the port and the pin: nothing is
+        # served from, or pinned to, a store on a disk it cannot key.
+        _refuse_a_disk_postgres_cannot_key(self.registry_backend, self.fold_profile)
         # The root as the disk spells it, which a request's disk spelling is
         # relative to: ``coordinator_root`` follows links but keeps the case it
         # was given in.
@@ -1683,13 +1714,24 @@ class CoordinatorHTTPServer:
             _fs_profile.FoldProbeInput(
                 root=self.coordinator_root,
                 coherence_dir=self.coordinator_root / ".coherence",
-                lock_state="held" if self.registry.holds_writer_lock else "unlocked",
+                lock_state=self._probe_lock_state(),
                 log=lambda line: logger.warning("fold probe: %s", line),
             )
         )
         log = logger.info if result.status == "classified" else logger.warning
         log("%s", _fs_profile.fold_profile_log_line(result))
         return result
+
+    def _probe_lock_state(self) -> _fs_profile.LockState:
+        """The lock that keeps a concurrent start from sweeping the probe's
+        files: a SQLite store's own writer lock, the only one SQLite uses,
+        or for Postgres, whose store has none, the workspace lock the caller
+        holds."""
+        if self.registry.holds_writer_lock:
+            return "held"
+        if self.registry_backend == POSTGRES_BACKEND and self._holds_workspace_lock:
+            return "held"
+        return "unlocked"
 
     def serve_in_thread(self) -> None:
         """Start the serving loop in a daemon thread."""

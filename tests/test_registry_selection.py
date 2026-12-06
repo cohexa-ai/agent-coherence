@@ -8,7 +8,8 @@ refusals raised instead of falling back.
 Module-level tests run in the default suite and need no driver: where a test
 reaches the URL parse it installs a stand-in for psycopg's parser, and where
 it reaches the Postgres binding's connect it installs a fake driver or a
-stand-in backend. Each test that needs libpq's own parser or a live store
+stand-in backend, and where such a server gets as far as its disk probe it
+installs a stand-in disk too. Each test that needs libpq's own parser or a live store
 carries its own ``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN``
 is set and the ``coherent-row`` extra (psycopg) is installed; one that starts
 a server on Postgres also needs a workspace disk that folds no names, so it
@@ -35,7 +36,7 @@ from uuid import uuid4
 import pytest
 
 from ccs.adapters.base import CoherenceAdapterCore
-from ccs.adapters.claude_code import coordinator_server
+from ccs.adapters.claude_code import coordinator_server, fs_profile
 from ccs.adapters.claude_code.auth import load_secret
 from ccs.adapters.claude_code.backend_pin import (
     BackendPin,
@@ -48,6 +49,8 @@ from ccs.adapters.claude_code.backend_pin import (
     write_pin,
 )
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
+from ccs.adapters.claude_code.fs_profile import FoldProfileResult
+from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_handle, stop_coordinator
 from ccs.coordinator import backend_selection
 from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
 from ccs.coordinator.backend_selection import (
@@ -70,6 +73,7 @@ from ccs.core.exceptions import (
     BIND_CAUSE_BACKEND_PINNED,
     BIND_CAUSE_CONFIG,
     BIND_CAUSE_DRIVER_MISSING,
+    BIND_CAUSE_FOLD_PROFILE,
     BIND_CAUSE_OTHER_RUNTIME,
     BIND_CAUSE_STATE_LOG,
     BIND_CAUSE_STORE_REFUSED,
@@ -737,6 +741,34 @@ def postgres_stub(swap_backend: Callable[[str, type], None]) -> _Calls:
     return calls
 
 
+_FOLDS_NOTHING = FoldProfileResult(profile="none", status="classified")
+
+
+@dataclass
+class _Disk:
+    """The workspace disk as the stand-in probe answers it: ``answer`` when
+    the start holds a lock; without one, the real probe's answer, which runs
+    no vector. ``lock_states`` records the lock state of each probe."""
+
+    answer: FoldProfileResult = _FOLDS_NOTHING
+    lock_states: list[str] = field(default_factory=list)
+
+
+@pytest.fixture
+def stand_in_disk(monkeypatch: pytest.MonkeyPatch) -> _Disk:
+    """A workspace disk that folds no names until a test says otherwise,
+    whatever disk the tests run on."""
+    disk = _Disk()
+    real_probe = fs_profile.probe_fold_profile
+
+    def probe(probe_input: fs_profile.FoldProbeInput) -> FoldProfileResult:
+        disk.lock_states.append(probe_input.lock_state)
+        return disk.answer if probe_input.lock_state == "held" else real_probe(probe_input)
+
+    monkeypatch.setattr(fs_profile, "probe_fold_profile", probe)
+    return disk
+
+
 def _bound_tenants(calls: _Calls) -> list[str]:
     return [args[0].tenant for args, _ in calls.constructed]
 
@@ -772,15 +804,30 @@ def _assert_pin_line(err: BackendBindRefused, root: Path, pin: BackendPin) -> No
 
 def _pre_read(server: CoordinatorHTTPServer) -> tuple[int, dict[str, object]]:
     """One pre-read of a tracked file, as a hook sends it."""
+    return _pre_read_at(server.coordinator_root, server.port)
+
+
+def _pre_read_at(root: Path, port: int) -> tuple[int, dict[str, object]]:
+    """One pre-read of a tracked file from the coordinator serving ``root``
+    on ``port``."""
     body = json.dumps({"session_id": str(uuid4()), "path": "CLAUDE.md", "content_hash": "0" * 64}).encode()
-    headers = {
-        "Authorization": f"Bearer {load_secret(server.coordinator_root)}",
-        "Host": "127.0.0.1",
-        "Content-Type": "application/json",
-    }
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{server.port}/hooks/pre-read", data=body, method="POST", headers=headers
+    return _answer(
+        urllib.request.Request(
+            f"http://127.0.0.1:{port}/hooks/pre-read", data=body, method="POST", headers=_hook_headers(root)
+        )
     )
+
+
+def _status_at(root: Path, port: int) -> tuple[int, dict[str, object]]:
+    """``/status`` from the coordinator serving ``root`` on ``port``."""
+    return _answer(urllib.request.Request(f"http://127.0.0.1:{port}/status", headers=_hook_headers(root)))
+
+
+def _hook_headers(root: Path) -> dict[str, str]:
+    return {"Authorization": f"Bearer {load_secret(root)}", "Host": "127.0.0.1", "Content-Type": "application/json"}
+
+
+def _answer(request: urllib.request.Request) -> tuple[int, dict[str, object]]:
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.status, json.loads(response.read())
 
@@ -838,15 +885,15 @@ def test_a_pin_written_on_another_host_or_at_another_root_is_refused_as_moved(
 
 
 def test_a_first_postgres_start_pins_its_minted_tenant_and_the_next_start_reuses_it(
-    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
 ) -> None:
     select_backend(POSTGRES_BACKEND)
-    first = _start(tmp_path)
+    first = _start(tmp_path, holds_workspace_lock=True)
     pin = read_pin(tmp_path)
     assert pin == BackendPin(POSTGRES_BACKEND, pin.tenant, native_spelling(tmp_path), host_stamp())
     assert stat.S_IMODE(pin_path(tmp_path).stat().st_mode) == 0o600
     pinned_bytes = pin_path(tmp_path).read_bytes()
-    second = _start(tmp_path)
+    second = _start(tmp_path, holds_workspace_lock=True)
     assert _bound_tenants(postgres_stub) == [pin.tenant, pin.tenant]
     assert pin_path(tmp_path).read_bytes() == pinned_bytes
     assert first.registry_backend == second.registry_backend == POSTGRES_BACKEND
@@ -874,6 +921,7 @@ def test_a_postgres_start_refused_at_bind_writes_no_pin(
 def test_a_pin_write_that_fails_closes_the_port_and_the_store(
     select_backend: Callable[[str], None],
     postgres_stub: _Calls,
+    stand_in_disk: _Disk,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -893,7 +941,7 @@ def test_a_pin_write_that_fails_closes_the_port_and_the_store(
     monkeypatch.setattr(coordinator_server, "write_pin", fail)
     select_backend(POSTGRES_BACKEND)
     with pytest.raises(OSError, match="No space left"):
-        CoordinatorHTTPServer(tmp_path, port=0)
+        CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
     assert len(closed_ports) == 1 and len(postgres_stub.closed) == 1
     assert not pin_path(tmp_path).exists()
 
@@ -933,11 +981,11 @@ def test_a_postgres_start_beside_a_running_node_coordinator_is_refused_before_th
 
 
 def test_a_node_pid_file_naming_no_running_process_lets_a_postgres_start_through(
-    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
 ) -> None:
     _node_pid_file(tmp_path, _NO_SUCH_PID)
     select_backend(POSTGRES_BACKEND)
-    _start(tmp_path)
+    _start(tmp_path, holds_workspace_lock=True)
     assert len(postgres_stub.constructed) == 1
     assert read_pin(tmp_path) is not None
 
@@ -949,6 +997,111 @@ def test_a_sqlite_start_beside_a_running_node_coordinator_is_unchanged(
     server = _start(tmp_path, instance_id="beside-node")
     assert server.registry_backend == SQLITE_BACKEND
     assert (tmp_path / ".coherence" / "state.db").is_file()
+
+
+# --- the server's start: the disk a Postgres store needs ----------------------
+
+
+def test_a_postgres_start_through_the_lifecycle_probes_its_disk_under_the_workspace_lock(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """The lifecycle builds the coordinator while it holds the workspace lock
+    and says so; a Postgres store has no writer lock of its own."""
+    select_backend(POSTGRES_BACKEND)
+    handle = ensure_coordinator_handle(tmp_path)
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+        assert stand_in_disk.lock_states == ["held"]
+        assert read_pin(tmp_path) is not None
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def _cannot_tell(reason: str) -> FoldProfileResult:
+    return FoldProfileResult(profile="none", status="cannot_tell", reason=reason)
+
+
+# Every answer but a disk classified as folding nothing, with the words the
+# refusal must name: the profile, or why the disk could not be classified.
+_REFUSED_DISKS: dict[str, tuple[FoldProfileResult, str]] = {
+    "caseless": (FoldProfileResult(profile="caseless", status="classified"), "caseless"),
+    "nfd": (FoldProfileResult(profile="nfd", status="classified"), "nfd"),
+    "unknown_answers": (
+        _cannot_tell("answers 10000000000 match no known profile"),
+        "answers 10000000000 match no known profile",
+    ),
+    "stale_entries": (_cannot_tell("stale probe entries left in place"), "stale probe entries left in place"),
+    "another_device": (_cannot_tell("coherence dir on another device"), "coherence dir on another device"),
+    "failed_step": (_cannot_tell("vector 2 could not be created: EACCES"), "vector 2 could not be created: EACCES"),
+}
+
+
+@pytest.mark.parametrize("case", list(_REFUSED_DISKS))
+def test_a_postgres_start_on_a_disk_not_classified_as_folding_nothing_is_refused_and_writes_no_pin(
+    case: str, select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    stand_in_disk.answer, named = _REFUSED_DISKS[case]
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    assert err.cause == BIND_CAUSE_FOLD_PROFILE
+    assert named in err.detail
+    assert stand_in_disk.lock_states == ["held"]
+    assert len(postgres_stub.constructed) == 1 and len(postgres_stub.closed) == 1
+    assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def test_a_direct_postgres_construction_without_the_workspace_lock_probes_unlocked_and_is_refused(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path)
+    assert err.cause == BIND_CAUSE_FOLD_PROFILE
+    assert "unlocked" in err.detail
+    assert stand_in_disk.lock_states == ["unlocked"]
+    assert len(postgres_stub.closed) == 1
+    assert not pin_path(tmp_path).exists()
+
+
+def test_a_postgres_start_through_the_lifecycle_on_a_disk_that_folds_case_is_refused_before_serving(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """As on a default macOS disk: the start refuses before any port is
+    written, and no pin fixes the workspace to Postgres."""
+    stand_in_disk.answer = FoldProfileResult(profile="caseless", status="classified")
+    select_backend(POSTGRES_BACKEND)
+    try:
+        with pytest.raises(BackendBindRefused) as info:
+            ensure_coordinator_handle(tmp_path)
+    finally:
+        stop_coordinator(tmp_path)  # stops nothing unless the start served
+    assert info.value.cause == BIND_CAUSE_FOLD_PROFILE
+    assert stand_in_disk.lock_states == ["held"]
+    assert (tmp_path / ".coherence" / "server.pid").read_text() == ""
+    assert not pin_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("case", ["caseless", "nfd", "unknown_answers"])
+def test_a_sqlite_start_serves_on_whatever_disk_its_probe_finds(
+    case: str, select_backend: Callable[[str], None], stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    stand_in_disk.answer = _REFUSED_DISKS[case][0]
+    select_backend(SQLITE_BACKEND)
+    server = _start(tmp_path, holds_workspace_lock=True, instance_id="any-disk")
+    assert server.fold_profile == stand_in_disk.answer
+    assert stand_in_disk.lock_states == ["held"]
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_the_workspace_lock_does_not_stand_in_for_a_sqlite_stores_writer_lock(
+    select_backend: Callable[[str], None], stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """A SQLite start probes under its store's writer lock or not at all,
+    whatever its caller holds."""
+    select_backend(SQLITE_BACKEND)
+    server = _start(tmp_path, holds_workspace_lock=True, instance_id="no-writer-lock")
+    assert stand_in_disk.lock_states == ["unlocked"]
+    assert server.fold_profile == FoldProfileResult(profile="none", status="cannot_tell", reason="unlocked")
 
 
 # --- live: libpq's own parser -------------------------------------------------
@@ -1045,6 +1198,13 @@ def _folds_no_names() -> None:
         pytest.skip("a Postgres-backed server needs a workspace disk that folds no names (Linux)")
 
 
+def _hold_the_workspace_lock(root: Path) -> None:
+    """Ready ``root`` for a server built with ``holds_workspace_lock`` as
+    the lifecycle readies it: it makes ``.coherence``, where the lock's file
+    lives, before it builds the server. No other start runs in the test."""
+    (root / ".coherence").mkdir(parents=True, mode=0o700)
+
+
 def _select_store(monkeypatch: pytest.MonkeyPatch, store: AppRoleStore) -> None:
     for name in _SELECTION_VARIABLES:
         monkeypatch.delenv(name, raising=False)
@@ -1062,10 +1222,11 @@ def test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_o
 
     tenants: list[str] = []
     answers: list[tuple[int, dict[str, object]]] = []
+    _hold_the_workspace_lock(tmp_path)
     with app_role_store(dsn) as store:
         _select_store(monkeypatch, store)
         for _ in range(2):
-            server = CoordinatorHTTPServer(tmp_path, port=0)
+            server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
             try:
                 server.serve_in_thread()
                 answers.append(_pre_read(server))
@@ -1091,11 +1252,11 @@ def test_a_pin_copied_into_another_root_is_refused_as_moved(monkeypatch: pytest.
     dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
     _folds_no_names()
     original, copy = tmp_path / "original", tmp_path / "copy"
-    original.mkdir()
+    _hold_the_workspace_lock(original)
     (copy / ".coherence").mkdir(parents=True)
     with app_role_store(dsn) as store:
         _select_store(monkeypatch, store)
-        CoordinatorHTTPServer(original, port=0).shutdown()
+        CoordinatorHTTPServer(original, port=0, holds_workspace_lock=True).shutdown()
         shutil.copy2(pin_path(original), pin_path(copy))
         with pytest.raises(BackendBindRefused) as info:
             CoordinatorHTTPServer(copy, port=0)
@@ -1118,4 +1279,25 @@ def test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin(
             CoordinatorHTTPServer(tmp_path, port=0)
     assert info.value.cause == BIND_CAUSE_STORE_REFUSED
     assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_nothing_and_serves(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        handle = ensure_coordinator_handle(tmp_path)
+        try:
+            assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+            answer = _pre_read_at(tmp_path, handle.port)
+            status = _status_at(tmp_path, handle.port)
+        finally:
+            stop_coordinator(tmp_path)
+    assert status[0] == 200 and status[1]["fold_profile"] == "none"
+    assert answer == (200, {"status": "fresh", "version": 1})
+    assert read_pin(tmp_path) is not None
     assert not (tmp_path / ".coherence" / "state.db").exists()

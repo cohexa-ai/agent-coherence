@@ -49,7 +49,7 @@ EXIT_FAIL = 1
 EXIT_CANNOT_TELL = 2
 # Above the must-pass table, so a run without a database names every gated
 # test, yet bounded: a report from the wrong run can name many more.
-MAX_NAMED = 500
+MAX_NAMED = 550
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
@@ -512,6 +512,7 @@ MUST_PASS = frozenset(
         (_SEL, "test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_on_it"),
         (_SEL, "test_a_pin_copied_into_another_root_is_refused_as_moved"),
         (_SEL, "test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin"),
+        (_SEL, "test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_nothing_and_serves"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose
