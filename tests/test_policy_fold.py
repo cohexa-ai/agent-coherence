@@ -622,6 +622,10 @@ _UNFOLDED_STEPS: list[tuple[PolicyFiles, list[tuple[str, bool, int]]]] = [
         ],
     ),
     (
+        {"strict": ["**"]},
+        [("notes/**", True, 1121), ("docs/**", True, 916), ("*.md", True, 675), ("plan.md", True, 580)],
+    ),
+    (
         {"strict": ["CLAUDE.md"]},
         [("*.md", True, 10), ("C?AUDE.md", True, 10), ("**", True, 27), ("*/CLAUDE.md", False, 10)],
     ),
