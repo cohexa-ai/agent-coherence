@@ -269,7 +269,10 @@ Before you ask for review, check that:
 
 Maintainers cut releases. A release goes from `dev` to `main`, and pushing a
 `v*` tag on `main` runs `.github/workflows/release.yml`, which builds the
-package, attaches an SBOM and publishes it to PyPI with attestations. The
+package, attaches an SBOM and publishes it to PyPI with attestations. A
+release tag must be on `main` or on its `release/X.Y.x` line; the workflow
+refuses any other before it builds. A patch release keeps the stored
+formats of `vX.Y.0`, so a store change ships in a minor release. The
 version lives in `src/ccs/__init__.py`. Contributors don't need to change it.
 
 ## License

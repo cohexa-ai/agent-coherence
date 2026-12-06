@@ -98,8 +98,8 @@ from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import STALE_READ_GENERATION_REASON, ForgetRefused, StaleReadGeneration
 from ccs.core.states import MESIState
 from ccs.core.types import CasCorruption, ConflictDetail, MultiCommitConflict
-from tests.backend_conformance import kit
-from tests.backend_conformance.kit import RegistryFactory
+from ccs.testing.backend_conformance import kit
+from ccs.testing.backend_conformance.kit import RegistryFactory
 
 _M_OR_E = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
 

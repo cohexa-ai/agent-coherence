@@ -19,6 +19,7 @@ dependencies = [
 all = [
     { name = "boto3" },
     { name = "crewai" },
+    { name = "cryptography" },
     { name = "httpx" },
     { name = "jinja2" },
     { name = "langchain-core" },
@@ -48,6 +49,7 @@ crewai = [
     { name = "crewai" },
 ]
 dev = [
+    { name = "cryptography" },
     { name = "pytest" },
     { name = "pytest-split" },
     { name = "pytest-xdist" },
@@ -58,6 +60,9 @@ diagnose = [
     { name = "jinja2" },
     { name = "langchain-core" },
     { name = "langgraph" },
+]
+evidence = [
+    { name = "cryptography" },
 ]
 langgraph = [
     { name = "langgraph" },
@@ -87,11 +92,13 @@ otel = [
 
 [package.metadata]
 requires-dist = [
-    { name = "agent-coherence", extras = ["benchmark", "coherent-object", "coherent-row", "crewai", "diagnose", "langgraph", "langsmith", "mcp", "mistral", "openai-agents", "otel"], marker = "extra == 'all'" },
+    { name = "agent-coherence", extras = ["benchmark", "coherent-object", "coherent-row", "crewai", "diagnose", "evidence", "langgraph", "langsmith", "mcp", "mistral", "openai-agents", "otel"], marker = "extra == 'all'" },
+    { name = "agent-coherence", extras = ["evidence"], marker = "extra == 'dev'" },
     { name = "agent-coherence", extras = ["langgraph"], marker = "extra == 'diagnose'" },
     { name = "agent-coherence", extras = ["openai"], marker = "extra == 'openai-agents'" },
     { name = "boto3", marker = "extra == 'coherent-object'", specifier = ">=1.34" },
     { name = "crewai", marker = "extra == 'crewai'", specifier = ">=0.80" },
+    { name = "cryptography", marker = "extra == 'evidence'", specifier = ">=42" },
     { name = "httpx", marker = "extra == 'openai'", specifier = ">=0.27" },
     { name = "jinja2", marker = "extra == 'diagnose'", specifier = ">=3.1" },
     { name = "langchain-core", marker = "extra == 'benchmark'", specifier = ">=0.2" },
@@ -111,9 +118,9 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-    { name = "setuptools", marker = "extra == 'dev'", specifier = ">=68.0" },
+    { name = "setuptools", marker = "extra == 'dev'", specifier = ">=77.0" },
 ]
-provides-extras = ["dev", "conformance", "langgraph", "crewai", "otel", "langsmith", "benchmark", "diagnose", "openai", "openai-agents", "mistral", "mcp", "coherent-row", "coherent-object", "all"]
+provides-extras = ["dev", "conformance", "langgraph", "crewai", "otel", "langsmith", "benchmark", "diagnose", "openai", "openai-agents", "mistral", "mcp", "coherent-row", "coherent-object", "evidence", "all"]
 
 [[package]]
 name = "aiofiles"
