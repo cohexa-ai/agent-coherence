@@ -8323,13 +8323,13 @@ and "cannot tell" is never counted as a pass:
 
 | Check | What it covers |
 |---|---|
-| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves |
+| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves (only a record may be withheld) |
 | `tree` / `inclusion` | A full export's leaves against every checkpoint root; a subset export's inclusion proofs |
 | `keys` | Fingerprints against the supplied ones, validity ranges, a consistency proof across each key rotation |
 | `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature |
 | `consistency` | Each adjacent pair of checkpoints |
 | `anchors` | Which leaves the supplied anchored checkpoints cover; leaves after the last one are "cannot tell", and an export that differs from an anchor, or ends before one, fails |
-| `gaps` | Gap entries, each "cannot tell" with the span the writer missed |
+| `gaps` | Gap entries, each "cannot tell" with the span the writer missed; a subset export is always "cannot tell", since a leaf it leaves out may be a gap entry |
 
 | Exit code | Meaning |
 |---|---|
@@ -8339,6 +8339,13 @@ and "cannot tell" is never counted as a pass:
 | `3` | Cannot tell |
 | `4` | An input could not be read, is outside the format's JSON subset or is of an unknown format version |
 | `5` | The `evidence` extra (the `cryptography` package) is not installed |
+
+A signed tombstone can withhold a record, never a gap entry or another
+tombstone: each leaf's hash covers its kind, so neither can be passed off as
+a record. Tombstones and gap entries therefore stay readable for as long as
+the log is kept, and must not hold personal data. A subset export exits `3`
+at best, so a pipeline that accepts only exit code `0` accepts only full
+exports.
 
 In Python, `ccs.replay.evidence.verify_evidence(export, fingerprints=...,
 anchors=...)` returns the same report; `parse_export`, `parse_fingerprints`

@@ -103,12 +103,19 @@ Other encodings used below:
 
 ## Leaves
 
-Each leaf is a **leaf document**, a JSON object, and its tree leaf hash is
-`SHA-256(0x00 || canonical(leaf document))`.
+Each leaf is a **leaf document**, a JSON object. Its tree leaf hash commits
+to the leaf's `format_version`, `seq` and `kind` apart from the rest of the
+document, so that a withheld leaf still shows its position and kind:
+
+```
+body_sha256 = SHA-256(canonical(the leaf document without format_version, seq and kind))
+leaf hash   = SHA-256(0x00 || canonical({"body_sha256": "<64 hex digits>",
+                                         "format_version": ..., "kind": ..., "seq": ...}))
+```
 
 | Field | Kinds | Meaning |
 |---|---|---|
-| `format_version` | all | `1` |
+| `format_version` | all | `1`: every leaf of an export has the export's format version |
 | `seq` | all | The leaf's index in the log, from 0 |
 | `kind` | all | `record`, `tombstone` or `gap` |
 | `header` | all | A JSON object; required fields depend on the kind |
@@ -194,17 +201,28 @@ fingerprint the auditor received:
 
 ## Redaction tombstones
 
-To withhold a leaf, for example one whose payload must be erased, the writer
-appends a **tombstone** leaf that names it, and from then on exports carry
-only the withheld leaf's hash: `{"seq": n, "redacted_leaf_hash": "<hex>"}`,
-with no leaf document and no payload. The hash still takes the leaf's place
-in the tree, so every checkpoint stays checkable.
+To withhold a record, for example one whose payload must be erased, the
+writer appends a **tombstone** leaf that names it, and from then on exports
+carry only the record's position, kind and body digest:
+`{"seq": n, "kind": "record", "body_sha256": "<hex>"}`, with no leaf document
+and no payload. The verifier rebuilds the leaf hash from them, taking
+`format_version` from the export, so the withheld record keeps its place in
+the tree and every checkpoint stays checkable.
+
+**Only a record may be withheld.** A withheld gap entry would hide that
+records may be missing, and a withheld tombstone would hide who ordered a
+redaction. The leaf hash commits to the kind, so neither can be withheld
+under the label of a record without changing every root that covers it.
+Because tombstones and gap entries stay readable in every export for as long
+as the log is kept, a tombstone's `actor`, `reason` and other header fields,
+and a gap entry's header, must not hold personal data: name the actor by a
+role or a pseudonymous identifier.
 
 A tombstone's header holds:
 
 | Field | Meaning |
 |---|---|
-| `actor` | Who ordered the redaction, as the writer records it |
+| `actor` | Who ordered the redaction, as the writer records it: a role or a pseudonymous identifier, never personal data |
 | `key_id` | The key that signed the tombstone |
 | `redacts_seq` | The withheld leaf's `seq`, lower than the tombstone's own |
 | `redacted_leaf_hash` | The withheld leaf's leaf hash |
@@ -217,8 +235,9 @@ at the tree size `seq + 1`, the first tree that holds the tombstone. The
 signature shows the log's key holder recorded the redaction and the actor it
 names; it does not show the named actor approved it.
 
-A withheld leaf passes only if a signed tombstone in the same export names
-it, and a tombstone's kept hash must equal the hash of the leaf it names.
+A withheld leaf passes only if it is a record and a signed tombstone in the
+same export names it, and a tombstone's kept hash must equal the hash of the
+leaf it names.
 
 ## Gap entries
 
@@ -231,7 +250,10 @@ restart, it appends a **gap** leaf whose header names the span it missed:
 | `to_ms` | End of the span, not before `from_ms` |
 
 A `reason` and other fields are allowed. The verifier answers "cannot tell"
-for each gap entry and names the span: records from it may be missing.
+for each gap entry and names the span: records from it may be missing. A gap
+entry can never be withheld, and a subset export answers "cannot tell" for
+the leaves it leaves out, so neither a redaction nor a subset hides a gap
+entry.
 
 ## Full and subset exports
 
@@ -250,8 +272,8 @@ The export's top-level fields:
 | `anchor_claims` | Optional: what the writer says about anchoring, never verified |
 
 Each entry is `{"seq", "leaf", "payload"}` for a record, `{"seq", "leaf"}`
-for a tombstone or gap entry, or `{"seq", "redacted_leaf_hash"}` for a
-withheld leaf.
+for a tombstone or gap entry, or `{"seq", "kind", "body_sha256"}` for a
+withheld record.
 
 A **full** export lists every leaf from 0 to `tree_size - 1`, once and in
 order. The verifier rebuilds the tree from them and compares its root with
@@ -263,6 +285,10 @@ proves those leaves are in the log, at those positions, without carrying the
 rest; it says nothing about the leaves it leaves out. A subset still carries
 every checkpoint, consistency proof and key, and a tombstone for each
 withheld leaf it carries.
+
+Any leaf a subset leaves out may be a gap entry, so the `gaps` check answers
+"cannot tell" for every subset export, and a subset never verifies with exit
+code 0. Only a full export can show that none of its leaves is a gap entry.
 
 ## Anchored checkpoints
 
@@ -332,14 +358,14 @@ terminal; `--json` prints the same strings JSON-escaped.
 
 | Check | Pass | Fail | Cannot tell |
 |---|---|---|---|
-| `records` | The leaves are listed as the export's kind requires; every carried leaf has exactly the fields its kind allows and its `seq` matches its position; only records carry a payload, and each matches its digest; every tombstone is signed, names an actor, a key and an earlier leaf, and keeps that leaf's hash; every gap entry's span is in order; and every withheld leaf has a signed tombstone that names it | Any of these does not hold, naming the leaf | — |
+| `records` | The leaves are listed as the export's kind requires; every carried leaf has exactly the fields its kind allows and its `seq` matches its position; only records carry a payload, and each matches its digest; every tombstone is signed, names an actor, a key and an earlier leaf, and keeps that leaf's hash; every gap entry's span is in order; and every withheld leaf is a record with a signed tombstone that names it | Any of these does not hold, naming the leaf | — |
 | `tree` (full) | The leaves hash to the root of every checkpoint | A root differs, naming the leaves it covers since the last matching checkpoint | — |
 | `inclusion` (subset) | Every carried leaf's inclusion proof leads to the root at `tree_size` | A proof does not, naming the leaf, or no checkpoint is at `tree_size` | — |
 | `keys` | Every key's fingerprint equals the supplied one, the validity ranges are in order, and every rotation is backed by a consistency proof | A fingerprint differs, the ranges overlap, or a rotation has no proof that verifies | A key has no supplied fingerprint, no fingerprints were supplied, or a fingerprint was supplied for a key the export does not list (the log may have rotated to it after the export ends) |
 | `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature verifies under a listed key valid at its size | One does not | — |
 | `consistency` | Adjacent checkpoints are consistent, all belong to the export's log, and the last is at `tree_size` | A proof is missing or does not verify, two checkpoints at one size sign different roots, or the last checkpoint is not at `tree_size` | — |
 | `anchors` | Every supplied anchored checkpoint matches the export and is under a compliance lock, and the last one is at `tree_size` | One belongs to another log, differs from the export's root at its size, lies beyond the end of the export, has a signature that does not verify, or (in a subset) has no checkpoint of the same size in the export to compare with | No anchored checkpoints were supplied, one is not under a compliance lock in force, or leaves lie after the last one counted (naming them) |
-| `gaps` | No carried leaf is a gap entry | — | One is, naming its span |
+| `gaps` | The export is full and no leaf is a gap entry | — | A leaf is a gap entry, naming its span, or the export is a subset, whose left-out leaves may be gap entries |
 
 The verification fails when any check fails. Otherwise it cannot tell when
 any check cannot tell, and it passes only when every check passes.
@@ -373,6 +399,9 @@ are optional, and leaving either out makes the checks that need it answer
 | `3` | Cannot tell |
 | `4` | An input could not be read: missing, outside the JSON subset, malformed, or of a format version this verifier does not read; the reason goes to stderr |
 | `5` | The signature library is missing: install `agent-coherence[evidence]` |
+
+A subset export exits `3` at best, because its `gaps` check cannot tell, so
+a pipeline that accepts only exit code `0` accepts only full exports.
 
 With `--json` the report is one JSON object: the overall `verdict`
 (`pass`, `fail` or `cannot_tell`), the export's `log_id`, `kind`,
@@ -411,8 +440,9 @@ refuses the input (exit 4) rather than guess.
 `tests/fixtures/evidence/` holds exports, fingerprints and anchored
 checkpoints for each case above: a valid export, an edited payload, a
 truncated tail, a rotation without its proof, signed and unsigned
-tombstones, a gap entry, a wrong fingerprint, a subset, and a history
-rewritten and re-signed with the real keys. `generate.py` in that directory
+tombstones, a gap entry, a gap entry and a tombstone each withheld under a
+signed tombstone, a wrong fingerprint, a subset, and a history rewritten and
+re-signed with the real keys. `generate.py` in that directory
 writes them; it implements this specification without importing the
 verifier, and signs with two test-only keys whose private halves are derived
 from public labels, so they prove nothing outside the tests.
