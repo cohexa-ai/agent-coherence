@@ -580,16 +580,24 @@ def _export_root(context: _Context, size: int) -> bytes | None:
 
 
 def _check_gaps(context: _Context) -> CheckResult:
-    gaps = [(entry.seq, span) for entry in context.export.entries
+    export = context.export
+    gaps = [(entry.seq, span) for entry in export.entries
             if entry.leaf is not None and entry.leaf.get("kind") == "gap" and (span := _gap_span(entry.leaf))]
-    if not gaps:
-        count = len(context.export.entries)
-        return CheckResult("gaps", (Finding(PASS, f"none of the {count} leaves the export carries is a gap entry"),))
-    return CheckResult("gaps", tuple(
+    findings = [
         Finding(CANNOT_TELL, f"leaf {seq} is a gap entry: the writer recorded nothing from {_utc(start)} to "
                              f"{_utc(end)}, so records from that span may be missing", seq, seq + 1, start, end)
         for seq, (start, end) in gaps
-    ))
+    ]
+    if export.kind == "subset":
+        # Leaving a gap entry out of a subset hides it as well as withholding it would.
+        carried = len({entry.seq for entry in export.entries if entry.seq < export.tree_size})
+        findings.append(Finding(CANNOT_TELL, f"this subset export carries {carried} of the {export.tree_size} "
+                                             f"leaves, and a leaf a subset leaves out may be a gap entry: only a "
+                                             f"full export shows there is none"))
+    if not findings:
+        count = len(export.entries)
+        findings.append(Finding(PASS, f"none of the {count} leaves the export carries is a gap entry"))
+    return CheckResult("gaps", tuple(findings))
 
 
 def _span(first: int, end: int) -> str:

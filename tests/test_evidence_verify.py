@@ -327,11 +327,14 @@ def test_a_supplied_fingerprint_for_a_key_the_export_does_not_list_cannot_tell()
     assert report.verdict == "cannot_tell"
 
 
-def test_subset_export_with_inclusion_proofs_verifies_on_its_own() -> None:
+def test_subset_export_proves_its_leaves_but_cannot_tell_whether_one_it_leaves_out_is_a_gap() -> None:
+    # A subset that simply left out a gap entry would otherwise pass like a full export.
     report = _verify("subset.export.json")
     assert set(_verdicts(report)) == FULL_CHECKS - {"tree"} | {"inclusion"}
-    _all_pass_except(report)
-    assert report.kind == "subset" and report.verdict == "pass"
+    _all_pass_except(report, gaps="cannot_tell")
+    [finding] = _findings(report, "gaps", "cannot_tell")
+    assert "carries 3 of the 12 leaves" in finding.message and "only a full export" in finding.message
+    assert report.kind == "subset" and report.verdict == "cannot_tell"
 
 
 def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
@@ -339,7 +342,7 @@ def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
     proof = document["entries"][1]["inclusion_proof"]
     proof[0] = proof[1]
     report = _verify(document)
-    _all_pass_except(report, inclusion="fail")
+    _all_pass_except(report, inclusion="fail", gaps="cannot_tell")
     assert [f.first_seq for f in _findings(report, "inclusion", "fail")] == [document["entries"][1]["seq"]]
 
 
@@ -355,13 +358,13 @@ def test_a_subset_leaf_listed_twice_is_proven_by_each_copy_own_hash() -> None:
 
 def test_subset_of_a_rewritten_and_resigned_history_cannot_tell_without_supplied_anchors() -> None:
     report = _verify("rewritten_subset.export.json", anchors=None)
-    _all_pass_except(report, anchors="cannot_tell")
+    _all_pass_except(report, anchors="cannot_tell", gaps="cannot_tell")
     assert report.verdict == "cannot_tell"
 
 
 def test_subset_of_a_rewritten_and_resigned_history_fails_against_the_supplied_anchors() -> None:
     report = _verify("rewritten_subset.export.json")
-    _all_pass_except(report, anchors="fail")
+    _all_pass_except(report, anchors="fail", gaps="cannot_tell")
     assert report.verdict == "fail"
 
 
@@ -467,9 +470,9 @@ TAMPERING = [
     ("withheld record relabelled a gap", VALID, lambda e, a: e["entries"][3].update(kind="gap"),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {3, 9}),
     ("withheld record moved to another seq", SUBSET, lambda e, a: e["entries"][0].update(seq=2),
-     {"records": "fail", "inclusion": "fail"}, {2}),
+     {"records": "fail", "inclusion": "fail", "gaps": "cannot_tell"}, {2}),
     ("tombstone keeps a malformed hash", SUBSET, _subset_without_the_withheld_leaf,
-     {"records": "fail", "inclusion": "fail", "signatures": "fail"}, {9}),
+     {"records": "fail", "inclusion": "fail", "signatures": "fail", "gaps": "cannot_tell"}, {9}),
     ("gap entry with a reversed span", VALID, lambda e, a: e["entries"].__setitem__(6, {"seq": 6, "leaf": {
         "format_version": 1, "header": {"from_ms": 5, "to_ms": 4}, "kind": "gap", "seq": 6}}),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {6}),
@@ -500,8 +503,9 @@ TAMPERING = [
      {"consistency": "fail", "keys": "fail"}, set()),
     ("no checkpoint at the tree size", VALID, _drop_head_checkpoint, {"consistency": "fail"}, set()),
     ("no checkpoint at the subset's tree size", SUBSET, _drop_head_checkpoint,
-     {"inclusion": "fail", "consistency": "fail", "anchors": "fail"}, set()),
-    ("no subset checkpoint at an anchored size", SUBSET, _drop_first_checkpoint, {"anchors": "fail"}, set()),
+     {"inclusion": "fail", "consistency": "fail", "anchors": "fail", "gaps": "cannot_tell"}, set()),
+    ("no subset checkpoint at an anchored size", SUBSET, _drop_first_checkpoint,
+     {"anchors": "fail", "gaps": "cannot_tell"}, set()),
     ("two checkpoints at one size sign different roots", VALID, _duplicate_checkpoint_over_another_root,
      {"signatures": "fail", "consistency": "fail", "tree": "fail", "keys": "fail"}, set()),
     ("an anchored object's second version over a rewritten root", VALID,
@@ -539,6 +543,7 @@ def _no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     ("valid.export.json", "anchors.json", 0),
     ("edited_payload.export.json", "anchors.json", 1),
     ("gap.export.json", "gap.anchors.json", 3),
+    ("subset.export.json", "anchors.json", 3),
 ])
 def test_cli_exit_code_follows_the_verdict_with_networking_disabled(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], export: str, anchors: str, code: int,
