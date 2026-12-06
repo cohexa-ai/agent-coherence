@@ -36,6 +36,7 @@ import pytest
 
 import ccs.adapters.claude_code.coordinator_server as coordinator_server_module
 import ccs.adapters.coherent_volume as coherent_volume_module
+from ccs.adapters.claude_code.backend_pin import BackendPin, host_stamp, mint_tenant, write_pin
 from ccs.adapters.claude_code.coordinator_server import (
     merge_policy_globs,
     read_subagent_id,
@@ -60,7 +61,11 @@ from ccs.adapters.coherent_volume import (
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, escape_nonprintable
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, StoreHeldError
 from ccs.core.basis import BasisMember
+from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
+    BIND_CAUSE_BACKEND_MISMATCH,
+    BIND_CAUSE_BACKEND_PINNED,
+    BackendBindRefused,
     CasRetriesExhausted,
     CasVersionConflict,
     CoherenceDegradedWarning,
@@ -1483,6 +1488,159 @@ def test_a_volume_over_a_store_another_writer_holds_refuses_or_detaches(
                 assert [w.category for w in caught].count(CoherenceDegradedWarning) == 1
     finally:
         stop_coordinator(tmp_path)
+
+
+#: A Postgres selection. A joiner reads only that it is set, so the password in
+#: it shows whether any refusal or warning echoes the URL.
+_POSTGRES_URL = "postgresql://app:hunter2@db.invalid/ccs"
+
+
+def _degrade_warnings(caught: list[warnings.WarningMessage]) -> list[Warning]:
+    return [w.message for w in caught if w.category is CoherenceDegradedWarning]
+
+
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_volume_whose_own_start_refuses_the_backend_raises_or_stays_detached(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, on_error: str
+) -> None:
+    """A workspace pinned to Postgres, and no ``CCS_REGISTRY_URL`` here: the
+    coordinator this volume starts refuses before it serves. A strict volume
+    raises the typed refusal; a degrade volume warns once, counts it and stays
+    detached. The refusal names the pin's path, which a cloned repository
+    chose, so the warning prints it escaped. Prevents a degrade volume raising
+    a start refusal, and a strict one raising it untyped."""
+    root = tmp_path / "ws\n\x1b]0;PWNED\x07"
+    _seed(root)
+    write_pin(root, BackendPin("postgres", mint_tenant(), native_spelling(root), host_stamp()))
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    try:
+        if on_error == "strict":
+            with pytest.raises(BackendBindRefused) as raised:
+                CoherentVolume(root, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert raised.value.cause == BIND_CAUSE_BACKEND_PINNED
+            return
+        with pytest.warns(CoherenceDegradedWarning) as caught:
+            vol = CoherentVolume(root, managed=("data/**",), on_error="degrade", config=fast_cfg)
+        assert (vol.is_attached, vol.degradation_count) == (False, 1)
+        [warned] = _degrade_warnings(caught)
+        assert "cause=backend_pinned" in str(warned) and "CCS_REGISTRY_URL" in str(warned), warned
+        assert str(warned).isprintable(), repr(warned)
+    finally:
+        stop_coordinator(root)
+
+
+@contextlib.contextmanager
+def _a_sqlite_coordinator_another_volume_started(root: Path, cfg: LifecycleConfig) -> Iterator[None]:
+    """A coordinator serving ``root`` from SQLite, started by a volume whose
+    environment selects nothing, and enforcing the globs the joiners declare.
+    Its ``/status`` names no ``registry_backend``."""
+    starter = CoherentVolume(root, managed=("data/**",), on_error="strict", config=cfg)
+    try:
+        assert "registry_backend" not in coherent_volume_module._coordinator_get(starter._endpoint, "/status")
+        yield
+    finally:
+        starter.close()
+        stop_coordinator(root)
+
+
+def _recorded_claims(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """One entry per principal claim a volume sends from now on. The claim's
+    arguments are not kept: the endpoint carries the bearer."""
+    claims: list[str] = []
+    real_claim = coherent_volume_module.claim_caller_principal
+
+    def recording_claim(*args: object, **kwargs: object) -> object:
+        claims.append("claim")
+        return real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(coherent_volume_module, "claim_caller_principal", recording_claim)
+    return claims
+
+
+def _default_status_answers(monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]) -> None:
+    """The default ``/status`` tier answers ``answer(the real answer)``; every
+    other GET is untouched."""
+    real_get = coherent_volume_module._coordinator_get
+
+    def get(endpoint, path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        doc = real_get(endpoint, path, **kwargs)
+        return answer(doc) if path == "/status" else doc
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_get", get)
+
+
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_postgres_selected_volume_refuses_to_join_a_coordinator_whose_status_names_no_backend(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, on_error: str
+) -> None:
+    """``CCS_REGISTRY_URL`` set, and the coordinator already running for the
+    workspace serves from SQLite. A strict volume raises the refusal with cause
+    ``backend_mismatch``; a degrade volume warns once, counts it and stays
+    detached. Either way the coordinator receives no principal claim, and no
+    text shows the URL. Prevents a Postgres-selected volume writing through a
+    SQLite store."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        claims = _recorded_claims(monkeypatch)
+        if on_error == "strict":
+            with pytest.raises(BackendBindRefused) as raised:
+                CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+            shown = (str(raised.value), repr(raised.value))
+        else:
+            with pytest.warns(CoherenceDegradedWarning) as caught:
+                vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+            assert (vol.is_attached, vol.degradation_count, vol.guards_commit_landing) == (False, 1, None)
+            [warned] = _degrade_warnings(caught)
+            shown = (str(warned), repr(warned))
+        assert claims == []
+    assert "CCS_REGISTRY_URL" in shown[0] and "serves this workspace from SQLite" in shown[0], shown
+    for text in shown:
+        assert "hunter2" not in text and "db.invalid" not in text, text
+
+
+def test_a_postgres_selected_volume_joins_a_coordinator_whose_status_names_postgres(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the same join attaches once ``/status`` names Postgres."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _default_status_answers(monkeypatch, lambda doc: {**doc, "registry_backend": "postgres"})
+        vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+        try:
+            assert vol.is_attached and not vol.is_degraded
+        finally:
+            vol.close()
+
+
+def _status_lost(doc: dict) -> object:
+    raise CoordinatorUnavailable("scripted: no answer")
+
+
+@pytest.mark.parametrize(
+    "answer", [_status_lost, lambda doc: [doc]], ids=["no_answer", "not_a_json_object"]
+)
+def test_a_postgres_selected_volume_that_cannot_read_status_refuses_as_cannot_tell(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]
+) -> None:
+    """A ``/status`` the attach cannot read says nothing about the store, so
+    a Postgres-selected volume refuses, saying it cannot tell. Prevents an
+    unreadable answer counting as a match."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _default_status_answers(monkeypatch, answer)
+        with pytest.raises(BackendBindRefused) as raised:
+            CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+    assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "cannot tell which store the running coordinator serves from" in str(raised.value)
+    for text in (str(raised.value), repr(raised.value)):
+        assert "hunter2" not in text and "db.invalid" not in text, text
 
 
 def _strict_refusal(root: Path, cfg: LifecycleConfig) -> CoherenceDirRefused:

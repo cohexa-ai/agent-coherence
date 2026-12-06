@@ -24,8 +24,11 @@ import os
 import pickle
 import re
 import shutil
+import socket
 import stat
+import subprocess
 import sys
+import time
 import types
 import urllib.request
 from collections.abc import Callable
@@ -51,6 +54,7 @@ from ccs.adapters.claude_code.backend_pin import (
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
 from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_handle, stop_coordinator
+from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.coordinator import backend_selection
 from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
 from ccs.coordinator.backend_selection import (
@@ -58,6 +62,7 @@ from ccs.coordinator.backend_selection import (
     SQLITE_BACKEND,
     BackendSelection,
     RegistryArguments,
+    check_joined_backend,
     open_selected_registry,
     read_backend_selection,
     read_password_file,
@@ -70,6 +75,7 @@ from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     BACKEND_BIND_REFUSED_REASON,
     BACKEND_INCOMPLETE_REASON,
+    BIND_CAUSE_BACKEND_MISMATCH,
     BIND_CAUSE_BACKEND_PINNED,
     BIND_CAUSE_CONFIG,
     BIND_CAUSE_DRIVER_MISSING,
@@ -169,6 +175,43 @@ def test_the_kind_read_answers_postgres_only_for_a_non_empty_url(
     no_driver: None, env: dict[str, str], kind: str
 ) -> None:
     assert selected_backend_kind(env) == kind
+
+
+@pytest.mark.parametrize(
+    "status",
+    [None, {}, {"registry_backend": "postgres"}],
+    ids=["unreadable", "names_no_backend", "postgres"],
+)
+def test_a_join_without_postgres_selected_checks_nothing(no_driver: None, status: dict[str, object] | None) -> None:
+    check_joined_backend(status, {})
+
+
+def test_a_postgres_selected_join_to_a_postgres_coordinator_passes(no_driver: None) -> None:
+    check_joined_backend({"registry_backend": "postgres"}, _postgres_env())
+
+
+@pytest.mark.parametrize(
+    "status",
+    [{}, {"registry_backend": "sqlite"}, {"registry_backend": None}],
+    ids=["names_no_backend", "names_sqlite", "null"],
+)
+def test_a_postgres_selected_join_to_a_coordinator_not_on_postgres_is_refused(
+    no_driver: None, status: dict[str, object]
+) -> None:
+    with pytest.raises(BackendBindRefused) as info:
+        check_joined_backend(status, _postgres_env())
+    assert info.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "CCS_REGISTRY_URL" in str(info.value) and "SQLite" in str(info.value)
+    _assert_not_echoed(info.value, _URL, "db.invalid")
+
+
+def test_a_postgres_selected_join_whose_status_cannot_be_read_is_refused_as_cannot_tell(no_driver: None) -> None:
+    with pytest.raises(BackendBindRefused) as info:
+        check_joined_backend(None, _postgres_env())
+    assert info.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "cannot tell which store the running coordinator serves from" in str(info.value)
+    assert "CCS_REGISTRY_URL" in str(info.value)
+    _assert_not_echoed(info.value, _URL, "db.invalid")
 
 
 def test_a_url_without_the_driver_is_refused_naming_the_extra(no_driver: None) -> None:
@@ -1368,3 +1411,108 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
     assert status == 200 and body["degraded"] is True, body
     assert body["tracked_artifacts"] is None and body["sessions"] is None
     assert body["registry_backend"] == "postgres"
+
+
+# --- live: the coordinator command, started as a hook starts it ----------------
+
+
+def _run_coordinator_command(root: Path) -> tuple[subprocess.CompletedProcess[str], float]:
+    """``agent-coherence-coordinator --root <root>`` in a process of its own,
+    with this process's environment, and how long it took."""
+    started = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-m", "ccs.cli.coherence_coordinator", "--root", str(root)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return proc, time.monotonic() - started
+
+
+def _closed_port() -> int:
+    """A loopback port nothing listens on."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _select_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CCS_REGISTRY_URL", url)
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", _SCHEMA)
+
+
+@pytest.mark.real_substrate
+def test_a_detached_start_on_a_store_it_cannot_reach_prints_the_refusal_well_inside_the_port_wait(
+    live_driver: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The detached worker's stderr is /dev/null: its refusal reaches the
+    operator through the record the command prints as soon as the worker
+    exits, long before its 10 s port wait would run out."""
+    port = _closed_port()
+    _select_url(monkeypatch, f"postgresql://ccs_app@127.0.0.1:{port}/ccs")
+
+    proc, elapsed = _run_coordinator_command(tmp_path)
+
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert proc.stdout == ""
+    (line,) = proc.stderr.splitlines()
+    assert line == (
+        "agent-coherence-coordinator: backend_bind_refused cause=store_unavailable: "
+        "could not reach the store or log in to it"
+    )
+    assert elapsed < 7.0, f"the command took {elapsed:.1f}s"
+    assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_start_with_a_password_in_the_url_exits_2_and_prints_the_password_nowhere(
+    live_driver: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _select_url(monkeypatch, f"postgresql://app:{_SECRET}@db.invalid/ccs")
+
+    proc, _ = _run_coordinator_command(tmp_path)
+
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert "cause=config" in proc.stderr
+    for stream in (proc.stdout, proc.stderr):
+        assert _SECRET not in stream and _SECRET not in repr(stream)
+        assert "db.invalid" not in stream
+
+
+def _assert_the_coordinator_command_refuses_to_join(root: Path) -> None:
+    proc, _ = _run_coordinator_command(root)
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert "port=" not in proc.stdout
+    (line,) = proc.stderr.splitlines()
+    assert "cause=backend_mismatch" in line
+    assert "CCS_REGISTRY_URL" in line and "serves this workspace from SQLite" in line
+
+
+@pytest.mark.real_substrate
+def test_a_postgres_selected_spawner_refuses_to_join_a_sqlite_coordinator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On a workspace Postgres never served, a spawner without the URL can
+    start the coordinator on SQLite first, and no pin shows it. A spawner
+    whose environment then selects Postgres refuses to join it."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    handle = ensure_coordinator_handle(tmp_path)
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+        with app_role_store(dsn) as store:
+            _select_store(monkeypatch, store)
+            _assert_the_coordinator_command_refuses_to_join(tmp_path)
+            # A strict volume joining from this environment refuses the same
+            # coordinator. No managed globs, so the policy check cannot refuse first.
+            with pytest.raises(BackendBindRefused) as refused:
+                CoherentVolume(tmp_path, managed=(), on_error="strict")
+            assert refused.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+            assert "serves this workspace from SQLite" in str(refused.value)
+    finally:
+        stop_coordinator(tmp_path)

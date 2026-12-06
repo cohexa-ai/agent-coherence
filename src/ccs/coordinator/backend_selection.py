@@ -46,6 +46,7 @@ from ccs.coordinator.postgres._vocab import SCHEMA_VERSION as _POSTGRES_SCHEMA_V
 from ccs.coordinator.postgres._vocab import _validate_schema
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
 from ccs.core.exceptions import (
+    BIND_CAUSE_BACKEND_MISMATCH,
     BIND_CAUSE_CONFIG,
     BIND_CAUSE_DRIVER_MISSING,
     BIND_CAUSE_STATE_LOG,
@@ -80,6 +81,15 @@ STATE_LOG_REFUSED = (
     f"{REGISTRY_URL_ENV} selects Postgres, which feeds no state log; "
     f"start without the state-log sink or unset {REGISTRY_URL_ENV}"
 )
+_JOINED_SQLITE = (
+    f"{REGISTRY_URL_ENV} selects Postgres, but the running coordinator serves this workspace from SQLite; "
+    f"drain and stop it (--prepare-for-migration) before starting with {REGISTRY_URL_ENV} set, "
+    f"or unset {REGISTRY_URL_ENV} to join it"
+)
+_JOIN_CANNOT_TELL = (
+    f"{REGISTRY_URL_ENV} selects Postgres, and this cannot tell which store the running coordinator "
+    "serves from: its /status could not be read"
+)
 
 
 @dataclass(frozen=True)
@@ -99,6 +109,21 @@ def selected_backend_kind(environ: Mapping[str, str] | None = None) -> str:
     importing the driver."""
     env = os.environ if environ is None else environ
     return POSTGRES_BACKEND if env.get(REGISTRY_URL_ENV) else SQLITE_BACKEND
+
+
+def check_joined_backend(status: Mapping[str, object] | None, environ: Mapping[str, str] | None = None) -> None:
+    """Refuse (``backend_mismatch``) a join, when this process selects
+    Postgres, to a coordinator whose ``/status`` body does not name Postgres
+    as its ``registry_backend``. ``status`` is ``None`` when the body could
+    not be read, which is cannot-tell, never a match. Only the selection's
+    kind is read: a joiner neither parses the URL nor loads the driver."""
+    if selected_backend_kind(environ) != POSTGRES_BACKEND:
+        return
+    if status is None:
+        raise BackendBindRefused(BIND_CAUSE_BACKEND_MISMATCH, _JOIN_CANNOT_TELL)
+    # Absent means SQLite: a SQLite body never carries the key.
+    if status.get("registry_backend") != POSTGRES_BACKEND:
+        raise BackendBindRefused(BIND_CAUSE_BACKEND_MISMATCH, _JOINED_SQLITE)
 
 
 def read_backend_selection(environ: Mapping[str, str] | None = None) -> BackendSelection:

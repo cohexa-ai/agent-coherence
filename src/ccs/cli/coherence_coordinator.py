@@ -26,9 +26,26 @@ Pattern:
 3. Parent polls ``.coherence/server.pid`` for the port to appear (the
    child writes it inside :func:`ensure_coordinator`). Once the port is
    visible and TCP-reachable, parent prints it and exits 0.
+4. The child's stderr is ``/dev/null``. A start it refuses on its registry
+   backend leaves one line in ``.coherence/start-refusal`` (the child's pid
+   and the escaped message, mode 0600) and exits 2; the parent, which kept
+   the child's handle, prints that line as soon as the child has exited and
+   exits 2 instead of waiting out its port window.
 
 The ``--_daemonized`` flag is intentionally underscore-prefixed: this is
 the internal worker mode, not part of the user-facing CLI contract.
+
+## Registry backend
+
+Where this invocation would start a coordinator (``--no-detach``, or a
+detached spawn once no coordinator runs), it first runs the start's own
+checks of the backend ``CCS_REGISTRY_URL`` selects and of the workspace's
+backend pin, and prints a refusal on one line. Joining a running coordinator
+and ``--prepare-for-migration`` start nothing, so they skip those checks: a
+shell without the URL can still drain a pinned workspace. With Postgres
+selected, a port is printed only once the coordinator on it names Postgres
+in its ``/status``; one that does not, or whose ``/status`` cannot be read,
+is refused instead.
 
 ## Store check (#345)
 
@@ -51,7 +68,8 @@ Exit codes (spawn mode):
 - 2: coordinator failed to spawn (platform unsupported, FS read-only,
      port never appeared in the file, or detached child crashed),
      ``.coherence`` is a symlink or not a directory, or holds a symlink
-     (or a FIFO, socket or device), or a usage error
+     (or a FIFO, socket or device), the start was refused on its registry
+     backend, or a usage error
 
 Exit codes (``--check-store``; 1 and 2 as above, 3-9 left to spawn mode):
 - 0: current — a start opens the store unchanged
@@ -71,16 +89,22 @@ Exit codes (``--check-store``; 1 and 2 as above, 3-9 left to spawn mode):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import logging
+import os
+import secrets
 import subprocess
 import sys
 import time
+import urllib.error
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Sequence
 
 from ccs.adapters.claude_code.auth import is_loopback_host, validate_bind_host
+from ccs.adapters.claude_code.backend_pin import check_start
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
     ensure_coordinator,
@@ -93,6 +117,7 @@ from ccs.adapters.claude_code.lifecycle import (
 from ccs.adapters.claude_code.lifecycle import (
     tcp_probe as _tcp_probe,
 )
+from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
@@ -101,9 +126,21 @@ from ccs.adapters.claude_code.store_check import (
     store_is_held,
     workspace_lock_held,
 )
-from ccs.cli._coherence_client import err, escape_nonprintable
+from ccs.cli._coherence_client import CoordinatorUnavailable, err, escape_nonprintable, get, resolve_endpoint
+from ccs.coordinator.backend_selection import (
+    POSTGRES_BACKEND,
+    check_joined_backend,
+    read_backend_selection,
+    selected_backend_kind,
+)
 from ccs.coordinator.sqlite_registry import StoreHeldError
-from ccs.core.exceptions import CoherenceDirRefused
+from ccs.core.exceptions import (
+    BackendBindRefused,
+    CoherenceDirRefused,
+    RedirectRefused,
+    TlsConfigError,
+    TlsVerificationFailed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +184,23 @@ if (
 #: an unreachable routed host (past Claude Code's default hook timeout).
 _DETACH_PORT_WAIT_TIMEOUT_SEC = 10.0
 _DETACH_PORT_WAIT_INTERVAL_SEC = 0.1
+
+#: The detached worker's refusal, left in ``.coherence`` for the parent that
+#: spawned it: one line, the worker's pid, a space and the escaped message.
+_START_REFUSAL_NAME = "start-refusal"
+#: Far above any refusal line, two escaped workspace paths included; a larger
+#: file is not a record.
+_START_REFUSAL_MAX_BYTES = 65536
+
+
+@dataclasses.dataclass(frozen=True)
+class _Start:
+    """What a port this invocation reports belongs to: the workspace, the
+    host its coordinator binds, and whether the port line is printed."""
+
+    root: Path
+    bind_host: str
+    quiet: bool
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -269,8 +323,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     # can spawn + assert in the same Python process. Not for users.
     if args.no_detach:
         try:
+            _precheck_start(root)
             port = ensure_coordinator(root, bind_host=args.bind_host)
-        except (CoherenceDirRefused, StoreHeldError) as exc:
+        except (CoherenceDirRefused, StoreHeldError, BackendBindRefused) as exc:
             return _print_refusal(exc)
         if port == -1:
             err("agent-coherence-coordinator: coordinator could not be spawned")
@@ -283,20 +338,87 @@ def main(argv: Sequence[str] | None = None) -> int:
     pid_file = root / ".coherence" / "server.pid"
     existing_port = running_coordinator_port(pid_file, LifecycleConfig(), bind_host=args.bind_host)
     if existing_port is not None:
-        if not args.quiet:
-            print(f"port={existing_port}", flush=True)
-        return 0
+        return _report_port(_Start(root, args.bind_host, args.quiet), existing_port)
 
-    # No live coordinator — fork a detached child to run it.
+    # No live coordinator, so this invocation starts one: its start checks run
+    # here, where their refusal reaches the user.
+    try:
+        _precheck_start(root)
+    except BackendBindRefused as exc:
+        return _print_refusal(exc)
+    # Fork a detached child to run it.
     return _spawn_detached(root, quiet=args.quiet, bind_host=args.bind_host)
 
 
-def _print_refusal(exc: CoherenceDirRefused | StoreHeldError) -> int:
+def _print_refusal(exc: CoherenceDirRefused | StoreHeldError | BackendBindRefused) -> int:
     """Print a start's refusal on one line and return exit 2: of
-    ``.coherence`` (#498), or of a store another read-write handle holds
-    (#453). The path in it comes from the workspace, so it is escaped."""
+    ``.coherence`` (#498), of a store another read-write handle holds
+    (#453), or of the registry backend the start selects. The path in it
+    comes from the workspace, so it is escaped."""
     err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
     return 2
+
+
+def _precheck_start(root: Path) -> None:
+    """The start's own checks of the registry backend the environment selects
+    and of the workspace's backend pin, run where this invocation would start
+    a coordinator: a detached worker's refusal would reach no one until the
+    port wait ran out. Raises :class:`BackendBindRefused`.
+
+    A ``.coherence`` this user cannot search leaves the pin to the worker,
+    which repairs the mode of its own directory before its start reads it,
+    as the ``.coherence`` check leaves such a directory to the worker."""
+    selection = read_backend_selection()
+    coherence_dir = root / ".coherence"
+    if coherence_dir.is_dir() and not os.access(coherence_dir, os.X_OK):
+        return
+    # This command's start never feeds a state log.
+    check_start(root, selection.kind, feeds_state_log=False)
+
+
+def _report_port(start: _Start, port: int) -> int:
+    """Print the port this invocation joined or started, and return 0. With
+    Postgres selected, only once the coordinator on it names Postgres in its
+    ``/status``: a spawner without the URL may have started it on SQLite,
+    which no pin shows, since Postgres never served there. Otherwise the
+    refusal is printed, with exit 2."""
+    if selected_backend_kind() == POSTGRES_BACKEND:
+        try:
+            check_joined_backend(_status_body(start, port))
+        except BackendBindRefused as exc:
+            return _print_refusal(exc)
+    if not start.quiet:
+        print(f"port={port}", flush=True)
+    return 0
+
+
+# What a /status read raises when it gets no body to read, as
+# agent-coherence-status meets them.
+_STATUS_UNREAD = (
+    CoordinatorUnavailable,
+    urllib.error.HTTPError,
+    RedirectRefused,
+    TlsVerificationFailed,
+    TlsConfigError,
+)
+
+
+def _status_body(start: _Start, port: int) -> Mapping[str, object] | None:
+    """The ``/status`` body of the coordinator on ``port``, read as
+    agent-coherence-status reads it, or None when it cannot be read: no
+    answer, an error, a body that is not an object, or ``server.pid`` naming
+    another port by now."""
+    try:
+        endpoint = resolve_endpoint(start.root)
+        if not is_loopback_host(start.bind_host):
+            # The resolver reads local files only, so it always says loopback;
+            # a routed coordinator listens on its bind address alone.
+            endpoint = dataclasses.replace(endpoint, host=start.bind_host)
+        body = get(endpoint, "/status") if endpoint.port == port else None
+    except _STATUS_UNREAD as exc:
+        logger.info("could not read /status on port %d: %s", port, type(exc).__name__)
+        return None
+    return body if isinstance(body, dict) else None
 
 
 def _reject_check_store_misuse(
@@ -511,6 +633,10 @@ def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
         # A link made after main's check. Spawned detached, this line goes to
         # /dev/null and the parent reports its timeout; run directly, it shows.
         return _print_refusal(exc)
+    except BackendBindRefused as exc:
+        # Spawned detached, the parent prints the record once this exits.
+        _record_start_refusal(root, exc)
+        return _print_refusal(exc)
     if port == -1:
         return 2
 
@@ -532,14 +658,13 @@ def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
 def _spawn_detached(root: Path, *, quiet: bool, bind_host: str = "127.0.0.1") -> int:
     """Spawn a detached child running the daemonized worker, then poll
     the port file until the child writes it (or timeout)."""
-    pid_file = root / ".coherence" / "server.pid"
-
     # Use subprocess.Popen with start_new_session=True so the child runs
     # in its own process group and survives the parent's exit. stdio
     # redirected to /dev/null so the child doesn't keep the parent's
     # terminal busy.
     try:
-        subprocess.Popen(
+        # The handle is kept: the wait reads the worker's exit.
+        child = subprocess.Popen(
             [
                 sys.executable, "-m", "ccs.cli.coherence_coordinator",
                 "--_daemonized", "--root", str(root), "--bind-host", bind_host,
@@ -554,7 +679,7 @@ def _spawn_detached(root: Path, *, quiet: bool, bind_host: str = "127.0.0.1") ->
         err(f"agent-coherence-coordinator: could not spawn detached worker: {exc}")
         return 2
 
-    exit_code = _await_detached_port(pid_file, quiet=quiet, bind_host=bind_host)
+    exit_code = _await_detached_port(_Start(root, bind_host, quiet), child)
     if exit_code is not None:
         return exit_code
 
@@ -574,34 +699,107 @@ def _spawn_detached(root: Path, *, quiet: bool, bind_host: str = "127.0.0.1") ->
     return 2
 
 
-def _await_detached_port(pid_file: Path, *, quiet: bool, bind_host: str) -> int | None:
+def _await_detached_port(start: _Start, child: subprocess.Popen[bytes]) -> int | None:
     """Wait for the detached worker's coordinator to answer; its exit code, or
     None when the wait runs out. Until the worker holds the workspace lock,
     ``server.pid`` may still name a coordinator that exited, whose port
-    another process can hold (#503), so only a running coordinator counts."""
-    cfg = LifecycleConfig()
+    another process can hold (#503), so only a running coordinator counts.
+
+    Each turn reads the port before it asks whether the worker exited. Only
+    a worker that exited nonzero and left a refusal record carrying its pid
+    ends the wait early: one that lost a start race to a sibling exits
+    nonzero with no record while the sibling's port is about to appear."""
     deadline = time.monotonic() + _DETACH_PORT_WAIT_TIMEOUT_SEC
     while time.monotonic() < deadline:
-        port = running_coordinator_port(pid_file, cfg, bind_host=bind_host)
-        if port is not None:
-            if not quiet:
-                print(f"port={port}", flush=True)
-            return 0
-        # A routed bind can never converge while a loopback-bound
-        # coordinator holds the workspace flock: the child joins it via
-        # the loser path and exits without binding the routed host.
-        # Name the mismatch now instead of stalling out the window.
-        if not is_loopback_host(bind_host):
-            port = running_coordinator_port(pid_file, cfg, bind_host="127.0.0.1")
-            if port is not None:
-                err(
-                    "agent-coherence-coordinator: a coordinator for this "
-                    f"workspace is already running on 127.0.0.1:{port}; stop "
-                    f"it before re-binding to {bind_host}"
-                )
-                return 2
+        exit_code = _detached_wait_turn(start, child)
+        if exit_code is not None:
+            return exit_code
         time.sleep(_DETACH_PORT_WAIT_INTERVAL_SEC)
     return None
+
+
+def _detached_wait_turn(start: _Start, child: subprocess.Popen[bytes]) -> int | None:
+    """One turn of the wait: the exit code that ends it, or None."""
+    port = _running_port(start, start.bind_host)
+    if port is not None:
+        return _report_port(start, port)
+    # A routed bind can never converge while a loopback-bound
+    # coordinator holds the workspace flock: the child joins it via
+    # the loser path and exits without binding the routed host.
+    # Name the mismatch now instead of stalling out the window.
+    if not is_loopback_host(start.bind_host):
+        port = _running_port(start, "127.0.0.1")
+        if port is not None:
+            err(
+                "agent-coherence-coordinator: a coordinator for this "
+                f"workspace is already running on 127.0.0.1:{port}; stop "
+                f"it before re-binding to {start.bind_host}"
+            )
+            return 2
+    return _worker_exit_code(start, child)
+
+
+def _worker_exit_code(start: _Start, child: subprocess.Popen[bytes]) -> int | None:
+    """What the worker's exit decides: 2 for a worker that exited nonzero
+    and recorded its refusal, which is printed; a worker that exited 0
+    joined a coordinator another start runs, so the port is read once more
+    and reported if it answers. Otherwise None: the wait goes on."""
+    returncode = child.poll()
+    if returncode is None:
+        return None
+    if returncode == 0:
+        port = _running_port(start, start.bind_host)
+        return None if port is None else _report_port(start, port)
+    refusal = _recorded_refusal(start.root, child.pid)
+    if refusal is None:
+        return None
+    err(f"agent-coherence-coordinator: {escape_nonprintable(refusal)}")
+    return 2
+
+
+def _running_port(start: _Start, bind_host: str) -> int | None:
+    pid_file = start.root / ".coherence" / "server.pid"
+    return running_coordinator_port(pid_file, LifecycleConfig(), bind_host=bind_host)
+
+
+def _record_start_refusal(root: Path, refusal: BackendBindRefused) -> None:
+    """Leave ``refusal`` for the parent that spawned this worker, whose
+    stderr is /dev/null: this process's pid and the escaped message on one
+    line. The message carries no URL. Best effort: without a record the
+    parent reports its wait running out, as before."""
+    line = f"{os.getpid()} {escape_nonprintable(str(refusal))}\n"
+    try:
+        # Never written through a .coherence linked since the start checked it.
+        check_coherence_dir(root)
+        _replace_private_file(root / ".coherence", _START_REFUSAL_NAME, line.encode())
+    except (CoherenceDirRefused, OSError) as exc:
+        logger.warning("could not record the start's refusal for its parent: %s", exc)
+
+
+def _replace_private_file(directory: Path, name: str, data: bytes) -> None:
+    """Write ``data`` at ``directory / name``, mode 0600, through a private
+    temporary file renamed into place: a reader sees the old file or the whole
+    new one, and a link at either name is never followed."""
+    temporary = directory / f"{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, directory / name)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
+def _recorded_refusal(root: Path, pid: int) -> str | None:
+    """The message the worker with ``pid`` recorded, or None: no record, one
+    that is not a regular file this user can read, or another process's."""
+    read = read_state_file(root / ".coherence", _START_REFUSAL_NAME, max_bytes=_START_REFUSAL_MAX_BYTES)
+    if read.status is not ReadStatus.READ or read.data is None:
+        return None
+    recorded_pid, _, message = read.data.decode("utf-8", errors="replace").rstrip("\n").partition(" ")
+    return message if recorded_pid == str(pid) and message else None
 
 
 if __name__ == "__main__":
