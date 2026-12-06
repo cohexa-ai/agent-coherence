@@ -88,7 +88,15 @@ jobs:
       - name: Install build tooling
         run: |
           python -m pip install --upgrade pip
-          python -m pip install build twine cyclonedx-bom
+          python -m pip install build twine
+
+      # The SBOM tool gets its own environment, installed only from the
+      # hash-pinned .github/requirements/sbom.txt, so the version that writes
+      # the SBOM does not move with what PyPI serves on release day.
+      - name: Install SBOM tooling
+        run: |
+          python -m venv "$RUNNER_TEMP/sbom-tool"
+          "$RUNNER_TEMP/sbom-tool/bin/python" -m pip install --require-hashes -r .github/requirements/sbom.txt
 
       - name: Build distribution artifacts
         run: python -m build
@@ -98,12 +106,15 @@ jobs:
 
       # The SBOM describes what installing the wheel installs: the built wheel
       # and its dependencies, alone in an environment with no pip, no build
-      # tools and no SBOM tool in it.
+      # tools and no SBOM tool in it. It is CycloneDX 1.6, named rather than
+      # left to the tool's default, and carries no timestamp or serial number,
+      # so a rerun for the same wheel writes the same bytes.
       - name: Generate CycloneDX SBOM
         run: |
           python -m venv --without-pip "$RUNNER_TEMP/sbom-env"
           python -m pip --python "$RUNNER_TEMP/sbom-env/bin/python" install dist/*.whl
-          cyclonedx-py environment "$RUNNER_TEMP/sbom-env/bin/python" > sbom.cyclonedx.json
+          "$RUNNER_TEMP/sbom-tool/bin/cyclonedx-py" environment --spec-version 1.6 --output-reproducible \
+            "$RUNNER_TEMP/sbom-env/bin/python" > sbom.cyclonedx.json
 
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

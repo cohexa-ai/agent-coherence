@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -43,6 +44,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 REQUIREMENTS_DIAGNOSE = REPO_ROOT / "requirements-diagnose.txt"
+SBOM_REQUIREMENTS_IN = REPO_ROOT / ".github" / "requirements" / "sbom.in"
+SBOM_REQUIREMENTS = REPO_ROOT / ".github" / "requirements" / "sbom.txt"
 SECURITY_MD = REPO_ROOT / "docs" / "security.md"
 UV_LOCK = REPO_ROOT / "uv.lock"
 README = REPO_ROOT / "README.md"
@@ -61,6 +64,16 @@ DEPENDABOT_MANIFESTS = frozenset(
 REGENERATE_DIAGNOSE = (
     "uv export --format requirements-txt --frozen --extra diagnose "
     "--no-emit-project --no-dev > requirements-diagnose.txt"
+)
+# The SBOM tool and the library that writes the SBOM. Measured: earlier
+# versions default to CycloneDX 1.5, and cyclonedx-python-lib before 11 leaves
+# this package's licence empty.
+SBOM_TOOL_PINS = {"cyclonedx-bom": "9.0.2", "cyclonedx-python-lib": "11.14.0"}
+# The command recorded in .github/requirements/sbom.txt's own header.
+REGENERATE_SBOM = (
+    "uv pip compile --generate-hashes --python-version 3.11 "
+    "--python-platform x86_64-unknown-linux-gnu "
+    ".github/requirements/sbom.in -o .github/requirements/sbom.txt"
 )
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
 _HASH = re.compile(r"--hash=(sha256:[0-9a-f]{64})")
@@ -140,24 +153,52 @@ def test_release_workflow_generates_sbom() -> None:
 
 
 _SBOM_STEP = "Generate CycloneDX SBOM"
+_SBOM_TOOL_STEP = "Install SBOM tooling"
+# The SBOM tool's own environment, apart from the build tools and from the
+# environment the SBOM describes.
+_SBOM_TOOL_VENV = "$RUNNER_TEMP/sbom-tool"
 
 # Records how it was called, then writes the distribution names the probed
-# interpreter can see where the real tool would write the SBOM.
+# interpreter (its last argument) can see where the real tool would write the
+# SBOM.
 _CYCLONEDX_STUB = textwrap.dedent(
     """\
     #!/usr/bin/env bash
     printf '%s\\n' "$@" > "$AC_STUB_CYCLONEDX_ARGS"
-    [ "$1" = environment ] && [ $# -eq 2 ] || exit 2
-    exec "$2" -I -c 'import importlib.metadata as m, json; print(json.dumps(sorted(d.metadata["Name"] for d in m.distributions())))'
+    [ "$1" = environment ] || exit 2
+    exec "${@: -1}" -I -c 'import importlib.metadata as m, json; print(json.dumps(sorted(d.metadata["Name"] for d in m.distributions())))'
     """
 )
 
 
-def _sbom_step_script() -> str:
+def _build_step_script(name: str) -> str:
     build = yaml.safe_load(RELEASE_WORKFLOW.read_text())["jobs"]["build"]
-    steps = [step for step in build["steps"] if step.get("name") == _SBOM_STEP]
-    assert len(steps) == 1, f"the build job has {len(steps)} {_SBOM_STEP!r} steps"
+    steps = [step for step in build["steps"] if step.get("name") == name]
+    assert len(steps) == 1, f"the build job has {len(steps)} {name!r} steps"
     return steps[0]["run"]
+
+
+def _sbom_step_script() -> str:
+    return _build_step_script(_SBOM_STEP)
+
+
+def test_sbom_tool_installs_alone_from_hashes() -> None:
+    """The SBOM tool comes only from the hash-pinned file, by its own pip
+    command, into its own environment, so neither the build tools nor an
+    unpinned install can change which version writes the SBOM."""
+    lines = [line.strip() for line in _build_step_script(_SBOM_TOOL_STEP).splitlines() if line.strip()]
+    assert lines[0] == f'python -m venv "{_SBOM_TOOL_VENV}"'
+    (install,) = [shlex.split(line) for line in lines if " pip " in f" {line} "]
+    assert install[:4] == [f"{_SBOM_TOOL_VENV}/bin/python", "-m", "pip", "install"]
+    assert sorted(install[4:]) == sorted(["--require-hashes", "-r", ".github/requirements/sbom.txt"])
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text())
+    elsewhere = [
+        f"{job_name}: {step.get('name')}"
+        for job_name, job in workflow["jobs"].items()
+        for step in job.get("steps", [])
+        if step.get("name") != _SBOM_TOOL_STEP and re.search(r"cyclonedx-(bom|python-lib)", step.get("run", ""))
+    ]
+    assert not elsewhere, f"the SBOM tool is installed outside {_SBOM_TOOL_STEP!r}: {elsewhere}"
 
 
 def _probe_wheel(dist: Path) -> None:
@@ -191,9 +232,12 @@ def test_sbom_lists_only_what_installing_the_wheel_installs(tmp_path: Path) -> N
     stub_bin.mkdir()
     # A wrapper, not a link: the interpreter must still find its own venv.
     (stub_bin / "python").write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
-    (stub_bin / "cyclonedx-py").write_text(_CYCLONEDX_STUB)
-    for tool in ("python", "cyclonedx-py"):
-        (stub_bin / tool).chmod(0o755)
+    # Where the install step puts the pinned tool, not on PATH.
+    tool_bin = Path(_SBOM_TOOL_VENV.replace("$RUNNER_TEMP", str(runner_temp))) / "bin"
+    tool_bin.mkdir(parents=True)
+    (tool_bin / "cyclonedx-py").write_text(_CYCLONEDX_STUB)
+    for tool in (stub_bin / "python", tool_bin / "cyclonedx-py"):
+        tool.chmod(0o755)
     args_file = tmp_path / "cyclonedx-args"
     env = {
         **os.environ,
@@ -213,8 +257,14 @@ def test_sbom_lists_only_what_installing_the_wheel_installs(tmp_path: Path) -> N
         timeout=300,
     )
     assert proc.returncode == 0, proc.stderr
-    mode, probed = args_file.read_text().splitlines()
+    mode, *options, probed = args_file.read_text().splitlines()
     assert mode == "environment"
+    # The format is named rather than left to the tool's default, and the
+    # output leaves out the timestamp and serial number, so a rerun of the
+    # same release writes the same bytes.
+    assert "--spec-version" in options, options
+    assert options[options.index("--spec-version") + 1] == "1.6"
+    assert "--output-reproducible" in options, options
     # A fresh environment under the runner's temp directory, not the runner's own.
     assert runner_temp in Path(probed).parents
     assert json.loads((work / "sbom.cyclonedx.json").read_text()) == ["sbomprobe"]
@@ -256,9 +306,9 @@ def _normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _diagnose_pins() -> list[tuple[str, str, frozenset[str]]]:
-    """(name, version, hashes) for each requirement in requirements-diagnose.txt."""
-    joined = REQUIREMENTS_DIAGNOSE.read_text().replace("\\\n", " ")
+def _pins(path: Path) -> list[tuple[str, str, frozenset[str]]]:
+    """(name, version, hashes) for each requirement in a requirements file."""
+    joined = path.read_text().replace("\\\n", " ")
     requirements = [
         line
         for line in joined.splitlines()
@@ -267,10 +317,15 @@ def _diagnose_pins() -> list[tuple[str, str, frozenset[str]]]:
     pins = []
     for line in requirements:
         match = _PIN.match(line)
-        assert match, f"requirements-diagnose.txt has an unpinned line: {line[:80]!r}"
+        assert match, f"{path.name} has an unpinned line: {line[:80]!r}"
         hashes = frozenset(_HASH.findall(line))
         pins.append((_normalized(match[1]), match[2], hashes))
     return pins
+
+
+def _diagnose_pins() -> list[tuple[str, str, frozenset[str]]]:
+    """(name, version, hashes) for each requirement in requirements-diagnose.txt."""
+    return _pins(REQUIREMENTS_DIAGNOSE)
 
 
 def _lock_distributions() -> dict[tuple[str, str], frozenset[str]]:
@@ -354,6 +409,32 @@ def test_requirements_diagnose_excludes_self() -> None:
         "requirements-diagnose.txt must not include the project itself "
         "(generated with --no-emit-project)"
     )
+
+
+# ---------------------------------------------------------------------------
+# .github/requirements/sbom.txt: the release job's SBOM tool
+# ---------------------------------------------------------------------------
+
+
+def test_sbom_requirements_pin_the_tool_and_its_library() -> None:
+    """The tool and the library that writes the SBOM are named in sbom.in at
+    the measured versions, and sbom.txt holds those same versions."""
+    named = dict(_PIN.findall(SBOM_REQUIREMENTS_IN.read_text()))
+    assert {_normalized(name): version for name, version in named.items()} == SBOM_TOOL_PINS
+    pinned = {name: version for name, version, _hashes in _pins(SBOM_REQUIREMENTS)}
+    assert {name: pinned.get(name) for name in SBOM_TOOL_PINS} == SBOM_TOOL_PINS, (
+        f"sbom.txt disagrees with sbom.in; regenerate it with: {REGENERATE_SBOM}"
+    )
+
+
+def test_sbom_requirements_carry_a_hash_for_every_pin() -> None:
+    """``pip install --require-hashes`` refuses a file with an unhashed or
+    unpinned line, so the release would stop before it builds the SBOM."""
+    pins = _pins(SBOM_REQUIREMENTS)
+    unhashed = sorted(f"{name}=={version}" for name, version, hashes in pins if not hashes)
+    assert not unhashed, f"sbom.txt has pins without hashes: {unhashed}; regenerate it with: {REGENERATE_SBOM}"
+    assert REGENERATE_SBOM in SBOM_REQUIREMENTS.read_text()
+    assert REGENERATE_SBOM in SBOM_REQUIREMENTS_IN.read_text()
 
 
 # ---------------------------------------------------------------------------

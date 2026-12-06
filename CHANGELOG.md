@@ -389,6 +389,16 @@ Alpha — APIs may change before `v1.0`.
   dependencies of `pip install agent-coherence`. Earlier SBOMs were taken from
   the release job's own environment and also listed the build and SBOM tools
   and the `[diagnose]` extra's dependencies.
+- **The release SBOM tool is pinned, and the SBOM is CycloneDX 1.6 with
+  repeatable output.** The release workflow installs `cyclonedx-bom` 9.0.2
+  and `cyclonedx-python-lib` 11.14.0 into an environment of their own with
+  `pip install --require-hashes` from `.github/requirements/sbom.txt`, apart
+  from the build tools, and runs `cyclonedx-py environment --spec-version 1.6
+  --output-reproducible`. Earlier releases installed whatever version was
+  newest; older versions of the tool write CycloneDX 1.5 by default, and
+  versions of `cyclonedx-python-lib` before 11 leave this package's licence
+  out of the SBOM. The SBOM no longer carries a timestamp or serial number,
+  so generating it again for the same wheel gives the same bytes.
 - **A release below the newest release stays off Latest and off the MCP
   Registry.** The release workflow marks a GitHub release Latest only when it
   is a final release at or above every final `vX.Y.Z` tag of the repository,

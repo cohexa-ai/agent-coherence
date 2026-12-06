@@ -895,19 +895,30 @@ the version-scoped expectation above.
 
 ## CycloneDX SBOM
 
-Each GitHub Release attaches a CycloneDX SBOM (`sbom.cyclonedx.json`) that
-lists what installing the release's wheel installs: `agent-coherence` and
+Each GitHub Release attaches a CycloneDX 1.6 SBOM (`sbom.cyclonedx.json`)
+that lists what installing the release's wheel installs: `agent-coherence` and
 every dependency of `pip install agent-coherence`, with no extras. The release
 workflow builds the wheel, installs it into a new virtual environment that has
 nothing else in it (no pip, no build tools, no SBOM tool), and runs
-`cyclonedx-py environment` against that environment's interpreter. Diff the
-SBOMs of two releases to see how the install closure changed. Optional extras
-such as `[diagnose]` are not in it; for a reproducible `[diagnose]` install,
-use the hash-pinned `requirements-diagnose.txt` above.
+`cyclonedx-py environment --spec-version 1.6 --output-reproducible` against
+that environment's interpreter. Diff the SBOMs of two releases to see how the
+install closure changed. Optional extras such as `[diagnose]` are not in it;
+for a reproducible `[diagnose]` install, use the hash-pinned
+`requirements-diagnose.txt` above.
+
+The SBOM tool is pinned. It runs from an environment of its own, installed
+with `pip install --require-hashes` from `.github/requirements/sbom.txt`,
+which fixes `cyclonedx-bom` 9.0.2, `cyclonedx-python-lib` 11.14.0 and every
+package they need, so the SBOM's format and the fields it fills do not change
+with whatever version of the tool is newest on release day. The SBOM leaves
+out the timestamp and serial number, so generating it again for the same
+wheel gives the same bytes. The `agent-coherence` entry carries its licence
+(`Apache-2.0`) and the SHA-256 of the released wheel. It has no package URL
+(purl), because the wheel is installed from a file; each dependency has one.
 
 Releases up to and including 0.16.1 attached an SBOM generated from the
-release job's own environment, which also listed the build and SBOM tools
-and the `[diagnose]` extra's dependencies.
+release job's own environment with an unpinned SBOM tool, which also listed
+the build and SBOM tools and the `[diagnose]` extra's dependencies.
 
 ## License files
 
