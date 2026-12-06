@@ -61,10 +61,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      # No pip cache: the cache is shared with CI runs on main, and pip
+      # trusts a wheel from its cache that records one of the expected
+      # hashes without hashing it again, so a cached wheel could stand in
+      # for a hash-pinned one here.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-          cache: pip
 
       # Fails unless the tag is v{__version__}, and refuses a .devN version
       # outright, before anything is built. A patch release (any tag above
@@ -75,16 +78,19 @@ jobs:
       # checkout holds only the tag that runs. The tagged commit must be on
       # main or on the tag's own release/X.Y.x line, read through gh's
       # compare API; when GitHub does not answer, the release stops. The
-      # pre-release and Latest marks are decided again in the github-release
+      # pre-release and Latest marks are decided again in the release-marks
       # job, just before the release is created (--no-latest skips the tag
-      # lookup here).
+      # lookup here). The check's one dependency, packaging, comes only from
+      # the hash-pinned .github/requirements/release-tag.txt, and only as a
+      # wheel: building it from source would run a build backend no hash
+      # pins.
       - name: Verify tag matches package version
         id: release-tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install packaging
+          python -m pip install --only-binary :all: --require-hashes -r .github/requirements/release-tag.txt
           python tools/check_release_tag.py --no-latest --check-stored-formats --check-ancestry
 
       - name: Install build tooling
@@ -157,17 +163,22 @@ jobs:
         with:
           attestations: true
 
-  github-release:
-    name: Create GitHub Release with SBOM
+  # The marks are decided in a job of their own, which can only read the
+  # repository: the decision installs and runs Python code, so it stays out
+  # of github-release, which holds contents: write.
+  release-marks:
+    name: Decide the pre-release and Latest marks
     runs-on: ubuntu-latest
     needs: [build, publish]
 
     permissions:
-      contents: write
+      contents: read
+
+    outputs:
+      prerelease: ${{ steps.release-tag.outputs.prerelease }}
+      latest: ${{ steps.release-tag.outputs.latest }}
 
     steps:
-      # Before the downloads: checkout empties a workspace that is not a
-      # repository. The token stays out of .git/config; nothing here pushes.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -175,18 +186,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      - name: Download distribution artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: python-package
-          path: dist/
-
-      - name: Download SBOM
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: sbom
-          path: sbom/
 
       # prerelease=true for aN / bN / rcN; publish-mcp.yml reads it back from
       # the GitHub release to keep pre-releases off the MCP Registry.
@@ -201,8 +200,37 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          python -m pip install packaging
+          python -m pip install --only-binary :all: --require-hashes -r .github/requirements/release-tag.txt
           python tools/check_release_tag.py
+
+  github-release:
+    name: Create GitHub Release with SBOM
+    runs-on: ubuntu-latest
+    needs: [build, publish, release-marks]
+
+    permissions:
+      contents: write
+
+    # Only actions pinned by commit run while this job holds contents: write:
+    # no checkout, no Python, no package install. The release action creates
+    # the release through the API and uploads the files downloaded here.
+    #
+    # To retry a failed run of this job, re-run the release-marks job, which
+    # re-runs this one after it; not "Re-run failed jobs". A job left out of a
+    # re-run keeps its outputs from the earlier attempt, so the Latest mark
+    # would come from a decision made before any tag pushed since.
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: python-package
+          path: dist/
+
+      - name: Download SBOM
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: sbom
+          path: sbom/
 
       - name: Create GitHub release with wheel, sdist, and SBOM
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
@@ -211,5 +239,5 @@ jobs:
             dist/*
             sbom/sbom.cyclonedx.json
           generate_release_notes: true
-          prerelease: ${{ steps.release-tag.outputs.prerelease }}
-          make_latest: ${{ steps.release-tag.outputs.latest }}
+          prerelease: ${{ needs.release-marks.outputs.prerelease }}
+          make_latest: ${{ needs.release-marks.outputs.latest }}
