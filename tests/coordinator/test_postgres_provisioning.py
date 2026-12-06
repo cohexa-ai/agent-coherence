@@ -1655,7 +1655,8 @@ def _refused_code(cur, call) -> str | None:
 def test_effect_begin_apply_admits_once_and_answers_recorded_or_moved(pg_dsn) -> None:
     """An admission reports its commit durable; the same key again answers
     recorded; a view that no longer matches the rows answers moved and writes
-    nothing, and the matching view admits."""
+    nothing, and the matching view admits. A recorded key answers recorded
+    even with a view that no longer matches: the key is read first."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     _provision(pg_dsn)
@@ -1671,6 +1672,7 @@ def test_effect_begin_apply_admits_once_and_answers_recorded_or_moved(pg_dsn) ->
         (view,) = cur.fetchone()
         assert json.loads(view) == [{"artifact_id": "a1", "name": "a1", "version": 1, "owner_generation": 0}]
         assert _effect_begin(cur, key="k2", seen=view, **lookup) == ("admitted", True)
+        assert _effect_begin(cur, key="k2", **lookup) == ("recorded", None)
         assert [row[0] for row in _effect_rows(cur)] == ["k2", _EFFECT_KEY]
 
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.effect_read(%s, %s)", (_TENANT_B, _EFFECT_KEY))
