@@ -320,6 +320,72 @@ def test_writer_members_are_found_through_helpers_and_sql(tmp_path: Path) -> Non
     ]
 
 
+_CONSTANT_REGISTRY = """\
+    from elsewhere import TABLE
+
+    _UPSERT_SQL = (
+        "INSERT INTO t (x) "
+        "VALUES (?)"
+    )
+    _UPSERT_ONCE_SQL = _UPSERT_SQL + " ON CONFLICT DO NOTHING"
+    _TABLE = "t"
+    _DELETE_SQL = "DELETE FROM " + _TABLE
+    _PURGE_SQL = "DELETE FROM " + TABLE
+    _SET_NULL = "UPDATE t SET x = NULL"
+    if TABLE:
+        _RESET_SQL = "UPDATE t SET x = 0"
+    else:
+        _RESET_SQL = "SELECT 1"
+    _READ_SQL = "SELECT x FROM t"
+
+    class SqliteArtifactRegistry:
+        _CLEAR_SQL = _SET_NULL + " WHERE x > 0"
+
+        def upserts(self, value):
+            self._conn.execute(_UPSERT_ONCE_SQL, (value,))
+
+        def through_a_helper(self):
+            self._delete()
+
+        def _delete(self):
+            self._conn.execute(_DELETE_SQL)
+
+        def purges(self):
+            self._conn.execute(_PURGE_SQL)
+
+        def clears(self):
+            self._conn.execute(self._CLEAR_SQL)
+
+        def resets(self):
+            self._conn.execute(_RESET_SQL)
+
+        def reads(self):
+            return self._conn.execute(_READ_SQL).fetchall()
+    """
+
+
+def test_writer_members_are_found_through_sql_held_in_constants(tmp_path: Path) -> None:
+    """A statement kept in a module-level or class-level constant writes as
+    one written inline does; a constant that only reads does not."""
+    _write(tmp_path, "ccs/coordinator/sqlite_registry.py", _CONSTANT_REGISTRY)
+    _write(tmp_path, "ccs/coordinator/registry_protocol.py", _PROTOCOL)
+    assert gen.registry_writer_members(tmp_path) == [
+        # A class-level constant built on a module-level one.
+        "clears",
+        # Declared by the registry contract but not on this class.
+        "deletes",
+        "guarded",
+        "only_in_the_protocol",
+        # Joined with a name read from another module: the literal part writes.
+        "purges",
+        # Bound twice; one of the two statements writes.
+        "resets",
+        "through_a_helper",
+        # A module-level constant built on another.
+        "upserts",
+    ]
+
+
 def test_writer_analysis_refuses_a_tree_without_the_reference_registry(tmp_path: Path) -> None:
     _write(tmp_path, "ccs/coordinator/registry_protocol.py", _PROTOCOL)
     with pytest.raises(gen.ManifestError, match="sqlite_registry.py is missing"):

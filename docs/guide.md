@@ -8734,8 +8734,10 @@ dependencies need be installed. It holds two keys:
   state, such as `commit_cas`, `set_agent_state` and `record_foreign_write`,
   read from `SqliteArtifactRegistry`. A member counts as a writer when it, or
   a helper in `sqlite_registry.py` it calls, calls the read-only guard, opens
-  a write transaction or runs a statement that writes. A member the registry
-  protocols declare but that registry does not define counts as a writer too.
+  a write transaction or runs a statement that writes, whether the statement
+  is written in place or kept in a constant of that module or class. A member
+  the registry protocols declare but that registry does not define counts as
+  a writer too.
 
 Print it as JSON, or write it to a file, from the environment the package is
 installed in:

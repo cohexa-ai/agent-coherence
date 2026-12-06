@@ -237,10 +237,11 @@ Alpha — APIs may change before `v1.0`.
   JSON, and `build_manifest()` returns it. It lists every public module and
   the names it makes public (its `__all__`, or else its own top-level names
   that do not start with `_`), and the registry members that can change
-  stored state, read from `SqliteArtifactRegistry`. It reads the source files
-  and imports nothing else from `ccs`, so a tool that checks code built on
-  this package gets the public surface of the exact version installed. See
-  the guide's "Public API manifest" section.
+  stored state, read from `SqliteArtifactRegistry`; a write statement counts
+  whether it is written in place or kept in a module-level or class-level
+  constant. It reads the source files and imports nothing else from `ccs`, so
+  a tool that checks code built on this package gets the public surface of
+  the exact version installed. See the guide's "Public API manifest" section.
 - **The internal Postgres binding keeps effect-outcome records, with the same
   refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
   `EffectRecordStore` and decides every begin and settle with the same shared

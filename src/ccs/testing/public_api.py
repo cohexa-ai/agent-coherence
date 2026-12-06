@@ -28,10 +28,12 @@ installed. The manifest holds two things:
     method or module-level function in ``sqlite_registry.py`` it reaches, calls
     the read-only guard (``_guard_writable``), opens a write transaction
     (``_durable_txn``), or holds a statement that writes (``INSERT INTO``,
-    ``UPDATE ... SET``, ``DELETE FROM`` and the like). A member the registry
-    protocols declare but the reference registry does not define counts as a
-    writer, since nothing shows it only reads. Calls into other modules are not
-    followed.
+    ``UPDATE ... SET``, ``DELETE FROM`` and the like), written inline or held
+    in a module-level or class-level string constant it names. A member the
+    registry protocols declare but the reference registry does not define
+    counts as a writer, since nothing shows it only reads. Calls into other
+    modules are not followed, nor are constants imported from them, and a
+    statement kept in a dict, list or tuple is not read.
 
 Usage::
 
@@ -205,6 +207,44 @@ def _sql_text(node: ast.AST) -> str | None:
     return None
 
 
+def _constant_text(node: ast.AST, known: dict[str, str]) -> str | None:
+    """The text of a string literal, an f-string, a name bound to one, or a ``+`` of them.
+
+    In a ``+`` with text on one side, an operand this cannot read stands in as
+    ``x``, as a formatted value in an f-string does, so the readable part still
+    counts."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _constant_text(node.left, known), _constant_text(node.right, known)
+        if left is None and right is None:
+            return None
+        return ("x" if left is None else left) + ("x" if right is None else right)
+    if isinstance(node, ast.Name):
+        return known.get(node.id)
+    return _sql_text(node)
+
+
+def _string_constants(body: list[ast.stmt], known: dict[str, str]) -> dict[str, str]:
+    """Names this body binds to string text. A name bound more than once keeps
+    every text it was given, so a statement held by any binding still counts."""
+    texts: dict[str, str] = {}
+    for node in _top_level_statements(body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            text = _constant_text(node.value, {**known, **texts})
+            for target in (t for t in targets if isinstance(t, ast.Name) and text is not None):
+                texts[target.id] = f"{texts[target.id]}\n{text}" if target.id in texts else text
+    return texts
+
+
+def _loaded_constant(node: ast.AST) -> str | None:
+    """The key a load of a module-level (``NAME``) or class-level (``self.NAME``) constant is held under."""
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        return node.id
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+        return f"self.{node.attr}"
+    return None
+
+
 def _without_docstring(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.stmt]:
     body = function.body
     if body and isinstance(body[0], ast.Expr) and _sql_text(body[0].value) is not None:
@@ -212,7 +252,9 @@ def _without_docstring(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list
     return body
 
 
-def _scan(function: ast.FunctionDef | ast.AsyncFunctionDef, module_functions: set[str]) -> tuple[bool, set[str]]:
+def _scan(
+    function: ast.FunctionDef | ast.AsyncFunctionDef, module_functions: set[str], constants: dict[str, str]
+) -> tuple[bool, set[str]]:
     """Whether ``function`` itself shows a write, and the names it reaches."""
     writes = False
     reaches: set[str] = set()
@@ -222,7 +264,8 @@ def _scan(function: ast.FunctionDef | ast.AsyncFunctionDef, module_functions: se
             writes = writes or node.attr in _WRITE_EVIDENCE_ATTRIBUTES
         elif isinstance(node, ast.Name) and node.id in module_functions:
             reaches.add(node.id)
-        text = _sql_text(node)
+        key = _loaded_constant(node)
+        text = _sql_text(node) if key is None else constants.get(key)
         if text is not None and _WRITE_SQL.search(text):
             writes = True
     return writes, reaches
@@ -243,10 +286,16 @@ def registry_writer_members(src_root: Path) -> list[str]:
     tree = _parse(src_root, relative)
     module_functions = _functions(tree.body)
     function_names = set(module_functions)
-    methods = _functions(_class(tree, class_name, relative).body)
+    registry = _class(tree, class_name, relative)
+    methods = _functions(registry.body)
+    module_constants = _string_constants(tree.body, {})
+    constants = {
+        **module_constants,
+        **{f"self.{name}": text for name, text in _string_constants(registry.body, module_constants).items()},
+    }
     graph: dict[str, tuple[bool, set[str]]] = {
-        **{name: _scan(fn, function_names) for name, fn in module_functions.items()},
-        **{f"self.{name}": _scan(fn, function_names) for name, fn in methods.items()},
+        **{name: _scan(fn, function_names, constants) for name, fn in module_functions.items()},
+        **{f"self.{name}": _scan(fn, function_names, constants) for name, fn in methods.items()},
     }
     writers = {node for node, (writes, _) in graph.items() if writes}
     grown = True
