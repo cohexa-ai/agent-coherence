@@ -18,6 +18,7 @@ import ast
 import hashlib
 import importlib
 import inspect
+import json
 import logging
 import os
 import pkgutil
@@ -4522,6 +4523,92 @@ def test_a_key_recorded_while_the_begin_waits_on_an_anchor_answers_by_its_record
     (answer,) = outcome
     assert isinstance(answer, EffectBeginRefused) and answer.reason == "effect_outcome_unknown"
     assert answer.record.owner == _EFFECT_RIVAL and answer.record.basis != basis
+
+
+@pytest.mark.real_substrate
+def test_a_key_recorded_between_the_read_and_the_view_answers_by_its_record(store) -> None:
+    """After this begin read the key absent and before it read the basis
+    rows, a rival records the key and a writer moves a basis input. The begin
+    answers by the rival's record, as SQLite's one-transaction begin would,
+    never ``effect_basis_stale`` with no record."""
+    from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused  # noqa: PLC0415
+
+    reg, rival, writer = store.registry(), store.registry(), store.registry()
+    basis = (_effect_input(reg, "inputs/raced.md"),)
+    real_read = reg._effect_read  # noqa: SLF001
+    reads = []
+
+    def _read_then_rival_and_writer(key: str, label: str):
+        record = real_read(key, label)
+        if not reads:
+            assert isinstance(_effect_begin(rival, basis, owner=_EFFECT_RIVAL), EffectBeginAdmitted)
+            _move_input(writer, basis[0])
+        reads.append(record)
+        return record
+
+    reg._effect_read = _read_then_rival_and_writer  # noqa: SLF001 - both land between the read and the view
+
+    outcome = _effect_begin(reg, basis)
+
+    assert isinstance(outcome, EffectBeginRefused) and outcome.reason == "effect_outcome_unknown"
+    assert outcome.record.owner == _EFFECT_RIVAL
+    assert [record is None for record in reads] == [True, False]
+    assert _effect_rows(store) == [(_EFFECT_KEY, "unknown", None)]
+
+
+@pytest.mark.parametrize(
+    ("answer", "match"),
+    [(("bogus", None), "unknown outcome"), (("recorded", None), "then returned no record")],
+    ids=["unknown-outcome", "recorded-without-a-record"],
+)
+def test_a_begin_refuses_a_store_answer_it_cannot_read(answer, match) -> None:
+    """Binding and schema skew: an apply answer the binding does not know, or
+    a key the store called recorded that then reads back empty, raises
+    ``PostgresBindingError`` and is never taken as an admission."""
+    artifact = uuid4()
+    member = EffectBasisMember("inputs/skew.md", 1, registration=str(artifact), owner_generation=0)
+    row = {"artifact_id": artifact.hex, "name": member.path, "version": 1, "owner_generation": 0}
+    reg = _unbound()
+    reg._lock = threading.Lock()  # noqa: SLF001 - the store's three calls are scripted below
+    reg._effect_read = lambda key, label: None  # noqa: SLF001
+    reg._effect_basis_view = lambda begin: json.dumps([row])  # noqa: SLF001 - the member as decided: fresh
+    reg._effect_begin_apply = lambda begin, seen: answer  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError, match=match):
+        _effect_begin(reg, basis=(member,))
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_an_effect_store_that_keeps_moving_ends_retryable_with_nothing_written(store, verb) -> None:
+    """Every apply finds the store moved since its decision: the begin's
+    basis rows or the settle's fence. After three decisions the call raises
+    ``CasRetryable`` labelled with the key's SHA-256, never the key, and the
+    store holds what it held before."""
+    reg = store.registry()
+    if verb == "settle":
+        _effect_begin(reg)
+    name, moved, cause = {
+        "begin": ("_effect_begin_apply", ("moved", None), "effect_basis_moved"),
+        "settle": ("_effect_settle_apply", False, "effect_settle_moved"),
+    }[verb]
+    applies = []
+
+    def _always_moved(*args: object) -> object:
+        applies.append(args)
+        return moved
+
+    setattr(reg, name, _always_moved)  # the store moves between every decision and its apply
+    with pytest.raises(CasRetryable) as raised:
+        if verb == "begin":
+            _effect_begin(reg)
+        else:
+            _effect_settle(reg)
+
+    assert len(applies) == 3
+    assert raised.value.cause == cause
+    assert raised.value.artifact_id == hashlib.sha256(_EFFECT_KEY.encode()).hexdigest()
+    assert _EFFECT_KEY not in str(raised.value)
+    assert _effect_rows(store) == ([] if verb == "begin" else [(_EFFECT_KEY, "unknown", None)])
 
 
 @pytest.mark.real_substrate

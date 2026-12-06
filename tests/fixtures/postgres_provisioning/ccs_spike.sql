@@ -1695,7 +1695,8 @@ $ccs$;
 -- the first's row and inserts nothing, answering recorded. An admission
 -- reports whether its own commit is written durably. A decision record of
 -- this begin, when one is kept, is appended here in this same transaction.
--- A missing or malformed input is refused before anything is written.
+-- A missing or malformed input, the store's reserved tenant included, is
+-- refused before anything is written, so no constraint error repeats a value.
 CREATE OR REPLACE FUNCTION ccs_spike.effect_begin_apply(
     p_tenant_id text,
     p_key text,
@@ -1718,7 +1719,8 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
-    IF p_key IS NULL OR p_key_sha256 IS NULL OR p_payload_digest IS NULL OR p_owner IS NULL
+    IF p_tenant_id IS NULL OR p_tenant_id = '__ccs_store__'
+       OR p_key IS NULL OR p_key_sha256 IS NULL OR p_payload_digest IS NULL OR p_owner IS NULL
        OR p_basis IS NULL OR p_basis_digest IS NULL OR p_begun_at IS NULL OR p_artifact_ids IS NULL
        OR p_names IS NULL OR p_seen IS NULL
        OR p_key_sha256 !~ '^[0-9a-f]{64}$' OR p_payload_digest !~ '^[0-9a-f]{64}$' OR p_basis_digest !~ '^[0-9a-f]{64}$'
@@ -1756,8 +1758,8 @@ $ccs$;
 -- Settle a record the binding decided may be settled, fenced on it still
 -- being unknown, with the commit pinned durable. Returns whether this call
 -- settled it; false says another settle came first, and nothing changed. A
--- missing or malformed input, or a state a settle may not record, is refused
--- before anything is written.
+-- missing or malformed input, the store's reserved tenant included, or a state
+-- a settle may not record, is refused before anything is written.
 CREATE OR REPLACE FUNCTION ccs_spike.effect_settle_apply(
     p_tenant_id text,
     p_key text,
@@ -1773,7 +1775,8 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
-    IF p_key IS NULL OR p_state IS NULL OR p_settled_at IS NULL OR p_settled_by IS NULL
+    IF p_tenant_id IS NULL OR p_tenant_id = '__ccs_store__'
+       OR p_key IS NULL OR p_state IS NULL OR p_settled_at IS NULL OR p_settled_by IS NULL
        OR p_evidence_digest IS NULL
        OR p_state NOT IN ('confirmed', 'rejected') OR p_settled_by !~ '^[0-9a-f]{32}$'
        OR p_evidence_digest !~ '^[0-9a-f]{64}$' OR p_settled_at IN ('NaN', 'Infinity', '-Infinity') THEN

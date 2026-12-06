@@ -163,7 +163,7 @@ class _EffectMixin(_ConnectionMixin):
         seen = self._effect_basis_view(begin)
         refused = decide_effect_begin(None, record.payload_digest, stale_members=_stale_members(record.basis, seen))
         if refused is not None:
-            return refused
+            return self._stale_unless_recorded(begin, refused)
         outcome, durable = self._effect_begin_apply(begin, seen)
         if outcome == OUTCOME_ADMITTED:
             return EffectBeginAdmitted(record, durable=bool(durable))
@@ -172,6 +172,14 @@ class _EffectMixin(_ConnectionMixin):
         if outcome == OUTCOME_MOVED:
             return None
         raise _unknown_outcome(outcome)
+
+    def _stale_unless_recorded(self, begin: _Begin, stale: EffectBeginRefused) -> EffectBeginRefused:
+        """The stale refusal, unless the key was recorded after it was read:
+        the read and the view are two statements, and a recorded key answers
+        by its record. A record is never deleted, so a key still absent now
+        was absent when the view was read, and the refusal held then."""
+        stored = self._effect_read(begin.record.key, begin.label)
+        return stale if stored is None else _answer_by_record(stored, begin.record.payload_digest)
 
     def effect_settle(
         self,

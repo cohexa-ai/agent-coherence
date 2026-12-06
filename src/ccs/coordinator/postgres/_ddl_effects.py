@@ -11,7 +11,7 @@ grants. The upgrade from the previous schema version runs this same family."""
 
 from __future__ import annotations
 
-from ccs.coordinator.postgres._vocab import _format_functions, _format_tables, _sql_quoted
+from ccs.coordinator.postgres._vocab import SENTINEL_TENANT_ID, _format_functions, _format_tables, _sql_quoted
 from ccs.core.types import EFFECT_SETTLED_STATES, EFFECT_STATE_UNKNOWN
 
 _DIGEST_RE = "^[0-9a-f]{64}$"
@@ -110,7 +110,8 @@ $ccs$;
 -- the first's row and inserts nothing, answering recorded. An admission
 -- reports whether its own commit is written durably. A decision record of
 -- this begin, when one is kept, is appended here in this same transaction.
--- A missing or malformed input is refused before anything is written.
+-- A missing or malformed input, the store's reserved tenant included, is
+-- refused before anything is written, so no constraint error repeats a value.
 CREATE OR REPLACE FUNCTION {sch}.effect_begin_apply(
     p_tenant_id text,
     p_key text,
@@ -133,7 +134,8 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
-    IF p_key IS NULL OR p_key_sha256 IS NULL OR p_payload_digest IS NULL OR p_owner IS NULL
+    IF p_tenant_id IS NULL OR p_tenant_id = '{sentinel_tenant}'
+       OR p_key IS NULL OR p_key_sha256 IS NULL OR p_payload_digest IS NULL OR p_owner IS NULL
        OR p_basis IS NULL OR p_basis_digest IS NULL OR p_begun_at IS NULL OR p_artifact_ids IS NULL
        OR p_names IS NULL OR p_seen IS NULL
        OR p_key_sha256 !~ '{digest_re}' OR p_payload_digest !~ '{digest_re}' OR p_basis_digest !~ '{digest_re}'
@@ -171,8 +173,8 @@ $ccs$;
 -- Settle a record the binding decided may be settled, fenced on it still
 -- being unknown, with the commit pinned durable. Returns whether this call
 -- settled it; false says another settle came first, and nothing changed. A
--- missing or malformed input, or a state a settle may not record, is refused
--- before anything is written.
+-- missing or malformed input, the store's reserved tenant included, or a state
+-- a settle may not record, is refused before anything is written.
 CREATE OR REPLACE FUNCTION {sch}.effect_settle_apply(
     p_tenant_id text,
     p_key text,
@@ -188,7 +190,8 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
-    IF p_key IS NULL OR p_state IS NULL OR p_settled_at IS NULL OR p_settled_by IS NULL
+    IF p_tenant_id IS NULL OR p_tenant_id = '{sentinel_tenant}'
+       OR p_key IS NULL OR p_state IS NULL OR p_settled_at IS NULL OR p_settled_by IS NULL
        OR p_evidence_digest IS NULL
        OR p_state NOT IN {settled_states} OR p_settled_by !~ '{identity_re}'
        OR p_evidence_digest !~ '{digest_re}' OR p_settled_at IN {not_finite} THEN
@@ -221,4 +224,4 @@ def render_effect_tables(sch: str) -> str:
 
 def render_effect_functions(sch: str) -> str:
     """The effect-record functions, each created or replaced in place."""
-    return _format_functions(_EFFECT_FUNCTIONS_DDL, sch, **_EFFECT_FRAGMENTS)
+    return _format_functions(_EFFECT_FUNCTIONS_DDL, sch, sentinel_tenant=SENTINEL_TENANT_ID, **_EFFECT_FRAGMENTS)

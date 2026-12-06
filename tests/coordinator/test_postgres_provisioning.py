@@ -1607,6 +1607,7 @@ def _effect_begin(cur, key: str | None = _EFFECT_KEY, seen: str | None = "[]", *
     """One direct call of the begin's apply in tenant A, an empty basis by
     default; ``overrides`` replaces any argument by its parameter name."""
     args = {
+        "tenant": _TENANT_A,
         "key": key,
         "key_sha256": hashlib.sha256((key or "").encode("utf-8")).hexdigest(),
         "payload_digest": _EFFECT_DIGEST,
@@ -1622,15 +1623,17 @@ def _effect_begin(cur, key: str | None = _EFFECT_KEY, seen: str | None = "[]", *
     cur.execute(
         f"SELECT outcome, durable FROM {_IT_SCHEMA}.effect_begin_apply"
         "(%s, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s::text[], %s::jsonb)",
-        (_TENANT_A, *args.values()),
+        tuple(args.values()),
     )
     return cur.fetchone()
 
 
-def _effect_settle(cur, state: str = "confirmed", evidence: str | None = _EFFECT_DIGEST) -> bool:
+def _effect_settle(
+    cur, state: str = "confirmed", evidence: str | None = _EFFECT_DIGEST, tenant: str | None = _TENANT_A
+) -> bool:
     cur.execute(
         f"SELECT {_IT_SCHEMA}.effect_settle_apply(%s, %s, %s, 2.5, %s, %s)",
-        (_TENANT_A, _EFFECT_KEY, state, _EFFECT_SETTLER, evidence),
+        (tenant, _EFFECT_KEY, state, _EFFECT_SETTLER, evidence),
     )
     return cur.fetchone()[0]
 
@@ -1702,6 +1705,8 @@ def test_effect_functions_refuse_malformed_input_and_write_nothing(pg_dsn) -> No
             {"begun_at": float("inf")},
             {"basis": None},
             {"seen": None},
+            {"tenant": None},
+            {"tenant": provisioning.SENTINEL_TENANT_ID},
         )
         for overrides in malformed:
             assert _refused_code(cur, lambda c, o=overrides: _effect_begin(c, **o)) == "CC008", overrides
@@ -1710,6 +1715,8 @@ def test_effect_functions_refuse_malformed_input_and_write_nothing(pg_dsn) -> No
         assert _effect_begin(cur) == ("admitted", True)
         for state, evidence in (("confirmed", None), ("unknown", _EFFECT_DIGEST), ("bogus", _EFFECT_DIGEST)):
             assert _refused_code(cur, lambda c, s=state, e=evidence: _effect_settle(c, s, e)) == "CC008", state
+        for tenant in (None, provisioning.SENTINEL_TENANT_ID):
+            assert _refused_code(cur, lambda c, t=tenant: _effect_settle(c, tenant=t)) == "CC008", tenant
         assert _effect_rows(cur) == [(_EFFECT_KEY, "unknown", None)]
 
         assert _effect_settle(cur, "rejected") is True
@@ -2108,13 +2115,18 @@ def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn)
 @pytest.mark.real_substrate
 @pytest.mark.parametrize(
     "default_privilege",
-    [f"GRANT SELECT ON TABLES TO {_IT_OTHER}", f"GRANT EXECUTE ON FUNCTIONS TO {_IT_OTHER}"],
-    ids=["select-on-tables", "execute-on-functions"],
+    [
+        f"GRANT SELECT ON TABLES TO {_IT_OTHER}",
+        f"GRANT SELECT ON TABLES TO {_IT_APP}",
+        f"GRANT EXECUTE ON FUNCTIONS TO {_IT_OTHER}",
+    ],
+    ids=["select-on-tables", "select-to-the-role", "execute-on-functions"],
 )
 def test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects(pg_dsn, default_privilege) -> None:
     """A default privilege the owner added after provisioning would grant the
-    new table or functions to a third role; the upgrade refuses and leaves
-    the store at version 1."""
+    new table to any role, the coordinator role included, or the new
+    functions to a third role; the upgrade refuses and leaves the store at
+    version 1."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
