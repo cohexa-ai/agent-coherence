@@ -117,6 +117,10 @@ OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 EFFECT_INPUT_SQLSTATE = "CC008"
+# The upgrade script's own refusal: a caller that does not own the schema, a
+# store at a version the upgrade does not move, or a grant that reaches a role
+# other than the one named. No function the binding calls raises it.
+UPGRADE_REFUSED_SQLSTATE = "CC009"
 
 # The counter column each foreign-write outcome is kept in, named from the
 # shipped vocabulary. The record function's CASE and the binding's totals read

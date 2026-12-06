@@ -583,6 +583,27 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
 
 
 @pytest.mark.real_substrate
+def test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it(store) -> None:
+    """A store the previous release provisioned is refused at bind, and the
+    refusal names the upgrade, never a rebuild; once upgraded it binds and
+    admits an effect record."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+
+    with store.owner() as conn:
+        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
+        conn.execute(_version_1_script(_SCHEMA))
+    with pytest.raises(PostgresBindingError, match="render_upgrade_sql") as refused:
+        store.registry()
+    assert not re.search(r"drop|delet|wipe|provision", str(refused.value), re.IGNORECASE)
+
+    with store.owner() as conn:
+        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+    assert isinstance(_effect_begin(store.registry(), key="after-the-upgrade"), EffectBeginAdmitted)
+
+
+@pytest.mark.real_substrate
 def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 

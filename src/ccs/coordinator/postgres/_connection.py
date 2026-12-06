@@ -166,7 +166,8 @@ class _ConnectionMixin:
         if isolation != "read committed":
             raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
         if version != SCHEMA_VERSION:
-            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}")
+            upgrade = " (apply the script render_upgrade_sql renders to move it)" if version < SCHEMA_VERSION else ""
+            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}{upgrade}")
         if token is None:
             raise PostgresBindingError("the store has no incarnation id")
         incarnation = UUID(token).hex
