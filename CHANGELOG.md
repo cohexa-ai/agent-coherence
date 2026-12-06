@@ -404,11 +404,15 @@ Alpha — APIs may change before `v1.0`.
   store's `user_version`, the Postgres schema's `schema_version()`, and the
   tables, columns and indexes the SQL in each store's source code creates
   (`python tools/check_release_tag.py --support-line release/X.Y.x`), since
-  a line takes no store migration. Once a `release/` branch exists, the
-  pre-release readiness check (`tools/check_release_readiness.py`, run
-  before every release) also fails unless an active branch ruleset covering
-  `release/**` requires a pull request; until then it passes and says no
-  release branch exists yet. See "Release lines" in `docs/security.md`.
+  a line takes no store migration. The pre-release readiness check
+  (`tools/check_release_readiness.py`, run before every release) also reads
+  the rules GitHub applies to each `release/X.Y.x` branch and fails unless
+  they require a pull request and the `Architecture Checks` status check,
+  the CI job that runs that comparison. Only branch rulesets count, since
+  classic branch protection is not visible to the check; when it cannot
+  read the branch list or a line's rules, it fails and says it could not
+  tell. While no `release/X.Y.x` branch exists it passes and says so. See
+  "Release lines" in `docs/security.md`.
 - **The release workflow refuses a tag off `main` and its line, and a patch
   release that changes a stored format.** Before it builds anything, it now
   checks, through GitHub, that the tagged commit is on `main` or on the

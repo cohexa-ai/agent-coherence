@@ -932,10 +932,18 @@ is, `SECURITY.md` lists the maintained lines. What holds for every line:
   it; when GitHub cannot answer, the release stops and says it could not
   tell.
 - **Fixes arrive by pull request.** Pull requests into `release/**` run the
-  same CI as pull requests into `dev`. Once a `release/` branch exists on
-  GitHub, the pre-release readiness check fails unless an active branch
-  ruleset covering `release/**` requires a pull request. While none exists
-  the check passes and says so; when it cannot list the branches, it fails.
+  same CI as pull requests into `dev`. Before every release, the pre-release
+  readiness check reads the rules GitHub applies to each `release/X.Y.x`
+  branch and fails unless they require a pull request and the
+  `Architecture Checks` status check, the CI job that runs the stored-format
+  check below. Branches with other names, such as the `release/vX.Y.Z`
+  branches earlier releases were prepared on, are not lines and are not
+  checked. Only branch rulesets count: classic branch protection is not
+  visible to the check, so a line protected only that way fails, and the
+  check says to use a ruleset. The check cannot see who may bypass a
+  ruleset. While no line exists the check passes and says so; when it
+  cannot read the branch list or a line's rules, it fails and says it could
+  not tell.
 - **No store migration.** A line keeps the stored formats of `vX.Y.0`: the
   SQLite store's `user_version`, the Postgres schema's `schema_version()`,
   and the tables, columns and indexes the SQL in each store's source code
