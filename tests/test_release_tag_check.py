@@ -452,28 +452,50 @@ def test_repo_package_version_is_readable() -> None:
 
 _SQLITE_FILE = "src/ccs/coordinator/sqlite_registry.py"
 _POSTGRES_FILE = "src/ccs/coordinator/postgres/_vocab.py"
+_POSTGRES_DDL_FILE = "src/ccs/coordinator/postgres/_ddl_artifacts.py"
+
+#: The SQL a fake store's source holds, as Python source.
+_SQLITE_SCHEMA = textwrap.dedent(
+    '''\
+    _ARTIFACTS_DDL = """
+    CREATE TABLE artifacts (
+        id      TEXT PRIMARY KEY,
+        version INTEGER NOT NULL
+    )
+    """
+    _VERSION_INDEX_DDL = "CREATE INDEX idx_artifacts_version ON artifacts(version)"
+    '''
+)
+_POSTGRES_SCHEMA = '_DDL = """CREATE TABLE {sch}.artifacts (tenant_id text NOT NULL, id text NOT NULL);"""\n'
 
 
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-C", str(root), *args],
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
         check=True,
         capture_output=True,
         text=True,
         env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
-    )
+    ).stdout.strip()
 
 
-def _write_formats(root: Path, *, sqlite: int, postgres: int | None) -> None:
+def _write_formats(
+    root: Path, *, sqlite: int, postgres: int | None, sqlite_schema: str = _SQLITE_SCHEMA
+) -> None:
     sqlite_file = root / _SQLITE_FILE
     sqlite_file.parent.mkdir(parents=True, exist_ok=True)
-    sqlite_file.write_text(f'"""store."""\n\nSCHEMA_USER_VERSION = {sqlite}\n"""The stamp."""\n')
+    sqlite_file.write_text(
+        f'"""store."""\n\nSCHEMA_USER_VERSION = {sqlite}\n"""The stamp."""\n\n{sqlite_schema}'
+    )
     postgres_file = root / _POSTGRES_FILE
+    postgres_ddl = root / _POSTGRES_DDL_FILE
     if postgres is None:
         postgres_file.unlink(missing_ok=True)
+        postgres_ddl.unlink(missing_ok=True)
         return
     postgres_file.parent.mkdir(parents=True, exist_ok=True)
     postgres_file.write_text(f"SCHEMA_VERSION_FUNCTION = 'schema_version'\nSCHEMA_VERSION = {postgres}\n")
+    postgres_ddl.write_text(_POSTGRES_SCHEMA)
 
 
 def _support_line_repo(
@@ -485,8 +507,8 @@ def _support_line_repo(
     _git(root, "init", "-q")
     _write_formats(root, sqlite=sqlite, postgres=postgres)
     _git(root, "add", "-A")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "base")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-a", tag, "-m", tag)
+    _git(root, "commit", "-q", "-m", "base")
+    _git(root, "tag", "-a", tag, "-m", tag)
     return root
 
 
@@ -549,7 +571,11 @@ def test_support_line_gaining_a_format_its_base_lacked_fails(
     root = _support_line_repo(tmp_path, postgres=None)
     _write_formats(root, sqlite=11, postgres=1)
     assert _check_line(root) == 1
-    assert "Postgres" in capsys.readouterr().err
+    moved = [line.strip() for line in capsys.readouterr().err.splitlines() if line.startswith("  ")]
+    assert moved == [
+        "Postgres schema_version(): None at v0.17.0, 1 on release/0.17.x",
+        "Postgres schema: absent at v0.17.0, 3 tables, columns and indexes on release/0.17.x",
+    ]
 
 
 def test_support_line_whose_base_and_tree_both_lack_a_format_passes(
@@ -600,6 +626,415 @@ def test_the_checked_versions_are_the_ones_the_stores_stamp() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The schema a store's source creates: its tables, their columns, its indexes
+# ---------------------------------------------------------------------------
+
+
+def _objects(source: str) -> set[str]:
+    return tool.schema_objects_in_python(textwrap.dedent(source))
+
+
+def test_schema_objects_are_the_tables_columns_and_indexes_the_sql_creates() -> None:
+    objects = _objects(
+        '''
+        _DDL = """
+        CREATE TABLE artifacts (
+            id      TEXT PRIMARY KEY,
+            version INTEGER NOT NULL DEFAULT 0,
+            content,
+            PRIMARY KEY (id, version),
+            FOREIGN KEY (id) REFERENCES other(id) ON DELETE CASCADE,
+            UNIQUE (version),
+            CHECK (version >= 0),
+            CONSTRAINT bounded CHECK (version < 10)
+        ) WITHOUT ROWID;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_version ON artifacts(version, id);
+        CREATE INDEX ON artifacts (content);
+        """
+        '''
+    )
+    assert objects == {
+        "table artifacts",
+        "column artifacts.id",
+        "column artifacts.version",
+        "column artifacts.content",
+        "index idx_artifacts_version",
+    }
+
+
+def test_create_keywords_without_a_name_add_nothing() -> None:
+    """The SQLite store turns a fresh-create statement into a migration's
+    with ``.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)``: the
+    bare keywords, whole or cut short, must not read as a table called IF."""
+    assert (
+        _objects(
+            """
+            sql = DDL.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
+            idx = IDX.replace("CREATE INDEX", "CREATE INDEX IF NOT EXISTS", 1)
+            cut = "CREATE TABLE IF " + rest
+            cut_index = "CREATE UNIQUE INDEX IF " + rest
+            """
+        )
+        == set()
+    )
+
+
+def test_alter_table_add_column_adds_the_column_and_nothing_else() -> None:
+    objects = _objects(
+        """
+        c.execute(
+            "ALTER TABLE artifacts ADD COLUMN owner_generation "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+        c.execute("ALTER TABLE agent_states ADD read_generation INTEGER")
+        c.execute(
+            "ALTER TABLE IF EXISTS ONLY t ADD COLUMN IF NOT EXISTS a int, "
+            "ADD COLUMN b numeric(3, 1), ADD CONSTRAINT c CHECK (a > 0)"
+        )
+        c.execute("ALTER TABLE t ENABLE ROW LEVEL SECURITY")
+        """
+    )
+    assert objects == {
+        "column artifacts.owner_generation",
+        "column agent_states.read_generation",
+        "column t.a",
+        "column t.b",
+    }
+
+
+def test_quoted_qualified_and_templated_names_read_as_their_last_part() -> None:
+    objects = _objects(
+        '''
+        A = """CREATE TABLE {sch}.heartbeats (tenant_id text NOT NULL, "Last Tick" bigint)"""
+        B = 'CREATE TABLE "s"."Mixed" (`a` int, [b] int)'
+        C = f"CREATE INDEX {index_name} ON {self.schema}.heartbeats (tenant_id)"
+        D = f"CREATE TABLE audit_{suffix} (a int)"
+        '''
+    )
+    assert objects == {
+        "table heartbeats",
+        "column heartbeats.tenant_id",
+        "column heartbeats.last tick",
+        "table mixed",
+        "column mixed.a",
+        "column mixed.b",
+        "index {index_name}",
+        # Read whole, never piece by piece: no table called audit_.
+        "table audit_{suffix}",
+        "column audit_{suffix}.a",
+    }
+
+
+def test_documentation_and_sql_comments_are_not_read_as_schema() -> None:
+    """Prose describes old and planned tables; only SQL the code holds counts."""
+    objects = _objects(
+        '''
+        """The v1 schema:
+
+        CREATE TABLE artifacts (id TEXT);
+        """
+        # CREATE TABLE commented_out (id TEXT)
+
+
+        def migrate():
+            """Run ALTER TABLE agent_states ADD COLUMN deadline_tick."""
+
+
+        SCHEMA_USER_VERSION = 11
+        """Moved when CREATE TABLE extra (id TEXT) landed."""
+
+        DDL = """
+        -- CREATE TABLE in_a_comment (id TEXT)
+        /* CREATE INDEX idx_in_a_comment ON t(a) */
+        CREATE TABLE kept (id TEXT)
+        """
+        '''
+    )
+    assert objects == {"table kept", "column kept.id"}
+
+
+def _live_sqlite_schema(db: Path) -> set[str]:
+    import sqlite3
+    from contextlib import closing
+
+    live: set[str] = set()
+    with closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")
+        for kind, name in rows.fetchall():
+            live.add(f"{kind} {name.lower()}")
+            if kind == "table":
+                columns = conn.execute(f'PRAGMA table_info("{name}")').fetchall()
+                live |= {f"column {name.lower()}.{column[1].lower()}" for column in columns}
+    return live
+
+
+def test_the_sqlite_schema_read_from_source_is_the_schema_a_new_store_has(tmp_path: Path) -> None:
+    """Pin the reading to the real store: every table, column and index a
+    newly opened SQLite store holds, and nothing it does not."""
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+
+    SqliteArtifactRegistry(tmp_path / "state.db").close()
+    schemas = tool.read_store_schemas(tool.tree_files(_REPO_ROOT))
+    assert schemas["SQLite store schema"] == _live_sqlite_schema(tmp_path / "state.db")
+
+
+def test_the_postgres_schema_read_from_source_is_the_one_provisioning_creates() -> None:
+    """The provisioning script names the one-writer index from a constant;
+    the source holds its placeholder, so indexes are compared by count."""
+    from ccs.coordinator.postgres import provisioning
+
+    script = provisioning.render_provisioning_sql("ccs_check", provisioning._PROVISIONING_ROLE)
+    provisioned = tool.schema_objects_in_sql(script)
+    from_source = tool.read_store_schemas(tool.tree_files(_REPO_ROOT))["Postgres schema"]
+    assert from_source is not None
+
+    def split(objects: set[str]) -> tuple[set[str], int]:
+        indexes = {o for o in objects if o.startswith("index ")}
+        return objects - indexes, len(indexes)
+
+    assert split(set(from_source)) == split(provisioned)
+
+
+@pytest.mark.parametrize(
+    ("line_schema", "moved"),
+    [
+        pytest.param(
+            _SQLITE_SCHEMA + '_MIGRATE = "ALTER TABLE artifacts ADD COLUMN owner_generation INTEGER"\n',
+            ["SQLite store schema: column artifacts.owner_generation absent at v0.17.0, present on release/0.17.x"],
+            id="column-added",
+        ),
+        pytest.param(
+            _SQLITE_SCHEMA + '_COUNTERS = "CREATE TABLE IF NOT EXISTS conflict_counters (artifact_id TEXT)"\n',
+            [
+                "SQLite store schema: column conflict_counters.artifact_id absent at v0.17.0, "
+                "present on release/0.17.x",
+                "SQLite store schema: table conflict_counters absent at v0.17.0, present on release/0.17.x",
+            ],
+            id="table-added",
+        ),
+        pytest.param(
+            _SQLITE_SCHEMA.split("_VERSION_INDEX_DDL")[0],
+            ["SQLite store schema: index idx_artifacts_version present at v0.17.0, absent on release/0.17.x"],
+            id="index-removed",
+        ),
+    ],
+)
+def test_support_line_whose_schema_moved_fails_with_one_line_per_object(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], line_schema: str, moved: list[str]
+) -> None:
+    """The format constants miss a schema change made without a version
+    bump, as 0.9.1 (two columns) and 0.14.1 (a table) shipped; the schema
+    read from the source does not."""
+    root = _support_line_repo(tmp_path)
+    _write_formats(root, sqlite=11, postgres=1, sqlite_schema=line_schema)
+    assert _check_line(root) == 1
+    err = capsys.readouterr().err
+    assert [line.strip() for line in err.splitlines() if line.startswith("  ")] == moved
+
+
+def test_support_line_whose_schema_text_changed_but_not_its_objects_passes(tmp_path: Path) -> None:
+    root = _support_line_repo(tmp_path)
+    reworded = textwrap.dedent(
+        '''\
+        # The artifacts table, written as a migration would.
+        _ARTIFACTS_DDL = """
+        -- every artifact the store knows
+        create table if not exists "artifacts" (id TEXT PRIMARY KEY, version INTEGER NOT NULL)
+        """
+        _VERSION_INDEX_DDL = (
+            "CREATE INDEX IF NOT EXISTS idx_artifacts_version "
+            "ON artifacts(version)"
+        )
+        '''
+    )
+    _write_formats(root, sqlite=11, postgres=1, sqlite_schema=reworded)
+    assert _check_line(root) == 0
+
+
+@pytest.mark.parametrize(
+    ("line_schema", "message"),
+    [
+        pytest.param("", "no CREATE TABLE", id="no-table"),
+        pytest.param("def broken(:\n", "Could not parse src/ccs/coordinator/sqlite_registry.py", id="unparseable"),
+    ],
+)
+def test_support_line_check_fails_when_a_schema_cannot_be_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], line_schema: str, message: str
+) -> None:
+    """A store source the check reads no table from is one it cannot see:
+    the schema moved out of the files it reads, or the reading broke."""
+    root = _support_line_repo(tmp_path)
+    _write_formats(root, sqlite=11, postgres=1, sqlite_schema=line_schema)
+    assert _check_line(root) == 1
+    assert message in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# A patch release keeps the stored formats of its line's first release
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tag", "base"),
+    [
+        ("v0.17.1", "v0.17.0"),
+        ("v0.17.12", "v0.17.0"),
+        ("v0.8.4.1", "v0.8.0"),
+        ("v0.17.1rc1", "v0.17.0"),
+        ("v1.2.3.post1", "v1.2.0"),
+        ("v0.17.0", None),
+        ("v0.17.0rc1", None),
+        ("v0.17.0.post1", None),
+        ("v1.0.0", None),
+    ],
+)
+def test_release_base_tag_is_the_line_s_first_release_for_a_patch(tag: str, base: str | None) -> None:
+    assert tool.release_base_tag(tag) == base
+
+
+def _commit_tag(root: Path, tag: str) -> str:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "--allow-empty", "-m", tag)
+    _git(root, "tag", "-a", tag, "-m", tag)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _release_origin(tmp_path: Path, tag: str = "v0.17.1", **line_formats: object) -> Path:
+    """A remote whose ``v0.17.0`` carries the default formats and whose
+    ``tag`` carries ``line_formats`` (default: the same)."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _write_formats(origin, sqlite=11, postgres=1)
+    _commit_tag(origin, "v0.17.0")
+    _write_formats(origin, **{"sqlite": 11, "postgres": 1, **line_formats})  # type: ignore[arg-type]
+    _commit_tag(origin, tag)
+    return origin
+
+
+def _tag_checkout(tmp_path: Path, origin: Path | None, tag: str) -> Path:
+    """Check ``tag`` out as actions/checkout does on a tag push: depth 1,
+    with that tag and no other. ``origin`` None leaves no remote behind."""
+    work = tmp_path / "work"
+    work.mkdir()
+    _git(work, "init", "-q")
+    source = origin if origin is not None else tmp_path / "origin"
+    _git(work, "remote", "add", "origin", source.as_uri())
+    _git(work, "fetch", "-q", "--no-tags", "--depth=1", "origin", f"+refs/tags/{tag}:refs/tags/{tag}")
+    _git(work, "checkout", "-q", "--detach", f"refs/tags/{tag}")
+    if origin is None:
+        _git(work, "remote", "remove", "origin")
+    return work
+
+
+def _release_main(tmp_path: Path, work: Path, tag: str, *flags: str) -> int:
+    package_init = _package_init(tmp_path, tag[1:])
+    return tool.main(
+        ["--tag", tag, "--package-init", str(package_init), "--no-latest", "--repo-root", str(work), *flags]
+    )
+
+
+def _has_tag(root: Path, tag: str) -> bool:
+    return bool(_git(root, "tag", "-l", tag))
+
+
+@pytest.mark.parametrize("tag", ["v0.17.1", "v0.17.1rc1"])
+def test_patch_release_with_its_line_s_formats_passes_and_fetches_the_base_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tag: str
+) -> None:
+    """The build job's checkout holds only the tag that runs; the check
+    fetches the line's first release itself."""
+    origin = _release_origin(tmp_path, tag)
+    work = _tag_checkout(tmp_path, origin, tag)
+    assert not _has_tag(work, "v0.17.0")
+    output = tmp_path / "github_output"
+    output.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert _release_main(tmp_path, work, tag, "--check-stored-formats") == 0
+    assert _has_tag(work, "v0.17.0")
+    assert f"{tag} keeps every stored format of v0.17.0" in capsys.readouterr().out
+    assert output.read_text().startswith("prerelease=")
+
+
+@pytest.mark.parametrize(
+    ("line_formats", "moved"),
+    [
+        ({"sqlite": 12}, "SQLite store user_version: 11 at v0.17.0, 12 on v0.17.1"),
+        ({"postgres": 2}, "Postgres schema_version(): 1 at v0.17.0, 2 on v0.17.1"),
+        (
+            {"sqlite_schema": _SQLITE_SCHEMA + '_M = "ALTER TABLE artifacts ADD COLUMN owner_generation INTEGER"\n'},
+            "SQLite store schema: column artifacts.owner_generation absent at v0.17.0, present on v0.17.1",
+        ),
+    ],
+)
+def test_patch_release_that_moves_a_stored_format_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    line_formats: dict[str, object],
+    moved: str,
+) -> None:
+    """0.9.3 moved the SQLite store from 1 to 2 as a patch release; that now
+    ships as a minor release instead."""
+    work = _tag_checkout(tmp_path, _release_origin(tmp_path, **line_formats), "v0.17.1")
+    output = tmp_path / "github_output"
+    output.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert _release_main(tmp_path, work, "v0.17.1", "--check-stored-formats") == 1
+    err = capsys.readouterr().err
+    assert f"  {moved}" in err.splitlines()
+    assert "minor release" in err
+    assert output.read_text() == ""
+
+
+@pytest.mark.parametrize("tag", ["v0.18.0", "v0.18.0rc1"])
+def test_first_release_of_a_line_compares_nothing_and_fetches_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], tag: str
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _write_formats(origin, sqlite=12, postgres=2)
+    _commit_tag(origin, tag)
+    # No remote left: a fetch would fail the check.
+    work = _tag_checkout(tmp_path, None, tag)
+    assert _release_main(tmp_path, work, tag, "--check-stored-formats") == 0
+    assert "first release of its line" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("remote", ["base-tag-missing", "no-remote"])
+def test_patch_release_whose_base_tag_cannot_be_fetched_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], remote: str
+) -> None:
+    """Cannot tell is a refusal, and it names the tag it could not read."""
+    origin = _release_origin(tmp_path)
+    if remote == "base-tag-missing":
+        _git(origin, "tag", "-d", "v0.17.0")
+        work = _tag_checkout(tmp_path, origin, "v0.17.1")
+    else:
+        work = _tag_checkout(tmp_path, None, "v0.17.1")
+    assert _release_main(tmp_path, work, "v0.17.1", "--check-stored-formats") == 1
+    assert "Base tag v0.17.0 is not in this checkout and could not be fetched" in capsys.readouterr().err
+    assert not _has_tag(work, "v0.17.0")
+
+
+def test_base_tag_fetch_leaves_a_full_clone_full(tmp_path: Path) -> None:
+    """A depth-limited fetch would make a full local clone shallow; it is
+    used only where the checkout already is."""
+    origin = _release_origin(tmp_path)
+    work = tmp_path / "work"
+    subprocess.run(
+        ["git", "clone", "-q", "--no-tags", origin.as_uri(), str(work)],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+    assert _release_main(tmp_path, work, "v0.17.1", "--check-stored-formats") == 0
+    assert _has_tag(work, "v0.17.0")
+    assert _git(work, "rev-parse", "--is-shallow-repository") == "false"
+
+
+# ---------------------------------------------------------------------------
 # release.yml wiring
 # ---------------------------------------------------------------------------
 
@@ -640,6 +1075,14 @@ def test_release_build_job_gates_the_tag_and_leaves_latest_to_the_release_job() 
     # A Latest answer read here would be stale by the time the release is
     # created: the PyPI environment can hold the run for hours in between.
     assert "latest" not in (build.get("outputs") or {})
+
+
+def test_release_build_job_checks_the_stored_formats_before_the_build() -> None:
+    """A patch release keeps its line's stored formats; the check runs in the
+    step that gates the tag, before anything is built."""
+    step = _step(_jobs(_RELEASE_WORKFLOW)["build"], step_id="release-tag")
+    check = next(line for line in step["run"].splitlines() if "tools/check_release_tag.py" in line)
+    assert check.split() == ["python", "tools/check_release_tag.py", "--no-latest", "--check-stored-formats"]
 
 
 def test_release_tag_check_runs_before_anything_is_built() -> None:

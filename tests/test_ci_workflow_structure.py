@@ -1049,10 +1049,11 @@ def _git_in(root: Path, *args: str) -> None:
 def _formats(root: Path, sqlite: int) -> None:
     sqlite_file = root / "src" / "ccs" / "coordinator" / "sqlite_registry.py"
     sqlite_file.parent.mkdir(parents=True, exist_ok=True)
-    sqlite_file.write_text(f"SCHEMA_USER_VERSION = {sqlite}\n")
+    # The check also reads the tables each store's source creates.
+    sqlite_file.write_text(f'SCHEMA_USER_VERSION = {sqlite}\nDDL = "CREATE TABLE artifacts (id TEXT)"\n')
     vocab = root / "src" / "ccs" / "coordinator" / "postgres" / "_vocab.py"
     vocab.parent.mkdir(parents=True, exist_ok=True)
-    vocab.write_text("SCHEMA_VERSION = 1\n")
+    vocab.write_text('SCHEMA_VERSION = 1\nDDL = "CREATE TABLE {sch}.artifacts (id text)"\n')
 
 
 @pytest.mark.parametrize(("sqlite_on_line", "expected"), [(11, 0), (12, 1)])

@@ -67,16 +67,20 @@ jobs:
           cache: pip
 
       # Fails unless the tag is v{__version__}, and refuses a .devN version
-      # outright, before anything is built. The pre-release and Latest marks
-      # are decided again in the github-release job, just before the release
-      # is created (--no-latest skips the tag lookup here).
+      # outright, before anything is built. A patch release (vX.Y.Z, Z >= 1)
+      # must keep the stored formats of vX.Y.0: the store versions and the
+      # tables, columns and indexes the store sources create. The check
+      # fetches vX.Y.0 itself, since this checkout holds only the tag that
+      # runs. The pre-release and Latest marks are decided again in the
+      # github-release job, just before the release is created (--no-latest
+      # skips the tag lookup here).
       - name: Verify tag matches package version
         id: release-tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           python -m pip install packaging
-          python tools/check_release_tag.py --no-latest
+          python tools/check_release_tag.py --no-latest --check-stored-formats
 
       - name: Install build tooling
         run: |

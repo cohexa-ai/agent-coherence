@@ -22,15 +22,26 @@ for hours. When the tags cannot be read, or do not include the release's own
 tag, the release is not marked Latest and a ``::warning::`` says so.
 
 With ``--support-line``, it checks instead that a support-line branch
-(``release/X.Y.x``) keeps the stored-format versions of its base release
-``vX.Y.0``: the SQLite store's ``user_version`` and the Postgres schema's
-``schema_version()``. A support line never takes a store migration, so a
-user can move along the line without migrating their store.
+(``release/X.Y.x``) keeps the stored formats of its base release ``vX.Y.0``:
+the SQLite store's ``user_version`` and the Postgres schema's
+``schema_version()``, and the tables, columns and indexes the SQL in each
+store's source creates. Those are read statically from the string literals
+of the source files, docstrings left out, so a schema change made without a
+version bump is caught too. A support line never takes a store migration,
+so a user can move along the line without migrating their store.
+
+With ``--check-stored-formats``, a patch release (``vX.Y.Z`` with Z of 1 or
+more, ``v0.8.4.1`` and ``v0.17.1rc1`` included) is held to the same rule
+against ``vX.Y.0``, wherever it was tagged; a line's first release has
+nothing to compare. When the checkout lacks ``vX.Y.0``, the tool fetches
+that one tag from ``origin``, and refuses when it still cannot read it. A
+store change therefore ships in a minor release.
 
 Usage:
     RELEASE_TAG=v0.15.0 python tools/check_release_tag.py
     python tools/check_release_tag.py --tag v0.15.0rc1
     python tools/check_release_tag.py --tag v0.15.0 --no-latest
+    python tools/check_release_tag.py --tag v0.17.1 --no-latest --check-stored-formats
     python tools/check_release_tag.py --support-line release/0.17.x
 
 When ``GITHUB_OUTPUT`` is set, a successful tag check appends
@@ -43,7 +54,10 @@ repository nothing is looked up.
 from __future__ import annotations
 
 import argparse
+import ast
+import fnmatch
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -65,6 +79,15 @@ _LOOKUP_TIMEOUT_SEC = 60
 STORED_FORMATS: tuple[tuple[str, str, str], ...] = (
     ("SQLite store user_version", "src/ccs/coordinator/sqlite_registry.py", "SCHEMA_USER_VERSION"),
     ("Postgres schema_version()", "src/ccs/coordinator/postgres/_vocab.py", "SCHEMA_VERSION"),
+)
+
+#: Every store's schema: (label, source files). The tables, columns and
+#: indexes the SQL in those files creates are read from their string
+#: literals, at the base tag and in the tree. A ``*`` matches within one
+#: directory: the Postgres statements are spread over its modules.
+STORE_SCHEMAS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("SQLite store schema", ("src/ccs/coordinator/sqlite_registry.py",)),
+    ("Postgres schema", ("src/ccs/coordinator/postgres/*.py",)),
 )
 
 
@@ -190,22 +213,269 @@ def read_stored_format_versions(read_file: Callable[[str], str | None]) -> dict[
     return versions
 
 
-def _working_tree_reader(root: Path) -> Callable[[str], str | None]:
+# ---------------------------------------------------------------------------
+# The schema a store's source creates: its tables, their columns, its indexes
+# ---------------------------------------------------------------------------
+
+_SQL_IDENT = r"[A-Za-z_{][\w{}$]*"
+_SQL_QUOTED = r'"(?:[^"]|"")*"|`[^`]*`|\[[^\]]*\]'
+_SQL_PART = rf"(?:{_SQL_IDENT}|{_SQL_QUOTED})"
+_SQL_TOKEN = re.compile(
+    rf"""
+    (?P<skip>\s+|--[^\n]*|/\*.*?\*/|'(?:[^']|'')*')
+  | (?P<name>{_SQL_PART}(?:\s*\.\s*{_SQL_PART})*)
+  | (?P<punct>.)
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+#: Words that end a statement's shape where a name was expected: ``CREATE
+#: TABLE IF NOT EXISTS`` with nothing after it names no table called IF.
+_SQL_NOT_A_NAME = frozenset({"IF", "NOT", "EXISTS", "ON", "ONLY", "ADD", "COLUMN", "TABLE", "INDEX", "AS"})
+#: An element of a table's column list that starts with one of these is a
+#: table constraint, not a column.
+_SQL_CONSTRAINT = frozenset({"CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", "LIKE"})
+
+_SqlToken = tuple[str, str]
+
+
+def _sql_name(token: _SqlToken | None) -> str | None:
+    """The object a name token names: its last dotted part, unquoted, lower case."""
+    if token is None or token[0] != "name":
+        return None
+    last = re.findall(_SQL_PART, token[1])[-1]
+    if last[0] in '"`[':
+        return last[1:-1].replace('""', '"').lower()
+    return None if token[1].upper() in _SQL_NOT_A_NAME else last.lower()
+
+
+def _is_word(token: _SqlToken | None, words: Iterable[str]) -> bool:
+    return token is not None and token[0] == "name" and token[1].upper() in words
+
+
+class _SqlCursor:
+    """A position in one SQL text's tokens; comments and literals are skipped."""
+
+    def __init__(self, sql: str) -> None:
+        self._tokens = [(m.lastgroup or "", m.group()) for m in _SQL_TOKEN.finditer(sql) if m.lastgroup != "skip"]
+        self._at = 0
+
+    def peek(self) -> _SqlToken | None:
+        return self._tokens[self._at] if self._at < len(self._tokens) else None
+
+    def advance(self) -> _SqlToken | None:
+        token = self.peek()
+        if token is not None:
+            self._at += 1
+        return token
+
+    def take(self, *words: str) -> bool:
+        """Step over ``words`` when they come next, in order."""
+        ahead = self._tokens[self._at : self._at + len(words)]
+        if len(ahead) == len(words) and all(_is_word(t, (w,)) for t, w in zip(ahead, words, strict=True)):
+            self._at += len(words)
+            return True
+        return False
+
+    def name(self) -> str | None:
+        """Step over the name that comes next and return it, if one does."""
+        name = _sql_name(self.peek())
+        if name is not None:
+            self._at += 1
+        return name
+
+    def parenthesized(self) -> list[list[_SqlToken]]:
+        """The top-level comma-separated elements of the ``( ... )`` that
+        comes next, stepped over; none when no parenthesis comes next."""
+        if self.peek() != ("punct", "("):
+            return []
+        self.advance()
+        elements: list[list[_SqlToken]] = [[]]
+        depth = 1
+        while (token := self.advance()) is not None:
+            depth += {"(": 1, ")": -1}.get(token[1], 0) if token[0] == "punct" else 0
+            if depth == 0:
+                break
+            if depth == 1 and token == ("punct", ","):
+                elements.append([])
+            else:
+                elements[-1].append(token)
+        return elements
+
+    def next_action(self) -> bool:
+        """Step to the action after the next top-level comma; False at a
+        statement's end."""
+        depth = 0
+        while (token := self.advance()) is not None:
+            if token[0] != "punct":
+                continue
+            depth += {"(": 1, ")": -1}.get(token[1], 0)
+            if depth == 0 and token[1] in ",;":
+                return token[1] == ","
+        return False
+
+
+def _create_table(cursor: _SqlCursor, objects: set[str]) -> None:
+    cursor.take("IF", "NOT", "EXISTS")
+    table = cursor.name()
+    if table is None:
+        return
+    objects.add(f"table {table}")
+    for element in cursor.parenthesized():
+        if element and not _is_word(element[0], _SQL_CONSTRAINT):
+            column = _sql_name(element[0])
+            if column is not None:
+                objects.add(f"column {table}.{column}")
+
+
+def _create_index(cursor: _SqlCursor, objects: set[str]) -> None:
+    cursor.take("CONCURRENTLY")
+    cursor.take("IF", "NOT", "EXISTS")
+    # An unnamed index (``CREATE INDEX ON t (c)``) has no name to compare.
+    index = None if _is_word(cursor.peek(), ("ON",)) else cursor.name()
+    if index is not None:
+        objects.add(f"index {index}")
+
+
+def _alter_table(cursor: _SqlCursor, objects: set[str]) -> None:
+    cursor.take("IF", "EXISTS")
+    cursor.take("ONLY")
+    table = cursor.name()
+    while table is not None and cursor.take("ADD"):
+        cursor.take("COLUMN")
+        cursor.take("IF", "NOT", "EXISTS")
+        column = None if _is_word(cursor.peek(), _SQL_CONSTRAINT) else cursor.name()
+        if column is not None:
+            objects.add(f"column {table}.{column}")
+        if not cursor.next_action():
+            return
+
+
+def schema_objects_in_sql(sql: str) -> set[str]:
+    """The tables (``table t``), columns (``column t.c``) and named indexes
+    (``index i``) that ``CREATE TABLE``, ``CREATE [UNIQUE] INDEX`` and
+    ``ALTER TABLE ... ADD [COLUMN]`` statements in ``sql`` create."""
+    objects: set[str] = set()
+    cursor = _SqlCursor(sql)
+    while cursor.peek() is not None:
+        if cursor.take("CREATE"):
+            for word in ("TEMP", "TEMPORARY", "UNLOGGED"):
+                cursor.take(word)
+            if cursor.take("TABLE"):
+                _create_table(cursor, objects)
+            elif cursor.take("UNIQUE", "INDEX") or cursor.take("INDEX"):
+                _create_index(cursor, objects)
+        elif cursor.take("ALTER", "TABLE"):
+            _alter_table(cursor, objects)
+        else:
+            cursor.advance()
+    return objects
+
+
+def _joined_text(node: ast.JoinedStr) -> str:
+    """An f-string's text, each replacement field kept as ``{its_source}``."""
+    text: list[str] = []
+    for part in node.values:
+        if isinstance(part, ast.FormattedValue):
+            text.append("{" + re.sub(r"\W", "_", ast.unparse(part.value)) + "}")
+        elif isinstance(part, ast.Constant):
+            text.append(str(part.value))
+    return "".join(text)
+
+
+def _code_strings(source: str) -> list[str]:
+    """Every string literal of a Python module but its prose: a string that
+    stands alone as a statement, a docstring included, documents; comments
+    are not in the syntax tree at all."""
+    tree = ast.parse(source)
+    prose = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
+    # The pieces of an f-string are read once, as the whole f-string.
+    pieces = {
+        id(part)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for part in ast.walk(node)
+        if part is not node
+    }
+    strings: list[str] = []
+    for node in ast.walk(tree):
+        if id(node) in prose or id(node) in pieces:
+            continue
+        if isinstance(node, ast.JoinedStr):
+            strings.append(_joined_text(node))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.append(node.value)
+    return strings
+
+
+def schema_objects_in_python(source: str) -> set[str]:
+    """The schema objects the SQL in a Python module's string literals creates."""
+    objects: set[str] = set()
+    for text in _code_strings(source):
+        objects |= schema_objects_in_sql(text)
+    return objects
+
+
+# ---------------------------------------------------------------------------
+# Reading the stored formats of a tree: the checkout, or a tag
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SourceFiles:
+    """One tree's files: ``read`` one path (None when absent), and
+    ``list_dir`` the files directly in one directory. ``name`` says which
+    tree, for messages."""
+
+    name: str
+    read: Callable[[str], str | None]
+    list_dir: Callable[[str], list[str]]
+
+
+@dataclass(frozen=True)
+class StoredFormats:
+    """Each store's format version (None: no such store), and each store's
+    schema objects (None: no source for that store)."""
+
+    versions: dict[str, int | None]
+    schemas: dict[str, frozenset[str] | None]
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run git in ``root``; it never prompts, and a git that cannot run refuses."""
+    try:
+        return subprocess.run(  # noqa: S603 - fixed git argv
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_LOOKUP_TIMEOUT_SEC,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ReleaseTagError(f"Could not run git {args[0]}: {exc}") from exc
+
+
+def tree_files(root: Path) -> SourceFiles:
+    """The checkout's working tree."""
+
     def read(path: str) -> str | None:
         file = root / path
         return file.read_text(encoding="utf-8") if file.is_file() else None
 
-    return read
+    def list_dir(directory: str) -> list[str]:
+        folder = root / directory
+        return [f"{directory}/{p.name}" for p in folder.iterdir() if p.is_file()] if folder.is_dir() else []
+
+    return SourceFiles("the checkout", read, list_dir)
 
 
-def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - fixed git argv
-        ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
-    )
+def _has_tag(root: Path, tag: str) -> bool:
+    return _git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}").returncode == 0
 
 
-def _tag_reader(root: Path, tag: str) -> Callable[[str], str | None]:
-    if _git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}").returncode != 0:
+def tag_files(root: Path, tag: str) -> SourceFiles:
+    """The tree of ``tag``, which the checkout must already hold."""
+    if not _has_tag(root, tag):
         raise ReleaseTagError(f"Base tag {tag} is not in this checkout; fetch it and run again")
 
     def read(path: str) -> str | None:
@@ -216,20 +486,128 @@ def _tag_reader(root: Path, tag: str) -> Callable[[str], str | None]:
             raise ReleaseTagError(f"Could not read {path} at {tag}: {shown.stderr.strip()}")
         return shown.stdout
 
-    return read
+    def list_dir(directory: str) -> list[str]:
+        listed = _git(root, "ls-tree", tag, "--", f"{directory}/")
+        if listed.returncode != 0:
+            raise ReleaseTagError(f"Could not list {directory} at {tag}: {listed.stderr.strip()}")
+        entries = (line.split("\t", 1) for line in listed.stdout.splitlines())
+        return [path for meta, path in entries if meta.split()[1] == "blob"]
+
+    return SourceFiles(tag, read, list_dir)
+
+
+def _schema_of(files: SourceFiles, paths: list[str]) -> frozenset[str]:
+    """The objects ``paths`` create. Refuses a source it reads no table from:
+    the schema moved out of the files read, or the reading broke, and either
+    way the check would see nothing."""
+    objects: set[str] = set()
+    for path in paths:
+        try:
+            objects |= schema_objects_in_python(files.read(path) or "")
+        except SyntaxError as exc:
+            raise ReleaseTagError(f"Could not parse {path} in {files.name}: {exc}") from exc
+    if not any(item.startswith("table ") for item in objects):
+        raise ReleaseTagError(f"Found no CREATE TABLE in {', '.join(paths)} in {files.name}")
+    return frozenset(objects)
+
+
+def read_store_schemas(files: SourceFiles) -> dict[str, frozenset[str] | None]:
+    """Each store's schema objects; None where the tree has no source for it."""
+    schemas: dict[str, frozenset[str] | None] = {}
+    for label, patterns in STORE_SCHEMAS:
+        paths = sorted(
+            path
+            for pattern in patterns
+            for path in files.list_dir(posixpath.dirname(pattern))
+            if fnmatch.fnmatchcase(path, pattern)
+        )
+        schemas[label] = _schema_of(files, paths) if paths else None
+    return schemas
+
+
+def read_stored_formats(files: SourceFiles) -> StoredFormats:
+    return StoredFormats(read_stored_format_versions(files.read), read_store_schemas(files))
+
+
+#: One difference: what moved, its state at the base tag, its state in the tree.
+_Move = tuple[str, str, str]
+
+
+def _count(objects: frozenset[str] | None) -> str:
+    return "absent" if objects is None else f"{len(objects)} tables, columns and indexes"
+
+
+def _schema_moves(label: str, at_base: frozenset[str] | None, in_tree: frozenset[str] | None) -> list[_Move]:
+    if at_base is None or in_tree is None:
+        return [(f"{label}:", _count(at_base), _count(in_tree))] if at_base != in_tree else []
+    added = [(f"{label}: {item}", "absent", "present") for item in sorted(in_tree - at_base)]
+    removed = [(f"{label}: {item}", "present", "absent") for item in sorted(at_base - in_tree)]
+    return added + removed
+
+
+def _format_moves(at_base: StoredFormats, in_tree: StoredFormats) -> list[_Move]:
+    moves = [
+        (f"{label}:", str(at_base.versions[label]), str(in_tree.versions[label]))
+        for label in at_base.versions
+        if at_base.versions[label] != in_tree.versions[label]
+    ]
+    for label in at_base.schemas:
+        moves += _schema_moves(label, at_base.schemas[label], in_tree.schemas[label])
+    return moves
+
+
+def compare_stored_formats(root: Path, base_tag: str, where: str) -> list[str]:
+    """One line per stored format, or schema object, the checkout (named
+    ``where``) moved from ``base_tag``."""
+    at_base = read_stored_formats(tag_files(root, base_tag))
+    in_tree = read_stored_formats(tree_files(root))
+    return [
+        f"{what} {before} at {base_tag}, {after} on {where}"
+        for what, before, after in _format_moves(at_base, in_tree)
+    ]
 
 
 def check_support_line(root: Path, branch: str) -> tuple[str, list[str]]:
     """The base tag, and one line per stored format the branch moved."""
     base_tag = support_line_base_tag(branch)
-    at_base = read_stored_format_versions(_tag_reader(root, base_tag))
-    in_tree = read_stored_format_versions(_working_tree_reader(root))
-    moved = [
-        f"{label}: {at_base[label]} at {base_tag}, {in_tree[label]} on {branch}"
-        for label in at_base
-        if at_base[label] != in_tree[label]
-    ]
-    return base_tag, moved
+    return base_tag, compare_stored_formats(root, base_tag, branch)
+
+
+def release_base_tag(tag: str) -> str | None:
+    """The release a patch release keeps the stored formats of: ``vX.Y.0``
+    for a tag whose third release number is 1 or more (``v0.8.4.1`` and
+    ``v0.17.1rc1`` too); None for a line's first release."""
+    version = Version(tag.removeprefix("v"))
+    return f"v{version.major}.{version.minor}.0" if version.micro >= 1 else None
+
+
+def _fetch_tag(root: Path, tag: str) -> None:
+    """Fetch ``tag`` from origin unless the checkout holds it. The release
+    checkout is shallow, so one commit is enough; a depth-limited fetch into
+    a full clone would make it shallow, so there the fetch takes no depth."""
+    if _has_tag(root, tag):
+        return
+    shallow = _git(root, "rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+    depth = ["--depth=1"] if shallow else []
+    fetched = _git(root, "fetch", "--no-tags", *depth, "origin", f"+refs/tags/{tag}:refs/tags/{tag}")
+    if not _has_tag(root, tag):
+        reason = fetched.stderr.strip().splitlines()[-1:] or ["no answer"]
+        raise ReleaseTagError(f"Base tag {tag} is not in this checkout and could not be fetched: {reason[0]}")
+
+
+def check_release_formats(root: Path, tag: str) -> tuple[str | None, list[str]]:
+    """The base tag, and one line per stored format the release moved from
+    it; no base tag, and nothing compared, for a line's first release."""
+    base_tag = release_base_tag(tag)
+    if base_tag is None:
+        return None, []
+    _fetch_tag(root, base_tag)
+    return base_tag, compare_stored_formats(root, base_tag, tag)
+
+
+def _moved_error(where: str, base_tag: str, moved: list[str], rule: str) -> ReleaseTagError:
+    lines = [f"{where} changes a stored format of {base_tag}:", *(f"  {line}" for line in moved), rule]
+    return ReleaseTagError("\n".join(lines))
 
 
 def _write_step_output(kind: ReleaseKind, *, latest: bool | None) -> None:
@@ -266,6 +644,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BRANCH",
         help="check that BRANCH (release/X.Y.x) keeps the stored formats of vX.Y.0, and nothing else",
     )
+    parser.add_argument(
+        "--check-stored-formats",
+        action="store_true",
+        help="refuse a patch release (vX.Y.Z, Z >= 1) whose stored formats differ from vX.Y.0's",
+    )
     parser.add_argument("--repo-root", type=Path, default=_REPO_ROOT, help=argparse.SUPPRESS)
     return parser
 
@@ -273,17 +656,24 @@ def build_parser() -> argparse.ArgumentParser:
 def _main_support_line(root: Path, branch: str) -> int:
     try:
         base_tag, moved = check_support_line(root, branch)
+        if moved:
+            raise _moved_error(branch, base_tag, moved, "A support line takes no store migration.")
     except ReleaseTagError as exc:
         print(exc, file=sys.stderr)
         return 1
-    if moved:
-        print(f"{branch} changes a stored format of {base_tag}:", file=sys.stderr)
-        for line in moved:
-            print(f"  {line}", file=sys.stderr)
-        print("A support line takes no store migration.", file=sys.stderr)
-        return 1
     print(f"{branch} keeps every stored format of {base_tag}")
     return 0
+
+
+def _check_release_formats(root: Path, tag: str) -> None:
+    base_tag, moved = check_release_formats(root, tag)
+    if base_tag is None:
+        print(f"{tag} is the first release of its line: no stored formats to compare")
+        return
+    if moved:
+        rule = f"A patch release keeps the stored formats of {base_tag}: a store change ships in a minor release."
+        raise _moved_error(tag, base_tag, moved, rule)
+    print(f"{tag} keeps every stored format of {base_tag}")
 
 
 def _decide_latest(kind: ReleaseKind, repo: str | None) -> bool:
@@ -318,11 +708,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     try:
         kind = classify_release(args.tag, read_package_version(args.package_init))
+        label = "a pre-release" if kind.is_prerelease else "a final release"
+        print(f"Release tag {args.tag} matches package version {kind.version}, {label}")
+        if args.check_stored_formats:
+            _check_release_formats(args.repo_root, args.tag)
     except ReleaseTagError as exc:
         print(exc, file=sys.stderr)
         return 1
-    label = "a pre-release" if kind.is_prerelease else "a final release"
-    print(f"Release tag {args.tag} matches package version {kind.version}, {label}")
     latest = None if args.no_latest else _decide_latest(kind, args.repo)
     _write_step_output(kind, latest=latest)
     return 0
