@@ -12,7 +12,8 @@
 * ``publish-mcp.yml`` reads that flag back from the GitHub release and keeps
   pre-releases off the MCP Registry;
 * only a final release at or above every final release tag in the repository
-  is marked Latest, decided just before the GitHub release is created, and
+  is marked Latest, decided after the PyPI publish in a job that can only
+  read, just before the GitHub release is created, and
   only the latest release reaches the MCP Registry, so a fix released on an
   older support line leaves the newer line in place, even when both are
   tagged close together;
@@ -31,6 +32,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1428,15 +1430,80 @@ def _step(job: dict, *, step_id: str | None = None, uses: str | None = None) -> 
     raise AssertionError(f"no step with id={step_id!r} uses={uses!r}")
 
 
+# A wheel only: building `packaging` from its sdist would install a build
+# backend that no hash pins.
+_PINNED_PACKAGING_INSTALL = [
+    "python", "-m", "pip", "install",
+    "--only-binary", ":all:",
+    "--require-hashes",
+    "-r", ".github/requirements/release-tag.txt",
+]
+
+
 def _installs_packaging_then_runs_the_check(step: dict) -> str:
     run = step["run"]
+    lines = [line.strip() for line in run.splitlines() if line.strip()]
     # A fresh setup-python interpreter has no `packaging`; without the
-    # install the check dies on its import instead of judging the tag.
-    assert "python -m pip install packaging" in run
-    assert "python tools/check_release_tag.py" in run
-    assert run.index("pip install packaging") < run.index("python tools/check_release_tag.py")
+    # install the check dies on its import instead of judging the tag. The
+    # install comes only from the hash-pinned file, so the version that runs
+    # does not move with what PyPI serves on release day.
+    (install,) = [shlex.split(line) for line in lines if " pip " in f" {line} "]
+    assert install == _PINNED_PACKAGING_INSTALL
+    check_at = next(i for i, line in enumerate(lines) if line.startswith("python tools/check_release_tag.py"))
+    assert lines.index(shlex.join(install)) < check_at
     assert step["env"]["RELEASE_TAG"] == "${{ github.ref_name }}"
     return run
+
+
+_TOKEN_REFERENCES = ("GH_TOKEN", "GITHUB_TOKEN", "github.token", "secrets.")
+
+
+def _holds_a_token(block: dict | None) -> bool:
+    return any(ref in str((block or {}).get("env") or "") for ref in _TOKEN_REFERENCES)
+
+
+def _pip_installs(step: dict) -> list[str]:
+    return [
+        line.strip()
+        for line in str(step.get("run", "")).splitlines()
+        if " pip " in f" {line} " and " install " in f" {line} "
+    ]
+
+
+def test_no_release_step_installs_a_package_by_name_alone_with_a_token() -> None:
+    """Nothing PyPI may serve at any version is installed in a job before or
+    in its last step that holds a token: an installed package stays on the
+    job's interpreter, so it runs in every later step, the token's included.
+    A token set for the whole workflow or job counts for every step."""
+    workflow = yaml.safe_load(_RELEASE_WORKFLOW.read_text())
+    unpinned = []
+    for job_name, job in workflow["jobs"].items():
+        steps = job.get("steps") or []
+        whole_job = _holds_a_token(workflow) or _holds_a_token(job)
+        holders = [i for i, step in enumerate(steps) if whole_job or _holds_a_token(step)]
+        if not holders:
+            continue
+        unpinned += [
+            f"{job_name}: {step.get('name') or step.get('id')}: {line}"
+            for step in steps[: holders[-1] + 1]
+            for line in _pip_installs(step)
+            if "--require-hashes" not in line
+        ]
+    assert not unpinned, f"unpinned installs up to a step that holds a token: {unpinned}"
+
+
+def test_release_workflow_restores_no_pip_cache() -> None:
+    """pip trusts a wheel from its cache that records one of the expected
+    hashes without hashing it again, and setup-python's pip cache is shared
+    with CI runs on main, so a restored cache could stand in for a pinned
+    install."""
+    cached = [
+        job_name
+        for job_name, job in _jobs(_RELEASE_WORKFLOW).items()
+        for step in job.get("steps") or []
+        if str(step.get("uses", "")).startswith("actions/setup-python@") and (step.get("with") or {}).get("cache")
+    ]
+    assert not cached, f"jobs that restore a pip cache: {cached}"
 
 
 def test_release_build_job_gates_the_tag_and_leaves_latest_to_the_release_job() -> None:
@@ -1465,53 +1532,61 @@ def test_release_build_job_checks_formats_and_ancestry_with_a_token() -> None:
 
 
 def test_release_tag_check_runs_before_anything_is_built() -> None:
+    """The tag check is the build job's first command, so nothing installed
+    from PyPI at an unpinned version has run before it."""
     steps = _jobs(_RELEASE_WORKFLOW)["build"]["steps"]
-    check_at = next(i for i, s in enumerate(steps) if s.get("id") == "release-tag")
-    build_at = next(i for i, s in enumerate(steps) if s.get("run") == "python -m build")
-    assert check_at < build_at
+    commands = [s for s in steps if "run" in s]
+    assert commands[0].get("id") == "release-tag"
+    assert any(s["run"] == "python -m build" for s in commands[1:])
 
 
-def test_github_release_job_decides_latest_just_before_it_creates_the_release() -> None:
+def test_release_marks_are_decided_after_pypi_in_a_read_only_job() -> None:
     """Two tags pushed close together (a new line and an older-line fix) both
-    pass the build long before either release exists. Deciding Latest right
-    before the release is created, against the tags, lets the later decision
-    see the newer line."""
-    job = _jobs(_RELEASE_WORKFLOW)["github-release"]
-    steps = job["steps"]
-    decide = _step(job, step_id="release-tag")
+    pass the build long before either release exists. Deciding Latest after
+    the PyPI publish, right before the release is created and against the
+    tags, lets the later decision see the newer line. The decision installs
+    and runs Python code, so the job that makes it can only read."""
+    jobs = _jobs(_RELEASE_WORKFLOW)
+    marks = jobs["release-marks"]
+    assert marks["permissions"] == {"contents": "read"}
+    assert "publish" in _needs(marks)
+    decide = _step(marks, step_id="release-tag")
     run = _installs_packaging_then_runs_the_check(decide)
     assert "--no-latest" not in run
     # The tag lookup reads this repository through gh, which needs a token;
     # GITHUB_REPOSITORY is set on every runner.
     assert decide["env"]["GH_TOKEN"] == "${{ github.token }}"
-    decide_at = steps.index(decide)
-    release_at = steps.index(_step(job, uses="softprops/action-gh-release@"))
-    assert decide_at < release_at
-    # Nothing but the release itself runs between the decision and the release.
-    assert release_at == decide_at + 1
-
-
-def test_github_release_job_checks_out_before_it_downloads_and_keeps_no_token() -> None:
-    """checkout empties a workspace that is not a repository, so it must run
-    before the downloads; the job holds contents: write, so the checkout must
-    not leave that token in .git/config."""
-    job = _jobs(_RELEASE_WORKFLOW)["github-release"]
-    steps = job["steps"]
-    checkout = _step(job, uses="actions/checkout@")
+    assert marks["outputs"] == {
+        "prerelease": "${{ steps.release-tag.outputs.prerelease }}",
+        "latest": "${{ steps.release-tag.outputs.latest }}",
+    }
+    steps = marks["steps"]
+    checkout = _step(marks, uses="actions/checkout@")
     assert checkout["with"]["persist-credentials"] is False
-    downloads = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+    assert steps.index(checkout) < steps.index(_step(marks, uses="actions/setup-python@")) < steps.index(decide)
+
+
+def test_github_release_job_runs_only_pinned_actions() -> None:
+    """The job holds contents: write, so no step in it runs a command or
+    installs anything: only actions pinned by commit see that token."""
+    job = _jobs(_RELEASE_WORKFLOW)["github-release"]
+    assert job["permissions"] == {"contents": "write"}
+    steps = job["steps"]
+    assert [step for step in steps if "run" in step] == []
+    assert all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"]) for step in steps)
+    downloads = [i for i, s in enumerate(steps) if s["uses"].startswith("actions/download-artifact@")]
     assert downloads
-    assert steps.index(checkout) < min(downloads)
-    assert steps.index(_step(job, uses="actions/setup-python@")) < steps.index(_step(job, step_id="release-tag"))
+    assert steps.index(_step(job, uses="softprops/action-gh-release@")) == len(steps) - 1 > max(downloads)
 
 
-def test_github_release_is_marked_prerelease_and_latest_from_its_own_decision() -> None:
+def test_github_release_is_marked_prerelease_and_latest_from_the_release_marks_job() -> None:
     """Without make_latest GitHub marks every final release Latest, so a fix
     released on an older support line would displace the newer line."""
     job = _jobs(_RELEASE_WORKFLOW)["github-release"]
+    assert "release-marks" in _needs(job)
     release_step = _step(job, uses="softprops/action-gh-release@")
-    assert release_step["with"]["prerelease"] == "${{ steps.release-tag.outputs.prerelease }}"
-    assert release_step["with"]["make_latest"] == "${{ steps.release-tag.outputs.latest }}"
+    assert release_step["with"]["prerelease"] == "${{ needs.release-marks.outputs.prerelease }}"
+    assert release_step["with"]["make_latest"] == "${{ needs.release-marks.outputs.latest }}"
 
 
 def test_nothing_publishes_before_the_tag_check_passes() -> None:
@@ -1522,7 +1597,7 @@ def test_nothing_publishes_before_the_tag_check_passes() -> None:
     """
     jobs = _jobs(_RELEASE_WORKFLOW)
     assert "build" in _needs(jobs["publish"])
-    assert {"build", "publish"} <= _needs(jobs["github-release"])
+    assert {"build", "publish", "release-marks"} <= _needs(jobs["github-release"])
 
 
 
