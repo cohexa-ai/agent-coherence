@@ -221,6 +221,30 @@ Alpha — APIs may change before `v1.0`.
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
+- **An evidence export format and an offline verifier,
+  `agent-coherence-verify-evidence`, so anyone who holds a signed log of
+  records can check it with public code.** `docs/usage/evidence-format.md`
+  specifies version 1: each leaf is the RFC 8785 canonical JSON of a header
+  and a payload digest, the leaves form an RFC 9162 Merkle tree, Ed25519
+  checkpoints sign its root under a key history with validity ranges and a
+  consistency proof across each rotation, signed tombstones withhold a leaf
+  while keeping its hash, gap entries name a span the writer missed, and a
+  subset export carries inclusion proofs. Every file is JSON restricted to
+  ASCII object keys, strings and integers up to 2^53 - 1, so the canonical
+  form is exact. The verifier reads the export, the key fingerprints the
+  auditor received apart from it (`--keys`) and the checkpoints the auditor
+  fetched from a compliance-locked anchor (`--anchors`), opens no network
+  connection, and answers pass, fail or cannot tell for each check and for
+  the whole: anchoring claims inside the export count for nothing, leaves
+  after the last supplied anchored checkpoint are "cannot tell", and an
+  export that differs from an anchored checkpoint or ends before one fails.
+  Exit codes: `0` pass, `1` fail, `2` usage, `3` cannot tell, `4` unreadable
+  input, `5` signature library missing. The same checks are offered in
+  Python as `ccs.replay.evidence.verify_evidence`. Signature checks need the
+  new `evidence` extra (`cryptography>=42`), which `dev` and `all` include.
+  Test vectors in `tests/fixtures/evidence/` are written by a committed
+  script that implements the format independently and signs with test-only
+  keys. This package does not write exports.
 
 ### Changed
 

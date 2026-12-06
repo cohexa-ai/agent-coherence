@@ -1,0 +1,8 @@
+{
+  "fingerprints": {
+    "k1": "4292b281c0bed22080d8093838444ff357721eaaf7a6f4f1cf12f524e8c5b0c5",
+    "k2": "53ce2cb4595e9a5b3fe81cef4061c250c2e70002f72d8bfa4d71f7db48bd8128"
+  },
+  "format": "agent-coherence-evidence-keys",
+  "format_version": 1
+}

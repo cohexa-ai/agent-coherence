@@ -1,0 +1,139 @@
+{
+  "checkpoints": [
+    {
+      "format_version": 1,
+      "key_id": "k1",
+      "log_id": "test-log-1",
+      "root_hash": "a9997536022cfbafdb5baf7049f22f64ea12b7c0e6fed9b678eea8b621ebf722",
+      "signature": "FDj8H6r11zVoWfCOnPjRsuCj9/B7fgVX82hBwWAw/R/pamqgfe5EkZHtwpim0RgMlkOgiTUKx+Mz3shf5NL5DA==",
+      "time_ms": 1767225840000,
+      "tree_size": 4
+    },
+    {
+      "format_version": 1,
+      "key_id": "k1",
+      "log_id": "test-log-1",
+      "root_hash": "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f",
+      "signature": "TavTS4Hzd3Me4EJMHBT+/iMqFvBk7a7qSECpLQrnBz5SkNQzZEs52Ux6vkDkhO6mmfuAtD5nsb/eEx28vLatDQ==",
+      "time_ms": 1767226080000,
+      "tree_size": 8
+    },
+    {
+      "format_version": 1,
+      "key_id": "k2",
+      "log_id": "test-log-1",
+      "root_hash": "e7bf8fcb0656bffb378d03eba78c76a4a4f60a6daf61b295da970214324a7779",
+      "signature": "UqcHrbmFR4RKLfUs3StFQavVnDlFcaVohClvvjCuNnpIovWUBRbO2bJX8CTBz3/17a9FwSJXgeDyia6ZVDJ3AQ==",
+      "time_ms": 1767226200000,
+      "tree_size": 10
+    },
+    {
+      "format_version": 1,
+      "key_id": "k2",
+      "log_id": "test-log-1",
+      "root_hash": "8d5adc7157bfdb4575dfd767c8eca53370c0651419562b1e88a9c609d2fbc95f",
+      "signature": "U482mXpW7Dvm+Hujj6UXnQCh8w9xL+aWYCBbGmeaS1wu15x9AL4OVLuLqoWPeoAtwEwlDkbtdl+zJlH+/5b8Cg==",
+      "time_ms": 1767226320000,
+      "tree_size": 12
+    }
+  ],
+  "consistency_proofs": [
+    {
+      "from_size": 4,
+      "path": [
+        "4952c263326c88d0186798398765a0e267aa6e0d045e7175d9b4376574d89329"
+      ],
+      "to_size": 8
+    },
+    {
+      "from_size": 8,
+      "path": [
+        "3777579a8ea444b89730323da36020e97faaff3b0177eb56a1fb7b89c2a370b7"
+      ],
+      "to_size": 10
+    },
+    {
+      "from_size": 10,
+      "path": [
+        "3777579a8ea444b89730323da36020e97faaff3b0177eb56a1fb7b89c2a370b7",
+        "0ca7457be4ddeff50712bb5e93f4b4593813670bd511c5fc12c572a73aaccd8e",
+        "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f"
+      ],
+      "to_size": 12
+    }
+  ],
+  "entries": [
+    {
+      "inclusion_proof": [
+        "5d7cc7235c44bd20506b20cd514464fc4ad09f26df2a8182dd48a3270376ae42",
+        "c7a6e22b3ca63ef33676a53c6f02350cc0855fd020defe471e67193c97c0eb6c",
+        "4952c263326c88d0186798398765a0e267aa6e0d045e7175d9b4376574d89329",
+        "56e0c440182e1f8bf1f535d60ae83d00f825b3791c4c342ce3ca0fb73c2e9fe0"
+      ],
+      "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+      "seq": 3
+    },
+    {
+      "inclusion_proof": [
+        "4174db303197774b84a678dd2323aeedf15448460f15186b317e5e46891e0362",
+        "d32104923c011f06f32a77d5d22c5211cb0760a713500f5a1ff2df1bcd75fcca",
+        "a9997536022cfbafdb5baf7049f22f64ea12b7c0e6fed9b678eea8b621ebf722",
+        "56e0c440182e1f8bf1f535d60ae83d00f825b3791c4c342ce3ca0fb73c2e9fe0"
+      ],
+      "leaf": {
+        "format_version": 1,
+        "header": {
+          "effect_key": "job-0005",
+          "event": "effect_settled",
+          "time_ms": 1767225900000
+        },
+        "kind": "record",
+        "payload_sha256": "4b4dead4ae3ffc43788b5c204afda0f4d96a21dbb86cdba9b6d98d0790c25ece",
+        "seq": 5
+      },
+      "payload": "eyJkZWNpc2lvbiI6InByb2NlZWQiLCJpbnB1dHMiOlt7InBhdGgiOiJwbGFucy9qb2ItMDAwNS5tZCIsInZlcnNpb24iOjZ9XSwib3V0Y29tZSI6ImNvbmZpcm1lZCJ9",
+      "seq": 5
+    },
+    {
+      "inclusion_proof": [
+        "71451657210aa8627ea3fdb528f9fe85bf6410e21166b00a0f3932f4799279b1",
+        "0ca7457be4ddeff50712bb5e93f4b4593813670bd511c5fc12c572a73aaccd8e",
+        "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f"
+      ],
+      "leaf": {
+        "format_version": 1,
+        "header": {
+          "actor": "records-officer@example.test",
+          "key_id": "k2",
+          "reason": "erasure request",
+          "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+          "redacts_seq": 3,
+          "time_ms": 1767226140000
+        },
+        "kind": "tombstone",
+        "seq": 9,
+        "signature": "pGryFg7Po7lqjEKQnVZtAP7bsferNJkPNyMg3GRdNaVHfW+QAZafdDf/uDoV912PCgxvVjbo/5ql3cfMhopzCQ=="
+      },
+      "seq": 9
+    }
+  ],
+  "format": "agent-coherence-evidence-export",
+  "format_version": 1,
+  "keys": [
+    {
+      "key_id": "k1",
+      "public_key": "kBKG4/X0uagLRGYLguGYU/BAwOf2yAL9d7NiN4EQk2k=",
+      "valid_from_size": 1,
+      "valid_to_size": 8
+    },
+    {
+      "key_id": "k2",
+      "public_key": "zDwxDf4X76+80WyqlVjNs8OYC/BlfM2Bof+V1YkzCq4=",
+      "valid_from_size": 8,
+      "valid_to_size": null
+    }
+  ],
+  "kind": "subset",
+  "log_id": "test-log-1",
+  "tree_size": 12
+}
