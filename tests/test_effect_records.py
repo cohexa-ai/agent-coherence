@@ -1007,10 +1007,10 @@ def keeps_a_file(registry: Any) -> bool:
     check of the durable flag."""
     if isinstance(registry, ArtifactRegistry):
         return False
-    (file_name,) = registry._conn.execute(  # noqa: SLF001 -- the store under test
-        "SELECT file FROM pragma_database_list WHERE name = 'main'"
+    (file_backed,) = registry._conn.execute(  # noqa: SLF001 -- the store under test
+        "SELECT file <> '' FROM pragma_database_list WHERE name = 'main'"
     ).fetchone()
-    return file_name != ""
+    return bool(file_backed)
 
 
 def test_the_admission_says_whether_the_record_survives_a_restart(registry) -> None:

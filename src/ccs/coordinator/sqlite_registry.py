@@ -1623,10 +1623,12 @@ class SqliteArtifactRegistry:
         # Read from the connection, not the path: besides ':memory:', a SQLite
         # built to read URI filenames opens 'file::memory:' or '?mode=memory'
         # in memory although the connect passes no uri=True, and names no file.
-        (main_file,) = self._conn.execute(
-            "SELECT file FROM pragma_database_list WHERE name = 'main'"
+        # The name is compared inside SQLite and never fetched: a path holding a
+        # byte that is not UTF-8 (POSIX allows one) fails to decode in Python.
+        (file_backed,) = self._conn.execute(
+            "SELECT file <> '' FROM pragma_database_list WHERE name = 'main'"
         ).fetchone()
-        self._file_backed = main_file != ""
+        self._file_backed = bool(file_backed)
         # WAL for concurrent readers + bounded busy_timeout for write contention.
         # synchronous=NORMAL is durable enough for non-financial use; an
         # effect-record write raises it to FULL for its own transaction
