@@ -469,7 +469,7 @@ _CAS_TERMINALS: dict[str, _Terminal] = {
     # refused rather than landing over that commit (version_mismatch once the
     # commit reads back). A refuse-mode pre-edit's refusal has its own row, by
     # exception type: once the path comes free, a bare resend of its bytes
-    # lands over whatever the holder committed.
+    # can land over what the holder committed.
     "other_holder": _Terminal("other_holder", "wait_and_retry", True),
     STALE_READ_GENERATION_REASON: _Terminal(
         STALE_READ_GENERATION_REASON, "reacquire_and_reread", False
