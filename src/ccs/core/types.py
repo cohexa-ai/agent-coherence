@@ -940,8 +940,10 @@ class EffectBeginAdmitted:
     ``durable`` says whether the record survives a process restart: ``True`` on
     the SQLite registry over a file-backed store, ``False`` on the in-memory
     registry and on a SQLite store kept in memory (``:memory:``), each of which
-    admits the same key again after a restart. A caller guarding an effect that
-    must not happen twice can refuse a non-durable admission.
+    admits the same key again after a restart. On the internal Postgres
+    binding it says whether the admitting commit was flushed to disk on the
+    server: the server's ``fsync`` at that commit. A caller guarding an effect
+    that must not happen twice can refuse a non-durable admission.
     """
 
     record: EffectRecord

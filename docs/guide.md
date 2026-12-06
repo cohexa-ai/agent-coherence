@@ -3520,7 +3520,7 @@ python -m examples.coherent_object.main --baseline # see the silent stale act th
 
 The demos run offline against a local coordinator with an in-memory substrate stand-in so the coordinator-mediated value (invalidation-before-act) is visible with zero setup. For production, point the same binding at a real Postgres / S3 and provision the least-privilege role/policy above. The tier-honesty conformance suite exercises both bindings against **real** substrates behind the `real_substrate` pytest marker (credentialed; `CCS_TEST_PG_DSN`, `CCS_REAL_S3_BUCKET`) — Moto/LocalStack are excluded because they serialize and would false-green a concurrency test.
 
-CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py` and `tests/coordinator/test_postgres_registry.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, and the checks of an internal provisioning script and of an internal registry binding that calls it, neither used by any shipped coordinator yet) and only two skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the real S3 arm (no `CCS_REAL_S3_BUCKET`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
+CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py` and `tests/coordinator/test_registry_parity.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, and the checks of an internal provisioning script and of an internal registry binding that calls it, neither used by any shipped coordinator yet) and only two skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the real S3 arm (no `CCS_REAL_S3_BUCKET`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
 
 ## Workspace versioning & restore (`WorkspaceVersioner`)
 
@@ -4887,6 +4887,29 @@ past its process: after a restart every key is unrecorded, and a begin of a
 key whose effect may already have fired is admitted again. A caller guarding
 an effect that must not happen twice, one its provider would not deduplicate,
 refuses a non-durable admission and does not fire.
+
+### On the internal Postgres binding
+
+The library's internal Postgres binding (`ccs.coordinator.postgres`) keeps
+effect records too, with the same refusals, but nothing selects it yet: no
+coordinator in this release runs on it. On that binding:
+
+- **Records are per tenant.** A key begun in one tenant is unrecorded in
+  another, and each tenant has its own namespace of keys.
+- **Every begin and settle commits with `synchronous_commit` on**, whatever
+  the session or the server sets. `durable` says whether the commit that
+  admitted the record was flushed to disk on that server, which is the
+  server's `fsync` setting at that commit. It covers a crash and restart of
+  that server, not a standby promoted before the commit reached it. A bind
+  logs a warning when the server runs with `fsync` off.
+- **The store keeps no reconciler.** Each coordinator passes its own on every
+  settle, so on a tenant that two coordinators bind to, a settle is decided
+  by the reconciler of whichever coordinator takes it: one that names none
+  lets each key's owner settle its key in that tenant.
+- **A store provisioned at schema version 1 is refused at bind** until the
+  script `render_upgrade_sql` in `ccs.coordinator.postgres.provisioning`
+  renders has moved it to version 2. The upgrade keeps every row and runs in
+  one transaction.
 
 ### Keys
 

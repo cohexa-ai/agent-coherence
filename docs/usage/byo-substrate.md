@@ -240,7 +240,8 @@ starts a Postgres 17 server pinned by image digest, sets only
 pytest -m real_substrate -n 0 \
   tests/adapters/test_coherent_row.py tests/conformance/test_tier_honesty.py \
   tests/coordinator/test_postgres_provisioning.py \
-  tests/coordinator/test_postgres_registry.py
+  tests/coordinator/test_postgres_registry.py \
+  tests/coordinator/test_registry_parity.py
 ```
 
 Every real-substrate test skips itself when its variable is unset, so a green
@@ -257,7 +258,8 @@ reads the run's JUnit report and fails the job unless:
   keeps its own version column rather than `xmin` but does not reproduce `xmin`
   wraparound), the native compare-and-set conformance run against Postgres, and
   the checks of an internal provisioning script and of an internal registry
-  binding that calls it, neither used by any shipped coordinator yet;
+  binding that calls it, including the shared registry contract run against
+  that binding, neither used by any shipped coordinator yet;
 - **two tests skipped, each for its own reason:** the limited-role trigger test,
   which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and also
   lacks the table fixture it would need to pass with one:
