@@ -162,8 +162,8 @@ or stop working:
 - a 0.15.0 `CoherentVolume`, MCP server, `CoherentRow` or `CoherentObject`
   compares paths exactly as it spelled them, while this coordinator records a
   file under the disk's spelling, so the older client can miss a file it wrote
-  or a record `/status` lists; an older `CoherentRow` or `CoherentObject` sends
-  no `name_kind`, so on a disk that folds names two keys that differ only by
+  or a record `/status` lists; the substrate session an older `CoherentRow` or
+  `CoherentObject` runs under sends no `name_kind`, so on a disk that folds names two keys that differ only by
   case or Unicode form share one record, which gives spurious conflicts, never
   a lost write (see [One file, many spellings](#one-file-many-spellings));
 - a 0.15.0 client keeps sending the workspace secret to a coordinator that has
@@ -710,9 +710,10 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](../README.md#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
 - **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)).
-- **Races need compare-and-swap.** A plain `write()` does not settle a race between two writers, and `write_cas` does ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)). Do not mix the two on one file. A known defect is narrowed, not closed: a plain `write()` made after a peer's compare-and-swap commits, and before the peer's bytes reach disk, can be lost while both calls report success ([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)). This package's coordinator now refuses such a `write()` or `swg_write` with `commit_landing` for at most 60 seconds, on strict paths only. A write that does not ask for that check (a Claude Code hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) is not refused, and landing inside the window it lifts the refusal for later writers. A coordinator restart, a second compare-and-swap win before the first lands, a disk write slower than 60 seconds, a `remote_endpoint` volume and the Node coordinator also leave the loss open ([details](#mixing-plain-and-compare-and-swap-writers)).
+- **Races need compare-and-swap.** A plain `write()` does not settle a race between two writers, and `write_cas` does ([scope](../README.md#coherent-workspace-the-data-plane-for-shared-files)). Do not mix the two on one file. A known defect is narrowed, not closed: a plain `write()` made after a peer's compare-and-swap commits, and before the peer's bytes reach disk, can be lost while both calls report success ([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)). This package's coordinator now refuses such a `write()` or `swg_write` with `commit_landing` for at most 60 seconds, on strict paths only. A write that does not ask for that check (a Claude Code hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) is not refused, and landing inside the window it lifts the refusal for later writers. A coordinator restart, a second compare-and-swap win before the first lands, a win through the HTTP `/session/commit` route, a disk write slower than 60 seconds, a `remote_endpoint` volume and the Node coordinator also leave the loss open ([details](#mixing-plain-and-compare-and-swap-writers)).
 - **Read side only for the framework stores.** `CCSStore` and the CrewAI, AutoGen and OpenAI Agents SDK adapters keep readers current inside one process. They do not refuse a write built from an old read. For that, write through `CoherentVolume` or `write_cas` ([RAG and shared memory](../README.md#rag--shared-agent-memory)).
 - **No rollback.** `gate()` can hold an action before it fires. It checks just before the action, not while it runs, so it narrows that window and does not close it ([scope](#gatevolume-path--decide-effect)). It cannot undo an action, and [workspace restore](#workspace-versioning--restore-workspaceversioner) can put back a file or an object, not an action that already ran.
+- **Restores are not ordered across versioners.** Nothing orders two restores of different checkpoints that share a member when two `WorkspaceVersioner` objects run them at the same time. Both can report the member `restored` while only the last write is live ([details](#restore-one-conditional-leg-per-member-and-it-always-concludes)).
 - **An approval's inputs are checked at one instant, not held.** `gate()`, `swg_gate` and `POST /hooks/effect-fence` check one input per call, and a [snapshot session](#multi-artifact-snapshot-sessions) pins its inputs when it begins. The [basis check](#basis-check) takes the versions a review or approval read earlier, up to 64 inputs, and checks them all at one instant without rewriting them, and its commit form writes one file only while they all hold. A `proceed` is true at that instant only: an input can move right after it, and an act other than that one commit is not atomic with the check. It compares versions and registrations, not content or grants, and only the Python coordinator serves it ([limits](#what-the-basis-check-does-not-do)).
 - **Recovery is the agent's.** Over MCP a refusal carries a `recover` verb and often a `next_step`, and in Python it is a typed exception ([MCP server](#stale-write-guard-fs-mcp-server)). The agent then re-reads, rebuilds its change and retries, and nothing here merges content or rebuilds a change for it. `CoherentVolume.write_cas` does retry inside the call, but each retry only runs your `make_content` again on the current bytes, so the rebuild is still your code ([details](#concurrent-writers-write_cas)).
 - **No verdict on the work.** It checks that what an agent read is still current. It does not judge whether the result is right or the task is done.
@@ -721,7 +722,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
-- **What the model checking covers.** Nine TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The foreign-edit guards, the gate's check that the grant still stands and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
+- **What the model checking covers.** Nine TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The foreign-edit guards, the gate's check that the grant still stands, the basis check and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
 - **The token savings are estimates.** The 69%, 47% and 29% figures come from LangGraph graphs run with a fake chat model, with no live model call. Token counts are estimated from content length, and the baseline is computed as every store operation re-sending the whole artifact ([benchmarks](#real-workload-benchmarks)). They were measured on the `CCSStore` path only, not on `CoherentVolume`, the MCP server or the Claude Code hooks. The saving is on re-sent shared artifacts, not on a whole inference bill.
 - **Alpha.** APIs may change before 1.0 ([status](../README.md#status)). Open defects are in the [issue tracker](https://github.com/Cohexa-ai/agent-coherence/issues).
 
@@ -736,7 +737,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
-| One agent commits a file with compare-and-swap, and another agent writes the same file with a plain write in the moment before the first agent's bytes reach disk. | On this package's coordinator, `CoherentVolume.write()` raises `CommitLanding` and `swg_write` answers `commit_landing`. Nothing is written. The agent waits about a second, re-reads, and commits with compare-and-swap at the version that read returns. The Claude Code hooks admit the edit, and the commit's bytes then overwrite it. | The file is a managed path that this package's coordinator holds in strict mode, and the plain writer is a `CoherentVolume` or MCP server from a release newer than 0.16.1 that has attached locally, not through `remote_endpoint`. The commit's bytes land within 60 seconds, no second compare-and-swap of the file wins before they do, the coordinator does not restart in between, and no write that skips the check (a hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) lands first. The committing agent's own plain write is never refused ([details](#mixing-plain-and-compare-and-swap-writers)). |
+| One agent commits a file with compare-and-swap, and another agent writes the same file with a plain write in the moment before the first agent's bytes reach disk. | On this package's coordinator, `CoherentVolume.write()` raises `CommitLanding` and `swg_write` answers `commit_landing`. Nothing is written. The agent waits about a second, re-reads, and commits with compare-and-swap at the version that read returns. The Claude Code hooks admit the edit, and the commit's bytes then overwrite it. | The file is a managed path that this package's coordinator holds in strict mode, and the plain writer is a `CoherentVolume` or MCP server from a release newer than 0.16.1 that has attached locally, not through `remote_endpoint`. The commit's bytes land within 60 seconds, no second compare-and-swap of the file wins before they do, the commit does not go through the HTTP `/session/commit` route, the coordinator does not restart in between, and no write that skips the check (a hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) lands first. The committing agent's own plain write is never refused ([details](#mixing-plain-and-compare-and-swap-writers)). |
 | A review or an approval reads several files, records what it read, and is acted on later, perhaps from another process, after a peer edited some of them. | `check_basis` and `POST /basis/check` hold and name every input that moved, with the version it was read at, its version now and why. `commit_if_basis` and `POST /basis/commit` hold and write nothing. With nothing moved, the commit writes only its target, so other readers' recorded versions stay current. | The inputs were read through the coordinator and recorded with their versions and registrations (`read_for_basis`, or a pre-read with `want_registration`), the writers commit through the coordinator, and the Python coordinator serves the check. A `proceed` is true at its instant only, so when the act is a file write, use the commit form. Versions only: a byte-identical re-save holds, and a sweep's reclaim of a grant does not ([details](#basis-check)). |
 
 ### When you do not need this
@@ -3267,8 +3268,9 @@ that covers a strict path under another spelling.
 **Names that are not files.** A hook request that sends `"name_kind": "key"`
 names an object or row key: it is kept and matched exactly, never tidied,
 folded or merged, and a record it creates stays a key across restarts.
-`CoherentRow` and `CoherentObject` send it with every key, so `ws-42` and
-`WS-42` stay two artifacts on any disk. A `CoherentVolume` built with
+The `SubstrateCoordinatorSession` that a `CoordinatedSubstrate` over a
+`CoherentRow` or `CoherentObject` runs under sends it with every key, so `ws-42`
+and `WS-42` stay two artifacts on any disk. A `CoherentVolume` built with
 `remote_endpoint` sends it with each path it sends to a hook route, because the
 remote coordinator's disk is not the volume's. A checkpoint member is a file
 only when its `arbitration_tier` is `no-arbiter` and its `restore_tier` is not
@@ -3462,22 +3464,28 @@ pip install "agent-coherence[coherent-object]"  # S3 — boto3
 
 ### What you get over the substrate's own CAS
 
-A substrate's native conditional write (`UPDATE … WHERE version = ?`, S3 `If-Match`) already rejects a single lost update — *at write time*. The binding adds the **cross-agent** layer over it:
+A substrate's native conditional write (`UPDATE … WHERE version = ?`, S3 `If-Match`) already rejects a single lost update — *at write time*, and so does a bare binding's `cas_write`. Wrapped in `CoordinatedSubstrate`, the binding adds the **cross-agent** layer over it:
 
-- **Invalidation-before-act.** A peer's commit marks your cached read stale, so your next binding-mediated read/act is denied *before* you act on the moved state — the bare CAS never surfaces that.
+- **Invalidation-before-act.** A peer's commit marks your cached read stale, so your next `commit()` is denied *before* it writes over the moved state, and so is a `read()` called with `on_stale="raise"` — the bare CAS never surfaces that.
 - **Cross-substrate uniformity.** The same typed conflict (`StaleView` / `CasVersionConflict`) and the same `deny → reacquire()` recovery over a row, an object, a file (`CoherentVolume`), or a store key (`CCSStore`) — one coherence surface, not per-substrate error handling.
 
 ```python
 from ccs.adapters.coherent_row import CoherentRow
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-row = CoherentRow(dsn="postgresql://…", table="workspaces")
+session = SubstrateCoordinatorSession("/srv/agent-workspace", managed=("ws-*",))
+row = CoordinatedSubstrate(CoherentRow(dsn="postgresql://…", table="workspaces"), session)
 data, token = row.read("ws-42")               # (bytes, token) from ONE read
-# ... a peer commits a new version through the binding ...
+# ... a peer commits a new version through its own CoordinatedSubstrate ...
 row.commit("ws-42", expected_token=token, new_bytes=revised)
 #   -> StaleView: your cached view moved. reacquire() for fresh bytes, re-decide, retry.
 ```
 
-`CoherentObject` (S3) has the identical surface; its token is the object ETag, captured from the `put_object` response (never computed).
+Each agent builds its own `SubstrateCoordinatorSession` over the same workspace root. When no coordinator is running there, the session writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches to a running coordinator writes no globs, so its `managed` adds nothing. A key that matches none of the coordinator's globs gets no deny before the write: a stale commit of it is refused only at write time, by the substrate's compare-and-set, as `CasVersionConflict`.
+
+`CoherentRow` needs a `bytea` value column and an integer version column. A value column that hands back anything other than bytes (`text`, `jsonb`, an integer) makes `read()` raise `CoherenceError` naming the table, column and type, never the value, and makes reconciliation of an unconfirmed write hold.
+
+`CoherentObject` (S3) wraps the same way and shares `read`, `cas_write` and `reconcile_after_unknown` with `CoherentRow`; its token is the object ETag, captured from the `put_object` response (never computed).
 
 Below `commit()`, each binding's own compare-and-set, `cas_write`, returns a typed result: `CasWritten` (a win, with the new token), `CasConflict` (no write landed) or `CasUnknown` (unconfirmed; reconcile before anything else). It is the substrate leg that `commit()` runs under the coordinator, so calling it directly bypasses the coordinator: a winning bare `cas_write` on an artifact that agents share through a session is a foreign write, which wedges that artifact for every agent (see [Honest scope](#honest-scope)). Agents keep using `commit()`, whose conflict is `CasVersionConflict` and carries no substrate token.
 
@@ -3500,7 +3508,7 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 ### Least-privilege (provision the substrate down to what the binding needs)
 
 - **Postgres** — a dedicated, login-limited **non-owner** role granted only `SELECT, UPDATE` on the one table (no `ALTER` / `TRIGGER` / `DELETE` / re-grant, `NOSUPERUSER NOCREATEDB NOCREATEROLE`), plus an **owner-managed** `BEFORE INSERT/UPDATE` trigger that mints `version := OLD.version + 1` from the *stored* prior — so a client that supplies its own `NEW.version` cannot forge it. `CoherentRow.provisioning_sql(...)` emits (never executes) both.
-- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). `CoherentObject.conditional_write_bucket_policy(...)` / `least_privilege_iam_policy(...)` emit the verified shape.
+- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). The functions `conditional_write_bucket_policy(...)` and `least_privilege_iam_policy(...)` in `ccs.adapters.coherent_object` emit the verified shape.
 
 ### Honest scope
 
@@ -3508,7 +3516,7 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 - **`native-CAS`, with the timeout asterisk.** The substrate CAS prevents the concurrent single-host lost update on the token axis; an unconfirmed substrate write is reconverged inside `commit()` by a token-identity re-read, but a coordinator timeout *after* a durable substrate write is not, and registry↔substrate agreement is a *detectable signal*, not a held guarantee (see the coordinator-behind bullet below).
 - **Single-host, subtractive.** When the substrate is itself distributed (S3, managed Postgres), the no-lost-update guarantee is the *substrate's* and is identical with or without this layer; the adapter's contribution (invalidation, uniformity) is single-host. Never run the S3 CAS loop through a Multi-Region Access Point / cross-Region replica, and never place agents on two hosts against one distributed substrate.
 - **Coordinator-behind-substrate wedges the artifact.** If a writer's substrate write lands but the coordinator never records its version bump (the process dies between the two legs, or the bump is lost or refused), or a foreign write moves the substrate, every agent's next binding-mediated read of that artifact raises `ViewWedged`, and so does every read or commit after `reacquire()`, across coordinator restarts. It fails closed — no commit through the binding lands on stale bytes — but no binding call clears it yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)).
-- **Keys are matched exactly, from releases newer than 0.15.0.** A session sends each key with `"name_kind": "key"`, so a coordinator newer than 0.15.0 (or the Claude Code plugin's Node coordinator after plugin 0.6.0) keeps it exactly as sent: `ws-42` and `WS-42` stay two artifacts even where the workspace disk folds case. A session from 0.15.0 or earlier sends no such field, so such a coordinator keys its keys as file names: two keys that differ only by `./` or a repeated `/`, or, on a disk that folds names, by case or Unicode form, share one record there, which gives spurious conflicts, never a lost write. A record an older coordinator created carries no kind, so a key spelled like an existing workspace file is treated as that file (see [One file, many spellings](#one-file-many-spellings)).
+- **Keys are matched exactly, from releases newer than 0.15.0.** A `SubstrateCoordinatorSession`, the coordinator client inside `CoordinatedSubstrate`, sends each key with `"name_kind": "key"`, so a coordinator newer than 0.15.0 (or the Claude Code plugin's Node coordinator after plugin 0.6.0) keeps it exactly as sent: `ws-42` and `WS-42` stay two artifacts even where the workspace disk folds case. A session from 0.15.0 or earlier sends no such field, so such a coordinator keys its keys as file names: two keys that differ only by `./` or a repeated `/`, or, on a disk that folds names, by case or Unicode form, share one record there, which gives spurious conflicts, never a lost write. A record an older coordinator created carries no kind, so a key spelled like an existing workspace file is treated as that file (see [One file, many spellings](#one-file-many-spellings)).
 - **More backends are demand-gated, not shipped.** A Letta vendor-memory sidecar is a post-v1 candidate: Letta exposes no atomic conditional-write token, so a binding could only *detect* a sequential stale write via a client-held content shadow, not prevent a concurrent one — it would be a `detect-only` tier and lands only when a concrete need pulls it in.
 
 ### Try it, then harden
@@ -3574,6 +3582,8 @@ for member in report.members:
 Nothing was added to the substrate wire for this: the values ride the read each leg was already making, and on an S3 leg the ETag stays the comparand while the `versionId` is the pointer. The human report flags every state the exit code below can fire on, on that member's line: `overwrote-differing-content` — and, where the leg named one, `overwritten-version=<pointer>` — for `observed_differs`, `destroyed-uncompared-content` for `present_not_comparable`, and `overwritten-content-not-recorded` for `not_recorded`. The two states it does not flag are the two that exit code does not fire on, and their lines read exactly as they did before. Under `--json` each member carries a nested `observation` block (`state`, `pointer`, `fingerprint`) alongside the keys it already had. If you would rather a run like that be a failure, `restore --exit-nonzero-on-discarded-content` makes it exit `4` — see the exit codes below; it is read after the engine returns, so it reports the write and cannot prevent it. One caveat before you put it in a loop: the observation is not persisted, so re-running a restore that *did* write reports `not_recorded` for those members and exits `4` again, whatever the second run found. It answers "did this run discard anything", not "is this checkpoint settled", so it does not belong in a retry-until-zero script.
 
 Each member's leg rides its own backend's arbitration: S3 legs are a native conditional write (`If-Match` — the substrate arbitrates a racing foreign writer); file legs are a version-checked write whose foreign-edit signal is **detection only** (`no-arbiter`) — a foreign edit racing a file restore is detected and reported as a typed conflict, never presented as substrate arbitration. Restore progress is durable, so a restore interrupted mid-way resumes idempotently when the same controller resumes it (the same owner in-process, the same session over HTTP): already-terminal members are skipped, and a member whose live state already matches concludes `converged` without a second write. Once the interrupted restore's registration has claimed the checkpoint, a resume under another controller is refused, as the next section describes.
+
+**Two restores at once.** A `WorkspaceVersioner` runs its own restores one at a time, but nothing orders two restores of **different** checkpoints that overlap on a member when two versioners run them at the same time. Each leg compares only against the state it read, so both runs can report that member `restored` while only the last write is live. Run one restore at a time per workspace, or order restores yourself. Two restores of the same checkpoint do not overwrite each other's content: both put back the same captured bytes, and when their controllers differ, the second one's registration is refused `already_registered` ([who may restore](#who-may-restore-a-checkpoint-and-what-its-registration-accepts)).
 
 ### Who may restore a checkpoint, and what its registration accepts
 
@@ -3708,7 +3718,7 @@ result.value  # the holder's post-resume answer
 - Restore is over **artifacts, never effects** — files and objects come back; a sent message does not.
 - File members are detection-only (`no-arbiter`); only backends with a native conditional write arbitrate. And restore is a **forward** commit carrying old bytes — versions strictly increase, history is never rewritten.
 - Restoring file members while a live coordinator session is running bypasses that session's grants — the session learns of the change on its next read, not before. The CLI warns when it detects a live coordinator; it does not refuse.
-- Torn-cut detection has a tail window: a write landing in the final instants between the quiescence check and the manifest persisting can go undetected. And concurrent restores assume a single controller — run one restore at a time. Two restores of the *same* checkpoint are the obvious case; the sharper one is two restores of **different** checkpoints that overlap on a member. Those are not cross-serialized: each leg compares against the state it read, so both can honestly report the member `restored` while only the last write survives on disk. The engine serializes its own runs; ordering across controllers is the operator's contract in v1.
+- Torn-cut detection has a tail window: a write landing in the final instants between the quiescence check and the manifest persisting can go undetected. And run one restore at a time: restores from different versioners are not ordered against each other ([two restores at once](#restore-one-conditional-leg-per-member-and-it-always-concludes)).
 
 ## Multi-artifact snapshot sessions
 
@@ -6415,8 +6425,9 @@ uses up a session's recovery. Those callers recover their own way:
   `"want_owner_generation": true`, as its versioned reads already did, so every
   volume read keeps the deny. The answer gains an `owner_generation` that
   `read()` does not use.
-- the [substrate session](#byo-substrate-bindings-coherentrow-coherentobject)
-  (`CoherentRow`, `CoherentObject`), which sends `name_kind`: `reacquire()`.
+- `CoordinatedSubstrate` over a `CoherentRow` or a `CoherentObject`, whose
+  [substrate session](#byo-substrate-bindings-coherentrow-coherentobject) sends
+  `name_kind`: `reacquire()`.
 - the effect fence's re-validate read, which sends `verify_only`: reacquire and
   decide again.
 - the [raw HTTP capture](#capturing-the-comparands), which sends
@@ -6899,8 +6910,10 @@ coordinator in these ways:
   client in plugin releases after 0.7.1 (see
   [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)).
   A new kind of deny on the edit path is shown to the model and changes how it
-  retries, and this one is not yet measured with real Claude Code sessions, so
-  it stays off by default until it is. A session that read the file and was
+  retries. Of the setting's three denies, only the one for a coordinator that
+  does not answer has been measured with real Claude Code sessions, and only
+  with this package's hook client, so the setting stays off by default until
+  the deny that names a holder is measured too. A session that read the file and was
   refused is denied once more after the holder commits, and its next Read of
   the file is admitted
   ([#514](https://github.com/Cohexa-ai/agent-coherence/issues/514); see
@@ -6928,8 +6941,9 @@ echo refuse > .coherence/hook_on_held
 ```
 
 Remove the file, or write `displace` to it, to turn it off again. How models
-respond to this deny is not yet measured with real Claude Code sessions, and it
-stays off by default until it is; read **What it does not cover** below before
+respond to the deny that names a holder is not yet measured with real Claude
+Code sessions, and the setting stays off by default until it is (see **How
+models respond (measured in part)** below); read **What it does not cover** below before
 you turn it on.
 
 **The setting.** The client reads `.coherence/hook_on_held` on every
@@ -7071,6 +7085,17 @@ It never says the edit took nothing, because a timed-out request was measured
 landing late on both coordinators. None of the three names the setting, a
 command or a shell route: a refusal that hands the model a way around it
 invites the model to take it.
+
+**How models respond (measured in part).** The unavailable deny was measured on
+2026-11-15 with this package's hook client, Claude Code 2.1.323, two models
+(Sonnet 5.5 and Opus 5.5) and one task, a one-line edit of a strict file, with
+a coordinator that had stopped before the first edit and was not restarted. In
+10 of 10 runs the model tried the edit once more 2 to 3 seconds after the deny,
+then stopped and told its user, and the file was unchanged. No run used the
+shell, and every deny matched the unavailable deny above byte for byte. In 9 of
+the 10 runs the model told its user that another agent might hold the file, and
+in none did it say the coordinator was down. The holder deny and the parent
+deny are not measured, and neither is the plugin's Node hook client.
 
 **When the coordinator does not answer.** The client finds the coordinator
 through `.coherence/server.pid` and its secret in `.coherence/hook.secret`.
@@ -7807,14 +7832,15 @@ python benchmarks/langgraph_real/bench_high_churn.py
 
 Hit rate and savings are lower-bounded by write frequency: more writes mean more
 invalidations, more misses. The planning workload has 1 write and 12 reads (75% hit
-rate). The high-churn workload has 4 writes and 8 reads (50% hit rate).
+rate). The high-churn workload has 5 writes and 8 reads (50% hit rate),
+counting the setup write that seeds the shared artifact.
 
 For the simulation-based results from the paper (84–95% savings), see
 [reproduce.md](reproduce.md).
 
 ### Temporal cost: source drift between turns (TC-1)
 
-The table above is the **spatial** dimension — savings grow with more agents sharing one artifact. The **temporal** dimension is orthogonal: a *single* agent (a RAG/memory reader) whose source drifts between its turns, where coherence-gating avoids re-fetching a chunk that didn't change. TC-1 is the pre-registered benchmark for it — a savings-regime map across change-rate × answer-sensitivity:
+The table above is the **spatial** dimension — savings grow with more agents sharing one artifact. The **temporal** dimension is orthogonal: the source changes between turns, and coherence-gating avoids re-fetching an artifact that didn't change. TC-1 is the pre-registered benchmark for it — a savings-regime map across change-rate × answer-sensitivity. It runs four agents that write at 5% of their actions and sweeps how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. To run it:
 
 ```bash
 python tools/run_cost_sweep.py --rates 0,0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.5,0.75,1.0 \
@@ -7822,7 +7848,7 @@ python tools/run_cost_sweep.py --rates 0,0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.5,0.7
 python tools/plot_cost_sweep.py    # savings-vs-change-rate curve
 ```
 
-PASS at n=50: savings stay ≥ 30% while the source changes fewer than ~3 turns in 10 (`r ≤ 0.30`), crossing below 30% at `r ≈ 0.31` and falling to 0 at constant churn. The metric is **re-fetches-avoided** — a proxy / regime map, not a token-dollar invoice (`tools/cost_to_tokens.py` gives an assumption-parameterized dollar translation). Verdict + distinguisher triage: [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). **Don't splice these numbers into the spatial table above.** Shipped in `v0.9.3` (#116).
+PASS at n=50: savings stay ≥ 30% while the source changes fewer than ~3 turns in 10 (`r ≤ 0.30`), crossing below 30% at `r ≈ 0.32` (interpolated between the `r = 0.30` and `r = 0.35` samples) and falling to 0 at constant churn. The metric is **re-fetches-avoided** — a proxy / regime map, not a token-dollar invoice (`tools/cost_to_tokens.py` gives an assumption-parameterized dollar translation). Verdict + distinguisher triage: [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). **Don't splice these numbers into the spatial table above.** Shipped in `v0.9.3` (#116).
 
 ---
 

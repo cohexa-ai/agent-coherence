@@ -29,15 +29,15 @@ worker reasoning over a stale copy has no way to observe its own staleness. So
 the incident is filed against the model. Someone tightens a prompt, and the
 same interleaving fires again a week later on a different record.
 
-Coherence is the discipline of keeping the verified record authoritative for
-the state a fleet shares: track which version each agent holds, refuse a write
+Coherence is the discipline of checking a write to the state a fleet shares
+before it lands: track which version each agent holds, refuse a write
 built on a view that has already moved, and return a typed conflict the caller
 can act on rather than a silent overwrite. Everything below is evidence that
-this record is currently missing from the frameworks teams build on.
+this check is currently missing from the frameworks teams build on.
 
-**One boundary, stated up front.** This is the verified record for **shared
-artifact state**, not for actions taken in the world. Whether an email was
-really sent or a webhook really fired is a different ledger, and it belongs to
+**One boundary, stated up front.** This is a check on **shared
+artifact state**, not on actions taken in the world. Whether an email was
+really sent or a webhook really fired is a different check, and it belongs to
 your outbox, your idempotency keys, and your connectors. Guarantees here hold
 on the artifacts a fleet shares, never on the fleet's actions.
 

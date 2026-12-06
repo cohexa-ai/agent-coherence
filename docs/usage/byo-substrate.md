@@ -14,11 +14,12 @@ substrate. The coherence layer drops *under* it.
 
 **What it buys you over the substrate's own conditional write.** A native
 `UPDATE … WHERE version = ?` or an S3 `If-Match` already rejects a single lost
-update — but only *at the moment you write*. The binding adds the cross-agent
-layer on top: a peer's commit marks your cached read **stale**, so your next
-read or write is denied *before* you act on state that already moved — the thing
-a bare conditional write can never surface — and every substrate speaks the
-**same** typed conflict and the same `reacquire()` recovery.
+update — but only *at the moment you write*, and so does a bare binding's
+`cas_write`. Wrapped in `CoordinatedSubstrate`, the binding adds the
+cross-agent layer on top: a peer's commit marks your cached read **stale**, so
+your next commit is denied *before* it writes over state that already moved —
+the thing a bare conditional write can never surface — and every substrate
+speaks the **same** typed conflict and the same `reacquire()` recovery.
 
 ---
 
@@ -46,6 +47,13 @@ Install the driver (an optional extra):
 ```bash
 pip install "agent-coherence[coherent-row]"     # psycopg v3
 ```
+
+The table needs an id column, a `bytea` value column and an integer version
+column (by default `id`, `value` and `version`; rename them with the
+constructor's `id_column`, `value_column` and `version_column`). `read()` raises
+`CoherenceError` naming the table, column and type when the value column hands
+back anything other than bytes. A `text`, `jsonb` or integer value column is
+refused rather than read as content, and the error never includes the value.
 
 ### 2a. Provision the table once (least privilege)
 
@@ -79,8 +87,11 @@ Apply the script as the table owner. The agents then connect as the limited role
 
 ```python
 from ccs.adapters.coherent_row import CoherentRow
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-row = CoherentRow(dsn="postgresql://coherence_writer@db.internal/app", table="workspaces")
+binding = CoherentRow(dsn="postgresql://coherence_writer@db.internal/app", table="workspaces")
+session = SubstrateCoordinatorSession("/srv/agent-workspace", managed=("ws-*",))
+row = CoordinatedSubstrate(binding, session)
 
 data, token = row.read("ws-42")                 # (bytes, token) from ONE read
 revised = transform(data)
@@ -88,6 +99,19 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 # If a peer committed since your read, this raises StaleView — reacquire and retry:
 #   data, token = row.reacquire("ws-42"); revised = transform(data); row.commit(...)
 ```
+
+Each agent builds its own `SubstrateCoordinatorSession` over the same workspace
+root. When no coordinator is running there, the session writes its `managed`
+globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and
+then starts one, which loads those files as it starts. A session that attaches
+to a running coordinator writes no globs, so its `managed` adds nothing. A key
+that matches none of the coordinator's globs gets no deny before the write: a
+stale commit of it is refused only at write time, by the row's compare-and-set,
+as `CasVersionConflict`. The bare `CoherentRow` has no `commit()` or
+`reacquire()`: its `cas_write` returns `CasConflict` and its `write` raises
+`CasVersionConflict` when the version has moved. Neither goes through the
+coordinator, so a bare write that lands on a row whose key the coordinator's
+globs match wedges that row for every agent (`ViewWedged`, section 5).
 
 A self-owned connection (constructed from a `dsn`) carries a `connect_timeout`
 and a per-statement `statement_timeout` by default, so a hung database surfaces a
@@ -103,20 +127,26 @@ are yours to manage.
 pip install "agent-coherence[coherent-object]"  # boto3
 ```
 
-The surface is identical; the token is the object **ETag**, captured from the
-`put_object` response (never computed client-side):
+`CoherentObject` wraps the same way; the token is the object **ETag**, captured
+from the `put_object` response (never computed client-side), and the artifact id
+is the object key. The coordinator keeps one record per id under a workspace
+root, so this example uses a root of its own: a row and an object both named
+`ws-42` under one root would share that record, and reads through one of them
+would raise `ViewWedged`.
 
 ```python
 from ccs.adapters.coherent_object import CoherentObject
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-obj = CoherentObject(bucket="briefs", key_prefix="ws/")
+session = SubstrateCoordinatorSession("/srv/brief-workspace", managed=("ws-*",))
+obj = CoordinatedSubstrate(CoherentObject(bucket="briefs"), session)
 data, token = obj.read("ws-42")
 obj.commit("ws-42", expected_token=token, new_bytes=revise(data))
 ```
 
 ### Provision the bucket down to what the binding needs
 
-`CoherentObject` emits (never applies) two verified policy shapes:
+Two functions in `ccs.adapters.coherent_object` emit (never apply) verified policy shapes:
 
 - `least_privilege_iam_policy(...)` — a role policy scoped to the exact
   key/prefix ARN with `s3:GetObject` + `s3:PutObject` only, and explicit denies

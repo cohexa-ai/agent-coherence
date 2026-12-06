@@ -52,8 +52,10 @@ CLAIM_LADDER: tuple[ClaimRung, ...] = (
         rung="sequential-single-host",
         guarantee=(
             "Single host, cooperative writers, one coordinator: a sequentially "
-            "stale read-then-write is denied fail-closed (the writer must "
-            "re-read); multi-artifact reads serve from a pinned consistent cut "
+            "stale read-then-write is denied fail-closed on managed paths by "
+            "CoherentVolume and the MCP swg_write tool (the writer must "
+            "re-read), and by the Claude Code hooks only in strict mode; "
+            "multi-artifact reads serve from a pinned consistent cut "
             "(no read-skew inside a session); a dead owner's grant is "
             "reclaimed by the heartbeat/TTL sweep so the fleet never blocks "
             "forever."
@@ -65,6 +67,7 @@ CLAIM_LADDER: tuple[ClaimRung, ...] = (
         ),
         proving_tests=(
             "tests/test_coherent_volume_demo.py::test_fixed_denies_stale_write_then_recovers",
+            "tests/integration/test_strict_mode.py::test_pre_edit_strict_tracked_stale_denies",
             "tests/test_snapshot_cut_capture.py::TestConsistentCut::"
             "test_peer_commit_between_reads_does_not_taint_cut",
             "tests/test_crash_recovery.py::test_heartbeat_stale_exclusive_is_reclaimed",
