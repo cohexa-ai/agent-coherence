@@ -15,9 +15,7 @@ It also decides whether the GitHub release is marked Latest: only a final
 release at or above the repository's latest GitHub release is. The answer
 comes from GitHub, not from the tags in the checkout, which is shallow. When
 the latest release cannot be read, the release is not marked Latest. A fix
-released on an older support line therefore leaves the newer line as Latest,
-and publish-mcp.yml, which publishes only the latest release, leaves the MCP
-Registry on the newer line too.
+released on an older support line therefore leaves the newer line as Latest.
 
 With ``--support-line``, it checks instead that a support-line branch
 (``release/X.Y.x``) keeps the stored-format versions of its base release

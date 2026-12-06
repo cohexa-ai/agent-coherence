@@ -55,7 +55,6 @@ def test_manifest_names_real_public_symbols_and_writer_members() -> None:
     assert "SCHEMA_USER_VERSION" in modules["ccs.coordinator.sqlite_registry"]
     assert "assert_cas_arbitration_one_winner" in modules["ccs.testing.backend_conformance.kit"]
     assert "build_manifest" in modules["ccs.testing.public_api"]
-    # A private module is no part of the public surface, nor a private name.
     assert "ccs.coordinator.postgres._vocab" not in modules
     assert "_take_writer_lock" not in modules["ccs.coordinator.sqlite_registry"]
 

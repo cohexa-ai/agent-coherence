@@ -452,6 +452,35 @@ def test_release_branch_check_does_not_take_a_tag_ruleset(
     assert result.ok is False
 
 
+def _check_branches_against_pattern(
+    monkeypatch: pytest.MonkeyPatch, pattern: str, branches: Sequence[str]
+) -> release_readiness.CheckResult:
+    routes = {
+        **_ruleset_routes("o", "r", list_payload=[], detail_payloads={}),
+        **_branch_list_routes("o", "r", [branches]),
+    }
+    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
+    return release_readiness.check_release_branch_protection("o", "r", pattern)
+
+
+def test_release_branch_check_errs_toward_a_ruleset_for_a_mid_pattern_wildcard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the literal prefix before the first wildcard is matched, so a
+    branch the full pattern may not cover still requires the ruleset."""
+    result = _check_branches_against_pattern(monkeypatch, "release/*/x", ["main", _RELEASE_BRANCH])
+    assert result.ok is False
+    assert _RELEASE_BRANCH in result.detail
+
+
+def test_release_branch_check_matches_a_pattern_without_wildcards_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _check_branches_against_pattern(monkeypatch, "release/0.17", ["main", _RELEASE_BRANCH])
+    assert result.ok is True
+    assert "no release branch exists yet" in result.detail
+
+
 # -------------------------------------------------------------------- #
 # Aggregate + CLI
 # -------------------------------------------------------------------- #

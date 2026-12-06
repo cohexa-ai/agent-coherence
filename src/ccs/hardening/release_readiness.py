@@ -234,7 +234,6 @@ def check_tag_protection(owner: str, repo: str, pattern: str) -> CheckResult:
 
 
 def _literal_prefix(pattern: str) -> str:
-    """``pattern`` up to its first wildcard: ``release/`` for ``release/**``."""
     cuts = [pattern.index(char) for char in _WILDCARDS if char in pattern]
     return pattern[: min(cuts, default=len(pattern))]
 
@@ -256,13 +255,11 @@ def _read_branch_page(owner: str, repo: str, page: int) -> tuple[list[object], s
 def _branches_matching(owner: str, repo: str, pattern: str) -> tuple[list[str], str | None]:
     """Names of the remote's branches that ``pattern`` covers, every page read.
 
-    A branch matches when its name starts with the pattern's literal prefix
-    (``release/`` for ``release/**``), or equals a pattern with no wildcard.
-    For a wildcard mid-pattern the prefix is broader than the pattern, which
-    errs toward requiring the ruleset. The second value is a failure detail
-    when a page could not be read; the names are then incomplete and unused.
+    The second value is a failure detail when a page could not be read; the
+    names are then incomplete and unused.
     """
     prefix = _literal_prefix(pattern)
+    is_exact = prefix == pattern
     found: list[str] = []
     page = 1
     while True:
@@ -273,7 +270,7 @@ def _branches_matching(owner: str, repo: str, pattern: str) -> tuple[list[str], 
         found += [
             name
             for name in names
-            if isinstance(name, str) and (name.startswith(prefix) if prefix != pattern else name == pattern)
+            if isinstance(name, str) and (name == pattern if is_exact else name.startswith(prefix))
         ]
         if len(branches) < _BRANCH_PAGE_SIZE:
             return found, None

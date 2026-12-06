@@ -100,11 +100,6 @@ def _parse_file(path: Path, label: str) -> ast.Module:
         raise ManifestError(f"{label}: cannot be read: {exc}") from exc
 
 
-# ---------------------------------------------------------------------------
-# Public modules and names
-# ---------------------------------------------------------------------------
-
-
 def _module_name(src_root: Path, path: Path) -> str | None:
     parts = list(path.relative_to(src_root).with_suffix("").parts)
     if parts[-1] == "__init__":
@@ -184,11 +179,6 @@ def public_modules(src_root: Path) -> dict[str, list[str]]:
     return modules
 
 
-# ---------------------------------------------------------------------------
-# Registry writer members
-# ---------------------------------------------------------------------------
-
-
 def _parse(src_root: Path, relative: str) -> ast.Module:
     path = src_root / relative
     if not path.is_file():
@@ -215,14 +205,18 @@ def _sql_text(node: ast.AST) -> str | None:
     return None
 
 
-def _scan(function: ast.FunctionDef | ast.AsyncFunctionDef, module_functions: set[str]) -> tuple[bool, set[str]]:
-    """Whether ``function`` itself shows a write, and the names it reaches."""
+def _without_docstring(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.stmt]:
     body = function.body
     if body and isinstance(body[0], ast.Expr) and _sql_text(body[0].value) is not None:
-        body = body[1:]  # the docstring is prose, not a statement
+        return body[1:]
+    return body
+
+
+def _scan(function: ast.FunctionDef | ast.AsyncFunctionDef, module_functions: set[str]) -> tuple[bool, set[str]]:
+    """Whether ``function`` itself shows a write, and the names it reaches."""
     writes = False
     reaches: set[str] = set()
-    for node in (inner for statement in body for inner in ast.walk(statement)):
+    for node in (inner for statement in _without_docstring(function) for inner in ast.walk(statement)):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
             reaches.add(f"self.{node.attr}")
             writes = writes or node.attr in _WRITE_EVIDENCE_ATTRIBUTES
@@ -248,10 +242,11 @@ def registry_writer_members(src_root: Path) -> list[str]:
     relative, class_name = _REFERENCE_REGISTRY
     tree = _parse(src_root, relative)
     module_functions = _functions(tree.body)
+    function_names = set(module_functions)
     methods = _functions(_class(tree, class_name, relative).body)
     graph: dict[str, tuple[bool, set[str]]] = {
-        **{name: _scan(fn, set(module_functions)) for name, fn in module_functions.items()},
-        **{f"self.{name}": _scan(fn, set(module_functions)) for name, fn in methods.items()},
+        **{name: _scan(fn, function_names) for name, fn in module_functions.items()},
+        **{f"self.{name}": _scan(fn, function_names) for name, fn in methods.items()},
     }
     writers = {node for node, (writes, _) in graph.items() if writes}
     grown = True
@@ -264,11 +259,6 @@ def registry_writer_members(src_root: Path) -> list[str]:
     public = {name for name in methods if not name.startswith("_")}
     unproven = _protocol_members(src_root) - public
     return sorted({name for name in public if f"self.{name}" in writers} | unproven)
-
-
-# ---------------------------------------------------------------------------
-# The manifest
-# ---------------------------------------------------------------------------
 
 
 def build_manifest(src_root: Path | None = None) -> dict[str, object]:

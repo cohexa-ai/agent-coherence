@@ -1011,10 +1011,6 @@ def test_the_real_postgres_guard_judges_every_run_and_nothing_swallows_a_failure
     assert not upload["name"].startswith("test-results-")
 
 
-# ---------------------------------------------------------------------------
-# Support lines: release/** pull requests get CI and the stored-format check
-# ---------------------------------------------------------------------------
-
 SUPPORT_LINE_JOB = "architecture"
 SUPPORT_LINE_STEP = "Check the support line keeps its stored formats"
 

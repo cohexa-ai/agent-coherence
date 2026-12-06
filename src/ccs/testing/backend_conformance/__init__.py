@@ -11,10 +11,7 @@ shipped registries are each checked at the tier they declare.
 
 It ships inside the package so a backend outside this repository can run the
 same scenarios against an installed wheel, without this repository's test
-tree. The kit imports and runs without pytest. The repository's own runner,
-``tests/backend_conformance/test_shipped_backends.py``, is a thin pytest shim
-over the kit, and ``tests/backend_conformance/test_kit_teeth.py`` checks that
-each scenario fails a degraded backend.
+tree. The kit imports and runs without pytest.
 
 Two shipped arms:
 

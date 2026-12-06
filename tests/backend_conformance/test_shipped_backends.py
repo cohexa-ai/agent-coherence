@@ -21,11 +21,6 @@ in-memory LOST) — never against each other.
 Fixtures use isolated ``tmp_path`` databases and close every handle at teardown;
 they never bump ``PRAGMA user_version`` (Node-shared, currently v4) and never
 write foreign lineage markers.
-
-This module is a thin runner: the scenarios and both factories ship in the
-package (:mod:`ccs.testing.backend_conformance.kit`), and the sqlite factory
-opens its shared-store handles itself, so the runner needs no fixture that
-lifts the store's single-writer lock.
 """
 
 from __future__ import annotations
