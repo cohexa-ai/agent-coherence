@@ -547,10 +547,18 @@ def _render_tables(sch: str) -> str:
     return "\n\n".join(slices)
 
 
+def _revokes(signatures: list[str]) -> str:
+    return "\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures)
+
+
+def _executes(signatures: list[str], grantee: str) -> str:
+    return "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
+
+
 def _render_functions(sch: str, signatures: list[str]) -> str:
     """Every family's functions, then the version function and the REVOKEs
     that close PUBLIC's EXECUTE on all of them."""
-    revokes = "\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures)
+    revokes = _revokes(signatures)
     slices = (
         render_commit_functions(sch),
         render_session_functions(sch),
@@ -574,7 +582,7 @@ def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
     granted = [sig for sig in signatures if sig not in _owner_only(sch)]
-    executes = "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in granted)
+    executes = _executes(granted, grantee)
     return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
 
 
@@ -589,7 +597,6 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     return f"{_HEADER}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
 
 
-# The version render_upgrade_sql moves a store from.
 _UPGRADE_FROM = 1
 
 _UPGRADE_HEADER = """\
@@ -697,8 +704,8 @@ def render_upgrade_sql(schema: str, role: str) -> str:
         guard,
         render_effect_tables(sch),
         render_effect_functions(sch),
-        "\n".join(f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in effect),
-        "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in effect),
+        _revokes(effect),
+        _executes(effect, grantee),
         check,
         _UPGRADE_STAMP_DDL.format(sch=sch, version_sig=_SCHEMA_VERSION_SIG.format(sch=sch), **versions),
     )

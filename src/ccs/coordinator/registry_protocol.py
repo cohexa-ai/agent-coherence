@@ -1015,6 +1015,24 @@ def effect_basis_digest(basis_text: str) -> str:
     return hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
 
 
+def effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
+    """The record a stored row holds, its columns in the order ``key,
+    payload_digest, state, owner, basis, begun_at, settled_at, settled_by,
+    evidence_digest``; every backend reads its records back in this order."""
+    key, payload_digest, state, owner, basis, begun_at, settled_at, settled_by, evidence_digest = row
+    return EffectRecord(
+        key=key,
+        payload_digest=payload_digest,
+        state=state,
+        owner=UUID(hex=owner),
+        basis=effect_basis_from_text(basis),
+        begun_at=begun_at,
+        settled_at=settled_at,
+        settled_by=None if settled_by is None else UUID(hex=settled_by),
+        evidence_digest=evidence_digest,
+    )
+
+
 def effect_basis_lookup(basis: Sequence[EffectBasisMember]) -> tuple[list[str], list[str]]:
     """The ``(registrations, names)`` to hand :meth:`RegistryBase.basis_rows`
     for ``basis``: every registration a member carries and every member's

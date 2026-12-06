@@ -27,9 +27,9 @@ from ccs.coordinator.registry_protocol import (
     decide_effect_begin,
     decide_effect_settle,
     effect_basis_digest,
-    effect_basis_from_text,
     effect_basis_lookup,
     effect_basis_text,
+    effect_record_from_row,
     require_basis_bindable,
     stale_effect_basis_members,
 )
@@ -71,6 +71,7 @@ class _Begin:
 
     record: EffectRecord
     basis_text: str
+    basis_digest: str
     artifact_ids: list[str]
     names: list[str]
 
@@ -80,7 +81,8 @@ class _Begin:
         artifact_ids = sorted({UUID(canonical_registration(value)).hex for value in registrations})
         wanted = sorted(set(names))
         require_basis_bindable(len(artifact_ids) + len(wanted))
-        return cls(record, effect_basis_text(record.basis), artifact_ids, wanted)
+        basis_text = effect_basis_text(record.basis)
+        return cls(record, basis_text, effect_basis_digest(basis_text), artifact_ids, wanted)
 
     @property
     def label(self) -> str:
@@ -88,33 +90,13 @@ class _Begin:
 
 
 def _label(key: str) -> str:
-    """What an effect call is labelled with: the SHA-256 of its key."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-def _effect_record(row: Sequence[Any]) -> EffectRecord:
-    key, payload_digest, state, owner, basis, begun_at, settled_at, settled_by, evidence_digest = row
-    return EffectRecord(
-        key=key,
-        payload_digest=payload_digest,
-        state=state,
-        owner=UUID(hex=owner),
-        basis=effect_basis_from_text(basis),
-        begun_at=begun_at,
-        settled_at=settled_at,
-        settled_by=None if settled_by is None else UUID(hex=settled_by),
-        evidence_digest=evidence_digest,
-    )
-
-
 def _stale_members(basis: tuple[EffectBasisMember, ...], seen: str) -> tuple[EffectBasisMember, ...]:
-    """The members of ``basis`` the viewed rows no longer back."""
-    rows = json.loads(seen)
-    found = [
-        BasisRow(UUID(hex=row["artifact_id"]), row["name"], row["version"], str(UUID(hex=row["artifact_id"])))
-        for row in rows
-    ]
-    generations = {UUID(hex=row["artifact_id"]): row["owner_generation"] for row in rows}
+    rows = [(UUID(hex=row["artifact_id"]), row) for row in json.loads(seen)]
+    found = [BasisRow(artifact_id, row["name"], row["version"], str(artifact_id)) for artifact_id, row in rows]
+    generations = {artifact_id: row["owner_generation"] for artifact_id, row in rows}
     return stale_effect_basis_members(basis, found, generations)
 
 
@@ -238,11 +220,11 @@ class _EffectMixin(_ConnectionMixin):
         return self._effect_read(key, _label(key))
 
     def _effect_read(self, key: str, label: str) -> EffectRecord | None:
-        rows = self._effect_call(_Kind.READ, label, _CALL_EFFECT_READ, (key,))
-        return _effect_record(rows[0]) if rows else None
+        rows = self._effect_read_call(label, _CALL_EFFECT_READ, (key,))
+        return effect_record_from_row(rows[0]) if rows else None
 
     def _effect_basis_view(self, begin: _Begin) -> str:
-        ((seen,),) = self._effect_call(_Kind.READ, begin.label, _CALL_EFFECT_BASIS, (begin.artifact_ids, begin.names))
+        ((seen,),) = self._effect_read_call(begin.label, _CALL_EFFECT_BASIS, (begin.artifact_ids, begin.names))
         return seen
 
     def _effect_begin_apply(self, begin: _Begin, seen: str) -> tuple[str, bool | None]:
@@ -253,21 +235,21 @@ class _EffectMixin(_ConnectionMixin):
             record.payload_digest,
             record.owner.hex,
             begin.basis_text,
-            effect_basis_digest(begin.basis_text),
+            begin.basis_digest,
             record.begun_at,
             begin.artifact_ids,
             begin.names,
             seen,
         )
-        ((outcome, durable),) = self._effect_call(_Kind.MUTATE, begin.label, _CALL_EFFECT_BEGIN, params)
+        ((outcome, durable),) = self._mutate(_CALL_EFFECT_BEGIN, begin.label, params)
         return outcome, durable
 
     def _effect_settle_apply(self, settled: EffectRecord, settler: UUID, label: str) -> bool:
         params = (settled.key, settled.state, settled.settled_at, settler.hex, settled.evidence_digest)
-        ((written,),) = self._effect_call(_Kind.MUTATE, label, _CALL_EFFECT_SETTLE, params)
+        ((written,),) = self._mutate(_CALL_EFFECT_SETTLE, label, params)
         return bool(written)
 
-    def _effect_call(self, kind: _Kind, label: str, template: str, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
-        """One effect statement in this tenant, labelled with the key's
-        digest: ``_read`` would label it with the key itself."""
-        return self._run(_Call(kind, label, self._sql(template), (self._config.tenant, *params)))
+    def _effect_read_call(self, label: str, template: str, params: tuple[object, ...]) -> list[tuple[Any, ...]]:
+        """One effect read in this tenant, labelled with the key's digest:
+        ``_read`` would label it with the key itself."""
+        return self._run(_Call(_Kind.READ, label, self._sql(template), (self._config.tenant, *params)))
