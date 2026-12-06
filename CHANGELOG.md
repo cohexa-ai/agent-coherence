@@ -273,6 +273,19 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **`**/plan.md` no longer matches `myplan.md`
+  ([#663](https://github.com/Cohexa-ai/agent-coherence/issues/663)).** In a
+  policy pattern with `**`, a `**/` that starts a path segment and has more
+  pattern after it now matches zero or more whole directories, as the guide
+  says. It used to match any run of characters, so the default `**/plan.md`,
+  `**/task.md` and `**/spec.md` also tracked names that only end in those, such
+  as `myplan.md` or `implementation_plan.md`, at any depth. A user pattern in
+  `tracked.yaml`, `ignored.yaml` or `strict_mode.yaml` narrows the same way:
+  `docs/**/plan.md` no longer matches `docs/myplan.md`. A `**/` that ends a
+  pattern (`docs/**/`) and a `**` inside a segment (`a**/b`) match as before.
+  The plugin's Node coordinator matches the same way from its next release;
+  an older plugin's Node hook client can still disagree with this coordinator
+  on such names in its strict check.
 - **`agent-coherence-replay` now checks compare-and-swap commits
   ([#613](https://github.com/Cohexa-ai/agent-coherence/issues/613)).**
   Replay used to count a version as committed only when a plain write
