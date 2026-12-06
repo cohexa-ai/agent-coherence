@@ -478,6 +478,7 @@ MUST_PASS = frozenset(
         (_REG, "test_a_settle_that_loses_its_fence_is_decided_again_from_the_winner"),
         (_REG, "test_an_input_moved_between_the_view_and_the_apply_refuses_the_begin_stale"),
         (_REG, "test_a_key_recorded_while_the_begin_waits_on_an_anchor_answers_by_its_record"),
+        (_REG, "test_no_row_takes_or_leaves_a_basis_path_while_the_begin_waits_to_insert"),
         (_REG, "test_a_key_recorded_between_the_read_and_the_view_answers_by_its_record"),
         (_REG, "test_an_effect_store_that_keeps_moving_ends_retryable_with_nothing_written[begin]"),
         (_REG, "test_an_effect_store_that_keeps_moving_ends_retryable_with_nothing_written[settle]"),

@@ -4526,6 +4526,50 @@ def test_a_key_recorded_while_the_begin_waits_on_an_anchor_answers_by_its_record
 
 
 @pytest.mark.real_substrate
+def test_no_row_takes_or_leaves_a_basis_path_while_the_begin_waits_to_insert(store) -> None:
+    """A begin is held between its basis compare and its insert. An artifact
+    outside the basis cannot be renamed onto the basis path meanwhile, since
+    names are unique per tenant, and the basis row cannot be renamed away
+    until the begin commits, since the begin holds its anchor. So a path-only
+    member still names the row the compare read when the record is written."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+
+    reg, renamer, mover = store.registry(), store.registry(), store.registry()
+    held = _effect_input(reg, "inputs/held.md")
+    held_id, outside = UUID(held.registration), uuid4()
+    reg.register_artifact(_named(outside, "inputs/outside.md"), "")
+    basis = (EffectBasisMember(held.path, held.version),)
+    outcome: list[object] = []
+    moved: list[object] = []
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"INSERT INTO {_SCHEMA}.effect_records (tenant_id, key, key_sha256, payload_digest, state, owner, basis,"
+            " basis_digest, begun_at) VALUES (%s, %s, %s, %s, 'unknown', %s, '[]', %s, 1.0)",
+            (_TENANT, _EFFECT_KEY, hashlib.sha256(_EFFECT_KEY.encode()).hexdigest(), _EFFECT_DIGEST,
+             _EFFECT_RIVAL.hex, hashlib.sha256(b"[]").hexdigest()),
+        )
+        begin = threading.Thread(target=lambda: outcome.append(_effect_begin(reg, basis)))
+        begin.start()
+        _require_wait(store, reg, begin, "the begin's insert")
+        with pytest.raises(PostgresBindingError, match="23505"):
+            renamer.set_artifact_and_content(outside, _named(outside, held.path), "")
+        moving = threading.Thread(
+            target=lambda: moved.append(mover.set_artifact_and_content(held_id, _named(held_id, "inputs/moved.md"), ""))
+        )
+        moving.start()
+        _require_wait(store, mover, moving, "a rename of the basis row")
+        holder.rollback()
+    begin.join(30)
+    moving.join(30)
+
+    (answer,) = outcome
+    assert isinstance(answer, EffectBeginAdmitted) and answer.record.basis == basis
+    assert moved == [None]
+    assert _effect_rows(store) == [(_EFFECT_KEY, "unknown", None)]
+
+
+@pytest.mark.real_substrate
 def test_a_key_recorded_between_the_read_and_the_view_answers_by_its_record(store) -> None:
     """After this begin read the key absent and before it read the basis
     rows, a rival records the key and a writer moves a basis input. The begin
