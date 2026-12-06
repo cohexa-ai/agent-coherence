@@ -257,6 +257,9 @@ def _leaf_problems(leaf: Mapping[str, Any], seq: int, payload: bytes | None, con
     version = leaf.get("format_version")
     if not is_known_version(version):
         problems.append(f"format version {version!r} is not one this verifier reads")
+    elif version != context.export.format_version:
+        # A withheld leaf is hashed with the export's version, so every leaf must share it.
+        problems.append(f"format version {version} differs from the export's {context.export.format_version}")
     if isinstance(leaf.get("seq"), bool) or leaf.get("seq") != seq:
         problems.append(f"the leaf document says seq {leaf.get('seq')!r}")
     if payload is not None and kind != "record":

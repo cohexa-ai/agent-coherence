@@ -44,6 +44,7 @@ from ccs.replay.evidence import (
     verify_evidence,
     verify_inclusion,
 )
+from ccs.replay.evidence import format as evidence_format
 
 REPO = Path(__file__).resolve().parents[1]
 VECTORS = REPO / "tests" / "fixtures" / "evidence"
@@ -570,6 +571,16 @@ def test_each_tampering_fails_the_checks_that_cover_it(base: str, change, expect
     _all_pass_except(report, **expected)
     assert {f.first_seq for f in _findings(report, "records", "fail")} == leaves
     assert report.verdict == ("fail" if expected else "pass")
+
+
+def test_a_leaf_of_a_known_format_version_other_than_the_exports_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Only version 1 exists so far; once a second is known, a leaf of it must still not pass in a version 1 export.
+    monkeypatch.setattr(evidence_format, "FORMAT_VERSIONS", frozenset({1, 2}))
+    document = copy.deepcopy(_load("valid.export.json"))
+    document["entries"][5]["leaf"]["format_version"] = 2
+    report = _verify(document)
+    [finding] = _findings(report, "records", "fail")
+    assert (finding.first_seq, "differs from the export's" in finding.message) == (5, True)
 
 
 # --- the command line -----------------------------------------------------------
