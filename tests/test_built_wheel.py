@@ -116,24 +116,36 @@ def installed_venv(built_wheel: Path, tmp_path_factory: pytest.TempPathFactory) 
     venv = tmp_path_factory.mktemp("installed") / "venv"
     subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=300)
     python = venv / "bin" / "python"
+    # Without PYTHONPATH: a checkout's src/ on it, holding the egg-info an
+    # editable install writes, makes pip read the wheel as already installed.
     install = subprocess.run(
         [sys.executable, "-m", "pip", "--python", str(python), "install", "--no-index", "--no-deps",
          "--disable-pip-version-check", str(built_wheel)],
+        env=_env_without_pythonpath(),
         capture_output=True,
         text=True,
         timeout=300,
     )
     assert install.returncode == 0, install.stderr
+    assert list(venv.glob("lib/python*/site-packages/ccs/__init__.py")), install.stdout
     return venv
+
+
+def _env_without_pythonpath() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
 
 
 def _run_outside_the_checkout(venv: Path, where: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run the venv's ``python -I`` from ``where``, a directory with no source
     in it, with no PYTHONPATH: what imports is the installed wheel."""
     where.mkdir()
-    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     return subprocess.run(
-        [str(venv / "bin" / "python"), "-I", *args], cwd=where, env=env, capture_output=True, text=True, timeout=300
+        [str(venv / "bin" / "python"), "-I", *args],
+        cwd=where,
+        env=_env_without_pythonpath(),
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
 
 
