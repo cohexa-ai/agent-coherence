@@ -33,6 +33,7 @@ TESTS_ROOT = Path(__file__).parent
 EXPECTED_LOCAL_FIXTURES: dict[str, tuple[str, ...] | None] = {
     "adapters/test_workspace_versioner.py": None,
     "coordinator/test_last_observed_version.py": ("in_memory", "sqlite"),
+    "coordinator/test_registry_parity.py": None,
     "coordinator/test_workspace_checkpoints.py": ("in_memory", "sqlite"),
     "coordinator/test_workspace_registration.py": ("in_memory", "sqlite"),
     "test_commit_all_registry.py": ("memory", "sqlite"),

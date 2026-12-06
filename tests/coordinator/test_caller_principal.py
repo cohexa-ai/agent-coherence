@@ -33,6 +33,9 @@ Scenarios:
   never occupies a snapshot-session slot (R4, KTD1, KTD13);
 - the binding cache keeps the store's UNBOUND answer until this service binds
   the identity, and a ``cached_only`` lookup never reads the store (U6);
+- on a store that declares other coordinators bind into it, the cache keeps
+  bound answers only, so a principal one coordinator binds is honoured by
+  another that asked first;
 - the store is a versioned schema step landing as the final chain step, with
   the previous step stamping its own literal (KTD1).
 """
@@ -53,6 +56,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     session_to_agent_id,
 )
 from ccs.coordinator.registry import ArtifactRegistry
+from ccs.coordinator.registry_protocol import SqliteExtended
 from ccs.coordinator.service import (
     CallerPrincipalUncached,
     CoordinatorService,
@@ -109,10 +113,11 @@ def _refusal(svc: CoordinatorService, identity: UUID, principal: object) -> str:
 
 
 def _last_writer(registry, artifact_id: UUID) -> UUID | None:
-    """The recorded ``last_writer_id``. The in-memory registry has no public
-    accessor for it (``last_writer_for`` is on the sqlite-extended surface), so
-    that arm reads the record the accessor would read."""
-    if isinstance(registry, SqliteArtifactRegistry):
+    """The recorded ``last_writer_id``, through ``last_writer_for`` on every
+    registry with the sqlite-extended surface. The in-memory registry has no
+    public accessor for it, so that arm reads the record the accessor would
+    read."""
+    if isinstance(registry, SqliteExtended):
         return registry.last_writer_for(artifact_id)
     return registry._records[artifact_id].last_writer  # noqa: SLF001
 
@@ -762,6 +767,58 @@ def test_an_unbound_answer_read_before_a_bind_is_not_cached_after_it(
 
     assert svc.is_caller_principal_bound(identity) is True, (
         "the UNBOUND answer read before the bind was cached after it")
+
+
+# ---------------------------------------------------------------------------
+# A store other coordinators bind into — the cache keeps bound answers only
+# ---------------------------------------------------------------------------
+
+
+def _shared_store() -> ArtifactRegistry:
+    """An in-memory registry that declares what a shared store declares:
+    other coordinators bind caller principals in it. Two services over it
+    stand for two coordinators on one store."""
+    registry = ArtifactRegistry()
+    registry.is_principal_store_shared = True
+    return registry
+
+
+def test_an_unbound_answer_read_before_a_peer_binds_does_not_refuse_the_holder() -> None:
+    """Coordinator B asks first and is told the identity is unbound; A then
+    claims it. B accepts A's principal: kept, B's earlier answer would refuse
+    the identity's real holder as foreign. The order matters, since a B that
+    first looks after the claim reads the binding either way."""
+    registry = _shared_store()
+    a, b = CoordinatorService(registry), CoordinatorService(registry)
+    identity = caller_principal_identity(_sid())
+    assert b.is_caller_principal_bound(identity) is False
+
+    principal = _claim(a, identity, _nonce())
+
+    b.validate_caller_principal(identity=identity, principal=principal)
+    assert b.is_caller_principal_bound(identity) is True
+
+
+def test_an_unbound_answer_read_before_a_peer_binds_does_not_admit_an_absent_principal() -> None:
+    """B admits a request naming an unclaimed identity with no principal, as a
+    client that predates the principal; A then claims the identity. B refuses
+    the same request as absent from then on. Until the claim, B's cache holds
+    no answer for the identity, so the gate's cache-only lookup reads the
+    store instead of answering unbound from memory."""
+    registry = _shared_store()
+    a, b = CoordinatorService(registry), CoordinatorService(registry)
+    sid = _sid()
+    identity = caller_principal_identity(sid)
+    absent = PresentedCaller(session_id=sid, subagent_id=None, principal=None)
+    assert absent.attributed_agent_id(b) == session_to_agent_id(sid)
+    with pytest.raises(CallerPrincipalUncached):
+        b.is_caller_principal_bound(identity, cached_only=True)
+
+    _claim(a, identity, _nonce())
+
+    with pytest.raises(CallerPrincipalRefused) as refused:
+        absent.attributed_agent_id(b)
+    assert refused.value.reason == CALLER_PRINCIPAL_ABSENT_REASON
 
 
 def test_in_memory_binding_is_process_scoped_as_declared() -> None:
