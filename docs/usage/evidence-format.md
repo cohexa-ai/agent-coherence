@@ -293,7 +293,8 @@ Any leaf a subset leaves out may be a gap entry, so the `gaps` check answers
 code 0. Only a full export can show that none of its leaves is a gap entry.
 A left-out leaf may also be an earlier tombstone for a withheld record the
 subset carries, so a subset cannot show every party that ordered a
-redaction; only a full export shows them all.
+redaction; only a full export shows them all. The `records` check therefore
+answers "cannot tell" for each withheld leaf a subset carries, naming it.
 
 ## Anchored checkpoints
 
@@ -363,7 +364,7 @@ terminal; `--json` prints the same strings JSON-escaped.
 
 | Check | Pass | Fail | Cannot tell |
 |---|---|---|---|
-| `records` | The leaves are listed as the export's kind requires; every carried leaf has exactly the fields its kind allows, the export's format version, and a `seq` that matches its position; only records carry a payload, and each matches its digest; every tombstone is signed, names an actor, a key and an earlier leaf, and keeps that leaf's hash; every gap entry's span is in order; and every withheld leaf is a record with a signed tombstone that names it | Any of these does not hold, naming the leaf | — |
+| `records` | The leaves are listed as the export's kind requires; every carried leaf has exactly the fields its kind allows, the export's format version, and a `seq` that matches its position; only records carry a payload, and each matches its digest; every tombstone is signed, names an actor, a key and an earlier leaf, and keeps that leaf's hash; every gap entry's span is in order; and every withheld leaf is a record with a signed tombstone that names it | Any of these does not hold, naming the leaf | All of these hold, and a subset carries a withheld leaf, naming it: a tombstone the subset leaves out may also name it |
 | `tree` (full) | The leaves hash to the root of every checkpoint | A root differs, naming the leaves it covers since the last matching checkpoint | — |
 | `inclusion` (subset) | Every carried leaf's inclusion proof leads to the root at `tree_size` | A proof does not, naming the leaf, or no checkpoint is at `tree_size` | — |
 | `keys` | Every key's fingerprint equals the supplied one, the validity ranges are in order, and every rotation is backed by a consistency proof | A fingerprint differs, the ranges overlap, or a rotation has no proof that verifies | A key has no supplied fingerprint, no fingerprints were supplied, or a fingerprint was supplied for a key the export does not list (the log may have rotated to it after the export ends) |

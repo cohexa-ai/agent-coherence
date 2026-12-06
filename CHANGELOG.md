@@ -235,7 +235,8 @@ Alpha — APIs may change before `v1.0`.
   personal data; one withheld anyway fails the records check, and a
   withheld gap entry still makes the gaps check answer cannot tell. A
   subset export answers cannot tell about gap entries because a leaf it
-  leaves out may be one. Every file is JSON restricted to
+  leaves out may be one, and about each withheld record it carries because
+  a tombstone it leaves out may also name that record. Every file is JSON restricted to
   ASCII object keys, strings and integers up to 2^53 - 1, so the canonical
   form is exact. The verifier reads the export, the key fingerprints the
   auditor received apart from it (`--keys`) and the checkpoints the auditor

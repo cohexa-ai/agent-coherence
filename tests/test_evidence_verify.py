@@ -364,10 +364,21 @@ def test_subset_export_proves_its_leaves_but_cannot_tell_whether_one_it_leaves_o
     # A subset that simply left out a gap entry would otherwise pass like a full export.
     report = _verify("subset.export.json")
     assert set(_verdicts(report)) == FULL_CHECKS - {"tree"} | {"inclusion"}
-    _all_pass_except(report, gaps="cannot_tell")
+    _all_pass_except(report, records="cannot_tell", gaps="cannot_tell")
     [finding] = _findings(report, "gaps", "cannot_tell")
     assert "carries 3 of the 12 leaves" in finding.message and "only a full export" in finding.message
     assert report.kind == "subset" and report.verdict == "cannot_tell"
+
+
+def test_subset_cannot_tell_whether_a_tombstone_it_leaves_out_also_names_a_withheld_record() -> None:
+    # A full export shows every tombstone that names a withheld record; a subset shows only those it carries,
+    # so it cannot show every party that ordered the redaction.
+    report = _verify("subset.export.json")
+    [finding] = _findings(report, "records", "cannot_tell")
+    assert (finding.first_seq, finding.end_seq) == (3, 4)
+    assert "leaf 3 is withheld" in finding.message and "only a full export" in finding.message
+    assert _findings(report, "records", "pass")
+    assert _verdicts(_verify("valid.export.json"))["records"] == "pass"
 
 
 def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
@@ -375,7 +386,7 @@ def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
     proof = document["entries"][1]["inclusion_proof"]
     proof[0] = proof[1]
     report = _verify(document)
-    _all_pass_except(report, inclusion="fail", gaps="cannot_tell")
+    _all_pass_except(report, records="cannot_tell", inclusion="fail", gaps="cannot_tell")
     assert [f.first_seq for f in _findings(report, "inclusion", "fail")] == [document["entries"][1]["seq"]]
 
 
@@ -396,7 +407,7 @@ def test_a_subset_checkpoint_from_a_fork_at_a_size_not_a_power_of_two_fails_cons
     assert (forked["tree_size"], forked["key_id"]) == (10, "k2")
     assert forked["root_hash"] != _load("subset.export.json")["checkpoints"][2]["root_hash"]
     report = _verify("forked_checkpoint_subset.export.json", anchors=None)
-    _all_pass_except(report, consistency="fail", anchors="cannot_tell", gaps="cannot_tell")
+    _all_pass_except(report, records="cannot_tell", consistency="fail", anchors="cannot_tell", gaps="cannot_tell")
     assert [f.message for f in _findings(report, "consistency", "fail")] == [
         "the consistency proof from size 10 to size 12 does not verify"]
     assert report.verdict == "fail"
@@ -404,13 +415,13 @@ def test_a_subset_checkpoint_from_a_fork_at_a_size_not_a_power_of_two_fails_cons
 
 def test_subset_of_a_rewritten_and_resigned_history_cannot_tell_without_supplied_anchors() -> None:
     report = _verify("rewritten_subset.export.json", anchors=None)
-    _all_pass_except(report, anchors="cannot_tell", gaps="cannot_tell")
+    _all_pass_except(report, records="cannot_tell", anchors="cannot_tell", gaps="cannot_tell")
     assert report.verdict == "cannot_tell"
 
 
 def test_subset_of_a_rewritten_and_resigned_history_fails_against_the_supplied_anchors() -> None:
     report = _verify("rewritten_subset.export.json")
-    _all_pass_except(report, anchors="fail", gaps="cannot_tell")
+    _all_pass_except(report, records="cannot_tell", anchors="fail", gaps="cannot_tell")
     assert report.verdict == "fail"
 
 
@@ -549,9 +560,10 @@ TAMPERING = [
      {"consistency": "fail", "keys": "fail"}, set()),
     ("no checkpoint at the tree size", VALID, _drop_head_checkpoint, {"consistency": "fail"}, set()),
     ("no checkpoint at the subset's tree size", SUBSET, _drop_head_checkpoint,
-     {"inclusion": "fail", "consistency": "fail", "anchors": "fail", "gaps": "cannot_tell"}, set()),
+     {"records": "cannot_tell", "inclusion": "fail", "consistency": "fail", "anchors": "fail",
+      "gaps": "cannot_tell"}, set()),
     ("no subset checkpoint at an anchored size", SUBSET, _drop_first_checkpoint,
-     {"anchors": "fail", "gaps": "cannot_tell"}, set()),
+     {"records": "cannot_tell", "anchors": "fail", "gaps": "cannot_tell"}, set()),
     ("two checkpoints at one size sign different roots", VALID, _duplicate_checkpoint_over_another_root,
      {"signatures": "fail", "consistency": "fail", "tree": "fail", "keys": "fail"}, set()),
     ("an anchored object's second version over a rewritten root", VALID,

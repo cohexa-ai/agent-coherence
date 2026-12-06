@@ -8323,7 +8323,7 @@ and "cannot tell" is never counted as a pass:
 
 | Check | What it covers |
 |---|---|
-| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves (only a record may be withheld) |
+| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves (only a record may be withheld); in a subset export each withheld leaf is "cannot tell", since a tombstone it leaves out may also name it |
 | `tree` / `inclusion` | A full export's leaves against every checkpoint root; a subset export's inclusion proofs |
 | `keys` | Fingerprints against the supplied ones, validity ranges, a consistency proof across each key rotation |
 | `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature |

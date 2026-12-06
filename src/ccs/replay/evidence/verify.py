@@ -226,9 +226,17 @@ def _check_records(context: _Context) -> CheckResult:
           for entry in export.entries for problem in _entry_problems(entry, context)),
     ]
     if not findings:
-        withheld = sum(entry.leaf is None for entry in export.entries)
+        withheld = [entry.seq for entry in export.entries if entry.leaf is None]
         findings.append(Finding(PASS, f"{len(export.entries)} leaves are well formed and every payload matches its "
-                                      f"digest; leaves withheld under a signed tombstone: {withheld}"))
+                                      f"digest; leaves withheld under a signed tombstone: {len(withheld)}"))
+        if export.kind == "subset":
+            # Leaving a tombstone out of a subset hides who else ordered a redaction.
+            findings.extend(
+                Finding(CANNOT_TELL, f"leaf {seq} is withheld, and a tombstone this subset leaves out may also "
+                                     f"name it: only a full export shows every party that ordered its redaction",
+                        seq, seq + 1)
+                for seq in withheld
+            )
     return CheckResult("records", tuple(findings))
 
 
