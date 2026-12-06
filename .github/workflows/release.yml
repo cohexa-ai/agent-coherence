@@ -75,9 +75,9 @@ jobs:
       # checkout holds only the tag that runs. The tagged commit must be on
       # main or on the tag's own release/X.Y.x line, read through gh's
       # compare API; when GitHub does not answer, the release stops. The
-      # pre-release and Latest marks are
-      # decided again in the github-release job, just before the release is
-      # created (--no-latest skips the tag lookup here).
+      # pre-release and Latest marks are decided again in the github-release
+      # job, just before the release is created (--no-latest skips the tag
+      # lookup here).
       - name: Verify tag matches package version
         id: release-tag
         env:
