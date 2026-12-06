@@ -46,8 +46,12 @@ from ccs.cli._coherence_client import (
     resolve_endpoint,
 )
 from ccs.cli._coherence_client import (
+    get as _coordinator_get,
+)
+from ccs.cli._coherence_client import (
     post as _coordinator_post,
 )
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND, check_joined_backend, selected_backend_kind
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_CLAIMED_REASON,
     COMMIT_UNCONFIRMED_REASON,
@@ -544,7 +548,13 @@ class SubstrateCoordinatorSession:
     the file (#305, #499); no retry clears it. A ``.coherence`` that is a
     symlink or not a directory, or that holds a symlink, FIFO, socket or
     device, raises :class:`~ccs.core.exceptions.CoherenceDirRefused` before
-    anything is probed or written (#498); no retry clears it. The
+    anything is probed or written (#498); no retry clears it. A start the
+    store gate refuses (a workspace pinned to Postgres started without
+    ``CCS_REGISTRY_URL`` included) and, with ``CCS_REGISTRY_URL`` set, a
+    running coordinator whose ``/status`` does not say it serves from Postgres
+    or cannot be read, raise the typed
+    :class:`~ccs.core.exceptions.BackendBindRefused`, naming its cause, before
+    any principal is claimed. The
     coordinator's failure envelope (#259) or an HTTP 5xx (#433) on a read leg
     raises the typed :class:`~ccs.core.exceptions.CoordinatorFailed`; any other
     answer that decides nothing keeps the plain error. A request refused for its caller
@@ -595,9 +605,29 @@ class SubstrateCoordinatorSession:
             raise CoordinatorUnreachable(
                 f"substrate coordinator endpoint unresolved (fail-closed): {exc}"
             ) from exc
+        self._check_the_store_it_joined()
         session_id, mint_nonce = str(uuid.uuid4()), secrets.token_urlsafe(32)
         principal = self._claim_principal(session_id, mint_nonce)
         self._session_id, self._mint_nonce, self._principal = session_id, mint_nonce, principal
+
+    def _check_the_store_it_joined(self) -> None:
+        """With Postgres selected, refuse a coordinator whose ``/status`` does
+        not say it serves from Postgres, or cannot be read, before any claim:
+        another start may have left a SQLite coordinator running here. A
+        coordinator this session started itself names the store its
+        environment selects, so the check needs no word on who started it.
+        With nothing selected no ``/status`` is read."""
+        if selected_backend_kind() != POSTGRES_BACKEND:
+            return
+        check_joined_backend(self._default_status())
+
+    def _default_status(self) -> dict | None:
+        """The default ``/status`` answer, or ``None`` when it cannot be read."""
+        try:
+            status = _coordinator_get(self._endpoint, "/status")
+        except (CoordinatorUnavailable, urllib.error.HTTPError):
+            return None
+        return status if isinstance(status, dict) else None
 
     @property
     def session_id(self) -> str:
@@ -628,8 +658,9 @@ class SubstrateCoordinatorSession:
         """Claim ``session_id``'s caller principal presenting ``mint_nonce``. The
         principal and the nonce are held in memory for the session's life: a
         long-lived caller never looks a principal up by the identity it names
-        (KTD5) — accident-resistance, not unreadability, since the coordinator
-        stores every principal in ``.coherence/state.db``. ``None`` when the
+        — accident-resistance, not unreadability, since the coordinator stores
+        every principal in its store (``.coherence/state.db``, or the Postgres
+        store it keeps its state in). ``None`` when the
         coordinator issues none (404). A refused or unconfirmed claim RAISES,
         like every other coordinator failure here (fail-closed); nothing is
         re-minted. A claim that got no answer at all raises

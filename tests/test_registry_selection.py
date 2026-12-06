@@ -55,6 +55,7 @@ from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
 from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_handle, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.adapters.substrate import SubstrateCoordinatorSession
 from ccs.coordinator import backend_selection
 from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
 from ccs.coordinator.backend_selection import (
@@ -1570,6 +1571,11 @@ def test_a_postgres_selected_spawner_refuses_to_join_a_sqlite_coordinator(
             # coordinator. No managed globs, so the policy check cannot refuse first.
             with pytest.raises(BackendBindRefused) as refused:
                 CoherentVolume(tmp_path, managed=(), on_error="strict")
+            assert refused.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+            assert "serves this workspace from SQLite" in str(refused.value)
+            # So does a substrate session.
+            with pytest.raises(BackendBindRefused) as refused:
+                SubstrateCoordinatorSession(tmp_path, managed=())
             assert refused.value.cause == BIND_CAUSE_BACKEND_MISMATCH
             assert "serves this workspace from SQLite" in str(refused.value)
     finally:
