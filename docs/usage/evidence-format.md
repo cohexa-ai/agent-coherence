@@ -251,9 +251,11 @@ restart, it appends a **gap** leaf whose header names the span it missed:
 
 A `reason` and other fields are allowed. The verifier answers "cannot tell"
 for each gap entry and names the span: records from it may be missing. A gap
-entry can never be withheld, and a subset export answers "cannot tell" for
-the leaves it leaves out, so neither a redaction nor a subset hides a gap
-entry.
+entry can never be withheld: one withheld anyway fails the `records` check,
+and because its leaf hash still shows it is a gap entry, the `gaps` check
+answers "cannot tell" for it too, without a span to name. A subset export
+answers "cannot tell" for the leaves it leaves out, so neither a redaction
+nor a subset hides a gap entry.
 
 ## Full and subset exports
 
@@ -365,7 +367,7 @@ terminal; `--json` prints the same strings JSON-escaped.
 | `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature verifies under a listed key valid at its size | One does not | — |
 | `consistency` | Adjacent checkpoints are consistent, all belong to the export's log, and the last is at `tree_size` | A proof is missing or does not verify, two checkpoints at one size sign different roots, or the last checkpoint is not at `tree_size` | — |
 | `anchors` | Every supplied anchored checkpoint matches the export and is under a compliance lock, and the last one is at `tree_size` | One belongs to another log, differs from the export's root at its size, lies beyond the end of the export, has a signature that does not verify, or (in a subset) has no checkpoint of the same size in the export to compare with | No anchored checkpoints were supplied, one is not under a compliance lock in force, or leaves lie after the last one counted (naming them) |
-| `gaps` | The export is full and no leaf is a gap entry | — | A leaf is a gap entry, naming its span, or the export is a subset, whose left-out leaves may be gap entries |
+| `gaps` | The export is full and no leaf is a gap entry | — | A leaf is a gap entry, naming its span unless the entry is withheld, or the export is a subset, whose left-out leaves may be gap entries |
 
 The verification fails when any check fails. Otherwise it cannot tell when
 any check cannot tell, and it passes only when every check passes.
@@ -409,7 +411,8 @@ With `--json` the report is one JSON object: the overall `verdict`
 `verdict` and its `findings`), and the export's `unverified_claims`. A
 finding has a `verdict` and a `message`, and when it concerns particular
 leaves, `first_seq` and `end_seq` (the leaves `first_seq <= seq < end_seq`);
-a gap finding also has the span as `from_ms` and `to_ms`.
+a finding about a gap entry the export carries also has its span as
+`from_ms` and `to_ms`.
 
 The same verification is available in Python:
 

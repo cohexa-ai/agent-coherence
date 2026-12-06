@@ -291,9 +291,12 @@ def test_gap_entry_cannot_tell_and_names_the_range() -> None:
 def test_a_gap_entry_withheld_under_a_signed_tombstone_fails() -> None:
     # Before the leaf hash committed to the kind, this export passed: the withheld gap left no gap to report.
     report = _verify("gap_withheld.export.json", anchors="gap_withheld.anchors.json")
-    _all_pass_except(report, records="fail")
+    _all_pass_except(report, records="fail", gaps="cannot_tell")
     [finding] = _findings(report, "records", "fail")
     assert (finding.first_seq, "only a record may be withheld" in finding.message) == (6, True)
+    # The leaf hash says leaf 6 is a gap entry, so the gaps check cannot pass; its span is withheld with it.
+    [gap] = _findings(report, "gaps", "cannot_tell")
+    assert (gap.first_seq, gap.end_seq, gap.from_ms, gap.to_ms) == (6, 7, None, None)
     assert report.verdict == "fail"
 
 
@@ -510,7 +513,7 @@ TAMPERING = [
     ("withheld leaf keeps another hash", VALID, lambda e, a: e["entries"][3].update(body_sha256="0" * 64),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {9}),
     ("withheld record relabelled a gap", VALID, lambda e, a: e["entries"][3].update(kind="gap"),
-     {"records": "fail", "tree": "fail", "anchors": "fail"}, {3, 9}),
+     {"records": "fail", "tree": "fail", "anchors": "fail", "gaps": "cannot_tell"}, {3, 9}),
     ("withheld record moved to another seq", SUBSET, lambda e, a: e["entries"][0].update(seq=2),
      {"records": "fail", "inclusion": "fail", "gaps": "cannot_tell"}, {2}),
     ("tombstone keeps a malformed hash", SUBSET, _subset_without_the_withheld_leaf,

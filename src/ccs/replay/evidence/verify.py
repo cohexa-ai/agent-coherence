@@ -588,6 +588,12 @@ def _check_gaps(context: _Context) -> CheckResult:
                              f"{_utc(end)}, so records from that span may be missing", seq, seq + 1, start, end)
         for seq, (start, end) in gaps
     ]
+    # The records check fails a withheld gap entry; this check still says the leaf is one, as its hash shows.
+    findings.extend(
+        Finding(CANNOT_TELL, f"leaf {entry.seq} is a withheld gap entry: its span is withheld with it, so records "
+                             f"from a span this export does not show may be missing", entry.seq, entry.seq + 1)
+        for entry in export.entries if entry.leaf is None and entry.withheld_kind == "gap"
+    )
     if export.kind == "subset":
         # Leaving a gap entry out of a subset hides it as well as withholding it would.
         carried = len({entry.seq for entry in export.entries if entry.seq < export.tree_size})

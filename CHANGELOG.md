@@ -232,8 +232,10 @@ Alpha — APIs may change before `v1.0`.
   entries name a span the writer missed, and a subset export carries
   inclusion proofs. Only a record may be withheld: a gap entry or a
   tombstone stays readable in every export, so neither may hold personal
-  data, and a subset export answers cannot tell about gap entries because a
-  leaf it leaves out may be one. Every file is JSON restricted to
+  data; one withheld anyway fails the records check, and a withheld gap
+  entry still makes the gaps check answer cannot tell. A subset export
+  answers cannot tell about gap entries because a leaf it leaves out may be
+  one. Every file is JSON restricted to
   ASCII object keys, strings and integers up to 2^53 - 1, so the canonical
   form is exact. The verifier reads the export, the key fingerprints the
   auditor received apart from it (`--keys`) and the checkpoints the auditor
