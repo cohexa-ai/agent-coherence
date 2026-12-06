@@ -167,11 +167,11 @@ def build_log(size: int = 12, *, sign_tombstone: bool = True, gap_seq: int | Non
 # --- exports and the auditor's inputs -----------------------------------------
 
 
-def checkpoint(log: Log, size: int, key_id: str) -> dict:
+def checkpoint(log: Log, size: int, key_id: str, log_id: str = LOG_ID) -> dict:
     body = {
         "format_version": 1,
         "key_id": key_id,
-        "log_id": LOG_ID,
+        "log_id": log_id,
         "root_hash": mth(log.hashes[:size]).hex(),
         "time_ms": BASE_MS + size * 60_000,
         "tree_size": size,
@@ -218,16 +218,16 @@ def export(log: Log, checkpoints: tuple[tuple[int, str], ...] = CHECKPOINTS, *,
     return document
 
 
-def anchors(log: Log, checkpoints: tuple[tuple[int, str], ...] = CHECKPOINTS) -> dict:
+def anchors(log: Log, checkpoints: tuple[tuple[int, str], ...] = CHECKPOINTS, log_id: str = LOG_ID) -> dict:
     return {
         "anchors": [
             {
-                "checkpoint": checkpoint(log, size, key_id),
+                "checkpoint": checkpoint(log, size, key_id, log_id),
                 "retention": {
                     "fetched_at": "2026-02-01T00:00:00Z",
                     "mode": "compliance",
                     "retain_until": "2033-01-01T00:00:00Z",
-                    "source": f"s3://example-anchor-bucket/{LOG_ID}/checkpoint-{size:06d}.json",
+                    "source": f"s3://example-anchor-bucket/{log_id}/checkpoint-{size:06d}.json",
                 },
             }
             for size, key_id in checkpoints
@@ -257,6 +257,8 @@ def vectors() -> dict[str, dict]:
         "valid.export.json": valid_export,
         "anchors.json": anchors(valid),
         "anchors_through_10.json": anchors(valid, CHECKPOINTS[:3]),
+        # The same leaves and keys under another log id: signatures and roots match, the log does not.
+        "other_log.anchors.json": anchors(valid, log_id="test-log-2"),
         "keys.json": fingerprints(),
         "keys_wrong_fingerprint.json": fingerprints(k2=sha(test_only_key("k3").public_key().public_bytes_raw()).hex()),
         "edited_payload.export.json": edited,

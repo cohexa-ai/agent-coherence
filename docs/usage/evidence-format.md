@@ -300,6 +300,8 @@ An anchored checkpoint counts toward coverage only when its mode is
 `compliance` and its lock had not expired when fetched (`retain_until` is
 later than `fetched_at`). Otherwise the verifier answers "cannot tell" for
 it.
+An anchored checkpoint whose `log_id` is not the export's fails: one key
+may sign several logs, and coverage counts only for the log it names.
 
 On Amazon S3 with Object Lock, for example, fetch each anchored object by
 version id, and its retention:
@@ -316,6 +318,10 @@ lock can be removed by a user with the right permission, so record it as
 
 ## What the verifier checks
 
+The text report escapes control and format characters taken from the
+export, so a crafted identifier cannot rewrite the terminal; `--json`
+prints the same strings JSON-escaped.
+
 | Check | Pass | Fail | Cannot tell |
 |---|---|---|---|
 | `records` | The leaves are listed as the export's kind requires; every carried leaf has exactly the fields its kind allows and its `seq` matches its position; only records carry a payload, and each matches its digest; every tombstone is signed, names an actor, a key and an earlier leaf, and keeps that leaf's hash; every gap entry's span is in order; and every withheld leaf has a signed tombstone that names it | Any of these does not hold, naming the leaf | — |
@@ -324,7 +330,7 @@ lock can be removed by a user with the right permission, so record it as
 | `keys` | Every key's fingerprint equals the supplied one, the validity ranges are in order, and every rotation is backed by a consistency proof | A fingerprint differs, the ranges overlap, or a rotation has no proof that verifies | A key has no supplied fingerprint, or no fingerprints were supplied |
 | `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature verifies under a listed key valid at its size | One does not | — |
 | `consistency` | Adjacent checkpoints are consistent, all belong to the export's log, and the last is at `tree_size` | A proof is missing or does not verify, two checkpoints at one size sign different roots, or the last checkpoint is not at `tree_size` | — |
-| `anchors` | Every supplied anchored checkpoint matches the export and is under a compliance lock, and the last one is at `tree_size` | One differs from the export's root at its size, lies beyond the end of the export, has a signature that does not verify, or (in a subset) has no checkpoint of the same size in the export to compare with | No anchored checkpoints were supplied, one is not under a compliance lock in force, or leaves lie after the last one counted (naming them) |
+| `anchors` | Every supplied anchored checkpoint matches the export and is under a compliance lock, and the last one is at `tree_size` | One belongs to another log, differs from the export's root at its size, lies beyond the end of the export, has a signature that does not verify, or (in a subset) has no checkpoint of the same size in the export to compare with | No anchored checkpoints were supplied, one is not under a compliance lock in force, or leaves lie after the last one counted (naming them) |
 | `gaps` | No carried leaf is a gap entry | — | One is, naming its span |
 
 The verification fails when any check fails. Otherwise it cannot tell when

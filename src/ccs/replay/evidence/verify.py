@@ -518,6 +518,9 @@ def _check_anchors(context: _Context) -> CheckResult:
 def _anchor_finding(context: _Context, anchor: AnchoredCheckpoint) -> Finding:
     cp, export = anchor.checkpoint, context.export
     prefix = f"anchored checkpoint at size {cp.tree_size}"
+    if cp.log_id != export.log_id:
+        # One key may sign several logs with identical leaves; coverage only counts for this log.
+        return Finding(FAIL, f"{prefix}: it belongs to log {cp.log_id!r}, not to this export's log")
     if _checkpoint_signature_problem(context, cp):
         return Finding(FAIL, f"{prefix}: its signature does not verify (see the signatures check)")
     if cp.tree_size > export.tree_size:

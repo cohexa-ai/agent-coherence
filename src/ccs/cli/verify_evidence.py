@@ -92,6 +92,11 @@ def _read(path: Path, parse: Callable[[Any], _Parsed]) -> _Parsed:
         raise EvidenceFormatError(message if message.startswith(str(path)) else f"{path}: {message}") from exc
 
 
+def _printable(text: str) -> str:
+    """Escape control and format characters an export could use to rewrite the terminal."""
+    return "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in text)
+
+
 def _human(report: EvidenceReport) -> str:
     lines = [f"Evidence export: {report.kind}, log {report.log_id!r}, tree size {report.tree_size}, "
              f"format version {report.format_version}"]
@@ -103,7 +108,7 @@ def _human(report: EvidenceReport) -> str:
                      f"inside an export are not verified and count for nothing; supply the anchored checkpoints "
                      f"with --anchors.")
     lines.append(f"Verdict: {_LABELS[report.verdict]}")
-    return "\n".join(lines)
+    return "\n".join(_printable(line) for line in lines)
 
 
 if __name__ == "__main__":

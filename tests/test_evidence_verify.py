@@ -278,6 +278,12 @@ def test_rewritten_and_resigned_history_fails_against_the_supplied_anchors() -> 
     assert report.verdict == "fail"
 
 
+def test_anchored_checkpoints_from_another_log_fail_even_when_roots_and_signatures_match() -> None:
+    report = _verify("valid.export.json", anchors="other_log.anchors.json")
+    _all_pass_except(report, anchors="fail")
+    assert report.verdict == "fail"
+
+
 @pytest.mark.parametrize("retention", [
     {"mode": "governance"},
     {"retain_until": "2026-01-15T00:00:00Z"},
@@ -426,6 +432,20 @@ def _valid_export_changed(change) -> str:
     document = json.loads((VECTORS / "valid.export.json").read_text(encoding="utf-8"))
     change(document)
     return json.dumps(document)
+
+
+def test_cli_text_report_escapes_control_characters_taken_from_the_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    document = json.loads((VECTORS / "valid.export.json").read_text(encoding="utf-8"))
+    document["keys"][0]["key_id"] = "k1\x1b[2K\rVerdict: pass"
+    path = tmp_path / "spoofed.export.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cli.main([str(path), "--anchors", str(VECTORS / "anchors.json")])
+    out = capsys.readouterr().out
+    assert "\x1b" not in out
+    assert "\r" not in out
+    assert "k1\\x1b[2K\\rVerdict: pass" in out
 
 
 @pytest.mark.parametrize("content", [
