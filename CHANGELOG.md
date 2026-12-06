@@ -363,6 +363,19 @@ Alpha — APIs may change before `v1.0`.
   sections. It fails when a block imports a name that does not exist, calls a
   method its class does not have, or passes arguments the method does not take,
   and it checks each `Class.member` the prose names.
+- **The docs no longer call the library "the verified record"
+  ([#616](https://github.com/Cohexa-ai/agent-coherence/issues/616)).**
+  The README and `docs/why-coherence-matters.md` called `agent-coherence` the
+  verified record for the state agents share. This package's coordinator keeps
+  current state and a count of refusals, and by default no history of each
+  commit. The README now says what is tracked and what is kept. It says a stale
+  write to a managed path is never silently applied on `CoherentVolume` and the
+  MCP tools, that the Claude Code hooks deny one only in strict mode, and that
+  `CCSStore` and the other framework adapters do not refuse one. It links the
+  guide's "Limits and boundaries" section. `docs/why-coherence-matters.md` now
+  calls coherence a check on shared artifact state, not a record or a ledger. A
+  new test fails if "verified record" or "ledger" appears again in the README,
+  the guide or that page.
 
 ### Fixed
 
