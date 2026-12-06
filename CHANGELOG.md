@@ -376,6 +376,32 @@ Alpha — APIs may change before `v1.0`.
   calls coherence a check on shared artifact state, not a record or a ledger. A
   new test fails if "verified record" or "ledger" appears again in the README,
   the guide or that page.
+- **The README benchmark table matches its result files
+  ([#664](https://github.com/Cohexa-ai/agent-coherence/issues/664)).**
+  The real-workload table gave Reads:Writes as 8:3 for code review and 8:4 for
+  high-churn. The result files under `benchmarks/results/langgraph_real/`
+  record 15:4 and 8:5, counting the setup write that seeds the shared artifact,
+  and the table and the guide now use those counts. The caption now says the
+  graphs call a fake chat model, and that the token counts estimate the
+  artifact content store reads and writes move, not tokens a model used. A new
+  test checks every row against its result file.
+- **TC-1 is described as the sweep it runs
+  ([#650](https://github.com/Cohexa-ai/agent-coherence/issues/650)).**
+  The README, the guide and `docs/reproduce.md` described TC-1 as one agent
+  whose source drifts. The sweep runs four agents that write at 5% of their
+  actions and varies how often the source changes, so some of its re-fetches
+  follow a peer's write, and the docs now say so. The 30% crossover is now
+  given as `r ≈ 0.32`, interpolated between the `r = 0.30` and `r = 0.35`
+  samples. The docs and two examples said `r ≈ 0.31`, and the pre-registration
+  called it directly observed. The PASS verdict and its thresholds are
+  unchanged, and the `0.9.3` entry keeps its wording. `docs/reproduce.md` said
+  the seeded sweep reproduces `benchmarks/results/cost_sweep_published.json`
+  byte for byte. The code it was committed with still does. Later changes to
+  how invalidations are applied move every savings figure by less than 0.1
+  percentage points, so current code does not match it byte for byte, and
+  `docs/reproduce.md` and the pre-registration now say so. The README points
+  to the full-grid command, since `tools/run_cost_sweep.py` with no flags runs
+  a smaller grid.
 
 ### Fixed
 

@@ -73,12 +73,12 @@ The table is also machine-checked against the test suite: the packaged claim lad
 | Workload | Agents | Reads:Writes | Hit rate | Savings |
 |---|---|---|---|---|
 | Planning (read-heavy) | 4 | 12:1 | 75% | **69%** |
-| Code review (moderate) | 3 | 8:3 | 60% | **47%** |
-| High-churn (write-heavy) | 4 | 8:4 | 50% | **29%** |
+| Code review (moderate) | 3 | 15:4 | 60% | **47%** |
+| High-churn (write-heavy) | 4 | 8:5 | 50% | **29%** |
 
-*Measured on real LangGraph graphs; see [docs/reproduce.md](docs/reproduce.md) and the [user guide](docs/guide.md#real-workload-benchmarks).*
+*Measured on real LangGraph graphs that call a fake chat model, not a live one. Token counts are estimates of the artifact content that store reads and writes move, not tokens a model used. In the code-review and high-churn rows, Writes include the setup write that seeds the shared artifact. To run them, see [Real-workload benchmarks](docs/guide.md#real-workload-benchmarks) in the user guide.*
 
-Those are the **spatial** savings (more agents sharing one artifact). The **temporal** dimension — a single agent whose source drifts between its turns — has its own pre-registered benchmark, **TC-1** (#116): a reproducible savings-regime map of how many re-fetches coherence-gating avoids as the change-rate rises. The metric is *re-fetches-avoided* — a proxy, a regime map, **not** a token/dollar invoice. Reproduce with `python tools/run_cost_sweep.py`; the locked verdict + numbers (PASS at n=50, crossover r≈0.31) live in [`benchmarks/cost_preregistration.md`](benchmarks/cost_preregistration.md). Shipped in `v0.9.3`.
+Those are the **spatial** savings (more agents sharing one artifact). The **temporal** dimension — a source that changes between turns — has its own pre-registered benchmark, **TC-1** (#116): a reproducible savings-regime map of how many re-fetches coherence-gating avoids as the change-rate rises. It runs four agents that write at 5% of their actions and sweeps how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. The metric is *re-fetches-avoided* — a proxy, a regime map, **not** a token/dollar invoice. Run the full grid with the command in [docs/reproduce.md](docs/reproduce.md#temporal-cost-sweep-tc-1) (`python tools/run_cost_sweep.py` with no flags runs a smaller, faster grid); the locked verdict + numbers (PASS at n=50; savings cross 30% at r≈0.32, interpolated between the r=0.30 and r=0.35 samples) live in [`benchmarks/cost_preregistration.md`](benchmarks/cost_preregistration.md). Shipped in `v0.9.3`.
 
 ## RAG & shared agent memory
 

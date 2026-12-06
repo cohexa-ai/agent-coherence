@@ -7815,14 +7815,15 @@ python benchmarks/langgraph_real/bench_high_churn.py
 
 Hit rate and savings are lower-bounded by write frequency: more writes mean more
 invalidations, more misses. The planning workload has 1 write and 12 reads (75% hit
-rate). The high-churn workload has 4 writes and 8 reads (50% hit rate).
+rate). The high-churn workload has 5 writes and 8 reads (50% hit rate),
+counting the setup write that seeds the shared artifact.
 
 For the simulation-based results from the paper (84–95% savings), see
 [reproduce.md](reproduce.md).
 
 ### Temporal cost: source drift between turns (TC-1)
 
-The table above is the **spatial** dimension — savings grow with more agents sharing one artifact. The **temporal** dimension is orthogonal: a *single* agent (a RAG/memory reader) whose source drifts between its turns, where coherence-gating avoids re-fetching a chunk that didn't change. TC-1 is the pre-registered benchmark for it — a savings-regime map across change-rate × answer-sensitivity:
+The table above is the **spatial** dimension — savings grow with more agents sharing one artifact. The **temporal** dimension is orthogonal: the source changes between turns, and coherence-gating avoids re-fetching an artifact that didn't change. TC-1 is the pre-registered benchmark for it — a savings-regime map across change-rate × answer-sensitivity. It runs four agents that write at 5% of their actions and sweeps how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. To run it:
 
 ```bash
 python tools/run_cost_sweep.py --rates 0,0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.5,0.75,1.0 \
@@ -7830,7 +7831,7 @@ python tools/run_cost_sweep.py --rates 0,0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.5,0.7
 python tools/plot_cost_sweep.py    # savings-vs-change-rate curve
 ```
 
-PASS at n=50: savings stay ≥ 30% while the source changes fewer than ~3 turns in 10 (`r ≤ 0.30`), crossing below 30% at `r ≈ 0.31` and falling to 0 at constant churn. The metric is **re-fetches-avoided** — a proxy / regime map, not a token-dollar invoice (`tools/cost_to_tokens.py` gives an assumption-parameterized dollar translation). Verdict + distinguisher triage: [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). **Don't splice these numbers into the spatial table above.** Shipped in `v0.9.3` (#116).
+PASS at n=50: savings stay ≥ 30% while the source changes fewer than ~3 turns in 10 (`r ≤ 0.30`), crossing below 30% at `r ≈ 0.32` (interpolated between the `r = 0.30` and `r = 0.35` samples) and falling to 0 at constant churn. The metric is **re-fetches-avoided** — a proxy / regime map, not a token-dollar invoice (`tools/cost_to_tokens.py` gives an assumption-parameterized dollar translation). Verdict + distinguisher triage: [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). **Don't splice these numbers into the spatial table above.** Shipped in `v0.9.3` (#116).
 
 ---
 
