@@ -1265,6 +1265,64 @@ def test_postgres_is_selected_when_configured(tmp_path: Path) -> None:
     assert not arguments.db_path.exists()
 
 
+@pytest.mark.real_substrate
+def test_unreachable_postgres_fails_to_bind_never_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A store nothing answers for refuses the start as unreachable, and the
+    server neither keeps its state in SQLite instead nor pins the workspace."""
+    owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _hold_the_workspace_lock(tmp_path)
+    _select_url(monkeypatch, f"postgresql://ccs_app@127.0.0.1:{_closed_port()}/ccs")
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    assert err.cause == BIND_CAUSE_STORE_UNAVAILABLE
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+    assert read_pin(tmp_path) is None
+
+
+_SCRAM_DSN_VARIABLE = "CCS_TEST_PG_SCRAM_DSN"
+
+
+def _scram_owner_dsn() -> str:
+    dsn = os.environ.get(_SCRAM_DSN_VARIABLE)
+    if not dsn:
+        pytest.skip(f"set {_SCRAM_DSN_VARIABLE} (owner DSN on a server that asks for SCRAM passwords) to run this test")
+    pytest.importorskip("psycopg", reason="the coordinator-role tests need the coherent-row extra")
+    return dsn
+
+
+def _scram_verifier_is_stored(store: AppRoleStore) -> bool:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(store.owner_dsn) as conn:
+        query = "SELECT rolpassword LIKE 'SCRAM-SHA-256$%%' FROM pg_catalog.pg_authid WHERE rolname = %s"
+        (scram,) = conn.execute(query, (store.app_role,)).fetchone()
+    return bool(scram)
+
+
+@pytest.mark.real_substrate
+def test_a_password_file_authenticates_a_scram_login(tmp_path: Path) -> None:
+    """On a server that asks every login for a SCRAM password, the
+    coordinator's role logs in with the password file's first line, and is
+    refused without it."""
+    dsn = _scram_owner_dsn()
+    password = uuid4().hex
+    with app_role_store(dsn) as store:
+        store.run(f"ALTER ROLE {store.app_role} PASSWORD '{password}'")
+        assert _scram_verifier_is_stored(store)
+        env = {"CCS_REGISTRY_URL": store.url(), "CCS_REGISTRY_SCHEMA": store.schema}
+        with pytest.raises(BackendBindRefused) as refused:
+            open_selected_registry(read_backend_selection(env), _arguments(tmp_path), tenant=_TENANT)
+        password_file = _private_file(tmp_path, f"{password}\n".encode())
+        selection = read_backend_selection({**env, "CCS_REGISTRY_PASSWORD_FILE": str(password_file)})
+        registry = open_selected_registry(selection, _arguments(tmp_path), tenant=_TENANT)
+        try:
+            registry.register_artifact(Artifact(id=uuid4(), name="plan.md", version=1), "body")
+        finally:
+            registry.close()
+    assert refused.value.cause == BIND_CAUSE_STORE_UNAVAILABLE
+    _assert_not_echoed(refused.value, password)
+    assert password not in repr(selection)
+
+
 # --- live: the server on a provisioned store ------------------------------------
 
 

@@ -47,6 +47,7 @@ import pytest
 import ccs
 from ccs.adapters import coherent_volume
 from ccs.adapters.claude_code import lifecycle
+from ccs.adapters.claude_code.backend_pin import read_pin
 from ccs.adapters.claude_code.coordinator_server import (
     CoordinatorHTTPServer,
     session_to_agent_id,
@@ -89,6 +90,7 @@ from ccs.testing.process_harness import (
     run_park_after_ack,
 )
 from ccs.testing.substrate_conformance import ConformanceSubstrate, InMemoryStore
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 
 # Spawns real processes that race each other: run with -n 0 (tests/conftest.py).
 pytestmark = pytest.mark.serial
@@ -402,20 +404,17 @@ def _sid() -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_two_client_processes_racing_commits_exactly_one_wins(
-    coordinator_workspace_no_sweep: Path,
-) -> None:
-    coordinator_workspace = coordinator_workspace_no_sweep
+def _racing_commits_exactly_one_wins(workspace: Path) -> None:
     harness = ProcessRaceHarness(timeout_sec=60.0)
     result = harness.race(
         [
             ContenderSpec(
                 _child_read_then_race_commit,
-                args=(str(coordinator_workspace), _sid(), "A"),
+                args=(str(workspace), _sid(), "A"),
             ),
             ContenderSpec(
                 _child_read_then_race_commit,
-                args=(str(coordinator_workspace), _sid(), "B"),
+                args=(str(workspace), _sid(), "B"),
                 delay_seconds=0.05,
             ),
         ]
@@ -431,10 +430,8 @@ def test_two_client_processes_racing_commits_exactly_one_wins(
     assert losers[0]["current_version"] == winners[0]["version"]
 
 
-def test_pessimistic_holder_blocks_occ_committer_with_other_holder(
-    coordinator_workspace_no_sweep: Path,
-) -> None:
-    ws = str(coordinator_workspace_no_sweep)
+def _holder_blocks_occ_committer(workspace: Path) -> None:
+    ws = str(workspace)
     holder_sid, occ_sid = _sid(), _sid()
     # Holder acquires EXCLUSIVE in its own OS process (then exits WITHOUT
     # session-stop — the grant persists; heartbeats stop).
@@ -450,11 +447,8 @@ def test_pessimistic_holder_blocks_occ_committer_with_other_holder(
     assert _version_of(pre) == _version_of(occ_pre)
 
 
-def test_zombie_fence_version_unmoved_stale_read_generation(coordinator_workspace: Path) -> None:
-    """The crown assertion: reclaim bumps the generation while the version
-    stands still; the zombie's commit is rejected by the fence — the case
-    version-CAS alone would have ADMITTED."""
-    ws = str(coordinator_workspace)
+def _zombie_fence_rejects_an_unmoved_version(workspace: Path) -> None:
+    ws = str(workspace)
     zombie_sid = _sid()
     pre = run_in_subprocess(ContenderSpec(_child_pre_read, args=(ws, zombie_sid)))
     version = _version_of(pre)
@@ -478,11 +472,8 @@ def test_zombie_fence_version_unmoved_stale_read_generation(coordinator_workspac
     assert body.get("current_version") == version, body
 
 
-def test_zombie_after_peer_commit_sees_version_mismatch(coordinator_workspace: Path) -> None:
-    """Precedence pin (RD-5 overlap): when a peer HAS committed after the
-    reclaim, the version leg fires first — the zombie sees version_mismatch,
-    not the fence reason."""
-    ws = str(coordinator_workspace)
+def _zombie_after_peer_commit_loses_on_version(workspace: Path) -> None:
+    ws = str(workspace)
     zombie_sid, peer_sid = _sid(), _sid()
     pre = run_in_subprocess(ContenderSpec(_child_pre_read, args=(ws, zombie_sid)))
     version = _version_of(pre)
@@ -509,16 +500,148 @@ def test_zombie_after_peer_commit_sees_version_mismatch(coordinator_workspace: P
     assert body.get("ok") is False and body["reason"] == "version_mismatch", body
 
 
+def _killed_coordinator_answers_typed_unavailable(workspace: Path) -> None:
+    ws = str(workspace)
+    sid = _sid()
+    run_in_subprocess(ContenderSpec(_child_pre_read, args=(ws, sid)))
+    stop_coordinator(workspace)
+    verdict = run_in_subprocess(ContenderSpec(_child_commit_expect_unavailable, args=(ws, sid)))
+    assert verdict == "typed-unavailable"
+
+
+def test_two_client_processes_racing_commits_exactly_one_wins(
+    coordinator_workspace_no_sweep: Path,
+) -> None:
+    _racing_commits_exactly_one_wins(coordinator_workspace_no_sweep)
+
+
+def test_pessimistic_holder_blocks_occ_committer_with_other_holder(
+    coordinator_workspace_no_sweep: Path,
+) -> None:
+    _holder_blocks_occ_committer(coordinator_workspace_no_sweep)
+
+
+def test_zombie_fence_version_unmoved_stale_read_generation(coordinator_workspace: Path) -> None:
+    """The crown assertion: reclaim bumps the generation while the version
+    stands still; the zombie's commit is rejected by the fence — the case
+    version-CAS alone would have ADMITTED."""
+    _zombie_fence_rejects_an_unmoved_version(coordinator_workspace)
+
+
+def test_zombie_after_peer_commit_sees_version_mismatch(coordinator_workspace: Path) -> None:
+    """Precedence pin: when a peer HAS committed after the
+    reclaim, the version leg fires first — the zombie sees version_mismatch,
+    not the fence reason."""
+    _zombie_after_peer_commit_loses_on_version(coordinator_workspace)
+
+
 def test_coordinator_killed_mid_run_yields_typed_unavailable(
     coordinator_workspace_no_sweep: Path,
 ) -> None:
-    coordinator_workspace = coordinator_workspace_no_sweep
-    ws = str(coordinator_workspace)
-    sid = _sid()
-    run_in_subprocess(ContenderSpec(_child_pre_read, args=(ws, sid)))
-    stop_coordinator(coordinator_workspace)
-    verdict = run_in_subprocess(ContenderSpec(_child_commit_expect_unavailable, args=(ws, sid)))
-    assert verdict == "typed-unavailable"
+    _killed_coordinator_answers_typed_unavailable(coordinator_workspace_no_sweep)
+
+
+# ---------------------------------------------------------------------------
+# The same five scenarios with the coordinator's state in Postgres. Each twin
+# selects a freshly provisioned store through the environment the coordinator
+# reads, and checks that the store served the run, so a coordinator that kept
+# its state in SQLite fails it.
+# ---------------------------------------------------------------------------
+
+_SELECTION_VARIABLES = ("CCS_REGISTRY_URL", "CCS_REGISTRY_SCHEMA", "CCS_REGISTRY_PASSWORD_FILE")
+
+
+@dataclass(frozen=True)
+class _OnPostgres:
+    root: Path
+    store: AppRoleStore
+
+
+@pytest.fixture
+def postgres_store(monkeypatch: pytest.MonkeyPatch) -> Iterator[AppRoleStore]:
+    """A provisioned store, selected for every coordinator this test starts."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    if sys.platform != "linux":
+        pytest.skip("a Postgres-backed coordinator needs a workspace disk that folds no names (Linux)")
+    with app_role_store(dsn) as store:
+        for name in _SELECTION_VARIABLES:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("CCS_REGISTRY_URL", store.url())
+        monkeypatch.setenv("CCS_REGISTRY_SCHEMA", store.schema)
+        yield store
+
+
+@pytest.fixture
+def postgres_workspace(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
+    """``coordinator_workspace`` on the store."""
+    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0.2, heartbeat_timeout_sec=1), postgres_store)
+    stop_coordinator(tmp_path)
+
+
+@pytest.fixture
+def postgres_workspace_no_sweep(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
+    """``coordinator_workspace_no_sweep`` on the store."""
+    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0, heartbeat_timeout_sec=600), postgres_store)
+    stop_coordinator(tmp_path)
+
+
+def _assert_the_coordinator_names_postgres(on_postgres: _OnPostgres) -> None:
+    status = get(resolve_endpoint(on_postgres.root), "/status")
+    assert status.get("registry_backend") == "postgres", status
+
+
+def _assert_the_store_kept_the_run(on_postgres: _OnPostgres) -> None:
+    """The workspace's tenant holds rows in the store, and no SQLite store
+    exists beside it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    pin = read_pin(on_postgres.root)
+    assert pin is not None, "no pin: the coordinator did not keep its state in Postgres"
+    store = on_postgres.store
+    with psycopg.connect(store.owner_dsn) as conn:
+        query = f"SELECT count(*) FROM {store.schema}.artifacts WHERE tenant_id = %s"
+        (rows,) = conn.execute(query, (pin.tenant,)).fetchone()
+    assert rows > 0
+    assert not (on_postgres.root / ".coherence" / "state.db").exists()
+
+
+def _run_on_postgres(on_postgres: _OnPostgres, scenario: Callable[[Path], None]) -> None:
+    _assert_the_coordinator_names_postgres(on_postgres)
+    scenario(on_postgres.root)
+    _assert_the_store_kept_the_run(on_postgres)
+
+
+@pytest.mark.real_substrate
+def test_two_client_processes_racing_commits_exactly_one_wins_on_postgres(
+    postgres_workspace_no_sweep: _OnPostgres,
+) -> None:
+    _run_on_postgres(postgres_workspace_no_sweep, _racing_commits_exactly_one_wins)
+
+
+@pytest.mark.real_substrate
+def test_pessimistic_holder_blocks_occ_committer_with_other_holder_on_postgres(
+    postgres_workspace_no_sweep: _OnPostgres,
+) -> None:
+    _run_on_postgres(postgres_workspace_no_sweep, _holder_blocks_occ_committer)
+
+
+@pytest.mark.real_substrate
+def test_zombie_fence_version_unmoved_stale_read_generation_on_postgres(
+    postgres_workspace: _OnPostgres,
+) -> None:
+    _run_on_postgres(postgres_workspace, _zombie_fence_rejects_an_unmoved_version)
+
+
+@pytest.mark.real_substrate
+def test_zombie_after_peer_commit_sees_version_mismatch_on_postgres(postgres_workspace: _OnPostgres) -> None:
+    _run_on_postgres(postgres_workspace, _zombie_after_peer_commit_loses_on_version)
+
+
+@pytest.mark.real_substrate
+def test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres(
+    postgres_workspace_no_sweep: _OnPostgres,
+) -> None:
+    _run_on_postgres(postgres_workspace_no_sweep, _killed_coordinator_answers_typed_unavailable)
 
 
 # ---------------------------------------------------------------------------

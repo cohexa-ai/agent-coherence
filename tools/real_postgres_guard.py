@@ -57,6 +57,7 @@ _PROV = "tests.coordinator.test_postgres_provisioning"
 _REG = "tests.coordinator.test_postgres_registry"
 _PAR = "tests.coordinator.test_registry_parity"
 _SEL = "tests.test_registry_selection"
+_XPC = "tests.conformance.test_cross_process_coordinator"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
 MUST_PASS = frozenset(
     {
@@ -518,6 +519,12 @@ MUST_PASS = frozenset(
         (_SEL, "test_a_detached_start_on_a_store_it_cannot_reach_prints_the_refusal_well_inside_the_port_wait"),
         (_SEL, "test_a_start_with_a_password_in_the_url_exits_2_and_prints_the_password_nowhere"),
         (_SEL, "test_a_postgres_selected_spawner_refuses_to_join_a_sqlite_coordinator"),
+        (_SEL, "test_unreachable_postgres_fails_to_bind_never_falls_back"),
+        (_XPC, "test_two_client_processes_racing_commits_exactly_one_wins_on_postgres"),
+        (_XPC, "test_pessimistic_holder_blocks_occ_committer_with_other_holder_on_postgres"),
+        (_XPC, "test_zombie_fence_version_unmoved_stale_read_generation_on_postgres"),
+        (_XPC, "test_zombie_after_peer_commit_sees_version_mismatch_on_postgres"),
+        (_XPC, "test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres"),
         (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store"),
         (_PROV, "test_effect_ddl_rerun_is_noop"),
         (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_at_version_1"),
@@ -710,6 +717,7 @@ ALLOWED_SKIP = MappingProxyType(
     {
         (_ROW, "test_it_limited_role_cannot_disable_the_trigger"): "CCS_TEST_PG_LIMITED_DSN",
         (_TIERS, "test_real_s3_native_cas_conformance"): "CCS_REAL_S3_BUCKET",
+        (_SEL, "test_a_password_file_authenticates_a_scram_login"): "CCS_TEST_PG_SCRAM_DSN",
     }
 )
 PASSED = "passed"
