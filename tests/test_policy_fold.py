@@ -626,6 +626,21 @@ _UNFOLDED_STEPS: list[tuple[PolicyFiles, list[tuple[str, bool, int]]]] = [
         [("notes/**", True, 1121), ("docs/**", True, 916), ("*.md", True, 675), ("plan.md", True, 580)],
     ),
     (
+        # A segment-leading **/ spans whole directories, in the entry and in the strict pattern.
+        {"strict": ["**/plan.md"]},
+        [
+            ("**/myplan.md", False, 720),
+            ("*plan.md", True, 2927),
+            ("my*", True, 1028),
+            ("**/my*", False, 450),
+            ("docs/**/plan.md", True, 1870),
+        ],
+    ),
+    (
+        {"tracked": ["docs/**/*.md"], "strict": ["docs/**/plan.md"]},
+        [("docs/myplan.md", False, 598), ("docs/*plan.md", True, 2696)],
+    ),
+    (
         {"strict": ["CLAUDE.md"]},
         [("*.md", True, 10), ("C?AUDE.md", True, 10), ("**", True, 27), ("*/CLAUDE.md", False, 10)],
     ),
