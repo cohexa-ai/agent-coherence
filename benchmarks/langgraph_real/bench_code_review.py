@@ -4,7 +4,8 @@
 Each agent reads the shared codebase 3× (simulating multiple analysis passes)
 before writing their review. Synthesizer reads all three artifacts.
 
-Write frequency: 4 writes / ~15 total ops → moderate.
+Write frequency: 4 writes (the setup seed write plus one per agent) and 15 reads,
+19 ops in all → moderate.
 Expected hit rate: ~55-65% (repeated reads of same artifact hit cache).
 
 Run:

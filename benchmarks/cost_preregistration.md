@@ -125,7 +125,12 @@ python tools/plot_cost_sweep.py   # → benchmarks/results/cost_sweep_savings_cu
 
 Committed artifacts: `benchmarks/results/cost_sweep_published.json` (raw) +
 `benchmarks/results/cost_sweep_savings_curve.svg` (figure). The sweep is seeded
-(`SEED_START = 20260318`), so the numbers below reproduce exactly.
+(`SEED_START = 20260318`), so two runs on the same code give identical numbers.
+The code these numbers were committed with (2026-06-14) reproduces them exactly. Later
+changes to how invalidations are applied, which now drop an invalidation that
+is already obsolete, moved the gated re-fetch counts slightly. On the code of
+2026-12-06, savings move by less than 0.1 percentage points and `avoided` by at
+most 0.1, so a few cells below would round 0.1 higher; the verdict is unchanged.
 
 **Refined curve (n=50; savings is answer-sensitivity-invariant — `wasted` shown @ s=0.5):**
 
@@ -144,7 +149,8 @@ Committed artifacts: `benchmarks/results/cost_sweep_published.json` (raw) +
 | 1.00 |  0.0% |  0.0 | 21.6 | — | — |
 
 **Verdict: PASS.** `savings_ratio ≥ 30%` holds across every in-band rate
-`r ≤ 0.30` (the 30% crossover is at `r ≈ 0.31`), and `wasted ≤ avoided @ s = 0.5`
+`r ≤ 0.30` (the 30% crossover is at `r ≈ 0.32`, by interpolation between the
+`r = 0.30` and `r = 0.35` samples), and `wasted ≤ avoided @ s = 0.5`
 holds at every in-band rate. The boundary margin at `r = 0.30` is **2.1pp**
 (32.1% vs 30%) — thin but real, and at the *pre-registered* threshold, not a
 reverse-fit one. PASS also holds at the conservative example ceiling `R = 0.25`
@@ -152,8 +158,12 @@ reverse-fit one. PASS also holds at the conservative example ceiling `R = 0.25`
 
 **Distinguishers triaged (all ruled out):**
 
-- *grid-too-coarse* — resolved: the refined grid samples `r ∈ {0.05 … 0.35}`, so
-  the 30% crossover (`r ≈ 0.31`) is directly observed, not interpolated across a gap.
+- *grid-too-coarse* — resolved: the refined grid samples `r ∈ {0.05 … 0.35}` in
+  steps of 0.05, so the band edge `R = 0.30` is itself a sample and the PASS rule
+  is read there directly. The 30% crossover lies between the `r = 0.30` and
+  `r = 0.35` samples; linear interpolation puts it at `r ≈ 0.32`. (This bullet
+  first said the crossover was directly observed at `r ≈ 0.31`; corrected per
+  [#650](https://github.com/Cohexa-ai/agent-coherence/issues/650).)
 - *gating-dominates-everywhere* — ruled out: savings decays monotonically to
   **0.0% at r = 1.0** (a proper cost floor), not flat-high.
 - *degenerate-sensitivity-model* — handled by design: savings is **exactly**

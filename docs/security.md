@@ -445,7 +445,8 @@ every view, the `metrics` view included: it says how the workspace disk folds
 names, and nothing about any file.
 
 Names that are not files stay exact. A request that marks its name a key
-(`"name_kind": "key"`), as `CoherentRow` and `CoherentObject` do, is never
+(`"name_kind": "key"`), as the substrate session does for `CoherentRow` and
+`CoherentObject` keys, is never
 tidied, folded or merged, so a row or object key is never taken for a workspace
 file. A client that marks a real file as a key gains nothing the model above
 does not already grant: any process running as your OS user can skip the
