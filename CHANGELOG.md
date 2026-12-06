@@ -50,6 +50,30 @@ Alpha — APIs may change before `v1.0`.
   `basis_rows` and `commit_cas_if_basis`, which every shipped backend
   implements; a third-party registry written against the earlier protocol
   must add them before the basis calls work on it.
+- **`formal/tla/BasisGate.tla` — the commit under a basis is model-checked, in
+  the CI sweep
+  ([#674](https://github.com/Cohexa-ai/agent-coherence/issues/674)).** A
+  standalone spec of `commit_if_basis` and `check_basis` on the in-memory and
+  SQLite registries, one host, the Python coordinator only. It checks that the
+  target is written only while every member and the target are at their
+  recorded version, and registration when one was recorded, whatever lands
+  between the first compare and the registry's transaction for the target
+  (`NoStaleBasisAdmit`); that the first compare names every member off its
+  record (`NoMissedBasisMove`); that the target's compare-and-swap never meets
+  a target moved or removed after that compare (`NoMovedTargetCasLeg`); that
+  no answer saying nothing was written follows a write
+  (`HoldMeansNothingWritten`); and that the call writes nothing but its target
+  (`OnlyTargetWritten`). On the SQLite arm a writer may land at any moment
+  outside the registry's transaction, more interleavings than the
+  single-writer lock allows. Eight mutant recipes give the properties teeth;
+  dropping the compare inside the target's transaction fails
+  `NoStaleBasisAdmit`. `make tla-check` now runs ten specs, the README's
+  guarantee table gains a Stale-basis commit row, and the claim ladder gains a
+  `basis-gate-single-host` rung with four new tests: a target moved or
+  removed inside the commit transaction holds as a basis move, a member
+  registered again inside it reads as vanished, a member registered again
+  before a resolved commit holds `basis_member_replaced`, and on SQLite the
+  compare and the commit send one `BEGIN IMMEDIATE` and one `COMMIT`.
 - **The Claude Code plugin's Node hook client follows the same refusal of
   edits of held strict files, and the shared fixtures carry the two stderr
   lines and are checked against the plugin's copy.** In plugin releases after
@@ -548,7 +572,7 @@ Alpha — APIs may change before `v1.0`.
   MCP deny table's comment gives the reason a bare retry after
   `other_holder` is safe: the retried compare-and-swap is checked against the
   same expected version. The README's TLA+ paragraph says `make tla-check` runs
-  nine of the ten specs and leaves out `AtomicPublish`, that CI checks the
+  every spec but `AtomicPublish`, that CI checks the
   specs as written, and that the mutant recipes are applied by hand. The guide
   now records how models responded to one of the `.coherence/hook_on_held`
   setting's denies, the one for a coordinator that does not answer, measured
@@ -577,8 +601,8 @@ Alpha — APIs may change before `v1.0`.
   Code hooks deny it only in strict mode, and that rung adds a proving test for
   the strict-mode hook deny. The guide's Limits list and its "When each case
   holds" table add a `/session/commit` win to the cases the commit-landing
-  refusal does not cover, and the Limits list adds the basis check to what is
-  covered by tests rather than a TLA+ spec.
+  refusal does not cover, and the Limits list names what is covered by tests
+  rather than a TLA+ spec.
 
 ### Fixed
 

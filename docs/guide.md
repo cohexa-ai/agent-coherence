@@ -723,7 +723,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
-- **What the model checking covers.** Nine TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The foreign-edit guards, the gate's check that the grant still stands, the basis check and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
+- **What the model checking covers.** Ten TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The basis check's compare is model-checked (`BasisGate.tla`); its bytes, content hashes and HTTP answers are covered by tests. The foreign-edit guards, the gate's check that the grant still stands and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
 - **The token savings are estimates.** The 69%, 47% and 29% figures come from LangGraph graphs run with a fake chat model, with no live model call. Token counts are estimated from content length, and the baseline is computed as every store operation re-sending the whole artifact ([benchmarks](#real-workload-benchmarks)). They were measured on the `CCSStore` path only, not on `CoherentVolume`, the MCP server or the Claude Code hooks. The saving is on re-sent shared artifacts, not on a whole inference bill.
 - **Alpha.** APIs may change before 1.0 ([status](../README.md#status)). Open defects are in the [issue tracker](https://github.com/Cohexa-ai/agent-coherence/issues).
 
@@ -4346,6 +4346,20 @@ its own transaction on SQLite. A peer's commit of a member cannot land between
 the basis compare and the target's write. Only the target is written, and no
 member moves. The commit never creates a target: an unregistered target holds
 `input_vanished`.
+
+**What is model-checked.** `formal/tla/BasisGate.tla`, part of `make tla-check`,
+which CI runs as three parallel jobs, models this call and `check_basis` on the
+in-memory and SQLite registries, with a writer on SQLite that may land at any
+moment outside the registry's transaction. It checks that the target is written
+only while every member and the target are at their recorded version, and
+registration when one was recorded (`NoStaleBasisAdmit`); that the first compare
+names every member off its record, for a check as for a commit
+(`NoMissedBasisMove`); that the target's compare-and-swap never meets a target
+that moved or was removed after that compare (`NoMovedTargetCasLeg`); that no
+answer saying nothing was written is sent for a commit that wrote
+(`HoldMeansNothingWritten`); and that the call writes nothing but its target
+(`OnlyTargetWritten`). Bytes, content hashes, the target's grant checks and the
+HTTP answer bodies are left to tests.
 
 **The target, inside or outside the basis.** The target is described like a
 member, at the version you expect it to be:

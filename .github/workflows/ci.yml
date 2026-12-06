@@ -377,7 +377,7 @@ jobs:
         run: python tools/benchmark_drift_check.py
 
   # TLA+ runs as three bins in parallel (Makefile tla-check-1..3, which
-  # together are `make tla-check`'s nine specs with the same configs). Only a
+  # together are `make tla-check`'s ten specs with the same configs). Only a
   # pull request that leaves every TLA+ input alone skips them: the condition
   # needs both the pull_request event and the plan's exact `false`, so an
   # empty or missing output runs them (tools/ci_plan.py).

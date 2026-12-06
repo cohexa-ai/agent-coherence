@@ -245,6 +245,9 @@ def classify_member(
     thing read was deleted and the name now belongs to something else, which is
     ``replaced``, not ``vanished``. A lower current version also reads as
     replaced, because a row's version only rises during its life.
+
+    Modeled in ``formal/tla/BasisGate.tla``: a change here re-runs its
+    recipes 20-25.
     """
     if not is_tracked:
         return BASIS_MEMBER_UNMANAGED
