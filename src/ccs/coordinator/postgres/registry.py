@@ -50,10 +50,10 @@ and of two racing begins on one key exactly one is admitted; a settle fenced
 on the record still being ``unknown``. Each commits with
 ``synchronous_commit`` on, and an admission's ``durable`` reports whether
 its own commit was written durably (the server's ``fsync`` at that commit),
-which covers a crash and restart of the server, not the promotion of a
-standby that had not yet received it. The reconciler is the caller's per
-call, as on the shipped registries; the store keeps none, so on a tenant
-shared by coordinators each one's reconciler decides the settles it takes.
+which covers a crash and restart of that server and nothing beyond it. The
+reconciler is the caller's per call, as on the shipped registries; the store
+keeps none, so on a tenant shared by coordinators each one's reconciler
+decides the settles it takes.
 A lost answer to a begin or a settle raises ``CasIndeterminate``: the record
 may have been written, so the caller reads it.
 

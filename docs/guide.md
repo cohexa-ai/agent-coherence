@@ -4900,12 +4900,12 @@ coordinator in this release runs on it. On that binding:
   the session or the server sets. `durable` says whether the commit that
   admitted the record was flushed to disk on that server, which is the
   server's `fsync` setting at that commit. It covers a crash and restart of
-  that server, not a standby promoted before the commit reached it. A bind
-  logs a warning when the server runs with `fsync` off.
+  that server and nothing beyond it. A bind logs a warning when the server
+  runs with `fsync` off.
 - **The store keeps no reconciler.** Each coordinator passes its own on every
-  settle, so on a tenant that two coordinators bind to, a settle is decided
-  by the reconciler of whichever coordinator takes it: one that names none
-  lets each key's owner settle its key in that tenant.
+  settle, and a settle is decided by the reconciler of the coordinator that
+  takes it: one that names none lets each key's owner settle its key in that
+  tenant.
 - **A store provisioned at schema version 1 is refused at bind** until the
   script `render_upgrade_sql` in `ccs.coordinator.postgres.provisioning`
   renders has moved it to version 2. The upgrade keeps every row and runs in
