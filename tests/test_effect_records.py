@@ -1230,9 +1230,6 @@ def test_only_settle_can_produce_confirmed(registry) -> None:
         if isinstance(member, property) or not callable(member):
             getattr(registry, name)
             continue
-        if not callable(member):
-            # A class constant, such as ``complete``: there is nothing to call.
-            continue
         method = getattr(registry, name)
         arguments = {
             p.name: _synth_value(p)
