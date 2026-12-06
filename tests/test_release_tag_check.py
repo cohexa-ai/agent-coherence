@@ -810,8 +810,9 @@ def test_quoted_qualified_and_templated_names_read_as_their_last_part() -> None:
     }
 
 
-def test_documentation_and_sql_comments_are_not_read_as_schema() -> None:
-    """Prose describes old and planned tables; only SQL the code holds counts."""
+def test_documentation_sql_comments_and_sql_strings_are_not_read_as_schema() -> None:
+    """Prose describes old and planned tables, and a SQL string literal is
+    data; only SQL the code holds as statements counts."""
     objects = _objects(
         '''
         """The v1 schema:
@@ -833,6 +834,7 @@ def test_documentation_and_sql_comments_are_not_read_as_schema() -> None:
         /* CREATE INDEX idx_in_a_comment ON t(a) */
         CREATE TABLE kept (id TEXT)
         """
+        NOTE = "INSERT INTO notes VALUES ('it''s CREATE TABLE ghost (a int)', 'DROP TABLE kept')"
         '''
     )
     assert objects == {"table kept", "column kept.id"}
