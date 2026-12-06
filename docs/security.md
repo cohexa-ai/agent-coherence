@@ -959,9 +959,13 @@ is, `SECURITY.md` lists the maintained lines. What holds for every line:
   SQLite store's `user_version`, the Postgres schema's `schema_version()`,
   and the tables, columns and indexes the SQL in each store's source code
   creates. CI fails a pull request into the line that changes any of them.
-  The release workflow holds every patch release (`vX.Y.Z` with Z of 1 or
-  more) to the same rule against `vX.Y.0`, wherever it was tagged, so a
-  store change ships in a minor release. Under this rule 0.9.1, 0.9.2,
+  The release workflow holds every patch release to the same rule against
+  `vX.Y.0`, wherever it was tagged, so a store change ships in a minor
+  release. A patch release is any release above `vX.Y.0` on its line:
+  `vX.Y.Z` with Z of 1 or more, and also a fourth release number or a
+  post release on `vX.Y.0` itself, such as `v0.17.0.1` or
+  `v0.17.0.post1`. Only `vX.Y.0` and its pre-releases have nothing to
+  compare. Under this rule 0.9.1, 0.9.2,
   0.9.3 and 0.14.1, which changed the SQLite store's schema, would each
   have shipped as a minor release. The comparison reads the source, not a
   store: a changed column type or constraint, or a changed index

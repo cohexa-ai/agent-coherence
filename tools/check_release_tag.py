@@ -30,12 +30,14 @@ of the source files, docstrings left out, so a schema change made without a
 version bump is caught too. A support line never takes a store migration,
 so a user can move along the line without migrating their store.
 
-With ``--check-stored-formats``, a patch release (``vX.Y.Z`` with Z of 1 or
-more, ``v0.8.4.1`` and ``v0.17.1rc1`` included) is held to the same rule
-against ``vX.Y.0``, wherever it was tagged; a line's first release has
-nothing to compare. When the checkout lacks ``vX.Y.0``, the tool fetches
-that one tag from ``origin``, and refuses when it still cannot read it. A
-store change therefore ships in a minor release.
+With ``--check-stored-formats``, a patch release, any tag above ``vX.Y.0``
+on its line (``v0.17.1``, ``v0.8.4.1``, ``v0.17.1rc1``, and ``v0.17.0.1``
+or ``v0.17.0.post1`` on ``v0.17.0`` itself), is held to the same rule
+against ``vX.Y.0``, wherever it was tagged; the line's first release,
+``vX.Y.0`` or a pre-release of it, has nothing to compare. When the
+checkout lacks ``vX.Y.0``, the tool fetches that one tag from ``origin``,
+and refuses when it still cannot read it. A store change therefore ships
+in a minor release.
 
 With ``--check-ancestry``, the tag's commit must be on ``main`` or on the
 tag's own ``release/X.Y.x`` line. GitHub's compare API answers (through
@@ -585,10 +587,13 @@ def check_support_line(root: Path, branch: str) -> tuple[str, list[str]]:
 
 def release_base_tag(tag: str) -> str | None:
     """The release a patch release keeps the stored formats of: ``vX.Y.0``
-    for a tag whose third release number is 1 or more (``v0.8.4.1`` and
-    ``v0.17.1rc1`` too); None for a line's first release."""
+    for any tag above it on its line (``v0.17.1``, ``v0.8.4.1``,
+    ``v0.17.1rc1``, and ``v0.17.0.1`` and ``v0.17.0.post1`` on ``v0.17.0``
+    itself); None for the line's first release, ``vX.Y.0`` or a
+    pre-release of it, which sorts below it."""
     version = Version(tag.removeprefix("v"))
-    return f"v{version.major}.{version.minor}.0" if version.micro >= 1 else None
+    base = Version(f"{version.major}.{version.minor}.0")
+    return f"v{base}" if version > base else None
 
 
 def _fetch_tag(root: Path, tag: str) -> None:
@@ -730,7 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-stored-formats",
         action="store_true",
-        help="refuse a patch release (vX.Y.Z, Z >= 1) whose stored formats differ from vX.Y.0's",
+        help="refuse a patch release (any tag above vX.Y.0) whose stored formats differ from vX.Y.0's",
     )
     parser.add_argument(
         "--check-ancestry",

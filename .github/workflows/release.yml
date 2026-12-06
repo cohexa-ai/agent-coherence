@@ -67,8 +67,9 @@ jobs:
           cache: pip
 
       # Fails unless the tag is v{__version__}, and refuses a .devN version
-      # outright, before anything is built. A patch release (vX.Y.Z, Z >= 1)
-      # must keep the stored formats of vX.Y.0: the store versions and the
+      # outright, before anything is built. A patch release (any tag above
+      # vX.Y.0, v0.17.0.1 and v0.17.0.post1 included) must keep the stored
+      # formats of vX.Y.0: the store versions and the
       # tables, columns and indexes the store sources create. The check
       # fetches vX.Y.0 itself, since this checkout holds only the tag that
       # runs. The tagged commit must be on main or on the tag's own

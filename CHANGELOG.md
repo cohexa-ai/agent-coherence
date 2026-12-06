@@ -428,9 +428,10 @@ Alpha — APIs may change before `v1.0`.
   release that changes a stored format.** Before it builds anything, it now
   checks, through GitHub, that the tagged commit is on `main` or on the
   tag's own `release/X.Y.x` line; when GitHub cannot answer, the release
-  stops and says it could not tell. It also refuses a patch release
-  (`vX.Y.Z` with Z of 1 or more, such as `v0.17.1`, `v0.8.4.1` or
-  `v0.17.1rc1`) whose stored formats differ from those of `vX.Y.0`, the
+  stops and says it could not tell. It also refuses a patch release, any
+  release above `vX.Y.0` on its line (such as `v0.17.1`, `v0.8.4.1`,
+  `v0.17.1rc1`, or `v0.17.0.1` and `v0.17.0.post1` on `v0.17.0`
+  itself), whose stored formats differ from those of `vX.Y.0`, the
   same comparison CI makes for a line, wherever the patch was tagged. A
   store change therefore ships in a minor release: 0.9.1, 0.9.2 and 0.9.3
   added SQLite columns and a table, 0.9.3 also moved the store from version

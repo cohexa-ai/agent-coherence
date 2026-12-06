@@ -882,9 +882,14 @@ def test_support_line_check_fails_when_a_schema_cannot_be_read(
         ("v0.8.4.1", "v0.8.0"),
         ("v0.17.1rc1", "v0.17.0"),
         ("v1.2.3.post1", "v1.2.0"),
+        # A hotfix of a line's first release, as v0.8.4.1 was of v0.8.4.
+        ("v0.17.0.1", "v0.17.0"),
+        ("v0.17.0.1rc1", "v0.17.0"),
+        ("v0.17.0.post1", "v0.17.0"),
         ("v0.17.0", None),
         ("v0.17.0rc1", None),
-        ("v0.17.0.post1", None),
+        # A post release of a pre-release still sorts below v0.17.0.
+        ("v0.17.0rc1.post1", None),
         ("v1.0.0", None),
     ],
 )
@@ -985,6 +990,19 @@ def test_patch_release_that_moves_a_stored_format_is_refused(
     assert f"  {moved}" in err.splitlines()
     assert "minor release" in err
     assert output.read_text() == ""
+
+
+@pytest.mark.parametrize("tag", ["v0.17.0.1", "v0.17.0.post1"])
+def test_hotfix_of_a_line_s_first_release_that_moves_a_stored_format_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], tag: str
+) -> None:
+    """A fourth release number or a post release on vX.Y.0 is a patch of
+    it, not the line's first release, so it keeps vX.Y.0's formats too."""
+    work = _tag_checkout(tmp_path, _release_origin(tmp_path, tag, sqlite=12), tag)
+    assert _release_main(tmp_path, work, tag, "--check-stored-formats") == 1
+    captured = capsys.readouterr()
+    assert f"  SQLite store user_version: 11 at v0.17.0, 12 on {tag}" in captured.err.splitlines()
+    assert "first release of its line" not in captured.out
 
 
 @pytest.mark.parametrize("tag", ["v0.18.0", "v0.18.0rc1"])
