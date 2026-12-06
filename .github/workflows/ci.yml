@@ -632,6 +632,7 @@ jobs:
           tests/coordinator/test_postgres_provisioning.py
           tests/coordinator/test_postgres_registry.py
           tests/coordinator/test_registry_parity.py
+          tests/test_registry_selection.py
 
       # Runs after a pytest failure too, so the log names every test that
       # did not do what the guard requires.

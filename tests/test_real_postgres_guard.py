@@ -38,6 +38,7 @@ _TIERS = "tests.conformance.test_tier_honesty"
 _PROV = "tests.coordinator.test_postgres_provisioning"
 _REG = "tests.coordinator.test_postgres_registry"
 _PAR = "tests.coordinator.test_registry_parity"
+_SEL = "tests.test_registry_selection"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
 MUST_PASS = frozenset(
@@ -459,6 +460,16 @@ MUST_PASS = frozenset(
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_declared_liveness_source_matches_contract[postgres]"),
         (_PROV, "test_every_cascading_foreign_key_has_an_index_leading_with_its_columns"),
+        (_SEL, "test_a_password_in_the_url_is_refused[userinfo]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_password]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[keyword_password]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_passfile]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_service]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_sslpassword]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[missing_equals]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unknown_key]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unencodable]"),
+        (_SEL, "test_a_percent_encoded_colon_in_the_user_name_is_accepted"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -478,6 +489,7 @@ JOB_FILES = (
     "tests/coordinator/test_postgres_provisioning.py",
     "tests/coordinator/test_postgres_registry.py",
     "tests/coordinator/test_registry_parity.py",
+    "tests/test_registry_selection.py",
 )
 
 PASSED = ""

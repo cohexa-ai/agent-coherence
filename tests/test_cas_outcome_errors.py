@@ -4,7 +4,8 @@
 """The two backend outcome errors a registry call can raise when the store
 answers neither "won" nor "refused": nothing landed (retry), or the outcome is
 unknown (re-read before anything else). Also the refusal a registry that keeps
-no version history raises when asked to keep or read one."""
+no version history raises when asked to keep or read one, and the reasons the
+coordinator's refusals to bind a backend carry."""
 
 from __future__ import annotations
 
@@ -92,3 +93,13 @@ def test_retention_not_declared_round_trips_through_pickle() -> None:
     assert type(back) is RetentionNotDeclared
     assert (back.operation, back.reason) == ("retain_versions", RETENTION_NOT_DECLARED_REASON)
     assert str(back) == str(err)
+
+
+@pytest.mark.parametrize("name", ["BACKEND_BIND_REFUSED_REASON", "BACKEND_INCOMPLETE_REASON"])
+def test_the_bind_refusal_reasons_are_new(name: str) -> None:
+    taken = {
+        value
+        for other, value in vars(exceptions).items()
+        if other.endswith("_REASON") and other != name and isinstance(value, str)
+    }
+    assert getattr(exceptions, name) not in taken
