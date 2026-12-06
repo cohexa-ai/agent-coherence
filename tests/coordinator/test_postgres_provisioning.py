@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 import re
 import uuid
@@ -84,7 +85,10 @@ _TRANSACTION_CONTROL_RE = re.compile(
     re.IGNORECASE,
 )
 _INTERNAL_LABEL_RE = re.compile(r"\b(S\d+-\d+|RD-\d+|FR-\d+)\b")
-_CREATE_TABLE_RE = re.compile(r"CREATE TABLE \w+\.(\w+) \((.*?)\n\);", re.DOTALL)
+# The effect family is created idempotently, so the version upgrade can run
+# the same text: a table only when missing, a function created or replaced.
+_CREATE_TABLE_RE = re.compile(r"CREATE TABLE (?:IF NOT EXISTS )?\w+\.(\w+) \((.*?)\n\);", re.DOTALL)
+_CREATE_FUNCTION = "CREATE (?:OR REPLACE )?FUNCTION"
 _TABLE_CONSTRAINT_WORDS = ("PRIMARY", "CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN")
 
 # The binding stores a content hash and a version, never the content itself.
@@ -128,16 +132,20 @@ _FROZEN_COLUMNS = {
     },
     "foreign_write_uncoverable": {"tenant_id", "run_id", "reason", "observed_at_unix"},
     "conflict_counters": {"tenant_id", "artifact_id", "agent", "reason", "count"},
+    "effect_records": {
+        "tenant_id", "key", "key_sha256", "payload_digest", "state", "owner", "basis", "basis_digest", "begun_at",
+        "settled_at", "settled_by", "evidence_digest",
+    },
 }
 # What the role may read: every table but the anchor, the removed names, the
-# retired ids and the caller principals, written out here rather than taken
-# from src.
+# retired ids, the caller principals and the effect records, written out here
+# rather than taken from src.
 _READABLE = (
     "agent_states", "artifacts", "commit_tokens", "conflict_counters", "foreign_write_counters",
     "foreign_write_observations", "foreign_write_uncoverable", "heartbeats", "pending_notices", "transfer_records",
     "workspace_checkpoint_members", "workspace_checkpoints",
 )
-_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007", "CC008"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
@@ -183,7 +191,7 @@ def _top_level_sql(script: str) -> str:
 
 def _function_ddl(script: str, name: str) -> str:
     """One ``CREATE FUNCTION`` statement, from its keyword to its closing tag."""
-    match = re.search(rf"CREATE FUNCTION \w+\.{name}\(.*?\$(\w*)\$.*?\$\1\$;", script, re.DOTALL)
+    match = re.search(rf"{_CREATE_FUNCTION} \w+\.{name}\(.*?\$(\w*)\$.*?\$\1\$;", script, re.DOTALL)
     assert match is not None, f"no CREATE FUNCTION for {name}"
     return match.group(0)
 
@@ -270,6 +278,10 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.record_detection_uncoverable(text, text, text, double precision)",
         f"{schema}.record_foreign_write(text, text, text, text)",
         f"{schema}.clear_detection_edges(text, text[])",
+        f"{schema}.effect_read(text, text)",
+        f"{schema}.effect_basis_view(text, text[], text[])",
+        f"{schema}.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb)",
+        f"{schema}.effect_settle_apply(text, text, text, double precision, text, text)",
         f"{schema}.schema_version()",
     )
 
@@ -278,6 +290,9 @@ def _owner_only(schema: str) -> frozenset[str]:
     """The functions only the schema's owner may call: the commit decision,
     which ``commit_cas`` calls and counts the refusals of."""
     return frozenset({f"{schema}.decide_commit_cas(text, text, text, bigint, text, text, bigint)"})
+
+
+_EFFECT_FUNCTIONS = ("effect_read", "effect_basis_view", "effect_begin_apply", "effect_settle_apply")
 
 
 def _unqualified_references(statements: list[str], schema: str) -> list[str]:
@@ -324,6 +339,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "record_detection_uncoverable",
         "record_foreign_write",
         "clear_detection_edges",
+        *_EFFECT_FUNCTIONS,
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -441,7 +457,8 @@ def test_script_carries_no_transaction_control_and_grants_usage_last() -> None:
 
     assert "no parameters" in _header(script)
     assert _unqualified_references(statements, _IT_SCHEMA) == []
-    assert sum(f"TABLE {_IT_SCHEMA}." in s for s in statements) == len(_FROZEN_COLUMNS)
+    created = re.compile(rf"TABLE (?:IF NOT EXISTS )?{_IT_SCHEMA}\.")
+    assert sum(created.search(s) is not None for s in statements) == len(_FROZEN_COLUMNS)
 
 
 def test_rendered_one_writer_index_matches_the_grant_leg_predicate() -> None:
@@ -493,10 +510,11 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.OUTSIDE_REQUEST_SQLSTATE,
         provisioning.REGISTRATION_REFUSED_SQLSTATE,
         provisioning.FORGET_REFUSED_SQLSTATE,
+        provisioning.EFFECT_INPUT_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
-    assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 1
+    assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 2
 
 
 def test_rendered_sentinel_insert_sits_inside_the_script() -> None:
@@ -561,6 +579,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "record_detection_uncoverable",
         "record_foreign_write",
         "clear_detection_edges",
+        *_EFFECT_FUNCTIONS,
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -901,7 +920,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         for name in (
             "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
             "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all",
-            "commit_cas", "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "evict_stale_notices",
+            "commit_cas", "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
+            "effect_read", "effect_settle_apply", "evict_stale_notices",
             "evict_transfer_records",
             "forget_agent", "get_caller_principal", "pop_pending_notices", "pop_preemption_notice",
             "record_detection_tick", "record_detection_uncoverable", "record_foreign_write", "record_heartbeat",
@@ -968,7 +988,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     assert [row[0] for row in rows] == [
         "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
         "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all", "commit_cas",
-        "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "evict_stale_notices",
+        "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
+            "effect_read", "effect_settle_apply", "evict_stale_notices",
         "evict_transfer_records", "forget_agent",
         "get_caller_principal", "pop_pending_notices", "pop_preemption_notice", "record_detection_tick",
         "record_detection_uncoverable", "record_foreign_write", "record_heartbeat", "record_last_reclamation",
@@ -1572,3 +1593,159 @@ def test_names_and_transients_are_constrained(pg_dsn) -> None:
         for bad in ("XYZ", "isg", "MODIFIED"):
             with pytest.raises(psycopg.errors.CheckViolation):
                 cur.execute(insert_transient, (_TENANT_A, f"bad-{bad}", bad))
+
+
+# --- effect records (live) -----------------------------------------------------
+
+_EFFECT_KEY = "order-17"
+_EFFECT_OWNER = "0" * 31 + "1"
+_EFFECT_SETTLER = "0" * 31 + "2"
+_EFFECT_DIGEST = hashlib.sha256(b"payload").hexdigest()
+
+
+def _effect_begin(cur, key: str | None = _EFFECT_KEY, seen: str | None = "[]", **overrides: object) -> tuple:
+    """One direct call of the begin's apply in tenant A, an empty basis by
+    default; ``overrides`` replaces any argument by its parameter name."""
+    args = {
+        "key": key,
+        "key_sha256": hashlib.sha256((key or "").encode("utf-8")).hexdigest(),
+        "payload_digest": _EFFECT_DIGEST,
+        "owner": _EFFECT_OWNER,
+        "basis": "[]",
+        "basis_digest": hashlib.sha256(b"[]").hexdigest(),
+        "begun_at": 1.5,
+        "artifact_ids": [],
+        "names": [],
+        "seen": seen,
+    }
+    args.update(overrides)
+    cur.execute(
+        f"SELECT outcome, durable FROM {_IT_SCHEMA}.effect_begin_apply"
+        "(%s, %s, %s, %s, %s, %s, %s, %s, %s::text[], %s::text[], %s::jsonb)",
+        (_TENANT_A, *args.values()),
+    )
+    return cur.fetchone()
+
+
+def _effect_settle(cur, state: str = "confirmed", evidence: str | None = _EFFECT_DIGEST) -> bool:
+    cur.execute(
+        f"SELECT {_IT_SCHEMA}.effect_settle_apply(%s, %s, %s, 2.5, %s, %s)",
+        (_TENANT_A, _EFFECT_KEY, state, _EFFECT_SETTLER, evidence),
+    )
+    return cur.fetchone()[0]
+
+
+def _effect_rows(cur) -> list[tuple]:
+    cur.execute(f"SELECT key, state, settled_by FROM {_IT_SCHEMA}.effect_records ORDER BY key")
+    return cur.fetchall()
+
+
+def _refused_code(cur, call) -> str | None:
+    """The SQLSTATE ``call`` raised, or None when it returned."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    try:
+        call(cur)
+    except psycopg.Error as exc:
+        return exc.sqlstate
+    return None
+
+
+@pytest.mark.real_substrate
+def test_effect_begin_apply_admits_once_and_answers_recorded_or_moved(pg_dsn) -> None:
+    """An admission reports its commit durable; the same key again answers
+    recorded; a view that no longer matches the rows answers moved and writes
+    nothing, and the matching view admits."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        assert _effect_begin(cur) == ("admitted", True)
+        assert _effect_begin(cur) == ("recorded", None)
+        assert _effect_begin(cur, payload_digest=hashlib.sha256(b"other").hexdigest()) == ("recorded", None)
+
+        _seed_artifact(cur, _TENANT_A, "a1")
+        lookup = {"artifact_ids": ["a1"], "names": ["a1"]}
+        assert _effect_begin(cur, key="k2", **lookup) == ("moved", None)
+        cur.execute(f"SELECT {_IT_SCHEMA}.effect_basis_view(%s, %s::text[], %s::text[])::text", (_TENANT_A, ["a1"], ["a1"]))
+        (view,) = cur.fetchone()
+        assert json.loads(view) == [{"artifact_id": "a1", "name": "a1", "version": 1, "owner_generation": 0}]
+        assert _effect_begin(cur, key="k2", seen=view, **lookup) == ("admitted", True)
+        assert [row[0] for row in _effect_rows(cur)] == ["k2", _EFFECT_KEY]
+
+        cur.execute(f"SELECT * FROM {_IT_SCHEMA}.effect_read(%s, %s)", (_TENANT_B, _EFFECT_KEY))
+        assert cur.fetchall() == []
+        cur.execute(f"SELECT state, owner, begun_at, settled_at FROM {_IT_SCHEMA}.effect_read(%s, %s)", (_TENANT_A, _EFFECT_KEY))
+        assert cur.fetchall() == [("unknown", _EFFECT_OWNER, 1.5, None)]
+
+
+@pytest.mark.real_substrate
+def test_effect_functions_refuse_malformed_input_and_write_nothing(pg_dsn) -> None:
+    """A direct call with a missing or malformed input is refused with the
+    private code before anything is written, and a settle may record only a
+    settled state, once."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        malformed = (
+            {"key": None},
+            {"key_sha256": None},
+            {"owner": None},
+            {"owner": _EFFECT_OWNER.upper().replace("0", "A")},
+            {"payload_digest": _EFFECT_DIGEST.upper()},
+            {"payload_digest": _EFFECT_DIGEST[:63]},
+            {"basis_digest": "x" * 64},
+            {"begun_at": float("nan")},
+            {"begun_at": float("inf")},
+            {"basis": None},
+            {"seen": None},
+        )
+        for overrides in malformed:
+            assert _refused_code(cur, lambda c, o=overrides: _effect_begin(c, **o)) == "CC008", overrides
+        assert _effect_rows(cur) == []
+
+        assert _effect_begin(cur) == ("admitted", True)
+        for state, evidence in (("confirmed", None), ("unknown", _EFFECT_DIGEST), ("bogus", _EFFECT_DIGEST)):
+            assert _refused_code(cur, lambda c, s=state, e=evidence: _effect_settle(c, s, e)) == "CC008", state
+        assert _effect_rows(cur) == [(_EFFECT_KEY, "unknown", None)]
+
+        assert _effect_settle(cur, "rejected") is True
+        assert _effect_settle(cur, "confirmed") is False
+        assert _effect_rows(cur) == [(_EFFECT_KEY, "rejected", _EFFECT_SETTLER)]
+
+
+@pytest.mark.real_substrate
+def test_effect_records_checks_refuse_rows_written_around_the_functions(pg_dsn) -> None:
+    """The table's own CHECKs hold a row written directly: settled fields
+    present exactly when settled, digests lowercase hex, a known state and a
+    finite start."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _provision(pg_dsn)
+    digest = _EFFECT_DIGEST
+    good = {
+        "tenant_id": _TENANT_A, "key": "k", "key_sha256": digest, "payload_digest": digest, "state": "unknown",
+        "owner": _EFFECT_OWNER, "basis": "[]", "basis_digest": digest, "begun_at": 1.0, "settled_at": None,
+        "settled_by": None, "evidence_digest": None,
+    }
+    settled = {"settled_at": 2.0, "settled_by": _EFFECT_SETTLER, "evidence_digest": digest}
+    bad_rows = (
+        {"state": "confirmed", **settled, "settled_by": None},
+        {"state": "rejected"},
+        {"state": "unknown", **settled},
+        {"state": "not_attempted"},
+        {"key_sha256": digest.upper()},
+        {"evidence_digest": "x", "state": "confirmed", "settled_at": 2.0, "settled_by": _EFFECT_SETTLER},
+        {"begun_at": float("inf")},
+        {"tenant_id": provisioning.SENTINEL_TENANT_ID},
+    )
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        insert = f"INSERT INTO {_IT_SCHEMA}.effect_records ({', '.join(good)}) VALUES ({', '.join(['%s'] * len(good))})"
+        for changes in bad_rows:
+            row = {**good, **changes}
+            with pytest.raises(psycopg.errors.CheckViolation):
+                cur.execute(insert, tuple(row.values()))
+        cur.execute(insert, tuple(good.values()))
+        cur.execute(insert, tuple({**good, "key": "k2", "state": "confirmed", **settled}.values()))
+        assert [row[:2] for row in _effect_rows(cur)] == [("k", "unknown"), ("k2", "confirmed")]

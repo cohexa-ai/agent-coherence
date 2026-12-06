@@ -16,7 +16,9 @@ and ``get_caller_principal``, ``record_heartbeat``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
 ``pop_pending_notices`` and ``evict_stale_notices``, and
 ``record_detection_tick``, ``record_detection_uncoverable``,
-``record_foreign_write`` and ``clear_detection_edges``), the commit decision
+``record_foreign_write`` and ``clear_detection_edges``, and the effect-record
+functions ``effect_read``, ``effect_basis_view``, ``effect_begin_apply`` and
+``effect_settle_apply``), the commit decision
 ``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
@@ -71,7 +73,9 @@ an identity is no secret, since an identity is the agent id of a session's
 own writes and the role reads agent rows across tenants, and a bind of an
 identity already bound returns the principal and mint nonce bound to it. So
 any role holding EXECUTE can recover the principal and mint nonce of every
-identity it names; the unreadable table stops only a table-wide read. The
+identity it names; the unreadable table stops only a table-wide read. Nor
+is the effect-record table: a record comes back only from ``effect_read``,
+which takes its key, and nothing lists keys. The
 SELECT the role does hold is table-wide, across tenants. The tenant, agent and state a
 caller passes are taken as given, never checked against the caller, so grant
 EXECUTE only to the coordinator's own role.
@@ -154,7 +158,8 @@ write a path its request does not name,
 :data:`REGISTRATION_REFUSED_SQLSTATE` for a registration whose id or name a
 live artifact has, or whose id was removed, and
 :data:`FORGET_REFUSED_SQLSTATE` for a forget of an agent that holds a write
-grant. A caller matches the code, never
+grant, and :data:`EFFECT_INPUT_SQLSTATE` for an effect begin or settle with
+a missing or malformed input. A caller matches the code, never
 the message. ``schema_version()`` returns :data:`SCHEMA_VERSION`, so a
 binding can refuse a store rendered by another version of this module.
 
@@ -215,13 +220,30 @@ nothing to watch, both in the caller's clock. No detection table refers to
 an artifact, so a removal leaves them, and the edge is one per artifact,
 shared by every coordinator on the tenant.
 
+Effect records. ``effect_records`` keeps one row per key in a tenant: the
+key's SHA-256, the payload and basis digests, the owner, the basis as the
+canonical text every registry stores, and once settled the outcome, who
+settled it and an evidence digest; never a payload or evidence body. A begin
+is decided by the binding from ``effect_read`` and ``effect_basis_view``;
+``effect_begin_apply`` then locks the anchors of the rows the decision read,
+answers ``recorded`` when the key was recorded meanwhile, answers ``moved``
+when those rows changed, and otherwise inserts the record and reports
+whether its commit is durable. ``effect_settle_apply`` settles a record
+still ``unknown`` and returns whether it did. Both pin
+``synchronous_commit`` on for their own transaction. CHECKs hold the digests
+to lowercase hex, the state to ``unknown``, ``confirmed`` or ``rejected``,
+and the settled fields present exactly when settled. No foreign key: a
+removal leaves the records, and nothing in the script prunes them. The table
+is created only when missing and the functions are created or replaced in
+place, so the same text upgrades a store of the previous version.
+
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, liveness and agent
-records, notices, foreign-write detection, conflict counts) over the shared
-names in ``_vocab``, and joined here in a fixed order; :func:`_signatures`
-lists every function once, in the order REVOKE and GRANT name them, and GRANT
-leaves out the owner's own.
+records, notices, foreign-write detection, conflict counts, effect records)
+over the shared names in ``_vocab``, and joined here in a fixed order;
+:func:`_signatures` lists every function once, in the order REVOKE and GRANT
+name them, and GRANT leaves out the owner's own.
 
 What this does not do. Nothing in the library applies the script. The
 internal binding in :mod:`ccs.coordinator.postgres.registry` calls the
@@ -246,6 +268,7 @@ from ccs.coordinator.postgres._ddl_commits import (
 )
 from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
+from ccs.coordinator.postgres._ddl_effects import render_effect_functions, render_effect_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
@@ -262,6 +285,10 @@ from ccs.coordinator.postgres._vocab import (
     _CLEAR_TRANSIENT_ARG_TYPES,
     _COMMIT_ALL_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
+    _EFFECT_BASIS_ARG_TYPES,
+    _EFFECT_BEGIN_ARG_TYPES,
+    _EFFECT_READ_ARG_TYPES,
+    _EFFECT_SETTLE_ARG_TYPES,
     _EVICT_ARG_TYPES,
     _FORGET_ARG_TYPES,
     _GET_PRINCIPAL_ARG_TYPES,
@@ -292,10 +319,12 @@ from ccs.coordinator.postgres._vocab import (
     DECIDE_FUNCTION,
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
+    EFFECT_INPUT_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
     GRANT_TRANSITION_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
+    OUTCOME_ADMITTED,
     OUTCOME_BASIS_MOVED,
     OUTCOME_CORRUPTION,
     OUTCOME_MISSING,
@@ -303,6 +332,7 @@ from ccs.coordinator.postgres._vocab import (
     OUTCOME_NEGATIVE,
     OUTCOME_NOT_HELD,
     OUTCOME_OTHER_HOLDER,
+    OUTCOME_RECORDED,
     OUTCOME_STALE_READ_GENERATION,
     OUTCOME_VERSION_MISMATCH,
     OUTCOME_WIN,
@@ -327,8 +357,10 @@ __all__ = [
     "MISSING_ARTIFACT_SQLSTATE",
     "DUPLICATE_CHECKPOINT_SQLSTATE",
     "DUPLICATE_MEMBER_SQLSTATE",
+    "EFFECT_INPUT_SQLSTATE",
     "FORGET_REFUSED_SQLSTATE",
     "NULL_COMPARAND_SQLSTATE",
+    "OUTCOME_ADMITTED",
     "OUTCOME_BASIS_MOVED",
     "OUTCOME_CORRUPTION",
     "OUTCOME_MISSING",
@@ -336,6 +368,7 @@ __all__ = [
     "OUTCOME_NEGATIVE",
     "OUTCOME_NOT_HELD",
     "OUTCOME_OTHER_HOLDER",
+    "OUTCOME_RECORDED",
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
@@ -451,7 +484,18 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_detection_uncoverable({_RECORD_UNCOVERABLE_ARG_TYPES})",
         f"{sch}.record_foreign_write({_RECORD_FOREIGN_WRITE_ARG_TYPES})",
         f"{sch}.clear_detection_edges({_CLEAR_EDGES_ARG_TYPES})",
+        *_effect_signatures(sch),
         _SCHEMA_VERSION_SIG.format(sch=sch),
+    ]
+
+
+def _effect_signatures(sch: str) -> list[str]:
+    """The effect-record functions, as REVOKE and GRANT name them."""
+    return [
+        f"{sch}.effect_read({_EFFECT_READ_ARG_TYPES})",
+        f"{sch}.effect_basis_view({_EFFECT_BASIS_ARG_TYPES})",
+        f"{sch}.effect_begin_apply({_EFFECT_BEGIN_ARG_TYPES})",
+        f"{sch}.effect_settle_apply({_EFFECT_SETTLE_ARG_TYPES})",
     ]
 
 
@@ -472,6 +516,7 @@ def _render_tables(sch: str) -> str:
         render_transfer_tables(sch),
         render_lifecycle_tables(sch),
         render_principal_tables(sch),
+        render_effect_tables(sch),
         render_agent_tables(sch),
         render_notice_tables(sch),
         render_detection_tables(sch),
@@ -492,6 +537,7 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_transfer_functions(sch),
         render_lifecycle_functions(sch),
         render_principal_functions(sch),
+        render_effect_functions(sch),
         render_agent_functions(sch),
         render_notice_functions(sch),
         render_detection_functions(sch),
