@@ -30,6 +30,7 @@ from __future__ import annotations
 import re
 
 from ccs.coordinator.backend_contract import (
+    EFFECT_CLASSIFICATION,
     MEMBER_CLASSIFICATION,
     R9_ATOMIC_BOUNDARY,
     R12_EPOCH,
@@ -159,6 +160,23 @@ def test_forget_agent_is_classified_independent() -> None:
     assert MEMBER_CLASSIFICATION["forget_agent"].member_class is MemberClass.INDEPENDENT
 
 
+def test_effect_verbs_are_classified_apart_and_outside_the_boundary() -> None:
+    """The effect-outcome record's verbs have their own map, so the coordination
+    map keeps its exact size and a binding that hosts the coordination surface
+    is not made to host them. Begin and settle are each one atomic step of
+    their own, never part of the single-writer step; the read mutates nothing."""
+    assert {name: contract.member_class for name, contract in EFFECT_CLASSIFICATION.items()} == {
+        "effect_begin": MemberClass.INDEPENDENT,
+        "effect_settle": MemberClass.INDEPENDENT,
+        "get_effect_record": MemberClass.READ_ONLY,
+    }
+    for name, contract in EFFECT_CLASSIFICATION.items():
+        assert contract.name == name
+        assert contract.surface == "effect", name
+        assert contract.rationale, name
+    assert not set(EFFECT_CLASSIFICATION) & set(MEMBER_CLASSIFICATION)
+
+
 def test_classification_enum_has_exactly_three_classes() -> None:
     """The member-class taxonomy is exactly {ATOMIC_CLASS, INDEPENDENT,
     READ_ONLY} — a value outside it cannot be represented."""
@@ -194,6 +212,22 @@ def test_coordinator_epoch_is_must_rehome_and_never_safely_lost() -> None:
     (epoch_item,) = epoch_items
     assert epoch_item.disposition is Disposition.MUST_REHOME
     assert epoch_item.disposition is not Disposition.SAFELY_LOST
+
+
+def test_effect_records_must_rehome_and_never_span_the_effect() -> None:
+    """The effect records re-home with the registry: a failover that forgot a
+    begun key would admit the retry and fire the effect twice. The item also
+    states that no critical section spans the external effect, the property a
+    re-homed backend must keep."""
+    items = [item for item in STATELESSNESS_INVENTORY if item.name == "effect records"]
+    assert len(items) == 1, "effect records must appear exactly once"
+    (item,) = items
+    assert item.disposition is Disposition.MUST_REHOME
+    assert item.location == "durable_registry"
+    consequence = item.consequence.lower()
+    assert "never spans the external effect" in consequence
+    assert "begin commits before the effect" in consequence
+    assert "settle is fenced" in consequence
 
 
 def test_disposition_enum_has_exactly_three_values() -> None:

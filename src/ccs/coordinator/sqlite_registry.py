@@ -34,7 +34,7 @@ Contract divergence from in-memory ``ArtifactRegistry`` (per plan KTD-13):
   content-fetch semantics are NOT a v0.1 goal for this storage layer.
 
 Schema: the v1 BASELINE only (KTD-3), kept for orientation. The live schema is
-``SCHEMA_USER_VERSION`` (currently 10); the ``_migrate_vN_to_vM`` chain below is
+``SCHEMA_USER_VERSION`` (currently 11); the ``_migrate_vN_to_vM`` chain below is
 the source of truth for everything the baseline does not show, including the
 columns later versions add to ``agent_states`` (``read_generation``,
 ``last_observed_version``) and every table and index added after v1. Read a db's
@@ -89,10 +89,13 @@ unlocked.
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import logging
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import warnings
@@ -120,7 +123,7 @@ try:
 except ImportError:  # pragma: no cover - Windows has no flock
     fcntl = None  # type: ignore[assignment]
 
-from ccs.core.basis import canonical_registration
+from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     CROSS_RUNTIME_SCHEMA_REASON,
     REGISTRY_META_INCOMPLETE_REASON,
@@ -140,15 +143,26 @@ from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.path_fold import FoldProfile, tidy_path
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_STATE_UNKNOWN,
     TRANSFER_STATUS_WITHDRAWN,
     Artifact,
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_key,
+    check_effect_timestamp,
+    check_evidence_digest,
+    check_payload_digest,
+    check_settled_as,
 )
 
 from .fold_merge import (
@@ -195,13 +209,19 @@ from .registry_protocol import (
     UncoverableRun,
     acquire_by_deadline,
     basis_comparands,
+    check_effect_basis_members,
+    check_effect_identity,
+    decide_effect_begin,
+    decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_lookup,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
     require_basis_bindable,
     require_storable_transfer_status,
+    stale_effect_basis_members,
     transfer_record_live,
 )
 from .retention import RetentionPolicy, collectible_versions
@@ -212,7 +232,7 @@ CCS_STATE_LOG_SCHEMA_VERSION = "ccs.state_log.v2"
 """Reuses the same schema version as in-memory registry (state_log emissions
 are interchangeable from a downstream consumer's perspective)."""
 
-SCHEMA_USER_VERSION = 10
+SCHEMA_USER_VERSION = 11
 """Schema version stamped via ``PRAGMA user_version`` on init.
 
 **v1 -> v2** (plan item N v1) added the durable ``artifact_versions`` table and
@@ -309,11 +329,23 @@ conversion (the re-stamp trap, sixth arming): ``_migrate_v8_to_v9`` stamped the
 constant while it was the final step and now stamps its own literal 9.
 FORWARD-ONLY: once a store opens at v10, an earlier build refuses it.
 
+**v10 -> v11** (the effect-outcome record) adds the ``effect_records`` table:
+one row per caller-owned effect key, holding the key's SHA-256, the payload
+digest (never the payload), the state, the owner, the basis as canonical JSON
+beside its digest, the begin and settle timestamps, the settler and the
+evidence digest the settler computed (never raw evidence).
+Keyed on the effect key across the whole store, with no foreign key and so no
+cascade: deleting an artifact never deletes an effect record. Additive-only.
+The step carries the ``_V10_USER_VERSION`` literal conversion (the re-stamp
+trap, seventh arming): ``_migrate_v9_to_v10`` stamped the constant while it
+was the final step and now stamps its own literal 10. FORWARD-ONLY: once a
+store opens at v11, an earlier build refuses it.
+
 **On the wire.** The Claude Code coordinator's ``/status`` reports this number
 as ``registry_schema_version``, and the protocol corpus pins the literal in its
-five Python ``/status`` rows (``warn_mode/08``, ``warn_mode/27``,
-``handoff/33``, ``handoff/34``, ``harness_identity/03``), so a bump must
-update those fixtures too.
+six Python ``/status`` rows (``warn_mode/08``, ``warn_mode/27``,
+``warn_mode/32``, ``handoff/33``, ``handoff/34``, ``harness_identity/03``), so
+a bump must update those fixtures too.
 
 **CROSS-RUNTIME LEDGER DIVERGENCE (security).** The sibling Node coordinator
 (agent-coherence-plugin) shares the SAME ``state.db`` path but keeps its OWN
@@ -395,6 +427,14 @@ table and advances to v9 — NO LONGER the final step once v10 (the
 the constant would mark a v8-origin db ``user_version=10`` WITHOUT the columns,
 and the chained v9->v10 loser-guard would no-op (the re-stamp trap, sixth
 arming)."""
+
+_V10_USER_VERSION = 10
+"""``_migrate_v9_to_v10``'s guard/stamp literal: it adds the
+``workspace_checkpoints`` receiver/registration columns (#191) and advances to
+v10 — NO LONGER the final step once v11 (the ``effect_records`` table) landed.
+Stamping the constant would mark a v9-origin db ``user_version=11`` WITHOUT the
+effect table, and the chained v10->v11 loser-guard would no-op (the re-stamp
+trap, seventh arming)."""
 
 _DB_FILE_MODE = 0o600
 """state.db (and its -wal/-shm sidecars) must be owner-read/write only.
@@ -590,6 +630,101 @@ CREATE TABLE transfer_records (
     FOREIGN KEY (artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE
 )
 """
+
+# Effect-outcome records (schema v11). One row per caller-owned key: the record
+# of one external effect (a payment, a deploy, a message) begun under that key.
+# ``key`` is the PRIMARY KEY across the whole store, not per artifact: a key
+# names an effect, never a path. No FK on purpose: an effect that may have fired
+# stays recorded whatever happens to the artifacts its decision read, so
+# ``remove_artifact`` never cascades into this table (a child table of basis
+# members keyed to artifacts would). ``basis`` is the ordered member list as
+# canonical JSON (each member's wire form, ``sort_keys`` and compact
+# separators) and ``basis_digest`` the SHA-256 hex of that text. ``key_sha256``
+# is the SHA-256 hex of the key's UTF-8 bytes, so a log entry can name the key
+# by its digest alone. ``owner`` is the beginning caller principal as UUID hex,
+# the way ``agent_states`` stores ids. The payload itself is never stored, only
+# ``payload_digest``. ``settled_by`` is the settling identity as UUID hex (the
+# owner, or a named reconciler) and ``evidence_digest`` the SHA-256 hex the
+# settler computed over its own proof; no raw evidence is ever stored. Both,
+# and ``settled_at``, stay NULL while the state is ``unknown``. No CHECK
+# constraints (house style): the state vocabulary (EFFECT_STATES, never
+# ``not_attempted``) and every bound are validated in Python before a row is
+# written. Timestamps are wall-clock unix seconds.
+_EFFECT_RECORDS_DDL = """
+CREATE TABLE effect_records (
+    key             TEXT PRIMARY KEY,
+    key_sha256      TEXT NOT NULL,
+    payload_digest  TEXT NOT NULL,
+    state           TEXT NOT NULL,
+    owner           TEXT NOT NULL,
+    basis           TEXT NOT NULL,
+    basis_digest    TEXT NOT NULL,
+    begun_at        REAL NOT NULL,
+    settled_at      REAL,
+    settled_by      TEXT,
+    evidence_digest TEXT
+)
+"""
+
+# The insert-if-absent a begin admits with: ``rowcount`` 1 is the admission.
+# 0 cannot happen under ``BEGIN IMMEDIATE`` once the read in the same
+# transaction found no record for the key; it is kept as the exactly-one
+# backstop, on which the begin raises and the transaction rolls back rather
+# than admit twice. ``ON CONFLICT(key) DO NOTHING`` rather than ``INSERT OR
+# IGNORE``: only the key conflict is absorbed; a NOT NULL violation still
+# raises.
+_EFFECT_BEGIN_SQL = (
+    "INSERT INTO effect_records (key, key_sha256, payload_digest, state, owner, basis, "
+    "basis_digest, begun_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO NOTHING"
+)
+# The settle, fenced on the record still being unknown: a settled record never
+# changes again.
+_EFFECT_SETTLE_SQL = (
+    "UPDATE effect_records SET state = ?, settled_at = ?, settled_by = ?, "
+    "evidence_digest = ? WHERE key = ? AND state = ?"
+)
+# Column order is ``_effect_record_from_row``'s contract. ``key_sha256`` is not
+# read back: the record derives it from the key.
+_EFFECT_READ_SQL = (
+    "SELECT key, payload_digest, state, owner, basis, begun_at, settled_at, "
+    "settled_by, evidence_digest FROM effect_records WHERE key = ?"
+)
+
+# The durable transaction's settings as literal statements: a PRAGMA takes no
+# bound parameter, so a level read back from the connection is restored through
+# these maps rather than interpolated.
+_SYNCHRONOUS_PRAGMAS = {
+    0: "PRAGMA synchronous=OFF",
+    1: "PRAGMA synchronous=NORMAL",
+    2: "PRAGMA synchronous=FULL",
+    3: "PRAGMA synchronous=EXTRA",
+}
+_FULLFSYNC_PRAGMAS = {0: "PRAGMA fullfsync=OFF", 1: "PRAGMA fullfsync=ON"}
+# On macOS a plain fsync() returns before the drive has flushed its write cache;
+# only F_FULLFSYNC waits for it, and SQLite issues that only when asked.
+_FULL_SYNC_BARRIER = sys.platform == "darwin"
+
+
+def _effect_basis_text(basis: tuple[EffectBasisMember, ...]) -> str:
+    """The basis as stored: each member's wire form in the caller's order, as
+    canonical JSON (sorted keys, compact separators, ASCII-only)."""
+    return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
+
+
+def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
+    key, payload_digest, state, owner, basis, begun_at, settled_at, settled_by, evidence_digest = row
+    return EffectRecord(
+        key=key,
+        payload_digest=payload_digest,
+        state=state,
+        owner=UUID(hex=owner),
+        basis=tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis)),
+        begun_at=begun_at,
+        settled_at=settled_at,
+        settled_by=None if settled_by is None else UUID(hex=settled_by),
+        evidence_digest=evidence_digest,
+    )
+
 
 # The liveness join: a record's columns, then its artifact's version and last
 # update, read by ONE statement so the version a record is judged against is
@@ -1412,6 +1547,9 @@ class SqliteArtifactRegistry:
         # loser dispatches on a version it then never migrates.
         self.migrated_from_version: int | None = None
         self._writer_lock: _WriterLock | None = None
+        # Whether the store is a file, as the writer open reads it from the
+        # connection; an effect admission reports it as ``durable``.
+        self._file_backed = False
         # One identity per file: None until the coordinator's start builds it
         # (build_fold_index); until then, and on every other handle, file
         # names are looked up exactly as given.
@@ -1482,8 +1620,19 @@ class SqliteArtifactRegistry:
         self, instance_id: str | None, on_migrated: Callable[[int], None] | None
     ) -> None:
         """The steps of a writer open past the connect."""
+        # Read from the connection, not the path: besides ':memory:', a SQLite
+        # built to read URI filenames opens 'file::memory:' or '?mode=memory'
+        # in memory although the connect passes no uri=True, and names no file.
+        # The name is compared inside SQLite and never fetched: a path holding a
+        # byte that is not UTF-8 (POSIX allows one) fails to decode in Python.
+        (file_backed,) = self._conn.execute(
+            "SELECT file <> '' FROM pragma_database_list WHERE name = 'main'"
+        ).fetchone()
+        self._file_backed = bool(file_backed)
         # WAL for concurrent readers + bounded busy_timeout for write contention.
-        # synchronous=NORMAL is durable enough for non-financial use.
+        # synchronous=NORMAL is durable enough for non-financial use; an
+        # effect-record write raises it to FULL for its own transaction
+        # (_durable_txn), since its caller acts on the answer.
         #
         # busy_timeout=1500ms per v0.1.1 KTD-K REVISED ordering rule (lowered
         # from 2000ms). SQLite's busy_timeout is per-LOCK-ACQUISITION retry
@@ -1502,6 +1651,12 @@ class SqliteArtifactRegistry:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=1500")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        if _FULL_SYNC_BARRIER:
+            # An effect record commits under fullfsync (_durable_txn); a later
+            # checkpoint copies it into the main file and lets the WAL frames
+            # holding it be overwritten, so the checkpoint needs the same
+            # barrier, or a drive that reorders writes can lose the record.
+            self._conn.execute("PRAGMA checkpoint_fullfsync=ON")
         self._conn.execute("PRAGMA foreign_keys=ON")
         # Tighten the sidecars again post-WAL-enable: if SQLite created them at
         # the journal_mode switch above (before our pre-touch could win the
@@ -1596,8 +1751,9 @@ class SqliteArtifactRegistry:
           COMPLETE current schema (v2 tables + ``session_pins`` + ``session_meta``
           + the workspace-checkpoint tables (with the v10 receiver/registration
           columns) + the v6 ``last_observed_version`` column + the indexes + the
-          v8 ``caller_principals`` table + the v9 ``transfer_records`` table) in
-          one atomic transaction (no shim ever runs on a fresh db).
+          v8 ``caller_principals`` table + the v9 ``transfer_records`` table +
+          the v11 ``effect_records`` table) in one atomic transaction (no shim
+          ever runs on a fresh db).
         - ``user_version == 1`` (any wild v1 variant) → ``_migrate_v1_to_v2`` then
           ``_migrate_v2_to_v3`` then ``_migrate_v3_to_v4`` then
           ``_migrate_v4_to_v5`` then ``_migrate_v5_to_v6``: idempotently subsumes
@@ -1625,8 +1781,11 @@ class SqliteArtifactRegistry:
           table.
         - ``user_version == 9`` → ``_migrate_v9_to_v10``: the
           ``workspace_checkpoints.receiver`` / ``registered_by`` columns (#191).
-        - Every branch above ends at ``_migrate_v9_to_v10``, the final chain step.
-        - ``user_version == 10`` (SCHEMA_USER_VERSION) → ``_rehydrate_meta``: the
+        - ``user_version == 10`` → ``_migrate_v10_to_v11``: the
+          ``effect_records`` table.
+        - Every branch above ends at ``_migrate_v10_to_v11``, the final chain
+          step.
+        - ``user_version == 11`` (SCHEMA_USER_VERSION) → ``_rehydrate_meta``: the
           WRITE-FREE open path (no ALTER, no IF-NOT-EXISTS) — the prerequisite for
           read-only mode.
         - anything else → :class:`SchemaVersionError` (no destructive advice).
@@ -1655,6 +1814,7 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == 2:
                 # 2 → 3 → 4 → 5 → 6: session_pins, session_meta + index,
                 # checkpoints, last_observed_version.
@@ -1666,6 +1826,7 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V3_USER_VERSION:
                 # An existing v3 db (session_pins, NO session_meta — earlier
                 # commits of that branch stamped it) → add session_meta + index,
@@ -1679,6 +1840,7 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V4_USER_VERSION:
                 # An existing v4 db → the workspace-checkpoint tables (v5), then
                 # the last_observed_version column (v6).
@@ -1688,6 +1850,7 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V5_USER_VERSION:
                 # An existing v5 db → last_observed_version (v6), then the
                 # agent_id index (v7).
@@ -1696,6 +1859,7 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V6_USER_VERSION:
                 # An existing v6 db (SB-10-era) → index agent_states(agent_id),
                 # then the caller-principal table (v8), then the transfer
@@ -1704,23 +1868,30 @@ class SqliteArtifactRegistry:
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V7_USER_VERSION:
                 # An existing v7 db → the caller-principal table (v8), then the
                 # transfer records (v9).
                 self._migrate_v7_to_v8(instance_id)
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V8_USER_VERSION:
                 # An existing v8 db → the transfer-record table (v9), then the
                 # checkpoint receiver/registration columns (v10, #191).
                 self._migrate_v8_to_v9(instance_id)
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
             elif current == _V9_USER_VERSION:
                 # An existing v9 db → the checkpoint receiver/registration
-                # columns (v10, #191).
+                # columns (v10, #191), then the effect-record table (v11).
                 self._migrate_v9_to_v10(instance_id)
+                self._migrate_v10_to_v11(instance_id)
+            elif current == _V10_USER_VERSION:
+                # An existing v10 db → the effect-record table (v11).
+                self._migrate_v10_to_v11(instance_id)
             elif current == SCHEMA_USER_VERSION:
-                # Existing v10 database — rehydrate; NO writes on this path (the
+                # Existing v11 database — rehydrate; NO writes on this path (the
                 # prerequisite for read-only open mode).
                 self._rehydrate_meta(instance_id)
             elif current > SCHEMA_USER_VERSION:
@@ -1889,26 +2060,35 @@ class SqliteArtifactRegistry:
         add that column), so probe 2 still neither misses a Node db nor
         false-positives on a Python v6 one.
 
-        6. ``user_version`` 8 or 9 WITHOUT ``caller_principals`` — the v5 probe's
-           reasoning for the v8 table: ``_migrate_v7_to_v8`` / the fresh apply
-           create it atomically with the v8 stamp (the ``_V7_USER_VERSION``
-           literal conversion makes that hold for every origin), and the Node
-           ledger stops below v8, so the state is foreign-or-corrupt either
-           way. Literals ``8``..``10`` — every Python store from v8 on carries
-           the table (the v9 and v10 steps keep it), so the probe covers all.
-        7. ``user_version`` 9 or 10 WITHOUT ``transfer_records`` — the same
+        6. ``user_version`` 8 to 11 WITHOUT ``caller_principals`` — the v5
+           probe's reasoning for the v8 table: ``_migrate_v7_to_v8`` / the
+           fresh apply create it atomically with the v8 stamp (the
+           ``_V7_USER_VERSION`` literal conversion makes that hold for every
+           origin), and the Node ledger stops below v8, so the state is
+           foreign-or-corrupt either way. Literals ``8``..``11`` — every
+           Python store from v8 on carries the table (the later steps keep it),
+           so the probe covers all.
+        7. ``user_version`` 9 to 11 WITHOUT ``transfer_records`` — the same
            reasoning for the v9 table: ``_migrate_v8_to_v9`` / the fresh apply
            create it atomically with the v9 stamp (the ``_V8_USER_VERSION``
            literal conversion makes that hold for every origin), and no ledger
            this build recognizes stamps 9 or later without it. Literals
-           ``9``..``10`` — the v10 step keeps the table.
-        8. ``user_version == 10`` WITHOUT ``workspace_checkpoints.receiver`` or
-           ``registered_by`` — the same reasoning for the v10 columns:
+           ``9``..``11`` — the later steps keep the table.
+        8. ``user_version`` 10 or 11 WITHOUT ``workspace_checkpoints.receiver``
+           or ``registered_by`` — the same reasoning for the v10 columns:
            ``_migrate_v9_to_v10`` / the fresh apply land them atomically with
-           the v10 stamp, and the Node ledger stops below v8 and has no
-           checkpoint tables. Literal ``10`` only: a v9 store legitimately
-           lacks both columns (they arrive at v10), so a v9 probe for them
-           would refuse every store a v9 build wrote.
+           the v10 stamp (the ``_V9_USER_VERSION`` literal conversion makes
+           that hold for every origin), and the Node ledger stops below v8 and
+           has no checkpoint tables. Literals ``10``..``11`` — the v11 step
+           keeps the columns. Not ``9``: a v9 store legitimately lacks both
+           columns (they arrive at v10), so a v9 probe for them would refuse
+           every store a v9 build wrote.
+        9. ``user_version == 11`` WITHOUT ``effect_records`` — the same
+           reasoning for the v11 table: ``_migrate_v10_to_v11`` / the fresh
+           apply create it atomically with the v11 stamp (the
+           ``_V10_USER_VERSION`` literal conversion makes that hold for every
+           origin), and no ledger this build recognizes stamps 11 without it.
+           Literal ``11`` only: a v10 store legitimately lacks the table.
 
         ``user_version == 1`` is deliberately NOT blocked: the Node ledger's
         v1 is a byte-for-byte mirror of this repo's v1 schema, so the two are
@@ -1946,29 +2126,37 @@ class SqliteArtifactRegistry:
                 "it atomically with the v5 stamp; no ledger this build "
                 "recognizes stamps 5 without it)"
             )
-        if 8 <= current <= 10 and not self._has_table("caller_principals"):
+        if 8 <= current <= 11 and not self._has_table("caller_principals"):
             self._raise_cross_runtime(
                 f"is user_version={current} without the caller_principals table "
                 "(a Python-v8+ store always has it — the v7->v8 migration "
                 "creates it atomically with the v8 stamp; no ledger this build "
                 f"recognizes stamps {current} without it)"
             )
-        if 9 <= current <= 10 and not self._has_table("transfer_records"):
+        if 9 <= current <= 11 and not self._has_table("transfer_records"):
             self._raise_cross_runtime(
                 f"is user_version={current} without the transfer_records table "
                 "(a Python-v9+ store always has it — the v8->v9 migration "
                 "creates it atomically with the v9 stamp; no ledger this build "
                 f"recognizes stamps {current} without it)"
             )
-        if current == 10 and not (
+        if 10 <= current <= 11 and not (
             self._has_column("workspace_checkpoints", "receiver")
             and self._has_column("workspace_checkpoints", "registered_by")
         ):
             self._raise_cross_runtime(
-                "is user_version=10 without the workspace_checkpoints.receiver "
-                "and registered_by columns (a Python-v10 store always has both — "
-                "the v9->v10 migration adds them atomically with the v10 stamp; "
-                "no ledger this build recognizes stamps 10 without them)"
+                f"is user_version={current} without the workspace_checkpoints."
+                "receiver and registered_by columns (a Python-v10+ store always "
+                "has both — the v9->v10 migration adds them atomically with the "
+                "v10 stamp; no ledger this build recognizes stamps "
+                f"{current} without them)"
+            )
+        if current == 11 and not self._has_table("effect_records"):
+            self._raise_cross_runtime(
+                "is user_version=11 without the effect_records table (a "
+                "Python-v11 store always has it — the v10->v11 migration "
+                "creates it atomically with the v11 stamp; no ledger this build "
+                "recognizes stamps 11 without it)"
             )
 
     def _raise_cross_runtime(self, detail: str) -> NoReturn:
@@ -2002,8 +2190,8 @@ class SqliteArtifactRegistry:
         """Create the COMPLETE current schema (v2 tables + the v3 ``session_pins``
         table + the v4 ``session_meta`` table/index + the v5 workspace-checkpoint
         tables + the v6 ``agent_states.last_observed_version`` column + the v7
-        index + the v8 ``caller_principals`` and v9 ``transfer_records``
-        tables) + seed registry_meta, stamping
+        index + the v8 ``caller_principals``, v9 ``transfer_records`` and v11
+        ``effect_records`` tables) + seed registry_meta, stamping
         ``user_version=SCHEMA_USER_VERSION``.
         Caller holds lock. (The method keeps its historical ``_apply_v2_schema``
         name; a fresh db is always built at the latest schema directly so no
@@ -2123,6 +2311,8 @@ class SqliteArtifactRegistry:
             # Transfer records (v9, grant handoff #185): same rule — the fresh
             # store and a migrated one must carry the identical table.
             c.execute(_TRANSFER_RECORDS_DDL)
+            # Effect-outcome records (v11): same rule.
+            c.execute(_EFFECT_RECORDS_DDL)
             seed_epoch = uuid4().hex
             # schema_runtime: the cross-runtime lineage stamp, seeded inside
             # THIS creation transaction (no extra txn) so the sibling Node
@@ -2768,8 +2958,10 @@ class SqliteArtifactRegistry:
         """Migrate a v9 db to v10 in ONE atomic transaction (#191, the
         restore-registration receiver binding): add the nullable
         ``workspace_checkpoints.receiver`` and ``registered_by`` columns, then
-        stamp ``user_version=10``. Caller holds lock. The FINAL step of the
-        chain, so it stamps ``SCHEMA_USER_VERSION``.
+        stamp ``user_version=10``. Caller holds lock. Guards and stamps the
+        ``_V10_USER_VERSION`` literal — v11 (the ``effect_records`` table) made
+        this a chained step, so stamping the constant would re-arm the re-stamp
+        trap (seventh arming).
 
         Column-only and additive. Every existing manifest lands with both NULL:
         no receiver (any controller may register, the pre-#191 rule) and no
@@ -2796,7 +2988,7 @@ class SqliteArtifactRegistry:
         c = self._conn
         c.execute("BEGIN IMMEDIATE")
         try:
-            if c.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_USER_VERSION:
+            if c.execute("PRAGMA user_version").fetchone()[0] >= _V10_USER_VERSION:
                 # A racing winner already advanced to v10 — nothing to do.
                 c.execute("COMMIT")
                 self._rehydrate_meta(instance_id)
@@ -2808,6 +3000,60 @@ class SqliteArtifactRegistry:
                 c.execute(
                     "ALTER TABLE workspace_checkpoints ADD COLUMN registered_by TEXT"
                 )
+            c.execute(f"PRAGMA user_version = {_V10_USER_VERSION}")
+            c.execute("COMMIT")
+        except BaseException:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        # Load meta from the now-migrated db (write-free).
+        self._rehydrate_meta(instance_id)
+
+    def _migrate_v10_to_v11(self, instance_id: str | None) -> None:
+        """Migrate a v10 db to v11 in ONE atomic transaction (the effect-outcome
+        record): create the ``effect_records`` table, then stamp
+        ``user_version=11``. Caller holds lock. The FINAL step of the chain, so
+        it stamps ``SCHEMA_USER_VERSION``.
+
+        Table-only and additive: no existing table, column or index is touched,
+        and the DDL is the very ``_EFFECT_RECORDS_DDL`` the fresh apply runs, so
+        a migrated store and a fresh one carry the identical table (key,
+        columns, and no foreign key). ``CREATE TABLE IF NOT EXISTS`` is the
+        half-migrated-db guard (a crash after the CREATE but before the stamp
+        rolls both back under the one transaction; a re-migrate re-creates).
+        Same atomicity discipline as every other step: ONE ``BEGIN IMMEDIATE``
+        wrapping CREATE + stamp, individual ``execute()`` calls, ``except
+        BaseException`` ROLLBACK.
+
+        FORWARD-ONLY: an earlier build opening a v11 store raises on the
+        unrecognized ``user_version``; there is no down step.
+
+        NODE-LEDGER COORDINATION: as for v8 to v10, the sibling Node
+        coordinator's ledger stops below v8 and refuses a Python-lineage store
+        on its ``schema_runtime`` stamp before it reads the integer, so this
+        Python-only bump needs no coordinated guard edit. This side adds probe 9
+        to ``_reject_foreign_ledger_db`` (v11 stamped WITHOUT the table).
+
+        Concurrent-loser path: both processes can read ``user_version == 10``
+        pre-lock and both land here; they serialize on ``BEGIN IMMEDIATE``,
+        and the loser re-reads the version inside its txn and no-ops.
+        """
+        c = self._conn
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if c.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_USER_VERSION:
+                # A racing winner already advanced to v11 — nothing to do.
+                c.execute("COMMIT")
+                self._rehydrate_meta(instance_id)
+                return
+            self._mark_migrated_from(10)
+            c.execute(
+                _EFFECT_RECORDS_DDL.replace(
+                    "CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1
+                )
+            )
             c.execute(f"PRAGMA user_version = {SCHEMA_USER_VERSION}")
             c.execute("COMMIT")
         except BaseException:
@@ -3202,6 +3448,53 @@ class SqliteArtifactRegistry:
                 f"(mode=ro) against {self._db_path}; mutating methods are "
                 f"rejected. Open it read-write (the embedder) to mutate."
             )
+
+    @contextmanager
+    def _durable_txn(self) -> Iterator[None]:
+        """One ``BEGIN IMMEDIATE`` whose ``COMMIT`` is synced at
+        ``synchronous=FULL`` (on macOS under ``fullfsync`` too), for a write
+        whose caller acts on the answer: at the store's NORMAL, a commit
+        acknowledged just before a power loss can be lost.
+
+        SQLite refuses to change the level inside a transaction, and the level
+        belongs to the one connection every handler thread shares. So, under
+        the registry lock, the current settings are read, the durable ones set,
+        and only then the transaction begun; the settings read first come back
+        once it has committed or rolled back. They are left alone when a
+        failed ``ROLLBACK`` leaves the transaction open: the restore would fail
+        there and hide the error that got it there.
+
+        Refuses with ``RuntimeError`` before issuing any statement when a
+        transaction is already open on the connection: joined, it could not
+        raise the level, and its ``ROLLBACK`` would discard the open
+        transaction's work. A raise rather than an ``assert``, which ``-O``
+        strips."""
+        with self._lock:
+            if self._conn.in_transaction:
+                raise RuntimeError(
+                    "a durable transaction cannot start while another is already "
+                    "open on this connection"
+                )
+            restore = [_SYNCHRONOUS_PRAGMAS[self._conn.execute("PRAGMA synchronous").fetchone()[0]]]
+            if _FULL_SYNC_BARRIER:
+                restore.append(
+                    _FULLFSYNC_PRAGMAS[self._conn.execute("PRAGMA fullfsync").fetchone()[0]]
+                )
+            try:
+                self._conn.execute("PRAGMA synchronous=FULL")
+                if _FULL_SYNC_BARRIER:
+                    self._conn.execute("PRAGMA fullfsync=ON")
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+            finally:
+                if not self._conn.in_transaction:
+                    for statement in restore:
+                        self._conn.execute(statement)
 
     def _capture_version_sql(
         self, artifact_id: UUID, version: int, content: bytes | str
@@ -3852,6 +4145,151 @@ class SqliteArtifactRegistry:
                 (identity.hex,),
             ).fetchone()
         return row[0] if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``; see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        The read of the key's record, the basis compare and the
+        insert-if-absent share one durable transaction under ``_lock``, so of
+        two racing begins exactly one is admitted and no writer, in this
+        process or another, lands between the compare and the admission. A
+        refusal runs no insert: the transaction ends with nothing written. An
+        admission returns only after its commit is synced, and reports
+        ``durable`` as whether the store is a file: a store SQLite keeps in
+        memory forgets the record when it closes, so it reports ``False``."""
+        self._guard_writable()
+        with self._lock:
+            check_effect_key(key)
+            check_payload_digest(payload_digest)
+            basis = check_effect_basis_members(basis_members)
+            check_effect_identity(owner, "owner")
+            check_effect_timestamp(begun_at, "begun_at")
+            basis_text = _effect_basis_text(basis)
+            basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
+            record = EffectRecord(
+                key=key,
+                payload_digest=payload_digest,
+                state=EFFECT_STATE_UNKNOWN,
+                owner=owner,
+                basis=basis,
+                begun_at=begun_at,
+            )
+            with self._durable_txn():
+                stored = self._read_effect_record(key)
+                stale = () if stored is not None else self._stale_effect_basis(basis)
+                refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
+                # Library #623 will append this begin's decision-record entry
+                # here, in this transaction, whichever way it was decided;
+                # nothing is appended today. That is why a refusal (a recorded
+                # key, or a stale basis) still ends in COMMIT rather than
+                # ROLLBACK, although today it has written nothing: the entry
+                # is meant to commit with it.
+                if refused is None:
+                    inserted = self._conn.execute(
+                        _EFFECT_BEGIN_SQL,
+                        (
+                            key,
+                            record.key_sha256,
+                            payload_digest,
+                            EFFECT_STATE_UNKNOWN,
+                            owner.hex,
+                            basis_text,
+                            basis_digest,
+                            begun_at,
+                        ),
+                    ).rowcount
+                    if inserted != 1:
+                        raise RuntimeError("an effect key with no record conflicted on insert")
+        return EffectBeginAdmitted(record, durable=self._file_backed) if refused is None else refused
+
+    def _stale_effect_basis(
+        self, basis: tuple[EffectBasisMember, ...]
+    ) -> tuple[EffectBasisMember, ...]:
+        """The members of ``basis`` the store no longer backs. The caller
+        holds ``_lock`` and the begin's open transaction: the rows and their
+        owner generations are read on that connection, inside it, so the
+        compare sees what the insert that follows commits against."""
+        rows = self.basis_rows(*effect_basis_lookup(basis))
+        generations = self._select_owner_generations([row.artifact_id.hex for row in rows])
+        return stale_effect_basis_members(basis, rows, generations)
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome reconciled for ``key``; see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        The record is read, decided and written in one durable transaction,
+        and the write is fenced on the record still being ``unknown``. A
+        refusal writes nothing."""
+        self._guard_writable()
+        with self._lock:
+            check_effect_key(key)
+            check_effect_identity(settler, "settler")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
+            check_settled_as(settled_as)
+            check_evidence_digest(evidence_digest)
+            check_effect_timestamp(settled_at, "settled_at")
+            with self._durable_txn():
+                answer = decide_effect_settle(
+                    self._read_effect_record(key),
+                    settler=settler,
+                    reconciler=reconciler,
+                    settled_as=settled_as,
+                    evidence_digest=evidence_digest,
+                    settled_at=settled_at,
+                )
+                if isinstance(answer, EffectSettled):
+                    settled = answer.record
+                    written = self._conn.execute(
+                        _EFFECT_SETTLE_SQL,
+                        (
+                            settled.state,
+                            settled.settled_at,
+                            settler.hex,
+                            settled.evidence_digest,
+                            key,
+                            EFFECT_STATE_UNKNOWN,
+                        ),
+                    ).rowcount
+                    if written != 1:
+                        raise RuntimeError("the effect record was not unknown at its settle")
+        return answer
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The record for ``key``, or ``None`` for a key never begun. A plain
+        read, so it serves a read-only open too. The key is checked first: one
+        SQLite cannot bind (a lone surrogate) would raise an encoding error
+        that holds the whole key."""
+        with self._lock:
+            check_effect_key(key)
+            return self._read_effect_record(key)
+
+    def _read_effect_record(self, key: str) -> EffectRecord | None:
+        # The caller holds _lock (and, for the begin and settle, the transaction).
+        row = self._conn.execute(_EFFECT_READ_SQL, (key,)).fetchone()
+        return _effect_record_from_row(row) if row is not None else None
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)
@@ -6091,6 +6529,18 @@ class SqliteArtifactRegistry:
             f"SELECT id, name, version FROM artifacts WHERE {' OR '.join(clauses)}",
             (*row_ids, *names),
         ).fetchall()
+
+    def _select_owner_generations(self, row_ids: Sequence[str]) -> dict[UUID, int]:
+        """The owner generation of every row whose id (hex) is listed. The
+        caller holds the lock and has kept the list within the statement
+        cap, as :meth:`basis_rows` does for the rows it came from."""
+        if not row_ids:
+            return {}
+        rows = self._conn.execute(
+            f"SELECT id, owner_generation FROM artifacts WHERE id {_in_clause(row_ids)}",
+            tuple(row_ids),
+        ).fetchall()
+        return {UUID(hex=row_id): generation for row_id, generation in rows}
 
     def commit_all(
         self,
