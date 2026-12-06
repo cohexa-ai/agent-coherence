@@ -176,6 +176,26 @@ SQLite file directly. Left out:
 From ``test_workspace_registration.py``, every test that takes the
 ``registry`` or ``service`` fixture is collected; the three it leaves out
 build their own registries, as named above.
+
+From ``test_effect_records.py``, every test of ``TestEffectRecordContract``
+runs through a subclass defined here, under this module's ``registry``, and
+the Protocol-parameter check is collected. The subclass states the binding's
+version of one:
+
+- ``test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again``:
+  the shipped registries restart a path removed and registered again at the
+  owner generation it had, so the member without a registration is admitted.
+  The binding continues a removed name's generation one above the last, so on
+  the binding that member is refused stale as well.
+
+Four module-level tests that count the store's rows run here with a count
+read from either store: ``test_only_settle_can_produce_confirmed``,
+``test_a_refused_begin_adds_no_row``, ``test_a_stale_begin_adds_no_row`` and
+``test_a_begin_race_stores_one_row``. Left out: the tests that read the
+SQLite file's columns, the restart-durability check, the in-memory and
+SQLite hold and lock checks, and those that build registries themselves; the
+binding's own tests read its stored columns, its durable flag and its
+racing handles.
 """
 
 from __future__ import annotations
@@ -192,11 +212,15 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.registry_protocol import TransferRequest
+from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON
 from ccs.core.states import MESIState
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, EffectBeginRefused
+from tests import test_effect_records as _effect_records
 from tests.backend_conformance import kit
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
+from tests.effect_basis_helpers import BasisInput, current_basis
+from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 
 _SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
@@ -385,6 +409,7 @@ _COLLECTED = {
         "test_parity_own_fetch_read_captures_current_epoch",
         "test_parity_fetch_regrant_within_me_leaves_read_generation_unchanged",
     ),
+    "tests.test_effect_records": ("test_the_registry_is_an_effect_record_store_with_the_protocols_parameters",),
 }
 
 for _module_name, _names in _COLLECTED.items():
@@ -934,3 +959,67 @@ def test_a_scoped_status_snapshot_narrows_the_agent_rows_and_nothing_else(regist
     assert registry.status_snapshot(agent_ids=[scene.writer])[1][scene.held] == {scene.writer: MESIState.EXCLUSIVE}
     plain, nobody = registry.status_snapshot(), registry.status_snapshot(agent_ids=iter(()))
     assert nobody == (plain[0], {artifact_id: {} for artifact_id in plain[0]})
+
+
+# --- effect records --------------------------------------------------------
+
+
+class TestEffectRecordContract(_SharedEffectRecordContract):
+    """The shared effect-record contract, under this module's ``registry``."""
+
+    def test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(self, registry) -> None:
+        """On the binding a path registered again continues its removed
+        name's owner generation, so the member that read the old one is
+        stale even without a registration: the limit does not apply."""
+        from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+        if isinstance(registry, SqliteArtifactRegistry):
+            super().test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(registry)
+            return
+        read = current_basis(
+            registry,
+            BasisInput("invoice.md", 5, with_registration=True),
+            BasisInput("invoice.md", 5, with_generation=True),
+        )
+        _effect_records._register_again(registry, "invoice.md")  # noqa: SLF001
+
+        for key, member in zip(("with-registration", "without-registration"), read, strict=True):
+            refused = _effect_records._begin(registry, key, basis=(member,))  # noqa: SLF001
+            assert isinstance(refused, EffectBeginRefused)
+            assert refused.reason == EFFECT_BASIS_STALE_REASON
+            assert refused.stale_members == (member,)
+            assert registry.get_effect_record(key) is None
+
+
+def _effect_row_count(registry: Any) -> int:
+    """How many effect records the store holds, read past the verbs."""
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+    table = "effect_records" if isinstance(registry, SqliteArtifactRegistry) else f"{_SCHEMA}.effect_records"
+    return registry._conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: SLF001
+
+
+@pytest.fixture
+def _counted_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared suite's row count, read from either store."""
+    monkeypatch.setattr(_effect_records, "_effect_row_count", _effect_row_count)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_only_settle_can_produce_confirmed(registry: Any) -> None:
+    _effect_records.test_only_settle_can_produce_confirmed(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_refused_begin_adds_no_row(registry: Any) -> None:
+    _effect_records.test_a_refused_begin_adds_no_row(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_stale_begin_adds_no_row(registry: Any) -> None:
+    _effect_records.test_a_stale_begin_adds_no_row(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_begin_race_stores_one_row(registry: Any) -> None:
+    _effect_records.test_a_begin_race_stores_one_row(registry)

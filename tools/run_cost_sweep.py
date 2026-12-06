@@ -9,13 +9,18 @@ re-fetches gating avoids versus an always-re-fetch baseline, plus how many of
 gating's re-fetches were wasted (answer-irrelevant churn):
 
   - blind   : never re-fetches (the cost floor).
-  - gated    : ``lazy`` under ``conditional_injection`` — re-fetches only on the
-               invalidations a this-tick source mutation triggered.
+  - gated    : ``lazy`` under ``conditional_injection`` — re-fetches an entry only
+               after it is invalidated, by a source mutation or by a peer's write.
   - always   : ``lazy`` under ``context_semantics.model = always_read`` — the
                re-fetch-on-every-read ceiling.
 
 Each cell needs TWO runs because the always-re-fetch config is a different
 ``context_semantics.model`` (a scenario-level switch), not a strategy.
+
+The base scenario (``planning_canonical.yaml``) runs four agents, and each
+action is a write with probability 0.05. Those writes invalidate the other
+agents' copies, so gating re-fetches about 12 times per run even at change-rate
+0, where the source never changes.
 
 EVERY emitted figure is provenance-labeled: the payload carries a top-level
 ``provenance`` field and no bare percentage is written without it.

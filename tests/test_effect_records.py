@@ -55,7 +55,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import EffectRecordStore
+from ccs.coordinator.registry_protocol import (
+    EffectRecordStore,
+    effect_basis_digest,
+    effect_basis_text,
+)
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import BASIS_MAX_MEMBERS, BasisMember, EffectBasisMember
 from ccs.core.exceptions import (
@@ -997,6 +1001,22 @@ def test_the_store_holds_the_settler_the_evidence_digest_and_the_key_digest(
         assert not {"evidence", "evidence_sha256"} & columns
 
 
+def test_the_store_holds_the_basis_as_the_shared_text_and_its_digest(registry) -> None:
+    """A stored record's basis is the one canonical text every backend
+    writes, so the same basis has the same bytes and digest wherever it was
+    recorded."""
+    if isinstance(registry, ArtifactRegistry):
+        pytest.skip("the in-memory registry keeps the record itself, not a stored text")
+    record = _admitted(registry)
+
+    row = registry._conn.execute(  # noqa: SLF001 -- the store under test
+        "SELECT basis, basis_digest FROM effect_records WHERE key = ?", (_KEY,)
+    ).fetchone()
+
+    text = effect_basis_text(record.basis)
+    assert tuple(row) == (text, effect_basis_digest(text))
+
+
 def keeps_a_file(registry: Any) -> bool:
     """Whether the registry's store is a file, as the store itself reports it:
     SQLite names no file for a store it keeps in memory, and the in-memory
@@ -1206,7 +1226,8 @@ def test_only_settle_can_produce_confirmed(registry) -> None:
 
     for name in others:
         member = inspect.getattr_static(type(registry), name)
-        if isinstance(member, property):
+        # A property or a plain class attribute, such as a capability flag, is read.
+        if isinstance(member, property) or not callable(member):
             getattr(registry, name)
             continue
         method = getattr(registry, name)

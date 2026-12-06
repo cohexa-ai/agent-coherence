@@ -17,7 +17,9 @@ Design constraints:
   ``..`` components or starting with ``/`` are rejected with WARNING and skipped.
   A single bad entry shouldn't disable the whole policy.
 - **Cross-language friendly defaults**: defaults shouldn't false-positive in
-  Node, Rust, Django, or other-language repos. Unit 8 1000-path benchmark covers.
+  Node, Rust, Django, or other-language repos. ``test_defaults`` pins sample
+  paths from those ecosystems, and names that only end in a default file
+  name, such as ``myplan.md``.
 - All policy decisions key on **parent-repo-relative** paths (KTD-7 normalization
   happens upstream in the hook handler).
 - **A strict path stays enforced for the coordinator's lifetime** (#261). A
@@ -113,9 +115,8 @@ DEFAULT_TRACKED_PATTERNS: tuple[str, ...] = (
     "**/task.md",
     "**/spec.md",
 )
-"""Patterns the policy module ships with by default. Cross-language safe —
-the 1000-path benchmark in Unit 8 verifies 0 false positives across Node,
-Rust, Django, and other-ecosystem path samples."""
+"""Patterns the policy module ships with by default. ``**/plan.md`` is a file
+named ``plan.md`` at any depth, never ``myplan.md``."""
 
 
 UNTRACK_STRICT_PATH_REASON: str = "untrack_strict_path"
@@ -136,7 +137,7 @@ def _compile_glob_pattern(pattern: str) -> Callable[[str], bool] | None:
     # One parser for the ``**`` grammar: the matcher is built from the same
     # tokens the strict-coverage overlap search reads (#261).
     tokens = _glob_tokens(pattern)
-    if sum(token[0] in _RUN_KINDS for token in tokens) > _REGEX_RUN_LIMIT:
+    if sum(token[0] in _SKIPPABLE_RUN_KINDS for token in tokens) > _REGEX_RUN_LIMIT:
         return partial(_tokens_match, tokens)
     regex = _glob_regex(tokens)
     return lambda path: regex.match(path) is not None
@@ -595,20 +596,28 @@ def _union(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
 
 
 # Glob tokens. For a ``**`` pattern they are the matcher's own grammar:
-# _compile_glob_pattern builds its regex from them (``**`` -> any run, a
-# following ``/`` swallowed; ``*`` -> a run without ``/``; ``?`` -> one char
-# but ``/``; every other char, ``[`` included, literal). Any other pattern goes
-# to fnmatch.fnmatchcase, which the tokens mirror for the overlap search
-# (``*`` -> any run, ``/`` included; ``?`` -> any one char; ``[...]`` a class);
-# a differential test against matches_any pins that mirror.
+# _compile_glob_pattern builds its regex from them (a ``**/`` that starts a
+# segment and has more pattern after it -> zero or more whole directories;
+# any other ``**`` -> any run, a following ``/`` swallowed; ``*`` -> a run
+# without ``/``; ``?`` -> one char but ``/``; every other char, ``[``
+# included, literal). Any other pattern goes to fnmatch.fnmatchcase, which the
+# tokens mirror for the overlap search (``*`` -> any run, ``/`` included;
+# ``?`` -> any one char; ``[...]`` a class); a differential test against
+# matches_any pins that mirror.
 _ANY_RUN = "any_run"
+_DIR_RUN = "dir_run"
 _SEG_RUN = "seg_run"
 _ANY_ONE = "any_one"
 _SEG_ONE = "seg_one"
 _LIT = "lit"
 _CLASS = "class"
-_TOKEN_REGEX = {_ANY_RUN: ".*", _SEG_RUN: "[^/]*", _SEG_ONE: "[^/]"}
+_TOKEN_REGEX = {_ANY_RUN: ".*", _DIR_RUN: "(?:.*/)?", _SEG_RUN: "[^/]*", _SEG_ONE: "[^/]"}
 _RUN_KINDS = (_ANY_RUN, _SEG_RUN)
+_SKIPPABLE_RUN_KINDS = (_ANY_RUN, _DIR_RUN, _SEG_RUN)
+"""Runs the automaton may skip on entering: each may match nothing, and a
+directory run zero directories."""
+_LINE_RUN_KINDS = (_ANY_RUN, _DIR_RUN)
+"""Runs whose regex is built on ``.``, which stops at a newline."""
 _REGEX_RUN_LIMIT = 2
 """Runs (``*`` or ``**``) a ``**`` pattern may hold and still be matched by
 its regex. The regex backtracks into every run, so a failing match costs up
@@ -654,7 +663,13 @@ def _double_star_tokens(pattern: str) -> list[tuple]:
     while i < len(pattern):
         c = pattern[i]
         if c == "*" and i + 1 < len(pattern) and pattern[i + 1] == "*":
-            tokens.append((_ANY_RUN,))
+            # A ``**/`` that starts a segment, with more pattern after it,
+            # spans whole directories: ``**/plan.md`` must not match
+            # ``myplan.md``. One that ends the pattern (``docs/**/``) keeps
+            # reaching every file below, so it stays a run.
+            starts_segment = i == 0 or pattern[i - 1] == "/"
+            dirs_only = starts_segment and pattern[i + 2 : i + 3] == "/" and i + 3 < len(pattern)
+            tokens.append((_DIR_RUN,) if dirs_only else (_ANY_RUN,))
             i += 2
             if i < len(pattern) and pattern[i] == "/":
                 i += 1
@@ -744,7 +759,7 @@ def _token_accepts(token: tuple, ch: str | None) -> bool:
     """Whether ``token`` consumes ``ch``; ``None`` stands for every character
     no pattern names (not ``/``)."""
     kind = token[0]
-    if kind in (_ANY_RUN, _ANY_ONE):
+    if kind in (_ANY_RUN, _DIR_RUN, _ANY_ONE):
         return True
     if kind in (_SEG_RUN, _SEG_ONE):
         return ch != "/"
@@ -755,23 +770,33 @@ def _token_accepts(token: tuple, ch: str | None) -> bool:
 
 
 def _closure(states: frozenset[int], tokens: list[tuple]) -> frozenset[int]:
+    """``states`` as entered, with every state a run skips to."""
     out = set(states)
     stack = list(states)
     while stack:
         i = stack.pop()
-        if i < len(tokens) and tokens[i][0] in _RUN_KINDS and i + 1 not in out:
+        if i < len(tokens) and tokens[i][0] in _SKIPPABLE_RUN_KINDS and i + 1 not in out:
             out.add(i + 1)
             stack.append(i + 1)
     return frozenset(out)
 
 
 def _advance(states: frozenset[int], tokens: list[tuple], ch: str | None) -> frozenset[int]:
-    nxt: set[int] = set()
+    entered: set[int] = set()
+    # A directory run that has read part of a name stays in it without
+    # skipping: it may leave only through the ``/`` that ends a directory.
+    inside_dir_run: set[int] = set()
     for i in states:
         if i >= len(tokens) or not _token_accepts(tokens[i], ch):
             continue
-        nxt.add(i if tokens[i][0] in _RUN_KINDS else i + 1)
-    return _closure(frozenset(nxt), tokens)
+        kind = tokens[i][0]
+        if kind == _DIR_RUN:
+            inside_dir_run.add(i)
+            if ch == "/":
+                entered.add(i + 1)
+        else:
+            entered.add(i if kind in _RUN_KINDS else i + 1)
+    return _closure(frozenset(entered), tokens) | inside_dir_run
 
 
 def _tokens_match(
@@ -791,7 +816,7 @@ def _tokens_match(
         if ch == "\n":
             if i == len(path) - 1 and end in states:
                 return True
-            states = frozenset(j for j in states if j == end or tokens[j][0] != _ANY_RUN)
+            states = frozenset(j for j in states if j == end or tokens[j][0] not in _LINE_RUN_KINDS)
         states = _advance(states, tokens, ch)
         if not states:
             return False
@@ -1326,8 +1351,11 @@ def matches_any(
     patterns: Iterable[str],
     compiled: dict[str, Callable[[str], bool]] | None = None,
 ) -> bool:
-    """Glob-match path against a list of patterns. Uses ``fnmatch`` for
-    ``*``/``?`` semantics; ``**`` is treated as zero-or-more path segments.
+    """Glob-match path against a list of patterns. A pattern without ``**``
+    matches as ``fnmatch.fnmatchcase`` does. In one with ``**``, a ``**/``
+    that starts a segment and has more pattern after it matches zero or more
+    whole directories, any other ``**`` matches any run of characters, ``*``
+    a run within one segment, and ``?`` one character but ``/``.
 
     PERF-2 / finding #16: ``compiled`` is an optional pre-compiled pattern
     cache (keyed by pattern string). When provided, ``**`` patterns skip the
@@ -1348,8 +1376,8 @@ def _glob_match(
 
     PERF-2 / finding #16: when ``compiled`` is provided, ``**`` patterns use
     the pre-compiled matcher directly, skipping the string-build loop."""
-    # fnmatch handles ``*`` (any chars in segment) and ``?`` (single char).
-    # For ``**`` (any number of path segments), convert to a regex-equivalent.
+    # Without ``**``, fnmatch decides, and its ``*`` and ``?`` also match
+    # ``/``. With it, the pattern's tokens decide (:func:`_double_star_tokens`).
     if "**" not in pattern:
         return fnmatch.fnmatchcase(path, pattern)
     # Fast path: use the pre-compiled pattern if available.

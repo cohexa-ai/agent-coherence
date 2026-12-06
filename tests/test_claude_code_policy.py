@@ -51,7 +51,14 @@ def root(tmp_path: Path) -> Path:
         ("spec.md", True),
         ("task.md", True),
         ("subdir/plan.md", True),
+        ("a/b/plan.md", True),
         ("a/b/c/spec.md", True),
+        # A name that only ends in a conventional filename is not that file
+        ("myplan.md", False),
+        ("implementation_plan.md", False),
+        ("a/myplan.md", False),
+        ("mytask.md", False),
+        ("docs/myspec.md", False),
         # Cross-language ecosystem files that MUST NOT match defaults
         ("README.md", False),
         ("src/main.py", False),

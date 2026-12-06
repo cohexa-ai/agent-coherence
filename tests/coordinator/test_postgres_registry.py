@@ -18,6 +18,8 @@ import ast
 import hashlib
 import importlib
 import inspect
+import json
+import logging
 import os
 import pkgutil
 import re
@@ -42,6 +44,7 @@ from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, Postgres
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
@@ -276,13 +279,27 @@ def test_a_session_without_the_configured_timeouts_is_refused() -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 
     token = str(UUID(int=5))
-    unbounded = _ScriptedConnection(row=("read committed", 0, 0, provisioning.SCHEMA_VERSION, token))
+    unbounded = _ScriptedConnection(row=("read committed", 0, 0, provisioning.SCHEMA_VERSION, token, "on", "on"))
     with pytest.raises(PostgresBindingError, match="timeouts"):
         _bind_probe()._check_session(unbounded)  # noqa: SLF001
-    bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token))
+    bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "on", "on"))
     reg = _bind_probe()
     reg._check_session(bounded)  # noqa: SLF001
     assert reg.coordinator_epoch == UUID(int=5).hex
+
+
+def test_every_bind_reads_the_servers_durability_settings(caplog) -> None:
+    """Each (re)connect keeps the server's fsync and synchronous_commit as it
+    read them, and warns when fsync is off."""
+    token = str(UUID(int=5))
+    reg = _bind_probe()
+    reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "on", "off")))  # noqa: SLF001
+    assert reg._bind_durability == ("on", "off")  # noqa: SLF001
+    assert not caplog.records
+    with caplog.at_level(logging.WARNING, logger="ccs.coordinator.postgres.registry"):
+        reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "off", "on")))  # noqa: SLF001
+    assert reg._bind_durability == ("off", "on")  # noqa: SLF001
+    assert ["fsync off" in record.getMessage() for record in caplog.records] == [True]
 
 
 def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
@@ -564,6 +581,27 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
         conn.execute(f"CREATE OR REPLACE FUNCTION {_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT 99'")
     with pytest.raises(PostgresBindingError, match="schema version"):
         store.registry()
+
+
+@pytest.mark.real_substrate
+def test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it(store) -> None:
+    """A store the previous release provisioned is refused at bind, and the
+    refusal names the upgrade, never a rebuild; once upgraded it binds and
+    admits an effect record."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+
+    with store.owner() as conn:
+        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
+        conn.execute(_version_1_script(_SCHEMA))
+    with pytest.raises(PostgresBindingError, match="render_upgrade_sql") as refused:
+        store.registry()
+    assert not re.search(r"drop|delet|wipe|provision", str(refused.value), re.IGNORECASE)
+
+    with store.owner() as conn:
+        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+    assert isinstance(_effect_begin(store.registry(), key="after-the-upgrade"), EffectBeginAdmitted)
 
 
 @pytest.mark.real_substrate
@@ -4277,3 +4315,611 @@ def test_every_member_implemented(store) -> None:
     refused = {name: type(error).__name__ for name, error in raised.items() if error is not None}
     others = {name: kind for name, kind in refused.items() if name not in retention}
     assert set(others.values()) <= {"KeyError"}, others
+
+
+# --- effect records -----------------------------------------------------------------
+
+_EFFECT_KEY = "invoice-17/charge"
+_EFFECT_OWNER = UUID(int=0xE1)
+_EFFECT_RIVAL = UUID(int=0xE2)
+_EFFECT_RECONCILER = UUID(int=0xE3)
+_EFFECT_DIGEST = hashlib.sha256(b"effect payload").hexdigest()
+_EFFECT_EVIDENCE = hashlib.sha256(b"effect evidence").hexdigest()
+
+
+def _effect_input(reg: PostgresArtifactRegistry, name: str) -> EffectBasisMember:
+    """One input registered at version 1, as a caller read it: its path,
+    version, registration and owner generation."""
+    artifact = uuid4()
+    reg.register_artifact(_named(artifact, name), "")
+    return EffectBasisMember(name, 1, registration=str(artifact), owner_generation=0)
+
+
+def _effect_begin(reg: PostgresArtifactRegistry, basis=None, key: str = _EFFECT_KEY, owner: UUID = _EFFECT_OWNER):
+    """A begin on ``basis``, or on an input of its own registered for it."""
+    members = basis if basis is not None else (_effect_input(reg, f"inputs/{uuid4().hex}.md"),)
+    return reg.effect_begin(key, payload_digest=_EFFECT_DIGEST, basis_members=members, owner=owner, begun_at=10.0)
+
+
+def _effect_settle(reg: PostgresArtifactRegistry, settler: UUID = _EFFECT_OWNER, settled_as: str = "confirmed", **kw):
+    return reg.effect_settle(
+        _EFFECT_KEY, settler=settler, settled_as=settled_as, evidence_digest=_EFFECT_EVIDENCE, settled_at=20.0, **kw
+    )
+
+
+def _move_input(reg: PostgresArtifactRegistry, member: EffectBasisMember) -> None:
+    """A writer holding no grant commits the input's next version."""
+    won = reg.commit_cas(UUID(member.registration), uuid4(), expected_version=member.version, content_hash="moved", tick=3)
+    assert isinstance(won, tuple), f"precondition: the writer's commit must win, got {won!r}"
+
+
+def _effect_rows(store: _Store, tenant: str = _TENANT) -> list[tuple]:
+    with store.owner() as conn:
+        return conn.execute(
+            f"SELECT key, state, settled_by FROM {_SCHEMA}.effect_records WHERE tenant_id = %s ORDER BY key", (tenant,)
+        ).fetchall()
+
+
+def _in_threads(*calls: Callable[[], object]) -> list[object]:
+    """Run each call on its own thread from one barrier; every outcome, or
+    the exception a call raised, in call order."""
+    barrier = threading.Barrier(len(calls), timeout=10)
+    outcomes: list[object] = [None] * len(calls)
+
+    def _run(index: int, call: Callable[[], object]) -> None:
+        barrier.wait()
+        try:
+            outcomes[index] = call()
+        except Exception as exc:  # noqa: BLE001 - the test asserts what each call ended with
+            outcomes[index] = exc
+
+    threads = [threading.Thread(target=_run, args=(i, call)) for i, call in enumerate(calls)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    return outcomes
+
+
+def test_the_binding_is_an_effect_record_store_and_still_complete() -> None:
+    from ccs.coordinator.registry_protocol import EffectRecordStore  # noqa: PLC0415
+
+    assert isinstance(_unbound(), EffectRecordStore)
+    assert PostgresArtifactRegistry.complete is True
+
+
+@pytest.mark.real_substrate
+def test_effect_begins_racing_on_two_handles_admit_exactly_one(store) -> None:
+    """Two coordinators' begins on one key: one admission, one row, and the
+    other refused ``effect_outcome_unknown`` carrying the winner's record."""
+    from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused  # noqa: PLC0415
+
+    first, second = store.registry(), store.registry()
+    basis = (_effect_input(first, "inputs/race.md"),)
+    for round_no in range(10):
+        key = f"race-{round_no}"
+        outcomes = _in_threads(
+            lambda: _effect_begin(first, basis, key=key), lambda: _effect_begin(second, basis, key=key, owner=_EFFECT_RIVAL)
+        )
+        admitted = [o for o in outcomes if isinstance(o, EffectBeginAdmitted)]
+        refused = [o for o in outcomes if isinstance(o, EffectBeginRefused)]
+        assert (len(admitted), len(refused)) == (1, 1), outcomes
+        assert refused[0].reason == "effect_outcome_unknown"
+        assert refused[0].record == admitted[0].record
+    assert len(_effect_rows(store)) == 10
+
+
+@pytest.mark.real_substrate
+def test_effect_settles_racing_on_two_handles_settle_once(store) -> None:
+    """Two settles of one key from two handles: one is taken, the other is
+    refused ``effect_already_settled`` with the record that won, which holds
+    one terminal state."""
+    from ccs.core.types import EffectSettled, EffectSettleRefused  # noqa: PLC0415
+
+    first, second = store.registry(), store.registry()
+    for round_no in range(10):
+        key = f"settle-{round_no}"
+        _effect_begin(first, key=key)
+        outcomes = _in_threads(
+            *(
+                lambda reg=reg, outcome=outcome: reg.effect_settle(
+                    key, settler=_EFFECT_OWNER, settled_as=outcome, evidence_digest=_EFFECT_EVIDENCE, settled_at=2.0
+                )
+                for reg, outcome in ((first, "confirmed"), (second, "rejected"))
+            )
+        )
+        taken = [o for o in outcomes if isinstance(o, EffectSettled)]
+        refused = [o for o in outcomes if isinstance(o, EffectSettleRefused)]
+        assert (len(taken), len(refused)) == (1, 1), outcomes
+        assert refused[0].reason == "effect_already_settled"
+        assert refused[0].record == taken[0].record == first.get_effect_record(key)
+
+
+@pytest.mark.real_substrate
+def test_a_settle_that_loses_its_fence_is_decided_again_from_the_winner(store) -> None:
+    """A settle decided on ``unknown`` whose fenced write finds the record
+    settled meanwhile writes nothing and answers from the record that won."""
+    from ccs.core.types import EffectSettleRefused  # noqa: PLC0415
+
+    reg, rival = store.registry(), store.registry()
+    _effect_begin(reg)
+    real_read = reg._effect_read  # noqa: SLF001
+    reads = []
+
+    def _read_then_rival_settles(key: str, label: str):
+        record = real_read(key, label)
+        if not reads:
+            assert _effect_settle(rival, settled_as="rejected").record.state == "rejected"
+        reads.append(record)
+        return record
+
+    reg._effect_read = _read_then_rival_settles  # noqa: SLF001 - the rival lands between the read and the write
+
+    outcome = _effect_settle(reg)
+
+    assert isinstance(outcome, EffectSettleRefused) and outcome.reason == "effect_already_settled"
+    assert outcome.record.state == "rejected"
+    assert [record.state for record in reads] == ["unknown", "rejected"]
+    assert _effect_rows(store) == [(_EFFECT_KEY, "rejected", _EFFECT_OWNER.hex)]
+
+
+@pytest.mark.real_substrate
+def test_an_input_moved_between_the_view_and_the_apply_refuses_the_begin_stale(store) -> None:
+    """A writer on another handle commits a basis input after the begin read
+    the rows and before its apply: the apply answers moved, the begin decides
+    again from the fresh rows and refuses ``effect_basis_stale``, and nothing
+    is stored."""
+    from ccs.core.types import EffectBeginRefused  # noqa: PLC0415
+
+    reg, writer = store.registry(), store.registry()
+    basis = (_effect_input(reg, "inputs/a.md"), _effect_input(reg, "inputs/b.md"))
+    real_view = reg._effect_basis_view  # noqa: SLF001
+    views = []
+
+    def _view_then_writer_commits(begin):
+        seen = real_view(begin)
+        if not views:
+            _move_input(writer, basis[1])
+        views.append(seen)
+        return seen
+
+    reg._effect_basis_view = _view_then_writer_commits  # noqa: SLF001 - the writer lands between view and apply
+
+    outcome = _effect_begin(reg, basis)
+
+    assert isinstance(outcome, EffectBeginRefused)
+    assert (outcome.reason, outcome.stale_members, outcome.record) == ("effect_basis_stale", (basis[1],), None)
+    assert len(views) == 2 and views[0] != views[1]
+    assert _effect_rows(store) == []
+
+
+@pytest.mark.real_substrate
+def test_a_key_recorded_while_the_begin_waits_on_an_anchor_answers_by_its_record(store) -> None:
+    """While another transaction holds a basis input's anchor and moves it,
+    a rival records the key, and this begin's apply waits on that anchor. Once
+    both commit, the begin answers by the rival's record, never
+    ``effect_basis_stale``: a recorded key answers first."""
+    from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused  # noqa: PLC0415
+
+    reg, rival = store.registry(), store.registry()
+    basis = (_effect_input(reg, "inputs/held.md"),)
+    artifact = UUID(basis[0].registration)
+    outcome: list[object] = []
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE", (_TENANT, artifact.hex)
+        )
+        begin = threading.Thread(target=lambda: outcome.append(_effect_begin(reg, basis)))
+        begin.start()
+        _require_wait(store, reg, begin, "the begin's apply")
+        assert isinstance(_effect_begin(rival, owner=_EFFECT_RIVAL), EffectBeginAdmitted)
+        holder.execute(
+            f"UPDATE {_SCHEMA}.artifacts SET version = version + 1 WHERE tenant_id = %s AND artifact_id = %s",
+            (_TENANT, artifact.hex),
+        )
+        holder.commit()
+    begin.join(30)
+
+    (answer,) = outcome
+    assert isinstance(answer, EffectBeginRefused) and answer.reason == "effect_outcome_unknown"
+    assert answer.record.owner == _EFFECT_RIVAL and answer.record.basis != basis
+
+
+@pytest.mark.real_substrate
+def test_no_row_takes_or_leaves_a_basis_path_while_the_begin_waits_to_insert(store) -> None:
+    """A begin is held between its basis compare and its insert. An artifact
+    outside the basis cannot be renamed onto the basis path meanwhile, since
+    names are unique per tenant, and the basis row cannot be renamed away
+    until the begin commits, since the begin holds its anchor. So a path-only
+    member still names the row the compare read when the record is written."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+
+    reg, renamer, mover = store.registry(), store.registry(), store.registry()
+    held = _effect_input(reg, "inputs/held.md")
+    held_id, outside = UUID(held.registration), uuid4()
+    reg.register_artifact(_named(outside, "inputs/outside.md"), "")
+    basis = (EffectBasisMember(held.path, held.version),)
+    outcome: list[object] = []
+    moved: list[object] = []
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"INSERT INTO {_SCHEMA}.effect_records (tenant_id, key, key_sha256, payload_digest, state, owner, basis,"
+            " basis_digest, begun_at) VALUES (%s, %s, %s, %s, 'unknown', %s, '[]', %s, 1.0)",
+            (_TENANT, _EFFECT_KEY, hashlib.sha256(_EFFECT_KEY.encode()).hexdigest(), _EFFECT_DIGEST,
+             _EFFECT_RIVAL.hex, hashlib.sha256(b"[]").hexdigest()),
+        )
+        begin = threading.Thread(target=lambda: outcome.append(_effect_begin(reg, basis)))
+        begin.start()
+        _require_wait(store, reg, begin, "the begin's insert")
+        with pytest.raises(PostgresBindingError, match="23505"):
+            renamer.set_artifact_and_content(outside, _named(outside, held.path), "")
+        moving = threading.Thread(
+            target=lambda: moved.append(mover.set_artifact_and_content(held_id, _named(held_id, "inputs/moved.md"), ""))
+        )
+        moving.start()
+        _require_wait(store, mover, moving, "a rename of the basis row")
+        holder.rollback()
+    begin.join(30)
+    moving.join(30)
+
+    (answer,) = outcome
+    assert isinstance(answer, EffectBeginAdmitted) and answer.record.basis == basis
+    assert moved == [None]
+    assert _effect_rows(store) == [(_EFFECT_KEY, "unknown", None)]
+
+
+@pytest.mark.real_substrate
+def test_a_key_recorded_between_the_read_and_the_view_answers_by_its_record(store) -> None:
+    """After this begin read the key absent and before it read the basis
+    rows, a rival records the key and a writer moves a basis input. The begin
+    answers by the rival's record, as SQLite's one-transaction begin would,
+    never ``effect_basis_stale`` with no record."""
+    from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused  # noqa: PLC0415
+
+    reg, rival, writer = store.registry(), store.registry(), store.registry()
+    basis = (_effect_input(reg, "inputs/raced.md"),)
+    real_read = reg._effect_read  # noqa: SLF001
+    reads = []
+
+    def _read_then_rival_and_writer(key: str, label: str):
+        record = real_read(key, label)
+        if not reads:
+            assert isinstance(_effect_begin(rival, basis, owner=_EFFECT_RIVAL), EffectBeginAdmitted)
+            _move_input(writer, basis[0])
+        reads.append(record)
+        return record
+
+    reg._effect_read = _read_then_rival_and_writer  # noqa: SLF001 - both land between the read and the view
+
+    outcome = _effect_begin(reg, basis)
+
+    assert isinstance(outcome, EffectBeginRefused) and outcome.reason == "effect_outcome_unknown"
+    assert outcome.record.owner == _EFFECT_RIVAL
+    assert [record is None for record in reads] == [True, False]
+    assert _effect_rows(store) == [(_EFFECT_KEY, "unknown", None)]
+
+
+@pytest.mark.parametrize(
+    ("answer", "match"),
+    [(("bogus", None), "unknown outcome"), (("recorded", None), "then returned no record")],
+    ids=["unknown-outcome", "recorded-without-a-record"],
+)
+def test_a_begin_refuses_a_store_answer_it_cannot_read(answer, match) -> None:
+    """Binding and schema skew: an apply answer the binding does not know, or
+    a key the store called recorded that then reads back empty, raises
+    ``PostgresBindingError`` and is never taken as an admission."""
+    artifact = uuid4()
+    member = EffectBasisMember("inputs/skew.md", 1, registration=str(artifact), owner_generation=0)
+    row = {"artifact_id": artifact.hex, "name": member.path, "version": 1, "owner_generation": 0}
+    reg = _unbound()
+    reg._lock = threading.Lock()  # noqa: SLF001 - the store's three calls are scripted below
+    reg._effect_read = lambda key, label: None  # noqa: SLF001
+    reg._effect_basis_view = lambda begin: json.dumps([row])  # noqa: SLF001 - the member as decided: fresh
+    reg._effect_begin_apply = lambda begin, seen: answer  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError, match=match):
+        _effect_begin(reg, basis=(member,))
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_an_effect_store_that_keeps_moving_ends_retryable_with_nothing_written(store, verb) -> None:
+    """Every apply finds the store moved since its decision: the begin's
+    basis rows or the settle's fence. After three decisions the call raises
+    ``CasRetryable`` labelled with the key's SHA-256, never the key, and the
+    store holds what it held before."""
+    reg = store.registry()
+    if verb == "settle":
+        _effect_begin(reg)
+    name, moved, cause = {
+        "begin": ("_effect_begin_apply", ("moved", None), "effect_basis_moved"),
+        "settle": ("_effect_settle_apply", False, "effect_settle_moved"),
+    }[verb]
+    applies = []
+
+    def _always_moved(*args: object) -> object:
+        applies.append(args)
+        return moved
+
+    setattr(reg, name, _always_moved)  # the store moves between every decision and its apply
+    with pytest.raises(CasRetryable) as raised:
+        if verb == "begin":
+            _effect_begin(reg)
+        else:
+            _effect_settle(reg)
+
+    assert len(applies) == 3
+    assert raised.value.cause == cause
+    assert raised.value.artifact_id == hashlib.sha256(_EFFECT_KEY.encode()).hexdigest()
+    assert _EFFECT_KEY not in str(raised.value)
+    assert _effect_rows(store) == ([] if verb == "begin" else [(_EFFECT_KEY, "unknown", None)])
+
+
+@pytest.mark.real_substrate
+def test_a_recorded_key_answers_while_its_basis_anchor_is_held(store) -> None:
+    """A begin on a recorded key reads only its record, so a busy basis input
+    on another transaction does not delay it."""
+    from ccs.core.types import EffectBeginRefused  # noqa: PLC0415
+
+    reg = store.registry(lock_timeout_ms=200)
+    basis = (_effect_input(reg, "inputs/busy.md"),)
+    _effect_begin(reg, basis)
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+            (_TENANT, UUID(basis[0].registration).hex),
+        )
+        outcome = _effect_begin(store.registry(lock_timeout_ms=200), basis)
+
+    assert isinstance(outcome, EffectBeginRefused) and outcome.reason == "effect_outcome_unknown"
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_a_lost_answer_after_the_commit_is_indeterminate_and_the_record_is_there(store, verb) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    reg = store.registry()
+    basis = (_effect_input(reg, "inputs/lost.md"),)
+    if verb == "settle":
+        _effect_begin(reg, basis)
+    name = "_effect_begin_apply" if verb == "begin" else "_effect_settle_apply"
+    real_apply = getattr(reg, name)
+
+    def _answer_lost(*args: object) -> object:
+        reg._conn = _AnswerLost(reg._live_connection(), psycopg.OperationalError)  # noqa: SLF001
+        return real_apply(*args)
+
+    setattr(reg, name, _answer_lost)  # the apply commits, then its answer is lost
+
+    with pytest.raises(CasIndeterminate) as raised:
+        _effect_begin(reg, basis) if verb == "begin" else _effect_settle(reg)
+
+    assert _EFFECT_KEY not in str(raised.value) and _EFFECT_KEY not in repr(raised.value)
+    expected = "unknown" if verb == "begin" else "confirmed"
+    assert reg.get_effect_record(_EFFECT_KEY).state == expected
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_an_apply_ended_while_it_waits_is_indeterminate_and_a_retry_is_decided(store, verb) -> None:
+    """The backend of a begin or settle waiting on a lock is terminated: the
+    call raises ``CasIndeterminate``, nothing committed, and the retry on the
+    reconnected handle is decided as if the first had not run."""
+    from ccs.core.types import EffectBeginAdmitted, EffectSettled  # noqa: PLC0415
+
+    reg = store.registry(lock_timeout_ms=30000)
+    basis = (_effect_input(reg, "inputs/ended.md"),)
+    if verb == "settle":
+        _effect_begin(reg, basis)
+    outcome: list[object] = []
+    with _open_transaction(store) as holder:
+        if verb == "begin":
+            holder.execute(
+                f"SELECT 1 FROM {_SCHEMA}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+                (_TENANT, UUID(basis[0].registration).hex),
+            )
+        else:
+            holder.execute(
+                f"SELECT 1 FROM {_SCHEMA}.effect_records WHERE tenant_id = %s AND key = %s FOR UPDATE",
+                (_TENANT, _EFFECT_KEY),
+            )
+        pid = _backend_pid(reg)
+        call = (lambda: _effect_begin(reg, basis)) if verb == "begin" else (lambda: _effect_settle(reg))
+
+        def _record() -> None:
+            try:
+                outcome.append(call())
+            except Exception as exc:  # noqa: BLE001 - the test asserts what the call raised
+                outcome.append(exc)
+
+        worker = threading.Thread(target=_record)
+        worker.start()
+        _require_wait(store, reg, worker, f"the {verb}'s apply")
+        with store.owner() as conn:
+            conn.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        worker.join(30)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], CasIndeterminate)
+    expected = [] if verb == "begin" else [(_EFFECT_KEY, "unknown", None)]
+    assert _effect_rows(store) == expected
+    retried = _effect_begin(reg, basis) if verb == "begin" else _effect_settle(reg)
+    assert isinstance(retried, EffectBeginAdmitted if verb == "begin" else EffectSettled)
+
+
+@pytest.mark.real_substrate
+def test_no_effect_error_repeats_the_key(store) -> None:
+    """A key carrying a marker never appears in a retryable, indeterminate or
+    input error: each is labelled with the key's digest."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    from ccs.core.exceptions import EffectInputInvalid  # noqa: PLC0415
+
+    marked = "tok_live_SECRET42/charge"
+    reg = store.registry()
+    errors: list[BaseException] = []
+    with store.owner() as conn:
+        conn.execute("SELECT pg_terminate_backend(%s)", (_backend_pid(reg),))
+    with pytest.raises(CasRetryable) as retryable:
+        reg.get_effect_record(marked)
+    errors.append(retryable.value)
+    basis = (_effect_input(reg, "inputs/marked.md"),)
+    real_apply = reg._effect_begin_apply  # noqa: SLF001
+
+    def _answer_lost(*args: object) -> object:
+        reg._conn = _AnswerLost(reg._live_connection(), psycopg.OperationalError)  # noqa: SLF001
+        return real_apply(*args)
+
+    reg._effect_begin_apply = _answer_lost  # noqa: SLF001 - the apply commits, then its answer is lost
+    with pytest.raises(CasIndeterminate) as indeterminate:
+        _effect_begin(reg, basis, key=marked)
+    errors.append(indeterminate.value)
+    call = pg_registry._Call(pg_registry._Kind.MUTATE, hashlib.sha256(marked.encode()).hexdigest(), "", ())
+    refused = pg_registry._classify(type("E", (Exception,), {"sqlstate": provisioning.EFFECT_INPUT_SQLSTATE})(), call, False)
+    assert isinstance(refused, EffectInputInvalid)
+    errors.append(refused)
+
+    for error in errors:
+        for text in (str(error), repr(error), *map(str, error.args)):
+            assert "SECRET42" not in text
+        assert error.__cause__ is None
+
+
+@pytest.mark.real_substrate
+def test_effect_records_are_per_tenant(store) -> None:
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+
+    here, there = store.registry(), store.registry(_OTHER_TENANT)
+    assert isinstance(_effect_begin(here), EffectBeginAdmitted)
+    assert there.get_effect_record(_EFFECT_KEY) is None
+    assert isinstance(_effect_begin(there, owner=_EFFECT_RIVAL), EffectBeginAdmitted)
+    assert here.get_effect_record(_EFFECT_KEY).owner == _EFFECT_OWNER
+    assert there.get_effect_record(_EFFECT_KEY).owner == _EFFECT_RIVAL
+    assert _effect_settle(there, _EFFECT_RIVAL).record.state == "confirmed"
+    assert here.get_effect_record(_EFFECT_KEY).state == "unknown"
+
+
+@pytest.mark.real_substrate
+def test_the_per_call_reconciler_decides_who_settles(store) -> None:
+    """With a reconciler named, the owner is refused and the reconciler
+    settles; with none named, another identity is not the owner. The store
+    keeps no reconciler, so each call's own decides."""
+    reg = store.registry()
+    _effect_begin(reg)
+    assert _effect_settle(reg, reconciler=_EFFECT_RECONCILER).reason == "effect_reconciler_only"
+    assert _effect_settle(reg, _EFFECT_RIVAL).reason == "effect_not_owner"
+    settled = _effect_settle(reg, _EFFECT_RECONCILER, reconciler=_EFFECT_RECONCILER)
+    assert settled.record.settled_by == _EFFECT_RECONCILER
+
+
+@pytest.mark.real_substrate
+def test_the_stored_columns_are_the_shared_text_and_digests(store) -> None:
+    """The basis is stored as the text every registry stores and its digest,
+    and a settle stores the settler, the evidence digest and the key digest:
+    no payload or evidence body."""
+    from ccs.coordinator.registry_protocol import effect_basis_digest, effect_basis_text  # noqa: PLC0415
+
+    reg = store.registry()
+    basis = (_effect_input(reg, "inputs/café.md"), EffectBasisMember("inputs/unregistered-read.md", 4))
+    with store.owner() as conn:
+        conn.execute(
+            f"INSERT INTO {_SCHEMA}.artifacts (tenant_id, artifact_id, name, version, content_hash) "
+            "VALUES (%s, %s, 'inputs/unregistered-read.md', 4, 'h')",
+            (_TENANT, uuid4().hex),
+        )
+    _effect_begin(reg, basis)
+    _effect_settle(reg)
+    with store.owner() as conn:
+        row = conn.execute(
+            f"SELECT basis, basis_digest, key_sha256, settled_by, evidence_digest FROM {_SCHEMA}.effect_records"
+        ).fetchone()
+    text = effect_basis_text(basis)
+    assert row == (
+        text, effect_basis_digest(text), hashlib.sha256(_EFFECT_KEY.encode()).hexdigest(), _EFFECT_OWNER.hex,
+        _EFFECT_EVIDENCE,
+    )
+
+
+@pytest.mark.real_substrate
+def test_a_path_registered_again_is_stale_to_a_member_carrying_its_generation(store) -> None:
+    """The binding's version of the limit the guide states: a path removed
+    and registered again under a new id continues its owner generation, so a
+    member that carries the generation it read is refused stale even without
+    a registration. Registering the removed id itself is refused."""
+    from ccs.core.types import EffectBeginRefused  # noqa: PLC0415
+
+    reg = store.registry()
+    read = _effect_input(reg, "inputs/again.md")
+    by_path = EffectBasisMember("inputs/again.md", 1, owner_generation=0)
+    reg.remove_artifact(UUID(read.registration))
+    reg.register_artifact(_named(uuid4(), "inputs/again.md"), "")
+    with pytest.raises(ValueError):
+        reg.register_artifact(_named(UUID(read.registration), "inputs/other.md"), "")
+
+    for member in (read, by_path):
+        outcome = _effect_begin(reg, (member,), key=f"again-{member.registration is None}")
+        assert isinstance(outcome, EffectBeginRefused) and outcome.reason == "effect_basis_stale"
+    assert _effect_rows(store) == []
+
+
+@pytest.mark.real_substrate
+def test_an_admission_reports_its_commits_durability(store) -> None:
+    """``durable`` follows the server's fsync at the admitting commit: on,
+    then, on a handle already bound, off after a reload. ALTER SYSTEM is
+    reset in ``finally``; a server that refuses it cannot tell, which fails."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    reg = store.registry()
+    assert _effect_begin(reg, key="durable-on").durable is True
+    with store.owner() as conn:
+        try:
+            conn.execute("ALTER SYSTEM SET fsync = off")
+        except psycopg.Error as exc:
+            pytest.fail(f"cannot tell: the server refused ALTER SYSTEM ({exc.sqlstate})")
+        try:
+            conn.execute("SELECT pg_reload_conf()")
+            _await_setting(conn, "fsync", "off")
+            assert _effect_begin(reg, key="durable-off").durable is False
+        finally:
+            conn.execute("ALTER SYSTEM RESET fsync")
+            conn.execute("SELECT pg_reload_conf()")
+            _await_setting(conn, "fsync", "on")
+
+
+def _await_setting(conn, name: str, value: str) -> None:
+    """Wait until a new session sees ``name`` at ``value`` after a reload."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        with psycopg.connect(conn.info.dsn, autocommit=True) as probe:
+            if probe.execute("SELECT current_setting(%s)", (name,)).fetchone()[0] == value:
+                return
+        time.sleep(0.05)
+    pytest.fail(f"cannot tell: {name} never read {value} after the reload")
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_the_effect_commit_is_pinned_durable_whatever_the_session_says(store, verb) -> None:
+    """A session set to ``synchronous_commit = off`` still runs the begin and
+    the settle with it on: read inside the call's own transaction, then
+    rolled back."""
+    with store.owner() as conn:
+        if verb == "settle":
+            _effect_begin(store.registry())
+        conn.execute("SET synchronous_commit = off")
+        with conn.transaction(force_rollback=True):
+            if verb == "begin":
+                conn.execute(
+                    f"SELECT * FROM {_SCHEMA}.effect_begin_apply(%s, 'k', %s, %s, %s, '[]', %s, 1, '{{}}', '{{}}', '[]')",
+                    (_TENANT, hashlib.sha256(b"k").hexdigest(), _EFFECT_DIGEST, _EFFECT_OWNER.hex,
+                     hashlib.sha256(b"[]").hexdigest()),
+                )
+            else:
+                conn.execute(
+                    f"SELECT {_SCHEMA}.effect_settle_apply(%s, %s, 'confirmed', 2, %s, %s)",
+                    (_TENANT, _EFFECT_KEY, _EFFECT_OWNER.hex, _EFFECT_EVIDENCE),
+                )
+            assert conn.execute("SELECT current_setting('synchronous_commit')").fetchone() == ("on",)
+        assert conn.execute("SELECT current_setting('synchronous_commit')").fetchone() == ("off",)

@@ -1320,7 +1320,10 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "record's critical section never spans the external effect: begin "
         "commits before the effect runs, and settle is fenced on the record "
         "still being unknown after it, so a re-homed backend holds no lock or "
-        "transaction across the external call.",
+        "transaction across the external call. On the shared Postgres store "
+        "the records are per tenant, in a table the coordinator role cannot "
+        "read, and the store keeps no reconciler: each coordinator's own, "
+        "passed on every settle, decides the settles that coordinator takes.",
     ),
     StateItem(
         "reaped-session tombstone (attribution only)",
