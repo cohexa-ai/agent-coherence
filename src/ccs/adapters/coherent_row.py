@@ -331,7 +331,6 @@ class CoherentRow:
         if connection is None and dsn is None:
             raise ValueError("CoherentRow needs a connection or a dsn (fail-closed)")
         self._table = table
-        self._value_column = value_column
         self._connection = connection
         self._dsn = dsn
         # Bounded waits for a self-owned (dsn) connection: a hung DB then raises
@@ -342,6 +341,7 @@ class CoherentRow:
         tbl = _quote_table(table)
         idc = _quote_identifier(id_column)
         val = _quote_identifier(value_column)
+        self._quoted_value_column = val
         ver = _quote_identifier(version_column)
         self._select_sql = f"SELECT {val}, {ver} FROM {tbl} WHERE {idc} = %s"
         # The client also increments version; the owner-trigger overrides it from
@@ -590,16 +590,11 @@ class CoherentRow:
             logger.debug("CoherentRow rollback after error failed", exc_info=True)
 
     def _decode_value(self, value: object) -> bytes:
-        """Return the stored value as bytes, refusing anything that is not bytes-like.
-
-        ``bytes()`` would accept an int (that many NUL bytes) or a list of small
-        ints, so a non-``bytea`` column would read as content. The message names
-        the table, column and type, never the value, which may be sensitive.
-        """
+        """Return the stored value as bytes, refusing anything that is not bytes-like."""
         if isinstance(value, (bytes, bytearray, memoryview)):
             return bytes(value)
         raise CoherenceError(
-            f"value column {_quote_identifier(self._value_column)} in {self._table} "
+            f"value column {self._quoted_value_column} in {self._table} "
             f"holds {type(value).__name__}, not bytes; CoherentRow needs a bytea "
             "value column"
         )
