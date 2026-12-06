@@ -35,6 +35,7 @@ from ccs.replay.evidence.format import (
     EvidenceExport,
     KeyEntry,
     canonical_json,
+    is_digest,
     key_fingerprint,
     leaf_hash,
     merkle_roots,
@@ -44,7 +45,6 @@ from ccs.replay.evidence.format import (
 
 PASS, FAIL, CANNOT_TELL = "pass", "fail", "cannot_tell"
 _RANK = {PASS: 0, CANNOT_TELL: 1, FAIL: 2}
-_DIGEST_CHARS = frozenset("0123456789abcdef")
 
 SignatureCheck = Callable[[bytes, bytes, bytes], bool]
 
@@ -126,6 +126,9 @@ class _Context:
     key_order: dict[str, int]
     roots: dict[int, bytes] | None  # full export only: the tree root at each size a check needs
     signature_ok: SignatureCheck
+    tombstones: tuple[tuple[int, Mapping[str, Any], Mapping[str, Any]], ...]
+    backed_redactions: frozenset[Any]  # redacts_seq of every carried tombstone that has a string signature
+    proofs: dict[tuple[int, int], Any]  # first consistency proof for each (from_size, to_size)
 
 
 def verify_evidence(export: EvidenceExport, *, fingerprints: Mapping[str, str] | None = None,
@@ -181,8 +184,14 @@ def _context(export: EvidenceExport, anchors: tuple[AnchoredCheckpoint, ...],
     for key in export.keys:
         keys.setdefault(key.key_id, key)
     key_order = {key_id: index for index, key_id in enumerate(keys)}
+    tombstones = tuple(_tombstones(export))
+    backed = frozenset(header.get("redacts_seq") for _seq, leaf, header in tombstones
+                       if isinstance(leaf.get("signature"), str))
+    proofs: dict[tuple[int, int], Any] = {}
+    for proof in export.consistency_proofs:
+        proofs.setdefault((proof.from_size, proof.to_size), proof)
     return _Context(export, anchors, leaf_hashes, keys, key_order, _full_roots(export, leaf_hashes, anchors),
-                    signature_ok)
+                    signature_ok, tombstones, backed, proofs)
 
 
 def _full_roots(export: EvidenceExport, leaf_hashes: dict[int, bytes],
@@ -263,7 +272,7 @@ def _tombstone_problems(leaf: Mapping[str, Any], seq: int, _payload: bytes | Non
     redacts, digest = header.get("redacts_seq"), header.get("redacted_leaf_hash")
     if isinstance(redacts, bool) or not isinstance(redacts, int) or not 0 <= redacts < seq:
         problems.append("redacts_seq does not name an earlier leaf")
-    elif not _is_digest(digest):
+    elif not is_digest(digest):
         problems.append("redacted_leaf_hash is not 64 lowercase hex digits")
     elif redacts in context.leaf_hashes and context.leaf_hashes[redacts].hex() != digest:
         problems.append(f"the hash it keeps for leaf {redacts} is not that leaf's hash")
@@ -284,9 +293,9 @@ _KIND_PROBLEMS = {"record": _record_problems, "tombstone": _tombstone_problems, 
 
 def _redaction_problems(seq: int, context: _Context) -> list[str]:
     # The tombstone's own check compares the hash it keeps with this leaf's.
-    backed = any(header.get("redacts_seq") == seq and isinstance(leaf.get("signature"), str)
-                 for _seq, leaf, header in _tombstones(context.export))
-    return [] if backed else ["the leaf is withheld, and no signed tombstone in the export names it"]
+    if seq in context.backed_redactions:
+        return []
+    return ["the leaf is withheld, and no signed tombstone in the export names it"]
 
 
 def _tombstones(export: EvidenceExport) -> list[tuple[int, Mapping[str, Any], Mapping[str, Any]]]:
@@ -304,10 +313,6 @@ def _gap_span(leaf: Mapping[str, Any]) -> tuple[int, int] | None:
     if any(isinstance(v, bool) or not isinstance(v, int) for v in (start, end)) or not 0 <= start <= end:
         return None
     return start, end
-
-
-def _is_digest(value: Any) -> bool:
-    return isinstance(value, str) and len(value) == 64 and set(value) <= _DIGEST_CHARS
 
 
 # --- tree (full) and inclusion (subset) ---------------------------------------------
@@ -415,8 +420,7 @@ def _pair_problem(context: _Context, earlier: Checkpoint, later: Checkpoint) -> 
     if earlier.tree_size == later.tree_size:
         return None if earlier.root_hash == later.root_hash else \
             f"two checkpoints at size {later.tree_size} sign different roots"
-    proof = next((p for p in context.export.consistency_proofs
-                  if (p.from_size, p.to_size) == (earlier.tree_size, later.tree_size)), None)
+    proof = context.proofs.get((earlier.tree_size, later.tree_size))
     if proof is None:
         return f"the export has no consistency proof from size {earlier.tree_size} to size {later.tree_size}"
     if not verify_consistency(earlier.tree_size, later.tree_size, earlier.root_hash, later.root_hash, proof.path):
@@ -432,7 +436,7 @@ def _check_signatures(context: _Context) -> CheckResult:
     for cp in export.checkpoints:
         if problem := _checkpoint_signature_problem(context, cp):
             findings.append(Finding(FAIL, f"checkpoint at size {cp.tree_size}: {problem}"))
-    signed = [(seq, leaf) for seq, leaf, _header in _tombstones(export) if isinstance(leaf.get("signature"), str)]
+    signed = [(seq, leaf) for seq, leaf, _header in context.tombstones if isinstance(leaf.get("signature"), str)]
     for seq, leaf in signed:
         if problem := _tombstone_signature_problem(context, seq, leaf):
             findings.append(Finding(FAIL, f"tombstone at leaf {seq}: {problem}", seq, seq + 1))

@@ -29,7 +29,6 @@ ANCHORS_FORMAT = "agent-coherence-evidence-anchors"
 FORMAT_VERSIONS = frozenset({1})
 CHECKPOINT_DOMAIN = b"agent-coherence-evidence/1 checkpoint\n"
 TOMBSTONE_DOMAIN = b"agent-coherence-evidence/1 tombstone\n"
-LEAF_KINDS = ("record", "tombstone", "gap")
 COMPLIANCE_MODE = "compliance"
 # Integers beyond 2**53 - 1 lose precision in JSON readers that use doubles,
 # and RFC 8785 serializes numbers as doubles, so the subset stops there.
@@ -461,9 +460,14 @@ def _array(value: Mapping[str, Any], name: str, where: str) -> list[Any]:
     return item
 
 
+def is_digest(value: Any) -> bool:
+    """True for a SHA-256 digest written as 64 lowercase hex digits."""
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+
+
 def _digest(value: Mapping[str, Any], name: str, where: str) -> bytes:
     item = value[name]
-    if not isinstance(item, str) or not _DIGEST.fullmatch(item):
+    if not is_digest(item):
         raise EvidenceFormatError(f"{where}.{name}: expected 64 lowercase hex digits")
     return bytes.fromhex(item)
 
