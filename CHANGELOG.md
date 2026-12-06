@@ -338,6 +338,32 @@ Alpha — APIs may change before `v1.0`.
   `.coherence/` before the first start of this release; the guide's
   "Upgrading from 0.16.1" section gives the steps.
 
+- **The bring-your-own-substrate examples call methods their classes have
+  ([#649](https://github.com/Cohexa-ai/agent-coherence/issues/649)).**
+  The examples in the README, the guide and `docs/usage/byo-substrate.md`
+  called `commit()`, which neither `CoherentRow` nor `CoherentObject` has, and
+  their comments pointed to `reacquire()`, which neither has. The README's
+  example also passed an `artifact_id` keyword the `CoherentRow` constructor
+  does not take, and the S3 example passed a `key_prefix` keyword that does not
+  exist. Each example now wraps the binding in `CoordinatedSubstrate` with a
+  `SubstrateCoordinatorSession`, as `examples/coherent_row/main.py` does, and
+  calls `commit()` and `reacquire()` on the wrapper. The S3 example uses a
+  workspace root of its own, because a row and an object with the same id under
+  one root share one coordinator record. The docs now say that the deny before
+  a stale write comes from the wrapper, for keys that match the `managed` globs
+  the coordinator started with, and that the bare binding refuses a stale write
+  only when the write runs. They also said an agent's next read is denied. A
+  `read()` returns the current bytes unless it is called with
+  `on_stale="raise"`, and the next `commit()` is denied until `reacquire()`,
+  even after such a read. The guide and `docs/usage/byo-substrate.md` no longer
+  say `CoherentObject` has the same surface as `CoherentRow`, and they name the
+  two S3 policy helpers as functions of `ccs.adapters.coherent_object`. The
+  guide and `docs/security.md` say that the substrate session sends
+  `name_kind`, not the binding. A new test parses every Python block in those
+  sections. It fails when a block imports a name that does not exist, calls a
+  method its class does not have, or passes arguments the method does not take,
+  and it checks each `Class.member` the prose names.
+
 ### Fixed
 
 - **`CoherentRow` refuses a value column that does not hold bytes

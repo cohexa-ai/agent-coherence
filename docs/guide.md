@@ -162,8 +162,8 @@ or stop working:
 - a 0.15.0 `CoherentVolume`, MCP server, `CoherentRow` or `CoherentObject`
   compares paths exactly as it spelled them, while this coordinator records a
   file under the disk's spelling, so the older client can miss a file it wrote
-  or a record `/status` lists; an older `CoherentRow` or `CoherentObject` sends
-  no `name_kind`, so on a disk that folds names two keys that differ only by
+  or a record `/status` lists; the substrate session an older `CoherentRow` or
+  `CoherentObject` runs under sends no `name_kind`, so on a disk that folds names two keys that differ only by
   case or Unicode form share one record, which gives spurious conflicts, never
   a lost write (see [One file, many spellings](#one-file-many-spellings));
 - a 0.15.0 client keeps sending the workspace secret to a coordinator that has
@@ -3267,8 +3267,9 @@ that covers a strict path under another spelling.
 **Names that are not files.** A hook request that sends `"name_kind": "key"`
 names an object or row key: it is kept and matched exactly, never tidied,
 folded or merged, and a record it creates stays a key across restarts.
-`CoherentRow` and `CoherentObject` send it with every key, so `ws-42` and
-`WS-42` stay two artifacts on any disk. A `CoherentVolume` built with
+The `SubstrateCoordinatorSession` that a `CoordinatedSubstrate` over a
+`CoherentRow` or `CoherentObject` runs under sends it with every key, so `ws-42`
+and `WS-42` stay two artifacts on any disk. A `CoherentVolume` built with
 `remote_endpoint` sends it with each path it sends to a hook route, because the
 remote coordinator's disk is not the volume's. A checkpoint member is a file
 only when its `arbitration_tier` is `no-arbiter` and its `restore_tier` is not
@@ -3462,24 +3463,28 @@ pip install "agent-coherence[coherent-object]"  # S3 — boto3
 
 ### What you get over the substrate's own CAS
 
-A substrate's native conditional write (`UPDATE … WHERE version = ?`, S3 `If-Match`) already rejects a single lost update — *at write time*. The binding adds the **cross-agent** layer over it:
+A substrate's native conditional write (`UPDATE … WHERE version = ?`, S3 `If-Match`) already rejects a single lost update — *at write time*, and so does a bare binding's `cas_write`. Wrapped in `CoordinatedSubstrate`, the binding adds the **cross-agent** layer over it:
 
-- **Invalidation-before-act.** A peer's commit marks your cached read stale, so your next binding-mediated read/act is denied *before* you act on the moved state — the bare CAS never surfaces that.
+- **Invalidation-before-act.** A peer's commit marks your cached read stale, so your next `commit()` is denied *before* it writes over the moved state, and so is a `read()` called with `on_stale="raise"` — the bare CAS never surfaces that.
 - **Cross-substrate uniformity.** The same typed conflict (`StaleView` / `CasVersionConflict`) and the same `deny → reacquire()` recovery over a row, an object, a file (`CoherentVolume`), or a store key (`CCSStore`) — one coherence surface, not per-substrate error handling.
 
 ```python
 from ccs.adapters.coherent_row import CoherentRow
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-row = CoherentRow(dsn="postgresql://…", table="workspaces")
+session = SubstrateCoordinatorSession("/srv/agent-workspace", managed=("ws-*",))
+row = CoordinatedSubstrate(CoherentRow(dsn="postgresql://…", table="workspaces"), session)
 data, token = row.read("ws-42")               # (bytes, token) from ONE read
-# ... a peer commits a new version through the binding ...
+# ... a peer commits a new version through its own CoordinatedSubstrate ...
 row.commit("ws-42", expected_token=token, new_bytes=revised)
 #   -> StaleView: your cached view moved. reacquire() for fresh bytes, re-decide, retry.
 ```
 
+Each agent builds its own `SubstrateCoordinatorSession` over the same workspace root. When no coordinator is running there, the session writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches to a running coordinator writes no globs, so its `managed` adds nothing. A key that matches none of the coordinator's globs gets no deny before the write: a stale commit of it is refused only at write time, by the substrate's compare-and-set, as `CasVersionConflict`.
+
 `CoherentRow` needs a `bytea` value column and an integer version column. A value column that hands back anything other than bytes (`text`, `jsonb`, an integer) makes `read()` raise `CoherenceError` naming the table, column and type, never the value, and makes reconciliation of an unconfirmed write hold.
 
-`CoherentObject` (S3) has the identical surface; its token is the object ETag, captured from the `put_object` response (never computed).
+`CoherentObject` (S3) wraps the same way and shares `read`, `cas_write` and `reconcile_after_unknown` with `CoherentRow`; its token is the object ETag, captured from the `put_object` response (never computed).
 
 Below `commit()`, each binding's own compare-and-set, `cas_write`, returns a typed result: `CasWritten` (a win, with the new token), `CasConflict` (no write landed) or `CasUnknown` (unconfirmed; reconcile before anything else). It is the substrate leg that `commit()` runs under the coordinator, so calling it directly bypasses the coordinator: a winning bare `cas_write` on an artifact that agents share through a session is a foreign write, which wedges that artifact for every agent (see [Honest scope](#honest-scope)). Agents keep using `commit()`, whose conflict is `CasVersionConflict` and carries no substrate token.
 
@@ -3502,7 +3507,7 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 ### Least-privilege (provision the substrate down to what the binding needs)
 
 - **Postgres** — a dedicated, login-limited **non-owner** role granted only `SELECT, UPDATE` on the one table (no `ALTER` / `TRIGGER` / `DELETE` / re-grant, `NOSUPERUSER NOCREATEDB NOCREATEROLE`), plus an **owner-managed** `BEFORE INSERT/UPDATE` trigger that mints `version := OLD.version + 1` from the *stored* prior — so a client that supplies its own `NEW.version` cannot forge it. `CoherentRow.provisioning_sql(...)` emits (never executes) both.
-- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). `CoherentObject.conditional_write_bucket_policy(...)` / `least_privilege_iam_policy(...)` emit the verified shape.
+- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). The functions `conditional_write_bucket_policy(...)` and `least_privilege_iam_policy(...)` in `ccs.adapters.coherent_object` emit the verified shape.
 
 ### Honest scope
 
@@ -3510,7 +3515,7 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 - **`native-CAS`, with the timeout asterisk.** The substrate CAS prevents the concurrent single-host lost update on the token axis; an unconfirmed substrate write is reconverged inside `commit()` by a token-identity re-read, but a coordinator timeout *after* a durable substrate write is not, and registry↔substrate agreement is a *detectable signal*, not a held guarantee (see the coordinator-behind bullet below).
 - **Single-host, subtractive.** When the substrate is itself distributed (S3, managed Postgres), the no-lost-update guarantee is the *substrate's* and is identical with or without this layer; the adapter's contribution (invalidation, uniformity) is single-host. Never run the S3 CAS loop through a Multi-Region Access Point / cross-Region replica, and never place agents on two hosts against one distributed substrate.
 - **Coordinator-behind-substrate wedges the artifact.** If a writer's substrate write lands but the coordinator never records its version bump (the process dies between the two legs, or the bump is lost or refused), or a foreign write moves the substrate, every agent's next binding-mediated read of that artifact raises `ViewWedged`, and so does every read or commit after `reacquire()`, across coordinator restarts. It fails closed — no commit through the binding lands on stale bytes — but no binding call clears it yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)).
-- **Keys are matched exactly, from releases newer than 0.15.0.** A session sends each key with `"name_kind": "key"`, so a coordinator newer than 0.15.0 (or the Claude Code plugin's Node coordinator after plugin 0.6.0) keeps it exactly as sent: `ws-42` and `WS-42` stay two artifacts even where the workspace disk folds case. A session from 0.15.0 or earlier sends no such field, so such a coordinator keys its keys as file names: two keys that differ only by `./` or a repeated `/`, or, on a disk that folds names, by case or Unicode form, share one record there, which gives spurious conflicts, never a lost write. A record an older coordinator created carries no kind, so a key spelled like an existing workspace file is treated as that file (see [One file, many spellings](#one-file-many-spellings)).
+- **Keys are matched exactly, from releases newer than 0.15.0.** A `SubstrateCoordinatorSession`, the coordinator client inside `CoordinatedSubstrate`, sends each key with `"name_kind": "key"`, so a coordinator newer than 0.15.0 (or the Claude Code plugin's Node coordinator after plugin 0.6.0) keeps it exactly as sent: `ws-42` and `WS-42` stay two artifacts even where the workspace disk folds case. A session from 0.15.0 or earlier sends no such field, so such a coordinator keys its keys as file names: two keys that differ only by `./` or a repeated `/`, or, on a disk that folds names, by case or Unicode form, share one record there, which gives spurious conflicts, never a lost write. A record an older coordinator created carries no kind, so a key spelled like an existing workspace file is treated as that file (see [One file, many spellings](#one-file-many-spellings)).
 - **More backends are demand-gated, not shipped.** A Letta vendor-memory sidecar is a post-v1 candidate: Letta exposes no atomic conditional-write token, so a binding could only *detect* a sequential stale write via a client-held content shadow, not prevent a concurrent one — it would be a `detect-only` tier and lands only when a concrete need pulls it in.
 
 ### Try it, then harden
@@ -6417,8 +6422,9 @@ uses up a session's recovery. Those callers recover their own way:
   `"want_owner_generation": true`, as its versioned reads already did, so every
   volume read keeps the deny. The answer gains an `owner_generation` that
   `read()` does not use.
-- the [substrate session](#byo-substrate-bindings-coherentrow-coherentobject)
-  (`CoherentRow`, `CoherentObject`), which sends `name_kind`: `reacquire()`.
+- `CoordinatedSubstrate` over a `CoherentRow` or a `CoherentObject`, whose
+  [substrate session](#byo-substrate-bindings-coherentrow-coherentobject) sends
+  `name_kind`: `reacquire()`.
 - the effect fence's re-validate read, which sends `verify_only`: reacquire and
   decide again.
 - the [raw HTTP capture](#capturing-the-comparands), which sends

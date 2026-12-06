@@ -316,16 +316,21 @@ Every member is compared at one instant, under one hold of the coordinator's loc
 ```python
 from ccs.adapters.coherent_row import CoherentRow      # pip install "agent-coherence[coherent-row]"
 from ccs.adapters.coherent_object import CoherentObject  # pip install "agent-coherence[coherent-object]"
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
+
+# each agent wraps the binding with its own coordinator session
+session = SubstrateCoordinatorSession("/srv/agent-workspace", managed=("ws-*",))
+row = CoordinatedSubstrate(CoherentRow(dsn=..., table="workspaces"), session)
 
 # agent A reads a row it will edit over several steps
-row = CoherentRow(dsn=..., table="workspaces", artifact_id="ws-42")
 data, token = row.read("ws-42")
-# ... meanwhile agent B commits a new version through the binding ...
-# A's next binding-mediated read/act is DENIED before A writes:
-row.commit("ws-42", expected_token=token, new_bytes=revised)  # -> StaleView; reacquire() and re-decide
+# ... meanwhile agent B commits a new version through its own CoordinatedSubstrate ...
+# A's next commit is DENIED before A writes:
+row.commit("ws-42", expected_token=token, new_bytes=revised)  # -> StaleView
+data, token = row.reacquire("ws-42")  # fresh bytes and token; re-decide, then commit
 ```
 
-The value over the substrate's own conditional write (`UPDATE … WHERE version=?`, S3 `If-Match`): a bare CAS rejects A's write *at write time*; the binding tells A its **cached view went stale before it acts**, in the **same typed vocabulary** a file (`CoherentVolume`) or a store key (`CCSStore`) uses — one coherence surface over a row, an object, or a file. A declarative [Coherence Manifest](docs/guide.md#byo-substrate-bindings-coherentrow-coherentobject) wires each artifact to a substrate and an honest guarantee **tier**, with credentials as references (`secret-file:` / `aws-default`, never literals) and SSRF-constrained connection targets.
+The value over the substrate's own conditional write (`UPDATE … WHERE version=?`, S3 `If-Match`): a bare CAS rejects A's write *at write time*, and so does the bare binding's `cas_write`. Wrapped in `CoordinatedSubstrate`, the binding tells A its **cached view went stale before it acts** (for keys that match the `managed` globs the coordinator started with), in the **same typed vocabulary** a file (`CoherentVolume`) or a store key (`CCSStore`) uses — one coherence surface over a row, an object, or a file. A declarative [Coherence Manifest](docs/guide.md#byo-substrate-bindings-coherentrow-coherentobject) wires each artifact to a substrate and an honest guarantee **tier**, with credentials as references (`secret-file:` / `aws-default`, never literals) and SSRF-constrained connection targets.
 
 **Scope, honestly.** v1 ships two `native-CAS` bindings (Postgres + S3) and a `forward-only` tier for action backends (a Slack post, a Gmail send — decision-input freshness only, no CAS). The value is **invalidation-before-act + cross-substrate uniformity**; the read-generation fence over a substrate is a documented roadmap item, **not claimed** — v1 OCC writers ride admit-on-absent + the version-CAS. Single-host and cooperative; when the substrate is itself distributed (S3, managed Postgres) the no-lost-update guarantee is the *substrate's* and identical with or without this layer. Run it: `python -m examples.coherent_row.main` / `examples.coherent_object.main` (offline, deterministic, no keys — an in-memory substrate stand-in; production points the same binding at real Postgres / S3). Full API, per-binding least-privilege, and the honest tier table: [BYO substrate bindings](docs/guide.md#byo-substrate-bindings-coherentrow-coherentobject).
 
