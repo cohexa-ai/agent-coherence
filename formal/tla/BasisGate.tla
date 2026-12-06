@@ -97,6 +97,9 @@
         which is this trace with nothing between the lookups and the
         statement; it decides the same (a path names at most one live row and
         a registration at most one record), though a reason label can differ.
+        On the in-memory registry a resolve hook finds no row today and holds
+        every member as vanished (#768); a hold writes nothing, so the safety
+        properties still hold, though the model does not show that hold.
      A5 (exact) The target is compared like a member whether or not the
         basis lists it (basis_comparands, _with_target), so Target \in Paths.
      A6 (exact) Writers are anonymous: no writer identity enters the gate.
