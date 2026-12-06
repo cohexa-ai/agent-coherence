@@ -75,7 +75,7 @@ _DRIVER_MISSING = (
 # One cause for every connect failure: the driver's text is the only thing
 # that tells a wrong password from an unreachable host, and it never leaves.
 _STORE_UNAVAILABLE = "could not reach the store or log in to it"
-_STATE_LOG_REFUSED = (
+STATE_LOG_REFUSED = (
     f"{REGISTRY_URL_ENV} selects Postgres, which feeds no state log; "
     f"start without the state-log sink or unset {REGISTRY_URL_ENV}"
 )
@@ -259,7 +259,7 @@ def open_selected_registry(
     ``is_principal_store_shared``. Postgres is bound requiring the
     coordinator's own role and is never asked to retain versions."""
     if selection.kind == POSTGRES_BACKEND and arguments.state_log is not None:
-        raise BackendBindRefused(BIND_CAUSE_STATE_LOG, _STATE_LOG_REFUSED)
+        raise BackendBindRefused(BIND_CAUSE_STATE_LOG, STATE_LOG_REFUSED)
     backend = _BACKENDS[selection.kind]()
     missing = _class_gaps(backend)
     if missing:

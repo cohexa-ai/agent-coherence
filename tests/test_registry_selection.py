@@ -2,33 +2,52 @@
 # The Coherence Protocol for AI Agents
 
 """Which registry backend the coordinator selects, the gate every backend
-passes before it is served, and the refusals raised instead of falling back.
+passes before it is served, the workspace pin a server start checks, and the
+refusals raised instead of falling back.
 
 Module-level tests run in the default suite and need no driver: where a test
 reaches the URL parse it installs a stand-in for psycopg's parser, and where
-it reaches the Postgres binding's connect it installs a fake driver. Each
-test that needs libpq's own parser or a live store carries its own
-``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN`` is set and the
-``coherent-row`` extra (psycopg) is installed. Every selection test passes its
-environment as a mapping; the one test that sets the process's own does so
-through ``monkeypatch``.
+it reaches the Postgres binding's connect it installs a fake driver or a
+stand-in backend. Each test that needs libpq's own parser or a live store
+carries its own ``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN``
+is set and the ``coherent-row`` extra (psycopg) is installed; one that starts
+a server on Postgres also needs a workspace disk that folds no names, so it
+runs on Linux only. Every selection test passes its environment as a mapping;
+a test that starts a server sets the process's own through ``monkeypatch``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import pickle
+import re
+import shutil
 import stat
 import sys
 import types
+import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
 from ccs.adapters.base import CoherenceAdapterCore
+from ccs.adapters.claude_code import coordinator_server
+from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.backend_pin import (
+    BackendPin,
+    HostIdentity,
+    host_stamp,
+    mint_tenant,
+    pin_path,
+    read_pin,
+    stamp_of,
+    write_pin,
+)
+from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.coordinator import backend_selection
 from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
 from ccs.coordinator.backend_selection import (
@@ -41,23 +60,29 @@ from ccs.coordinator.backend_selection import (
     read_password_file,
     selected_backend_kind,
 )
+from ccs.coordinator.postgres._vocab import SENTINEL_TENANT_ID
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     BACKEND_BIND_REFUSED_REASON,
     BACKEND_INCOMPLETE_REASON,
+    BIND_CAUSE_BACKEND_PINNED,
     BIND_CAUSE_CONFIG,
     BIND_CAUSE_DRIVER_MISSING,
+    BIND_CAUSE_OTHER_RUNTIME,
     BIND_CAUSE_STATE_LOG,
     BIND_CAUSE_STORE_REFUSED,
     BIND_CAUSE_STORE_UNAVAILABLE,
+    BIND_CAUSE_WORKSPACE_MOVED,
     BIND_REFUSAL_CAUSES,
     BackendBindRefused,
     BackendIncomplete,
+    CasRetryable,
     CoherenceError,
 )
 from ccs.core.types import Artifact
-from tests.coordinator._pg_app_role import app_role_store, owner_dsn
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 
 _URL = "postgresql://app@db.invalid/ccs"
 _SCHEMA = "ccs_sel_it"
@@ -671,6 +696,261 @@ def test_the_framework_adapters_keep_the_in_memory_registry_whatever_the_environ
     assert type(core.registry) is ArtifactRegistry
 
 
+
+# --- the server's start: the backend and tenant the workspace pin fixes -----
+
+# A pid no process can have: past every platform's pid limit.
+_NO_SUCH_PID = 2**30
+_SELECTION_VARIABLES = (
+    "CCS_REGISTRY_URL",
+    "CCS_REGISTRY_SCHEMA",
+    "CCS_REGISTRY_PASSWORD_FILE",
+    "PGPASSWORD",
+    "PGSERVICE",
+)
+
+
+@pytest.fixture
+def select_backend(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Callable[[str], None]:
+    """Sets the coordinator's own environment to select ``kind``; for
+    Postgres, the URL parse is the stand-in's. Nothing is selected until it
+    is called, whatever the shell running the tests sets."""
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+    def select(kind: str) -> None:
+        if kind == POSTGRES_BACKEND:
+            request.getfixturevalue("stand_in_driver")
+            monkeypatch.setenv("CCS_REGISTRY_URL", _STORE_URL)
+            monkeypatch.setenv("CCS_REGISTRY_SCHEMA", _SCHEMA)
+
+    return select
+
+
+@pytest.fixture
+def postgres_stub(swap_backend: Callable[[str, type], None]) -> _Calls:
+    """A complete stand-in for the Postgres binding: a server starts on it,
+    and each construction records the config, so the tenant it was bound
+    under."""
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls))
+    return calls
+
+
+def _bound_tenants(calls: _Calls) -> list[str]:
+    return [args[0].tenant for args, _ in calls.constructed]
+
+
+def _pin_here(workspace: Path, **fields: str) -> BackendPin:
+    """A pin as a first Postgres start at ``workspace`` on this host writes
+    it, then ``fields`` over it."""
+    pin = BackendPin(POSTGRES_BACKEND, mint_tenant(), native_spelling(workspace), host_stamp())
+    return replace(pin, **fields)
+
+
+def _start(root: Path, **kwargs: object) -> CoordinatorHTTPServer:
+    """A server started at ``root`` and shut down at once: it only has to
+    get through construction."""
+    server = CoordinatorHTTPServer(root, port=0, **kwargs)
+    server.shutdown()
+    return server
+
+
+def _refused_start(root: Path, **kwargs: object) -> BackendBindRefused:
+    with pytest.raises(BackendBindRefused) as info:
+        _start(root, **kwargs)
+    return info.value
+
+
+def _assert_pin_line(err: BackendBindRefused, root: Path, pin: BackendPin) -> None:
+    """The line names the pin and says to remove it after draining; it never
+    suggests deleting a store, and carries nothing the pin holds."""
+    assert str(pin_path(root)) in err.detail and "after draining" in err.detail
+    assert not any(word in err.detail.lower() for word in ("delete", "drop", "state.db"))
+    _assert_not_echoed(err, pin.tenant, pin.host)
+
+
+def _pre_read(server: CoordinatorHTTPServer) -> tuple[int, dict[str, object]]:
+    """One pre-read of a tracked file, as a hook sends it."""
+    body = json.dumps({"session_id": str(uuid4()), "path": "CLAUDE.md", "content_hash": "0" * 64}).encode()
+    headers = {
+        "Authorization": f"Bearer {load_secret(server.coordinator_root)}",
+        "Host": "127.0.0.1",
+        "Content-Type": "application/json",
+    }
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{server.port}/hooks/pre-read", data=body, method="POST", headers=headers
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.status, json.loads(response.read())
+
+
+def test_a_server_with_no_url_and_no_pin_serves_from_sqlite_as_before(
+    select_backend: Callable[[str], None], no_driver: None, tmp_path: Path
+) -> None:
+    server = CoordinatorHTTPServer(tmp_path, port=0, instance_id="as-before")
+    try:
+        server.serve_in_thread()
+        assert _pre_read(server) == (200, {"status": "fresh", "version": 1})
+        assert type(server.registry) is SqliteArtifactRegistry
+        assert server.registry_backend == SQLITE_BACKEND
+    finally:
+        server.shutdown()
+    assert (tmp_path / ".coherence" / "state.db").is_file()
+    assert not pin_path(tmp_path).exists()
+
+
+def test_a_sqlite_start_on_a_postgres_pinned_workspace_is_refused_before_its_store_exists(
+    select_backend: Callable[[str], None], tmp_path: Path
+) -> None:
+    pin = _pin_here(tmp_path)
+    write_pin(tmp_path, pin)
+    err = _refused_start(tmp_path)
+    assert err.cause == BIND_CAUSE_BACKEND_PINNED
+    assert "CCS_REGISTRY_URL" in err.detail
+    _assert_pin_line(err, tmp_path, pin)
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+    assert read_pin(tmp_path) == pin
+
+
+@pytest.mark.parametrize("kind", [POSTGRES_BACKEND, SQLITE_BACKEND], ids=["url_set", "url_unset"])
+@pytest.mark.parametrize("moved", ["another_host", "another_root"])
+def test_a_pin_written_on_another_host_or_at_another_root_is_refused_as_moved(
+    kind: str,
+    moved: str,
+    select_backend: Callable[[str], None],
+    postgres_stub: _Calls,
+    tmp_path: Path,
+) -> None:
+    select_backend(kind)
+    elsewhere = {
+        "another_host": {"host": stamp_of(HostIdentity("0" * 32, "another-host"))},
+        "another_root": {"root": native_spelling(tmp_path / "original")},
+    }[moved]
+    pin = _pin_here(tmp_path, **elsewhere)
+    write_pin(tmp_path, pin)
+    err = _refused_start(tmp_path)
+    assert err.cause == BIND_CAUSE_WORKSPACE_MOVED
+    _assert_pin_line(err, tmp_path, pin)
+    assert postgres_stub.constructed == []
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+    assert read_pin(tmp_path) == pin
+
+
+def test_a_first_postgres_start_pins_its_minted_tenant_and_the_next_start_reuses_it(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    first = _start(tmp_path)
+    pin = read_pin(tmp_path)
+    assert pin == BackendPin(POSTGRES_BACKEND, pin.tenant, native_spelling(tmp_path), host_stamp())
+    assert stat.S_IMODE(pin_path(tmp_path).stat().st_mode) == 0o600
+    pinned_bytes = pin_path(tmp_path).read_bytes()
+    second = _start(tmp_path)
+    assert _bound_tenants(postgres_stub) == [pin.tenant, pin.tenant]
+    assert pin_path(tmp_path).read_bytes() == pinned_bytes
+    assert first.registry_backend == second.registry_backend == POSTGRES_BACKEND
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def test_a_postgres_start_refused_at_bind_writes_no_pin(
+    select_backend: Callable[[str], None], swap_backend: Callable[[str, type], None], tmp_path: Path
+) -> None:
+    calls = _Calls()
+
+    def unreachable(self: object, *args: object, **kwargs: object) -> None:
+        calls.constructed.append((args, kwargs))
+        raise CasRetryable(None, "connect")
+
+    swap_backend(POSTGRES_BACKEND, type("UnreachableBackend", (_stub_backend(calls),), {"__init__": unreachable}))
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path)
+    assert err.cause == BIND_CAUSE_STORE_UNAVAILABLE
+    assert len(calls.constructed) == 1
+    assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def test_a_pin_write_that_fails_closes_the_port_and_the_store(
+    select_backend: Callable[[str], None],
+    postgres_stub: _Calls,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """The pin is written after the port is bound, so a failed write must
+    close both: a kept traceback would otherwise hold them open."""
+    closed_ports: list[object] = []
+    server_close = coordinator_server._ThreadingHTTPServer.server_close  # noqa: SLF001
+
+    def record_close(self: object) -> None:
+        closed_ports.append(self)
+        server_close(self)
+
+    def fail(*args: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(coordinator_server._ThreadingHTTPServer, "server_close", record_close)  # noqa: SLF001
+    monkeypatch.setattr(coordinator_server, "write_pin", fail)
+    select_backend(POSTGRES_BACKEND)
+    with pytest.raises(OSError, match="No space left"):
+        CoordinatorHTTPServer(tmp_path, port=0)
+    assert len(closed_ports) == 1 and len(postgres_stub.closed) == 1
+    assert not pin_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("pinned_elsewhere", [False, True], ids=["no_pin", "pin_from_another_host"])
+def test_a_server_feeding_a_state_log_with_postgres_selected_is_refused_with_no_registry_built(
+    pinned_elsewhere: bool, select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    """The state-log refusal comes first: whatever the workspace holds, the
+    configuration cannot be served."""
+    if pinned_elsewhere:
+        write_pin(tmp_path, _pin_here(tmp_path, host=stamp_of(HostIdentity("", "another-host"))))
+    select_backend(POSTGRES_BACKEND)
+    emitted: list[dict] = []
+    err = _refused_start(tmp_path, state_log=emitted.append, instance_id="state-log")
+    assert err.cause == BIND_CAUSE_STATE_LOG
+    assert postgres_stub.constructed == [] and emitted == []
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def _node_pid_file(root: Path, pid: int) -> None:
+    coherence = root / ".coherence"
+    coherence.mkdir(exist_ok=True)
+    (coherence / "server.pid").write_text(f"{pid}\n43123\nbackend=node\n")
+
+
+def test_a_postgres_start_beside_a_running_node_coordinator_is_refused_before_the_factory(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    _node_pid_file(tmp_path, os.getpid())
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path)
+    assert err.cause == BIND_CAUSE_OTHER_RUNTIME
+    assert "Node coordinator" in err.detail and "server.pid" in err.detail
+    assert postgres_stub.constructed == []
+    assert not pin_path(tmp_path).exists()
+
+
+def test_a_node_pid_file_naming_no_running_process_lets_a_postgres_start_through(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    _node_pid_file(tmp_path, _NO_SUCH_PID)
+    select_backend(POSTGRES_BACKEND)
+    _start(tmp_path)
+    assert len(postgres_stub.constructed) == 1
+    assert read_pin(tmp_path) is not None
+
+
+def test_a_sqlite_start_beside_a_running_node_coordinator_is_unchanged(
+    select_backend: Callable[[str], None], tmp_path: Path
+) -> None:
+    _node_pid_file(tmp_path, os.getpid())
+    server = _start(tmp_path, instance_id="beside-node")
+    assert server.registry_backend == SQLITE_BACKEND
+    assert (tmp_path / ".coherence" / "state.db").is_file()
+
+
 # --- live: libpq's own parser -------------------------------------------------
 
 
@@ -753,3 +1033,89 @@ def test_postgres_is_selected_when_configured(tmp_path: Path) -> None:
             ).fetchall()
     assert rows == [(_TENANT, "plan.md")]
     assert not arguments.db_path.exists()
+
+
+# --- live: the server on a provisioned store ------------------------------------
+
+
+def _folds_no_names() -> None:
+    """Skip unless the workspace disk can be one that folds no names, which
+    a Postgres-backed server needs."""
+    if sys.platform != "linux":
+        pytest.skip("a Postgres-backed server needs a workspace disk that folds no names (Linux)")
+
+
+def _select_store(monkeypatch: pytest.MonkeyPatch, store: AppRoleStore) -> None:
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CCS_REGISTRY_URL", store.url())
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", store.schema)
+
+
+@pytest.mark.real_substrate
+def test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_on_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    tenants: list[str] = []
+    answers: list[tuple[int, dict[str, object]]] = []
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        for _ in range(2):
+            server = CoordinatorHTTPServer(tmp_path, port=0)
+            try:
+                server.serve_in_thread()
+                answers.append(_pre_read(server))
+            finally:
+                server.shutdown()
+            tenants.append(read_pin(tmp_path).tenant)
+        with psycopg.connect(dsn) as conn:
+            # Every tenant but the store's own reserved one.
+            rows = conn.execute(
+                f"SELECT DISTINCT tenant_id FROM {store.schema}.artifacts WHERE tenant_id <> %s", (SENTINEL_TENANT_ID,)
+            ).fetchall()
+    assert tenants[0] == tenants[1] and re.fullmatch(r"ws-[0-9a-f]{32}", tenants[0])
+    assert rows == [(tenants[0],)]
+    # Both serve. The second start's read is not the file's first
+    # registration: it finds what the first start recorded under the tenant.
+    assert answers[0] == (200, {"status": "fresh", "version": 1})
+    assert answers[1][0] == 200 and answers[1][1] != answers[0][1]
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_pin_copied_into_another_root_is_refused_as_moved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    original, copy = tmp_path / "original", tmp_path / "copy"
+    original.mkdir()
+    (copy / ".coherence").mkdir(parents=True)
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        CoordinatorHTTPServer(original, port=0).shutdown()
+        shutil.copy2(pin_path(original), pin_path(copy))
+        with pytest.raises(BackendBindRefused) as info:
+            CoordinatorHTTPServer(copy, port=0)
+    assert info.value.cause == BIND_CAUSE_WORKSPACE_MOVED
+    assert str(pin_path(copy)) in info.value.detail
+    assert read_pin(copy) == read_pin(original)
+
+
+@pytest.mark.real_substrate
+def test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        # A privilege the coordinator role is not granted: the bind refuses it.
+        store.run(f"GRANT TRUNCATE ON {store.schema}.artifacts TO {store.app_role}")
+        _select_store(monkeypatch, store)
+        with pytest.raises(BackendBindRefused) as info:
+            CoordinatorHTTPServer(tmp_path, port=0)
+    assert info.value.cause == BIND_CAUSE_STORE_REFUSED
+    assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()

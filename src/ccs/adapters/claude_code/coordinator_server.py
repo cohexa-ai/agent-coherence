@@ -99,6 +99,7 @@ from ccs.adapters.claude_code.auth import (
     verify_bearer,
     verify_host,
 )
+from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, write_pin
 from ccs.adapters.claude_code.bash_path_detector import detect_tracked_paths
 from ccs.adapters.claude_code.bash_write_detector import detect_tracked_writes
 from ccs.adapters.claude_code.disk_content import hash_regular_file
@@ -130,6 +131,12 @@ from ccs.adapters.claude_code.regular_file import (
     read_regular_file,
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, lock_link_refusal, policy_link_refusal
+from ccs.coordinator.backend_selection import (
+    SQLITE_BACKEND,
+    RegistryArguments,
+    open_selected_registry,
+    read_backend_selection,
+)
 from ccs.coordinator.fold_merge import (
     FoldGroup,
     FoldRow,
@@ -1580,23 +1587,48 @@ class CoordinatorHTTPServer:
         self._compact_pending: set[str] = set()
         self._compact_pending_lock = threading.Lock()
 
-        # Wire storage + coordinator service.
+        # Wire storage + coordinator service. The backend comes from this
+        # process's environment; once Postgres has served here, the workspace
+        # pin fixes it and the tenant. Every start check runs before any store
+        # is opened, and nothing falls back to another backend.
         db_path = self.coordinator_root / ".coherence" / "state.db"
-        self.registry = SqliteArtifactRegistry(
-            db_path,
-            state_log=state_log,
-            agent_names=self._agent_names,
-            instance_id=instance_id,
-            on_migrated=on_migrated,
-        )
+        selection = read_backend_selection()
+        start = check_start(self.coordinator_root, selection.kind, state_log is not None)
+        # Kept for /status: the backend this coordinator serves from.
+        self.registry_backend: str = selection.kind
+        # SQLite keeps every argument it always had. Postgres takes none of
+        # them; a state-log sink with it was refused above.
+        if selection.kind == SQLITE_BACKEND:
+            arguments = RegistryArguments(
+                db_path,
+                state_log=state_log,
+                agent_names=self._agent_names,
+                instance_id=instance_id,
+                on_migrated=on_migrated,
+            )
+        else:
+            arguments = RegistryArguments(db_path)
+        self.registry = open_selected_registry(selection, arguments, start.tenant)
         # A later step that raises leaves the caller no server to shutdown(), and
         # a kept exception's traceback would hold the store open (#426). The
         # watchdog pool has no thread until the first request, so only the store
-        # needs closing.
+        # needs closing here; the pin write closes the port it follows.
         try:
             self._finish_construction(port)
+            self._pin_first_postgres_start(start.pin_to_write)
         except BaseException:
             self.registry.close()
+            raise
+
+    def _pin_first_postgres_start(self, pin: BackendPin | None) -> None:
+        """Write the pin a first Postgres start minted, once every check has
+        passed. The port is already bound, so a write that fails closes it."""
+        if pin is None:
+            return
+        try:
+            write_pin(self.coordinator_root, pin)
+        except BaseException:
+            self._server.server_close()
             raise
 
     def _finish_construction(self, port: int) -> None:
