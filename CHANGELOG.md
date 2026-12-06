@@ -221,6 +221,29 @@ Alpha — APIs may change before `v1.0`.
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
+- **The backend conformance kit ships in the package, as
+  `ccs.testing.backend_conformance.kit`.** A registry backend written outside
+  this repository can run the same MUST-MATCH and declared-behaviour
+  scenarios against an installed wheel, without this repository's test tree
+  and without pytest; `pip install 'agent-coherence[conformance]'` adds pytest
+  for your own runner. Each scenario takes a factory you write for your
+  backend. The kit's `SqliteFactory` now opens its handles on one store
+  without the store's single-writer lock itself, so the shipped SQLite arm
+  runs from an installed wheel as it does in this repository. See the guide's
+  "Backend conformance kit" section.
+- **A public-API manifest, computed from the installed package.** The module
+  `ccs.testing.public_api` ships in the wheel and computes the manifest from
+  the installed package: `python -m ccs.testing.public_api` prints it as
+  JSON, and `build_manifest()` returns it. It lists every public module and
+  the names it makes public (its `__all__`, or else its own top-level names
+  that do not start with `_`), and the registry members that can change
+  stored state, read from `SqliteArtifactRegistry`; a write statement counts
+  whether it is written in place or kept in a module-level or class-level
+  constant, including one built with `+`, `%` or `.format()` and one read
+  through `cls` or the class name. It reads the source files and imports
+  nothing else from `ccs`, so a tool that checks code built on this package
+  gets the public surface of the exact version installed. See the guide's
+  "Public API manifest" section.
 - **The internal Postgres binding keeps effect-outcome records, with the same
   refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
   `EffectRecordStore` and decides every begin and settle with the same shared
@@ -386,6 +409,71 @@ Alpha — APIs may change before `v1.0`.
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's
   "Upgrading from 0.16.1" section gives the steps.
+- **The wheel carries the Apache-2.0 `LICENSE` file.** It ships as
+  `agent_coherence-X.Y.Z.dist-info/licenses/LICENSE`, and the metadata
+  declares `License-Expression: Apache-2.0` with `License-File: LICENSE`
+  (PEP 639); earlier wheels named the licence but held out the file. Building
+  from source now needs setuptools 77 or newer, which build isolation fetches
+  by default.
+- **The release SBOM lists what installing the wheel installs.** The release
+  workflow now installs the built wheel alone into a new environment, with no
+  pip, build tools or SBOM tool in it, and runs `cyclonedx-py` against that
+  environment, so `sbom.cyclonedx.json` lists `agent-coherence` and the
+  dependencies of `pip install agent-coherence`. Earlier SBOMs were taken from
+  the release job's own environment and also listed the build and SBOM tools
+  and the `[diagnose]` extra's dependencies.
+- **The release SBOM tool is pinned, and the SBOM is CycloneDX 1.6 with
+  repeatable output.** The release workflow installs `cyclonedx-bom` 9.0.2
+  and `cyclonedx-python-lib` 11.14.0 into an environment of their own with
+  `pip install --require-hashes` from `.github/requirements/sbom.txt`, apart
+  from the build tools, and runs `cyclonedx-py environment --spec-version 1.6
+  --output-reproducible`. Earlier releases installed whatever version was
+  newest; older versions of the tool write CycloneDX 1.5 by default, and
+  versions of `cyclonedx-python-lib` before 11 leave this package's licence
+  out of the SBOM. The SBOM no longer carries a timestamp or serial number,
+  so generating it again for the same wheel gives the same bytes.
+- **A release below the newest release stays off Latest and off the MCP
+  Registry.** The release workflow marks a GitHub release Latest only when it
+  is a final release at or above every final `vX.Y.Z` tag of the repository,
+  read from GitHub rather than from the checkout, and it decides this just
+  before it creates the GitHub release rather than when it builds. When the
+  tags cannot be read, the release is not marked and the run shows a
+  warning. The MCP Registry workflow publishes a release only while it is the
+  latest. A fix released on an older `release/X.Y.x` line therefore leaves
+  the newer line as Latest and on the registry, even when the two are tagged
+  close together.
+- **Support-line branches get CI and keep their stored formats.** Pull
+  requests into `release/**` now run CI. For one, CI also checks that the
+  line keeps the stored formats of its base release `vX.Y.0`: the SQLite
+  store's `user_version`, the Postgres schema's `schema_version()`, and the
+  schema objects the SQL in each store's source code creates, drops or
+  changes: tables and their columns, indexes, triggers, views, types,
+  sequences, functions with their parameters and result, and drops and
+  renames (`python tools/check_release_tag.py --support-line
+  release/X.Y.x`), since a line takes no store migration. A definition
+  changed under the same name, such as a column's type or a function's
+  body, is not compared. The pre-release readiness check
+  (`tools/check_release_readiness.py`, run before every release) also reads
+  the rules GitHub applies to each `release/X.Y.x` branch and fails unless
+  they require a pull request and the `Architecture Checks` status check,
+  the CI job that runs that comparison. Only branch rulesets count, since
+  classic branch protection is not visible to the check; when it cannot
+  read the branch list or a line's rules, it fails and says it could not
+  tell. While no `release/X.Y.x` branch exists it passes and says so. See
+  "Release lines" in `docs/security.md`.
+- **The release workflow refuses a tag off `main` and its line, and a patch
+  release that changes a stored format.** Before it builds anything, it now
+  checks, through GitHub, that the tagged commit is on `main` or on the
+  tag's own `release/X.Y.x` line; when GitHub cannot answer, the release
+  stops and says it could not tell. It also refuses a patch release, any
+  release above `vX.Y.0` on its line (such as `v0.17.1`, `v0.8.4.1`,
+  `v0.17.1rc1`, or `v0.17.0.1` and `v0.17.0.post1` on `v0.17.0`
+  itself), whose stored formats differ from those of `vX.Y.0`, the
+  same comparison CI makes for a line, wherever the patch was tagged. A
+  store change therefore ships in a minor release: 0.9.1, 0.9.2 and 0.9.3
+  added SQLite columns and a table, 0.9.3 also moved the store from version
+  1 to 2, and 0.14.1 added a table, so each would now ship as a minor
+  release.
 
 - **The bring-your-own-substrate examples call methods their classes have
   ([#649](https://github.com/Cohexa-ai/agent-coherence/issues/649)).**

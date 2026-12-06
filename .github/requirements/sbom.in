@@ -1,0 +1,9 @@
+# The tool the release workflow runs to write the CycloneDX SBOM, pinned so
+# the SBOM's format and contents do not move with whatever PyPI serves on
+# release day. cyclonedx-python-lib 11 is the first that reads the package's
+# License-Expression; earlier versions leave the licence empty.
+#
+# After changing a pin, regenerate the hash-pinned file:
+#    uv pip compile --generate-hashes --python-version 3.11 --python-platform x86_64-unknown-linux-gnu .github/requirements/sbom.in -o .github/requirements/sbom.txt
+cyclonedx-bom==9.0.2
+cyclonedx-python-lib==11.14.0

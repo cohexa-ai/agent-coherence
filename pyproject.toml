@@ -1,5 +1,7 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+# 77 is the first setuptools that reads a licence expression and
+# project.license-files (PEP 639), which put LICENSE in the wheel.
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +9,8 @@ name = "agent-coherence"
 dynamic = ["version"]
 description = "Vendor-neutral MESI + optimistic-concurrency coordinator for multi-agent state — a stale write is denied or returned as a typed conflict, never silently applied; safety invariants model-checked in TLA+"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [{ name = "agent-coherence contributors" }]
 keywords = [
   "multi-agent",
@@ -103,10 +106,11 @@ stale-write-guard-fs = "ccs.mcp.server:main"
 # ``agent-coherence[evidence]`` is here too so CI always has the signature
 # library: tests/test_evidence_verify.py imports it directly rather than
 # skipping, since a skipped signature test would pass while checking nothing.
-dev = ["pytest>=7.0", "pytest-xdist>=3.8", "pytest-split>=0.11", "ruff>=0.4", "setuptools>=68.0", "agent-coherence[evidence]"]
-# The packaged conformance corpus (ccs.testing.substrate_conformance) imports
-# and runs WITHOUT pytest; this extra adds it so scenario skips report as
-# skips when a foreign implementation runs the corpus under its test suite.
+dev = ["pytest>=7.0", "pytest-xdist>=3.8", "pytest-split>=0.11", "ruff>=0.4", "setuptools>=77.0", "agent-coherence[evidence]"]
+# The packaged conformance corpus (ccs.testing.substrate_conformance) and the
+# backend conformance kit (ccs.testing.backend_conformance) import and run
+# WITHOUT pytest; this extra adds it so scenario skips report as skips when a
+# foreign implementation runs them under its test suite.
 conformance = ["pytest>=7.0"]
 langgraph = ["langgraph>=0.2"]
 crewai = ["crewai>=0.80"]
@@ -167,7 +171,6 @@ faulthandler_timeout = 300
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-license-files = []
 
 [tool.setuptools.dynamic]
 version = { attr = "ccs.__version__" }
