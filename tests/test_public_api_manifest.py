@@ -337,9 +337,12 @@ _CONSTANT_REGISTRY = """\
     else:
         _RESET_SQL = "SELECT 1"
     _READ_SQL = "SELECT x FROM t"
+    _PERCENT_SQL = "DELETE FROM %s" % _TABLE
+    _FORMAT_SQL = "DELETE FROM {}".format(_TABLE)
 
     class SqliteArtifactRegistry:
         _CLEAR_SQL = _SET_NULL + " WHERE x > 0"
+        _PRUNE_SQL = "DELETE FROM t WHERE x < 0"
 
         def upserts(self, value):
             self._conn.execute(_UPSERT_ONCE_SQL, (value,))
@@ -361,6 +364,19 @@ _CONSTANT_REGISTRY = """\
 
         def reads(self):
             return self._conn.execute(_READ_SQL).fetchall()
+
+        def percent_formatted(self):
+            self._conn.execute(_PERCENT_SQL)
+
+        def format_called(self):
+            self._conn.execute(_FORMAT_SQL)
+
+        @classmethod
+        def through_cls(cls, conn):
+            conn.execute(cls._PRUNE_SQL)
+
+        def through_the_class(self):
+            self._conn.execute(SqliteArtifactRegistry._PRUNE_SQL)
     """
 
 
@@ -374,13 +390,20 @@ def test_writer_members_are_found_through_sql_held_in_constants(tmp_path: Path) 
         "clears",
         # Declared by the registry contract but not on this class.
         "deletes",
+        # Built with str.format: the template writes.
+        "format_called",
         "guarded",
         "only_in_the_protocol",
+        # Built with %: the template writes.
+        "percent_formatted",
         # Joined with a name read from another module: the literal part writes.
         "purges",
         # Bound twice; one of the two statements writes.
         "resets",
         "through_a_helper",
+        # A class-level constant read through cls and through the class name.
+        "through_cls",
+        "through_the_class",
         # A module-level constant built on another.
         "upserts",
     ]

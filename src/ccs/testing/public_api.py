@@ -29,9 +29,12 @@ installed. The manifest holds two things:
     the read-only guard (``_guard_writable``), opens a write transaction
     (``_durable_txn``), or holds a statement that writes (``INSERT INTO``,
     ``UPDATE ... SET``, ``DELETE FROM`` and the like), written inline or held
-    in a module-level or class-level string constant it names. A member the
-    registry protocols declare but the reference registry does not define
-    counts as a writer, since nothing shows it only reads. Calls into other
+    in a module-level or class-level string constant it names (a class-level
+    one read through ``self``, ``cls`` or the class name), whether the
+    constant is a literal, an f-string, a ``+`` of them, or a template
+    filled with ``%`` or ``.format()``. A member the registry protocols
+    declare but the reference registry does not define counts as a writer,
+    since nothing shows it only reads. Calls into other
     modules are not followed, nor are constants imported from them, and a
     statement kept in a dict, list or tuple is not read.
 
@@ -78,6 +81,8 @@ _REGISTRY_PROTOCOLS = (
     ("RegistryBase", "SqliteExtended", "ForeignWriteDetection", "EffectRecordStore"),
 )
 _WRITE_EVIDENCE_ATTRIBUTES = frozenset({"_guard_writable", "_durable_txn"})
+# The names a method reads the reference registry's class-level constants through.
+_CLASS_RECEIVERS = frozenset({"self", "cls", _REFERENCE_REGISTRY[1]})
 _WRITE_SQL = re.compile(
     r"\b(insert\s+(or\s+\w+\s+)?into|update\s+\w+\s+set|delete\s+from|replace\s+into"
     r"|create\s+(table|index|unique|trigger|view)|drop\s+(table|index|trigger|view)"
@@ -208,16 +213,21 @@ def _sql_text(node: ast.AST) -> str | None:
 
 
 def _constant_text(node: ast.AST, known: dict[str, str]) -> str | None:
-    """The text of a string literal, an f-string, a name bound to one, or a ``+`` of them.
+    """The text of a string literal, an f-string, a name bound to one, a ``+``
+    of them, or a template filled with ``%`` or ``.format()``.
 
     In a ``+`` with text on one side, an operand this cannot read stands in as
     ``x``, as a formatted value in an f-string does, so the readable part still
-    counts."""
+    counts. A filled template is read as the template."""
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, right = _constant_text(node.left, known), _constant_text(node.right, known)
         if left is None and right is None:
             return None
         return ("x" if left is None else left) + ("x" if right is None else right)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return _constant_text(node.left, known)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        return _constant_text(node.func.value, known)
     if isinstance(node, ast.Name):
         return known.get(node.id)
     return _sql_text(node)
@@ -237,10 +247,12 @@ def _string_constants(body: list[ast.stmt], known: dict[str, str]) -> dict[str, 
 
 
 def _loaded_constant(node: ast.AST) -> str | None:
-    """The key a load of a module-level (``NAME``) or class-level (``self.NAME``) constant is held under."""
+    """The key a load of a module-level (``NAME``) or class-level constant is
+    held under; a class-level one is read through ``self``, ``cls`` or the
+    registry class's own name, and kept as ``self.NAME``."""
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
         return node.id
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in _CLASS_RECEIVERS:
         return f"self.{node.attr}"
     return None
 

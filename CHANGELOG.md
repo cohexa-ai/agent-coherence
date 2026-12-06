@@ -239,9 +239,11 @@ Alpha — APIs may change before `v1.0`.
   that do not start with `_`), and the registry members that can change
   stored state, read from `SqliteArtifactRegistry`; a write statement counts
   whether it is written in place or kept in a module-level or class-level
-  constant. It reads the source files and imports nothing else from `ccs`, so
-  a tool that checks code built on this package gets the public surface of
-  the exact version installed. See the guide's "Public API manifest" section.
+  constant, including one built with `+`, `%` or `.format()` and one read
+  through `cls` or the class name. It reads the source files and imports
+  nothing else from `ccs`, so a tool that checks code built on this package
+  gets the public surface of the exact version installed. See the guide's
+  "Public API manifest" section.
 - **The internal Postgres binding keeps effect-outcome records, with the same
   refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
   `EffectRecordStore` and decides every begin and settle with the same shared
