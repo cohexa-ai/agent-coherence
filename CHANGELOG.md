@@ -255,6 +255,10 @@ Alpha — APIs may change before `v1.0`.
   its first line. Unset or empty, it keeps the SQLite store and never imports
   the driver. A `password`, `passfile`, `service` or `sslpassword` in the URL,
   or `PGPASSWORD` or `PGSERVICE` in the environment, refuses the start.
+  So does a store on another host, anything but a Unix socket, `localhost`
+  or a loopback address, unless `sslmode` is `verify-full` or `verify-ca`
+  (in the URL, or `PGSSLMODE`) or `CCS_REGISTRY_INSECURE` acknowledges a
+  link secured another way.
   `PostgresRegistryConfig` gains `password`, passed to the driver as its own
   argument, and `require_app_role`, with which the bind refuses a login
   holding more privilege than the provisioning script grants the coordinator

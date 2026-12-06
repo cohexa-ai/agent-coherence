@@ -8,9 +8,14 @@ could point the coordinator at a host its author controls.
 ``CCS_REGISTRY_URL`` unset or empty selects SQLite, and the database driver is
 never imported. Set and non-empty, it selects Postgres, and the selection is
 refused rather than served when the driver is missing, libpq cannot parse the
-URL, the URL or the environment carries a credential, ``CCS_REGISTRY_SCHEMA``
-is not a schema the store can use, or ``CCS_REGISTRY_PASSWORD_FILE`` breaks
-its rules. A password comes only from that file.
+URL, the URL or the environment carries a credential, the store is reached
+over the network without libpq verifying its certificate,
+``CCS_REGISTRY_SCHEMA`` is not a schema the store can use, or
+``CCS_REGISTRY_PASSWORD_FILE`` breaks its rules. A password comes only from
+that file. A store is reached locally through a Unix socket, ``localhost`` or
+a loopback address; any other needs ``sslmode`` ``verify-full`` or
+``verify-ca``, unless ``CCS_REGISTRY_INSECURE`` acknowledges a link secured
+another way.
 
 :func:`open_selected_registry` is the one path through which the server
 builds its registry. It looks the selected backend up in a fixed table
@@ -33,6 +38,8 @@ left unescaped here; whoever prints one escapes it.
 
 from __future__ import annotations
 
+import ipaddress
+import logging
 import os
 import stat
 from collections.abc import Callable, Mapping
@@ -57,9 +64,12 @@ from ccs.core.exceptions import (
     CasRetryable,
 )
 
+logger = logging.getLogger(__name__)
+
 REGISTRY_URL_ENV = "CCS_REGISTRY_URL"
 REGISTRY_SCHEMA_ENV = "CCS_REGISTRY_SCHEMA"
 REGISTRY_PASSWORD_FILE_ENV = "CCS_REGISTRY_PASSWORD_FILE"
+REGISTRY_INSECURE_ENV = "CCS_REGISTRY_INSECURE"
 
 SQLITE_BACKEND = "sqlite"
 POSTGRES_BACKEND = "postgres"
@@ -70,6 +80,16 @@ _CREDENTIAL_KEYS = ("password", "passfile", "service", "sslpassword")
 # libpq ignores a password file that group or others can read.
 _CREDENTIAL_ENV = ("PGPASSWORD", "PGSERVICE")
 _PASSWORD_ONLY_FROM_FILE = f"a password comes only from the file {REGISTRY_PASSWORD_FILE_ENV} names"
+# libpq checks the server's certificate only in these two modes. ``require``
+# encrypts, but sends the password to whichever server answers.
+_VERIFYING_SSLMODES = frozenset({"verify-ca", "verify-full"})
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_UNVERIFIED_TRANSPORT = (
+    f"{REGISTRY_URL_ENV} names a store on another host without sslmode=verify-full or verify-ca, so the "
+    "password and the registry's state would reach a server whose certificate nothing checks; set "
+    "sslmode=verify-full and sslrootcert in the URL, or PGSSLMODE when the URL sets no sslmode, "
+    f"or set {REGISTRY_INSECURE_ENV}=1 if the link is secured another way"
+)
 _DRIVER_MISSING = (
     f"{REGISTRY_URL_ENV} selects Postgres, but the database driver is not installed: "
     "pip install 'agent-coherence[coherent-row]'"
@@ -132,7 +152,9 @@ def read_backend_selection(environ: Mapping[str, str] | None = None) -> BackendS
     if selected_backend_kind(env) == SQLITE_BACKEND:
         return BackendSelection(kind=SQLITE_BACKEND)
     url = env[REGISTRY_URL_ENV]
-    _refuse_credentials(_parse_url(url), env)
+    params = _parse_url(url)
+    _refuse_credentials(params, env)
+    _refuse_unverified_transport(params, env)
     schema = _checked_schema(env.get(REGISTRY_SCHEMA_ENV, ""))
     password_file = env.get(REGISTRY_PASSWORD_FILE_ENV, "")
     password = read_password_file(password_file) if password_file else None
@@ -168,6 +190,42 @@ def _refuse_credentials(params: Mapping[str, str], env: Mapping[str, str]) -> No
     for name in _CREDENTIAL_ENV:
         if name in env:
             raise BackendBindRefused(BIND_CAUSE_CONFIG, f"{name} is set; unset it, {_PASSWORD_ONLY_FROM_FILE}")
+
+
+def _refuse_unverified_transport(params: Mapping[str, str], env: Mapping[str, str]) -> None:
+    """Refuse a store reached over the network unless libpq verifies its
+    certificate, or the operator acknowledges a link secured another way."""
+    # libpq's order: the URL's key, then the variable, then its default, prefer.
+    if (params.get("sslmode") or env.get("PGSSLMODE") or "prefer") in _VERIFYING_SSLMODES:
+        return
+    if all(_is_local_host(host) for host in _dialled_hosts(params, env)):
+        return
+    if env.get(REGISTRY_INSECURE_ENV, "").strip().lower() not in _TRUTHY_VALUES:
+        raise BackendBindRefused(BIND_CAUSE_CONFIG, _UNVERIFIED_TRANSPORT)
+    logger.warning(
+        "%s is set: the store's server certificate is not verified; the link to it must be secured another way",
+        REGISTRY_INSECURE_ENV,
+    )
+
+
+def _dialled_hosts(params: Mapping[str, str], env: Mapping[str, str]) -> list[str]:
+    # libpq dials host[i] or hostaddr[i] position by position, so every entry
+    # of both lists is read and none is skipped. An absent key falls back to
+    # the variable, and an empty entry means the default Unix socket.
+    hosts = params.get("host", env.get("PGHOST", ""))
+    addresses = params.get("hostaddr", env.get("PGHOSTADDR", ""))
+    return [*hosts.split(","), *addresses.split(",")]
+
+
+def _is_local_host(host: str) -> bool:
+    """A Unix socket, ``localhost`` or a loopback address. Any other name is
+    not: libpq resolves it when it connects, to whatever address it names."""
+    if not host or host.startswith(("/", "@")) or host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _checked_schema(schema: str) -> str:

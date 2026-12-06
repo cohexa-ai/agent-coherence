@@ -57,7 +57,11 @@ coordinator runs inside the process that starts it: the detached worker
 `agent-coherence-coordinator` launches, or a `CoherentVolume`, the MCP server or
 a `SubstrateCoordinatorSession` that starts one. That process opens the
 connection. With `CCS_REGISTRY_URL` unset or empty, the coordinator loads no
-database driver and opens no such connection. [Keeping coordinator state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
+database driver and opens no such connection. A store reached over the
+network, rather than through a Unix socket, `localhost` or a loopback
+address, is refused unless libpq verifies its certificate (`sslmode`
+`verify-full` or `verify-ca`), or `CCS_REGISTRY_INSECURE` says the link is
+secured another way. [Keeping coordinator state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
 lists what the URL may carry and how to verify the server.
 
 **Client TLS (verified https).** The client can speak `https://` to a

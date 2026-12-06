@@ -20,6 +20,7 @@ a test that starts a server sets the process's own through ``monkeypatch``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pickle
 import re
@@ -95,7 +96,7 @@ from ccs.core.exceptions import (
 from ccs.core.types import Artifact
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 
-_URL = "postgresql://app@db.invalid/ccs"
+_URL = "postgresql://app@db.invalid/ccs?sslmode=verify-full"
 _SCHEMA = "ccs_sel_it"
 _SECRET = "s3cret-hunter2"
 
@@ -123,15 +124,14 @@ def no_driver(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "psycopg.conninfo", None)
 
 
-@pytest.fixture
-def stand_in_driver(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """A stand-in for psycopg's URL parser that answers a credential-free
+def _stand_in_parser(monkeypatch: pytest.MonkeyPatch, answer: dict[str, str]) -> list[str]:
+    """A stand-in for psycopg's URL parser that answers ``answer`` for any
     URL; returns the URLs it was asked to parse."""
     parsed: list[str] = []
 
     def conninfo_to_dict(url: str) -> dict[str, str]:
         parsed.append(url)
-        return {"user": "app", "host": "db.invalid", "dbname": "ccs"}
+        return dict(answer)
 
     package = types.ModuleType("psycopg")
     package.ProgrammingError = type("ProgrammingError", (Exception,), {})  # type: ignore[attr-defined]
@@ -141,6 +141,14 @@ def stand_in_driver(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setitem(sys.modules, "psycopg", package)
     monkeypatch.setitem(sys.modules, "psycopg.conninfo", conninfo)
     return parsed
+
+
+@pytest.fixture
+def stand_in_driver(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The stand-in parser, answering a credential-free URL to a store on
+    another host whose certificate libpq verifies."""
+    answer = {"user": "app", "host": "db.invalid", "dbname": "ccs", "sslmode": "verify-full"}
+    return _stand_in_parser(monkeypatch, answer)
 
 
 @pytest.fixture
@@ -342,6 +350,146 @@ def test_a_refused_password_file_refuses_the_selection(stand_in_driver: list[str
     err = _refusal(_postgres_env(CCS_REGISTRY_PASSWORD_FILE=str(path)))
     assert err.cause == BIND_CAUSE_CONFIG
     _assert_not_echoed(err, _SECRET)
+
+
+# --- the transport: a store on another host must be verified -----------------
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"host": "db.invalid"},
+        {"host": "db.invalid", "sslmode": "prefer"},
+        {"host": "db.invalid", "sslmode": "require"},
+        {"host": "db.invalid", "sslmode": "disable"},
+        {"host": "db.invalid", "sslmode": "VERIFY-FULL"},
+        {"host": "10.0.0.5"},
+        {"host": "::ffff:10.0.0.5"},
+        {"hostaddr": "10.0.0.5"},
+        {"host": "localhost", "hostaddr": "10.0.0.5"},
+        {"host": "127.0.0.1,db.invalid"},
+        {"host": "/var/run/postgresql,db.invalid"},
+        {"host": "localhost.db.invalid"},
+        {"host": "db.localhost"},
+    ],
+    ids=[
+        "no_sslmode",
+        "prefer",
+        "require",
+        "disable",
+        "uppercase",
+        "routable_ip",
+        "mapped_routable_ip",
+        "hostaddr_only",
+        "hostaddr_beside_localhost",
+        "one_of_a_list",
+        "beside_a_socket",
+        "name_beginning_with_localhost",
+        "name_ending_in_localhost",
+    ],
+)
+def test_a_store_on_another_host_without_certificate_verification_is_refused(
+    monkeypatch: pytest.MonkeyPatch, params: dict[str, str]
+) -> None:
+    """Refused before the password file is opened: the file below does not
+    exist, and the refusal names the transport, not the file."""
+    _stand_in_parser(monkeypatch, params)
+    err = _refusal(_postgres_env(CCS_REGISTRY_PASSWORD_FILE="/nonexistent/ccs-password"))
+    assert err.cause == BIND_CAUSE_CONFIG
+    assert "sslmode=verify-full" in err.detail and "CCS_REGISTRY_INSECURE" in err.detail
+    _assert_not_echoed(err, "db.invalid", "10.0.0.5", "CCS_REGISTRY_PASSWORD_FILE")
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"host": ""},
+        {"host": "/var/run/postgresql"},
+        {"host": "@ccs"},
+        {"host": "localhost"},
+        {"host": "LocalHost"},
+        {"host": "127.0.0.1"},
+        {"host": "127.8.9.10"},
+        {"host": "::1"},
+        {"host": ",/tmp,localhost"},
+        {"hostaddr": "127.0.0.1"},
+        {"host": "db.invalid", "hostaddr": "10.0.0.5", "sslmode": "verify-ca"},
+        {"host": "db.invalid", "sslmode": "verify-full"},
+        {"host": "db.invalid", "sslmode": "verify-ca"},
+    ],
+    ids=[
+        "default_socket",
+        "empty_host",
+        "socket_directory",
+        "abstract_socket",
+        "localhost",
+        "localhost_any_case",
+        "loopback_ip",
+        "loopback_range",
+        "ipv6_loopback",
+        "list_of_local",
+        "hostaddr_loopback",
+        "verify_ca_with_hostaddr",
+        "verify_full",
+        "verify_ca",
+    ],
+)
+def test_a_local_or_verified_store_is_accepted(monkeypatch: pytest.MonkeyPatch, params: dict[str, str]) -> None:
+    _stand_in_parser(monkeypatch, params)
+    assert read_backend_selection(_postgres_env()).kind == POSTGRES_BACKEND
+
+
+@pytest.mark.parametrize(
+    ("params", "variables", "accepted"),
+    [
+        ({"host": "db.invalid"}, {"PGSSLMODE": "verify-full"}, True),
+        ({"host": "db.invalid", "sslmode": "require"}, {"PGSSLMODE": "verify-full"}, False),
+        ({}, {"PGHOST": "db.invalid"}, False),
+        ({}, {"PGHOSTADDR": "10.0.0.5"}, False),
+        ({"host": "localhost"}, {"PGHOST": "db.invalid"}, True),
+        ({}, {"PGHOST": "db.invalid", "PGSSLMODE": "verify-ca"}, True),
+    ],
+    ids=["pgsslmode_verifies", "url_sslmode_wins", "pghost", "pghostaddr", "url_host_wins", "pghost_verified"],
+)
+def test_the_libpq_variables_count_only_where_the_url_sets_no_key(
+    monkeypatch: pytest.MonkeyPatch, params: dict[str, str], variables: dict[str, str], accepted: bool
+) -> None:
+    _stand_in_parser(monkeypatch, params)
+    env = _postgres_env(**variables)
+    if accepted:
+        assert read_backend_selection(env).kind == POSTGRES_BACKEND
+    else:
+        assert _refusal(env).cause == BIND_CAUSE_CONFIG
+
+
+@pytest.mark.parametrize("value", ["1", "true", "YES", " on "], ids=["one", "true", "upper", "padded"])
+def test_the_insecure_acknowledgement_admits_an_unverified_store_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, value: str
+) -> None:
+    _stand_in_parser(monkeypatch, {"host": "db.invalid"})
+    with caplog.at_level(logging.WARNING, logger="ccs.coordinator.backend_selection"):
+        selection = read_backend_selection(_postgres_env(CCS_REGISTRY_INSECURE=value))
+    assert selection.kind == POSTGRES_BACKEND
+    warned = [record.getMessage() for record in caplog.records]
+    assert len(warned) == 1, warned
+    assert "CCS_REGISTRY_INSECURE" in warned[0] and "not verified" in warned[0]
+    assert "db.invalid" not in warned[0]
+
+
+@pytest.mark.parametrize("value", ["", "0", "no", "off", "2"], ids=["empty", "zero", "no", "off", "other"])
+def test_an_insecure_acknowledgement_that_is_not_truthy_refuses(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _stand_in_parser(monkeypatch, {"host": "db.invalid"})
+    assert _refusal(_postgres_env(CCS_REGISTRY_INSECURE=value)).cause == BIND_CAUSE_CONFIG
+
+
+def test_the_acknowledgement_warns_only_where_it_admits_an_unverified_store(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _stand_in_parser(monkeypatch, {"host": "localhost"})
+    with caplog.at_level(logging.WARNING, logger="ccs.coordinator.backend_selection"):
+        read_backend_selection(_postgres_env(CCS_REGISTRY_INSECURE="1"))
+    assert caplog.records == []
 
 
 # --- the refusal family -------------------------------------------------------
@@ -1223,8 +1371,42 @@ def test_a_url_libpq_cannot_parse_is_refused_without_its_text(live_driver: None,
 
 
 @pytest.mark.real_substrate
+@pytest.mark.parametrize(
+    ("url", "accepted"),
+    [
+        ("postgresql://app@db.invalid/ccs", False),
+        ("postgresql://app@db.invalid/ccs?sslmode=require", False),
+        ("postgresql://app@127.0.0.1,db.invalid/ccs", False),
+        ("host=localhost hostaddr=10.0.0.5 dbname=ccs", False),
+        ("postgresql://app@db.invalid/ccs?sslmode=verify-full&sslmode=disable", False),
+        ("postgresql://app@[::1]/ccs", True),
+        ("postgresql:///ccs", True),
+        ("postgresql://app@%2Fvar%2Frun%2Fpostgresql/ccs", True),
+        ("postgresql://app@db.invalid/ccs?sslmode=verify-full&sslrootcert=/etc/ccs/root.crt", True),
+    ],
+    ids=[
+        "no_sslmode",
+        "require",
+        "one_of_a_list",
+        "routable_hostaddr",
+        "last_sslmode_wins",
+        "ipv6_loopback",
+        "default_socket",
+        "encoded_socket",
+        "verify_full",
+    ],
+)
+def test_the_transport_rule_reads_the_url_as_libpq_does(live_driver: None, url: str, accepted: bool) -> None:
+    env = _postgres_env(CCS_REGISTRY_URL=url)
+    if accepted:
+        assert read_backend_selection(env).kind == POSTGRES_BACKEND
+    else:
+        assert _refusal(env).cause == BIND_CAUSE_CONFIG
+
+
+@pytest.mark.real_substrate
 def test_a_percent_encoded_colon_in_the_user_name_is_accepted(live_driver: None) -> None:
-    url = "postgresql://u%3Apw@db.invalid/ccs"
+    url = "postgresql://u%3Apw@db.invalid/ccs?sslmode=verify-full"
     selection = read_backend_selection(_postgres_env(CCS_REGISTRY_URL=url))
     assert (selection.kind, selection.url, selection.schema, selection.password) == (
         POSTGRES_BACKEND,

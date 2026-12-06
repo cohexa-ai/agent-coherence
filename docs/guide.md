@@ -3483,6 +3483,7 @@ workspace.
 | `CCS_REGISTRY_URL` | Set and non-empty, selects Postgres: a `postgresql://` URL or a libpq connection string. Unset or empty, the coordinator keeps SQLite and loads no database driver. |
 | `CCS_REGISTRY_SCHEMA` | Required with the URL: the schema you provisioned. Lowercase letters, digits and underscores, starting with a letter or an underscore, at most 63 bytes, not `public` and not starting with `pg_`. |
 | `CCS_REGISTRY_PASSWORD_FILE` | Optional: the absolute path of a file whose first line is the login's password. |
+| `CCS_REGISTRY_INSECURE` | Optional: `1`, `true`, `yes` or `on` lets a start reach a store on another host without verifying its certificate. Set it only when the link is secured another way, such as a VPN tunnel; each such start logs a warning. |
 
 ```bash
 export CCS_REGISTRY_URL='postgresql://ccs_app@db.internal:5432/coherence?sslmode=verify-full&sslrootcert=/etc/ccs/root.crt'
@@ -3510,8 +3511,15 @@ Postgres already serves is refused (see [The workspace pin](#the-workspace-pin))
   password libpq reads from such a file.
 - **A client key named by `sslkey` must be an unencrypted file with mode
   `0600`.**
-- **Verify the server.** For any store not reached over a local Unix socket,
-  put `sslmode=verify-full` and `sslrootcert` in `CCS_REGISTRY_URL`.
+- **The server's certificate is verified.** A store reached through a Unix
+  socket, `localhost` or a loopback address is local. Any other store is
+  refused unless `sslmode` is `verify-full` or `verify-ca`, in
+  `CCS_REGISTRY_URL` or, when the URL sets no `sslmode`, in `PGSSLMODE`. Put
+  `sslrootcert` beside it, naming the certificate authority that signed the
+  server's certificate. `require` encrypts the connection but checks no
+  certificate, so it is refused too. Every entry of a `host` or `hostaddr`
+  list counts, and so do `PGHOST` and `PGHOSTADDR` when the URL sets neither
+  key. For a link secured another way, set `CCS_REGISTRY_INSECURE=1`.
 
 Any other libpq key may stay in the URL, such as `port`, `sslcert` or
 `application_name`. The coordinator adds its own `lock_timeout` (1500 ms) and
@@ -3674,7 +3682,7 @@ Where the refusal reaches you:
 
 | `cause` | When | What to do |
 |---|---|---|
-| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; or the password file breaks a rule | Fix what the line names. |
+| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; or the password file breaks a rule | Fix what the line names. |
 | `driver_missing` | Postgres is selected and the driver is not installed | `pip install "agent-coherence[coherent-row]"` |
 | `state_log` | A coordinator you build in your own process with a state-log sink while Postgres is selected: the Postgres store feeds no state log | Build it without the sink, or unset `CCS_REGISTRY_URL`. |
 | `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres | Set the variables, or [switch back to SQLite](#switching-stores). |
