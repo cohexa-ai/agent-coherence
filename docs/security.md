@@ -1000,6 +1000,7 @@ controls in place to mitigate similar attacks:
 | Typosquat package install | Reserved typo variants (`agent-coherance`, `agentcoherence`, `agent_coherence`, `ccs-diagnose`, `ccsdiagnose`) under the same publisher |
 | Dependency-confusion attack via `--extra-index-url` | Canonical install command documented (below); no private mirror references |
 | Unverified release tampering | PEP 740 attestations + SBOM (see sections above) |
+| A compromised package among the release workflow's own tools | The release tag check's one dependency, `packaging`, is installed as a wheel only with `pip install --require-hashes` from `.github/requirements/release-tag.txt`, and the SBOM tool from `.github/requirements/sbom.txt`. The release workflow restores no pip cache, so a cached wheel from another run cannot stand in for a pinned one. The job that creates the GitHub release holds `contents: write` and runs only actions pinned by commit; the pre-release and Latest marks it applies are decided in a job that can only read the repository. The build job still installs `pip`, `build` and `twine` at whatever version PyPI serves |
 | Malicious local package shadows `langgraph` | `_detect_stack()` reads `importlib.metadata.version("langgraph")`; a shadowing package could spoof version. Low risk for the calibration-only v0 surface (no live submission), hardening note for v1 |
 | Runtime exfiltration | No import-time side effects (audit-hook test); `--no-network` / kill switches; consent-gated calibration write to local file only |
 

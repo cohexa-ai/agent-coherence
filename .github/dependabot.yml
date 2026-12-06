@@ -21,9 +21,12 @@ updates:
   # .github/requirements/sbom.txt, the hash-pinned SBOM tool the release
   # workflow installs, has no entry on purpose: the SBOM's format and contents
   # should change only when a person moves a pin in sbom.in and regenerates
-  # the file with the command in its header. If GitHub opens a security update
-  # for it, that is a `pip` update, which dependabot-gate.yml leaves for a
-  # person, and the supply-chain tests check the pins and hashes.
+  # the file with the command in its header. The same holds for
+  # .github/requirements/release-tag.txt, the release tag check's one
+  # dependency, which runs in a job that holds a token. If GitHub opens a
+  # security update for either, that is a `pip` update, which
+  # dependabot-gate.yml leaves for a person, and the supply-chain tests check
+  # the pins and hashes.
   #
   # No labels are set, so Dependabot keeps its defaults: `dependencies` plus
   # the ecosystem's own label.

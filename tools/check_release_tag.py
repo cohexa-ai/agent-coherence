@@ -16,9 +16,10 @@ release at or above every final ``vX.Y.Z`` tag of the repository is. The tags
 are read from GitHub, not from the checkout, which is shallow, and they
 include a newer line that is tagged but not yet released, so a fix on an
 older support line leaves the newer line Latest even when both are tagged
-close together. The release workflow decides this just before it creates the
-GitHub release, not when it builds: the PyPI publish between the two can wait
-for hours. When the tags cannot be read, or do not include the release's own
+close together. The release workflow decides this after the PyPI publish, in a
+job of its own that can only read the repository, just before the job that
+creates the GitHub release, not when it builds: the PyPI publish between the
+two can wait for hours. When the tags cannot be read, or do not include the release's own
 tag, the release is not marked Latest and a ``::warning::`` says so.
 
 With ``--support-line``, it checks instead that a support-line branch
@@ -851,7 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-latest",
         action="store_true",
-        help="check the tag only; leave the Latest decision to the step that creates the release",
+        help="check the tag only; leave the Latest decision to a later run, made just before the release is created",
     )
     parser.add_argument(
         "--support-line",

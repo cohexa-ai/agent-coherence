@@ -459,13 +459,21 @@ Alpha — APIs may change before `v1.0`.
 - **A release below the newest release stays off Latest and off the MCP
   Registry.** The release workflow marks a GitHub release Latest only when it
   is a final release at or above every final `vX.Y.Z` tag of the repository,
-  read from GitHub rather than from the checkout, and it decides this just
-  before it creates the GitHub release rather than when it builds. When the
-  tags cannot be read, the release is not marked and the run shows a
-  warning. The MCP Registry workflow publishes a release only while it is the
+  read from GitHub rather than from the checkout, and it decides this after
+  the PyPI publish, just before the GitHub release is created, rather than
+  when it builds. The decision runs in a job that can only read the
+  repository; the job that creates the GitHub release still runs only
+  actions pinned by commit. When the tags cannot be read, the release is not
+  marked and the run shows a warning. The MCP Registry workflow publishes a release only while it is the
   latest. A fix released on an older `release/X.Y.x` line therefore leaves
   the newer line as Latest and on the registry, even when the two are tagged
   close together.
+- **The release tag check runs a pinned `packaging`.** Earlier releases
+  installed `packaging` for the tag check at whatever version PyPI served. The
+  release workflow now installs `packaging` 26.2 as a wheel only, with `pip
+  install --require-hashes` from `.github/requirements/release-tag.txt`, and
+  its build job no longer restores the pip cache that CI runs share, so a
+  cached wheel cannot stand in for a pinned one there.
 - **Support-line branches get CI and keep their stored formats.** Pull
   requests into `release/**` now run CI. For one, CI also checks that the
   line keeps the stored formats of its base release `vX.Y.0`: the SQLite

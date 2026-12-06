@@ -14,7 +14,8 @@ on:
   # suppresses events from token-created objects to prevent workflow recursion
   # — the event simply never fires (observed on v0.13.0). workflow_run fires on
   # the workflow's completion regardless of what token it used. release.yml
-  # orders preflight -> build -> publish-to-PyPI -> github-release, so its
+  # orders preflight -> build -> publish-to-PyPI -> release-marks ->
+  # github-release, so its
   # success means the version is already live on PyPI — which matters because
   # the registry validates the package (and its `mcp-name` marker) at publish.
   workflow_run:
