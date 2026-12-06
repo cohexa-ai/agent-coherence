@@ -176,6 +176,27 @@ SQLite file directly. Left out:
 From ``test_workspace_registration.py``, every test that takes the
 ``registry`` or ``service`` fixture is collected; the three it leaves out
 build their own registries, as named above.
+
+From ``test_effect_records.py``, every test of ``TestEffectRecordContract``
+runs through a subclass defined here, under this module's ``registry``, and
+the Protocol-parameter check is collected. The subclass skips one on the
+binding, with its reason:
+
+- ``test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again``:
+  it asserts that a path removed and registered again restarts at the owner
+  generation it had, as the shipped registries do. The binding continues a
+  removed name's generation one above the last, so the member that carries a
+  generation is refused stale there; the binding's own tests state its
+  version of the limit.
+
+Four module-level tests that count the store's rows run here with a count
+read from either store: ``test_only_settle_can_produce_confirmed``,
+``test_a_refused_begin_adds_no_row``, ``test_a_stale_begin_adds_no_row`` and
+``test_a_begin_race_stores_one_row``. Left out: the tests that read the
+SQLite file's columns, the restart-durability check, the in-memory and
+SQLite hold and lock checks, and those that build registries themselves; the
+binding's own tests read its stored columns, its durable flag and its
+racing handles.
 """
 
 from __future__ import annotations
@@ -194,7 +215,9 @@ import pytest
 from ccs.coordinator.registry_protocol import TransferRequest
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact
+from tests import test_effect_records as _effect_records
 from tests.backend_conformance import kit
+from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 
@@ -385,6 +408,7 @@ _COLLECTED = {
         "test_parity_own_fetch_read_captures_current_epoch",
         "test_parity_fetch_regrant_within_me_leaves_read_generation_unchanged",
     ),
+    "tests.test_effect_records": ("test_the_registry_is_an_effect_record_store_with_the_protocols_parameters",),
 }
 
 for _module_name, _names in _COLLECTED.items():
@@ -934,3 +958,54 @@ def test_a_scoped_status_snapshot_narrows_the_agent_rows_and_nothing_else(regist
     assert registry.status_snapshot(agent_ids=[scene.writer])[1][scene.held] == {scene.writer: MESIState.EXCLUSIVE}
     plain, nobody = registry.status_snapshot(), registry.status_snapshot(agent_ids=iter(()))
     assert nobody == (plain[0], {artifact_id: {} for artifact_id in plain[0]})
+
+
+# --- effect records --------------------------------------------------------
+
+
+class TestEffectRecordContract(_SharedEffectRecordContract):
+    """The shared effect-record contract, under this module's ``registry``."""
+
+    def test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(self, registry) -> None:
+        from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+        if not isinstance(registry, SqliteArtifactRegistry):
+            pytest.skip(
+                "the binding continues a removed name's owner generation, so the member carrying one is stale; "
+                "test_postgres_registry.py states the binding's version of the limit"
+            )
+        super().test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(registry)
+
+
+def _effect_row_count(registry: Any) -> int:
+    """How many effect records the store holds, read past the verbs."""
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+    table = "effect_records" if isinstance(registry, SqliteArtifactRegistry) else f"{_SCHEMA}.effect_records"
+    return registry._conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: SLF001
+
+
+@pytest.fixture
+def _counted_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shared suite's row count, read from either store."""
+    monkeypatch.setattr(_effect_records, "_effect_row_count", _effect_row_count)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_only_settle_can_produce_confirmed(registry: Any) -> None:
+    _effect_records.test_only_settle_can_produce_confirmed(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_refused_begin_adds_no_row(registry: Any) -> None:
+    _effect_records.test_a_refused_begin_adds_no_row(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_stale_begin_adds_no_row(registry: Any) -> None:
+    _effect_records.test_a_stale_begin_adds_no_row(registry)
+
+
+@pytest.mark.usefixtures("_counted_rows")
+def test_a_begin_race_stores_one_row(registry: Any) -> None:
+    _effect_records.test_a_begin_race_stores_one_row(registry)

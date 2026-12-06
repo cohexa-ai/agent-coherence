@@ -1226,7 +1226,8 @@ def test_only_settle_can_produce_confirmed(registry) -> None:
 
     for name in others:
         member = inspect.getattr_static(type(registry), name)
-        if isinstance(member, property):
+        # A property or a plain class attribute, such as a capability flag, is read.
+        if isinstance(member, property) or not callable(member):
             getattr(registry, name)
             continue
         method = getattr(registry, name)
