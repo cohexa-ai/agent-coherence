@@ -78,6 +78,10 @@ agent-coherence-hook-client = "ccs.cli.coherence_hook_client:main"
 # predicate engine (single-writer / monotonic-version / stale-read /
 # lost-write) and emits human or JSON findings with per-reason exit codes.
 agent-coherence-replay = "ccs.cli.coherence_replay:main"
+# Offline evidence-export verifier: reads an export, the auditor's key
+# fingerprints and anchored checkpoints, and answers pass / fail / cannot tell.
+# No network; signature checks need the `evidence` extra (exit 5 without it).
+agent-coherence-verify-evidence = "ccs.cli.verify_evidence:main"
 # Workspace-Versioning operator CLI (WV R6): checkpoint / list / restore /
 # status over heterogeneous workspace members, driving an in-process
 # coordinator service (pin legs have no HTTP surface by design).
@@ -98,7 +102,11 @@ stale-write-guard-fs = "ccs.mcp.server:main"
 # package-data replay against the real thing. Neither a modern venv nor
 # GitHub's setup-python leaves it importable on 3.12, so without this the
 # cross-check silently skips everywhere and the pin never actually holds.
-dev = ["pytest>=7.0", "pytest-xdist>=3.8", "pytest-split>=0.11", "ruff>=0.4", "setuptools>=77.0"]
+#
+# ``agent-coherence[evidence]`` is here too so CI always has the signature
+# library: tests/test_evidence_verify.py imports it directly rather than
+# skipping, since a skipped signature test would pass while checking nothing.
+dev = ["pytest>=7.0", "pytest-xdist>=3.8", "pytest-split>=0.11", "ruff>=0.4", "setuptools>=77.0", "agent-coherence[evidence]"]
 # The packaged conformance corpus (ccs.testing.substrate_conformance) and the
 # backend conformance kit (ccs.testing.backend_conformance) import and run
 # WITHOUT pytest; this extra adds it so scenario skips report as skips when a
@@ -129,7 +137,10 @@ mcp = ["mcp>=1.27,<2"]
 # adapters package stays importable without them.
 coherent-row = ["psycopg[binary]>=3.1"]
 coherent-object = ["boto3>=1.34"]
-all = ["agent-coherence[langgraph,crewai,otel,langsmith,benchmark,diagnose,openai-agents,mistral,mcp,coherent-row,coherent-object]"]
+# Ed25519 signature checks for the offline evidence verifier
+# (agent-coherence-verify-evidence, ccs.replay.evidence).
+evidence = ["cryptography>=42"]
+all = ["agent-coherence[langgraph,crewai,otel,langsmith,benchmark,diagnose,openai-agents,mistral,mcp,coherent-row,coherent-object,evidence]"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

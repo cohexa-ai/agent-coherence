@@ -1,0 +1,74 @@
+{
+  "anchors": [
+    {
+      "checkpoint": {
+        "format_version": 1,
+        "key_id": "k1",
+        "log_id": "test-log-2",
+        "root_hash": "22793439c5815d926b3d9dd6fe8d0f578c06bafebe736e122a8b7823407a43e0",
+        "signature": "WiL3D3iS9fXI8xjaJtA5S91sSl88/1Nmc8EMun7edoAnowZSllh58xmhFQpAdfJHHWzqEBq8l5CsMkEq5Q96CQ==",
+        "time_ms": 1767225840000,
+        "tree_size": 4
+      },
+      "retention": {
+        "fetched_at": "2026-02-01T00:00:00Z",
+        "mode": "compliance",
+        "retain_until": "2033-01-01T00:00:00Z",
+        "source": "s3://example-anchor-bucket/test-log-2/checkpoint-000004.json"
+      }
+    },
+    {
+      "checkpoint": {
+        "format_version": 1,
+        "key_id": "k1",
+        "log_id": "test-log-2",
+        "root_hash": "0c81b9e8f81e36748d10b6e71c29dd8e76b1c48a4f5e17c3cd6b88a6e6ccf994",
+        "signature": "EUeTjMYHxpTHFlhZnCnC/EJA/K59uBLocrJ4I9EuU0Og/anM2PhZx6d2KMoPxKVrQ6Ssm5gn4eqPmYpfv78IAQ==",
+        "time_ms": 1767226080000,
+        "tree_size": 8
+      },
+      "retention": {
+        "fetched_at": "2026-02-01T00:00:00Z",
+        "mode": "compliance",
+        "retain_until": "2033-01-01T00:00:00Z",
+        "source": "s3://example-anchor-bucket/test-log-2/checkpoint-000008.json"
+      }
+    },
+    {
+      "checkpoint": {
+        "format_version": 1,
+        "key_id": "k2",
+        "log_id": "test-log-2",
+        "root_hash": "b26d3a4ab42ac2d9d7025cc1f74a70e2c7f6283eb353f8ceaa400420ecccb942",
+        "signature": "EbA8ZjVbaKYq4X/Rgpig0rf7u+qyAduHhx7Bh01Vz1uD2VQ6TC6Zr+5bB0KS9yntUJWI2NDR/25roHnwMbocCA==",
+        "time_ms": 1767226200000,
+        "tree_size": 10
+      },
+      "retention": {
+        "fetched_at": "2026-02-01T00:00:00Z",
+        "mode": "compliance",
+        "retain_until": "2033-01-01T00:00:00Z",
+        "source": "s3://example-anchor-bucket/test-log-2/checkpoint-000010.json"
+      }
+    },
+    {
+      "checkpoint": {
+        "format_version": 1,
+        "key_id": "k2",
+        "log_id": "test-log-2",
+        "root_hash": "a3bdd105194f117c4450ab4bfa6d15d4079e5e701956955343d7a1562280a2ca",
+        "signature": "bnmVIehtSWUDtz6or85NQC/XGqAJwGHtmWiHUMq5/719Ds2jvV9Bmy/mJPo+Y6HnMlmITqqaIWvwcVZZJx7BCw==",
+        "time_ms": 1767226320000,
+        "tree_size": 12
+      },
+      "retention": {
+        "fetched_at": "2026-02-01T00:00:00Z",
+        "mode": "compliance",
+        "retain_until": "2033-01-01T00:00:00Z",
+        "source": "s3://example-anchor-bucket/test-log-2/checkpoint-000012.json"
+      }
+    }
+  ],
+  "format": "agent-coherence-evidence-anchors",
+  "format_version": 1
+}

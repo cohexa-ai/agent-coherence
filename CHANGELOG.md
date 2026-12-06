@@ -262,6 +262,37 @@ Alpha — APIs may change before `v1.0`.
   row; a bind to a version-1 store is refused and the refusal names the
   upgrade. Nothing selects the binding yet. The Real Postgres job runs the
   shared effect-record contract against it.
+- **An evidence export format and an offline verifier,
+  `agent-coherence-verify-evidence`, so anyone who holds a signed log of
+  records can check it with public code.** `docs/usage/evidence-format.md`
+  specifies version 1: each leaf is the RFC 8785 canonical JSON of a header
+  and a payload digest, the leaves form an RFC 9162 Merkle tree, Ed25519
+  checkpoints sign its root under a key history with validity ranges and a
+  consistency proof across each rotation, signed tombstones withhold a
+  record while its position, kind and body digest stay in the tree, gap
+  entries name a span the writer missed, and a subset export carries
+  inclusion proofs. Only a record may be withheld: a gap entry or a
+  tombstone stays readable in every full export, so neither may hold
+  personal data; one withheld anyway fails the records check, and a withheld
+  gap entry still makes the gaps check answer cannot tell. A subset export
+  answers cannot tell about gap entries because a leaf it leaves out may be
+  one, and about each withheld record it carries because a tombstone it
+  leaves out may also name that record. Every file is JSON restricted to
+  ASCII object keys, strings and integers up to 2^53 - 1, so the canonical
+  form is exact. The verifier reads the export, the key fingerprints the
+  auditor received apart from it (`--keys`) and the checkpoints the auditor
+  fetched from a compliance-locked anchor (`--anchors`), opens no network
+  connection, and answers pass, fail or cannot tell for each check and for
+  the whole: anchoring claims inside the export count for nothing, leaves
+  after the last supplied anchored checkpoint are "cannot tell", and an
+  export that differs from an anchored checkpoint or ends before one fails.
+  Exit codes: `0` pass, `1` fail, `2` usage, `3` cannot tell, `4` unreadable
+  input, `5` signature library missing. The same checks are offered in
+  Python as `ccs.replay.evidence.verify_evidence`. Signature checks need the
+  new `evidence` extra (`cryptography>=42`), which `dev` and `all` include.
+  Test vectors in `tests/fixtures/evidence/` are written by a committed
+  script that implements the format independently and signs with test-only
+  keys. This package does not write exports.
 
 ### Changed
 

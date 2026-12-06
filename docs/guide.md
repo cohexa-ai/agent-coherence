@@ -53,11 +53,12 @@ full command-line toolset, and the API reference.
 32. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
 33. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
 34. [Replay (v0.8.2+)](#replay-v082)
-35. [Command-line tools](#command-line-tools)
-36. [API reference](#api-reference)
-37. [Low-level adapter API](#low-level-adapter-api)
-38. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
-39. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
+35. [Evidence export verification](#evidence-export-verification)
+36. [Command-line tools](#command-line-tools)
+37. [API reference](#api-reference)
+38. [Low-level adapter API](#low-level-adapter-api)
+39. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
+40. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
 
 ---
 
@@ -8338,6 +8339,69 @@ are not shipped yet.
 
 ---
 
+## Evidence export verification
+
+An evidence export is a signed, append-only log of records: each leaf is the
+RFC 8785 canonical JSON of a header and a payload digest, the leaves form an
+RFC 9162 Merkle tree, and Ed25519-signed checkpoints commit to its root.
+`agent-coherence-verify-evidence` checks an export offline, so anyone who
+holds one can verify it with the public code in this repository. This
+package does not write exports. [evidence-format.md](usage/evidence-format.md)
+is the specification.
+
+```bash
+pip install 'agent-coherence[evidence]'
+agent-coherence-verify-evidence export.json --keys keys.json --anchors anchors.json [--json]
+```
+
+The command reads its three files and nothing else, opens no network
+connection, and writes only its report to stdout. Signatures alone show only
+that the key holder signed something, since the key holder can rewrite and
+re-sign the whole log. So the verifier trusts only what the auditor brings:
+
+- `--keys`: the fingerprint (SHA-256 of the raw public key) of each signing
+  key, received from the key holder apart from the export;
+- `--anchors`: checkpoints the auditor fetched directly from an anchor that
+  keeps them under a compliance-mode lock, with its retention metadata. Supply
+  every version of each anchored object: a lock does not stop a newer version
+  from being added over a rewritten history.
+
+What the export says about its own anchoring is reported as an unverified
+claim and counts for nothing. Each check answers pass, fail or cannot tell,
+and "cannot tell" is never counted as a pass:
+
+| Check | What it covers |
+|---|---|
+| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves (only a record may be withheld); in a subset export each withheld leaf is "cannot tell", since a tombstone it leaves out may also name it |
+| `tree` / `inclusion` | A full export's leaves against every checkpoint root; a subset export's inclusion proofs |
+| `keys` | Fingerprints against the supplied ones, validity ranges, a consistency proof across each key rotation |
+| `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature |
+| `consistency` | Each adjacent pair of checkpoints |
+| `anchors` | Which leaves the supplied anchored checkpoints cover; leaves after the last one are "cannot tell", and an export that differs from an anchor, or ends before one, fails |
+| `gaps` | Gap entries, each "cannot tell" with the span the writer missed; a subset export is always "cannot tell", since a leaf it leaves out may be a gap entry |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Pass |
+| `1` | Fail |
+| `2` | Usage error |
+| `3` | Cannot tell |
+| `4` | An input could not be read, is outside the format's JSON subset or is of an unknown format version |
+| `5` | The `evidence` extra (the `cryptography` package) is not installed |
+
+A signed tombstone can withhold a record, never a gap entry or another
+tombstone: each leaf's hash covers its kind, so neither can be passed off as
+a record. Tombstones and gap entries therefore stay readable for as long as
+the log is kept, and must not hold personal data. A subset export exits `3`
+at best, so a pipeline that accepts only exit code `0` accepts only full
+exports.
+
+In Python, `ccs.replay.evidence.verify_evidence(export, fingerprints=...,
+anchors=...)` returns the same report; `parse_export`, `parse_fingerprints`
+and `parse_anchors` read the files loaded with `load_json_file`.
+
+---
+
 ## Command-line tools
 
 All bundled CLIs are installed as console scripts when you
@@ -8351,6 +8415,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-compare` | — | Compare two or more strategies on the same scenario |
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
+| `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
 | `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
