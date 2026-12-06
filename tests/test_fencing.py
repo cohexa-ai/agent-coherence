@@ -12,11 +12,13 @@ holder's captured read_generation), not a refetch-safe read->+1->write arm.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
+from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
@@ -50,14 +52,33 @@ def _pair(reg, artifact_id) -> tuple[int, int]:
     return artifact.version, generation
 
 
+def _owner_write(reg: PostgresArtifactRegistry, statement: str, params: tuple) -> None:
+    """Run one write on the binding's store through an owner connection: the
+    registry's own role changes the store only through its functions. The
+    owner DSN is the one the live suites run the binding under, and the
+    driver is imported here so the module imports without it."""
+    import psycopg  # noqa: PLC0415 - only the Postgres binding needs the driver
+
+    config = reg._config
+    with psycopg.connect(os.environ["CCS_TEST_PG_DSN"], autocommit=True) as conn:
+        conn.execute(statement.format(schema=config.schema), (*params, config.tenant))
+
+
 def _poke_owner_generation(reg, artifact_id) -> None:
     """Advance owner_generation behind set_agent_state's back so a live grant
     carries a superseded claim -- a shape the service cannot reach, built the
-    way the MWB-transient regression below builds it (raw SQL on sqlite, the
-    record map in memory)."""
+    way the MWB-transient regression below builds it (raw SQL on sqlite and
+    on the Postgres binding's store, the record map in memory)."""
     if isinstance(reg, SqliteArtifactRegistry):
         reg._conn.execute(
             "UPDATE artifacts SET owner_generation = owner_generation + 1 WHERE id = ?",
+            (artifact_id.hex,),
+        )
+    elif isinstance(reg, PostgresArtifactRegistry):
+        _owner_write(
+            reg,
+            "UPDATE {schema}.artifacts SET owner_generation = owner_generation + 1"
+            " WHERE artifact_id = %s AND tenant_id = %s",
             (artifact_id.hex,),
         )
     else:
@@ -70,6 +91,13 @@ def _poke_read_generation(reg, artifact_id, agent_id, value: int) -> None:
     if isinstance(reg, SqliteArtifactRegistry):
         reg._conn.execute(
             "UPDATE agent_states SET read_generation = ? WHERE artifact_id = ? AND agent_id = ?",
+            (value, artifact_id.hex, agent_id.hex),
+        )
+    elif isinstance(reg, PostgresArtifactRegistry):
+        _owner_write(
+            reg,
+            "UPDATE {schema}.agent_states SET read_generation = %s"
+            " WHERE artifact_id = %s AND agent = %s AND tenant_id = %s",
             (value, artifact_id.hex, agent_id.hex),
         )
     else:

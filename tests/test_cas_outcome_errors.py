@@ -3,7 +3,8 @@
 
 """The two backend outcome errors a registry call can raise when the store
 answers neither "won" nor "refused": nothing landed (retry), or the outcome is
-unknown (re-read before anything else)."""
+unknown (re-read before anything else). Also the refusal a registry that keeps
+no version history raises when asked to keep or read one."""
 
 from __future__ import annotations
 
@@ -16,10 +17,12 @@ from ccs.core import exceptions
 from ccs.core.exceptions import (
     CAS_RETRYABLE_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    RETENTION_NOT_DECLARED_REASON,
     CasIndeterminate,
     CasRetryable,
     CoherenceError,
     CommitUnconfirmed,
+    RetentionNotDeclared,
 )
 
 _ARTIFACT = UUID(int=7)
@@ -67,3 +70,25 @@ def test_message_names_only_the_artifact_and_the_cause(cls: type[CoherenceError]
     assert str(_ARTIFACT) in message
     assert "08006" in message
     assert message.startswith(cls.reason)
+
+
+def test_retention_not_declared_is_a_coherence_error_with_its_own_reason() -> None:
+    err = RetentionNotDeclared("get_version_record")
+    assert isinstance(err, CoherenceError)
+    assert not isinstance(err, NotImplementedError)
+    assert err.reason == RETENTION_NOT_DECLARED_REASON
+    assert err.operation == "get_version_record"
+    taken = {
+        value
+        for name, value in vars(exceptions).items()
+        if name.endswith("_REASON") and name != "RETENTION_NOT_DECLARED_REASON" and isinstance(value, str)
+    }
+    assert RETENTION_NOT_DECLARED_REASON not in taken
+
+
+def test_retention_not_declared_round_trips_through_pickle() -> None:
+    err = RetentionNotDeclared("retain_versions")
+    back = pickle.loads(pickle.dumps(err))
+    assert type(back) is RetentionNotDeclared
+    assert (back.operation, back.reason) == ("retain_versions", RETENTION_NOT_DECLARED_REASON)
+    assert str(back) == str(err)

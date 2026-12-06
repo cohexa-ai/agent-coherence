@@ -1,0 +1,244 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""The provisioning script's shared vocabulary, a leaf of this package.
+
+The identifier validators, the outcomes and private SQLSTATEs the store's
+functions return, the function names and argument types that REVOKE and GRANT
+name, the fragments more than one family renders, and the names every function
+slice is formatted with. The family renderers, the script's assembly and the
+binding import it; it imports nothing else from this package.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable
+
+from ccs.coordinator.registry_protocol import FOREIGN_WRITE_OUTCOMES, HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
+from ccs.core.exceptions import (
+    OTHER_HOLDER_REASON,
+    STALE_READ_GENERATION_REASON,
+    VERSION_MISMATCH_REASON,
+)
+from ccs.core.states import MESIState, TransientState
+
+_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Postgres truncates a longer identifier silently, so two long names could
+# render as one object.
+_MAX_IDENTIFIER_BYTES = 63
+_RESERVED_SCHEMAS = frozenset({"public"})
+# After TO, public means every role even when quoted, and the others are
+# keywords when bare. Refusing all five keeps a reader of the script from
+# mistaking a quoted ordinary role for one of them.
+_RESERVED_ROLES = frozenset({"public", "none", "current_user", "session_user", "current_role"})
+# The one grantee that is not an identifier: the provisioning user, rendered
+# as the keyword, for an owner-only setup such as a test database.
+_PROVISIONING_ROLE = "CURRENT_USER"
+
+
+def _validate_identifier(name: str) -> str:
+    """Refuse any identifier that could smuggle SQL into the emitted DDL or
+    name a system object."""
+    if (
+        not isinstance(name, str)
+        or not _IDENTIFIER_RE.fullmatch(name)
+        or len(name) > _MAX_IDENTIFIER_BYTES
+        or name.startswith("pg_")
+    ):
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return name
+
+
+def _validate_schema(name: str) -> str:
+    if _validate_identifier(name) in _RESERVED_SCHEMAS:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return name
+
+
+def _render_role(name: str) -> str:
+    """The grantee as the script names it: quoted, or the provisioning keyword."""
+    if name == _PROVISIONING_ROLE:
+        return name
+    if _validate_identifier(name) in _RESERVED_ROLES:
+        raise ValueError(f"unsafe SQL identifier: {name!r}")
+    return f'"{name}"'
+
+
+# The arbitration function's typed outcomes. Three alias the shipped reason
+# constants, so the words the SQL returns and the words a Python caller maps
+# them to are one symbol each.
+OUTCOME_WIN = "win"
+OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
+OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
+OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
+OUTCOME_CORRUPTION = "corruption"
+OUTCOME_NOT_HELD = "not_held"
+OUTCOME_BASIS_MOVED = "basis_moved"
+OUTCOME_MISSING = "missing"
+OUTCOME_NEGATIVE = "negative"
+OUTCOME_MOVED = "moved"
+
+_OUTCOME_FIELDS = {
+    "win": OUTCOME_WIN,
+    "version_mismatch": OUTCOME_VERSION_MISMATCH,
+    "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "corruption": OUTCOME_CORRUPTION,
+}
+
+
+# Function names a binding uses. Their names and parameter names are final
+# once anything binds to them: renaming a function means DROP and CREATE, which
+# resets its privileges to PUBLIC.
+ARBITRATION_FUNCTION = "commit_cas"
+GRANT_TRANSITION_FUNCTION = "set_agent_state"
+SCHEMA_VERSION_FUNCTION = "schema_version"
+
+# The function that decides a commit, rendered from the arbitration template.
+# No role but the schema's owner may call it: every commit reaches it through
+# ARBITRATION_FUNCTION, which counts its refusals, so none can skip the count.
+DECIDE_FUNCTION = "decide_commit_cas"
+
+# What schema_version() returns. Raise it whenever a change to the rendered
+# script would break a binding written against the previous one.
+SCHEMA_VERSION = 1
+
+# The private SQLSTATEs of the functions' own refusals. Class CC is not one
+# Postgres uses, so no server error can be mistaken for one of these.
+MISSING_ARTIFACT_SQLSTATE = "CC001"
+NULL_COMPARAND_SQLSTATE = "CC002"
+DUPLICATE_MEMBER_SQLSTATE = "CC003"
+DUPLICATE_CHECKPOINT_SQLSTATE = "CC004"
+OUTSIDE_REQUEST_SQLSTATE = "CC005"
+REGISTRATION_REFUSED_SQLSTATE = "CC006"
+FORGET_REFUSED_SQLSTATE = "CC007"
+
+# The counter column each foreign-write outcome is kept in, named from the
+# shipped vocabulary. The record function's CASE and the binding's totals read
+# both name the columns through this one map, so neither can pair an outcome
+# with another outcome's column.
+FOREIGN_WRITE_COLUMNS = {outcome: f"{outcome}_count" for outcome in FOREIGN_WRITE_OUTCOMES}
+
+# The reserved key of the store-incarnation sentinel rows. No anchor row is
+# ever written for it, so no function can reach these rows.
+SENTINEL_TENANT_ID = "__ccs_store__"
+STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
+
+_ONE_WRITER_INDEX = "agent_states_one_me_holder"
+
+# The argument types that name each function in REVOKE and GRANT.
+_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
+_TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
+_SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
+_PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
+_COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
+_BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
+_CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
+_SESSION_READ_ARG_TYPES = "text, text"
+_SESSION_LIST_ARG_TYPES = "text"
+_CLEAR_TRANSIENT_ARG_TYPES = "text, text, text"
+_CREATE_CHECKPOINT_ARG_TYPES = "text, jsonb, jsonb"
+_CHECKPOINT_STATUS_ARG_TYPES = "text, text, text, double precision"
+_MEMBER_RESTORE_ARG_TYPES = "text, text, text, text, double precision"
+_MEMBER_PIN_ARG_TYPES = "text, text, text, text, text"
+_REFCOUNT_ARG_TYPES = "text, text, bigint"
+_CLAIM_ARG_TYPES = "text, text, text"
+_TRANSFER_PATHS_ARG_TYPES = "text, text[], text[], text"
+_TRANSFER_ARG_TYPES = "text, text[], text[], text, jsonb, jsonb, text[], bigint, boolean"
+_TRANSFER_STATUS_ARG_TYPES = "text, text, text, text, double precision"
+_EVICT_ARG_TYPES = "text, double precision"
+_REGISTER_ARG_TYPES = "text, text, text, bigint, text, bigint"
+_REMOVE_ARG_TYPES = "text, text"
+_RESOLVE_ARG_TYPES = "text, text, text, text"
+_BIND_PRINCIPAL_ARG_TYPES = "text, text, text, text"
+_GET_PRINCIPAL_ARG_TYPES = "text, text"
+_HEARTBEAT_ARG_TYPES = "text, text, bigint"
+_RECLAMATION_ARG_TYPES = "text, text, text, text, bigint"
+_FORGET_ARG_TYPES = "text, text"
+_RECORD_NOTICE_ARG_TYPES = "text, text, text, text, double precision"
+_POP_NOTICE_ARG_TYPES = "text, text, text"
+_POP_NOTICES_ARG_TYPES = "text, text, bigint"
+_RECORD_TICK_ARG_TYPES = "text, text, double precision, bigint"
+_RECORD_UNCOVERABLE_ARG_TYPES = "text, text, text, double precision"
+_RECORD_FOREIGN_WRITE_ARG_TYPES = "text, text, text, text"
+_CLEAR_EDGES_ARG_TYPES = "text, text[]"
+_SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
+
+
+def _sql_quoted(words: Iterable[str]) -> str:
+    """Fixed vocabulary words as a parenthesised SQL list, in the order given."""
+    return "(" + ", ".join(f"'{word}'" for word in words) + ")"
+
+
+def _sql_names(states: Iterable[MESIState | TransientState]) -> str:
+    """The states' names as a parenthesised SQL list, the names every
+    registry stores them under."""
+    return _sql_quoted(state.name for state in states)
+
+
+# The M/E holder predicate, one fragment shared by every statement that asks
+# whether another agent holds the artifact for writing.
+_HOLDER_STATES_SQL = _sql_names((MESIState.MODIFIED, MESIState.EXCLUSIVE))
+_STATES_SQL = _sql_names(MESIState)
+_TRANSIENT_STATES_SQL = _sql_names(TransientState)
+
+# The transaction-scoped lock on one agent's queued notices, keyed by tenant
+# and agent under a prefix of its own; a key shared with another lock only
+# adds a wait. Every write of one agent's notices takes it before touching
+# them: a record and both pops first of all, and a forget after its anchors.
+# No call holding it then waits for an anchor, so it never closes a cycle
+# with the anchors.
+_NOTICE_LOCK_SQL = (
+    "PERFORM pg_advisory_xact_lock(hashtextextended('preemption notice:' || p_tenant_id || ':' || p_agent, 0));"
+)
+
+
+def _indented(sql: str, indent: int) -> str:
+    """``sql`` for a placeholder ``indent`` spaces in."""
+    first, *rest = sql.splitlines()
+    return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
+# Every name the functions render that is the same in every schema: outcomes,
+# private SQLSTATEs, triggers and fixed state lists.
+_FUNCTION_FIELDS = {
+    "transition_fn": GRANT_TRANSITION_FUNCTION,
+    # A basis commit delegates through the public commit, never straight to
+    # the decision, so its refusals are counted as commit_cas's are.
+    "arbitration_fn_name": ARBITRATION_FUNCTION,
+    "decide_fn": DECIDE_FUNCTION,
+    "corruption": OUTCOME_CORRUPTION,
+    "basis_moved": OUTCOME_BASIS_MOVED,
+    "version_mismatch": OUTCOME_VERSION_MISMATCH,
+    "other_holder": OUTCOME_OTHER_HOLDER,
+    "win": OUTCOME_WIN,
+    "not_held": OUTCOME_NOT_HELD,
+    "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "missing": OUTCOME_MISSING,
+    "negative": OUTCOME_NEGATIVE,
+    "moved": OUTCOME_MOVED,
+    "null_comparand": NULL_COMPARAND_SQLSTATE,
+    "duplicate_member": DUPLICATE_MEMBER_SQLSTATE,
+    "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,
+    "outside_request": OUTSIDE_REQUEST_SQLSTATE,
+    "registration_refused": REGISTRATION_REFUSED_SQLSTATE,
+    "forget_refused": FORGET_REFUSED_SQLSTATE,
+    "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
+    "handoff": HANDOFF_TRIGGER,
+    "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
+    "holder_states": _HOLDER_STATES_SQL,
+    "lock_agent_notices": _NOTICE_LOCK_SQL,
+    "schema_version": SCHEMA_VERSION,
+}
+
+
+def _format_tables(template: str, sch: str, **fragments: object) -> str:
+    """One family's tables: ``template`` with the schema, the sentinel's
+    reserved tenant and the family's own ``fragments`` filled in."""
+    return template.format(sch=sch, sentinel_tenant=SENTINEL_TENANT_ID, **fragments)
+
+
+def _format_functions(template: str, sch: str, **fragments: object) -> str:
+    """One family's functions: ``template`` with the schema, the family's own
+    ``fragments`` and every name in :data:`_FUNCTION_FIELDS` filled in, once."""
+    return template.format(sch=sch, **fragments, **_FUNCTION_FIELDS)

@@ -858,7 +858,9 @@ def _attributed_within_deadline(
     The service's binding cache answers on this thread, touching no registry:
     a bound identity, and — after one read of the store — an unbound one
     (the negative tier, so a client that never claims stops costing a registry
-    read per request). Only a cache miss reads the durable store, and that read
+    read per request). On a store other coordinators bind into, the service
+    caches no unbound answer, so there a request naming an unbound identity
+    is always a miss. Only a cache miss reads the durable store, and that read
     waits on the registry lock, so it runs in the watchdog pool and STARTS this
     request's watchdog deadline: the work body later gets only what the lookup
     left of it (:func:`_watchdog_deadline`), and gate plus body stay inside one
