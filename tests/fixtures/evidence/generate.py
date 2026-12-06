@@ -36,6 +36,7 @@ BASE_MS = 1_767_225_600_000  # 2026-01-01T00:00:00Z
 CHECKPOINT_DOMAIN = b"agent-coherence-evidence/1 checkpoint\n"
 TOMBSTONE_DOMAIN = b"agent-coherence-evidence/1 tombstone\n"
 REDACTED_SEQ, TOMBSTONE_SEQ = 3, 9
+NOTE_SEQ = 5  # the record whose header carries a note in the escaping vectors
 ACTOR, OTHER_ACTOR = "records-officer@example.test", "another-officer@example.test"
 # A leaf hash commits to these fields apart from the rest of the leaf document.
 HEAD_FIELDS = ("format_version", "seq", "kind")
@@ -50,6 +51,8 @@ def test_only_key(name: str) -> Ed25519PrivateKey:
 
 
 KEYS = {name: test_only_key(name) for name in KEY_RANGES}
+# Written with each object's keys in the order they were built in; every other vector has sorted keys.
+KEY_ORDER_KEPT = frozenset({"unsorted_keys.export.json"})
 
 
 def jcs(value: Any) -> bytes:
@@ -67,6 +70,15 @@ def b64(data: bytes) -> str:
 
 def public_key(name: str) -> bytes:
     return KEYS[name].public_key().public_bytes_raw()
+
+
+def reverse_keys(value: Any) -> Any:
+    """*value* with every object's keys in reverse code-point order, the opposite of the canonical order."""
+    if isinstance(value, dict):
+        return {name: reverse_keys(value[name]) for name in sorted(value, reverse=True)}
+    if isinstance(value, list):
+        return [reverse_keys(item) for item in value]
+    return value
 
 
 # --- RFC 9162 tree, computed by recursion over leaf hashes -------------------
@@ -127,13 +139,15 @@ class Log:
         return [leaf_hash(leaf) for leaf in self.leaves]
 
 
-def record(seq: int, outcome: str) -> tuple[dict, bytes]:
+def record(seq: int, outcome: str, note: str | None = None) -> tuple[dict, bytes]:
     payload = jcs({
         "decision": "proceed",
         "inputs": [{"path": f"plans/job-{seq:04d}.md", "version": seq + 1}],
         "outcome": outcome,
     })
     header = {"effect_key": f"job-{seq:04d}", "event": "effect_settled", "time_ms": BASE_MS + seq * 60_000}
+    if note is not None:
+        header["note"] = note
     leaf = {"format_version": 1, "header": header, "kind": "record", "payload_sha256": sha(payload).hex(), "seq": seq}
     return leaf, payload
 
@@ -159,7 +173,7 @@ def gap(seq: int) -> dict:
 
 
 def build_log(size: int = 12, *, sign_tombstone: bool = True, gap_seq: int | None = None,
-              rewritten_seq: int | None = None) -> Log:
+              rewritten_seq: int | None = None, note: str | None = None) -> Log:
     log = Log()
     for seq in range(size):
         if seq == TOMBSTONE_SEQ:
@@ -168,7 +182,8 @@ def build_log(size: int = 12, *, sign_tombstone: bool = True, gap_seq: int | Non
         elif seq == gap_seq:
             log.leaves.append(gap(seq))
         else:
-            leaf, payload = record(seq, "rejected" if seq == rewritten_seq else "confirmed")
+            outcome = "rejected" if seq == rewritten_seq else "confirmed"
+            leaf, payload = record(seq, outcome, note if seq == NOTE_SEQ else None)
             log.leaves.append(leaf)
             log.payloads[seq] = payload
     return log
@@ -276,8 +291,22 @@ def vectors() -> dict[str, dict]:
     reattributed = withhold(withhold(build_log(), TOMBSTONE_SEQ, OTHER_ACTOR), REDACTED_SEQ, OTHER_ACTOR)
     after_reattribution = (*CHECKPOINTS, (14, "k2"))
     claim = {"location": f"s3://example-anchor-bucket/{LOG_ID}/checkpoint-000012.json", "tree_size": 12}
+    # RFC 8785 writes non-ASCII text as raw UTF-8 and never escapes "/".
+    non_ascii = build_log(note="é is 2 bytes, € 3 and 𝄞 4 in UTF-8")
+    solidus = build_log(note="see plans/job-0005.md")
+    subset = export(valid, subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ))
+    # A fork whose leaf 8 differs supplies the checkpoint at size 10 and the proof from 8 to 10. Both
+    # verify; only the honest proof from 10 to 12 derives another root at 10, a size not a power of two.
+    fork, forked_subset = build_log(rewritten_seq=8), copy.deepcopy(subset)
+    forked_subset["checkpoints"][2] = checkpoint(fork, 10, "k2")
+    forked_subset["consistency_proofs"][1]["path"] = [h.hex() for h in consistency_path(8, fork.hashes[:10])]
     return {
         "valid.export.json": valid_export,
+        "unsorted_keys.export.json": reverse_keys(valid_export),
+        "non_ascii_header.export.json": export(non_ascii),
+        "non_ascii_header.anchors.json": anchors(non_ascii),
+        "solidus_header.export.json": export(solidus),
+        "solidus_header.anchors.json": anchors(solidus),
         "anchors.json": anchors(valid),
         "anchors_through_10.json": anchors(valid, CHECKPOINTS[:3]),
         # The same leaves and keys under another log id: signatures and roots match, the log does not.
@@ -295,7 +324,8 @@ def vectors() -> dict[str, dict]:
         "gap_withheld.anchors.json": anchors(gap_withheld, after_gap),
         "tombstone_withheld.export.json": export(reattributed, after_reattribution),
         "tombstone_withheld.anchors.json": anchors(reattributed, after_reattribution),
-        "subset.export.json": export(valid, subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ)),
+        "subset.export.json": subset,
+        "forked_checkpoint_subset.export.json": forked_subset,
         "rewritten.export.json": export(build_log(rewritten_seq=1), anchor_claims=[claim]),
         # A subset carries no leaves to rebuild the tree from: only the anchors show the rewrite.
         "rewritten_subset.export.json": export(build_log(rewritten_seq=1), subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ)),
@@ -306,7 +336,7 @@ def main(argv: list[str]) -> int:
     out_dir = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, document in vectors().items():
-        text = json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        text = json.dumps(document, indent=2, sort_keys=name not in KEY_ORDER_KEPT, ensure_ascii=False) + "\n"
         (out_dir / name).write_text(text, encoding="utf-8")
     return 0
 

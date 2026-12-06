@@ -442,7 +442,12 @@ checkpoints for each case above: a valid export, an edited payload, a
 truncated tail, a rotation without its proof, signed and unsigned
 tombstones, a gap entry, a gap entry and a tombstone each withheld under a
 signed tombstone, a wrong fingerprint, a subset, and a history rewritten and
-re-signed with the real keys. `generate.py` in that directory
-writes them; it implements this specification without importing the
+re-signed with the real keys. Four more pin down the encoding and the
+proofs: a valid export written with its object keys out of canonical order,
+a valid export with non-ASCII text in a header string and another with a
+`/` in one (the canonical form writes both as they are), and a subset whose
+checkpoint at size 10 comes from a fork, which only the consistency proof
+from size 10 to size 12 shows. `generate.py` in that directory writes them;
+it implements this specification without importing the
 verifier, and signs with two test-only keys whose private halves are derived
 from public labels, so they prove nothing outside the tests.

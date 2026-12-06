@@ -197,6 +197,35 @@ def test_valid_export_passes_every_check() -> None:
     assert report.verdict == "pass"
 
 
+def test_an_export_written_with_its_keys_out_of_canonical_order_passes() -> None:
+    # Hashes and signatures cover the canonical form of the parsed values, never the bytes of the file.
+    document = _load("unsorted_keys.export.json")
+    tombstone, checkpoint = document["entries"][9]["leaf"], document["checkpoints"][0]
+    assert [list(value) == sorted(value) for value in (document, tombstone, tombstone["header"], checkpoint)] == \
+        [False] * 4
+    report = _verify(document)
+    _all_pass_except(report)
+    assert report.verdict == "pass"
+
+
+def test_a_header_string_with_non_ascii_text_is_hashed_as_raw_utf8() -> None:
+    # RFC 8785 writes a non-ASCII character as it is, in UTF-8, never as a \u escape.
+    note = _load("non_ascii_header.export.json")["entries"][5]["leaf"]["header"]["note"]
+    assert {"é", "€", "𝄞"} <= set(note)
+    report = _verify("non_ascii_header.export.json", anchors="non_ascii_header.anchors.json")
+    _all_pass_except(report)
+    assert report.verdict == "pass"
+
+
+def test_a_header_string_with_a_solidus_is_hashed_with_the_solidus_unescaped() -> None:
+    # RFC 8785 never escapes "/"; a verifier that writes "\/" rebuilds other leaf hashes.
+    note = _load("solidus_header.export.json")["entries"][5]["leaf"]["header"]["note"]
+    assert "/" in note and note.isascii()
+    report = _verify("solidus_header.export.json", anchors="solidus_header.anchors.json")
+    _all_pass_except(report)
+    assert report.verdict == "pass"
+
+
 def test_edited_record_payload_fails_at_that_leaf() -> None:
     report = _verify("edited_payload.export.json")
     _all_pass_except(report, records="fail")
@@ -354,6 +383,19 @@ def test_a_subset_leaf_listed_twice_is_proven_by_each_copy_own_hash() -> None:
     report = _verify(document)
     assert [f.first_seq for f in _findings(report, "inclusion", "fail")] == [forged["seq"]]
     assert _verdicts(report)["records"] == "fail"
+
+
+def test_a_subset_checkpoint_from_a_fork_at_a_size_not_a_power_of_two_fails_consistency() -> None:
+    # The fork's checkpoint at size 10 and its proof from size 8 are re-signed and agree with each other. A
+    # subset rebuilds no tree, so only the root that the proof from 10 to 12 derives at size 10 shows the fork.
+    forked = _load("forked_checkpoint_subset.export.json")["checkpoints"][2]
+    assert (forked["tree_size"], forked["key_id"]) == (10, "k2")
+    assert forked["root_hash"] != _load("subset.export.json")["checkpoints"][2]["root_hash"]
+    report = _verify("forked_checkpoint_subset.export.json", anchors=None)
+    _all_pass_except(report, consistency="fail", anchors="cannot_tell", gaps="cannot_tell")
+    assert [f.message for f in _findings(report, "consistency", "fail")] == [
+        "the consistency proof from size 10 to size 12 does not verify"]
+    assert report.verdict == "fail"
 
 
 def test_subset_of_a_rewritten_and_resigned_history_cannot_tell_without_supplied_anchors() -> None:
