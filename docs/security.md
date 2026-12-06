@@ -445,7 +445,8 @@ every view, the `metrics` view included: it says how the workspace disk folds
 names, and nothing about any file.
 
 Names that are not files stay exact. A request that marks its name a key
-(`"name_kind": "key"`), as `CoherentRow` and `CoherentObject` do, is never
+(`"name_kind": "key"`), as the substrate session does for `CoherentRow` and
+`CoherentObject` keys, is never
 tidied, folded or merged, so a row or object key is never taken for a workspace
 file. A client that marks a real file as a key gains nothing the model above
 does not already grant: any process running as your OS user can skip the
@@ -620,6 +621,13 @@ tool reads or writes one.
 | File | Path | Mode | Holds |
 |---|---|---|---|
 | Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key and its SHA-256, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, the id of the identity that settled the key, and the evidence digest it passed (never the evidence) |
+
+The library's internal Postgres binding, which nothing selects yet, keeps the
+same fields per tenant in an `effect_records` table in its schema. The
+coordinator's role cannot read that table: a record comes back only from a
+function that takes its key, and no function lists keys. Any role holding
+EXECUTE on those functions reads the record of every key it names, in any
+tenant.
 
 What this means for sensitive content:
 

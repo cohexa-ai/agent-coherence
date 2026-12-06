@@ -464,9 +464,12 @@ _CAS_TERMINALS: dict[str, _Terminal] = {
         VERSION_MISMATCH_REASON, "read_then_merge", False
     ),
     # The holder will release; a bounded backoff is the recovery, not a merge,
-    # and a bare retry is safe because each CAS re-derives from the version it
-    # reads. A refuse-mode pre-edit's refusal has its own row, by exception
-    # type, whose resent bytes would not re-derive.
+    # and a bare retry is safe because the retried CAS is checked against the
+    # same expected version: if the holder committed meanwhile, the retry is
+    # refused rather than landing over that commit (version_mismatch once the
+    # commit reads back). A refuse-mode pre-edit's refusal has its own row, by
+    # exception type: once the path comes free, a bare resend of its bytes
+    # can land over what the holder committed.
     "other_holder": _Terminal("other_holder", "wait_and_retry", True),
     STALE_READ_GENERATION_REASON: _Terminal(
         STALE_READ_GENERATION_REASON, "reacquire_and_reread", False

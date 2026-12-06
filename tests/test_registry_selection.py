@@ -1362,7 +1362,7 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
         assert body["registry_backend"] == "postgres", tier
         # A literal, not the binding's constant: a schema move must be a
         # visible edit here, as it is in the SQLite bodies the corpus pins.
-        assert body["registry_schema_version"] == 1, tier
+        assert body["registry_schema_version"] == 2, tier
         assert "degraded" not in body, tier
     status, body = closed
     assert status == 200 and body["degraded"] is True, body

@@ -77,7 +77,8 @@ _SQL_BIND_CHECK = (
     "OR pg_catalog.has_any_column_privilege(m.oid, c.oid, 'update') "
     "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'delete') "
     "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'truncate') "
-    "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'trigger'))))))"
+    "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'trigger')))))), "
+    "current_setting('fsync'), current_setting('synchronous_commit')"
 )
 _OVER_PRIVILEGED = (
     "the login has more privilege than the coordinator role is granted: bind as a login that is not a "
@@ -119,6 +120,8 @@ class _BindRow(NamedTuple):
     token: str | None
     functions_present: bool
     over_privileged: bool
+    fsync: str
+    synchronous_commit: str
 
 
 class _AgentRow(NamedTuple):
@@ -144,6 +147,8 @@ class _ConnectionMixin:
     _incarnation: str | None = None
     # Set by close, never cleared: a closed registry dials nothing again.
     _closed: bool = False
+    # The server's fsync and synchronous_commit as the last bind read them.
+    _bind_durability: tuple[str, str] | None = None
     _pg: Any
     _config: PostgresRegistryConfig
     _lock: threading.RLock
@@ -200,6 +205,16 @@ class _ConnectionMixin:
         self._require_timeouts(row.lock_ms, row.statement_ms)
         self._accept_session(row.isolation, row.version, row.token)
         self._require_posture(row.functions_present, row.over_privileged)
+        self._note_durability(row.fsync, row.synchronous_commit)
+
+    def _note_durability(self, fsync: str, synchronous_commit: str) -> None:
+        """Keep the server's durability settings as this bind read them. An
+        effect record's ``durable`` is read from its own commit instead, since
+        a reload can change either setting after the bind, and the effect
+        functions pin ``synchronous_commit`` on for their own transactions."""
+        self._bind_durability = (fsync, synchronous_commit)
+        if fsync != "on":
+            logger.warning("the Postgres store runs with fsync off, so an effect record it admits is not durable")
 
     def _require_timeouts(self, lock_ms: int, statement_ms: int) -> None:
         cfg = self._config
@@ -221,7 +236,8 @@ class _ConnectionMixin:
         if isolation != "read committed":
             raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
         if version != SCHEMA_VERSION:
-            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}")
+            upgrade = " (apply the script render_upgrade_sql renders to move it)" if version < SCHEMA_VERSION else ""
+            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}{upgrade}")
         if token is None:
             raise PostgresBindingError("the store has no incarnation id")
         incarnation = UUID(token).hex

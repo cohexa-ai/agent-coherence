@@ -222,6 +222,42 @@ CREATE TABLE ccs_spike.caller_principals (
     CHECK (tenant_id <> '__ccs_store__')
 );
 
+-- Effect records: the intent to run an effect named by a caller's key, then
+-- the outcome reconciled for it. A key with no row was never begun; a row is
+-- never deleted, and once settled it never changes. Only digests are kept,
+-- never a payload or evidence body. The basis is the canonical text every
+-- registry stores, never jsonb, so its bytes and digest match theirs. No
+-- foreign key: a record outlives the artifacts its basis names. The calling
+-- role cannot read this table; a record comes back only from the functions
+-- below, by naming its key, and nothing here lists keys.
+CREATE TABLE IF NOT EXISTS ccs_spike.effect_records (
+    tenant_id       text NOT NULL,
+    key             text NOT NULL,
+    key_sha256      text NOT NULL,
+    payload_digest  text NOT NULL,
+    state           text NOT NULL,
+    owner           text NOT NULL,
+    basis           text NOT NULL,
+    basis_digest    text NOT NULL,
+    begun_at        double precision NOT NULL,
+    settled_at      double precision,
+    settled_by      text,
+    evidence_digest text,
+    PRIMARY KEY (tenant_id, key),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (key_sha256 ~ '^[0-9a-f]{64}$'),
+    CHECK (payload_digest ~ '^[0-9a-f]{64}$'),
+    CHECK (basis_digest ~ '^[0-9a-f]{64}$'),
+    CHECK (evidence_digest ~ '^[0-9a-f]{64}$'),
+    CHECK (owner ~ '^[0-9a-f]{32}$'),
+    CHECK (settled_by ~ '^[0-9a-f]{32}$'),
+    CHECK (state IN ('confirmed', 'rejected', 'unknown')),
+    CHECK (begun_at NOT IN ('NaN', 'Infinity', '-Infinity')),
+    CHECK (settled_at NOT IN ('NaN', 'Infinity', '-Infinity')),
+    CHECK (state <> 'unknown' OR num_nulls(settled_at, settled_by, evidence_digest) = 3),
+    CHECK (state = 'unknown' OR num_nulls(settled_at, settled_by, evidence_digest) = 0)
+);
+
 -- Heartbeats: the highest tick each agent's callers sent, in the callers'
 -- clock (the host's wall clock), never the server's. No foreign key: an agent
 -- is not an artifact, so a removal leaves its heartbeat; a forget of the
@@ -1605,6 +1641,157 @@ AS $ccs$
     SELECT c.principal FROM caller_principals c WHERE c.tenant_id = p_tenant_id AND c.identity = p_identity
 $ccs$;
 
+-- The record for one key, or no row for a key never begun.
+CREATE OR REPLACE FUNCTION ccs_spike.effect_read(
+    p_tenant_id text,
+    p_key text
+)
+RETURNS TABLE (key text, payload_digest text, state text, owner text, basis text,
+               begun_at double precision, settled_at double precision, settled_by text,
+               evidence_digest text)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT e.key, e.payload_digest, e.state, e.owner, e.basis, e.begun_at, e.settled_at, e.settled_by,
+           e.evidence_digest
+        FROM effect_records e WHERE e.tenant_id = p_tenant_id AND e.key = p_key
+$ccs$;
+
+-- What a begin decides its basis on: every row whose id or name is asked,
+-- with its version and owner generation, in id order. The binding decides
+-- from this document and the begin below reads it again under the rows'
+-- anchors, so any change in between makes the binding decide again.
+CREATE OR REPLACE FUNCTION ccs_spike.effect_basis_view(
+    p_tenant_id text,
+    p_artifact_ids text[],
+    p_names text[]
+)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+    SELECT coalesce(jsonb_agg(jsonb_build_object(
+        'artifact_id', a.artifact_id,
+        'name', a.name,
+        'version', a.version,
+        'owner_generation', a.owner_generation
+    ) ORDER BY a.artifact_id COLLATE "C"), '[]'::jsonb)
+    FROM artifacts a
+    WHERE a.tenant_id = p_tenant_id AND (a.artifact_id = ANY(p_artifact_ids) OR a.name = ANY(p_names))
+$ccs$;
+
+-- Admit a begin the binding decided to admit, or say why not. The anchors of
+-- the rows the decision read are locked first, in one shared order, so no
+-- commit to a basis input lands between the compare below and the insert.
+-- The key is then read in a fresh statement: a key recorded meanwhile answers
+-- recorded before any compare, since a recorded key answers by its record.
+-- The basis rows are read again and any difference from what was decided on
+-- answers moved, writing nothing. Otherwise the commit is pinned durable and
+-- the record inserted; of two racing begins on one key the second waits for
+-- the first's row and inserts nothing, answering recorded. An admission
+-- reports whether its own commit is written durably. A decision record of
+-- this begin, when one is kept, is appended here in this same transaction.
+-- A missing or malformed input, the store's reserved tenant included, is
+-- refused before anything is written, so no constraint error repeats a value.
+CREATE OR REPLACE FUNCTION ccs_spike.effect_begin_apply(
+    p_tenant_id text,
+    p_key text,
+    p_key_sha256 text,
+    p_payload_digest text,
+    p_owner text,
+    p_basis text,
+    p_basis_digest text,
+    p_begun_at double precision,
+    p_artifact_ids text[],
+    p_names text[],
+    p_seen jsonb,
+    OUT outcome text,
+    OUT durable boolean
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_tenant_id IS NULL OR p_tenant_id = '__ccs_store__'
+       OR p_key IS NULL OR p_key_sha256 IS NULL OR p_payload_digest IS NULL OR p_owner IS NULL
+       OR p_basis IS NULL OR p_basis_digest IS NULL OR p_begun_at IS NULL OR p_artifact_ids IS NULL
+       OR p_names IS NULL OR p_seen IS NULL
+       OR p_key_sha256 !~ '^[0-9a-f]{64}$' OR p_payload_digest !~ '^[0-9a-f]{64}$' OR p_basis_digest !~ '^[0-9a-f]{64}$'
+       OR p_owner !~ '^[0-9a-f]{32}$' OR p_begun_at IN ('NaN', 'Infinity', '-Infinity') THEN
+        RAISE EXCEPTION 'ccs: an effect begin input is missing or malformed'
+            USING ERRCODE = 'CC008';
+    END IF;
+    PERFORM 1 FROM (
+        SELECT n.artifact_id FROM anchor n
+        WHERE n.tenant_id = p_tenant_id
+          AND n.artifact_id IN (SELECT s->>'artifact_id' FROM jsonb_array_elements(p_seen) s)
+        ORDER BY n.artifact_id COLLATE "C"
+        FOR UPDATE
+    ) locked;
+    IF EXISTS (SELECT 1 FROM effect_records e WHERE e.tenant_id = p_tenant_id AND e.key = p_key) THEN
+        outcome := 'recorded'; RETURN;
+    END IF;
+    IF effect_basis_view(p_tenant_id, p_artifact_ids, p_names) IS DISTINCT FROM p_seen THEN
+        outcome := 'moved'; RETURN;
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    INSERT INTO effect_records (tenant_id, key, key_sha256, payload_digest, state, owner, basis, basis_digest,
+                                begun_at)
+        VALUES (p_tenant_id, p_key, p_key_sha256, p_payload_digest, 'unknown', p_owner, p_basis,
+                p_basis_digest, p_begun_at)
+        ON CONFLICT (tenant_id, key) DO NOTHING;
+    IF NOT FOUND THEN
+        outcome := 'recorded'; RETURN;
+    END IF;
+    outcome := 'admitted';
+    durable := current_setting('synchronous_commit') <> 'off' AND current_setting('fsync') = 'on';
+END;
+$ccs$;
+
+-- Settle a record the binding decided may be settled, fenced on it still
+-- being unknown, with the commit pinned durable. Returns whether this call
+-- settled it; false says another settle came first, and nothing changed. A
+-- missing or malformed input, the store's reserved tenant included, or a state
+-- a settle may not record, is refused before anything is written.
+CREATE OR REPLACE FUNCTION ccs_spike.effect_settle_apply(
+    p_tenant_id text,
+    p_key text,
+    p_state text,
+    p_settled_at double precision,
+    p_settled_by text,
+    p_evidence_digest text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_tenant_id IS NULL OR p_tenant_id = '__ccs_store__'
+       OR p_key IS NULL OR p_state IS NULL OR p_settled_at IS NULL OR p_settled_by IS NULL
+       OR p_evidence_digest IS NULL
+       OR p_state NOT IN ('confirmed', 'rejected') OR p_settled_by !~ '^[0-9a-f]{32}$'
+       OR p_evidence_digest !~ '^[0-9a-f]{64}$' OR p_settled_at IN ('NaN', 'Infinity', '-Infinity') THEN
+        RAISE EXCEPTION 'ccs: an effect settle input is missing or malformed'
+            USING ERRCODE = 'CC008';
+    END IF;
+    PERFORM set_config('synchronous_commit', 'on', true);
+    UPDATE effect_records e
+        SET state = p_state, settled_at = p_settled_at, settled_by = p_settled_by,
+            evidence_digest = p_evidence_digest
+        WHERE e.tenant_id = p_tenant_id AND e.key = p_key AND e.state = 'unknown';
+    RETURN FOUND;
+END;
+$ccs$;
+
 -- Keep the highest heartbeat tick an agent's callers sent: a lower tick, sent
 -- late or by a caller whose clock runs behind, leaves the higher one. The
 -- tick stored is the caller's, never the server's clock, since a sweep
@@ -2010,7 +2197,7 @@ LANGUAGE sql
 IMMUTABLE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
-AS $ccs$ SELECT 1 $ccs$;
+AS $ccs$ SELECT 2 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
@@ -2054,6 +2241,10 @@ REVOKE ALL ON FUNCTION ccs_spike.record_detection_tick(text, text, double precis
 REVOKE ALL ON FUNCTION ccs_spike.record_detection_uncoverable(text, text, text, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_foreign_write(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.clear_detection_edges(text, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.effect_read(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.effect_basis_view(text, text[], text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double precision, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -2106,6 +2297,10 @@ GRANT EXECUTE ON FUNCTION ccs_spike.record_detection_tick(text, text, double pre
 GRANT EXECUTE ON FUNCTION ccs_spike.record_detection_uncoverable(text, text, text, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_foreign_write(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.clear_detection_edges(text, text[]) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.effect_read(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.effect_basis_view(text, text[], text[]) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double precision, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable, ccs_spike.conflict_counters TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

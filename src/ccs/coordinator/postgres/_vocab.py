@@ -78,6 +78,10 @@ OUTCOME_BASIS_MOVED = "basis_moved"
 OUTCOME_MISSING = "missing"
 OUTCOME_NEGATIVE = "negative"
 OUTCOME_MOVED = "moved"
+# An effect begin's answers besides moved: its record was inserted, or the key
+# already had one.
+OUTCOME_ADMITTED = "admitted"
+OUTCOME_RECORDED = "recorded"
 
 _OUTCOME_FIELDS = {
     "win": OUTCOME_WIN,
@@ -101,7 +105,7 @@ DECIDE_FUNCTION = "decide_commit_cas"
 
 # What schema_version() returns. Raise it whenever a change to the rendered
 # script would break a binding written against the previous one.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
 # Postgres uses, so no server error can be mistaken for one of these.
@@ -112,6 +116,11 @@ DUPLICATE_CHECKPOINT_SQLSTATE = "CC004"
 OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
+EFFECT_INPUT_SQLSTATE = "CC008"
+# The upgrade script's own refusal: a caller that does not own the schema, a
+# store at a version the upgrade does not move, or a grant that reaches a role
+# other than the one named. No function the binding calls raises it.
+UPGRADE_REFUSED_SQLSTATE = "CC009"
 
 # The counter column each foreign-write outcome is kept in, named from the
 # shipped vocabulary. The record function's CASE and the binding's totals read
@@ -162,6 +171,10 @@ _RECORD_TICK_ARG_TYPES = "text, text, double precision, bigint"
 _RECORD_UNCOVERABLE_ARG_TYPES = "text, text, text, double precision"
 _RECORD_FOREIGN_WRITE_ARG_TYPES = "text, text, text, text"
 _CLEAR_EDGES_ARG_TYPES = "text, text[]"
+_EFFECT_READ_ARG_TYPES = "text, text"
+_EFFECT_BASIS_ARG_TYPES = "text, text[], text[]"
+_EFFECT_BEGIN_ARG_TYPES = "text, text, text, text, text, text, text, double precision, text[], text[], jsonb"
+_EFFECT_SETTLE_ARG_TYPES = "text, text, text, double precision, text, text"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -217,12 +230,15 @@ _FUNCTION_FIELDS = {
     "missing": OUTCOME_MISSING,
     "negative": OUTCOME_NEGATIVE,
     "moved": OUTCOME_MOVED,
+    "admitted": OUTCOME_ADMITTED,
+    "recorded": OUTCOME_RECORDED,
     "null_comparand": NULL_COMPARAND_SQLSTATE,
     "duplicate_member": DUPLICATE_MEMBER_SQLSTATE,
     "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,
     "outside_request": OUTSIDE_REQUEST_SQLSTATE,
     "registration_refused": REGISTRATION_REFUSED_SQLSTATE,
     "forget_refused": FORGET_REFUSED_SQLSTATE,
+    "effect_input_invalid": EFFECT_INPUT_SQLSTATE,
     "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
     "handoff": HANDOFF_TRIGGER,
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),

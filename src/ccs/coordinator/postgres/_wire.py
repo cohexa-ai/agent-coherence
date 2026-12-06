@@ -14,6 +14,7 @@ from uuid import UUID
 from ccs.coordinator.postgres._vocab import (
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
+    EFFECT_INPUT_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
@@ -21,7 +22,7 @@ from ccs.coordinator.postgres._vocab import (
     SENTINEL_TENANT_ID,
     _validate_schema,
 )
-from ccs.core.exceptions import CasIndeterminate, CasRetryable, ForgetRefused
+from ccs.core.exceptions import CasIndeterminate, CasRetryable, EffectInputInvalid, ForgetRefused
 
 _BIGINT_MIN = -(2**63)
 _BIGINT_MAX = 2**63 - 1
@@ -188,4 +189,9 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
         return ValueError(
             f"create_checkpoint: duplicate checkpoint_id {call.about!r} or duplicate member path in the manifest"
         )
+    if state == EFFECT_INPUT_SQLSTATE:
+        # The binding checks every input first, so only a call that skipped
+        # those checks reaches this. Which input it was is in the server's
+        # message, which is never read: the label is the key's digest.
+        return EffectInputInvalid("effect", f"the store refused an effect input for key {call.about}")
     return PostgresBindingError(f"the store refused the call (sqlstate {state})", state)

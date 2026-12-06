@@ -1,0 +1,37 @@
+{
+  "name": "default-plan-pattern-does-not-track-a-name-ending-in-plan-md",
+  "description": "cohexa-ai/agent-coherence#663: the default tracked pattern '**/plan.md' is a file named plan.md at any depth, so myplan.md, which only ends in plan.md, is untracked under the default policy. B's pre-edit takes no grant and A's pre-edit is admitted with a bare {ok: true}. Read as a run of any characters, the leading '**/' matched myplan.md, which was then tracked, and A's pre-edit reported a collision with B's EXCLUSIVE grant, as in fixture 22. Both backends.",
+  "setup": {
+    "files": {
+      "myplan.md": "# Not the plan\n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/hooks/pre-edit",
+        "body": {
+          "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "path": "myplan.md"
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/pre-edit",
+    "body": {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "path": "myplan.md"
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

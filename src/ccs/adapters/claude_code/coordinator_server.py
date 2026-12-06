@@ -1,29 +1,29 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Local HTTP coordinator for the Claude Code coherence plugin (Unit 4).
+"""Local HTTP coordinator for the Claude Code coherence plugin.
 
-stdlib HTTP server (KTD-4) that wraps :class:`CoordinatorService` driven
-by :class:`SqliteArtifactRegistry`. Exposes seven endpoints behind
-shared-secret Bearer auth + Host-header check (KTD-12):
+A stdlib HTTP server that wraps :class:`CoordinatorService` driven by
+:class:`SqliteArtifactRegistry`. Every route sits behind shared-secret Bearer
+auth and a Host-header check. The routes include:
 
-- ``POST /hooks/pre-read``      — stale-read check; KTD-9 first-observation
-- ``POST /hooks/pre-edit``      — acquire EXCLUSIVE; KTD-1 single-writer
+- ``POST /hooks/pre-read``      — stale-read check, with a first-observation arm
+- ``POST /hooks/pre-edit``      — acquire EXCLUSIVE; one writer at a time
 - ``POST /hooks/post-edit``     — commit on success, release on failure
-- ``POST /hooks/post-edit-cas`` — OCC commit (Unit 6); version-checked CAS,
+- ``POST /hooks/post-edit-cas`` — OCC commit; version-checked CAS,
   NO pre-edit acquire (the OCC writer stays S/I); fail-closed degrade
-- ``POST /hooks/session-stop``  — KTD-11 release on end-of-turn
-- ``POST /hooks/session-start`` — SB-10 post-compaction re-grounding payload
-- ``POST /policy/track``        — Unit 6 CLI hot-add to tracked.yaml
-- ``POST /policy/untrack``      — Unit 6 CLI hot-add to ignored.yaml
-- ``GET  /status``              — Unit 6 status CLI
-- ``POST /principal/claim``     — caller-principal mint (plan U4; Python-only)
+- ``POST /hooks/session-stop``  — release on end-of-turn
+- ``POST /hooks/session-start`` — post-compaction re-grounding payload
+- ``POST /policy/track``        — CLI hot-add to tracked.yaml
+- ``POST /policy/untrack``      — CLI hot-add to ignored.yaml
+- ``GET  /status``              — status CLI
+- ``POST /principal/claim``     — caller-principal mint (Python-only)
 - ``POST /handoff/transfer``    — hand claims to a named successor (#185;
   Python-only, like ``/handoff/accept``, ``/handoff/decline`` and
   ``/handoff/withdraw``)
 
 Every route that names an acting identity (``session_id``) has a caller-
-principal posture in :data:`_CALLER_PRINCIPAL_POSTURE` (plan U6): require-class
+principal posture in :data:`_CALLER_PRINCIPAL_POSTURE`: require-class
 routes refuse a request naming a CLAIMED identity without the principal minted
 for it, accept-class routes admit and count one, every class refuses a foreign
 principal, the mint is neither.
@@ -45,8 +45,8 @@ Every handler:
   want hooks to proceed gracefully on protocol violations, not block)
 - Logs request/response at DEBUG, errors at WARNING
 
-Lifecycle (spawn, port-file, idle-shutdown, sweep) lives in :mod:`lifecycle`
-(Unit 5) and consumes ``CoordinatorHTTPServer.from_root(...)``.
+Lifecycle (spawn, port-file, idle-shutdown, sweep) lives in :mod:`lifecycle`,
+which constructs ``CoordinatorHTTPServer(coordinator_root, ...)``.
 """
 
 from __future__ import annotations

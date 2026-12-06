@@ -89,8 +89,6 @@ unlocked.
 from __future__ import annotations
 
 import errno
-import hashlib
-import json
 import logging
 import os
 import sqlite3
@@ -214,7 +212,10 @@ from .registry_protocol import (
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_digest,
     effect_basis_lookup,
+    effect_basis_text,
+    effect_record_from_row,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
@@ -683,7 +684,7 @@ _EFFECT_SETTLE_SQL = (
     "UPDATE effect_records SET state = ?, settled_at = ?, settled_by = ?, "
     "evidence_digest = ? WHERE key = ? AND state = ?"
 )
-# Column order is ``_effect_record_from_row``'s contract. ``key_sha256`` is not
+# Column order is ``effect_record_from_row``'s contract. ``key_sha256`` is not
 # read back: the record derives it from the key.
 _EFFECT_READ_SQL = (
     "SELECT key, payload_digest, state, owner, basis, begun_at, settled_at, "
@@ -703,27 +704,6 @@ _FULLFSYNC_PRAGMAS = {0: "PRAGMA fullfsync=OFF", 1: "PRAGMA fullfsync=ON"}
 # On macOS a plain fsync() returns before the drive has flushed its write cache;
 # only F_FULLFSYNC waits for it, and SQLite issues that only when asked.
 _FULL_SYNC_BARRIER = sys.platform == "darwin"
-
-
-def _effect_basis_text(basis: tuple[EffectBasisMember, ...]) -> str:
-    """The basis as stored: each member's wire form in the caller's order, as
-    canonical JSON (sorted keys, compact separators, ASCII-only)."""
-    return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
-
-
-def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
-    key, payload_digest, state, owner, basis, begun_at, settled_at, settled_by, evidence_digest = row
-    return EffectRecord(
-        key=key,
-        payload_digest=payload_digest,
-        state=state,
-        owner=UUID(hex=owner),
-        basis=tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis)),
-        begun_at=begun_at,
-        settled_at=settled_at,
-        settled_by=None if settled_by is None else UUID(hex=settled_by),
-        evidence_digest=evidence_digest,
-    )
 
 
 # The liveness join: a record's columns, then its artifact's version and last
@@ -4183,8 +4163,8 @@ class SqliteArtifactRegistry:
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
             check_effect_timestamp(begun_at, "begun_at")
-            basis_text = _effect_basis_text(basis)
-            basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
+            basis_text = effect_basis_text(basis)
+            basis_digest = effect_basis_digest(basis_text)
             record = EffectRecord(
                 key=key,
                 payload_digest=payload_digest,
@@ -4295,7 +4275,7 @@ class SqliteArtifactRegistry:
     def _read_effect_record(self, key: str) -> EffectRecord | None:
         # The caller holds _lock (and, for the begin and settle, the transaction).
         row = self._conn.execute(_EFFECT_READ_SQL, (key,)).fetchone()
-        return _effect_record_from_row(row) if row is not None else None
+        return effect_record_from_row(row) if row is not None else None
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)
