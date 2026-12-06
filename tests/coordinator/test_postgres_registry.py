@@ -16,15 +16,21 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
 import inspect
 import os
+import pkgutil
 import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -33,10 +39,25 @@ from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres import provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
+from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
-from ccs.core.exceptions import CasIndeterminate, CasRetryable, RegistryLockTimeout, WatchdogAbandoned
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.core.exceptions import (
+    CasIndeterminate,
+    CasRetryable,
+    ForgetRefused,
+    RegistryLockTimeout,
+    RetentionNotDeclared,
+    WatchdogAbandoned,
+)
 from ccs.core.states import MESIState, TransientState
-from tests.test_registry_lock_coverage import _assert_member_holds_lock, _public_members
+from tests.test_registry_lock_coverage import (
+    POSTGRES_STORELESS_MEMBERS,
+    _assert_member_holds_lock,
+    _public_members,
+    _synth_value,
+    _TrackingRLock,
+)
 
 _SCHEMA = "ccs_reg_it"
 _TENANT = "tenant_one"
@@ -53,8 +74,30 @@ def _unbound() -> PostgresArtifactRegistry:
     return object.__new__(PostgresArtifactRegistry)
 
 
-def _base_members() -> set[str]:
-    return {name for name, contract in MEMBER_CLASSIFICATION.items() if contract.surface == "base"}
+def _function_of(member: object) -> Any:
+    """The plain function behind a member as the class holds it: a
+    property's getter, or the function a decorator such as
+    ``contextmanager`` wrapped."""
+    if isinstance(member, property):
+        member = member.fget
+    return inspect.unwrap(member)
+
+
+# The renderer's modules: the script's assembly, its vocabulary, and every
+# ``_ddl_`` family. Every other module of the package is the binding's.
+_RENDERER_MODULES = frozenset({"provisioning", "_vocab"})
+
+
+def _binding_modules() -> list[ModuleType]:
+    """Every module of the binding, checked to include each module the
+    registry class is built from, so a scan over them cannot miss a family."""
+    package = importlib.import_module("ccs.coordinator.postgres")
+    names = sorted(info.name for info in pkgutil.iter_modules(package.__path__))
+    binding = [name for name in names if name not in _RENDERER_MODULES and not name.startswith("_ddl_")]
+    modules = [importlib.import_module(f"{package.__name__}.{name}") for name in binding]
+    built_from = {cls.__module__ for cls in PostgresArtifactRegistry.__mro__ if cls is not object}
+    assert built_from <= {module.__name__ for module in modules}, "a module the registry is built from goes unscanned"
+    return modules
 
 
 # --- structure and inputs (default suite) ---------------------------------------
@@ -66,29 +109,40 @@ def test_module_imports_without_the_driver_and_names_the_extra(monkeypatch) -> N
         PostgresArtifactRegistry(_config())
 
 
-def test_class_defines_every_base_member_and_declares_itself_incomplete() -> None:
+def test_class_declares_itself_complete_and_satisfies_every_registry_protocol() -> None:
+    """Python 3.11 checks a runtime protocol by reading every member,
+    properties included, so the check runs on an instance that never ran
+    ``__init__``, as a caller's check on a half-built registry would."""
     reg = _unbound()
-    assert PostgresArtifactRegistry.complete is False
-    for name in _base_members():
-        assert hasattr(PostgresArtifactRegistry, name), name
+    assert PostgresArtifactRegistry.complete is True
     assert isinstance(reg, RegistryBase)
-    assert not isinstance(reg, SqliteExtended)
-    assert not isinstance(reg, ForeignWriteDetection)
+    assert isinstance(reg, SqliteExtended)
+    assert isinstance(reg, ForeignWriteDetection)
 
 
-def test_unhosted_members_raise_naming_themselves() -> None:
-    reg = _unbound()
-    unhosted = _base_members() - pg_registry.HOSTED_MEMBERS
-    assert unhosted, "every member is hosted: flip complete and retire this test"
-    for name in sorted(unhosted):
-        with pytest.raises(NotImplementedError, match=rf"\b{name}\b"):
-            getattr(reg, name)(uuid4(), uuid4())
+def test_only_the_binding_declares_its_principal_store_shared(tmp_path: Path) -> None:
+    """Coordinators on other hosts bind principals in this store, so a
+    service on it must not cache an identity it found unbound. The service
+    reads the declaration with a False default, so a binding that dropped it
+    would cache those answers with no other test noticing; the shipped
+    registries, each the only writer of its principals, keep the cache."""
+    assert PostgresArtifactRegistry.is_principal_store_shared is True
+    assert _unbound().is_principal_store_shared is True
+    with SqliteArtifactRegistry(tmp_path / "principals.db") as sqlite_registry:
+        for shipped in (sqlite_registry, ArtifactRegistry()):
+            assert not getattr(shipped, "is_principal_store_shared", False), type(shipped).__name__
 
 
-def test_hosted_members_are_real_base_members() -> None:
-    assert pg_registry.HOSTED_MEMBERS <= _base_members()
-    for name in pg_registry.HOSTED_MEMBERS:
-        assert "Not hosted yet" not in (inspect.getdoc(getattr(PostgresArtifactRegistry, name)) or ""), name
+def test_every_classified_member_resolves_on_the_class_and_none_is_a_stub() -> None:
+    """Each member of the registry contract is defined by one of the
+    binding's own modules, not inherited from elsewhere, and none of them
+    names ``NotImplementedError``, the error a stub standing in for a member
+    raises. The live twin calls every member on a provisioned store."""
+    binding = {module.__name__ for module in _binding_modules()}
+    for name in sorted(MEMBER_CLASSIFICATION):
+        member = _function_of(inspect.getattr_static(PostgresArtifactRegistry, name))
+        assert member.__module__ in binding, name
+        assert "NotImplementedError" not in member.__code__.co_names, name
 
 
 @pytest.mark.parametrize("schema", ["public", "PUBLIC", "pg_x", "a;b", "", "a" * 64])
@@ -238,6 +292,62 @@ def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
     assert isinstance(_unbound(), RegistryBase)
 
 
+def test_retain_versions_refused_at_bind(monkeypatch) -> None:
+    """The store keeps content hashes, not bodies, so a registry asked to
+    retain versions is refused before the driver is imported or a connection
+    is tried: here there is neither a driver nor a reachable server."""
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    with pytest.raises(RetentionNotDeclared) as raised:
+        PostgresArtifactRegistry(_config(), retain_versions=True)
+    assert raised.value.operation == "retain_versions"
+
+
+@pytest.mark.parametrize("member", ["get_content_at_version", "get_version_record"])
+def test_version_reads_refuse_before_the_lock_or_the_store(member: str) -> None:
+    """A store that keeps no bodies has no version to read: each version read
+    raises the typed retention error, never a not-hosted stub's, and takes
+    neither the registry lock nor the connection."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise something else
+    with pytest.raises(RetentionNotDeclared) as raised:
+        getattr(reg, member)(uuid4(), 1)
+    assert not isinstance(raised.value, NotImplementedError)
+    assert raised.value.operation == member
+    assert tracker.events == []
+
+
+def test_an_unknown_foreign_write_outcome_is_refused_before_the_lock_or_the_store() -> None:
+    """An outcome outside the shipped three-word vocabulary raises
+    ``ValueError``, as on the shipped registries, before the registry lock
+    is taken or a statement is sent, so it never reaches the store's
+    function."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise something else
+    with pytest.raises(ValueError, match="probably_foreign"):
+        reg.record_foreign_write(uuid4(), "probably_foreign", "a" * 64)
+    assert tracker.events == []
+
+
+def test_retention_meta_declares_no_retention() -> None:
+    assert _unbound().retention_meta() == (False, None)
+
+
+def test_fold_bucket_peers_answers_none_without_the_lock_or_the_store() -> None:
+    """The store keeps names exactly as given and builds no fold index, so no
+    artifact shares a fold bucket: the answer is empty, and is given without
+    taking the registry lock or sending a statement."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise
+    assert reg.fold_bucket_peers(uuid4()) == []
+    assert tracker.events == []
+
+
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     reg = _unbound()
     reg._config = _config()  # noqa: SLF001 - the probe drives the bind check, not a store
@@ -266,19 +376,20 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
-    """Every read the module sends names the binding's tenant, except the bind
-    check, which reads the sentinel's reserved tenant; every function call
-    passes the tenant as its first argument."""
-    statements = {name: value for name, value in vars(pg_registry).items() if name.startswith("_SQL_")}
-    calls = {name: value for name, value in vars(pg_registry).items() if name.startswith("_CALL_")}
+    """Every read a binding module sends names the binding's tenant, except
+    the bind check, which reads the sentinel's reserved tenant; every function
+    call passes the tenant as its first argument."""
+    constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
+    statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
+    calls = {f"{module}.{name}": value for module, name, value in constants if name.startswith("_CALL_")}
     assert statements and calls, "no SQL constants found"
-    for name, sql in statements.items():
+    for where, (name, sql) in statements.items():
         if name == "_SQL_BIND_CHECK":
             assert "tenant_id = %s" in sql
             continue
-        assert re.search(r"\btenant_id = %s", sql), name
-    for name, sql in calls.items():
-        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), name
+        assert re.search(r"\btenant_id = %s", sql), where
+    for where, sql in calls.items():
+        assert re.search(r"(?:FROM|SELECT) \{sch\}\.\w+\(%s[,)]", sql), where
 
 
 def test_session_keys_and_reap_handles_are_digests_of_the_token() -> None:
@@ -318,7 +429,8 @@ def test_no_direct_protected_column_mutation() -> None:
     functions: no string it holds writes a table or assigns a version, owner
     generation, commit token, state or claim. The live half is the privilege
     arm in the provisioning tests, where the calling role cannot write."""
-    assert _direct_writes(Path(inspect.getfile(pg_registry)).read_text()) == []
+    for module in _binding_modules():
+        assert _direct_writes(Path(inspect.getfile(module)).read_text()) == [], module.__name__
 
 
 @pytest.mark.parametrize(
@@ -338,7 +450,10 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
     assert _direct_writes(source)
 
 
-@pytest.mark.parametrize("member", sorted(set(pg_registry.HOSTED_MEMBERS) - {"coordinator_epoch", "retention_meta"}))
+@pytest.mark.parametrize(
+    "member",
+    sorted(set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
+)
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
     reg = _unbound()
     reg._conn = _FailingConnection()  # noqa: SLF001 - the probe drives the body, not the store
@@ -517,12 +632,27 @@ def test_reads_stay_inside_the_tenant(store) -> None:
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact, tenant=_OTHER_TENANT)
         _seed_state(cur, artifact, agent, {"state": "MODIFIED", "read_generation": 0}, tenant=_OTHER_TENANT)
+        cur.execute(f"INSERT INTO {_SCHEMA}.heartbeats VALUES (%s, %s, 7)", (_OTHER_TENANT, agent.hex))
     reg = store.registry()
     assert reg.get_artifact(artifact) is None
     assert reg.get_state_map(artifact) == {}
     assert reg.get_agent_state(artifact, agent) is None
+    assert reg.valid_holders(artifact) == []
+    assert reg.last_heartbeat_tick(agent) is None
     with pytest.raises(KeyError):
         reg.get_owner_generation(artifact)
+
+
+@pytest.mark.real_substrate
+def test_get_content_is_empty_for_a_registered_artifact_and_none_for_an_unknown_one(store) -> None:
+    """The store keeps content hashes, not bodies: a registered artifact's
+    body reads as empty bytes, as on SQLite, and an unknown id as None."""
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    assert reg.get_content(artifact) == b""
+    assert reg.get_content(uuid4()) is None
 
 
 @pytest.mark.real_substrate
@@ -593,6 +723,7 @@ def test_classifier_maps_real_driver_errors(store) -> None:
         "40001": CasRetryable, "40P01": CasRetryable, "57014": CasRetryable, "55P03": CasRetryable,
         provisioning.MISSING_ARTIFACT_SQLSTATE: KeyError, "P0002": KeyError,
         provisioning.NULL_COMPARAND_SQLSTATE: ValueError,
+        provisioning.REGISTRATION_REFUSED_SQLSTATE: ValueError,
         "22012": pg_registry.PostgresBindingError, "42883": pg_registry.PostgresBindingError,
         # A server-side failure on a live connection: answered, so known.
         "53100": pg_registry.PostgresBindingError,
@@ -2046,9 +2177,14 @@ def test_a_persist_records_its_token_at_the_version_it_wrote(store) -> None:
 def _tenant_rows(cur, tenant: str) -> tuple:
     """Every row one tenant holds in every table, in a stable order."""
     rows = []
-    for table in ("artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens"):
-        cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY 2, 3", (tenant,))
-        rows.append(tuple(cur.fetchall()))
+    tables = (
+        "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
+        "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters",
+        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters",
+    )
+    for table in tables:
+        cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
+        rows.append(tuple(sorted(cur.fetchall(), key=repr)))
     return tuple(rows)
 
 
@@ -2056,29 +2192,77 @@ def _tenant_rows(cur, tenant: str) -> tuple:
 def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     """Every member that writes, run in one tenant against ids another tenant
     also holds, leaves that tenant's rows exactly as they were."""
-    x, y, agent = *_sorted_ids(2), uuid4()
+    x, y, z, agent = *_sorted_ids(3), uuid4()
     with store.owner() as conn, conn.cursor() as cur:
         for tenant in (_TENANT, _OTHER_TENANT):
             _seed(cur, x, tenant=tenant)
             _seed(cur, y, tenant=tenant)
             _seed_state(cur, x, agent, {"state": "SHARED", "read_generation": 0}, tenant=tenant)
+        _seed(cur, z, tenant=_OTHER_TENANT)
+        _seed_state(cur, z, agent, {"state": "EXCLUSIVE", "read_generation": 0}, tenant=_OTHER_TENANT)
+        cur.execute(f"INSERT INTO {_SCHEMA}.heartbeats VALUES (%s, %s, 50)", (_OTHER_TENANT, agent.hex))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.pending_notices VALUES (%s, %s, %s, %s, 1.5)",
+            (_OTHER_TENANT, agent.hex, x.hex, agent.hex),
+        )
         cur.execute(
             f"INSERT INTO {_SCHEMA}.session_pins (tenant_id, session_key, artifact_id, version) "
             "VALUES (%s, %s, %s, 1), (%s, %s, %s, 1)",
             (_TENANT, _key("s1"), x.hex, _OTHER_TENANT, _key("s1"), x.hex),
         )
         cur.execute(f"INSERT INTO {_SCHEMA}.commit_tokens VALUES (%s, %s, 'k0', 1)", (_OTHER_TENANT, x.hex))
+        cur.execute(f"INSERT INTO {_SCHEMA}.removed_names VALUES (%s, %s, 5)", (_OTHER_TENANT, f"{y.hex}.md"))
+        cur.execute(f"INSERT INTO {_SCHEMA}.retired_artifact_ids VALUES (%s, %s)", (_OTHER_TENANT, agent.hex))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.caller_principals VALUES (%s, %s, 'p-other', 'n-other')", (_OTHER_TENANT, agent.hex)
+        )
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.foreign_write_counters VALUES (%s, %s, 1, 0, 0, %s, 'foreign')",
+            (_OTHER_TENANT, x.hex, _HASH_A),
+        )
+        cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_observations VALUES (%s, 'run', 1.5, 2.5, 2, 4)", (_OTHER_TENANT,))
+        cur.execute(f"INSERT INTO {_SCHEMA}.foreign_write_uncoverable VALUES (%s, 'run', 'other', 1.5)", (_OTHER_TENANT,))
+        cur.execute(
+            f"INSERT INTO {_SCHEMA}.conflict_counters VALUES (%s, %s, %s, 'version_mismatch', 4)",
+            (_OTHER_TENANT, x.hex, agent.hex),
+        )
         before = _tenant_rows(cur, _OTHER_TENANT)
     reg = store.registry()
+    # This handle's run id is the other tenant's: its runs and notes are still
+    # its tenant's own.
+    reg._detection_run_id = "run"  # noqa: SLF001
+    reg.record_detection_tick(3.5)
+    reg.record_detection_uncoverable("mine", 3.5)
+    assert reg.record_foreign_write(x, "foreign", _HASH_A) is True
+    reg.clear_detection_edges([x])
+    reg.close_detection_run()
     reg.set_agent_state(x, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
     reg.set_agent_transient(x, agent, TransientState.MWB, entered_tick=1)
     reg.set_artifact_and_content(x, _artifact(x, 2), "body", fence_agent_id=agent)
     reg.clear_agent_transient(x, agent)
     _commit(reg, x, agent, 2)
+    assert _commit(reg, x, agent, 2).reason == "version_mismatch"
     reg.commit_all(agent, {x: _entry(3), y: _entry(1)})
     _basis_commit(reg, {y: 2}, x, agent, 4)
     reg.capture_version_vector([x, y], "s1", owner=agent, created_at_tick=1)
     reg.release_session("s1")
+    reg.register_artifact(_named(z, f"{z.hex}.md"), "")
+    reg.resolve_or_register(f"{x.hex}.md", "h")
+    reg.remove_artifact(y)
+    reg.bind_caller_principal(agent, "p-mine", "n-mine")
+    reg.record_heartbeat(agent, 9)
+    reg.record_last_reclamation(agent, x, "reclaim_heartbeat", 9)
+    _notify(reg, agent, x, (agent, 2.5))
+    reg.pop_preemption_notice(agent, x)
+    _notify(reg, agent, x, (agent, 3.5))
+    reg.pop_pending_notices(agent, consume_limit=1)
+    _notify(reg, agent, x, (agent, 4.5))
+    reg.evict_stale_notices(max_age_sec=0.0, now_unix=10.0)
+    _notify(reg, agent, x, (agent, 20.5))
+    # The other tenant's agent holds a write grant on z, which refuses no
+    # forget here; the row here records a reclaim, so it stays, INVALID.
+    assert reg.forget_agent(agent) == 0
+    assert reg.get_agent_state(x, agent) is MESIState.INVALID
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5
@@ -2507,8 +2691,9 @@ def test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_co
 
 @pytest.mark.real_substrate
 def test_a_grant_row_in_the_tenant_makes_a_successor_known(store) -> None:
-    """Until caller principals are hosted, a successor the caller did not
-    resolve is known only by a grant row it holds in the same tenant."""
+    """A successor the caller did not resolve, with no principal bound, is
+    known by a grant row it holds in the same tenant, and not by one it holds
+    in another."""
     from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
     from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
 
@@ -2525,3 +2710,1570 @@ def test_a_grant_row_in_the_tenant_makes_a_successor_known(store) -> None:
     assert (refused.transferred, refused.reason) == (False, HANDOFF_SUCCESSOR_UNKNOWN_REASON)
     (handed,) = hand_to(known)
     assert handed.transferred
+
+
+# --- registration lifecycle -------------------------------------------------------
+
+
+def _named(artifact: UUID, name: str, version: int = 1):
+    from ccs.core.types import Artifact  # noqa: PLC0415
+
+    return Artifact(id=artifact, name=name, version=version, content_hash="h0")
+
+
+def _bump_generation(reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> None:
+    """Move the artifact's owner generation by one: a write grant, then a
+    release whose trigger moves the generation."""
+    reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="invalidate", tick=2)
+
+
+def _lifecycle_rows(cur, artifact: UUID) -> tuple[int, ...]:
+    """How many anchor, artifact, agent, commit-token and transfer-record rows
+    the artifact has, and whether its id is retired."""
+    counts = []
+    for table in ("anchor", "artifacts", "agent_states", "commit_tokens", "transfer_records", "retired_artifact_ids"):
+        cur.execute(
+            f"SELECT count(*) FROM {_SCHEMA}.{table} WHERE tenant_id = %s AND artifact_id = %s", (_TENANT, artifact.hex)
+        )
+        counts.append(cur.fetchone()[0])
+    return tuple(counts)
+
+
+def _tombstone(cur, name: str) -> int | None:
+    """The last owner generation a removed name reached, or None."""
+    cur.execute(
+        f"SELECT last_owner_generation FROM {_SCHEMA}.removed_names WHERE tenant_id = %s AND name = %s",
+        (_TENANT, name),
+    )
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def _wait_or_return(dsn: str, pid: int, thread: threading.Thread, deadline: float) -> str:
+    """What backend ``pid``'s call, running in ``thread``, does first, seen
+    from an autocommit monitor: ``waited`` on a lock, ``returned``, or
+    ``neither`` before ``deadline``."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(dsn, autocommit=True) as monitor:
+        while time.monotonic() < deadline:
+            if not thread.is_alive():
+                return "returned"
+            row = monitor.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s", (pid,)).fetchone()
+            if row and row[0] == "Lock":
+                return "waited"
+            time.sleep(0.005)
+    return "neither"
+
+
+def _require_wait(store: _Store, reg: PostgresArtifactRegistry, thread: threading.Thread, what: str) -> None:
+    """Three verdicts for a call started while another transaction holds a
+    lock the call must wait on: it waited (pass), it returned while the lock
+    was held (refuted), or it did neither before the deadline (inconclusive,
+    which fails too: a check that cannot see the case must not pass)."""
+    verdict = _wait_or_return(store.dsn, _backend_pid(reg), thread, time.monotonic() + 10)
+    if verdict == "neither":
+        pytest.fail(f"inconclusive: {what} neither waited on a lock nor returned")
+    assert verdict == "waited", f"refuted: {what} returned while the other transaction held its lock"
+
+
+@contextmanager
+def _open_transaction(store: _Store) -> Iterator:
+    """An owner connection inside a transaction, rolled back and closed on
+    exit unless the body committed it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    conn = psycopg.connect(store.dsn, autocommit=False)
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@pytest.mark.real_substrate
+def test_a_fresh_name_starts_at_owner_generation_zero_with_the_version_given(store) -> None:
+    """A name no registration has used in the tenant starts at owner
+    generation 0, registered at the version given or resolved at version 1.
+    Resolving or looking up a live name finds its row, and the fold arguments
+    change nothing: the store looks names up exactly as given."""
+    from ccs.core.types import Artifact  # noqa: PLC0415
+
+    reg = store.registry()
+    registered = uuid4()
+    reg.register_artifact(Artifact(id=registered, name="fresh.md", version=3, content_hash="h3", size_tokens=7), "x")
+    resolved = reg.resolve_or_register("other.md", "h1", initial_owner=uuid4())
+
+    got, generation = reg.get_artifact_and_generation(registered)
+    assert (got.name, got.version, got.content_hash, got.size_tokens, generation) == ("fresh.md", 3, "h3", 7, 0)
+    got, generation = reg.get_artifact_and_generation(resolved)
+    assert (got.name, got.version, got.content_hash, got.size_tokens, generation) == ("other.md", 1, "h1", None, 0)
+    assert reg.resolve_or_register("fresh.md", "h9", key="k", disk_spelling="Fresh.md", name_kind="key") == registered
+    assert reg.lookup_artifact_id_by_name("other.md", key="k", disk_spelling="Other.md", name_kind="key") == resolved
+    assert reg.lookup_artifact_id_by_name("Other.md") is None
+    assert (reg.has_artifact(registered), reg.has_artifact(str(resolved)), reg.has_artifact(uuid4())) == (
+        True, True, False,
+    )
+    assert sorted(reg.artifact_ids(), key=lambda value: value.hex) == sorted(
+        [registered, resolved], key=lambda value: value.hex
+    )
+
+
+@pytest.mark.real_substrate
+def test_reregister_after_delete_does_not_restart_generation(store) -> None:
+    """A name removed and registered again under a new id starts strictly
+    above the last owner generation it reached, so a pair captured before the
+    removal never equals the pair read after it; a third incarnation continues
+    from the second's last generation."""
+    reg = store.registry()
+    first, second, third = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(first, "brief.md"), "")
+    captured, generation = reg.get_artifact_and_generation(first)
+    assert (captured.version, generation) == (1, 0)
+    reg.remove_artifact(first)
+
+    reg.register_artifact(_named(second, "brief.md"), "")
+    current, generation = reg.get_artifact_and_generation(second)
+    assert (current.version, generation) == (1, 1)
+
+    _bump_generation(reg, second, uuid4())
+    reg.remove_artifact(second)
+    reg.register_artifact(_named(third, "brief.md"), "")
+    assert reg.get_owner_generation(third) == 3
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tombstone(cur, "brief.md") == 2
+
+
+@pytest.mark.real_substrate
+def test_a_removed_id_is_refused_writes_nothing_and_leaves_the_name_free(store) -> None:
+    reg = store.registry()
+    gone = uuid4()
+    reg.register_artifact(_named(gone, "old.md"), "")
+    reg.remove_artifact(gone)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    for name in ("new.md", "old.md"):
+        with pytest.raises(ValueError, match="cannot be registered"):
+            reg.register_artifact(_named(gone, name), "")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+    assert (reg.has_artifact(gone), reg.lookup_artifact_id_by_name("new.md")) == (False, None)
+    fresh = uuid4()
+    reg.register_artifact(_named(fresh, "new.md"), "")
+    assert reg.lookup_artifact_id_by_name("new.md") == fresh
+
+
+@pytest.mark.real_substrate
+def test_a_duplicate_live_id_or_name_is_refused_and_writes_nothing(store) -> None:
+    reg = store.registry()
+    live = uuid4()
+    reg.register_artifact(_named(live, "live.md"), "")
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    with pytest.raises(ValueError, match="cannot be registered"):
+        reg.register_artifact(_named(live, "other.md", version=5), "")
+    with pytest.raises(ValueError, match="cannot be registered"):
+        reg.register_artifact(_named(uuid4(), "live.md"), "")
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+@pytest.mark.real_substrate
+def test_removing_an_unknown_or_removed_id_changes_nothing(store) -> None:
+    reg = store.registry()
+    kept, gone = uuid4(), uuid4()
+    reg.register_artifact(_named(kept, "kept.md"), "")
+    reg.register_artifact(_named(gone, "gone.md"), "")
+    reg.remove_artifact(gone)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    assert reg.remove_artifact(uuid4()) is None
+    assert reg.remove_artifact(gone) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+@pytest.mark.real_substrate
+def test_after_removal_the_artifact_reads_as_gone_and_only_its_own_rows_go(store) -> None:
+    """Removal leaves none of the artifact's agent rows, commit tokens or
+    transfer record; its writers find it missing and a basis commit naming it
+    sees it vanished. Session pins and checkpoint members that name it
+    survive."""
+    from ccs.coordinator.registry_protocol import BasisMoved, CheckpointMember  # noqa: PLC0415
+
+    reg = store.registry()
+    gone, target, holder, reader = uuid4(), uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(gone, "gone.md"), "")
+    reg.register_artifact(_named(target, "target.md"), "")
+    reg.set_agent_state(gone, reader, MESIState.SHARED, trigger="fetch", tick=1)
+    won, _ = _commit(reg, gone, holder, 1)
+    assert won.version == 2
+    assert _hand_off(reg, {gone: holder})[0].transferred, "scenario precondition: a transfer record"
+    reg.capture_version_vector([gone, target], "s1", owner=holder, created_at_tick=1)
+    record, _ = _manifest()
+    member = CheckpointMember(member_path="gone.md", artifact_id=gone, native_token=None, fingerprint=None, captured_at=1.0)
+    reg.create_checkpoint(record, [member])
+    with store.owner() as conn, conn.cursor() as cur:
+        assert [count > 0 for count in _lifecycle_rows(cur, gone)] == [True] * 5 + [False]
+
+    reg.remove_artifact(gone)
+
+    assert (reg.has_artifact(gone), reg.get_artifact(gone), reg.lookup_artifact_id_by_name("gone.md")) == (
+        False, None, None,
+    )
+    assert reg.artifact_ids() == [target]
+    with pytest.raises(KeyError):
+        _commit(reg, gone, holder, 2)
+    assert _basis_commit(reg, {gone: 2}, target, uuid4(), 1) == BasisMoved(moved={gone: None})
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _lifecycle_rows(cur, gone) == (0, 0, 0, 0, 0, 1)
+        assert _tombstone(cur, "gone.md") == 0
+    assert reg.get_session_cut("s1") == {gone: 2, target: 1}
+    assert [kept.artifact_id for kept in reg.get_checkpoint_members(record.checkpoint_id)] == [gone]
+
+
+@pytest.mark.real_substrate
+def test_a_basis_commit_waits_out_a_remove_in_flight_and_finds_its_basis_vanished(store) -> None:
+    """A remove of a basis member is held open after it deleted the member's
+    anchor. A basis commit naming the member waits for it and, once the remove
+    commits, sees the member vanished and writes nothing."""
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    reg = store.registry(lock_timeout_ms=30000)
+    basis, target, agent = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(basis, "basis.md"), "")
+    reg.register_artifact(_named(target, "target.md"), "")
+    results: list[object] = []
+    with _open_transaction(store) as remover:
+        remover.execute(f"SELECT {_SCHEMA}.remove_artifact(%s, %s)", (_TENANT, basis.hex))
+        thread = _in_thread(results, lambda: _basis_commit(reg, {basis: 1}, target, agent, 1))
+        _require_wait(store, reg, thread, "the basis commit")
+        remover.commit()
+    thread.join(10)
+    assert results == [BasisMoved(moved={basis: None})]
+    assert reg.get_artifact(target).version == 1
+
+
+@pytest.mark.real_substrate
+def test_a_remove_waits_out_a_commit_holding_the_anchor(store) -> None:
+    """A commit that holds the artifact's anchor makes a remove wait: the
+    commit lands first, and the remove then takes its rows with the rest."""
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "held.md"), "")
+    results: list[object] = []
+    with _open_transaction(store) as writer:
+        won = writer.execute(
+            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+            (_TENANT, artifact.hex, agent.hex),
+        ).fetchone()
+        assert won == ("win", 2)
+        thread = _in_thread(results, lambda: reg.remove_artifact(artifact))
+        _require_wait(store, reg, thread, "the remove")
+        writer.commit()
+    thread.join(10)
+    assert results == [None]
+    assert not reg.has_artifact(artifact)
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _lifecycle_rows(cur, artifact) == (0, 0, 0, 0, 0, 1)
+        assert _tombstone(cur, "held.md") == 0
+
+
+@pytest.mark.real_substrate
+def test_a_register_waits_out_a_remove_of_its_name_and_continues_the_generation(store) -> None:
+    """A remove of the name is held open; a register of the name under a new
+    id waits for it and starts above the generation the removal recorded."""
+    reg = store.registry(lock_timeout_ms=30000)
+    gone, replacement = uuid4(), uuid4()
+    reg.register_artifact(_named(gone, "name.md"), "")
+    _bump_generation(reg, gone, uuid4())
+    _bump_generation(reg, gone, uuid4())
+    results: list[object] = []
+    with _open_transaction(store) as remover:
+        remover.execute(f"SELECT {_SCHEMA}.remove_artifact(%s, %s)", (_TENANT, gone.hex))
+        thread = _in_thread(results, lambda: reg.register_artifact(_named(replacement, "name.md"), ""))
+        _require_wait(store, reg, thread, "the register")
+        remover.commit()
+    thread.join(10)
+    assert results == [None]
+    assert reg.get_owner_generation(replacement) == 3
+
+
+@pytest.mark.real_substrate
+def test_two_resolves_of_one_fresh_name_return_one_id(store) -> None:
+    """The first resolve of a fresh name holds the name until it commits;
+    a second, on another registry, waits for it and returns the row it
+    created, never a second row or a duplicate-name error."""
+    first = uuid4()
+    reg, other = store.registry(lock_timeout_ms=30000), store.registry()
+    results: list[object] = []
+    with _open_transaction(store) as resolver:
+        minted = resolver.execute(
+            f"SELECT {_SCHEMA}.resolve_or_register(%s, %s, %s, %s)", (_TENANT, first.hex, "race.md", "h")
+        ).fetchone()
+        assert minted == (first.hex,)
+        thread = _in_thread(results, lambda: reg.resolve_or_register("race.md", "h-late"))
+        _require_wait(store, reg, thread, "the second resolve")
+        resolver.commit()
+    thread.join(10)
+    assert results == [first]
+    assert other.resolve_or_register("race.md", "h-later") == first
+    assert reg.artifact_ids() == [first]
+
+
+@pytest.mark.real_substrate
+def test_a_resolve_after_its_name_was_removed_mints_a_new_id_above_the_tombstone(store) -> None:
+    reg = store.registry()
+    first = reg.resolve_or_register("again.md", "h1")
+    _bump_generation(reg, first, uuid4())
+    reg.remove_artifact(first)
+    second = reg.resolve_or_register("again.md", "h2")
+    assert second != first
+    got, generation = reg.get_artifact_and_generation(second)
+    assert (got.version, got.content_hash, generation) == (1, "h2", 2)
+
+
+@pytest.mark.real_substrate
+def test_register_and_resolve_stamp_the_server_clock(store) -> None:
+    """Registering and resolving set the artifact's last update from the
+    server's clock, the time transfer-record eviction ages from."""
+    reg = store.registry()
+    with store.owner() as conn:
+        (start,) = conn.execute("SELECT now()").fetchone()
+    registered = uuid4()
+    reg.register_artifact(_named(registered, "stamped.md"), "")
+    resolved = reg.resolve_or_register("resolved.md", "h")
+    with store.owner() as conn:
+        (end,) = conn.execute("SELECT now()").fetchone()
+        rows = conn.execute(
+            f"SELECT artifact_id, updated_at FROM {_SCHEMA}.artifacts WHERE tenant_id = %s", (_TENANT,)
+        ).fetchall()
+    stamped = {artifact: stamp is not None and start <= stamp <= end for artifact, stamp in rows}
+    assert stamped == {registered.hex: True, resolved.hex: True}
+
+
+# Each registration function's NULL arms: the call, and its arguments after
+# the tenant given a fresh id. Sent straight to the function on the binding's
+# own connection, each must be refused before any write.
+_NULL_ARMS: dict[str, tuple[str, Callable[[str], tuple]]] = {
+    "register-id": ("register_artifact(%s, %s, %s, %s, %s, %s)", lambda fresh: (None, "n.md", 1, "h", None)),
+    "register-name": ("register_artifact(%s, %s, %s, %s, %s, %s)", lambda fresh: (fresh, None, 1, "h", None)),
+    "register-version": ("register_artifact(%s, %s, %s, %s, %s, %s)", lambda fresh: (fresh, "n.md", None, "h", None)),
+    "remove-id": ("remove_artifact(%s, %s)", lambda fresh: (None,)),
+    "resolve-id": ("resolve_or_register(%s, %s, %s, %s)", lambda fresh: (None, "n.md", "h")),
+    "resolve-name": ("resolve_or_register(%s, %s, %s, %s)", lambda fresh: (fresh, None, "h")),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_NULL_ARMS))
+def test_a_null_registration_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _NULL_ARMS[arm]
+    reg = store.registry()
+    reg.register_artifact(_named(uuid4(), "live.md"), "")
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    sent = pg_registry._Call(pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(uuid4().hex)))
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# Writers that take an artifact's anchor and then write its rows: the state
+# their agent starts in, the call as the role sends it, and the same writer
+# through a registry.
+_ANCHOR_WRITERS = {
+    "commit": (
+        MESIState.SHARED,
+        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+        lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
+    ),
+    "grant": (
+        MESIState.SHARED,
+        "SELECT outcome FROM {sch}.set_agent_state(%s, %s, %s, 'EXCLUSIVE', 'write', 2, "
+        "false, false, false, false, true)",
+        lambda reg, artifact, agent: reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=2),
+    ),
+    "release-from-exclusive": (
+        MESIState.EXCLUSIVE,
+        "SELECT outcome FROM {sch}.set_agent_state(%s, %s, %s, 'INVALID', 'invalidate', 2, "
+        "true, false, false, false, true)",
+        lambda reg, artifact, agent: reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="invalidate", tick=2),
+    ),
+    "release-from-modified": (
+        MESIState.MODIFIED,
+        "SELECT outcome FROM {sch}.set_agent_state(%s, %s, %s, 'INVALID', 'invalidate', 2, "
+        "true, false, false, false, true)",
+        lambda reg, artifact, agent: reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="invalidate", tick=2),
+    ),
+}
+
+
+def _registered_in(reg: PostgresArtifactRegistry, state: MESIState) -> tuple[UUID, UUID]:
+    """A newly registered artifact and an agent holding it in ``state``."""
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "contended.md"), "")
+    if state is MESIState.SHARED:
+        reg.set_agent_state(artifact, agent, state, trigger="fetch", tick=1)
+        return artifact, agent
+    reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    reg.set_agent_state(artifact, agent, state, trigger="write", tick=1)
+    return artifact, agent
+
+
+def _remove_meets_a_held_writer(store: _Store, reg: PostgresArtifactRegistry, writer_sql: str, held) -> list:
+    """A writer's transaction takes the anchor, a remove starts and waits, and
+    the writer then writes the artifact's rows and commits. Returns what the
+    remove answered."""
+    artifact, agent = held
+    results: list[object] = []
+    with _open_transaction(store) as writer:
+        writer.execute("SET LOCAL deadlock_timeout = '20s'")
+        writer.execute(
+            f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE tenant_id = %s AND artifact_id = %s",
+            (_TENANT, artifact.hex),
+        )
+        thread = _in_thread(results, lambda: reg.remove_artifact(artifact))
+        _require_wait(store, reg, thread, "the remove")
+        writer.execute(writer_sql.format(sch=_SCHEMA), (_TENANT, artifact.hex, agent.hex))
+        writer.commit()
+    thread.join(10)
+    return results
+
+
+def _race_remove_and_writer(remover: PostgresArtifactRegistry, peer: PostgresArtifactRegistry, kind: str) -> dict:
+    """One free-running round: a remove and a writer started together.
+    Returns what each answered, or raised."""
+    state, _, write = _ANCHOR_WRITERS[kind]
+    artifact, agent = _registered_in(peer, state)
+    results: dict[str, object] = {}
+    start = threading.Barrier(2)
+
+    def _go(role: str, call) -> None:
+        start.wait()
+        try:
+            results[role] = call()
+        except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+            results[role] = exc
+
+    threads = [
+        threading.Thread(target=_go, args=("remove", lambda: remover.remove_artifact(artifact))),
+        threading.Thread(target=_go, args=("writer", lambda: write(peer, artifact, agent))),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    return results
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("kind", sorted(_ANCHOR_WRITERS))
+def test_a_remove_racing_writers_never_deadlocks(store, kind: str) -> None:
+    """A remove takes the anchor before any row, so a writer holding the
+    anchor never waits on a row the remove holds: forced, with the writer
+    holding the anchor while the remove waits, and then over free-running
+    rounds of a remove and the writer started together."""
+    reg, peer = store.registry(lock_timeout_ms=30000), store.registry(lock_timeout_ms=30000)
+    state, writer_sql, _ = _ANCHOR_WRITERS[kind]
+    assert _remove_meets_a_held_writer(store, reg, writer_sql, _registered_in(peer, state)) == [None]
+    for round_no in range(8):
+        results = _race_remove_and_writer(reg, peer, kind)
+        assert results.get("remove", "unanswered") is None, (round_no, results)
+        assert not isinstance(results.get("writer", CasRetryable(None, "unanswered")), CasRetryable), (round_no, results)
+
+
+@pytest.mark.real_substrate
+def test_registration_stays_inside_the_tenant(store) -> None:
+    """One id and one name register in two tenants. Each tenant's reads find
+    only its own row, and a removal in one leaves the other's row, name and id
+    alone."""
+    artifact = uuid4()
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+    mine.register_artifact(_named(artifact, "shared.md"), "")
+    theirs.register_artifact(_named(artifact, "shared.md", version=4), "")
+    mine.remove_artifact(artifact)
+    assert (mine.has_artifact(artifact), theirs.has_artifact(artifact)) == (False, True)
+    assert (mine.artifact_ids(), theirs.artifact_ids()) == ([], [artifact])
+    assert (mine.lookup_artifact_id_by_name("shared.md"), theirs.resolve_or_register("shared.md", "h")) == (
+        None, artifact,
+    )
+    assert theirs.get_artifact(artifact).version == 4
+    with pytest.raises(ValueError, match="cannot be registered"):
+        mine.register_artifact(_named(artifact, "shared.md"), "")
+    replacement = uuid4()
+    mine.register_artifact(_named(replacement, "shared.md"), "")
+    assert (mine.get_owner_generation(replacement), theirs.get_owner_generation(artifact)) == (1, 0)
+
+
+# --- caller principals ------------------------------------------------------------
+
+
+def _principal_rows(cur, tenant: str = _TENANT) -> list[tuple]:
+    """Every principal row one tenant holds, read by the owner."""
+    cur.execute(
+        f"SELECT identity, principal, mint_nonce FROM {_SCHEMA}.caller_principals WHERE tenant_id = %s ORDER BY 1",
+        (tenant,),
+    )
+    return cur.fetchall()
+
+
+@pytest.mark.real_substrate
+def test_a_principal_bound_through_one_coordinator_is_honoured_by_one_that_looked_first(store) -> None:
+    """Two coordinators on one store and tenant, each on its own binding.
+    Coordinator B asks first whether an identity is bound and is told it is
+    not; A then claims it. B accepts A's principal for the identity and
+    refuses a request naming it with no principal as absent. A B that first
+    looks after the claim would read the binding either way, so B looks
+    first."""
+    import secrets  # noqa: PLC0415
+
+    from ccs.adapters.claude_code.coordinator_server import PresentedCaller, caller_principal_identity  # noqa: PLC0415
+    from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+    from ccs.core.exceptions import CALLER_PRINCIPAL_ABSENT_REASON, CallerPrincipalRefused  # noqa: PLC0415
+
+    a, b = CoordinatorService(store.registry()), CoordinatorService(store.registry())
+    sid = str(uuid4())
+    identity = caller_principal_identity(sid)
+    absent = PresentedCaller(session_id=sid, subagent_id=None, principal=None)
+    assert b.is_caller_principal_bound(identity) is False
+
+    principal = a.claim_caller_principal(identity=identity, mint_nonce=secrets.token_urlsafe(32))
+
+    b.validate_caller_principal(identity=identity, principal=principal)
+    with pytest.raises(CallerPrincipalRefused) as refused:
+        absent.attributed_agent_id(b)
+    assert refused.value.reason == CALLER_PRINCIPAL_ABSENT_REASON
+
+
+@pytest.mark.real_substrate
+def test_a_first_claim_waited_out_by_a_second_returns_the_first_pair(store) -> None:
+    """A first claim holds its insert open; a second claim of the same
+    identity, through a binding, waits for it to commit and returns the first
+    claim's pair, never its own and never nothing. Every binding then reads
+    the first principal."""
+    identity = uuid4()
+    loser, reader = store.registry(lock_timeout_ms=30000), store.registry()
+    results: list[object] = []
+    with _open_transaction(store) as winner:
+        winner.execute(
+            f"SELECT * FROM {_SCHEMA}.bind_caller_principal(%s, %s, %s, %s)",
+            (_TENANT, identity.hex, "p-first", "n-first"),
+        )
+        thread = _in_thread(results, lambda: loser.bind_caller_principal(identity, "p-late", "n-late"))
+        _require_wait(store, loser, thread, "the second claim")
+        winner.commit()
+    thread.join(10)
+    assert results == [("p-first", "n-first")]
+    assert reader.get_caller_principal(identity) == "p-first"
+
+
+def _race_first_claims(claimants: dict[str, PostgresArtifactRegistry], identity: UUID) -> dict[str, object]:
+    """One round: each binding claims ``identity`` with its own pair, all
+    started together. Returns what each answered, or raised."""
+    results: dict[str, object] = {}
+    start = threading.Barrier(len(claimants))
+
+    def _claim(role: str, reg: PostgresArtifactRegistry) -> None:
+        start.wait()
+        try:
+            results[role] = reg.bind_caller_principal(identity, f"p-{role}", f"n-{role}")
+        except Exception as exc:  # noqa: BLE001 - the test inspects what was raised
+            results[role] = exc
+
+    threads = [threading.Thread(target=_claim, args=item) for item in claimants.items()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+    return results
+
+
+@pytest.mark.real_substrate
+def test_concurrent_first_claims_through_two_bindings_bind_one_principal(store) -> None:
+    """Rounds of two first claims of one identity, each through its own
+    binding, started together: both return the same pair, and it is the one
+    the store holds."""
+    claimants = {"a": store.registry(lock_timeout_ms=30000), "b": store.registry(lock_timeout_ms=30000)}
+    for round_no in range(8):
+        identity = uuid4()
+        results = _race_first_claims(claimants, identity)
+        bound = claimants["a"].get_caller_principal(identity)
+        assert bound in ("p-a", "p-b"), (round_no, results)
+        winner = (bound, f"n-{bound[2:]}")
+        assert results == {"a": winner, "b": winner}, (round_no, results)
+
+
+# Each argument of a bind, sent as NULL: the call, and its arguments after
+# the tenant given a fresh identity.
+_PRINCIPAL_NULL_ARMS: dict[str, Callable[[UUID], tuple]] = {
+    "identity": lambda fresh: (None, "p-secret", "n-secret"),
+    "principal": lambda fresh: (fresh.hex, None, "n-secret"),
+    "mint-nonce": lambda fresh: (fresh.hex, "p-secret", None),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_PRINCIPAL_NULL_ARMS))
+def test_a_null_bind_argument_is_refused_and_binds_nothing(store, arm: str) -> None:
+    """A bind missing its identity, principal or mint nonce raises
+    ``ValueError`` and binds nothing, and the error carries neither secret.
+    The principal and the nonce go through the member; the identity, which
+    the member always sends, is sent straight to the function on the
+    binding's own connection."""
+    reg = store.registry()
+    fresh = uuid4()
+    arguments = _PRINCIPAL_NULL_ARMS[arm](fresh)
+    if arm == "identity":
+        sent = pg_registry._Call(
+            pg_registry._Kind.MUTATE, None, f"SELECT * FROM {_SCHEMA}.bind_caller_principal(%s, %s, %s, %s)",
+            (_TENANT, *arguments),
+        )
+        with pytest.raises(ValueError, match="missing comparand") as raised:
+            reg._run(sent)  # noqa: SLF001 - the argument a binding never sends, sent on its connection
+    else:
+        with pytest.raises(ValueError, match="missing comparand") as raised:
+            reg.bind_caller_principal(fresh, *arguments[1:])
+    for secret in ("p-secret", "n-secret"):
+        assert secret not in str(raised.value) and secret not in repr(raised.value)
+    assert reg.get_caller_principal(fresh) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _principal_rows(cur) == []
+
+
+@pytest.mark.real_substrate
+def test_principals_stay_inside_the_tenant(store) -> None:
+    """One identity bound in one tenant is unbound in another: that tenant
+    reads no principal for it, binds its own, and a transfer there does not
+    count it as known."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+    from ccs.core.exceptions import HANDOFF_SUCCESSOR_UNKNOWN_REASON  # noqa: PLC0415
+
+    identity = uuid4()
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+    assert mine.bind_caller_principal(identity, "p-mine", "n-mine") == ("p-mine", "n-mine")
+    assert theirs.get_caller_principal(identity) is None
+    artifact, holder = _held(store, tenant=_OTHER_TENANT)
+    request = TransferRequest(giver=uuid4(), successor=identity, holders={artifact: holder})
+    (refused,) = theirs.transfer_grants(request, tick=2, now_unix=1000.0)
+    assert (refused.transferred, refused.reason) == (False, HANDOFF_SUCCESSOR_UNKNOWN_REASON)
+
+    assert theirs.bind_caller_principal(identity, "p-theirs", "n-theirs") == ("p-theirs", "n-theirs")
+    assert (mine.get_caller_principal(identity), theirs.get_caller_principal(identity)) == ("p-mine", "p-theirs")
+
+
+# --- heartbeats, reclamation records and forgetting an agent ---------------------
+
+
+@pytest.mark.real_substrate
+def test_a_heartbeat_stores_the_callers_tick_not_the_server_clock(store) -> None:
+    """The tick kept is the one the caller sent, in the caller's clock: a tick
+    far behind the server's clock, then one far ahead of it, reads back
+    exactly, through the binding and in the table."""
+    reg = store.registry()
+    agent, far_ahead = uuid4(), 4_000_000_000_000
+
+    reg.record_heartbeat(agent, 1_000)
+    assert reg.last_heartbeat_tick(agent) == 1_000
+    reg.record_heartbeat(agent, far_ahead)
+
+    with store.owner() as conn:
+        rows = conn.execute(
+            f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
+        ).fetchall()
+    assert rows == [(agent.hex, far_ahead)]
+    assert reg.last_heartbeat_tick(agent) == far_ahead
+
+
+@pytest.mark.real_substrate
+def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(store) -> None:
+    """A grant to EXCLUSIVE on a file the agent already reads is held open in
+    another transaction. A forget of the agent waits for it and, once the
+    grant commits, refuses with ``ForgetRefused`` and leaves the row."""
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "granted.md"), "")
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    results: list[object] = []
+    with _open_transaction(store) as granter:
+        (outcome,) = granter.execute(
+            f"SELECT outcome FROM {_SCHEMA}.set_agent_state(%s, %s, %s, 'EXCLUSIVE', 'write', 2)",
+            (_TENANT, artifact.hex, agent.hex),
+        ).fetchone()
+        assert outcome == "win"
+        thread = _in_thread(results, lambda: reg.forget_agent(agent))
+        _require_wait(store, reg, thread, "the forget")
+        granter.commit()
+    thread.join(10)
+    assert len(results) == 1 and isinstance(results[0], ForgetRefused), results
+    assert "write grant" in str(results[0])
+    assert reg.get_agent_state(artifact, agent) is MESIState.EXCLUSIVE
+    assert reg.granted_at_tick(agent, artifact) == 2
+
+
+@pytest.mark.real_substrate
+def test_a_read_granted_on_a_new_file_while_forget_waits_survives_it(store) -> None:
+    """Declared residual. A forget reads the agent's files once and then takes
+    their anchors. A read granted to the agent on a file it had no row on,
+    landing after that read and before the anchors, is left exactly as it
+    was, SHARED, while the forget removes the row it did read; on the SQLite
+    registry the forget is one transaction and leaves no such row. A write
+    grant landing there would be refused instead: the re-check reads every
+    row of the agent."""
+    reg, peer = store.registry(lock_timeout_ms=30000), store.registry()
+    known, fresh, agent = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(known, "known.md"), "")
+    reg.register_artifact(_named(fresh, "fresh.md"), "")
+    reg.set_agent_state(known, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    results: list[object] = []
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE tenant_id = %s AND artifact_id = %s",
+            (_TENANT, known.hex),
+        )
+        thread = _in_thread(results, lambda: reg.forget_agent(agent))
+        _require_wait(store, reg, thread, "the forget")
+        peer.set_agent_state(fresh, agent, MESIState.SHARED, trigger="fetch", tick=2)
+        with store.owner() as conn, conn.cursor() as cur:
+            granted = _agent(cur, fresh, agent)
+    thread.join(10)
+    assert results == [1]
+    assert granted is not None and granted[0] == "SHARED"
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _agent(cur, known, agent) is None
+        assert _agent(cur, fresh, agent) == granted
+
+
+# Each liveness function's NULL arms: the call, and its arguments after the
+# tenant given the seeded artifact and agent. Sent straight to the function on
+# the binding's own connection, each must be refused before any write.
+_LIVENESS_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "heartbeat-agent": ("record_heartbeat(%s, %s, %s)", lambda artifact, agent: (None, 9)),
+    "heartbeat-tick": ("record_heartbeat(%s, %s, %s)", lambda artifact, agent: (agent, None)),
+    "reclamation-artifact": (
+        "record_last_reclamation(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (None, agent, "reclaim_heartbeat", 9),
+    ),
+    "reclamation-agent": (
+        "record_last_reclamation(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (artifact, None, "reclaim_heartbeat", 9),
+    ),
+    "forget-agent": ("forget_agent(%s, %s)", lambda artifact, agent: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_LIVENESS_NULL_ARMS))
+def test_a_null_liveness_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _LIVENESS_NULL_ARMS[arm]
+    reg = store.registry()
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "live.md"), "")
+    reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    reg.record_heartbeat(agent, 5)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, agent.hex))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- preemption notices ------------------------------------------------------------
+
+
+def _notify(reg: PostgresArtifactRegistry, victim: UUID, artifact: UUID, preempted: tuple[UUID, float]) -> None:
+    """Queue a notice for ``victim`` on the artifact: who preempted it, when."""
+    preempter, at = preempted
+    reg.record_preemption_notice(
+        victim_agent_id=victim, artifact_id=artifact, preempter_agent_id=preempter, preempted_at_unix_ts=at
+    )
+
+
+def _notices(cur, tenant: str = _TENANT) -> list[tuple]:
+    """Every notice the tenant has queued: agent, artifact, preempter, time."""
+    cur.execute(
+        f"SELECT agent, artifact_id, preempter, preempted_at FROM {_SCHEMA}.pending_notices "
+        "WHERE tenant_id = %s ORDER BY agent, artifact_id",
+        (tenant,),
+    )
+    return cur.fetchall()
+
+
+def _hold_notices(conn, agent: UUID) -> None:
+    """Lock the rows of every notice queued for ``agent`` in the owner's open
+    transaction, so a pop that has read them waits to delete them."""
+    conn.execute(
+        f"SELECT 1 FROM {_SCHEMA}.pending_notices WHERE tenant_id = %s AND agent = %s FOR UPDATE",
+        (_TENANT, agent.hex),
+    )
+
+
+def _pops_behind_held_notices(store: _Store, victim: UUID, pop: Callable[[PostgresArtifactRegistry], object]) -> list:
+    """Two bindings each run ``pop`` for ``victim`` while an owner transaction
+    holds the victim's notice rows, each required to wait, and then the rows
+    are freed. Returns what each pop answered, in the order they started."""
+    pops = [store.registry(lock_timeout_ms=30000), store.registry(lock_timeout_ms=30000)]
+    results: list[list] = [[], []]
+    threads = []
+    with _open_transaction(store) as holder:
+        _hold_notices(holder, victim)
+        for number, reg in enumerate(pops):
+            threads.append(_in_thread(results[number], lambda reg=reg: pop(reg)))
+            _require_wait(store, reg, threads[-1], f"pop {number}")
+        holder.commit()
+    for thread in threads:
+        thread.join(10)
+    return [answers[0] for answers in results]
+
+
+@pytest.mark.real_substrate
+def test_a_notice_for_an_unknown_artifact_raises_key_error_where_sqlite_raises_integrity_error(
+    store, tmp_path: Path
+) -> None:
+    """Declared divergence. A notice for an artifact the store does not hold
+    raises ``KeyError`` and queues nothing; the SQLite registry refuses the
+    same notice through its foreign key with ``sqlite3.IntegrityError``."""
+    import sqlite3  # noqa: PLC0415 - only this test compares the two backends
+
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+    unknown, victim, preempter = uuid4(), uuid4(), uuid4()
+    with pytest.raises(KeyError):
+        _notify(store.registry(), victim, unknown, (preempter, 1.5))
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _notices(cur) == []
+
+    with SqliteArtifactRegistry(tmp_path / "divergence.db") as sqlite_registry:
+        with pytest.raises(sqlite3.IntegrityError):
+            _notify(sqlite_registry, victim, unknown, (preempter, 1.5))
+
+
+@pytest.mark.real_substrate
+def test_capped_pops_through_two_bindings_consume_disjoint_notices(store) -> None:
+    """An agent has four queued notices. Two bindings each pop the agent's
+    notices capped at two while another transaction holds the notice rows:
+    the first reads all four and waits on the rows, the second waits behind
+    it. Once the rows are free, the two consume four distinct notices between
+    them, so neither delivers one the other consumed, and none is left."""
+    reg, victim, preempter = store.registry(), uuid4(), uuid4()
+    for number in range(4):
+        artifact = uuid4()
+        reg.register_artifact(_named(artifact, f"queued{number}.md"), "")
+        _notify(reg, victim, artifact, (preempter, 10.0 + number))
+
+    answers = _pops_behind_held_notices(store, victim, lambda pop: pop.pop_pending_notices(victim, consume_limit=2))
+
+    assert all(isinstance(answer, list) for answer in answers), answers
+    consumed = [notice for answer in answers for notice in answer[:2]]
+    assert len(consumed) == 4 and len(set(consumed)) == 4, answers
+    assert reg.pop_pending_notices(victim) == []
+
+
+@pytest.mark.real_substrate
+def test_two_bindings_popping_one_notice_deliver_it_once(store) -> None:
+    """One queued notice. Two bindings pop it while another transaction holds
+    its row, each waiting. Once the row is free, one returns the notice and
+    the other ``None``, and nothing is left queued."""
+    reg, artifact, victim, preempter = store.registry(), uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "single.md"), "")
+    _notify(reg, victim, artifact, (preempter, 10.5))
+
+    answers = _pops_behind_held_notices(store, victim, lambda pop: pop.pop_preemption_notice(victim, artifact))
+
+    assert sorted(answers, key=lambda answer: answer is not None) == [None, (preempter, 10.5)], answers
+    assert reg.peek_preemption_notice(victim, artifact) is None
+
+
+@pytest.mark.real_substrate
+def test_a_notice_recorded_while_its_artifact_is_removed_raises_key_error_and_none_survives(store) -> None:
+    """A remove of the artifact is held open after it deleted the artifact's
+    row, and with it a notice already queued there. A notice for another
+    agent, recorded meanwhile, waits on that row; once the remove commits it
+    raises ``KeyError``, and no notice on the artifact survives."""
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, queued, racing = uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "removed.md"), "")
+    _notify(reg, queued, artifact, (uuid4(), 5.5))
+    results: list[object] = []
+    with _open_transaction(store) as remover:
+        remover.execute(f"SELECT {_SCHEMA}.remove_artifact(%s, %s)", (_TENANT, artifact.hex))
+        thread = _in_thread(results, lambda: _notify(reg, racing, artifact, (uuid4(), 6.5)))
+        verdict = _wait_or_return(store.dsn, _backend_pid(reg), thread, time.monotonic() + 10)
+        remover.commit()
+    thread.join(10)
+
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _notices(cur) == []
+    # The three verdicts: waited passes; returned (refuted) and neither
+    # (inconclusive) fail.
+    assert verdict == "waited", f"the record {verdict} while the remove held the artifact's row"
+    assert len(results) == 1 and isinstance(results[0], KeyError), results
+
+
+# Each notice function's NULL arms: the call, and its arguments after the
+# tenant given the seeded artifact and agent. Sent straight to the function on
+# the binding's own connection, each must be refused before any write.
+_NOTICE_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "record-agent": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (None, artifact, agent, 9.5),
+    ),
+    "record-artifact": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, None, agent, 9.5),
+    ),
+    "record-preempter": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, artifact, None, 9.5),
+    ),
+    "record-time": (
+        "record_preemption_notice(%s, %s, %s, %s, %s)",
+        lambda artifact, agent: (agent, artifact, agent, None),
+    ),
+    "pop-agent": ("pop_preemption_notice(%s, %s, %s)", lambda artifact, agent: (None, artifact)),
+    "pop-artifact": ("pop_preemption_notice(%s, %s, %s)", lambda artifact, agent: (agent, None)),
+    "pop-pending-agent": ("pop_pending_notices(%s, %s, %s)", lambda artifact, agent: (None, 1)),
+    "evict-cutoff": ("evict_stale_notices(%s, %s)", lambda artifact, agent: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_NOTICE_NULL_ARMS))
+def test_a_null_notice_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _NOTICE_NULL_ARMS[arm]
+    reg = store.registry()
+    artifact, agent = uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "noticed.md"), "")
+    _notify(reg, agent, artifact, (agent, 5.5))
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, agent.hex))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- foreign-write detection --------------------------------------------------------
+
+_HASH_A, _HASH_B = "a" * 64, "b" * 64
+
+
+@pytest.mark.real_substrate
+def test_two_handles_on_one_tenant_keep_a_run_each_and_closing_one_writes_nothing(store) -> None:
+    """Each handle mints its own run id, so two coordinators ticking on one
+    tenant leave two runs, each listed through either handle, and a run keeps
+    the most artifacts any of its ticks covered. Closing a run writes
+    nothing; the handle's next tick opens a third run."""
+    first, second = store.registry(), store.registry()
+    first.record_detection_tick(100.0, covered_count=3)
+    first.record_detection_tick(105.0, covered_count=2)
+    second.record_detection_tick(200.0)
+
+    runs = first.detection_runs()
+    assert second.detection_runs() == runs
+    assert [(run.first_tick_unix, run.last_tick_unix, run.tick_count, run.covered_count) for run in runs] == [
+        (100.0, 105.0, 2, 3),
+        (200.0, 200.0, 1, 0),
+    ]
+    assert runs[0].run_id != runs[1].run_id
+
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    first.close_detection_run()
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+    first.record_detection_tick(300.0)
+    after = first.detection_runs()
+    assert after[:2] == runs and len(after) == 3
+    assert after[2].run_id not in {run.run_id for run in runs}
+    assert (after[2].first_tick_unix, after[2].tick_count) == (300.0, 1)
+
+
+@pytest.mark.real_substrate
+def test_a_handle_for_another_tenant_sees_none_of_this_tenants_detection_records(store) -> None:
+    """A handle for another tenant reads no run, note, count or edge of this
+    tenant's. The same artifact and content count again there, and clearing
+    its edge there leaves this tenant's edge and records as they were."""
+    mine, theirs, artifact = store.registry(), store.registry(_OTHER_TENANT), uuid4()
+    mine.record_detection_tick(100.0)
+    mine.record_detection_uncoverable("no_work_tree", 101.0)
+    assert mine.record_foreign_write(artifact, "foreign", _HASH_A) is True
+
+    assert theirs.detection_runs() == []
+    assert theirs.detection_uncoverable() == []
+    assert theirs.foreign_write_totals() == {}
+    assert theirs.artifacts_with_detection_edge() == set()
+
+    assert theirs.record_foreign_write(artifact, "foreign", _HASH_A) is True
+    theirs.clear_detection_edges([artifact])
+    assert mine.foreign_write_totals() == {artifact: {"foreign": 1}}
+    assert mine.artifacts_with_detection_edge() == {artifact}
+    assert [run.first_tick_unix for run in mine.detection_runs()] == [100.0]
+    assert [note.reason for note in mine.detection_uncoverable()] == ["no_work_tree"]
+
+
+@pytest.mark.real_substrate
+def test_clearing_edges_rearms_only_the_named_artifacts_and_never_changes_a_count(store) -> None:
+    """Clearing no artifact writes nothing. Clearing one drops its edge alone
+    and leaves every count, so the same content counts again there and is
+    still suppressed on the artifact left armed."""
+    reg, cleared, kept = store.registry(), uuid4(), uuid4()
+    reg.record_foreign_write(cleared, "foreign", _HASH_A)
+    reg.record_foreign_write(kept, "mediated", _HASH_B)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+
+    reg.clear_detection_edges([])
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+    reg.clear_detection_edges([cleared])
+    assert reg.artifacts_with_detection_edge() == {kept}
+    assert reg.foreign_write_totals() == {cleared: {"foreign": 1}, kept: {"mediated": 1}}
+    assert reg.record_foreign_write(cleared, "foreign", _HASH_A) is True
+    assert reg.record_foreign_write(kept, "mediated", _HASH_B) is False
+    assert reg.foreign_write_totals() == {cleared: {"foreign": 2}, kept: {"mediated": 1}}
+
+
+@pytest.mark.real_substrate
+def test_foreign_write_records_survive_the_removal_of_their_artifact(store) -> None:
+    """Removing an artifact leaves its count and its edge, so its unchanged
+    content is still suppressed, and leaves the detector's runs."""
+    reg, artifact = store.registry(), uuid4()
+    reg.register_artifact(_named(artifact, "detected.md"), "")
+    reg.record_foreign_write(artifact, "foreign", _HASH_A)
+    reg.record_detection_tick(100.0)
+
+    reg.remove_artifact(artifact)
+
+    assert not reg.has_artifact(artifact)
+    assert reg.foreign_write_totals() == {artifact: {"foreign": 1}}
+    assert reg.artifacts_with_detection_edge() == {artifact}
+    assert reg.record_foreign_write(artifact, "foreign", _HASH_A) is False
+    assert [run.tick_count for run in reg.detection_runs()] == [1]
+
+
+# Each detection function's NULL arms: the call, and its arguments after the
+# tenant given the artifact counted and the handle's run id. Sent straight to
+# the function on the binding's own connection, each must be refused as a
+# missing comparand before any write, not left to a column's NOT NULL, which
+# refuses with an untyped binding error.
+_RECORD_FOREIGN_WRITE = "record_foreign_write(%s, %s, %s, %s)"
+_RECORD_TICK = "record_detection_tick(%s, %s, %s, %s)"
+_RECORD_UNCOVERABLE = "record_detection_uncoverable(%s, %s, %s, %s)"
+_DETECTION_NULL_ARMS: dict[str, tuple[str, Callable[[str, str], tuple]]] = {
+    "foreign-write-artifact": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (None, "foreign", _HASH_B)),
+    "foreign-write-outcome": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (artifact, None, _HASH_B)),
+    "foreign-write-hash": (_RECORD_FOREIGN_WRITE, lambda artifact, run: (artifact, "foreign", None)),
+    "tick-run": (_RECORD_TICK, lambda artifact, run: (None, 9.5, 1)),
+    "tick-time": (_RECORD_TICK, lambda artifact, run: (run, None, 1)),
+    "tick-covered": (_RECORD_TICK, lambda artifact, run: (run, 9.5, None)),
+    "uncoverable-run": (_RECORD_UNCOVERABLE, lambda artifact, run: (None, "r", 9.5)),
+    "uncoverable-reason": (_RECORD_UNCOVERABLE, lambda artifact, run: (run, None, 9.5)),
+    "uncoverable-time": (_RECORD_UNCOVERABLE, lambda artifact, run: (run, "r", None)),
+    "clear-artifacts": ("clear_detection_edges(%s, %s)", lambda artifact, run: (None,)),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("arm", sorted(_DETECTION_NULL_ARMS))
+def test_a_null_detection_argument_is_refused_before_any_write(store, arm: str) -> None:
+    call, arguments = _DETECTION_NULL_ARMS[arm]
+    reg, artifact = store.registry(), uuid4()
+    reg.record_foreign_write(artifact, "foreign", _HASH_A)
+    reg.record_detection_tick(5.5)
+    reg.record_detection_uncoverable("r0", 5.5)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _TENANT)
+    run = reg._detection_run_id  # noqa: SLF001 - the arm writes on this handle's own run
+    sent = pg_registry._Call(
+        pg_registry._Kind.MUTATE, arm, f"SELECT {_SCHEMA}.{call}", (_TENANT, *arguments(artifact.hex, run))
+    )
+    with pytest.raises(ValueError, match="missing comparand"):
+        reg._run(sent)  # noqa: SLF001 - the arm a binding never sends, sent on its connection
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _TENANT) == before
+
+
+# --- conflict counters --------------------------------------------------------------
+
+
+def _recorded(reg: PostgresArtifactRegistry) -> list[tuple[UUID, UUID, str]]:
+    """Every conflict callback ``reg`` fires from now on, in order."""
+    fired: list[tuple[UUID, UUID, str]] = []
+    reg.conflict_callbacks.append(lambda *event: fired.append(event))
+    return fired
+
+
+def _raising(error: BaseException) -> Callable[[UUID, UUID, str], None]:
+    def callback(artifact_id: UUID, agent_id: UUID, reason: str) -> None:
+        raise error
+
+    return callback
+
+
+@pytest.mark.real_substrate
+def test_each_commit_cas_refusal_moves_only_its_own_cell_by_one(store) -> None:
+    """A version behind, another agent's write grant and a superseded claim
+    each count once under their own artifact, committer and reason, leave
+    every other cell as it was, and fire the callbacks once each."""
+    behind, held, fenced, committer, holder = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, behind, version=2)
+        _seed(cur, held)
+        _seed_state(cur, held, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        _seed(cur, fenced, owner_generation=1)
+        _seed_state(cur, fenced, committer, {"state": "INVALID", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+    expected: dict[tuple[UUID, UUID, str], int] = {}
+    for artifact, reason in ((behind, "version_mismatch"), (held, "other_holder"), (fenced, "stale_read_generation")):
+        assert _commit(reg, artifact, committer, 1).reason == reason
+        expected[(artifact, committer, reason)] = 1
+        assert reg.conflict_outcome_totals() == expected
+    assert fired == list(expected)
+
+
+@pytest.mark.real_substrate
+def test_a_refused_basis_commit_counts_and_a_moved_basis_counts_nothing(store) -> None:
+    """A basis commit whose basis held is decided by ``commit_cas``, so its
+    refusal counts and fires as ``commit_cas``'s does; one whose basis moved
+    answers before ``commit_cas`` is reached and counts nothing, though the
+    target is held by another agent."""
+    from ccs.coordinator.registry_protocol import BasisMoved  # noqa: PLC0415
+
+    target, member, holder, committer = uuid4(), uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, target)
+        _seed(cur, member, version=3)
+        _seed_state(cur, target, holder, {"state": "MODIFIED", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    assert _basis_commit(reg, {member: 2}, target, committer, 1) == BasisMoved(moved={member: 3})
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+    assert _basis_commit(reg, {member: 3}, target, committer, 1).reason == "other_holder"
+    assert reg.conflict_outcome_totals() == {(target, committer, "other_holder"): 1}
+    assert fired == [(target, committer, "other_holder")]
+
+
+@pytest.mark.real_substrate
+def test_commit_all_counts_each_refused_member_once_when_the_batch_refuses(store) -> None:
+    """A batch refused for two members counts each once under its own reason
+    and fires for each, and the member that would have won counts nothing."""
+    from ccs.core.types import MultiCommitConflict  # noqa: PLC0415
+
+    x, y, z = _sorted_ids(3)
+    agent, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x, version=2)
+        _seed(cur, y)
+        _seed(cur, z)
+        _seed_state(cur, z, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    result = reg.commit_all(agent, {x: _entry(1), y: _entry(1), z: _entry(1)})
+
+    assert isinstance(result, MultiCommitConflict)
+    expected = {(x, agent, "version_mismatch"): 1, (z, agent, "other_holder"): 1}
+    assert reg.conflict_outcome_totals() == expected
+    assert sorted(fired) == sorted(expected)
+
+
+@pytest.mark.real_substrate
+def test_a_refused_member_then_a_corrupt_one_answers_corruption_and_counts_nothing(store) -> None:
+    """A batch whose first member in binary order is refused for another
+    agent's write grant and whose second is corrupt answers corruption, and
+    no count moves: a refused member is counted only when the batch refuses."""
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    x, y = _sorted_ids(2)
+    agent, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, x)
+        _seed_state(cur, x, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+        _seed(cur, y)
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    assert reg.commit_all(agent, {x: _entry(1), y: _entry(9)}) == CasCorruption(1)
+
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+
+@pytest.mark.real_substrate
+def test_a_win_a_corruption_and_a_refused_grant_count_nothing_and_fire_nothing(store) -> None:
+    """Only a commit's refusal counts: a won commit, a corrupt one and a
+    grant the one-writer index refuses leave the counters empty."""
+    from ccs.core.exceptions import OtherHolder  # noqa: PLC0415
+    from ccs.core.types import CasCorruption  # noqa: PLC0415
+
+    artifact, agent, holder = uuid4(), uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+    reg = store.registry()
+    fired = _recorded(reg)
+
+    won, _ = _commit(reg, artifact, agent, 1)
+    assert won.version == 2
+    assert _commit(reg, artifact, agent, 9) == CasCorruption(2)
+    reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=1)
+    with pytest.raises(OtherHolder):
+        reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=2)
+
+    assert reg.conflict_outcome_totals() == {}
+    assert fired == []
+
+
+@pytest.mark.real_substrate
+def test_every_handle_on_the_tenant_reads_the_same_totals_and_they_survive_close_and_reopen(store) -> None:
+    """Counts are the store's, not a handle's: two handles each counting a
+    refusal both read the sum, and so do the same handle after a close and a
+    handle opened afterwards."""
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=2)
+    first, second = store.registry(), store.registry()
+    _commit(first, artifact, agent, 1)
+    _commit(second, artifact, agent, 1)
+
+    expected = {(artifact, agent, "version_mismatch"): 2}
+    assert first.conflict_outcome_totals() == expected
+    assert second.conflict_outcome_totals() == expected
+    first.close()
+    second.close()
+    assert first.conflict_outcome_totals() == expected
+    assert store.registry().conflict_outcome_totals() == expected
+
+
+@pytest.mark.real_substrate
+def test_a_refusal_under_one_tenant_is_invisible_to_another_tenants_handle(store) -> None:
+    """The same artifact and agent refused in two tenants count apart, and
+    neither tenant's handle reads the other's counts."""
+    artifact, agent = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact, version=2)
+        _seed(cur, artifact, tenant=_OTHER_TENANT, version=2)
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+
+    _commit(mine, artifact, agent, 1)
+    assert theirs.conflict_outcome_totals() == {}
+    _commit(theirs, artifact, agent, 1)
+    _commit(theirs, artifact, agent, 1)
+
+    assert mine.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 1}
+    assert theirs.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 2}
+
+
+@pytest.mark.real_substrate
+def test_conflict_counts_survive_the_removal_of_their_artifact(store) -> None:
+    reg, artifact, agent = store.registry(), uuid4(), uuid4()
+    reg.register_artifact(_named(artifact, "counted.md", version=2), "")
+    _commit(reg, artifact, agent, 1)
+
+    reg.remove_artifact(artifact)
+
+    assert not reg.has_artifact(artifact)
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "version_mismatch"): 1}
+
+
+def _held_for_counting(store: _Store) -> tuple[UUID, UUID]:
+    """An artifact another agent holds for writing, so any commit of it by a
+    fresh committer, alone, under a basis or in a batch, is refused, and that
+    committer."""
+    artifact, holder = uuid4(), uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        _seed(cur, artifact)
+        _seed_state(cur, artifact, holder, {"state": "EXCLUSIVE", "read_generation": 0})
+    return artifact, uuid4()
+
+
+_REFUSED_COMMITS: dict[str, Callable[[PostgresArtifactRegistry, UUID, UUID], object]] = {
+    "commit_cas": lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
+    "commit_cas_if_basis": lambda reg, artifact, agent: _basis_commit(reg, {}, artifact, agent, 1),
+    "commit_all": lambda reg, artifact, agent: reg.commit_all(agent, {artifact: _entry(1)}),
+}
+
+
+@pytest.mark.real_substrate
+def test_a_callback_raising_an_exception_is_logged_and_changes_no_refusal(store, caplog) -> None:
+    """A callback that raises an ``Exception`` is logged and passed over:
+    each refusing member still returns its refusal, every later callback
+    still fires, and every count lands."""
+    from ccs.core.types import ConflictDetail, MultiCommitConflict  # noqa: PLC0415
+
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    reg.conflict_callbacks.append(_raising(RuntimeError("observer crashed")))
+    fired = _recorded(reg)
+
+    results = [refuse(reg, artifact, agent) for refuse in _REFUSED_COMMITS.values()]
+
+    assert [type(result) for result in results] == [ConflictDetail, ConflictDetail, MultiCommitConflict]
+    assert fired == [(artifact, agent, "other_holder")] * 3
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 3}
+    raised = [record for record in caplog.records if record.exc_info and "observer crashed" in str(record.exc_info[1])]
+    assert len(raised) == 3
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("member", sorted(_REFUSED_COMMITS))
+def test_a_base_exception_from_a_callback_propagates_with_the_count_already_durable(store, member: str) -> None:
+    """The refusal and its count commit before any callback fires, so a
+    callback's ``BaseException`` propagates with the count already in the
+    store, and the handle keeps working."""
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    reg.conflict_callbacks.append(_raising(SystemExit("observer")))
+
+    with pytest.raises(SystemExit):
+        _REFUSED_COMMITS[member](reg, artifact, agent)
+
+    reg.conflict_callbacks.clear()
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+    assert store.registry().conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+
+
+@dataclass
+class _AnswerLost:
+    """Stands in for a binding's connection for one statement: the statement
+    runs, and commits, on the real connection, whose answer is then lost with
+    the link, as when the network drops after the server committed."""
+
+    real: object
+    error: type[Exception]
+    closed: bool = False
+    description = True
+
+    def cursor(self) -> _AnswerLost:
+        return self
+
+    def __enter__(self) -> _AnswerLost:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, sql: str, params: tuple) -> None:
+        with self.real.cursor() as cur:
+            cur.execute(sql, params)
+        self.real.close()
+        self.closed = True
+
+    def fetchall(self) -> list:
+        raise self.error("the server closed the connection before its answer arrived")
+
+
+@pytest.mark.real_substrate
+def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) -> None:
+    """Declared divergence: the refusal and its count landed in the store,
+    but the answer never arrived, so the call raises ``CasIndeterminate`` and
+    no callback fires for a refusal this process never saw."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    artifact, agent = _held_for_counting(store)
+    reg = store.registry()
+    fired = _recorded(reg)
+    reg._conn = _AnswerLost(reg._conn, psycopg.OperationalError)  # noqa: SLF001 - the fault lands after the call
+
+    with pytest.raises(CasIndeterminate):
+        _commit(reg, artifact, agent, 1)
+
+    assert fired == []
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+
+
+# --- extended reads, the status snapshot and close ------------------------------------
+
+
+def _status_rows(reg: PostgresArtifactRegistry, name: str) -> dict[str, UUID]:
+    """Through ``reg``: an artifact a writer holds for writing, granted at
+    tick 5; a second one carrying a transfer record and a reader's row with a
+    reclaim slot; heartbeats for the writer and for an agent with no row."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    held, handed = uuid4(), uuid4()
+    writer, reader, handing, idle = uuid4(), uuid4(), uuid4(), uuid4()
+    reg.register_artifact(_named(held, f"{name}/held.md"), "")
+    reg.register_artifact(_named(handed, f"{name}/handed.md"), "")
+    reg.set_agent_state(held, writer, MESIState.EXCLUSIVE, trigger="write", tick=5)
+    reg.set_agent_state(handed, reader, MESIState.SHARED, trigger="fetch", tick=6)
+    reg.record_last_reclamation(reader, handed, "reclaim_heartbeat", 7)
+    reg.set_agent_state(handed, handing, MESIState.SHARED, trigger="fetch", tick=1)
+    handoff = TransferRequest(giver=uuid4(), successor=uuid4(), holders={handed: handing}, successor_known=True)
+    reg.transfer_grants(handoff, tick=2, now_unix=1000.0)
+    reg.record_heartbeat(writer, 11)
+    reg.record_heartbeat(idle, 13)
+    return {"held": held, "handed": handed, "writer": writer, "reader": reader, "handing": handing, "idle": idle}
+
+
+@pytest.mark.real_substrate
+def test_a_status_snapshot_is_one_statement_whatever_its_flags_and_scope(store, monkeypatch) -> None:
+    """Every flag combination, unscoped, scoped to named agents and scoped to
+    none, sends exactly one statement, where the shipped registries read
+    their parts under one lock hold."""
+    reg = store.registry()
+    rows = _status_rows(reg, "counted")
+    sent: list[object] = []
+    send = reg._run  # noqa: SLF001 - the probe counts the statements the member sends
+    monkeypatch.setattr(reg, "_run", lambda call: sent.append(call) or send(call))
+
+    for transfers, reclamations, grant_detail in product((False, True), repeat=3):
+        for scope in (None, [rows["writer"]], ()):
+            sent.clear()
+            answer = reg.status_snapshot(
+                agent_ids=scope,
+                include_transfers=transfers,
+                include_reclamations=reclamations,
+                include_grant_detail=grant_detail,
+            )
+            assert len(sent) == 1, (transfers, reclamations, grant_detail, scope)
+            assert rows["held"] in answer[0]
+
+
+@pytest.mark.real_substrate
+def test_a_status_snapshot_reads_only_its_own_tenant(store) -> None:
+    """Unscoped with every flag set, a handle for another tenant, holding an
+    artifact under the id of one of this tenant's, reads its own rows and
+    none of this tenant's artifacts, agents, transfer records, reclaim slots,
+    grant ticks or heartbeat ticks. Every part of the statement names the
+    tenant itself: the heartbeat part lists agents that have no state row, so
+    it cannot take its tenant from a join on the agent rows."""
+    every_part = {"include_transfers": True, "include_reclamations": True, "include_grant_detail": True}
+    mine = _status_rows(store.registry(), "mine")
+    _, _, own_transfers, own_reclaims, (own_granted, own_heartbeats) = store.registry().status_snapshot(**every_part)
+    assert own_transfers and own_reclaims and own_granted and set(own_heartbeats) == {mine["writer"], mine["idle"]}
+    theirs, shared, their_agent = store.registry(_OTHER_TENANT), mine.pop("held"), uuid4()
+    theirs.register_artifact(_named(shared, "theirs/held.md"), "")
+    theirs.record_heartbeat(their_agent, 3)
+
+    answer = theirs.status_snapshot(**every_part)
+
+    artifacts, states, transfers, reclaims, (granted, heartbeats) = answer
+    assert set(artifacts) == {shared} and artifacts[shared]["name"] == "theirs/held.md"
+    assert states == {shared: {}}
+    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: 3})
+    text = repr(answer)
+    for leaked in mine.values():
+        assert str(leaked) not in text and leaked.hex not in text
+
+
+@pytest.mark.real_substrate
+def test_a_call_after_close_reconnects_and_answers(store) -> None:
+    """Declared divergence: the SQLite registry's close is terminal, while
+    this registry's drops its connection, and the next call opens a new one
+    and answers."""
+    reg, artifact = store.registry(), uuid4()
+    reg.register_artifact(_named(artifact, "closed.md"), "")
+    dropped, before = reg._conn, _backend_pid(reg)  # noqa: SLF001 - the connection close drops
+
+    reg.close()
+
+    assert dropped.closed
+    assert reg.get_artifact(artifact).name == "closed.md"
+    assert _backend_pid(reg) != before
+
+
+@pytest.mark.real_substrate
+def test_two_coordinators_resolving_one_path_get_one_id(store, monkeypatch) -> None:
+    """Two coordinator services, each over its own binding on one tenant,
+    resolve one never-seen path through the service's resolve path and get
+    one id, and each then reads the path as registered. The second service
+    starts first, and a scan of the names in its own process would be held
+    until the first has resolved, so a scan would register the path a second
+    time; the store's resolve takes no such scan."""
+    from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+
+    first_reg, second_reg = store.registry(), store.registry()
+    first, second = CoordinatorService(first_reg), CoordinatorService(second_reg)
+    scanned, resolved = threading.Event(), threading.Event()
+    listed = second_reg.artifact_ids
+
+    def held_scan() -> list[UUID]:
+        ids = listed()
+        scanned.set()
+        resolved.wait(10)
+        return ids
+
+    monkeypatch.setattr(second_reg, "artifact_ids", held_scan)
+    results: list[object] = []
+    thread = _in_thread(results, lambda: second._resolve_workspace_member_artifact("notes/plan.md", "fp-1"))  # noqa: SLF001
+    deadline = time.monotonic() + 10
+    while not scanned.wait(0.01) and thread.is_alive() and time.monotonic() < deadline:
+        pass
+    one = first._resolve_workspace_member_artifact("notes/plan.md", "fp-1")  # noqa: SLF001
+    resolved.set()
+    thread.join(10)
+
+    assert not scanned.is_set()
+    assert isinstance(one, UUID) and results == [one]
+    assert first.workspace_member_registered("notes/plan.md", "fp-1")
+    assert second.workspace_member_registered("notes/plan.md", "fp-1")
+
+
+# --- completeness -------------------------------------------------------------------
+
+
+def _live_argument(param: inspect.Parameter) -> object:
+    """The lock probe's synthesized argument, except a transfer request,
+    which the probe leaves a string because the lock is taken before the
+    request is read: a real one, naming a path the store does not hold."""
+    if param.name == "request":
+        from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+        return TransferRequest(giver=uuid4(), successor=uuid4(), holders={uuid4(): uuid4()}, successor_known=True)
+    return _synth_value(param)
+
+
+def _error_from(reg: PostgresArtifactRegistry, name: str) -> Exception | None:
+    """What ``name`` raised when called with the lock probe's synthesized
+    arguments, or ``None`` when it answered. A property is read, and
+    ``abort_guard`` is entered, as the lock probe drives them."""
+    try:
+        if _public_members(PostgresArtifactRegistry)[name] == "property":
+            getattr(reg, name)
+        elif name == "abort_guard":
+            with reg.abort_guard():
+                pass
+        else:
+            method = getattr(reg, name)
+            parameters = inspect.signature(method).parameters.values()
+            named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            method(**{p.name: _live_argument(p) for p in parameters if p.default is p.empty and p.kind in named})
+    except Exception as exc:  # noqa: BLE001 - the test reads what each member raised
+        return exc
+    return None
+
+
+@pytest.mark.real_substrate
+def test_every_member_implemented(store) -> None:
+    """Every member of the registry contract, called on a provisioned store
+    with synthesized arguments, runs a body of its own: the two version
+    reads raise the typed retention error, no member raises
+    ``NotImplementedError``, and every other member either answers or
+    raises ``KeyError`` for a record the store does not hold, so every
+    statement the store received was one its schema can run."""
+    reg = store.registry()
+
+    raised = {name: _error_from(reg, name) for name in sorted(MEMBER_CLASSIFICATION)}
+
+    retention = {name for name, error in raised.items() if isinstance(error, RetentionNotDeclared)}
+    assert retention == {"get_content_at_version", "get_version_record"}
+    assert [name for name, error in raised.items() if isinstance(error, NotImplementedError)] == []
+    refused = {name: type(error).__name__ for name, error in raised.items() if error is not None}
+    others = {name: kind for name, kind in refused.items() if name not in retention}
+    assert set(others.values()) <= {"KeyError"}, others

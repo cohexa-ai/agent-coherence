@@ -775,6 +775,9 @@ COMMIT_UNCONFIRMED_REASON = "commit_unconfirmed"
 #: call in a way that proves the call changed nothing, so re-reading and
 #: retrying it is safe.
 CAS_RETRYABLE_REASON = "cas_retryable"
+#: The class reason of :class:`RetentionNotDeclared`: a registry that declares
+#: no version retention was asked to keep or read a version's body.
+RETENTION_NOT_DECLARED_REASON = "retention_not_declared"
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -1667,6 +1670,31 @@ class CasIndeterminate(CommitUnconfirmed):
 
     def __reduce__(self) -> tuple[type[CasIndeterminate], tuple[object, str]]:
         return (type(self), (self.artifact_id, self.cause))
+
+
+class RetentionNotDeclared(CoherenceError):
+    """A registry that keeps content hashes, not bodies, was asked to keep or
+    read a version's body: constructed with ``retain_versions=True``, or asked
+    for a historical body by version. Its ``retention_meta()`` declares no
+    retention, so it refuses rather than answer as if a retained body had
+    been collected.
+
+    ``operation`` names what was refused: the constructor keyword or the
+    member. Rebuilds from that one field, so it pickles whole. Branch on the
+    type or on ``reason``, never on the message.
+    """
+
+    reason = RETENTION_NOT_DECLARED_REASON
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(
+            f"{RETENTION_NOT_DECLARED_REASON} operation={operation} "
+            "(this registry declares no version retention, so it keeps no bodies)"
+        )
+        self.operation = operation
+
+    def __reduce__(self) -> tuple[type[RetentionNotDeclared], tuple[str]]:
+        return (type(self), (self.operation,))
 
 
 class CoordinatorUnreachable(CoherenceError):

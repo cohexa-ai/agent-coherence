@@ -306,15 +306,31 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "base",
         "Seeds a new artifact + initial content (register_artifact). A durable "
-        "insert, individually atomic, but not part of a single-writer RMW — an "
-        "artifact has no competing writer at first observation.",
+        "insert, individually atomic, but not part of a single-writer RMW — on "
+        "the shipped registries an artifact has no competing writer at first "
+        "observation, since one process's registry lock orders every "
+        "registration. On a store several coordinators share, two of them can "
+        "first observe one name at once, so the shared Postgres registry "
+        "serializes each name instead: registering, resolving and removing take "
+        "a per-name lock in the store, so one name gets one live id and a "
+        "registration waits out a removal of that name in flight.",
     ),
     MemberContract(
         "remove_artifact",
         MemberClass.INDEPENDENT,
         "base",
         "Deletes an artifact (delete). Individually durable; not part of the "
-        "version-CAS/grant boundary (delete does not arbitrate a writer).",
+        "version-CAS/grant boundary (delete does not arbitrate a writer): on the "
+        "shipped registries one process's registry lock orders it against "
+        "every writer. A store several coordinators share has no such lock, so "
+        "the shared Postgres registry removes anchor-first: it deletes the "
+        "artifact's anchor row before anything else, which serializes the "
+        "removal with every writer of that artifact as a commit's own anchor "
+        "does — a writer already holding the anchor finishes first, and every "
+        "later one finds the artifact missing. It still arbitrates no writer: "
+        "the removal deletes the artifact whoever holds it. The holder signals "
+        "service.delete sends are read in an earlier call, so on a shared store "
+        "they can miss a grant made through another coordinator in between.",
     ),
     MemberContract(
         "record_heartbeat",
@@ -744,7 +760,11 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
-        "networked backend's equivalent is disconnect, outside the boundary.",
+        "networked backend's equivalent is disconnect, outside the boundary. "
+        "The SQLite registry's close is terminal. The Postgres registry's "
+        "drops its connection and its next call reconnects, so a call made "
+        "after close, such as one from a handler that outlived a shutdown "
+        "drain, still reaches the store.",
     ),
     MemberContract(
         "peek_preemption_notice",
@@ -1260,10 +1280,23 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "service_with_durable_fallback",
         "The first-claim-wins binding a request's caller principal is checked "
         "against (sqlite schema v8, its own table). The SERVICE-level map is a "
-        "positive-only cache in front of the durable table. If not re-homed, a "
+        "cache in front of the durable table. On a store other coordinators "
+        "bind into, which the registry declares (is_principal_store_shared), "
+        "it is a positive-only cache: a bound answer is kept, since a binding "
+        "is never rebound, and an unbound one is read from the store each "
+        "time, so a principal bound through one coordinator is honored by "
+        "every coordinator whatever it looked up first. On a single-writer "
+        "store it also keeps an unbound answer until the service binds that "
+        "identity itself, since no other writer binds there. If not re-homed, a "
         "failover forgets which identities are bound, so the next claimant of a "
         "bound identity would be issued a fresh principal and first-claim-wins "
-        "would silently become last-failover-wins.",
+        "would silently become last-failover-wins. Declared residual on the "
+        "shared Postgres store: any holder of the coordinator role can recover "
+        "the bound principal and mint nonce of every identity it names, and "
+        "identities are readable in agent rows across tenants. Its principal "
+        "table is unreadable by that role, which stops a table-wide read only; "
+        "this is weaker than the session rows, which come back only to a caller "
+        "naming a digest of the session's secret token.",
     ),
     StateItem(
         "transfer records (one per artifact: giver, holder, successor, version "
