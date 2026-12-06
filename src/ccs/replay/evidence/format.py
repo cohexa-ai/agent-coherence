@@ -13,7 +13,6 @@ checks rely on. It reads files only and never opens a network connection.
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 import json
 import re
@@ -480,7 +479,7 @@ def _base64(value: Mapping[str, Any], name: str, where: str) -> bytes:
         if not isinstance(item, str):
             raise TypeError
         return base64.b64decode(item, validate=True)
-    except (TypeError, binascii.Error) as exc:
+    except (TypeError, ValueError) as exc:  # binascii.Error is a ValueError; non-ASCII text raises ValueError
         raise EvidenceFormatError(f"{where}.{name}: expected standard base64") from exc
 
 

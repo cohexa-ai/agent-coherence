@@ -18,7 +18,6 @@ reported as unverified.
 from __future__ import annotations
 
 import base64
-import binascii
 import hashlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -454,7 +453,7 @@ def _checkpoint_signature_problem(context: _Context, cp: Checkpoint) -> str | No
 def _tombstone_signature_problem(context: _Context, seq: int, leaf: Mapping[str, Any]) -> str | None:
     try:
         signature = base64.b64decode(leaf["signature"], validate=True)
-    except binascii.Error:
+    except ValueError:  # binascii.Error is a ValueError; non-ASCII text raises ValueError
         return "the signature is not standard base64"
     body = {name: value for name, value in leaf.items() if name != "signature"}
     # A tombstone at leaf n is first covered by a tree of size n + 1.

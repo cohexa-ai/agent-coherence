@@ -464,6 +464,26 @@ def test_cli_exits_4_on_an_unreadable_export(tmp_path: Path, capsys: pytest.Capt
     assert str(path) in capsys.readouterr().err
 
 
+def test_cli_exits_4_when_a_base64_field_holds_non_ascii_text(tmp_path: Path,
+                                                              capsys: pytest.CaptureFixture[str]) -> None:
+    document = json.loads((VECTORS / "valid.export.json").read_text(encoding="utf-8"))
+    document["checkpoints"][0]["signature"] = "\u00e9" * 4
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert cli.main([str(path), "--keys", str(VECTORS / "keys.json")]) == 4
+    assert "expected standard base64" in capsys.readouterr().err
+
+
+def test_tombstone_signature_with_non_ascii_text_fails_the_signature_check() -> None:
+    document = copy.deepcopy(_load("valid.export.json"))
+    (tombstone,) = [e for e in document["entries"] if e.get("leaf", {}).get("kind") == "tombstone"]
+    tombstone["leaf"]["signature"] = "\u00e9" * 4
+    report = _verify(document)
+    messages = [f.message for f in _findings(report, "signatures", "fail")]
+    assert any("not standard base64" in message for message in messages)
+    assert report.verdict == "fail"
+
+
 def test_cli_exits_5_without_the_signature_library(monkeypatch: pytest.MonkeyPatch,
                                                    capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.ed25519", None)
