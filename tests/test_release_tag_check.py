@@ -552,6 +552,16 @@ def test_support_line_gaining_a_format_its_base_lacked_fails(
     assert "Postgres" in capsys.readouterr().err
 
 
+def test_support_line_whose_base_and_tree_both_lack_a_format_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A line cut from a release that had no Postgres store yet (v0.16.0 had
+    none) keeps having none; an absent format on both sides is no move."""
+    root = _support_line_repo(tmp_path, postgres=None)
+    assert _check_line(root) == 0
+    assert "keeps every stored format of v0.17.0" in capsys.readouterr().out
+
+
 def test_support_line_without_its_base_tag_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

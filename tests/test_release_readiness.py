@@ -431,6 +431,28 @@ def test_release_branch_check_fails_when_the_covering_ruleset_allows_direct_push
     assert "pull request" in result.detail
 
 
+@pytest.mark.parametrize(
+    "detail_answer",
+    [(1, "", "HTTP 500: Server Error"), (0, "not json", ""), (0, json.dumps([]), "")],
+    ids=["gh-fails", "not-json", "not-an-object"],
+)
+def test_release_branch_check_does_not_count_a_ruleset_whose_detail_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, detail_answer: tuple[int, str, str]
+) -> None:
+    """Only a ruleset read in full can cover the line: one whose conditions
+    could not be read may cover nothing, so the check fails rather than pass."""
+    summary, _detail = _branch_ruleset(7, include=[_RELEASE_REF], rules=[{"type": "pull_request"}])
+    routes = {
+        **_ruleset_routes("o", "r", list_payload=[summary], detail_payloads={}),
+        "repos/o/r/rulesets/7": detail_answer,
+        **_branch_list_routes("o", "r", [("main", _RELEASE_BRANCH)]),
+    }
+    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
+    result = release_readiness.check_release_branch_protection("o", "r", "release/**")
+    assert result.ok is False
+    assert _RELEASE_BRANCH in result.detail
+
+
 def test_release_branch_check_ignores_a_disabled_ruleset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
