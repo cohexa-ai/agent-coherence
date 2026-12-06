@@ -606,8 +606,9 @@ and confirm TLC finds a counterexample:
     restricted to `"memory"` the mutant passes (122,844 distinct states). The
     matching code mutant ends the SQLite registry's transaction after
     `_compare_basis` and runs `_commit_cas_in_txn` in a second one. It passes
-    the shipped-backends kit's window test, since a peer thread cannot land in
-    the moment between the two transactions, and fails
+    the shipped-backends kit's window test, which waits for its peer inside
+    the compare, while the first transaction still holds the peer off, and
+    ends in the same state whichever side of the gap the peer lands on. It fails
     `test_sqlite_compares_the_basis_and_commits_in_one_transaction`, which reads
     the statements the call sends. (Verified 2026-12-06: violation found in ~9s,
     88,460 distinct states.)

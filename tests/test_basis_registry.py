@@ -385,8 +385,11 @@ def test_sqlite_compares_the_basis_and_commits_in_one_transaction(tmp_path: Path
     one ``BEGIN IMMEDIATE``: the call sends exactly one BEGIN and one COMMIT,
     with the compare's read between them. A transaction ended after the
     compare and a second one begun for the write leaves a window another
-    handle can commit in, too short for a peer thread to hit reliably, so the
-    statement trace is what pins it."""
+    handle can commit in. The shipped-backends kit's window test cannot see
+    it: its peer waits inside the compare, where the first transaction still
+    holds it off, and the end state is the same whichever side of the gap the
+    peer lands on. The statement trace is what pins it, and it reads the BEGIN
+    mode too, since a deferred BEGIN takes no write lock for the compare."""
     with SqliteArtifactRegistry(tmp_path / "one-transaction.db") as reg:
         member = _register(reg, "brief.md")
         target = _register(reg, "approvals.md")
