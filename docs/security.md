@@ -996,7 +996,7 @@ controls in place to mitigate similar attacks:
 | Threat | Control |
 |---|---|
 | Stolen/leaked maintainer PyPI token | PyPI Trusted Publishers via OIDC — no static token exists to steal |
-| Hijacked maintainer GitHub account | Required PR review on `.github/workflows/release.yml`; ruleset that stops `refs/tags/v*` tags being moved or deleted, which no one can bypass, admins included |
+| Hijacked maintainer GitHub account | Required PR review on `.github/workflows/release.yml`; ruleset that stops `refs/tags/v*` tags being moved or deleted, with no one on its bypass list, admins included. It does not stop a new `v*` tag being pushed, and a repository admin, so also a hijacked admin account, can still change or turn off the ruleset itself |
 | Typosquat package install | Reserved typo variants (`agent-coherance`, `agentcoherence`, `agent_coherence`, `ccs-diagnose`, `ccsdiagnose`) under the same publisher |
 | Dependency-confusion attack via `--extra-index-url` | Canonical install command documented (below); no private mirror references |
 | Unverified release tampering | PEP 740 attestations + SBOM (see sections above) |
