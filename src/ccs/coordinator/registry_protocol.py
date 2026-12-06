@@ -34,7 +34,9 @@ registry classes themselves (the registries import this module's Protocols under
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -992,6 +994,20 @@ def check_effect_identity(identity: object, input_name: str) -> None:
     settle compares (the owner, the settler and a named reconciler)."""
     if not isinstance(identity, UUID):
         raise EffectInputInvalid(input_name, f"{input_name} must be a caller principal's identity UUID")
+
+
+def effect_basis_text(basis: Sequence[EffectBasisMember]) -> str:
+    """The basis as every backend stores it: each member's wire form in the
+    caller's order, as canonical JSON (sorted keys, compact separators,
+    ASCII-only). One text for every backend, so a record and its
+    :func:`effect_basis_digest` compare equal wherever they were written."""
+    return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
+
+
+def effect_basis_digest(basis_text: str) -> str:
+    """The SHA-256 hex of :func:`effect_basis_text`'s UTF-8 bytes, stored
+    beside the text."""
+    return hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
 
 
 def effect_basis_lookup(basis: Sequence[EffectBasisMember]) -> tuple[list[str], list[str]]:

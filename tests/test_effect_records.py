@@ -55,7 +55,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import EffectRecordStore
+from ccs.coordinator.registry_protocol import (
+    EffectRecordStore,
+    effect_basis_digest,
+    effect_basis_text,
+)
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import BASIS_MAX_MEMBERS, BasisMember, EffectBasisMember
 from ccs.core.exceptions import (
@@ -995,6 +999,22 @@ def test_the_store_holds_the_settler_the_evidence_digest_and_the_key_digest(
         columns = {row[1] for row in registry._conn.execute("PRAGMA table_info(effect_records)")}  # noqa: SLF001
         assert {"settled_by", "evidence_digest", "key_sha256"} <= columns
         assert not {"evidence", "evidence_sha256"} & columns
+
+
+def test_the_store_holds_the_basis_as_the_shared_text_and_its_digest(registry) -> None:
+    """A stored record's basis is the one canonical text every backend
+    writes, so the same basis has the same bytes and digest wherever it was
+    recorded."""
+    if isinstance(registry, ArtifactRegistry):
+        pytest.skip("the in-memory registry keeps the record itself, not a stored text")
+    record = _admitted(registry)
+
+    row = registry._conn.execute(  # noqa: SLF001 -- the store under test
+        "SELECT basis, basis_digest FROM effect_records WHERE key = ?", (_KEY,)
+    ).fetchone()
+
+    text = effect_basis_text(record.basis)
+    assert tuple(row) == (text, effect_basis_digest(text))
 
 
 def keeps_a_file(registry: Any) -> bool:

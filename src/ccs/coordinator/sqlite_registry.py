@@ -89,7 +89,6 @@ unlocked.
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import logging
 import os
@@ -214,7 +213,9 @@ from .registry_protocol import (
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_digest,
     effect_basis_lookup,
+    effect_basis_text,
     forget_refusal,
     moved_basis_ids,
     note_guard_won,
@@ -703,12 +704,6 @@ _FULLFSYNC_PRAGMAS = {0: "PRAGMA fullfsync=OFF", 1: "PRAGMA fullfsync=ON"}
 # On macOS a plain fsync() returns before the drive has flushed its write cache;
 # only F_FULLFSYNC waits for it, and SQLite issues that only when asked.
 _FULL_SYNC_BARRIER = sys.platform == "darwin"
-
-
-def _effect_basis_text(basis: tuple[EffectBasisMember, ...]) -> str:
-    """The basis as stored: each member's wire form in the caller's order, as
-    canonical JSON (sorted keys, compact separators, ASCII-only)."""
-    return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
 
 
 def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
@@ -4177,8 +4172,8 @@ class SqliteArtifactRegistry:
             basis = check_effect_basis_members(basis_members)
             check_effect_identity(owner, "owner")
             check_effect_timestamp(begun_at, "begun_at")
-            basis_text = _effect_basis_text(basis)
-            basis_digest = hashlib.sha256(basis_text.encode("utf-8")).hexdigest()
+            basis_text = effect_basis_text(basis)
+            basis_digest = effect_basis_digest(basis_text)
             record = EffectRecord(
                 key=key,
                 payload_digest=payload_digest,
