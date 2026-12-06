@@ -8,8 +8,10 @@ on:
     branches: [main, dev]
     tags:
       - "v*"
+  # release/** are the support-line branches (release/X.Y.x); a fix reaches
+  # one only through a pull request, so it gets the same checks.
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, "release/**"]
   workflow_dispatch:
     inputs:
       run_tag:
@@ -74,6 +76,17 @@ jobs:
 
       - name: Run architecture boundary checks
         run: python tools/check_architecture.py
+
+      # A support line keeps the stored formats of the release it was cut at
+      # (tools/check_release_tag.py says which). The checkout is shallow and
+      # carries no tags, so the release tags are fetched first.
+      - name: Check the support line keeps its stored formats
+        if: startsWith(github.base_ref, 'release/')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+          python tools/check_release_tag.py --support-line "$BASE_REF"
 
   # Decides what the rest of the run checks. It never fails: every output
   # is written on every run, and an empty one means "run" (tools/ci_plan.py).
@@ -364,7 +377,7 @@ jobs:
         run: python tools/benchmark_drift_check.py
 
   # TLA+ runs as three bins in parallel (Makefile tla-check-1..3, which
-  # together are `make tla-check`'s nine specs with the same configs). Only a
+  # together are `make tla-check`'s ten specs with the same configs). Only a
   # pull request that leaves every TLA+ input alone skips them: the condition
   # needs both the pull_request event and the plan's exact `false`, so an
   # empty or missing output runs them (tools/ci_plan.py).

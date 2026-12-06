@@ -215,8 +215,8 @@ from ccs.coordinator.registry_protocol import TransferRequest
 from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact, EffectBeginRefused
+from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
-from tests.backend_conformance import kit
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 from tests.effect_basis_helpers import BasisInput, current_basis

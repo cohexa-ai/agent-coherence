@@ -21,7 +21,7 @@ tla-java-check:  ## Fail unless Java 17+ is on PATH; every TLA+ target depends o
 	@java -version 2>&1 | head -1 | grep -qE '"(1[7-9]|[2-9][0-9])\.' || { echo "ERROR: Java 17+ required for TLC model checker"; exit 1; }
 
 # CI runs the three bins as parallel jobs (about 4.5 min each on a slow
-# runner); together they are tla-check's nine specs, with the same configs.
+# runner); together they are tla-check's ten specs, with the same configs.
 tla-check-1: tla-java-check  ## TLA+ bin 1: EffectGate
 	$(TLC) -config formal/tla/EffectGate_CI.cfg formal/tla/EffectGate.tla
 
@@ -30,14 +30,15 @@ tla-check-2: tla-java-check  ## TLA+ bin 2: Retention, Snapshot, OCC
 	$(TLC) -config formal/tla/Snapshot_CI.cfg formal/tla/Snapshot.tla
 	$(TLC) -config formal/tla/OCC_CI.cfg formal/tla/OCC.tla
 
-tla-check-3: tla-java-check  ## TLA+ bin 3: Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion
+tla-check-3: tla-java-check  ## TLA+ bin 3: Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion, BasisGate
 	$(TLC) -config formal/tla/Fencing_CI.cfg formal/tla/Fencing.tla
 	$(TLC) -config formal/tla/ZombieRevoke_CI.cfg formal/tla/ZombieRevoke.tla
 	$(TLC) -config formal/tla/MESI_Standalone.cfg formal/tla/MESI_Standalone.tla
 	$(TLC) -config formal/tla/CrashRecovery_CI.cfg formal/tla/CrashRecovery.tla
 	$(TLC) -config formal/tla/WorkspaceVersion_CI.cfg formal/tla/WorkspaceVersion.tla
+	$(TLC) -config formal/tla/BasisGate_CI.cfg formal/tla/BasisGate.tla
 
-tla-check: tla-check-1 tla-check-2 tla-check-3  ## Run TLC model checker on MESI, CrashRecovery, OCC, Fencing, ZombieRevoke, EffectGate, Retention, Snapshot, and WorkspaceVersion specs
+tla-check: tla-check-1 tla-check-2 tla-check-3  ## Run TLC model checker on MESI, CrashRecovery, OCC, Fencing, ZombieRevoke, EffectGate, Retention, Snapshot, WorkspaceVersion, and BasisGate specs
 
 # Each TLC run already uses every core (-workers auto), so `make -j` would
 # start three JVMs fighting for the same cores: run every target in order.

@@ -18,6 +18,13 @@ updates:
   # rules out, and a new dependency never added. The supply-chain tests fail
   # such a PR and print the command that regenerates the file from uv.lock.
   #
+  # .github/requirements/sbom.txt, the hash-pinned SBOM tool the release
+  # workflow installs, has no entry on purpose: the SBOM's format and contents
+  # should change only when a person moves a pin in sbom.in and regenerates
+  # the file with the command in its header. If GitHub opens a security update
+  # for it, that is a `pip` update, which dependabot-gate.yml leaves for a
+  # person, and the supply-chain tests check the pins and hashes.
+  #
   # No labels are set, so Dependabot keeps its defaults: `dependencies` plus
   # the ecosystem's own label.
   #

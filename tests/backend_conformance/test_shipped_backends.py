@@ -14,7 +14,7 @@ never as a bug.
 The MUST-MATCH vs BACKEND-DEFINED split is expressed in the test parametrization,
 mirroring the kit API: the must-match tests take only the ``factory`` fixture and
 run the SAME assertion on both arms; the backend-defined test takes the arm's
-declared :class:`~tests.backend_conformance.kit.RestartDeclaration` too, and the
+declared :class:`~ccs.testing.backend_conformance.kit.RestartDeclaration` too, and the
 SAME kit function verifies each arm against ITS OWN declaration (sqlite SURVIVES,
 in-memory LOST) — never against each other.
 
@@ -30,8 +30,8 @@ from typing import Iterator
 
 import pytest
 
-from tests.backend_conformance import kit
-from tests.backend_conformance.kit import (
+from ccs.testing.backend_conformance import kit
+from ccs.testing.backend_conformance.kit import (
     InMemoryFactory,
     RegistryFactory,
     RestartDeclaration,
@@ -48,16 +48,11 @@ _ARMS = {
 
 
 @pytest.fixture(params=sorted(_ARMS))
-def factory(
-    request: pytest.FixtureRequest, tmp_path: Path, two_writer_store: None
-) -> Iterator[RegistryFactory]:
+def factory(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[RegistryFactory]:
     """A registry factory for one arm. The sqlite arm mints handles over an
     isolated ``tmp_path`` db and closes them all at teardown; the in-memory arm
     holds no OS resource. Every scenario runs against BOTH arms via this fixture's
-    parametrization — that is where the MUST-MATCH universality lives. The
-    sqlite arm's handles share one store, which the single-writer lock would
-    refuse, so they run without it: what they prove is what the store's own
-    transactions arbitrate."""
+    parametrization — that is where the MUST-MATCH universality lives."""
     arm: str = request.param
     fac: RegistryFactory = InMemoryFactory() if arm == "in_memory" else SqliteFactory(tmp_path)
     try:

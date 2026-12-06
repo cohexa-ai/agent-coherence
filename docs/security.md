@@ -924,9 +924,97 @@ the version-scoped expectation above.
 
 ## CycloneDX SBOM
 
-Each GitHub Release attaches a CycloneDX SBOM (`sbom.cyclonedx.json`) listing
-the full transitive dependency surface at build time. Diff across releases to
-see dependency-graph changes. Generated in CI via `cyclonedx-py environment`.
+Each GitHub Release attaches a CycloneDX 1.6 SBOM (`sbom.cyclonedx.json`)
+that lists what installing the release's wheel installs: `agent-coherence` and
+every dependency of `pip install agent-coherence`, with no extras. The release
+workflow builds the wheel, installs it into a new virtual environment that has
+nothing else in it (no pip, no build tools, no SBOM tool), and runs
+`cyclonedx-py environment --spec-version 1.6 --output-reproducible` against
+that environment's interpreter. Diff the SBOMs of two releases to see how the
+install closure changed. Optional extras such as `[diagnose]` are not in it;
+for a reproducible `[diagnose]` install, use the hash-pinned
+`requirements-diagnose.txt` above.
+
+The SBOM tool is pinned. It runs from an environment of its own, installed
+with `pip install --require-hashes` from `.github/requirements/sbom.txt`,
+which fixes `cyclonedx-bom` 9.0.2, `cyclonedx-python-lib` 11.14.0 and every
+package they need, so the SBOM's format and the fields it fills do not change
+with whatever version of the tool is newest on release day. The SBOM leaves
+out the timestamp and serial number, so generating it again for the same
+wheel gives the same bytes. The `agent-coherence` entry carries its licence
+(`Apache-2.0`) and the SHA-256 of the released wheel. It has no package URL
+(purl), because the wheel is installed from a file; each dependency has one.
+
+Releases up to and including 0.16.1 attached an SBOM generated from the
+release job's own environment with an unpinned SBOM tool, which also listed
+the build and SBOM tools and the `[diagnose]` extra's dependencies.
+
+## License files
+
+The wheel carries the Apache-2.0 licence as
+`agent_coherence-X.Y.Z.dist-info/licenses/LICENSE`, and its metadata declares
+`License-Expression: Apache-2.0`. The Unicode License that covers the case
+folding table ships beside the table, at `ccs/core/fold_data/LICENSE-UNICODE`.
+Wheels up to and including 0.16.1 declared the licence in their metadata but
+did not carry the `LICENSE` file.
+
+## Release lines
+
+A release line is a public branch named `release/X.Y.x`, cut at release
+`vX.Y.0`, that takes fixes for that release. None has been cut yet; when one
+is, `SECURITY.md` lists the maintained lines. What holds for every line:
+
+- **Every release from a line is a public release.** It is tagged on the
+  public branch and built, attested and published to PyPI by the same release
+  workflow as any other release, so a fix on a line is public when it ships.
+  Before it builds anything, that workflow refuses a tag whose commit is on
+  neither `main` nor the tag's own `release/X.Y.x` line, as GitHub reports
+  it; when GitHub cannot answer, the release stops and says it could not
+  tell.
+- **Fixes arrive by pull request.** Pull requests into `release/**` run the
+  same CI as pull requests into `dev`. Before every release, the pre-release
+  readiness check reads the rules GitHub applies to each `release/X.Y.x`
+  branch and fails unless they require a pull request and the
+  `Architecture Checks` status check, the CI job that runs the stored-format
+  check below. Branches with other names, such as the `release/vX.Y.Z`
+  branches earlier releases were prepared on, are not lines and are not
+  checked. Only branch rulesets count: classic branch protection is not
+  visible to the check, so a line protected only that way fails, and the
+  check says to use a ruleset. The check cannot see who may bypass a
+  ruleset. While no line exists the check passes and says so; when it
+  cannot read the branch list or a line's rules, it fails and says it could
+  not tell.
+- **No store migration.** A line keeps the stored formats of `vX.Y.0`: the
+  SQLite store's `user_version`, the Postgres schema's `schema_version()`,
+  and the schema objects the SQL in each store's source code creates, drops
+  or changes: tables and their columns, indexes, triggers, views, types,
+  sequences, and functions with their parameters and result, plus any
+  statement that drops or renames one of them, or drops, renames or alters
+  a column. CI fails a pull request into the line that changes any of them.
+  The release workflow holds every patch release to the same rule against
+  `vX.Y.0`, wherever it was tagged, so a store change ships in a minor
+  release. A patch release is any release above `vX.Y.0` on its line:
+  `vX.Y.Z` with Z of 1 or more, and also a fourth release number or a
+  post release on `vX.Y.0` itself, such as `v0.17.0.1` or
+  `v0.17.0.post1`. Only `vX.Y.0` and its pre-releases have nothing to
+  compare. Under this rule 0.9.1, 0.9.2, 0.9.3 and 0.14.1, which changed
+  the SQLite store's schema, would each have shipped as a minor release.
+  The comparison reads the source, not a store, and goes by name: a
+  definition changed under the same name, such as a column's type, a
+  constraint, an index's columns, a view's query or a function's body, is
+  not compared, and where the source fills a name in when it runs, such as
+  a function name kept in a constant, the placeholder is compared rather
+  than the name.
+- **The newest line stays Latest.** A release from an older line goes to PyPI
+  with its attestation, and its GitHub release carries its SBOM, like any
+  other release. But that GitHub release is not marked Latest, and the
+  release is not published to the MCP Registry, which keeps the newest
+  line's version. Only a final release at or above every final `vX.Y.Z` tag
+  of the repository is marked Latest, decided just before the GitHub release
+  is created. The tags include a newer line that is tagged but not yet
+  released, so an older-line fix tagged at the same time still stays off
+  Latest. When the tags cannot be read, the new release is not marked, and
+  the release run shows a warning.
 
 ## Supply-chain threat model
 
@@ -937,7 +1025,7 @@ controls in place to mitigate similar attacks:
 | Threat | Control |
 |---|---|
 | Stolen/leaked maintainer PyPI token | PyPI Trusted Publishers via OIDC — no static token exists to steal |
-| Hijacked maintainer GitHub account | Required PR review on `.github/workflows/release.yml`; ruleset protecting `refs/tags/v*` (admin-only bypass) |
+| Hijacked maintainer GitHub account | A release runs the `release.yml` of the tagged commit, which need not be on `main`, so the one approving review that the `protect-main` ruleset requires for changes to `main` does not cover the workflow a tag runs, and the release-time checks run inside that same file. The gate before PyPI is a maintainer's approval in the `pypi` environment, which deploys only from `v*` tags; that maintainer may approve a run they started. A ruleset stops `refs/tags/v*` tags being moved or deleted, with no one on its bypass list, admins included, but does not stop a new `v*` tag being pushed. A repository admin, so also a hijacked admin account, can bypass `protect-main` and the `pypi` approval, and can change or turn off the rulesets and the environment |
 | Typosquat package install | Reserved typo variants (`agent-coherance`, `agentcoherence`, `agent_coherence`, `ccs-diagnose`, `ccsdiagnose`) under the same publisher |
 | Dependency-confusion attack via `--extra-index-url` | Canonical install command documented (below); no private mirror references |
 | Unverified release tampering | PEP 740 attestations + SBOM (see sections above) |

@@ -54,11 +54,12 @@ full command-line toolset, and the API reference.
 33. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
 34. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
 35. [Replay (v0.8.2+)](#replay-v082)
-36. [Command-line tools](#command-line-tools)
-37. [API reference](#api-reference)
-38. [Low-level adapter API](#low-level-adapter-api)
-39. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
-40. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
+36. [Evidence export verification](#evidence-export-verification)
+37. [Command-line tools](#command-line-tools)
+38. [API reference](#api-reference)
+39. [Low-level adapter API](#low-level-adapter-api)
+40. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
+41. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
 
 ---
 
@@ -723,7 +724,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
-- **What the model checking covers.** Nine TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The foreign-edit guards, the gate's check that the grant still stands, the basis check and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
+- **What the model checking covers.** Ten TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `AtomicPublish.tla` is not in the CI run ([atomic publish](../README.md#atomic-multi-file-publish)). The basis check's compare is model-checked (`BasisGate.tla`); its bytes, content hashes and HTTP answers are covered by tests. The foreign-edit guards, the gate's check that the grant still stands and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](../README.md#what-it-guarantees)).
 - **The token savings are estimates.** The 69%, 47% and 29% figures come from LangGraph graphs run with a fake chat model, with no live model call. Token counts are estimated from content length, and the baseline is computed as every store operation re-sending the whole artifact ([benchmarks](#real-workload-benchmarks)). They were measured on the `CCSStore` path only, not on `CoherentVolume`, the MCP server or the Claude Code hooks. The saving is on re-sent shared artifacts, not on a whole inference bill.
 - **Alpha.** APIs may change before 1.0 ([status](../README.md#status)). Open defects are in the [issue tracker](https://github.com/Cohexa-ai/agent-coherence/issues).
 
@@ -4683,6 +4684,20 @@ its own transaction on SQLite. A peer's commit of a member cannot land between
 the basis compare and the target's write. Only the target is written, and no
 member moves. The commit never creates a target: an unregistered target holds
 `input_vanished`.
+
+**What is model-checked.** `formal/tla/BasisGate.tla`, part of `make tla-check`,
+which CI runs as three parallel jobs, models this call and `check_basis` on the
+in-memory and SQLite registries, with a writer on SQLite that may land at any
+moment outside the registry's transaction. It checks that the target is written
+only while every member and the target are at their recorded version, and
+registration when one was recorded (`NoStaleBasisAdmit`); that the first compare
+names every member off its record, for a check as for a commit
+(`NoMissedBasisMove`); that the target's compare-and-swap never meets a target
+that moved or was removed after that compare (`NoMovedTargetCasLeg`); that no
+answer saying nothing was written is sent for a commit that wrote
+(`HoldMeansNothingWritten`); and that the call writes nothing but its target
+(`OnlyTargetWritten`). Bytes, content hashes, the target's grant checks and the
+HTTP answer bodies are left to tests.
 
 **The target, inside or outside the basis.** The target is described like a
 member, at the version you expect it to be:
@@ -8680,6 +8695,69 @@ are not shipped yet.
 
 ---
 
+## Evidence export verification
+
+An evidence export is a signed, append-only log of records: each leaf is the
+RFC 8785 canonical JSON of a header and a payload digest, the leaves form an
+RFC 9162 Merkle tree, and Ed25519-signed checkpoints commit to its root.
+`agent-coherence-verify-evidence` checks an export offline, so anyone who
+holds one can verify it with the public code in this repository. This
+package does not write exports. [evidence-format.md](usage/evidence-format.md)
+is the specification.
+
+```bash
+pip install 'agent-coherence[evidence]'
+agent-coherence-verify-evidence export.json --keys keys.json --anchors anchors.json [--json]
+```
+
+The command reads its three files and nothing else, opens no network
+connection, and writes only its report to stdout. Signatures alone show only
+that the key holder signed something, since the key holder can rewrite and
+re-sign the whole log. So the verifier trusts only what the auditor brings:
+
+- `--keys`: the fingerprint (SHA-256 of the raw public key) of each signing
+  key, received from the key holder apart from the export;
+- `--anchors`: checkpoints the auditor fetched directly from an anchor that
+  keeps them under a compliance-mode lock, with its retention metadata. Supply
+  every version of each anchored object: a lock does not stop a newer version
+  from being added over a rewritten history.
+
+What the export says about its own anchoring is reported as an unverified
+claim and counts for nothing. Each check answers pass, fail or cannot tell,
+and "cannot tell" is never counted as a pass:
+
+| Check | What it covers |
+|---|---|
+| `records` | Each carried leaf's fields and position, each payload against its digest, signed redaction tombstones, withheld leaves (only a record may be withheld); in a subset export each withheld leaf is "cannot tell", since a tombstone it leaves out may also name it |
+| `tree` / `inclusion` | A full export's leaves against every checkpoint root; a subset export's inclusion proofs |
+| `keys` | Fingerprints against the supplied ones, validity ranges, a consistency proof across each key rotation |
+| `signatures` | Every checkpoint, tombstone and anchored-checkpoint signature |
+| `consistency` | Each adjacent pair of checkpoints |
+| `anchors` | Which leaves the supplied anchored checkpoints cover; leaves after the last one are "cannot tell", and an export that differs from an anchor, or ends before one, fails |
+| `gaps` | Gap entries, each "cannot tell" with the span the writer missed; a subset export is always "cannot tell", since a leaf it leaves out may be a gap entry |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Pass |
+| `1` | Fail |
+| `2` | Usage error |
+| `3` | Cannot tell |
+| `4` | An input could not be read, is outside the format's JSON subset or is of an unknown format version |
+| `5` | The `evidence` extra (the `cryptography` package) is not installed |
+
+A signed tombstone can withhold a record, never a gap entry or another
+tombstone: each leaf's hash covers its kind, so neither can be passed off as
+a record. Tombstones and gap entries therefore stay readable for as long as
+the log is kept, and must not hold personal data. A subset export exits `3`
+at best, so a pipeline that accepts only exit code `0` accepts only full
+exports.
+
+In Python, `ccs.replay.evidence.verify_evidence(export, fingerprints=...,
+anchors=...)` returns the same report; `parse_export`, `parse_fingerprints`
+and `parse_anchors` read the files loaded with `load_json_file`.
+
+---
+
 ## Command-line tools
 
 All bundled CLIs are installed as console scripts when you
@@ -8693,6 +8771,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-compare` | — | Compare two or more strategies on the same scenario |
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
+| `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
 | `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
@@ -9062,6 +9141,86 @@ from ccs.coordinator.service import CrashRecoveryConfig
 # bare install; only run_hooks() requires the openai-agents extra (deferred import).
 from ccs.adapters import OpenAIAgentsAdapter, CoherenceSession
 ```
+
+### Public API manifest
+
+The public-API manifest lists the package's public surface, for tools that
+check code built on `agent-coherence`. It is computed from the installed
+package by `ccs.testing.public_api`, a module that ships in the wheel. The
+module reads the source files and imports nothing else from `ccs`, so the
+manifest matches the exact version installed, and none of the optional
+dependencies need be installed. It holds two keys:
+
+- `modules`: every public module (no part of its dotted name starts with `_`)
+  and the names it makes public: its `__all__` when it declares one,
+  otherwise every top-level function, class and assignment whose name does
+  not start with `_`. Imported names count only when `__all__` lists them.
+- `registry_writer_members`: the registry members that can change stored
+  state, such as `commit_cas`, `set_agent_state` and `record_foreign_write`,
+  read from `SqliteArtifactRegistry`. A member counts as a writer when it, or
+  a helper in `sqlite_registry.py` it calls, calls the read-only guard, opens
+  a write transaction or runs a statement that writes, whether the statement
+  is written in place or kept in a constant of that module or class. A member
+  the registry protocols declare but that registry does not define counts as
+  a writer too.
+
+Print it as JSON, or write it to a file, from the environment the package is
+installed in:
+
+```bash
+python -m ccs.testing.public_api                          # JSON on stdout
+python -m ccs.testing.public_api --output public_api.json
+```
+
+The command exits `0` when it printed or wrote the manifest, `1` when the
+installed sources cannot be read as a public surface or the file cannot be
+written (the reason is on stderr), and `2` on an argument it does not
+understand. Or compute it in Python:
+
+```python
+from ccs.testing.public_api import build_manifest
+
+manifest = build_manifest()
+"CoordinatorService" in manifest["modules"]["ccs.coordinator.service"]  # True
+"commit_cas" in manifest["registry_writer_members"]  # True
+```
+
+Its `format` key is `1`.
+
+### Backend conformance kit
+
+The backend conformance kit ships in the package as
+`ccs.testing.backend_conformance.kit`, so a registry backend written outside
+this repository runs the same scenarios against an installed wheel. Each
+scenario is a function that takes a `RegistryFactory`: an object you write
+that opens a fresh registry of your backend when called, closes everything it
+opened in `close_all()`, and reports `db_path` (the shared store a second
+handle opens, or `None` when there is none). The kit imports and runs without
+pytest; `pip install 'agent-coherence[conformance]'` adds it for your own
+test runner.
+
+```python
+from ccs.testing.backend_conformance import kit
+
+def test_one_writer_wins(tmp_path):
+    factory = MyBackendFactory(tmp_path)          # yours
+    try:
+        kit.assert_cas_arbitration_one_winner(factory)
+        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
+    finally:
+        factory.close_all()
+```
+
+- `assert_*` scenarios are MUST-MATCH: every backend must give the same
+  answer. `assert_declared_*` scenarios take your backend's own declaration,
+  such as `RestartDeclaration.SURVIVES` or `LOST`, and check that it behaves
+  as declared.
+- The kit's own `SqliteFactory` and `InMemoryFactory` run the shipped
+  registries. `SqliteFactory` opens its handles on one store without the
+  store's single-writer lock, which would refuse the second handle, so the
+  concurrency scenarios check what the store's own transactions decide.
+- The concurrency scenarios race two handles in one process. They do not
+  race processes.
 
 ### `gate(volume, path, *, decide, effect)`
 
