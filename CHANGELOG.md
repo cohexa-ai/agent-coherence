@@ -241,6 +241,24 @@ Alpha — APIs may change before `v1.0`.
   and imports nothing else from `ccs`, so a tool that checks code built on
   this package gets the public surface of the exact version installed. See
   the guide's "Public API manifest" section.
+- **The internal Postgres binding keeps effect-outcome records, with the same
+  refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
+  `EffectRecordStore` and decides every begin and settle with the same shared
+  rules. Records are per tenant, in an `effect_records` table the coordinator
+  role cannot read: a record comes back only from a function that takes its
+  key. A begin is admitted by one call that locks the anchors of the rows its
+  basis names, then checks again that the key is unrecorded and those rows
+  are as decided. A settle writes only while the record is still `unknown`.
+  Both commit with `synchronous_commit` on, and `durable` reports the server's
+  `fsync` at the admitting commit; a bind logs a warning when `fsync` is off.
+  An answer lost after the call was sent raises `CasIndeterminate`. The store
+  keeps no reconciler: each coordinator passes its own on every settle. The
+  binding's schema moves to version 2, and
+  `ccs.coordinator.postgres.provisioning.render_upgrade_sql` renders the
+  script that moves a version-1 store to it in one transaction, keeping every
+  row; a bind to a version-1 store is refused and the refusal names the
+  upgrade. Nothing selects the binding yet. The Real Postgres job runs the
+  shared effect-record contract against it.
 
 ### Changed
 
@@ -391,8 +409,146 @@ Alpha — APIs may change before `v1.0`.
   requires a pull request; until then it passes and says no release branch
   exists yet. See "Release lines" in `docs/security.md`.
 
+- **The bring-your-own-substrate examples call methods their classes have
+  ([#649](https://github.com/Cohexa-ai/agent-coherence/issues/649)).**
+  The examples in the README, the guide and `docs/usage/byo-substrate.md`
+  called `commit()`, which neither `CoherentRow` nor `CoherentObject` has, and
+  their comments pointed to `reacquire()`, which neither has. The README's
+  example also passed an `artifact_id` keyword the `CoherentRow` constructor
+  does not take, and the S3 example passed a `key_prefix` keyword that does not
+  exist. Each example now wraps the binding in `CoordinatedSubstrate` with a
+  `SubstrateCoordinatorSession`, as `examples/coherent_row/main.py` does, and
+  calls `commit()` and `reacquire()` on the wrapper. The S3 example uses a
+  workspace root of its own, because a row and an object with the same id under
+  one root share one coordinator record. The docs now say that the deny before
+  a stale write comes from the wrapper, for keys that match the `managed` globs
+  the coordinator started with, and that the bare binding refuses a stale write
+  only when the write runs. They also said an agent's next read is denied. A
+  `read()` returns the current bytes unless it is called with
+  `on_stale="raise"`, and the next `commit()` is denied until `reacquire()`,
+  even after such a read. The guide and `docs/usage/byo-substrate.md` no longer
+  say `CoherentObject` has the same surface as `CoherentRow`, and they name the
+  two S3 policy helpers as functions of `ccs.adapters.coherent_object`. The
+  guide and `docs/security.md` say that the substrate session sends
+  `name_kind`, not the binding. A new test parses every Python block in those
+  sections. It fails when a block imports a name that does not exist, calls a
+  method its class does not have, or passes arguments the method does not take,
+  and it checks each `Class.member` the prose names.
+- **The docs no longer call the library "the verified record"
+  ([#616](https://github.com/Cohexa-ai/agent-coherence/issues/616)).**
+  The README and `docs/why-coherence-matters.md` called `agent-coherence` the
+  verified record for the state agents share. This package's coordinator keeps
+  current state and a count of refusals, and by default no history of each
+  commit. The README now says what is tracked and what is kept. It says a stale
+  write to a managed path is never silently applied on `CoherentVolume` and the
+  MCP tools, that the Claude Code hooks deny one only in strict mode, and that
+  `CCSStore` and the other framework adapters do not refuse one. It links the
+  guide's "Limits and boundaries" section. `docs/why-coherence-matters.md` now
+  calls coherence a check on shared artifact state, not a record or a ledger. A
+  new test fails if "verified record" or "ledger" appears again in the README,
+  the guide or that page.
+- **The README benchmark table matches its result files
+  ([#664](https://github.com/Cohexa-ai/agent-coherence/issues/664)).**
+  The real-workload table gave Reads:Writes as 8:3 for code review and 8:4 for
+  high-churn. The result files under `benchmarks/results/langgraph_real/`
+  record 15:4 and 8:5, counting the setup write that seeds the shared artifact,
+  and the table and the guide now use those counts. The caption now says the
+  graphs call a fake chat model, and that the token counts estimate the
+  artifact content store reads and writes move, not tokens a model used. A new
+  test checks every row against its result file.
+- **TC-1 is described as the sweep it runs
+  ([#650](https://github.com/Cohexa-ai/agent-coherence/issues/650)).**
+  The README, the guide and `docs/reproduce.md` described TC-1 as one agent
+  whose source drifts. The sweep runs four agents that write at 5% of their
+  actions and varies how often the source changes, so some of its re-fetches
+  follow a peer's write, and the docs now say so. The 30% crossover is now
+  given as `r ≈ 0.32`, interpolated between the `r = 0.30` and `r = 0.35`
+  samples. The docs and two examples said `r ≈ 0.31`, and the pre-registration
+  called it directly observed. The PASS verdict and its thresholds are
+  unchanged, and the `0.9.3` entry keeps its wording. `docs/reproduce.md` said
+  the seeded sweep reproduces `benchmarks/results/cost_sweep_published.json`
+  byte for byte. The code it was committed with still does. Later changes to
+  how invalidations are applied move every savings figure by less than 0.1
+  percentage points, so current code does not match it byte for byte, and
+  `docs/reproduce.md` and the pre-registration now say so. The README points
+  to the full-grid command, since `tools/run_cost_sweep.py` with no flags runs
+  a smaller grid.
+- **Docstrings, comments and doc lines match the code and the measurement they
+  describe ([#615](https://github.com/Cohexa-ai/agent-coherence/issues/615)).**
+  `TlsConfigError`'s docstring says its `reason` is the human message, not a
+  token. The OpenAI Agents adapter's docstring says the crash-recovery sweep
+  that reclaims a stranded grant is on by default. The HTTP coordinator's
+  module docstring says the lifecycle module constructs the server, and the
+  MCP deny table's comment gives the reason a bare retry after
+  `other_holder` is safe: the retried compare-and-swap is checked against the
+  same expected version. The README's TLA+ paragraph says `make tla-check` runs
+  nine of the ten specs and leaves out `AtomicPublish`, that CI checks the
+  specs as written, and that the mutant recipes are applied by hand. The guide
+  now records how models responded to one of the `.coherence/hook_on_held`
+  setting's denies, the one for a coordinator that does not answer, measured
+  with this package's hook client. The deny that names a holder and the
+  plugin's Node hook client are not measured yet, and the setting stays off by
+  default. The 0.16.1 entry, which says no response was measured, is left as
+  released.
+- **The docs say when two restores can lose a write, and which surfaces get an
+  invalidation signal
+  ([#667](https://github.com/Cohexa-ai/agent-coherence/issues/667)).**
+  The guide's restore section and its Limits list now say that two restores
+  of different checkpoints that share a member, run at the same time by two
+  `WorkspaceVersioner` objects, can both report the member `restored` while
+  only the last write is live. The guide called two restores of the same
+  checkpoint the obvious case of this. They are not: both put back the same
+  captured bytes, and when their controllers differ the second one's
+  registration is refused `already_registered`. The README said every write
+  publishes a ~12-token invalidation signal. Only the in-process adapters
+  (`CCSStore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents SDK
+  adapters) send one, under the default `lazy` strategy; 12 tokens is the cost
+  the simulator models for it, and the LangGraph benchmark table counts no
+  tokens for signals. `CoherentVolume`, MCP and Claude Code hook peers learn of
+  a write at their next request. The README's stale-read row and the matching
+  guarantee in `ccs.testing.claim_ladder` now say that `CoherentVolume.write()`
+  and the MCP `swg_write` deny the write on managed paths and that the Claude
+  Code hooks deny it only in strict mode, and that rung adds a proving test for
+  the strict-mode hook deny. The guide's Limits list and its "When each case
+  holds" table add a `/session/commit` win to the cases the commit-landing
+  refusal does not cover, and the Limits list adds the basis check to what is
+  covered by tests rather than a TLA+ spec.
+
 ### Fixed
 
+- **`**/plan.md` no longer matches `myplan.md`
+  ([#663](https://github.com/Cohexa-ai/agent-coherence/issues/663)).** In a
+  policy pattern with `**`, a `**/` that starts a path segment and has more
+  pattern after it now matches zero or more whole directories, as the guide
+  says. It used to match any run of characters, so the default `**/plan.md`,
+  `**/task.md` and `**/spec.md` also tracked names that only end in those, such
+  as `myplan.md` or `implementation_plan.md`, at any depth. A user pattern in
+  `tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`, and a `CoherentVolume`
+  `managed` glob (so the MCP server's `SWG_MANAGED` too), narrows the same way:
+  `docs/**/plan.md` no longer matches `docs/myplan.md`, and a volume with
+  `managed=("**/plan.md",)` no longer treats `myplan.md` as managed. A `**/`
+  that ends a pattern (`docs/**/`) and a `**` inside a segment (`a**/b`) match
+  as before. The plugin's Node coordinator matches the same way from its next
+  release. Until then, an older plugin's Node coordinator or Node hook client
+  can disagree with this release on such names, including a `CoherentVolume`
+  from this release attached to that coordinator.
+- **`StaleReadGeneration` carries its `reason` token
+  ([#615](https://github.com/Cohexa-ai/agent-coherence/issues/615)).**
+  Its docstring said it carries `"stale_read_generation"` so a client matches
+  it exactly, but the class had no `reason` attribute. It now has that
+  class-level `reason`, as `ViewWedged` and the module's other reason-carrying
+  errors do.
+- **`CoherentRow` refuses a value column that does not hold bytes
+  ([#651](https://github.com/Cohexa-ai/agent-coherence/issues/651)).**
+  `read()` and the reconciliation of an unconfirmed write converted the stored
+  value with `bytes()`, which turns an integer into that many NUL bytes and a
+  list of small integers into bytes. So a table whose value column was not
+  `bytea` read back as content. `read()` now raises `CoherenceError` naming the
+  table, the column and the Python type, never the value, and reconciliation
+  holds instead of deciding on those bytes. `bytes`, `bytearray` and
+  `memoryview` values read as before. The guide and the bring-your-own-substrate
+  page now state that the value column must be `bytea` and the version column an
+  integer.
 - **`agent-coherence-replay` now checks compare-and-swap commits
   ([#613](https://github.com/Cohexa-ai/agent-coherence/issues/613)).**
   Replay used to count a version as committed only when a plain write

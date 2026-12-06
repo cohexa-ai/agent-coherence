@@ -21,7 +21,9 @@ begin) and the owner, a named reconciler and anyone else (a settle):
   else, the owner included, is refused ``effect_reconciler_only``; with none
   named only the owner may, and anyone else is refused ``effect_not_owner``;
 - a settle only moves ``unknown`` to ``confirmed`` or ``rejected``, storing the
-  settler and the evidence digest. Both outcomes need a digest.
+  settler and the evidence digest. Both outcomes need a digest;
+- a basis is stored as one canonical text with one digest, the same bytes on
+  every backend.
 """
 
 from __future__ import annotations
@@ -36,7 +38,9 @@ from ccs.coordinator.registry_protocol import (
     BasisRow,
     decide_effect_begin,
     decide_effect_settle,
+    effect_basis_digest,
     effect_basis_lookup,
+    effect_basis_text,
     stale_effect_basis_members,
 )
 from ccs.core.basis import EffectBasisMember
@@ -485,3 +489,37 @@ def test_either_outcome_without_an_evidence_digest_is_refused(
         _settle(stored, settled_as=settled_as, evidence_digest=evidence_digest)
 
     assert caught.value.input_name == "evidence_digest"
+
+
+# Every backend stores a basis as these exact bytes, so a record written by one
+# backend compares equal, text and digest, with the same record written by
+# another. The members mix a file and a key, with and without a registration
+# and an owner generation, and one path outside ASCII.
+_GOLDEN_BASIS = (
+    EffectBasisMember(path="docs/plan.md", version=3),
+    EffectBasisMember(
+        path="config",
+        version=7,
+        owner_generation=2,
+        registration="12345678123456781234567812345678",
+        name_kind="key",
+    ),
+    EffectBasisMember(path="notes/caf\u00e9.md", version=1),
+)
+_GOLDEN_BASIS_TEXT = (
+    '[{"name_kind":"file","owner_generation":null,"path":"docs/plan.md",'
+    '"registration":null,"version":3},'
+    '{"name_kind":"key","owner_generation":2,"path":"config",'
+    '"registration":"12345678-1234-5678-1234-567812345678","version":7},'
+    '{"name_kind":"file","owner_generation":null,"path":"notes/caf\\u00e9.md",'
+    '"registration":null,"version":1}]'
+)
+_GOLDEN_BASIS_DIGEST = "ddb4e350b7d6a63ddbd4b2e82974b427edb383de06adc8be3eb8080790c65dd5"
+
+
+def test_a_basis_is_stored_as_one_canonical_text_and_its_digest() -> None:
+    text = effect_basis_text(_GOLDEN_BASIS)
+
+    assert text == _GOLDEN_BASIS_TEXT
+    assert text.isascii()
+    assert effect_basis_digest(text) == _GOLDEN_BASIS_DIGEST

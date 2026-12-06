@@ -323,6 +323,24 @@ def test_stale_read_generation_treats_a_malformed_pair_as_absent(captured, owner
     assert str(exc) == "refused"
 
 
+def test_stale_read_generation_carries_its_reason_token_on_the_class() -> None:
+    """The class carries the wire token as ``reason``, as ``ViewWedged`` and the
+    module's other reason-carrying errors do. A handler that reports an
+    exception's ``reason`` (here the workspace routes' envelope) then reports
+    the token and keeps the message as the detail."""
+    from ccs.adapters.claude_code.coordinator_server import _typed_reason_response
+
+    exc = StaleReadGeneration("refused", captured_generation=1, owner_generation=2)
+
+    assert StaleReadGeneration.reason == STALE_READ_GENERATION_REASON
+    assert exc.reason == STALE_READ_GENERATION_REASON
+    assert _typed_reason_response(exc) == {
+        "ok": False,
+        "reason": STALE_READ_GENERATION_REASON,
+        "detail": "refused",
+    }
+
+
 def test_parity_pessimistic_fence_rejects_superseded_committer(registry) -> None:
     reg = registry
     art = _register(reg)
