@@ -260,6 +260,8 @@ EXEMPT_MEMBERS = frozenset({
     "coordinator_epoch",  # _coordinator_epoch: minted/loaded at construction
     "instance_id",        # _instance_id: minted/loaded at construction
     "retention_meta",     # _retain_versions/_retention_policy: constructor-final
+    "complete",                   # sqlite: a class constant, never assigned
+    "is_principal_store_shared",  # sqlite: a class constant, never assigned
 })
 
 # The Postgres registry's members that answer without reaching its store, so
@@ -307,6 +309,8 @@ SQLITE_SURFACE = INMEM_SURFACE | frozenset({
     "lookup_artifact_id_by_name", "peek_preemption_notice",
     "pop_pending_notices", "pop_preemption_notice", "record_preemption_notice",
     "resolve_or_register", "status_snapshot",
+    # Class constants the coordinator's bind gate reads.
+    "complete", "is_principal_store_shared",
 })
 
 
@@ -468,7 +472,13 @@ def test_sqlite_surface_is_enrolled() -> None:
 
 
 def test_exemptions_are_only_the_immutable_accessors() -> None:
-    assert EXEMPT_MEMBERS == {"coordinator_epoch", "instance_id", "retention_meta"}
+    assert EXEMPT_MEMBERS == {
+        "coordinator_epoch",
+        "instance_id",
+        "retention_meta",
+        "complete",
+        "is_principal_store_shared",
+    }
 
 
 @pytest.mark.parametrize("member", sorted(INMEM_SURFACE - EXEMPT_MEMBERS))

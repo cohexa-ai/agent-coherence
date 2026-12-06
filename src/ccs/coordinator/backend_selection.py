@@ -12,6 +12,21 @@ URL, the URL or the environment carries a credential, ``CCS_REGISTRY_SCHEMA``
 is not a schema the store can use, or ``CCS_REGISTRY_PASSWORD_FILE`` breaks
 its rules. A password comes only from that file.
 
+:func:`open_selected_registry` is the one path through which the server
+builds its registry. It looks the selected backend up in a fixed table
+(SQLite and the Postgres binding) and runs every backend through a gate that
+no argument or variable skips. Before construction the gate reads the class:
+every member of the registry contract (the effect-record verbs are not
+required), the server's two extra reads ``holds_writer_lock`` and
+``fold_index_profile``, ``complete = True`` declared in the class hierarchy,
+and ``is_principal_store_shared`` declared as a bool; every backend must
+declare both. A class that fails is refused with :class:`BackendIncomplete`
+before any connection. After construction and bind, the registry must
+satisfy the three registry protocols and, when it holds the single-writer
+lock, offer the fold members the server then calls; one that does not is
+closed and refused. A Postgres bind failure is refused with its cause, never
+answered by building SQLite.
+
 Refusal messages are built from fixed words and variable names only. They are
 left unescaped here; whoever prints one escapes it.
 """
@@ -22,10 +37,23 @@ import os
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import NoReturn
+from pathlib import Path
+from typing import Any, NoReturn
+from uuid import UUID
 
+from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres._vocab import _validate_schema
-from ccs.core.exceptions import BIND_CAUSE_CONFIG, BIND_CAUSE_DRIVER_MISSING, BackendBindRefused
+from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
+from ccs.core.exceptions import (
+    BIND_CAUSE_CONFIG,
+    BIND_CAUSE_DRIVER_MISSING,
+    BIND_CAUSE_STATE_LOG,
+    BIND_CAUSE_STORE_REFUSED,
+    BIND_CAUSE_STORE_UNAVAILABLE,
+    BackendBindRefused,
+    BackendIncomplete,
+    CasRetryable,
+)
 
 REGISTRY_URL_ENV = "CCS_REGISTRY_URL"
 REGISTRY_SCHEMA_ENV = "CCS_REGISTRY_SCHEMA"
@@ -40,6 +68,17 @@ _CREDENTIAL_KEYS = ("password", "passfile", "service", "sslpassword")
 # libpq ignores a password file that group or others can read.
 _CREDENTIAL_ENV = ("PGPASSWORD", "PGSERVICE")
 _PASSWORD_ONLY_FROM_FILE = f"a password comes only from the file {REGISTRY_PASSWORD_FILE_ENV} names"
+_DRIVER_MISSING = (
+    f"{REGISTRY_URL_ENV} selects Postgres, but the database driver is not installed: "
+    "pip install 'agent-coherence[coherent-row]'"
+)
+# One cause for every connect failure: the driver's text is the only thing
+# that tells a wrong password from an unreachable host, and it never leaves.
+_STORE_UNAVAILABLE = "could not reach the store or log in to it"
+_STATE_LOG_REFUSED = (
+    f"{REGISTRY_URL_ENV} selects Postgres, which feeds no state log; "
+    f"start without the state-log sink or unset {REGISTRY_URL_ENV}"
+)
 
 
 @dataclass(frozen=True)
@@ -92,11 +131,7 @@ def _url_parser() -> tuple[Callable[[str], dict[str, str]], type[Exception]]:
         from psycopg import ProgrammingError  # noqa: PLC0415 - deferred so SQLite needs no driver
         from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
     except ImportError:
-        raise BackendBindRefused(
-            BIND_CAUSE_DRIVER_MISSING,
-            f"{REGISTRY_URL_ENV} selects Postgres, but the database driver is not installed: "
-            "pip install 'agent-coherence[coherent-row]'",
-        ) from None
+        raise BackendBindRefused(BIND_CAUSE_DRIVER_MISSING, _DRIVER_MISSING) from None
     return conninfo_to_dict, ProgrammingError
 
 
@@ -174,3 +209,129 @@ def _check_password_file(found: os.stat_result) -> None:
 
 def _refuse_password_file(rule: str) -> NoReturn:
     raise BackendBindRefused(BIND_CAUSE_CONFIG, f"{REGISTRY_PASSWORD_FILE_ENV} {rule}")
+
+
+# --- the bind gate and the registry it opens ---------------------------------
+
+
+@dataclass(frozen=True)
+class RegistryArguments:
+    """The server's arguments for its registry. SQLite is built with all of
+    them. Postgres takes none of them, and a state-log sink refuses it."""
+
+    db_path: Path
+    state_log: Callable[[dict[str, Any]], None] | None = None
+    agent_names: dict[UUID, str] | None = None
+    instance_id: str | None = None
+    on_migrated: Callable[[int], None] | None = None
+
+
+def _sqlite_backend() -> type:
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
+
+    return SqliteArtifactRegistry
+
+
+def _postgres_backend() -> type:
+    # Deferred so a SQLite start never loads the binding.
+    from ccs.coordinator.postgres.registry import PostgresArtifactRegistry  # noqa: PLC0415
+
+    return PostgresArtifactRegistry
+
+
+# The only backends the server is built on; each passes the gate below.
+_BACKENDS: dict[str, Callable[[], type]] = {SQLITE_BACKEND: _sqlite_backend, POSTGRES_BACKEND: _postgres_backend}
+# What the server reads from its registry beyond the registry protocols.
+_SERVER_READS = ("holds_writer_lock", "fold_index_profile")
+_PROTOCOLS = (RegistryBase, SqliteExtended, ForeignWriteDetection)
+# What the server calls on a registry that holds the single-writer lock.
+_FOLD_MEMBERS = ("file_rows_for_fold", "build_fold_index", "merge_fold_group")
+_ABSENT = object()
+
+
+def open_selected_registry(
+    selection: BackendSelection, arguments: RegistryArguments, tenant: str | None = None
+) -> SqliteExtended:
+    """The server's registry on the selected backend, bound under ``tenant``
+    for Postgres, once it passed the gate; otherwise
+    :class:`BackendBindRefused`, :class:`BackendIncomplete` for a backend the
+    gate refuses. Every backend must declare ``complete = True`` and
+    ``is_principal_store_shared``. Postgres is bound requiring the
+    coordinator's own role and is never asked to retain versions."""
+    if selection.kind == POSTGRES_BACKEND and arguments.state_log is not None:
+        raise BackendBindRefused(BIND_CAUSE_STATE_LOG, _STATE_LOG_REFUSED)
+    backend = _BACKENDS[selection.kind]()
+    missing = _class_gaps(backend)
+    if missing:
+        raise BackendIncomplete(missing)
+    if selection.kind == POSTGRES_BACKEND:
+        registry = _bind_postgres(backend, selection, tenant)
+    else:
+        registry = _build_sqlite(backend, arguments)
+    missing = _instance_gaps(registry)
+    if missing:
+        close = getattr(registry, "close", None)
+        if callable(close):
+            close()
+        raise BackendIncomplete(missing)
+    return registry
+
+
+def _class_gaps(backend: type) -> tuple[str, ...]:
+    """What the class lacks or misdeclares, read before anything is built.
+    It checks names, not ``issubclass``: a runtime protocol with a property
+    member cannot take ``issubclass``."""
+    missing = [name for name in (*MEMBER_CLASSIFICATION, *_SERVER_READS) if _declared(backend, name) is _ABSENT]
+    if _declared(backend, "complete") is not True:
+        missing.append("complete")
+    if not isinstance(_declared(backend, "is_principal_store_shared"), bool):
+        missing.append("is_principal_store_shared")
+    return tuple(missing)
+
+
+def _declared(backend: type, name: str) -> object:
+    """``name`` as the nearest class in the hierarchy declares it, or
+    ``_ABSENT``: a value set only on instances is no declaration."""
+    for klass in backend.__mro__:
+        if name in vars(klass):
+            return vars(klass)[name]
+    return _ABSENT
+
+
+def _instance_gaps(registry: Any) -> tuple[str, ...]:
+    """What the built registry lacks. Python 3.11's ``isinstance`` reads
+    every protocol member, properties included, so it runs on a bound one."""
+    missing = [protocol.__name__ for protocol in _PROTOCOLS if not isinstance(registry, protocol)]
+    if registry.holds_writer_lock:
+        missing += [name for name in _FOLD_MEMBERS if not hasattr(registry, name)]
+    return tuple(missing)
+
+
+def _build_sqlite(backend: type, arguments: RegistryArguments) -> Any:
+    return backend(
+        arguments.db_path,
+        state_log=arguments.state_log,
+        agent_names=arguments.agent_names,
+        instance_id=arguments.instance_id,
+        on_migrated=arguments.on_migrated,
+    )
+
+
+def _bind_postgres(backend: type, selection: BackendSelection, tenant: str | None) -> Any:
+    """The binding, bound as the coordinator's own role, or a refusal. Each
+    refusal is raised outside its handler, so it keeps no driver error."""
+    from ccs.coordinator.postgres._wire import PostgresBindingError, PostgresRegistryConfig  # noqa: PLC0415
+
+    config = PostgresRegistryConfig(
+        dsn=selection.url, schema=selection.schema, tenant=tenant, password=selection.password, require_app_role=True
+    )
+    try:
+        return backend(config)
+    except CasRetryable:
+        refusal = BackendBindRefused(BIND_CAUSE_STORE_UNAVAILABLE, _STORE_UNAVAILABLE)
+    except PostgresBindingError as exc:
+        # The binding's own words, which name no URL, user or driver text.
+        refusal = BackendBindRefused(BIND_CAUSE_STORE_REFUSED, str(exc))
+    except ImportError:
+        refusal = BackendBindRefused(BIND_CAUSE_DRIVER_MISSING, _DRIVER_MISSING)
+    raise refusal

@@ -1,15 +1,17 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Which registry backend the coordinator selects, and the refusals it raises
-instead of falling back.
+"""Which registry backend the coordinator selects, the gate every backend
+passes before it is served, and the refusals raised instead of falling back.
 
 Module-level tests run in the default suite and need no driver: where a test
-reaches the URL parse it installs a stand-in for psycopg's parser. Each test
-that needs libpq's own parser carries its own ``real_substrate`` mark and
-skips unless ``CCS_TEST_PG_DSN`` is set and the ``coherent-row`` extra
-(psycopg) is installed. Every test passes its environment as a mapping, so
-none reads or changes the process's own.
+reaches the URL parse it installs a stand-in for psycopg's parser, and where
+it reaches the Postgres binding's connect it installs a fake driver. Each
+test that needs libpq's own parser or a live store carries its own
+``real_substrate`` mark and skips unless ``CCS_TEST_PG_DSN`` is set and the
+``coherent-row`` extra (psycopg) is installed. Every selection test passes its
+environment as a mapping; the one test that sets the process's own does so
+through ``monkeypatch``.
 """
 
 from __future__ import annotations
@@ -20,28 +22,42 @@ import stat
 import sys
 import types
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
+from ccs.adapters.base import CoherenceAdapterCore
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
     SQLITE_BACKEND,
     BackendSelection,
+    RegistryArguments,
+    open_selected_registry,
     read_backend_selection,
     read_password_file,
     selected_backend_kind,
 )
+from ccs.coordinator.registry import ArtifactRegistry
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import (
     BACKEND_BIND_REFUSED_REASON,
     BACKEND_INCOMPLETE_REASON,
     BIND_CAUSE_CONFIG,
     BIND_CAUSE_DRIVER_MISSING,
+    BIND_CAUSE_STATE_LOG,
+    BIND_CAUSE_STORE_REFUSED,
+    BIND_CAUSE_STORE_UNAVAILABLE,
     BIND_REFUSAL_CAUSES,
     BackendBindRefused,
     BackendIncomplete,
     CoherenceError,
 )
+from ccs.core.types import Artifact
+from tests.coordinator._pg_app_role import app_role_store, owner_dsn
 
 _URL = "postgresql://app@db.invalid/ccs"
 _SCHEMA = "ccs_sel_it"
@@ -309,6 +325,352 @@ def test_a_refusal_round_trips_through_pickle(err: BackendBindRefused) -> None:
     assert vars(back) == vars(err)
 
 
+# --- the bind gate and the registry it opens ----------------------------------
+
+_TENANT = "tenant_sel"
+# A store the fake driver below fails to reach, and the words its error
+# carries, as libpq's would; none of them may reach a refusal.
+_STORE_USER = "ccs_sel_login"
+_STORE_HOST = "store.invalid"
+_STORE_PORT = "6543"
+_STORE_URL = f"postgresql://{_STORE_USER}@{_STORE_HOST}:{_STORE_PORT}/ccs"
+_DRIVER_TEXT = "password authentication failed"
+_FOLD_MEMBERS = ("file_rows_for_fold", "build_fold_index", "merge_fold_group")
+# A stub declares a name with this value to leave the name out.
+_LEFT_OUT = object()
+
+
+def _arguments(tmp_path: Path, **extra: object) -> RegistryArguments:
+    return RegistryArguments(db_path=tmp_path / ".coherence" / "state.db", **extra)  # type: ignore[arg-type]
+
+
+def _selection(kind: str) -> BackendSelection:
+    if kind == SQLITE_BACKEND:
+        return BackendSelection(kind=SQLITE_BACKEND)
+    return BackendSelection(kind=POSTGRES_BACKEND, url=_STORE_URL, schema=_SCHEMA, password=_SECRET)
+
+
+@dataclass
+class _Calls:
+    """What a stub backend was asked to do."""
+
+    constructed: list[tuple[tuple[object, ...], dict[str, object]]] = field(default_factory=list)
+    closed: list[object] = field(default_factory=list)
+
+
+def _member(self: object, *args: object, **kwargs: object) -> None:
+    return None
+
+
+# What a complete backend declares beyond the registry members.
+_DECLARATIONS = {
+    "holds_writer_lock": False,
+    "fold_index_profile": None,
+    "complete": True,
+    "is_principal_store_shared": False,
+}
+
+
+def _stub_backend(calls: _Calls, **declared: object) -> type:
+    """A backend class with every registry member and every declaration the
+    gate reads, then ``declared`` over them (``_LEFT_OUT`` drops a name). It
+    has none of the effect-record verbs. Its constructor and ``close`` record
+    into ``calls``."""
+    namespace: dict[str, object] = {name: _member for name in MEMBER_CLASSIFICATION}
+    namespace["close"] = lambda self: calls.closed.append(self)
+    namespace.update(_DECLARATIONS)
+    namespace.update(declared)
+    namespace = {name: value for name, value in namespace.items() if value is not _LEFT_OUT}
+    namespace["__init__"] = lambda self, *args, **kwargs: calls.constructed.append((args, kwargs))
+    return type("StubBackend", (), namespace)
+
+
+@pytest.fixture
+def swap_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[[str, type], None]:
+    """Puts a class in the backend table under ``kind`` for one test."""
+
+    def swap(kind: str, backend: type) -> None:
+        monkeypatch.setitem(backend_selection._BACKENDS, kind, lambda: backend)  # noqa: SLF001
+
+    return swap
+
+
+class _DriverError(Exception):
+    sqlstate: str | None = None
+
+
+@dataclass
+class _RefusingConnection:
+    """A connection whose bind statement fails with ``sqlstate``."""
+
+    sqlstate: str
+    closed: bool = False
+
+    def cursor(self) -> _RefusingConnection:
+        return self
+
+    def __enter__(self) -> _RefusingConnection:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def execute(self, *args: object) -> None:
+        error = _DriverError(f"permission denied for schema {_SCHEMA} on {_STORE_HOST}")
+        error.sqlstate = self.sqlstate
+        raise error
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class _FakeDriver:
+    """psycopg as the binding calls it. ``connect`` records each call, then
+    fails as an unreachable store does or, given ``bind_sqlstate``, answers
+    a connection whose bind statement fails with it."""
+
+    bind_sqlstate: str | None = None
+    connects: list[tuple[tuple[object, ...], dict[str, object]]] = field(default_factory=list)
+
+    def connect(self, *args: object, **kwargs: object) -> _RefusingConnection:
+        self.connects.append((args, kwargs))
+        if self.bind_sqlstate is None:
+            raise _DriverError(
+                f'connection to server at "{_STORE_HOST}", port {_STORE_PORT} failed: '
+                f'FATAL: {_DRIVER_TEXT} for user "{_STORE_USER}" ({_SECRET})'
+            )
+        return _RefusingConnection(self.bind_sqlstate)
+
+
+@pytest.fixture
+def fake_driver(monkeypatch: pytest.MonkeyPatch) -> _FakeDriver:
+    driver = _FakeDriver()
+    module = types.ModuleType("psycopg")
+    module.Error = _DriverError  # type: ignore[attr-defined]
+    module.InterfaceError = type("InterfaceError", (_DriverError,), {})  # type: ignore[attr-defined]
+    module.connect = driver.connect  # type: ignore[attr-defined]
+    module.conninfo = types.SimpleNamespace(conninfo_to_dict=lambda dsn: {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", module)
+    return driver
+
+
+def test_sqlite_is_selected_when_no_url_is_set(no_driver: None, tmp_path: Path) -> None:
+    db_path = tmp_path / ".coherence" / "state.db"
+    registry = open_selected_registry(read_backend_selection({}), RegistryArguments(db_path=db_path))
+    try:
+        assert type(registry) is SqliteArtifactRegistry
+        assert db_path.is_file()
+    finally:
+        registry.close()
+
+
+def test_the_sqlite_registry_declares_what_the_gate_reads() -> None:
+    """Plain class constants, never properties: Python 3.11's ``isinstance``
+    reads every member of a runtime protocol."""
+    assert vars(SqliteArtifactRegistry)["complete"] is True
+    assert vars(SqliteArtifactRegistry)["is_principal_store_shared"] is False
+
+
+def test_sqlite_is_built_with_the_servers_arguments(swap_backend: Callable[[str, type], None], tmp_path: Path) -> None:
+    calls = _Calls()
+    swap_backend(SQLITE_BACKEND, _stub_backend(calls))
+    passed: dict[str, object] = {
+        "state_log": [].append,
+        "agent_names": {},
+        "instance_id": "inst",
+        "on_migrated": lambda version: None,
+    }
+    arguments = _arguments(tmp_path, **passed)
+    registry = open_selected_registry(_selection(SQLITE_BACKEND), arguments)
+    assert calls.constructed == [((arguments.db_path,), passed)]
+    assert calls.closed == [] and registry is not None
+
+
+def test_postgres_is_built_from_the_selection_requiring_the_coordinator_role(
+    swap_backend: Callable[[str, type], None], tmp_path: Path
+) -> None:
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls))
+    open_selected_registry(_selection(POSTGRES_BACKEND), _arguments(tmp_path, instance_id="inst"), tenant=_TENANT)
+    ((args, kwargs),) = calls.constructed
+    # Nothing but the config: retaining versions is never asked of this store.
+    assert kwargs == {}
+    (config,) = args
+    assert (config.dsn, config.schema, config.tenant, config.password) == (_STORE_URL, _SCHEMA, _TENANT, _SECRET)
+    assert config.require_app_role is True
+    assert not (tmp_path / ".coherence").exists()
+
+
+_INCOMPLETE: dict[str, tuple[str, object]] = {
+    **{f"missing_{name}": (name, _LEFT_OUT) for name in sorted(MEMBER_CLASSIFICATION)},
+    "missing_holds_writer_lock": ("holds_writer_lock", _LEFT_OUT),
+    "missing_fold_index_profile": ("fold_index_profile", _LEFT_OUT),
+    "complete_false": ("complete", False),
+    "complete_absent": ("complete", _LEFT_OUT),
+    "complete_one": ("complete", 1),
+    "is_principal_store_shared_absent": ("is_principal_store_shared", _LEFT_OUT),
+    "is_principal_store_shared_one": ("is_principal_store_shared", 1),
+}
+
+
+@pytest.mark.parametrize("case", list(_INCOMPLETE))
+def test_an_incomplete_backend_is_refused_before_any_connection(
+    case: str, swap_backend: Callable[[str, type], None], tmp_path: Path
+) -> None:
+    name, value = _INCOMPLETE[case]
+    calls = _Calls()
+    swap_backend(SQLITE_BACKEND, _stub_backend(calls, **{name: value}))
+    with pytest.raises(BackendIncomplete) as info:
+        open_selected_registry(_selection(SQLITE_BACKEND), _arguments(tmp_path))
+    assert info.value.missing == (name,)
+    assert calls.constructed == []
+
+
+@pytest.mark.parametrize("kind", [SQLITE_BACKEND, POSTGRES_BACKEND])
+def test_a_stub_swapped_into_the_backend_table_is_refused_through_the_servers_call(
+    kind: str, swap_backend: Callable[[str, type], None], fake_driver: _FakeDriver, tmp_path: Path
+) -> None:
+    calls = _Calls()
+    swap_backend(kind, _stub_backend(calls, complete=_LEFT_OUT))
+    with pytest.raises(BackendIncomplete) as info:
+        open_selected_registry(_selection(kind), _arguments(tmp_path), tenant=_TENANT)
+    assert info.value.missing == ("complete",)
+    assert calls.constructed == [] and fake_driver.connects == []
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["declared_on_the_class", "inherited"])
+def test_a_backend_without_the_effect_record_verbs_passes_the_gate(
+    inherited: bool, swap_backend: Callable[[str, type], None], tmp_path: Path
+) -> None:
+    calls = _Calls()
+    backend = _stub_backend(calls)
+    backend = type("DerivedBackend", (backend,), {}) if inherited else backend
+    assert not any(hasattr(backend, verb) for verb in EFFECT_CLASSIFICATION)
+    swap_backend(SQLITE_BACKEND, backend)
+    registry = open_selected_registry(_selection(SQLITE_BACKEND), _arguments(tmp_path))
+    assert type(registry) is backend
+    assert len(calls.constructed) == 1 and calls.closed == []
+
+
+def test_the_in_memory_registry_is_refused_by_the_class_step(
+    swap_backend: Callable[[str, type], None], tmp_path: Path
+) -> None:
+    swap_backend(SQLITE_BACKEND, ArtifactRegistry)
+    with pytest.raises(BackendIncomplete) as info:
+        open_selected_registry(_selection(SQLITE_BACKEND), _arguments(tmp_path))
+    # Declarations only the class step reads, and members of the extended surface.
+    assert {"complete", "is_principal_store_shared", "holds_writer_lock", "close", "status_snapshot"} <= set(
+        info.value.missing
+    )
+
+
+@pytest.mark.parametrize(
+    ("declared", "missing"),
+    [
+        ({"commit_cas": None}, ("RegistryBase", "SqliteExtended")),
+        ({"record_foreign_write": None}, ("ForeignWriteDetection",)),
+        ({"holds_writer_lock": True}, _FOLD_MEMBERS),
+    ],
+    ids=["base_member_none", "detection_member_none", "writer_lock_without_fold_members"],
+)
+def test_a_backend_that_fails_after_construction_is_closed_and_refused(
+    declared: dict[str, object],
+    missing: tuple[str, ...],
+    swap_backend: Callable[[str, type], None],
+    tmp_path: Path,
+) -> None:
+    """Each name resolves on the class, so only the check on the built
+    registry can refuse it: ``isinstance`` against the three registry
+    protocols, and, when it holds the single-writer lock, the fold members
+    the server then calls."""
+    calls = _Calls()
+    swap_backend(SQLITE_BACKEND, _stub_backend(calls, **declared))
+    with pytest.raises(BackendIncomplete) as info:
+        open_selected_registry(_selection(SQLITE_BACKEND), _arguments(tmp_path))
+    assert info.value.missing == missing
+    assert len(calls.constructed) == 1 and len(calls.closed) == 1
+
+
+def _write_strict_mode_files(root: Path) -> None:
+    coherence = root / ".coherence"
+    coherence.mkdir()
+    for name in ("tracked.yaml", "strict_mode.yaml"):
+        (coherence / name).write_text('- "**/*.md"\n')
+
+
+@pytest.mark.parametrize("strict_files", [False, True], ids=["no_policy_files", "strict_mode_files"])
+def test_a_state_log_sink_with_postgres_is_refused_with_no_registry_built(
+    strict_files: bool, fake_driver: _FakeDriver, tmp_path: Path
+) -> None:
+    if strict_files:
+        _write_strict_mode_files(tmp_path)
+    emitted: list[dict] = []
+    arguments = _arguments(tmp_path, state_log=emitted.append, instance_id="inst")
+    with pytest.raises(BackendBindRefused) as info:
+        open_selected_registry(_selection(POSTGRES_BACKEND), arguments, tenant=_TENANT)
+    assert info.value.cause == BIND_CAUSE_STATE_LOG
+    assert "CCS_REGISTRY_URL" in str(info.value)
+    assert fake_driver.connects == []
+    assert not arguments.db_path.exists() and emitted == []
+
+
+def _assert_bind_refusal(err: BackendBindRefused, cause: str) -> None:
+    assert err.cause == cause
+    _assert_not_echoed(err, _STORE_USER, _STORE_HOST, _STORE_PORT, _SECRET, _DRIVER_TEXT, _STORE_URL)
+    # The driver's error is not kept either, so no traceback can print it.
+    assert err.__context__ is None and err.__cause__ is None
+
+
+def test_a_store_that_cannot_be_reached_is_refused_never_falling_back(
+    fake_driver: _FakeDriver, tmp_path: Path
+) -> None:
+    with pytest.raises(BackendBindRefused) as info:
+        open_selected_registry(_selection(POSTGRES_BACKEND), _arguments(tmp_path), tenant=_TENANT)
+    _assert_bind_refusal(info.value, BIND_CAUSE_STORE_UNAVAILABLE)
+    assert "could not reach the store or log in to it" in str(info.value)
+    assert len(fake_driver.connects) == 1
+    assert not (tmp_path / ".coherence").exists()
+
+
+def test_a_store_that_refuses_the_bind_is_refused_in_the_bindings_own_words(
+    fake_driver: _FakeDriver, tmp_path: Path
+) -> None:
+    fake_driver.bind_sqlstate = "42501"
+    with pytest.raises(BackendBindRefused) as info:
+        open_selected_registry(_selection(POSTGRES_BACKEND), _arguments(tmp_path), tenant=_TENANT)
+    _assert_bind_refusal(info.value, BIND_CAUSE_STORE_REFUSED)
+    assert info.value.detail == "the store failed the bind check (sqlstate 42501)"
+    assert not (tmp_path / ".coherence").exists()
+
+
+def test_a_driver_missing_at_construction_is_refused_naming_the_extra(no_driver: None, tmp_path: Path) -> None:
+    with pytest.raises(BackendBindRefused) as info:
+        open_selected_registry(_selection(POSTGRES_BACKEND), _arguments(tmp_path), tenant=_TENANT)
+    _assert_bind_refusal(info.value, BIND_CAUSE_DRIVER_MISSING)
+    assert "coherent-row" in str(info.value)
+
+
+def test_service_imports_no_postgres_symbol() -> None:
+    """The coordinator service stays backend-neutral: the server builds its
+    registry through the selection, and the service never names the
+    binding or its driver."""
+    import ccs.coordinator.service as service  # noqa: PLC0415
+
+    text = Path(service.__file__).read_text(encoding="utf-8").lower()
+    for name in ("postgres", "psycopg", "backend_selection"):
+        assert name not in text, name
+
+
+def test_the_framework_adapters_keep_the_in_memory_registry_whatever_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CCS_REGISTRY_URL", _URL)
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", _SCHEMA)
+    core = CoherenceAdapterCore()
+    assert type(core.registry) is ArtifactRegistry
+
+
 # --- live: libpq's own parser -------------------------------------------------
 
 
@@ -360,3 +722,34 @@ def test_a_percent_encoded_colon_in_the_user_name_is_accepted(live_driver: None)
         None,
     )
 
+
+
+# --- live: the registry the selection opens -------------------------------------
+
+
+@pytest.mark.real_substrate
+def test_postgres_is_selected_when_configured(tmp_path: Path) -> None:
+    """Selected through the environment the coordinator reads, the factory
+    binds the provisioned store as its coordinator role, under the tenant it
+    was given, and builds no SQLite store."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    from ccs.coordinator.postgres.registry import PostgresArtifactRegistry  # noqa: PLC0415
+
+    with app_role_store(dsn) as store:
+        selection = read_backend_selection({"CCS_REGISTRY_URL": store.url(), "CCS_REGISTRY_SCHEMA": store.schema})
+        arguments = _arguments(tmp_path)
+        registry = open_selected_registry(selection, arguments, tenant=_TENANT)
+        artifact = Artifact(id=uuid4(), name="plan.md", version=1)
+        try:
+            assert type(registry) is PostgresArtifactRegistry
+            registry.register_artifact(artifact, "body")
+        finally:
+            registry.close()
+        with psycopg.connect(dsn) as conn:
+            rows = conn.execute(
+                f"SELECT tenant_id, name FROM {store.schema}.artifacts WHERE artifact_id = %s", (artifact.id.hex,)
+            ).fetchall()
+    assert rows == [(_TENANT, "plan.md")]
+    assert not arguments.db_path.exists()

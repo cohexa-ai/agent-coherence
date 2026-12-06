@@ -366,6 +366,12 @@ class PostgresArtifactRegistry(
     # identity a service found unbound can be bound without that service
     # binding it; the service reads this once and caches bound answers only.
     is_principal_store_shared = True
+    # The two attributes the coordinator's server reads beyond the registry
+    # protocols: this registry holds no single-writer lock, so names stay
+    # exact, and keeps no fold index. Plain class attributes, never
+    # properties: Python 3.11's protocol ``isinstance`` reads properties.
+    holds_writer_lock = False
+    fold_index_profile = None
 
     def __init__(self, config: PostgresRegistryConfig, *, retain_versions: bool = False) -> None:
         # The keyword the SQLite registry takes, refused before anything else:

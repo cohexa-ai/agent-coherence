@@ -489,6 +489,7 @@ MUST_PASS = frozenset(
         (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unknown_key]"),
         (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unencodable]"),
         (_SEL, "test_a_percent_encoded_colon_in_the_user_name_is_accepted"),
+        (_SEL, "test_postgres_is_selected_when_configured"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

@@ -121,6 +121,22 @@ def test_class_declares_itself_complete_and_satisfies_every_registry_protocol() 
     assert isinstance(reg, ForeignWriteDetection)
 
 
+def test_the_binding_declares_the_servers_two_extra_reads_as_class_constants() -> None:
+    """The coordinator's server reads ``holds_writer_lock`` and
+    ``fold_index_profile`` from its registry, and the bind gate requires both.
+    The binding holds no single-writer lock and keeps no fold index. Each is
+    a plain class attribute, never a property, so an instance that never ran
+    ``__init__`` still satisfies the three registry protocols on Python 3.11,
+    whose ``isinstance`` reads every member."""
+    assert vars(PostgresArtifactRegistry)["holds_writer_lock"] is False
+    assert vars(PostgresArtifactRegistry)["fold_index_profile"] is None
+    reg = _unbound()
+    assert (reg.holds_writer_lock, reg.fold_index_profile) == (False, None)
+    assert isinstance(reg, RegistryBase)
+    assert isinstance(reg, SqliteExtended)
+    assert isinstance(reg, ForeignWriteDetection)
+
+
 def test_only_the_binding_declares_its_principal_store_shared(tmp_path: Path) -> None:
     """Coordinators on other hosts bind principals in this store, so a
     service on it must not cache an identity it found unbound. The service

@@ -1490,6 +1490,12 @@ class SqliteArtifactRegistry:
     (KTD-11 session-stop release iteration).
     """
 
+    # Declarations the coordinator's bind gate reads before it builds a
+    # registry; every backend must make both. Plain class constants, never
+    # properties: Python 3.11's protocol ``isinstance`` reads properties.
+    complete = True
+    is_principal_store_shared = False
+
     def __init__(
         self,
         db_path: str | Path,
