@@ -517,6 +517,22 @@ def test_reconcile_on_a_value_that_is_not_bytes_holds(stored: object, type_name:
     assert decision.observed_token is None
 
 
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_reconcile_on_a_value_that_is_not_bytes_logs_the_cause_without_the_value(
+    stored: object, type_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    row = CoherentRow(table="workspace_rows", value_column="body", connection=conn)
+    with caplog.at_level("DEBUG", logger="ccs.adapters.coherent_row"):
+        row.reconcile_after_unknown("k", expected_token="5", intended_hash=_sha(b"new"))
+    assert "workspace_rows" in caplog.text
+    assert '"body"' in caplog.text
+    assert type_name in caplog.text
+    if stored is not None:  # a NULL carries no data, and "None" is inside "NoneType"
+        assert repr(stored) not in caplog.text
+        assert str(stored) not in caplog.text
+
+
 @pytest.mark.parametrize("stored", [bytearray(b"new"), memoryview(b"new")])
 def test_reconcile_converges_on_a_bytes_like_value(stored: object) -> None:
     conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
