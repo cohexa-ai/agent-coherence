@@ -223,9 +223,12 @@ def _is_local_host(host: str) -> bool:
     if not host or host.startswith(("/", "@")) or host.lower() == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    # An IPv4-mapped address counts as another host: whether ``is_loopback``
+    # sees through the mapping has differed across Python patch releases.
+    return getattr(address, "ipv4_mapped", None) is None and address.is_loopback
 
 
 def _checked_schema(schema: str) -> str:
@@ -269,8 +272,10 @@ def read_password_file(path: str) -> str:
 # so a refusal keeps no context: the OS error names the path, and a decode
 # error holds the file's bytes.
 def _open_without_following(path: str) -> int | None:
+    # O_NONBLOCK: a FIFO with no writer would hold the open until one appears;
+    # with it, the open returns and the regular-file check refuses the FIFO.
     try:
-        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError:
         return None
 

@@ -3513,14 +3513,15 @@ Postgres already serves is refused (see [The workspace pin](#the-workspace-pin))
 - **A client key named by `sslkey` must be an unencrypted file with mode
   `0600`.**
 - **The server's certificate is verified.** A store reached through a Unix
-  socket, `localhost` or a loopback address is local. Any other store is
-  refused unless `sslmode` is `verify-full` or `verify-ca`, in
-  `CCS_REGISTRY_URL` or, when the URL sets no `sslmode`, in `PGSSLMODE`. Put
-  `sslrootcert` beside it, naming the certificate authority that signed the
-  server's certificate. `require` encrypts the connection but checks no
-  certificate, so it is refused too. Every entry of a `host` or `hostaddr`
-  list counts, and so do `PGHOST` and `PGHOSTADDR` when the URL sets neither
-  key. For a link secured another way, set `CCS_REGISTRY_INSECURE=1`.
+  socket, `localhost` or a loopback address is local; an IPv4-mapped address
+  such as `::ffff:127.0.0.1` is not. Any other store is refused unless
+  `sslmode` is `verify-full` or `verify-ca`, in `CCS_REGISTRY_URL` or, when
+  the URL sets no `sslmode`, in `PGSSLMODE`. Put `sslrootcert` beside it,
+  naming the certificate authority that signed the server's certificate.
+  `require` encrypts the connection but checks no certificate, so it is
+  refused too. Every entry of a `host` or `hostaddr` list counts, and so do
+  `PGHOST` and `PGHOSTADDR` when the URL sets neither key. For a link secured
+  another way, set `CCS_REGISTRY_INSECURE=1`.
 
 Any other libpq key may stay in the URL, such as `port`, `sslcert` or
 `application_name`. The coordinator adds its own `lock_timeout` (1500 ms) and

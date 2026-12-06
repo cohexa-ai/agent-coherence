@@ -29,6 +29,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.request
@@ -352,6 +353,31 @@ def test_a_refused_password_file_refuses_the_selection(stand_in_driver: list[str
     _assert_not_echoed(err, _SECRET)
 
 
+def _read_password_into(path: str, outcome: list[BackendBindRefused]) -> None:
+    try:
+        read_password_file(path)
+    except BackendBindRefused as exc:
+        outcome.append(exc)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_a_fifo_password_file_is_refused_without_waiting_for_a_writer(tmp_path: Path) -> None:
+    """A plain open of a FIFO with no writer waits until one appears, so the
+    start would hang instead of refusing."""
+    path = tmp_path / "registry.password"
+    os.mkfifo(path, 0o600)
+    outcome: list[BackendBindRefused] = []
+    reader = threading.Thread(target=_read_password_into, args=(str(path), outcome), daemon=True)
+    reader.start()
+    reader.join(timeout=5)
+    if reader.is_alive():
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))  # releases the waiting open
+        reader.join(timeout=5)
+        pytest.fail("opening the password file waited for a writer")
+    assert [exc.cause for exc in outcome] == [BIND_CAUSE_CONFIG]
+    assert "is not a regular file" in str(outcome[0])
+
+
 # --- the transport: a store on another host must be verified -----------------
 
 
@@ -365,6 +391,7 @@ def test_a_refused_password_file_refuses_the_selection(stand_in_driver: list[str
         {"host": "db.invalid", "sslmode": "VERIFY-FULL"},
         {"host": "10.0.0.5"},
         {"host": "::ffff:10.0.0.5"},
+        {"host": "::ffff:127.0.0.1"},
         {"hostaddr": "10.0.0.5"},
         {"host": "localhost", "hostaddr": "10.0.0.5"},
         {"host": "127.0.0.1,db.invalid"},
@@ -380,6 +407,7 @@ def test_a_refused_password_file_refuses_the_selection(stand_in_driver: list[str
         "uppercase",
         "routable_ip",
         "mapped_routable_ip",
+        "mapped_loopback",
         "hostaddr_only",
         "hostaddr_beside_localhost",
         "one_of_a_list",
