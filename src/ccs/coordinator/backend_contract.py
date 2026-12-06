@@ -13,10 +13,12 @@ shipped. Nothing here connects to, reads from, or writes to any store.
 It follows the :mod:`ccs.coordinator.registry_protocol` precedent (a module that
 owns Protocols + shared types the two registries re-export). Where that module
 names the registry SURFACE (the 70-member ``RegistryBase`` + ``SqliteExtended``
-Protocols; the 9 detection members sit on their own ``ForeignWriteDetection``),
+Protocols; the 9 detection members sit on their own ``ForeignWriteDetection``,
+and the effect-outcome record's verbs on their own ``EffectRecordStore``),
 this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
-single-writer atomic step (:data:`MEMBER_CLASSIFICATION`), what that atomic step
+single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
+classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
 IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
@@ -106,7 +108,7 @@ class MemberContract:
 
     name: str
     member_class: MemberClass
-    surface: str  # "base" | "sqlite_extended" | "detection"
+    surface: str  # "base" | "sqlite_extended" | "detection" | "effect"
     rationale: str
 
 
@@ -912,7 +914,70 @@ MEMBER_CLASSIFICATION: dict[str, MemberContract] = {
 (R8). Keyed by member name. The key set must equal the 79-member Protocol surface
 exactly — :mod:`tests.test_backend_contract` fails if ``registry_protocol.py``
 gains or loses a member without a matching update here (bidirectional drift
-guard). Includes the ``coordinator_epoch`` property (property-omission teeth)."""
+guard). Includes the ``coordinator_epoch`` property (property-omission teeth).
+The effect-outcome record's verbs are not here: see
+:data:`EFFECT_CLASSIFICATION`."""
+
+
+# The effect-outcome record's verbs, on their own ``EffectRecordStore`` Protocol
+# and so in their own map. Kept out of MEMBER_CLASSIFICATION on purpose: a
+# binding that derives the surface it hosts from that map would otherwise have
+# to host these verbs before it could bind at all, though nothing in the
+# coordination surface depends on them.
+_EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
+    MemberContract(
+        "effect_begin",
+        MemberClass.INDEPENDENT,
+        "effect",
+        "Records the intent to run one external effect under a caller-owned "
+        "key, before it runs: an insert-if-absent of an unknown record, with a "
+        "recorded key refused as decide_effect_begin decides from the stored "
+        "record, whatever the basis. A backend must make the insert and the "
+        "conflict check one atomic step, so that of two racing begins on a key "
+        "exactly one is admitted, and must make it durable before it answers, "
+        "because the caller runs the effect on that answer. Inside that same "
+        "atomic step, before the insert, a begin on a key with no record "
+        "re-checks every basis member against the backend's current rows "
+        "(version, registration, and the owner generation where the member "
+        "carries one; stale_effect_basis_members decides) and refuses "
+        "effect_basis_stale, storing nothing, when any is stale. Not part of "
+        "the single-writer step: it arbitrates no writer, reads no grant state "
+        "(only each basis row's owner-generation counter, read-only) and "
+        "moves no version. It commits before the effect runs, so its critical "
+        "section never spans the external call.",
+    ),
+    MemberContract(
+        "effect_settle",
+        MemberClass.INDEPENDENT,
+        "effect",
+        "Records the outcome reconciled for a key, after the effect: moves "
+        "the record from unknown to confirmed or rejected and keeps the "
+        "settler and the evidence digest, never the evidence, with refusals "
+        "decided by decide_effect_settle in order (not found, reconciler "
+        "only or not owner, already settled). A backend must make the read "
+        "and the write one atomic step fenced on the record still being "
+        "unknown, so two settles never both "
+        "land and a settled record never changes again. The only member that "
+        "produces confirmed or rejected; no other member writes an effect "
+        "record. Outside the single-writer step, and never held across the "
+        "external call.",
+    ),
+    MemberContract(
+        "get_effect_record",
+        MemberClass.READ_ONLY,
+        "effect",
+        "Reads one effect record by key, evidence digest included, or "
+        "nothing for a key never begun. Non-mutating.",
+    ),
+)
+
+EFFECT_CLASSIFICATION: dict[str, MemberContract] = {
+    contract.name: contract for contract in _EFFECT_CONTRACTS
+}
+"""Every ``EffectRecordStore`` member → its :class:`MemberContract`, on the
+``effect`` surface. Its key set equals the Protocol's members exactly:
+:mod:`tests.test_effect_capability_guard` pins the two to each other and to the
+parity test's frozen name set, and fails if any of the three drops a member."""
 
 
 # ---------------------------------------------------------------------------
@@ -1242,6 +1307,20 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "operand of the giver's fence. If not re-homed, a failover forgets every "
         "live handoff, so a giver that handed a path off writes it again as "
         "though it never had -- the lost update the handoff exists to prevent.",
+    ),
+    StateItem(
+        "effect records",
+        Disposition.MUST_REHOME,
+        "durable_registry",
+        "The record of every external effect begun under a caller-owned key "
+        "and how it settled, the operand of the begin refusal. If not "
+        "re-homed, a failover forgets which keys are begun, so a retry after "
+        "an ambiguous timeout is admitted again and fires the effect a second "
+        "time -- the blind second fire the record exists to stop. The "
+        "record's critical section never spans the external effect: begin "
+        "commits before the effect runs, and settle is fenced on the record "
+        "still being unknown after it, so a re-homed backend holds no lock or "
+        "transaction across the external call.",
     ),
     StateItem(
         "reaped-session tombstone (attribution only)",

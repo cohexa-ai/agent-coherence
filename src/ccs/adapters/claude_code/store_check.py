@@ -585,7 +585,8 @@ def _opened(db_path: Path, found: int) -> StoreCheck:
             StoreCheckOutcome.CURRENT, db_path, found, None,
             f"{db_path} is at registry schema {found}; a start opens it unchanged",
         )
-    # The writer open admits only 0..SCHEMA_USER_VERSION, so this is 1..9.
+    # The writer open admits only 0..SCHEMA_USER_VERSION, so this is
+    # 1..SCHEMA_USER_VERSION - 1.
     return _result(
         StoreCheckOutcome.WILL_MIGRATE, db_path, found, None,
         f"{db_path} is at registry schema {found}; a start migrates it to "

@@ -19,43 +19,45 @@ full command-line toolset, and the API reference.
 ## Contents
 
 1. [Installation](#installation)
-2. [Upgrading from 0.15.0](#upgrading-from-0150)
-3. [Upgrading from 0.14.1](#upgrading-from-0141)
-4. [Quick start](#quick-start)
-5. [Limits and boundaries](#limits-and-boundaries)
-6. [Namespace convention](#namespace-convention)
-7. [Strategies](#strategies)
-8. [Observability](#observability)
-9. [State transitions log](#state-transitions-log)
-10. [Content audit log](#content-audit-log)
-11. [Crash recovery](#crash-recovery)
-12. [Version retention and read-at-version](#version-retention-and-read-at-version)
-13. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
-14. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
-15. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
-16. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
-17. [Effect fence over HTTP](#effect-fence-over-http)
-18. [Basis check](#basis-check)
-19. [Caller principal](#caller-principal)
-20. [Targeted grant handoff](#targeted-grant-handoff)
-21. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
-22. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
+2. [Upgrading from 0.16.1](#upgrading-from-0161)
+3. [Upgrading from 0.15.0](#upgrading-from-0150)
+4. [Upgrading from 0.14.1](#upgrading-from-0141)
+5. [Quick start](#quick-start)
+6. [Limits and boundaries](#limits-and-boundaries)
+7. [Namespace convention](#namespace-convention)
+8. [Strategies](#strategies)
+9. [Observability](#observability)
+10. [State transitions log](#state-transitions-log)
+11. [Content audit log](#content-audit-log)
+12. [Crash recovery](#crash-recovery)
+13. [Version retention and read-at-version](#version-retention-and-read-at-version)
+14. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
+15. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
+16. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
+17. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
+18. [Effect fence over HTTP](#effect-fence-over-http)
+19. [Basis check](#basis-check)
+20. [Effect-outcome record](#effect-outcome-record)
+21. [Caller principal](#caller-principal)
+22. [Targeted grant handoff](#targeted-grant-handoff)
+23. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
+24. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
     - [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)
-23. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
-24. [Inline benchmark mode](#inline-benchmark-mode)
-25. [Telemetry](#telemetry)
-26. [Graceful degradation](#graceful-degradation)
-27. [Examples](#examples)
-28. [Real-workload benchmarks](#real-workload-benchmarks)
-29. [Benchmarking your own workload](#benchmarking-your-own-workload)
-30. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
-31. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
-32. [Replay (v0.8.2+)](#replay-v082)
-33. [Command-line tools](#command-line-tools)
-34. [API reference](#api-reference)
-35. [Low-level adapter API](#low-level-adapter-api)
-36. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
-37. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
+25. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
+26. [Inline benchmark mode](#inline-benchmark-mode)
+27. [Telemetry](#telemetry)
+28. [Graceful degradation](#graceful-degradation)
+29. [Examples](#examples)
+30. [Real-workload benchmarks](#real-workload-benchmarks)
+31. [Benchmarking your own workload](#benchmarking-your-own-workload)
+32. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
+33. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
+34. [Replay (v0.8.2+)](#replay-v082)
+35. [Command-line tools](#command-line-tools)
+36. [API reference](#api-reference)
+37. [Low-level adapter API](#low-level-adapter-api)
+38. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
+39. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
 
 ---
 
@@ -97,6 +99,55 @@ pip install "agent-coherence[all]"
 ```
 
 For security-sensitive installs with full transitive hash pinning, see [the security guide](security.md#hash-pinned-install-for-security-sensitive-users) and the bundled `requirements-diagnose.txt`.
+
+---
+
+## Upgrading from 0.16.1
+
+This release moves the workspace store to registry schema 11, which adds the
+table that holds [effect-outcome records](#effect-outcome-record). That step
+cannot be undone, so take a copy of the store first. Every other change is in
+the [CHANGELOG](../CHANGELOG.md).
+
+### Back up `.coherence/` before the first start
+
+This release moves the workspace store from registry schema 10, which 0.16.0
+and 0.16.1 write, to schema 11. Schema 11 adds one table, `effect_records`,
+and changes no other table. A coordinator of this release migrates
+`.coherence/state.db` the first time it opens it, and
+`agent-coherence-workspace` migrates its own `.coherence/workspace.db` the
+same way; a store an embedder opens with `SqliteArtifactRegistry` migrates on
+its first read-write open. There is no step back down: 0.16.0 and 0.16.1
+refuse a store at schema 11 with `SchemaVersionError`, `reason`
+`schema_newer`, and leave the file as it is. From then on the only ways back
+are to upgrade again, or to restore a copy taken before the upgrade and lose
+everything recorded since.
+
+A read-only open never migrates. Until a writer of this release has opened a
+schema-10 store, `SqliteArtifactRegistry(path, read_only=True)` and the tools
+that open a store that way, such as `agent-coherence-replay resolve`, refuse it
+with `reason` `schema_older`. `agent-coherence-coordinator --check-store`
+answers `will_migrate`, exit `11`, for it (see
+[Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts)).
+
+On a workspace the Claude Code plugin's Node coordinator serves, `state.db` is
+that coordinator's own store, which a Python coordinator refuses rather than
+migrates, so only `workspace.db` moves.
+
+To take the copy, follow the four steps under
+[Back up `.coherence/` first](#back-up-coherence-first): stop every Claude
+Code session, `CoherentVolume` process and MCP server that uses the workspace;
+stop the coordinator with `agent-coherence-coordinator
+--prepare-for-migration`; copy the directory with its permissions, for example
+`cp -Rp .coherence /path/to/backup/coherence-0.16.1`, and keep the copy as
+private as the original; then upgrade the package and the plugin. To go back,
+stop the coordinator the same way, put the copy in place of `.coherence/` as a
+real directory, not a link to the copy, and reinstall the release you ran
+before.
+
+Putting the copy back forgets every effect-outcome record begun after it was
+taken, so a begin on one of those keys is admitted again. Reconcile those
+effects with their providers before any caller begins one of them again.
 
 ---
 
@@ -1599,6 +1650,22 @@ creates nothing. Only where `flock` does not exist (Windows, or a file system
 whose `flock` does not work, which logs one warning) does the open proceed
 without the lock, and a second writer is not refused there
 ([#453](https://github.com/Cohexa-ai/agent-coherence/issues/453)).
+
+**Effect-outcome records.** On a file-backed `SqliteArtifactRegistry` store,
+each begin and each
+settle of an [effect-outcome record](#effect-outcome-record) commits in a
+transaction of its own at `synchronous=FULL`, where the store's other writes
+run at `NORMAL`, so a begin or settle that returned has been synced to disk.
+On macOS that transaction also turns on `fullfsync`, because a plain `fsync`
+there returns before the drive has flushed its cache, and the writer turns on
+`checkpoint_fullfsync` when it opens the store, so a checkpoint that copies a
+record into the main file waits for the drive as well. The guarantee goes no
+further than the storage underneath: a drive, controller or virtual disk that
+acknowledges a flush it has not done, and a store on a network filesystem,
+are outside it. Keep a store that holds effect records on a local disk. The
+in-memory `ArtifactRegistry`, and a `SqliteArtifactRegistry` opened on
+`:memory:`, keep effect records only for the life of the process, and a
+begin either admits says so with `durable=False`.
 
 ### Reading a version
 
@@ -4585,6 +4652,313 @@ hold; the figures do not include the wait for the locks.
 - **No record of the answer.** The check keeps no decision log, does not name
   the last writer, does not judge whether the work is right or done, and
   schedules and retries nothing.
+
+## Effect-outcome record
+
+A caller that drives a side effect outside the library (a payment, a deploy, a
+message) can time out or crash after starting it. It then cannot tell "it never
+happened" from "it happened and the answer was lost", and a blind retry can
+fire the effect a second time. An **effect-outcome record** is what the caller
+writes under a key it owns *before* the effect runs, and settles *after* it
+learns the outcome. A begin on a key that is already recorded is refused, never
+admitted again, so a retry learns that the first attempt may already have fired
+instead of firing it again.
+
+The record is offered in process, on `CoordinatorService`, and kept by the
+registry: on disk by a file-backed `SqliteArtifactRegistry` store, and for the
+life of the process by the in-memory `ArtifactRegistry` or a SQLite store
+opened on `:memory:`. There is no HTTP route or MCP tool for it.
+
+### States
+
+| State | Stored | What it says about the effect |
+|---|---|---|
+| `not_attempted` | never | there is no record: the key was never begun on this store, and `get_effect_record` returns `None` |
+| `unknown` | by a begin | begun and not settled: the effect may or may not have happened |
+| `confirmed` | by a settle | the caller reports that the effect happened |
+| `rejected` | by a settle | the caller reports that the effect did not happen; the key stays spent |
+
+The states describe an object outside the library: the charge at a payment
+provider, the deployment, the sent message. The library cannot see that
+object. It stores what the settler reports, and the digest of the evidence the
+settler holds, and **never verifies either**: `confirmed` means the key was
+settled as confirmed, not that the library saw the effect happen. Only
+`effect_settle` moves a record out of `unknown`, and a settled record never
+changes again. The state names are constants in `ccs.core.types`, collected in
+`EFFECT_STATES`.
+
+### Begin, settle and read
+
+| Call | Returns |
+|---|---|
+| `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
+| `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence_digest, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
+| `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key never begun |
+
+The outcome and record types are in `ccs.core.types`. `abort` is a server
+handler's watchdog event; leave it out in process.
+
+```python
+import hashlib
+import json
+import time
+import uuid
+
+from ccs.core.basis import EffectBasisMember
+from ccs.core.types import EffectBeginAdmitted
+
+# Derived from a name the caller keeps across its own restarts; never uuid4() per process.
+INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer")
+
+key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
+payload = json.dumps({"invoice": "0042", "amount": 1200, "currency": "EUR"}, sort_keys=True)
+digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+# Every input the decision read, as read: basis_member gives each its registration,
+# without which a begin cannot see the input deleted and registered again at
+# the same path and version.
+invoice = service.basis_member(invoice_id)  # the artifact id of billing/invoice-0042.md
+basis = [EffectBasisMember(**invoice.member.to_wire())]
+
+begun = service.effect_begin(key, payload_digest=digest, basis_members=basis,
+                             caller=INVOICER, begun_at=time.time())
+if not isinstance(begun, EffectBeginAdmitted):
+    raise RuntimeError(f"not firing: {begun.reason}")  # see "Refusals and what to do"
+if not begun.durable:
+    raise RuntimeError("not firing: this registry forgets the key when the process ends")
+
+# A timeout or a crash from here on leaves the key unknown: reconcile, then settle.
+charge = provider.charge(payload, idempotency_key=key)
+proof = json.dumps({"charge_id": charge.id, "status": charge.status}, sort_keys=True)
+store_proof(key, proof)  # your own record of the outcome; the library never sees it
+service.effect_settle(key, caller=INVOICER, settled_as="confirmed",
+                      evidence_digest=hashlib.sha256(proof.encode("utf-8")).hexdigest(),
+                      settled_at=time.time())
+
+record = service.get_effect_record(key)  # None for a key never begun
+```
+
+**Begin.** `effect_begin` inserts an `unknown` record only when the key has no
+record and every basis member is still current, in one step: of two begins
+racing on one key exactly one is admitted, and the record is committed before
+the call returns. The record holds:
+
+- `key`, the caller's name for the effect, and beside it `key_sha256`, the
+  SHA-256 of the key's UTF-8 bytes, derived from the key;
+- `payload_digest`, the SHA-256 of the payload as 64 lowercase hex digits. The
+  payload itself is never stored, so digest the same form of it every time;
+- `basis`, every input the decision read, in order, each an
+  `EffectBasisMember(path, version, *, owner_generation=None, registration=None, name_kind="file")`
+  from `ccs.core.basis`. It is checked when it is built by the rules a
+  basis-check `BasisMember` follows, and a `BasisMember` converts to one
+  without loss: `EffectBasisMember(**member.to_wire())`. `owner_generation`
+  is `None` when no generation was read, never `0`, which is a real
+  generation. A begin on a fresh key compares the basis with the store (see
+  below), and the admitted begin's basis is stored as given: it records why
+  the effect was decided;
+- `owner`, the `caller` UUID: while no reconciler is named, only a settle
+  that passes the same UUID can settle the key;
+- `begun_at`, wall-clock epoch seconds.
+
+**The basis is re-checked at begin.** On a key with no record, the begin
+compares every basis member with the store in the same step as the insert. It
+uses the [basis check](#basis-check)'s classifier for version and
+registration, plus the owner generation when the member carries one; unlike
+`check_basis` in process, a member without a registration is accepted and
+found by its path. A member that carries a `registration` is found by it, and
+is stale when no record of its path carries it any more: the input was
+deleted, or registered again under a new id (the coordinator always mints
+one; on the durable store the registration is the row id). A member without
+one is found by its path, and is stale when no record, or more than one,
+carries that path. **A member without a registration cannot see its input
+deleted and registered again at the same path and version**: the begin is
+admitted unless the version, or an owner generation the member carries, also
+moved, so pass the registration. A member found is stale when its
+record's version moved, or when the member carries an `owner_generation` and
+the record's moved with the version unchanged (a write grant on the input was
+reclaimed or released); `owner_generation=None` is never compared. Any
+stale member refuses the begin `effect_basis_stale`: the refusal carries
+`record=None` and `stale_members`, every stale member as you passed it, in
+your order, and nothing is stored, so the key stays fresh. Read those inputs
+again, decide again, and begin again. To record an input as the basis check
+does, read it with `CoordinatorService.basis_member(artifact_id)` and convert
+its member: `EffectBasisMember(**read.member.to_wire())`. A key that is
+already recorded answers by its record first, whatever the basis, so a retry
+whose inputs moved still learns that the first attempt may have fired.
+
+**Branch on the outcome's type, never on `record.state`.** An admission and an
+`effect_outcome_unknown` refusal both carry an `unknown` record, and the two
+look alike. A refusal's `record` is the stored one, which shows the stored
+digest, except on `effect_basis_stale`, where it is `None`: the key has no
+record. Nothing was written, and the effect must not run on any refusal.
+
+**Settle.** Once you know the effect's outcome, `effect_settle` moves the
+`unknown` record to `settled_as`, `"confirmed"` or `"rejected"`, at
+`settled_at` (wall-clock epoch seconds). It stores `caller` as `settled_by`
+and `evidence_digest`, a SHA-256 you compute over your own proof of the
+outcome (see [Evidence](#evidence)). Both outcomes need one: for `rejected` it
+is the digest of your proof that the effect was not applied. Who may settle is
+set by the coordinator: while it names a reconciler, only the reconciler may
+(see [Naming a reconciler](#naming-a-reconciler)); while it names none, only
+the key's owner may. Its refusals are checked in this order and write
+nothing: `effect_not_found`; then `effect_reconciler_only` while a reconciler
+is named, or `effect_not_owner` while none is; then `effect_already_settled`.
+Two settles of one key never both land.
+
+**Read.** `get_effect_record(key)` returns the record, or `None` for a key
+never begun: `not_attempted` is never stored. A key outside its
+[bound](#input-bounds) raises `EffectInputInvalid`, as it does for a begin or
+a settle. On SQLite it also works on a read-only open. A record holds no raw
+evidence and no secret, so a refusal carries the stored record whole.
+
+### Refusals and what to do
+
+A refused begin or settle is a returned value, `EffectBeginRefused` or
+`EffectSettleRefused`, carrying a `reason`. The last two rows are raised
+instead, as `EffectInputInvalid` and `EffectRecordUnsupported` from
+`ccs.core.exceptions`, each with a `reason` attribute. Nothing was written in
+any row. Match `reason` on its whole value. The closed set is `EFFECT_REASONS`
+in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
+`EFFECT_SETTLE_REFUSAL_REASONS` beside it.
+
+| `reason` | From | What it means | What to do |
+|---|---|---|---|
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` if it did not |
+| `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
+| `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
+| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
+| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
+| `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys |
+| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
+| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
+| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
+| `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
+
+**A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
+owner, or by the reconciler while one is named. Nothing times it out, and this
+release has no call that lists or releases such keys. Reconcile it: learn from
+the provider whether the effect happened. If it did, settle `confirmed`. If it
+did not, settle `rejected`, and begin the next attempt under a new key.
+
+### The owner must outlive the caller's process
+
+While no reconciler is named, only the identity that began a key can settle
+it. Pass as `caller` an identity the caller can present again after its own
+restart: derive it from a name the caller keeps, such as
+`uuid.uuid5(namespace, name)`, or `session_to_agent_id(session_id)` (see
+[Naming the successor](#naming-the-successor)) for a session id that outlives
+the restart, or read back one it stored. Never mint one per process with
+`uuid.uuid4()`. A caller that does cannot settle, after a crash, the keys its
+earlier process began. To settle the keys of a worker that died, name a
+reconciler (see [Naming a reconciler](#naming-a-reconciler)): it settles any
+key, whoever began it. Without one, since this release has no way to release
+them, those keys stay `unknown` for good. Only UUIDs are stored, and a settle
+compares them in constant time.
+
+### Naming a reconciler
+
+A coordinator may name one identity as the settler of every key:
+
+```python
+RECONCILER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/reconciler")
+service = CoordinatorService(registry, effect_reconciler=RECONCILER)
+```
+
+While a reconciler is named, a settle is taken only when its `caller` is that
+identity, for any key, whoever began it. Every other settle is refused
+`effect_reconciler_only`, the key's owner included, so an agent session can no
+longer mark its own effect `confirmed` or `rejected`. The reconciler, a
+process you run apart from the workers, looks each `unknown` key up with the
+provider and settles it, including the keys of workers that died before they
+settled. While none is named, each key's owner settles it. The service holds
+the reconciler from the moment it is built and passes it to the registry on
+every settle; this release reads it from no configuration file, environment
+variable or route.
+
+### Durable and in-memory admissions
+
+`EffectBeginAdmitted.durable` says whether the record survives a process
+restart. It is `True` on a file-backed `SqliteArtifactRegistry` store, whose
+begin is synced to disk before it returns (see [Durability](#durability) for
+the limits). It is `False` on the in-memory `ArtifactRegistry`, the registry
+`CCSStore` and the framework adapters run on, and on a SQLite store kept in
+memory, such as `SqliteArtifactRegistry(":memory:")`. Neither keeps a record
+past its process: after a restart every key is unrecorded, and a begin of a
+key whose effect may already have fired is admitted again. A caller guarding
+an effect that must not happen twice, one its provider would not deduplicate,
+refuses a non-durable admission and does not fire.
+
+### Keys
+
+All callers that begin on one store share one namespace of keys, whatever
+their owner or basis: a begin by another caller on your key is refused just as
+your own retry would be. Choose keys that name the effect and cannot collide
+with another caller's, such as a prefix for your service and the id of the
+business object, as in `billing/invoice-0042/charge`. A key never names a
+second effect: a `rejected` key stays spent, and a new attempt takes a new
+key. Another store does not know your keys, and neither does this one after
+it is deleted or restored from an older copy.
+
+### Evidence
+
+A settle never hands the library its evidence. You keep the proof of the
+outcome, such as the provider's record of the charge, deployment or message,
+and pass `evidence_digest`, the SHA-256 you compute over it as 64 lowercase
+hex digits. For `rejected`, the proof is a positive answer that the effect was
+not applied, such as the provider reporting no charge under your key, never
+the absence of an answer. The store keeps the digest and the identity that
+settled (`settled_by`), never the proof, and never checks one against the
+other: keep the proof where you can produce it again, and its digest in the
+record tells you whether a proof you hold is the one the settle named. Keep
+credentials, tokens and personal data out of keys and basis paths: the store
+keeps keys and their digests, payload digests, owner and settler ids, basis
+paths and evidence digests with no retention bound and no way to delete one
+record (see [security.md](security.md#effect-outcome-records)).
+
+### Input bounds
+
+Each input is checked before anything is stored (a read checks its key too),
+and a value outside its bound raises `EffectInputInvalid`:
+
+| Input | Bound |
+|---|---|
+| `key` | a string of 1 to 255 UTF-8 bytes (`EFFECT_KEY_MAX_BYTES`), with no NUL |
+| `payload_digest` | 64 lowercase hex digits: a SHA-256 |
+| `basis_members` | 1 to 64 `EffectBasisMember`s (`BASIS_MAX_MEMBERS`), naming each path and each registration once, each path UTF-8 text with no NUL (a name `os.fsdecode` gave a non-UTF-8 file is refused) |
+| `caller` | a `uuid.UUID` |
+| `settled_as` | `"confirmed"` or `"rejected"` |
+| `evidence_digest` | 64 lowercase hex digits: a SHA-256, for `"confirmed"` and `"rejected"` alike |
+| `begun_at` | wall-clock epoch seconds: a finite float, or an int within ±2**53 (exact as a float); never a bool, `None`, NaN or an infinity |
+| `settled_at` | the same bound as `begun_at` |
+
+`EFFECT_KEY_MAX_BYTES` is in `ccs.core.types`, and `BASIS_MAX_MEMBERS` is in
+`ccs.core.basis`.
+
+### What the record does not do
+
+- **It never verifies.** The states and the evidence digests are what the
+  settler reported.
+- **It fires, retries and reconciles nothing.** It records the intent and the
+  outcome; the caller fires the effect, reconciles it with the provider and
+  settles the key.
+- **Nothing is held while the effect runs.** A begin commits before the effect
+  and a settle after it, so no lock or transaction spans the effect.
+- **One instant.** The basis is compared when the begin is admitted; an input
+  that moves after that, while the effect runs, is not seen.
+- **One store.** A record lives in the store the registry opens, as durably as
+  that store (see [Durability](#durability)); the in-memory registry forgets
+  every record when its process ends.
+- **No listing and no release.** No call lists the keys stuck in `unknown` or
+  releases one: only a settle, by the key's owner or by the named reconciler,
+  moves a key.
+- **In process only.** No HTTP route or MCP tool serves the record.
+
+### Upgrading
+
+Records live in their own table, added by registry schema version 11. A store
+migrates on its first read-write open by this release, and earlier releases
+refuse it from then on: back up `.coherence/` first, as
+[Upgrading from 0.16.1](#upgrading-from-0161) describes.
 
 ## Caller principal
 

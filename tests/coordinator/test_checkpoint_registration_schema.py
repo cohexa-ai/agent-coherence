@@ -16,7 +16,11 @@ table and neither column. Pinned here, in the house migration shape:
   v10 columns at the v10 stamp (fails if ``_migrate_v8_to_v9`` stamps the
   constant again), and a v7-origin walk lands all three steps;
 - a failure before the v10 stamp leaves a bootable v9;
-- a v10 stamp without either column is refused as foreign-or-corrupt.
+- a v10 stamp (or a later one) without either column is refused as
+  foreign-or-corrupt.
+
+v11 (the ``effect_records`` table) follows, so every walk here ends at the
+v11 stamp.
 """
 
 from __future__ import annotations
@@ -72,9 +76,10 @@ def _tables(db: Path) -> set[str]:
 
 def _revert_to_v9_shape(db: Path) -> None:
     """A current db rewound to what a v9 build produced: the transfer table
-    (#185) and no #191 columns."""
+    (#185), no #191 columns and no v11 effect table."""
     conn = sqlite3.connect(str(db))
     try:
+        conn.execute("DROP TABLE IF EXISTS effect_records")
         conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN receiver")
         conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN registered_by")
         conn.execute("PRAGMA user_version = 9")
@@ -124,12 +129,12 @@ def _mint(reg: SqliteArtifactRegistry) -> str:
     ).checkpoint_id
 
 
-def test_fresh_db_has_the_columns_at_the_v10_stamp(tmp_path: Path) -> None:
+def test_fresh_db_has_the_columns_at_the_head_stamp(tmp_path: Path) -> None:
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 10
-    assert _user_version(db) == 10
+    assert SCHEMA_USER_VERSION == 11
+    assert _user_version(db) == 11
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 
@@ -159,14 +164,14 @@ def test_a_v9_store_migrates_and_its_manifests_are_unclaimed(tmp_path: Path) -> 
         )
         assert result.retry_of_own_registration is False
         assert reg.get_checkpoint(checkpoint_id).registered_by == controller
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert "transfer_records" in _tables(db)
 
 
-def test_v8_origin_walk_lands_table_and_columns_at_v10(tmp_path: Path) -> None:
+def test_v8_origin_walk_lands_table_and_columns_at_the_head(tmp_path: Path) -> None:
     """THE RE-STAMP TRAP, sixth arming: ``_migrate_v8_to_v9`` must stamp its
-    own literal 9, or a v8-origin db is stamped 10 without the v10 columns and
-    the chained v9->v10 loser-guard no-ops."""
+    own literal 9, or a v8-origin db is stamped past 9 without the v10 columns
+    and the chained v9->v10 loser-guard no-ops."""
     db = tmp_path / "v8.db"
     with SqliteArtifactRegistry(db):
         pass
@@ -176,12 +181,12 @@ def test_v8_origin_walk_lands_table_and_columns_at_v10(tmp_path: Path) -> None:
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert "transfer_records" in _tables(db)
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 
-def test_v7_origin_walk_lands_both_tables_and_columns_at_v10(tmp_path: Path) -> None:
+def test_v7_origin_walk_lands_both_tables_and_columns_at_the_head(tmp_path: Path) -> None:
     """The fifth arming still holds under the sixth: ``_migrate_v7_to_v8``
     stamps its own literal 8, so a v7-origin walk runs all three steps."""
     db = tmp_path / "v7.db"
@@ -193,12 +198,14 @@ def test_v7_origin_walk_lands_both_tables_and_columns_at_v10(tmp_path: Path) -> 
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert {"caller_principals", "transfer_records"} <= _tables(db)
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 
 def test_a_crash_before_the_v10_stamp_leaves_a_bootable_v9(tmp_path: Path) -> None:
+    """The step stamps its own literal 10 now that v11 follows it, so that is
+    the statement the crash intercepts."""
     db = tmp_path / "crash.db"
     with SqliteArtifactRegistry(db):
         pass
@@ -233,25 +240,33 @@ def test_a_crash_before_the_v10_stamp_leaves_a_bootable_v9(tmp_path: Path) -> No
     assert "registered_by" not in _checkpoint_columns(db)
     with SqliteArtifactRegistry(db):
         pass
-    assert _user_version(db) == 10
+    assert _user_version(db) == 11
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 
+@pytest.mark.parametrize("stamp", range(10, SCHEMA_USER_VERSION + 1))
 @pytest.mark.parametrize("column", ["receiver", "registered_by"])
-def test_a_v10_stamp_without_a_column_is_refused(tmp_path: Path, column: str) -> None:
-    """Each column is probed on its own: a v10 store missing either one is
-    foreign-or-corrupt, with a control that a genuine v10 opens."""
+def test_a_v10_stamp_without_a_column_is_refused(
+    tmp_path: Path, column: str, stamp: int
+) -> None:
+    """Each column is probed on its own: a store at v10 or later missing either
+    one is foreign-or-corrupt, with a control that a genuine store opens.
+    Every stamp the probe covers is forged, each in the shape that version's
+    build wrote, so a probe narrowed to fewer stamps fails here."""
     genuine, forged = tmp_path / "genuine.db", tmp_path / "forged.db"
     for db in (genuine, forged):
         with SqliteArtifactRegistry(db):
             pass
     conn = sqlite3.connect(str(forged))
     try:
+        if stamp < 11:
+            conn.execute("DROP TABLE effect_records")
         conn.execute(f"ALTER TABLE workspace_checkpoints DROP COLUMN {column}")
+        conn.execute(f"PRAGMA user_version = {stamp}")
         conn.commit()
     finally:
         conn.close()
-    assert _user_version(forged) == 10
+    assert _user_version(forged) == stamp
 
     with SqliteArtifactRegistry(genuine):
         pass
