@@ -111,7 +111,7 @@ requires-dist = [
     { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.8" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-    { name = "setuptools", marker = "extra == 'dev'", specifier = ">=68.0" },
+    { name = "setuptools", marker = "extra == 'dev'", specifier = ">=77.0" },
 ]
 provides-extras = ["dev", "conformance", "langgraph", "crewai", "otel", "langsmith", "benchmark", "diagnose", "openai", "openai-agents", "mistral", "mcp", "coherent-row", "coherent-object", "all"]
 

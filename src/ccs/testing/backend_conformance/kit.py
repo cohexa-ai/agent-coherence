@@ -87,10 +87,16 @@ accidentally turn restart-survival into a must-match assertion; the type won't
 let them).
 
 The :class:`RegistryFactory` protocol is deliberately narrow (mint one arm, close
-handles) so a degraded-stub factory (``tests/test_kit_teeth.py``) plugs in
-identically — the teeth test runs the SAME single-writer scenario against a
-wrapper whose ``commit_cas`` skips the grant arbitration, and the scenario FAILS
-it (proving the kit discriminates).
+handles) so a degraded-stub factory (the repository's
+``tests/backend_conformance/test_kit_teeth.py``) plugs in identically — the
+teeth test runs the SAME single-writer scenario against a wrapper whose
+``commit_cas`` skips the grant arbitration, and the scenario FAILS it (proving
+the kit discriminates).
+
+This module ships in the package, so a backend outside this repository runs the
+same scenarios against an installed wheel. It never imports from the
+repository's test tree, and it imports and runs without pytest. A foreign
+backend passes its own :class:`RegistryFactory` to each scenario function.
 """
 
 from __future__ import annotations
@@ -101,12 +107,15 @@ import sys
 import threading
 import time
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
 
+from ccs.coordinator import sqlite_registry as _sqlite_registry_module
 from ccs.coordinator.backend_contract import R18_LIVENESS_SOURCE, LivenessSourceObligation
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import BasisMoved, TransferRequest
@@ -210,22 +219,49 @@ class InMemoryFactory:
         return None
 
 
+#: Serializes the swap below, so two threads minting handles at once cannot
+#: restore each other's saved lock function out of order.
+_WRITER_LOCK_SWAP = threading.Lock()
+
+
+@contextmanager
+def _without_the_single_writer_lock() -> Iterator[None]:
+    """Open read-write handles that skip the store's single-writer lock.
+
+    Every read-write :class:`SqliteArtifactRegistry` takes an exclusive lock
+    beside its store, so a second handle on the same file is refused with
+    ``StoreHeldError``. The concurrency arm needs two: what it proves is what
+    the store's own transactions arbitrate between two writers, as on a file
+    system with no ``flock``. The lock is taken only while a handle opens, so
+    it is skipped only for the handles opened inside this block.
+    """
+    with _WRITER_LOCK_SWAP:
+        saved = _sqlite_registry_module._take_writer_lock
+        _sqlite_registry_module._take_writer_lock = lambda _db_path: None
+        try:
+            yield
+        finally:
+            _sqlite_registry_module._take_writer_lock = saved
+
+
 @dataclass
 class SqliteFactory:
     """Mints :class:`SqliteArtifactRegistry` handles over ONE db file under
     ``tmp_path`` (isolated per test; never the shared ``state.db``, never a
     ``user_version`` bump, never a foreign-lineage marker). Tracks every handle so
     :meth:`close_all` closes them at teardown. Two calls return two INDEPENDENT
-    handles on the SAME file — the real two-connection concurrency arm."""
+    handles on the SAME file — the real two-connection concurrency arm — so the
+    handles open without the store's single-writer lock."""
 
     tmp_path: Path
     retain_versions: bool = True
     _handles: list[SqliteArtifactRegistry] = field(default_factory=list)
 
     def __call__(self) -> SqliteArtifactRegistry:
-        reg = SqliteArtifactRegistry(
-            self.tmp_path / "conformance.db", retain_versions=self.retain_versions
-        )
+        with _without_the_single_writer_lock():
+            reg = SqliteArtifactRegistry(
+                self.tmp_path / "conformance.db", retain_versions=self.retain_versions
+            )
         self._handles.append(reg)
         return reg
 

@@ -25,8 +25,15 @@ assert the load-bearing properties this unit shipped.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import textwrap
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -130,6 +137,87 @@ def test_release_workflow_generates_sbom() -> None:
     assert "cyclonedx" in text.lower(), (
         "release.yml must generate a CycloneDX SBOM"
     )
+
+
+_SBOM_STEP = "Generate CycloneDX SBOM"
+
+# Records how it was called, then writes the distribution names the probed
+# interpreter can see where the real tool would write the SBOM.
+_CYCLONEDX_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    printf '%s\\n' "$@" > "$AC_STUB_CYCLONEDX_ARGS"
+    [ "$1" = environment ] && [ $# -eq 2 ] || exit 2
+    exec "$2" -I -c 'import importlib.metadata as m, json; print(json.dumps(sorted(d.metadata["Name"] for d in m.distributions())))'
+    """
+)
+
+
+def _sbom_step_script() -> str:
+    build = yaml.safe_load(RELEASE_WORKFLOW.read_text())["jobs"]["build"]
+    steps = [step for step in build["steps"] if step.get("name") == _SBOM_STEP]
+    assert len(steps) == 1, f"the build job has {len(steps)} {_SBOM_STEP!r} steps"
+    return steps[0]["run"]
+
+
+def _probe_wheel(dist: Path) -> None:
+    """A dependency-free wheel, so the step's install needs no index."""
+    dist_info = "sbomprobe-1.0.dist-info"
+    files = {
+        "sbomprobe/__init__.py": "",
+        f"{dist_info}/METADATA": "Metadata-Version: 2.1\nName: sbomprobe\nVersion: 1.0\n",
+        f"{dist_info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record = "".join(f"{name},,\n" for name in files) + f"{dist_info}/RECORD,,\n"
+    with zipfile.ZipFile(dist / "sbomprobe-1.0-py3-none-any.whl", "w") as wheel:
+        for name, body in files.items():
+            wheel.writestr(name, body)
+        wheel.writestr(f"{dist_info}/RECORD", record)
+
+
+@pytest.mark.serial
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the step runs under bash, as on the runner")
+def test_sbom_lists_only_what_installing_the_wheel_installs(tmp_path: Path) -> None:
+    """Run the release step itself: the SBOM tool must be pointed at a fresh
+    environment holding the built wheel and nothing else, never at the
+    runner's own environment, where the build tools and the SBOM tool live."""
+    work = tmp_path / "work"
+    (work / "dist").mkdir(parents=True)
+    _probe_wheel(work / "dist")
+    (work / "dist" / "agent_coherence-0.0.0.tar.gz").write_text("an sdist the step must not install")
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    # A wrapper, not a link: the interpreter must still find its own venv.
+    (stub_bin / "python").write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    (stub_bin / "cyclonedx-py").write_text(_CYCLONEDX_STUB)
+    for tool in ("python", "cyclonedx-py"):
+        (stub_bin / tool).chmod(0o755)
+    args_file = tmp_path / "cyclonedx-args"
+    env = {
+        **os.environ,
+        "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "RUNNER_TEMP": str(runner_temp),
+        "AC_STUB_CYCLONEDX_ARGS": str(args_file),
+        # The probe has no dependencies; never reach for an index from a test.
+        "PIP_NO_INDEX": "1",
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    }
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _sbom_step_script()],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0, proc.stderr
+    mode, probed = args_file.read_text().splitlines()
+    assert mode == "environment"
+    # A fresh environment under the runner's temp directory, not the runner's own.
+    assert runner_temp in Path(probed).parents
+    assert json.loads((work / "sbom.cyclonedx.json").read_text()) == ["sbomprobe"]
 
 
 # ---------------------------------------------------------------------------

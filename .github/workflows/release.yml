@@ -60,6 +60,7 @@ jobs:
 
     outputs:
       prerelease: ${{ steps.release-tag.outputs.prerelease }}
+      latest: ${{ steps.release-tag.outputs.latest }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -72,11 +73,15 @@ jobs:
       # Fails unless the tag is v{__version__}, and refuses a .devN version
       # outright. For aN / bN / rcN it sets prerelease=true, which the
       # github-release job passes on and publish-mcp.yml reads back from the
-      # GitHub release to keep pre-releases off the MCP Registry.
+      # GitHub release to keep pre-releases off the MCP Registry. It sets
+      # latest=true only for a final release at or above this repository's
+      # latest GitHub release, read through gh: a fix released on an older
+      # support line leaves the newer line Latest.
       - name: Verify tag matches package version
         id: release-tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python -m pip install packaging
           python tools/check_release_tag.py
@@ -92,10 +97,14 @@ jobs:
       - name: Check distribution metadata
         run: python -m twine check dist/*
 
+      # The SBOM describes what installing the wheel installs: the built wheel
+      # and its dependencies, alone in an environment with no pip, no build
+      # tools and no SBOM tool in it.
       - name: Generate CycloneDX SBOM
         run: |
-          python -m pip install -e ".[diagnose]"
-          cyclonedx-py environment > sbom.cyclonedx.json
+          python -m venv --without-pip "$RUNNER_TEMP/sbom-env"
+          python -m pip --python "$RUNNER_TEMP/sbom-env/bin/python" install dist/*.whl
+          cyclonedx-py environment "$RUNNER_TEMP/sbom-env/bin/python" > sbom.cyclonedx.json
 
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -165,3 +174,4 @@ jobs:
             sbom/sbom.cyclonedx.json
           generate_release_notes: true
           prerelease: ${{ needs.build.outputs.prerelease }}
+          make_latest: ${{ needs.build.outputs.latest }}

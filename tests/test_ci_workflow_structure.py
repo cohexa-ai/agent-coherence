@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -1008,3 +1009,102 @@ def test_the_real_postgres_guard_judges_every_run_and_nothing_swallows_a_failure
     upload = _real_pg_step(REAL_PG_UPLOAD_STEP)["with"]
     assert upload["path"] == REAL_PG_REPORT
     assert not upload["name"].startswith("test-results-")
+
+
+# ---------------------------------------------------------------------------
+# Support lines: release/** pull requests get CI and the stored-format check
+# ---------------------------------------------------------------------------
+
+SUPPORT_LINE_JOB = "architecture"
+SUPPORT_LINE_STEP = "Check the support line keeps its stored formats"
+
+
+def _support_line_step() -> dict[str, Any]:
+    steps = [step for step in _jobs()[SUPPORT_LINE_JOB]["steps"] if step.get("name") == SUPPORT_LINE_STEP]
+    assert len(steps) == 1, f"{SUPPORT_LINE_JOB} has {len(steps)} {SUPPORT_LINE_STEP!r} steps"
+    return steps[0]
+
+
+def test_pull_requests_into_a_support_line_run_ci() -> None:
+    triggers = _triggers(_workflow())
+    assert "release/**" in triggers["pull_request"]["branches"]
+
+
+def test_the_stored_format_check_runs_only_for_a_support_line() -> None:
+    """``base_ref`` is empty on a push, so the step runs on pull requests into
+    ``release/**`` and nowhere else; it reaches the script through the
+    environment, as the other ref inputs do."""
+    step = _support_line_step()
+    assert step["if"] == "startsWith(github.base_ref, 'release/')"
+    assert step["env"] == {"BASE_REF": "${{ github.base_ref }}"}
+    assert 'python tools/check_release_tag.py --support-line "$BASE_REF"' in step["run"]
+
+
+def _git_in(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+
+
+def _formats(root: Path, sqlite: int) -> None:
+    sqlite_file = root / "src" / "ccs" / "coordinator" / "sqlite_registry.py"
+    sqlite_file.parent.mkdir(parents=True, exist_ok=True)
+    sqlite_file.write_text(f"SCHEMA_USER_VERSION = {sqlite}\n")
+    vocab = root / "src" / "ccs" / "coordinator" / "postgres" / "_vocab.py"
+    vocab.parent.mkdir(parents=True, exist_ok=True)
+    vocab.write_text("SCHEMA_VERSION = 1\n")
+
+
+@pytest.mark.parametrize(("sqlite_on_line", "expected"), [(11, 0), (12, 1)])
+def test_the_stored_format_step_reads_the_base_tag_from_a_shallow_checkout(
+    tmp_path: Path, sqlite_on_line: int, expected: int
+) -> None:
+    """Run the step as CI does: in a depth-1 clone with no tags, it must fetch
+    the base release's tag and compare against it."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git_in(origin, "init", "-q", "-b", "main")
+    (origin / "tools").mkdir()
+    (origin / "tools" / "check_release_tag.py").write_text(
+        (REPO_ROOT / "tools" / "check_release_tag.py").read_text()
+    )
+    _formats(origin, 11)
+    _git_in(origin, "add", "-A")
+    _git_in(origin, "commit", "-q", "-m", "0.17.0")
+    _git_in(origin, "tag", "-a", "v0.17.0", "-m", "v0.17.0")
+    _git_in(origin, "checkout", "-q", "-b", "release/0.17.x")
+    (origin / "notes.txt").write_text("a fix\n")
+    _git_in(origin, "add", "-A")
+    _git_in(origin, "commit", "-q", "-m", "fix")
+
+    work = tmp_path / "work"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth=1", "--no-tags", "--branch", "release/0.17.x",
+         origin.as_uri(), str(work)],
+        check=True, capture_output=True, text=True,
+    )
+    _formats(work, sqlite_on_line)
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "python").write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    (stub_bin / "python").chmod(0o755)
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _support_line_step()["run"]],
+        cwd=work,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "BASE_REF": "release/0.17.x",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+    assert "v0.17.0" in proc.stdout + proc.stderr

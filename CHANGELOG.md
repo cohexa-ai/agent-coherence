@@ -221,6 +221,26 @@ Alpha — APIs may change before `v1.0`.
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
+- **The backend conformance kit ships in the package, as
+  `ccs.testing.backend_conformance.kit`.** A registry backend written outside
+  this repository can run the same MUST-MATCH and declared-behaviour
+  scenarios against an installed wheel, without this repository's test tree
+  and without pytest; `pip install 'agent-coherence[conformance]'` adds pytest
+  for your own runner. Each scenario takes a factory you write for your
+  backend. The kit's `SqliteFactory` now opens its handles on one store
+  without the store's single-writer lock itself, so the shipped SQLite arm
+  runs from an installed wheel as it does in this repository. See the guide's
+  "Backend conformance kit" section.
+- **A public-API manifest, computed from the installed package.** The module
+  `ccs.testing.public_api` ships in the wheel and computes the manifest from
+  the installed package: `python -m ccs.testing.public_api` prints it as
+  JSON, and `build_manifest()` returns it. It lists every public module and
+  the names it makes public (its `__all__`, or else its own top-level names
+  that do not start with `_`), and the registry members that can change
+  stored state, read from `SqliteArtifactRegistry`. It reads the source files
+  and imports nothing else from `ccs`, so a tool that checks code built on
+  this package gets the public surface of the exact version installed. See
+  the guide's "Public API manifest" section.
 
 ### Changed
 
@@ -337,6 +357,36 @@ Alpha — APIs may change before `v1.0`.
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's
   "Upgrading from 0.16.1" section gives the steps.
+- **The wheel carries the Apache-2.0 `LICENSE` file.** It ships as
+  `agent_coherence-X.Y.Z.dist-info/licenses/LICENSE`, and the metadata
+  declares `License-Expression: Apache-2.0` with `License-File: LICENSE`
+  (PEP 639); earlier wheels named the licence but held out the file. Building
+  from source now needs setuptools 77 or newer, which build isolation fetches
+  by default.
+- **The release SBOM lists what installing the wheel installs.** The release
+  workflow now installs the built wheel alone into a new environment, with no
+  pip, build tools or SBOM tool in it, and runs `cyclonedx-py` against that
+  environment, so `sbom.cyclonedx.json` lists `agent-coherence` and the
+  dependencies of `pip install agent-coherence`. Earlier SBOMs were taken from
+  the release job's own environment and also listed the build and SBOM tools
+  and the `[diagnose]` extra's dependencies.
+- **A release below the latest release stays off Latest and off the MCP
+  Registry.** The release workflow marks a GitHub release Latest only when it
+  is a final release at or above the repository's latest GitHub release, read
+  from GitHub rather than from the checkout's tags; when that cannot be read,
+  the release is not marked. The MCP Registry workflow publishes a release
+  only while it is the latest. A fix released on an older `release/X.Y.x`
+  line therefore leaves the newer line as Latest and on the registry.
+- **Support-line branches get CI and keep their stored formats.** Pull
+  requests into `release/**` now run CI. For one, CI also checks that the
+  line keeps the SQLite store's `user_version` and the Postgres schema's
+  `schema_version()` of its base release `vX.Y.0` (`python
+  tools/check_release_tag.py --support-line release/X.Y.x`), since a line
+  takes no store migration. Once a `release/` branch exists, the pre-release
+  readiness check (`tools/check_release_readiness.py`, run before every
+  release) also fails unless an active branch ruleset covering `release/**`
+  requires a pull request; until then it passes and says no release branch
+  exists yet. See "Release lines" in `docs/security.md`.
 
 ### Fixed
 

@@ -887,9 +887,53 @@ the version-scoped expectation above.
 
 ## CycloneDX SBOM
 
-Each GitHub Release attaches a CycloneDX SBOM (`sbom.cyclonedx.json`) listing
-the full transitive dependency surface at build time. Diff across releases to
-see dependency-graph changes. Generated in CI via `cyclonedx-py environment`.
+Each GitHub Release attaches a CycloneDX SBOM (`sbom.cyclonedx.json`) that
+lists what installing the release's wheel installs: `agent-coherence` and
+every dependency of `pip install agent-coherence`, with no extras. The release
+workflow builds the wheel, installs it into a new virtual environment that has
+nothing else in it (no pip, no build tools, no SBOM tool), and runs
+`cyclonedx-py environment` against that environment's interpreter. Diff the
+SBOMs of two releases to see how the install closure changed. Optional extras
+such as `[diagnose]` are not in it; for a reproducible `[diagnose]` install,
+use the hash-pinned `requirements-diagnose.txt` above.
+
+Releases up to and including 0.16.1 attached an SBOM generated from the
+release job's own environment, which also listed the build and SBOM tools
+and the `[diagnose]` extra's dependencies.
+
+## License files
+
+The wheel carries the Apache-2.0 licence as
+`agent_coherence-X.Y.Z.dist-info/licenses/LICENSE`, and its metadata declares
+`License-Expression: Apache-2.0`. The Unicode License that covers the case
+folding table ships beside the table, at `ccs/core/fold_data/LICENSE-UNICODE`.
+Wheels up to and including 0.16.1 declared the licence in their metadata but
+did not carry the `LICENSE` file.
+
+## Release lines
+
+A release line is a public branch named `release/X.Y.x`, cut at release
+`vX.Y.0`, that takes fixes for that release. None has been cut yet; when one
+is, `SECURITY.md` lists the maintained lines. What holds for every line:
+
+- **Every release from a line is a public release.** It is tagged on the
+  public branch and built, attested and published to PyPI by the same release
+  workflow as any other release, so a fix on a line is public when it ships.
+- **Fixes arrive by pull request.** Pull requests into `release/**` run the
+  same CI as pull requests into `dev`. Once a `release/` branch exists on
+  GitHub, the pre-release readiness check fails unless an active branch
+  ruleset covering `release/**` requires a pull request. While none exists
+  the check passes and says so; when it cannot list the branches, it fails.
+- **No store migration.** A line keeps the stored formats of `vX.Y.0`: the
+  SQLite store's `user_version` and the Postgres schema's `schema_version()`.
+  CI fails a pull request into the line that changes either.
+- **The newest line stays Latest.** A release from an older line goes to PyPI
+  with its attestation, and its GitHub release carries its SBOM, like any
+  other release. But that GitHub release is not marked Latest, and the
+  release is not published to the MCP Registry, which keeps the newest
+  line's version. Only a final release at or above the repository's latest
+  GitHub release is marked Latest; when the latest release cannot be read,
+  the new release is not marked.
 
 ## Supply-chain threat model
 

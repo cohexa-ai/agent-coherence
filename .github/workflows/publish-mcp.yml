@@ -64,6 +64,12 @@ jobs:
       # release.yml sets the flag: an older commit's release.yml, or a release
       # made by hand without the box ticked, leaves it false. A dev version
       # fails the job, and any name but a plain final version is skipped.
+      #
+      # A final release is published only while it is the repository's latest
+      # GitHub release. release.yml marks a release Latest only when it is at
+      # or above the latest, so a fix released on an older support line is
+      # skipped and the registry keeps the newer line. A latest release that
+      # cannot be read fails the job.
       - name: Resolve the released tag
         id: release
         env:
@@ -88,17 +94,29 @@ jobs:
           if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$'; then
             prerelease=true
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          publish=true
           if [ "$prerelease" = "true" ]; then
+            publish=false
             echo "::notice::$tag is a pre-release; not publishing it to the MCP Registry"
+          else
+            latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+            if [ -z "$latest" ]; then
+              echo "Could not tell which release is the latest" >&2
+              exit 1
+            fi
+            if [ "$latest" != "$tag" ]; then
+              publish=false
+              echo "::notice::$tag is not the latest release ($latest); not publishing it to the MCP Registry"
+            fi
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
       # The registry refuses a version it already holds, so the manifest has to
       # track the released version rather than whatever was last committed.
       # Both fields matter: the server version and the pypi package version.
       - name: Sync server.json version to the released tag
-        if: steps.release.outputs.prerelease == 'false'
+        if: steps.release.outputs.publish == 'true'
         env:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
@@ -108,14 +126,14 @@ jobs:
           mv server.json.tmp server.json
 
       - name: Install mcp-publisher
-        if: steps.release.outputs.prerelease == 'false'
+        if: steps.release.outputs.publish == 'true'
         run: |
           curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
 
       - name: Authenticate to the registry via OIDC
-        if: steps.release.outputs.prerelease == 'false'
+        if: steps.release.outputs.publish == 'true'
         run: ./mcp-publisher login github-oidc
 
       - name: Publish
-        if: steps.release.outputs.prerelease == 'false'
+        if: steps.release.outputs.publish == 'true'
         run: ./mcp-publisher publish

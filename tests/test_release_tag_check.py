@@ -10,7 +10,12 @@
 * ``aN`` / ``bN`` / ``rcN`` go to PyPI (pip skips them unless asked) and
   become a GitHub *pre-release*;
 * ``publish-mcp.yml`` reads that flag back from the GitHub release and keeps
-  pre-releases off the MCP Registry.
+  pre-releases off the MCP Registry;
+* only a final release at or above the repository's latest GitHub release is
+  marked Latest, and only the latest release reaches the MCP Registry, so a
+  fix released on an older support line leaves the newer line in place;
+* a ``release/X.Y.x`` support line keeps the stored-format versions of its
+  base release ``vX.Y.0``.
 
 The tool is loaded by file path (``tools/`` is not a package). The workflow
 wiring is read from the YAML itself, and the registry workflow's resolve step
@@ -108,11 +113,18 @@ def _package_init(tmp_path: Path, version: str) -> Path:
 
 
 def _run_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tag: str, version: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tag: str,
+    version: str,
+    remote_latest: str | None = "v0.14.1",
 ) -> tuple[int, str]:
     output = tmp_path / "github_output"
     output.touch()
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/agent-coherence")
+    monkeypatch.setattr(tool, "fetch_latest_release_tag", lambda _repo: remote_latest)
     code = tool.main(["--tag", tag, "--package-init", str(_package_init(tmp_path, version))])
     return code, output.read_text()
 
@@ -126,7 +138,134 @@ def test_main_writes_the_prerelease_output(
 ) -> None:
     code, output = _run_main(tmp_path, monkeypatch, tag=tag, version=version)
     assert code == 0
-    assert output == f"prerelease={expected}\n"
+    assert f"prerelease={expected}\n" in output
+
+
+# ---------------------------------------------------------------------------
+# Latest: a final release at or above the remote's latest release
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tag", "remote_latest", "expected"),
+    [
+        ("v0.17.0", "v0.16.1", "true"),
+        ("v1.0.0", "v0.16.1", "true"),
+        # A re-run of the release that is already the latest keeps the mark.
+        ("v0.16.1", "v0.16.1", "true"),
+        # A fix on an older support line, released after a newer line.
+        ("v0.16.2", "v0.17.0", "false"),
+        ("v0.8.4.1", "v0.16.1", "false"),
+        # Cannot tell is not latest: no lookup answer, or one that is no version.
+        ("v0.17.0", None, "false"),
+        ("v0.17.0", "nightly", "false"),
+        ("v0.17.0", "v0.17.0.dev0x", "false"),
+    ],
+)
+def test_main_marks_latest_only_at_or_above_the_remote_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str, remote_latest: str | None, expected: str
+) -> None:
+    code, output = _run_main(
+        tmp_path, monkeypatch, tag=tag, version=tag[1:], remote_latest=remote_latest
+    )
+    assert code == 0
+    assert output.splitlines() == ["prerelease=false", f"latest={expected}"]
+
+
+def test_main_never_marks_a_prerelease_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GitHub cannot mark a pre-release Latest; asking it to would fail the release."""
+    code, output = _run_main(
+        tmp_path, monkeypatch, tag="v0.18.0rc1", version="0.18.0rc1", remote_latest="v0.17.0"
+    )
+    assert code == 0
+    assert output.splitlines() == ["prerelease=true", "latest=false"]
+
+
+def test_main_without_a_repository_does_not_mark_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = tmp_path / "github_output"
+    output.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+
+    def _no_lookup(_repo: str) -> str | None:
+        raise AssertionError("no repository was given, so nothing may be looked up")
+
+    monkeypatch.setattr(tool, "fetch_latest_release_tag", _no_lookup)
+    code = tool.main(["--tag", "v0.17.0", "--package-init", str(_package_init(tmp_path, "0.17.0"))])
+    assert code == 0
+    assert output.read_text().splitlines() == ["prerelease=false", "latest=false"]
+    assert "not marked Latest" in capsys.readouterr().out
+
+
+_GH_LATEST_STUB = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    echo "$*" >> "$AC_STUB_GH_LOG"
+    if [ -n "${AC_STUB_GH_FAIL:-}" ]; then
+      echo "HTTP 404: Not Found" >&2
+      exit 1
+    fi
+    printf '%s\\n' "$AC_STUB_LATEST"
+    """
+)
+
+
+def _stub_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Path:
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "gh").write_text(_GH_LATEST_STUB)
+    (stub_bin / "gh").chmod(0o755)
+    gh_log = tmp_path / "gh.log"
+    gh_log.touch()
+    monkeypatch.setenv("PATH", f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("AC_STUB_GH_LOG", str(gh_log))
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return gh_log
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
+def test_latest_lookup_asks_github_for_the_latest_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh_log = _stub_gh(tmp_path, monkeypatch, AC_STUB_LATEST="v0.16.1")
+    assert tool.fetch_latest_release_tag("example/agent-coherence") == "v0.16.1"
+    assert gh_log.read_text().splitlines() == [
+        "api repos/example/agent-coherence/releases/latest --jq .tag_name"
+    ]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
+@pytest.mark.parametrize("env", [{"AC_STUB_GH_FAIL": "1"}, {"AC_STUB_LATEST": ""}])
+def test_latest_lookup_that_fails_or_answers_nothing_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
+) -> None:
+    _stub_gh(tmp_path, monkeypatch, **{"AC_STUB_LATEST": "v0.16.1", **env})
+    assert tool.fetch_latest_release_tag("example/agent-coherence") is None
+
+
+def test_latest_lookup_without_gh_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tool.shutil, "which", lambda _name: None)
+    assert tool.fetch_latest_release_tag("example/agent-coherence") is None
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
+def test_main_with_a_failed_lookup_releases_without_the_latest_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lookup path end to end: gh fails, the tag still releases, unmarked."""
+    _stub_gh(tmp_path, monkeypatch, AC_STUB_GH_FAIL="1", AC_STUB_LATEST="")
+    output = tmp_path / "github_output"
+    output.touch()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/agent-coherence")
+    code = tool.main(["--tag", "v0.17.0", "--package-init", str(_package_init(tmp_path, "0.17.0"))])
+    assert code == 0
+    assert output.read_text().splitlines() == ["prerelease=false", "latest=false"]
 
 
 @pytest.mark.parametrize(
@@ -154,8 +293,9 @@ def test_main_reads_the_tag_from_release_tag(
     output.touch()
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("RELEASE_TAG", "v0.15.0rc1")
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     assert tool.main(["--package-init", str(_package_init(tmp_path, "0.15.0rc1"))]) == 0
-    assert output.read_text() == "prerelease=true\n"
+    assert output.read_text().splitlines()[0] == "prerelease=true"
 
 
 def test_main_refuses_a_dev_tag_given_through_release_tag(
@@ -172,6 +312,7 @@ def test_main_accepts_a_tag_without_github_output(
 ) -> None:
     """A local dry run has no GITHUB_OUTPUT; the answer is printed instead."""
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
     package_init = _package_init(tmp_path, "0.15.0")
     assert tool.main(["--tag", "v0.15.0", "--package-init", str(package_init)]) == 0
     assert "a final release" in capsys.readouterr().out
@@ -197,6 +338,149 @@ def test_repo_package_version_is_readable() -> None:
     from ccs import __version__
 
     assert version == __version__
+
+
+# ---------------------------------------------------------------------------
+# A support line keeps the stored formats of the release it was cut at
+# ---------------------------------------------------------------------------
+
+_SQLITE_FILE = "src/ccs/coordinator/sqlite_registry.py"
+_POSTGRES_FILE = "src/ccs/coordinator/postgres/_vocab.py"
+
+
+def _git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+
+
+def _write_formats(root: Path, *, sqlite: int, postgres: int | None) -> None:
+    sqlite_file = root / _SQLITE_FILE
+    sqlite_file.parent.mkdir(parents=True, exist_ok=True)
+    sqlite_file.write_text(f'"""store."""\n\nSCHEMA_USER_VERSION = {sqlite}\n"""The stamp."""\n')
+    postgres_file = root / _POSTGRES_FILE
+    if postgres is None:
+        postgres_file.unlink(missing_ok=True)
+        return
+    postgres_file.parent.mkdir(parents=True, exist_ok=True)
+    postgres_file.write_text(f"SCHEMA_VERSION_FUNCTION = 'schema_version'\nSCHEMA_VERSION = {postgres}\n")
+
+
+def _support_line_repo(
+    tmp_path: Path, *, sqlite: int = 11, postgres: int | None = 1, tag: str = "v0.17.0"
+) -> Path:
+    """A repository whose ``tag`` carries the given stored-format versions."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _write_formats(root, sqlite=sqlite, postgres=postgres)
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "base")
+    _git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-a", tag, "-m", tag)
+    return root
+
+
+def _check_line(root: Path, branch: str = "release/0.17.x") -> int:
+    return tool.main(["--support-line", branch, "--repo-root", str(root)])
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [("release/0.17.x", "v0.17.0"), ("release/1.2.x", "v1.2.0"), ("release/0.8.x", "v0.8.0")],
+)
+def test_support_line_base_tag_is_its_first_release(branch: str, expected: str) -> None:
+    assert tool.support_line_base_tag(branch) == expected
+
+
+@pytest.mark.parametrize(
+    "branch", ["dev", "main", "release/0.17", "release/0.17.1", "release/v0.17.x", "release/0.17.x/fix"]
+)
+def test_a_branch_that_names_no_support_line_is_refused(branch: str) -> None:
+    with pytest.raises(tool.ReleaseTagError, match="support line"):
+        tool.support_line_base_tag(branch)
+
+
+def test_support_line_with_its_base_formats_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _support_line_repo(tmp_path)
+    (root / "src" / "ccs" / "fix.py").write_text("FIXED = True\n")
+    assert _check_line(root) == 0
+    assert "v0.17.0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("sqlite", "postgres", "moved"),
+    [
+        (12, 1, "SQLite"),
+        (11, 2, "Postgres"),
+        # A store the base release had no format for is a new format too.
+        (11, None, "Postgres"),
+    ],
+)
+def test_support_line_whose_stored_format_moved_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    sqlite: int,
+    postgres: int | None,
+    moved: str,
+) -> None:
+    root = _support_line_repo(tmp_path)
+    _write_formats(root, sqlite=sqlite, postgres=postgres)
+    assert _check_line(root) == 1
+    err = capsys.readouterr().err
+    assert moved in err
+    assert "v0.17.0" in err
+
+
+def test_support_line_gaining_a_format_its_base_lacked_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _support_line_repo(tmp_path, postgres=None)
+    _write_formats(root, sqlite=11, postgres=1)
+    assert _check_line(root) == 1
+    assert "Postgres" in capsys.readouterr().err
+
+
+def test_support_line_without_its_base_tag_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cannot tell is a failure: without the base tag nothing was compared."""
+    root = _support_line_repo(tmp_path, tag="v0.16.0")
+    assert _check_line(root) == 1
+    assert "Base tag v0.17.0 is not in this checkout" in capsys.readouterr().err
+
+
+def test_support_line_check_fails_when_a_version_cannot_be_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A renamed constant must fail the check, never read as an absent format."""
+    root = _support_line_repo(tmp_path)
+    (root / _SQLITE_FILE).write_text("STORE_VERSION = 11\n")
+    assert _check_line(root) == 1
+    assert "SCHEMA_USER_VERSION" in capsys.readouterr().err
+
+
+def test_support_line_check_refuses_a_branch_that_names_no_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = _support_line_repo(tmp_path)
+    assert _check_line(root, branch="dev") == 1
+    assert "support line" in capsys.readouterr().err
+
+
+def test_the_checked_versions_are_the_ones_the_stores_stamp() -> None:
+    """The check reads source text; pin it to the values the stores use."""
+    from ccs.coordinator.postgres._vocab import SCHEMA_VERSION
+    from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION
+
+    versions = tool.read_stored_format_versions(lambda path: (_REPO_ROOT / path).read_text())
+    by_store = {label.split()[0]: value for label, value in versions.items()}
+    assert by_store == {"SQLite": SCHEMA_USER_VERSION, "Postgres": SCHEMA_VERSION}
 
 
 # ---------------------------------------------------------------------------
@@ -232,7 +516,11 @@ def test_release_build_job_runs_the_tag_check_and_exports_its_answer() -> None:
     assert "python -m pip install packaging" in run
     assert run.index("pip install packaging") < run.index("python tools/check_release_tag.py")
     assert check["env"]["RELEASE_TAG"] == "${{ github.ref_name }}"
+    # The latest lookup reads this repository's releases through gh, which
+    # needs a token; GITHUB_REPOSITORY is set on every runner.
+    assert check["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert build["outputs"]["prerelease"] == "${{ steps.release-tag.outputs.prerelease }}"
+    assert build["outputs"]["latest"] == "${{ steps.release-tag.outputs.latest }}"
 
 
 def test_release_tag_check_runs_before_anything_is_built() -> None:
@@ -249,6 +537,14 @@ def test_github_release_is_marked_prerelease_from_the_tag_check() -> None:
     assert release_step["with"]["prerelease"] == "${{ needs.build.outputs.prerelease }}"
 
 
+def test_github_release_is_marked_latest_only_from_the_tag_check() -> None:
+    """Without make_latest GitHub marks every final release Latest, so a fix
+    released on an older support line would displace the newer line."""
+    job = _jobs(_RELEASE_WORKFLOW)["github-release"]
+    release_step = _step(job, uses="softprops/action-gh-release@")
+    assert release_step["with"]["make_latest"] == "${{ needs.build.outputs.latest }}"
+
+
 def test_nothing_publishes_before_the_tag_check_passes() -> None:
     """The tag check runs in build; both publishing jobs wait on it.
 
@@ -260,8 +556,9 @@ def test_nothing_publishes_before_the_tag_check_passes() -> None:
     assert {"build", "publish"} <= _needs(jobs["github-release"])
 
 
+
 # ---------------------------------------------------------------------------
-# publish-mcp.yml: pre-releases stay off the MCP Registry
+# publish-mcp.yml: only the latest final release reaches the MCP Registry
 # ---------------------------------------------------------------------------
 
 
@@ -269,14 +566,14 @@ def _mcp_steps() -> list[dict]:
     return _jobs(_MCP_WORKFLOW)["publish"]["steps"]
 
 
-def test_every_registry_step_is_skipped_for_a_prerelease() -> None:
+def test_every_registry_step_runs_only_when_the_resolve_step_says_publish() -> None:
     steps = _mcp_steps()
     resolve_at = next(i for i, s in enumerate(steps) if s.get("name") == _RESOLVE_STEP)
     assert steps[resolve_at]["id"] == "release"
     later = steps[resolve_at + 1 :]
     assert later, "the resolve step must come before the registry steps"
     for step in later:
-        assert step.get("if") == "steps.release.outputs.prerelease == 'false'", step.get("name")
+        assert step.get("if") == "steps.release.outputs.publish == 'true'", step.get("name")
 
 
 def test_resolve_step_reads_the_tag_from_the_triggering_event() -> None:
@@ -314,7 +611,12 @@ _GH_STUB = textwrap.dedent(
       case "$1" in --json) field="$2"; shift 2 ;; *) shift ;; esac
     done
     case "$field" in
-      tagName) echo "${tag:-$AC_STUB_LATEST}" ;;
+      tagName)
+        if [ -z "$tag" ] && [ -n "${AC_STUB_LATEST_FAIL:-}" ]; then
+          echo "release not found" >&2
+          exit 1
+        fi
+        echo "${tag:-$AC_STUB_LATEST}" ;;
       isPrerelease)
         if [ -n "${AC_STUB_GH_FAIL:-}" ]; then
           echo "release not found" >&2
@@ -345,11 +647,16 @@ def _run_resolve(
     *,
     event_release_tag: str = "",
     workflow_run_tag: str = "",
-    latest: str = "v0.14.1",
+    latest: str | None = None,
     prereleases: tuple[str, ...] = (),
     prerelease_answer: str = "",
     gh_fails: bool = False,
+    latest_fails: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
+    """Run the resolve step. GitHub's latest release defaults to the tag that
+    ran: what release.yml leaves behind after a release it marked Latest."""
+    if latest is None:
+        latest = workflow_run_tag or event_release_tag or "v0.14.1"
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
     (stub_bin / "gh").write_text(_GH_STUB)
@@ -372,6 +679,7 @@ def _run_resolve(
         "AC_STUB_PRERELEASES": " ".join(prereleases),
         "AC_STUB_PRERELEASE_ANSWER": prerelease_answer,
         **({"AC_STUB_GH_FAIL": "1"} if gh_fails else {}),
+        **({"AC_STUB_LATEST_FAIL": "1"} if latest_fails else {}),
     }
     # A `run:` with no `shell:` executes as `bash -e {0}` on the runner: no
     # pipefail, so a failure inside a pipe would not stop the step there
@@ -393,50 +701,74 @@ _needs_bash = pytest.mark.skipif(
     shutil.which("bash") is None, reason="the step's script runs under bash, as on the runner"
 )
 
+_LATEST_QUERY = "release view --repo example/agent-coherence --json tagName -q .tagName"
+
 
 @_needs_bash
 def test_workflow_run_after_an_rc_skips_the_registry(tmp_path: Path) -> None:
     proc, outputs, _ = _run_resolve(
-        tmp_path, workflow_run_tag="v0.15.0rc1", prereleases=("v0.15.0rc1",)
+        tmp_path, workflow_run_tag="v0.15.0rc1", prereleases=("v0.15.0rc1",), latest="v0.14.1"
     )
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": "v0.15.0rc1", "prerelease": "true"}
+    assert outputs == {"tag": "v0.15.0rc1", "publish": "false"}
     assert "not publishing it to the MCP Registry" in proc.stdout
 
 
 @_needs_bash
-def test_workflow_run_publishes_the_tag_that_ran_not_the_latest_release(tmp_path: Path) -> None:
-    """The latest GitHub release is never a pre-release.
-
-    Resolving workflow_run through it would hand the registry the previous
-    final release after an rc run, so the run's own tag must win.
-    """
-    proc, outputs, gh_log = _run_resolve(
-        tmp_path, workflow_run_tag="v0.15.0", latest="v0.14.1"
-    )
+def test_workflow_run_publishes_the_tag_that_ran(tmp_path: Path) -> None:
+    """The run's own tag is what gets published; the latest release is only
+    compared against it. The latest is never a pre-release, so resolving the
+    tag through it would hand the registry the previous final release after
+    an rc run."""
+    proc, outputs, gh_log = _run_resolve(tmp_path, workflow_run_tag="v0.15.0")
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": "v0.15.0", "prerelease": "false"}
-    assert "--json tagName" not in gh_log, "must not fall back to the latest release"
+    assert outputs == {"tag": "v0.15.0", "publish": "true"}
+    assert _LATEST_QUERY in gh_log.splitlines()
+
+
+@_needs_bash
+@pytest.mark.parametrize("entry", ["workflow_run_tag", "event_release_tag"])
+def test_release_below_the_latest_skips_the_registry(tmp_path: Path, entry: str) -> None:
+    """A fix released on an older support line after a newer line: GitHub
+    keeps the newer release as Latest, and the registry keeps its version."""
+    proc, outputs, _ = _run_resolve(tmp_path, latest="v0.17.0", **{entry: "v0.16.2"})
+    assert proc.returncode == 0, proc.stderr
+    assert outputs == {"tag": "v0.16.2", "publish": "false"}
+    assert "is not the latest release (v0.17.0)" in proc.stdout
+
+
+@_needs_bash
+def test_failed_latest_lookup_fails_the_job(tmp_path: Path) -> None:
+    """Cannot tell whether the tag is the latest: nothing is published."""
+    proc, outputs, _ = _run_resolve(tmp_path, workflow_run_tag="v0.15.0", latest_fails=True)
+    assert proc.returncode != 0
+    assert outputs == {}
+
+
+@_needs_bash
+def test_empty_latest_answer_fails_the_job(tmp_path: Path) -> None:
+    proc, outputs, _ = _run_resolve(tmp_path, workflow_run_tag="v0.15.0", latest="")
+    assert proc.returncode != 0
+    assert outputs == {}
+    assert "latest" in proc.stderr
 
 
 @_needs_bash
 def test_release_event_for_a_prerelease_skips_the_registry(tmp_path: Path) -> None:
     proc, outputs, _ = _run_resolve(
-        tmp_path, event_release_tag="v0.15.0b1", prereleases=("v0.15.0b1",)
+        tmp_path, event_release_tag="v0.15.0b1", prereleases=("v0.15.0b1",), latest="v0.14.1"
     )
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": "v0.15.0b1", "prerelease": "true"}
+    assert outputs == {"tag": "v0.15.0b1", "publish": "false"}
 
 
 @_needs_bash
 def test_manual_dispatch_publishes_the_latest_release(tmp_path: Path) -> None:
     proc, outputs, gh_log = _run_resolve(tmp_path, latest="v0.14.1")
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": "v0.14.1", "prerelease": "false"}
+    assert outputs == {"tag": "v0.14.1", "publish": "true"}
     # The stub ignores -q, so the lookup's query is pinned here.
-    assert "release view --repo example/agent-coherence --json tagName -q .tagName" in (
-        gh_log.splitlines()
-    )
+    assert _LATEST_QUERY in gh_log.splitlines()
 
 
 @_needs_bash
@@ -446,7 +778,7 @@ def test_unreadable_prerelease_flag_fails_the_job(tmp_path: Path) -> None:
         tmp_path, workflow_run_tag="v0.15.0", prerelease_answer="null"
     )
     assert proc.returncode != 0
-    assert "prerelease" not in outputs
+    assert "publish" not in outputs
 
 
 @_needs_bash
@@ -485,7 +817,7 @@ def test_final_named_tag_marked_prerelease_skips_the_registry(tmp_path: Path, en
         tmp_path, prereleases=("v0.16.0",), **{_ENTRY_POINTS[entry]: "v0.16.0"}
     )
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": "v0.16.0", "prerelease": "true"}
+    assert outputs == {"tag": "v0.16.0", "publish": "false"}
     # The stub answers by field and ignores -q, so the query itself is pinned
     # here: a jq expression that always yields a boolean would pass the
     # true/false guard and drop the flag.
@@ -505,7 +837,7 @@ def test_prerelease_named_tag_released_as_final_skips_the_registry(
 ) -> None:
     proc, outputs, _ = _run_resolve(tmp_path, **{_ENTRY_POINTS[entry]: tag})
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": tag, "prerelease": "true"}
+    assert outputs == {"tag": tag, "publish": "false"}
     assert "not publishing it to the MCP Registry" in proc.stdout
 
 
@@ -514,7 +846,7 @@ def test_prerelease_named_tag_released_as_final_skips_the_registry(
 def test_final_named_tag_released_as_final_publishes(tmp_path: Path, tag: str) -> None:
     proc, outputs, _ = _run_resolve(tmp_path, workflow_run_tag=tag)
     assert proc.returncode == 0, proc.stderr
-    assert outputs == {"tag": tag, "prerelease": "false"}
+    assert outputs == {"tag": tag, "publish": "true"}
 
 
 @_needs_bash

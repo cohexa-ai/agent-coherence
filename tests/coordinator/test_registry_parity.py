@@ -194,7 +194,7 @@ import pytest
 from ccs.coordinator.registry_protocol import TransferRequest
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact
-from tests.backend_conformance import kit
+from ccs.testing.backend_conformance import kit
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 
