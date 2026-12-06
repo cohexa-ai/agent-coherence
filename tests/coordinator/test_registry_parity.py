@@ -179,15 +179,14 @@ build their own registries, as named above.
 
 From ``test_effect_records.py``, every test of ``TestEffectRecordContract``
 runs through a subclass defined here, under this module's ``registry``, and
-the Protocol-parameter check is collected. The subclass skips one on the
-binding, with its reason:
+the Protocol-parameter check is collected. The subclass states the binding's
+version of one:
 
 - ``test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again``:
-  it asserts that a path removed and registered again restarts at the owner
-  generation it had, as the shipped registries do. The binding continues a
-  removed name's generation one above the last, so the member that carries a
-  generation is refused stale there; the binding's own tests state its
-  version of the limit.
+  the shipped registries restart a path removed and registered again at the
+  owner generation it had, so the member without a registration is admitted.
+  The binding continues a removed name's generation one above the last, so on
+  the binding that member is refused stale as well.
 
 Four module-level tests that count the store's rows run here with a count
 read from either store: ``test_only_settle_can_produce_confirmed``,
@@ -213,13 +212,15 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.registry_protocol import TransferRequest
+from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON
 from ccs.core.states import MESIState
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, EffectBeginRefused
 from tests import test_effect_records as _effect_records
 from tests.backend_conformance import kit
-from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
+from tests.effect_basis_helpers import BasisInput, current_basis
+from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 
 _SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
@@ -967,14 +968,27 @@ class TestEffectRecordContract(_SharedEffectRecordContract):
     """The shared effect-record contract, under this module's ``registry``."""
 
     def test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(self, registry) -> None:
+        """On the binding a path registered again continues its removed
+        name's owner generation, so the member that read the old one is
+        stale even without a registration: the limit does not apply."""
         from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
 
-        if not isinstance(registry, SqliteArtifactRegistry):
-            pytest.skip(
-                "the binding continues a removed name's owner generation, so the member carrying one is stale; "
-                "test_postgres_registry.py states the binding's version of the limit"
-            )
-        super().test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(registry)
+        if isinstance(registry, SqliteArtifactRegistry):
+            super().test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again(registry)
+            return
+        read = current_basis(
+            registry,
+            BasisInput("invoice.md", 5, with_registration=True),
+            BasisInput("invoice.md", 5, with_generation=True),
+        )
+        _effect_records._register_again(registry, "invoice.md")  # noqa: SLF001
+
+        for key, member in zip(("with-registration", "without-registration"), read, strict=True):
+            refused = _effect_records._begin(registry, key, basis=(member,))  # noqa: SLF001
+            assert isinstance(refused, EffectBeginRefused)
+            assert refused.reason == EFFECT_BASIS_STALE_REASON
+            assert refused.stale_members == (member,)
+            assert registry.get_effect_record(key) is None
 
 
 def _effect_row_count(registry: Any) -> int:
