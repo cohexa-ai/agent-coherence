@@ -52,12 +52,14 @@ def _load(name: str) -> Any:
     return load_json_file(VECTORS / name)
 
 
-def _verify(export: str | dict, *, keys: str | None = "keys.json", anchors: str | dict | None = "anchors.json") -> EvidenceReport:
+def _verify(export: str | dict, *, keys: str | dict | None = "keys.json",
+            anchors: str | dict | None = "anchors.json") -> EvidenceReport:
     document = _load(export) if isinstance(export, str) else export
+    key_document = _load(keys) if isinstance(keys, str) else keys
     anchor_document = _load(anchors) if isinstance(anchors, str) else anchors
     return verify_evidence(
         parse_export(document),
-        fingerprints=parse_fingerprints(_load(keys)) if keys else None,
+        fingerprints=parse_fingerprints(key_document) if key_document is not None else None,
         anchors=parse_anchors(anchor_document) if anchor_document is not None else None,
     )
 
@@ -248,6 +250,15 @@ def test_keys_without_supplied_fingerprints_cannot_tell() -> None:
     assert report.verdict == "cannot_tell"
 
 
+def test_a_key_with_no_supplied_fingerprint_cannot_tell() -> None:
+    fingerprints = copy.deepcopy(_load("keys.json"))
+    del fingerprints["fingerprints"]["k2"]
+    report = _verify("valid.export.json", keys=fingerprints)
+    _all_pass_except(report, keys="cannot_tell")
+    assert [f.message for f in _findings(report, "keys", "cannot_tell")] == ["no fingerprint was supplied for key k2"]
+    assert report.verdict == "cannot_tell"
+
+
 def test_subset_export_with_inclusion_proofs_verifies_on_its_own() -> None:
     report = _verify("subset.export.json")
     assert set(_verdicts(report)) == FULL_CHECKS - {"tree"} | {"inclusion"}
@@ -262,6 +273,28 @@ def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
     report = _verify(document)
     _all_pass_except(report, inclusion="fail")
     assert [f.first_seq for f in _findings(report, "inclusion", "fail")] == [document["entries"][1]["seq"]]
+
+
+def test_a_subset_leaf_listed_twice_is_proven_by_each_copy_own_hash() -> None:
+    document = copy.deepcopy(_load("subset.export.json"))
+    forged = copy.deepcopy(document["entries"][1])
+    forged["leaf"]["header"]["time_ms"] = 0
+    document["entries"].insert(1, forged)
+    report = _verify(document)
+    assert [f.first_seq for f in _findings(report, "inclusion", "fail")] == [forged["seq"]]
+    assert _verdicts(report)["records"] == "fail"
+
+
+def test_subset_of_a_rewritten_and_resigned_history_cannot_tell_without_supplied_anchors() -> None:
+    report = _verify("rewritten_subset.export.json", anchors=None)
+    _all_pass_except(report, anchors="cannot_tell")
+    assert report.verdict == "cannot_tell"
+
+
+def test_subset_of_a_rewritten_and_resigned_history_fails_against_the_supplied_anchors() -> None:
+    report = _verify("rewritten_subset.export.json")
+    _all_pass_except(report, anchors="fail")
+    assert report.verdict == "fail"
 
 
 def test_rewritten_and_resigned_history_with_its_own_anchor_claims_cannot_tell_without_supplied_anchors() -> None:
@@ -287,7 +320,8 @@ def test_anchored_checkpoints_from_another_log_fail_even_when_roots_and_signatur
 @pytest.mark.parametrize("retention", [
     {"mode": "governance"},
     {"retain_until": "2026-01-15T00:00:00Z"},
-])
+    {"retain_until": "2026-02-01T00:00:00Z"},
+], ids=["governance", "expired", "expires when fetched"])
 def test_anchor_without_a_compliance_lock_in_force_is_not_counted(retention: dict) -> None:
     anchors = copy.deepcopy(_load("anchors.json"))
     anchors["anchors"][3]["retention"].update(retention)
@@ -308,6 +342,21 @@ def _drop_head_checkpoint(export: dict, _anchors: dict) -> None:
     export["consistency_proofs"].pop()
 
 
+def _drop_first_checkpoint(export: dict, _anchors: dict) -> None:
+    export["checkpoints"].pop(0)
+    export["consistency_proofs"].pop(0)
+
+
+def _duplicate_checkpoint_over_another_root(export: dict, _anchors: dict) -> None:
+    export["checkpoints"].insert(2, {**export["checkpoints"][1], "root_hash": export["checkpoints"][0]["root_hash"]})
+
+
+def _anchor_a_second_version_over_a_rewritten_root(_export: dict, anchors: dict) -> None:
+    # An anchored object can hold several versions; the auditor supplies each one.
+    rewritten = _load("rewritten.export.json")["checkpoints"][-1]
+    anchors["anchors"].append({**anchors["anchors"][-1], "checkpoint": rewritten})
+
+
 def _subset_without_the_withheld_leaf(export: dict, _anchors: dict) -> None:
     export["entries"] = [entry for entry in export["entries"] if "leaf" in entry]
     export["entries"][-1]["leaf"]["header"]["redacted_leaf_hash"] = "ab"
@@ -323,6 +372,12 @@ TAMPERING = [
     ("leaf kind unknown", VALID, lambda e, a: e["entries"][5]["leaf"].update(kind="note"),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
     ("leaf format version unknown", VALID, lambda e, a: e["entries"][5]["leaf"].update(format_version=2),
+     {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
+    ("leaf kind not a string", VALID, lambda e, a: e["entries"][5]["leaf"].update(kind=["record"]),
+     {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
+    ("leaf format version a list", VALID, lambda e, a: e["entries"][5]["leaf"].update(format_version=[1]),
+     {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
+    ("leaf format version an object", VALID, lambda e, a: e["entries"][5]["leaf"].update(format_version={"v": 1}),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
     ("field outside the leaf's kind", VALID, lambda e, a: e["entries"][5]["leaf"].update(signature="AAAA"),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {5}),
@@ -348,6 +403,8 @@ TAMPERING = [
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {6}),
     ("a leaf missing from a full export", VALID, lambda e, a: e["entries"].pop(11),
      {"records": "fail", "tree": "fail"}, {None}),
+    ("a full export claiming the largest tree size", VALID, lambda e, a: e.update(tree_size=2**53 - 1),
+     {"records": "fail", "tree": "fail", "consistency": "fail", "anchors": "cannot_tell"}, {None}),
     ("checkpoint signature swapped", VALID,
      lambda e, a: e["checkpoints"][0].update(signature=e["checkpoints"][1]["signature"]), {"signatures": "fail"}, set()),
     ("tombstone signature swapped", VALID,
@@ -370,6 +427,13 @@ TAMPERING = [
     ("checkpoints out of order", VALID, lambda e, a: e["checkpoints"].insert(0, e["checkpoints"].pop(1)),
      {"consistency": "fail", "keys": "fail"}, set()),
     ("no checkpoint at the tree size", VALID, _drop_head_checkpoint, {"consistency": "fail"}, set()),
+    ("no checkpoint at the subset's tree size", SUBSET, _drop_head_checkpoint,
+     {"inclusion": "fail", "consistency": "fail", "anchors": "fail"}, set()),
+    ("no subset checkpoint at an anchored size", SUBSET, _drop_first_checkpoint, {"anchors": "fail"}, set()),
+    ("two checkpoints at one size sign different roots", VALID, _duplicate_checkpoint_over_another_root,
+     {"signatures": "fail", "consistency": "fail", "tree": "fail", "keys": "fail"}, set()),
+    ("an anchored object's second version over a rewritten root", VALID,
+     _anchor_a_second_version_over_a_rewritten_root, {"anchors": "fail"}, set()),
     ("a second checkpoint at the same size", VALID,
      lambda e, a: e["checkpoints"].insert(2, dict(e["checkpoints"][1])), {}, set()),
 ]
@@ -452,9 +516,12 @@ def test_cli_text_report_escapes_control_characters_taken_from_the_export(
     None,
     "not json",
     _valid_export_changed(lambda d: d.update(format_version=2)),
+    _valid_export_changed(lambda d: d.update(format_version=[1])),
+    _valid_export_changed(lambda d: d["checkpoints"][0].update(format_version={"v": 1})),
     _valid_export_changed(lambda d: d.update(note="a field format version 1 does not define")),
     _valid_export_changed(lambda d: d["entries"][5].update(redacted_leaf_hash="0" * 64)),
-], ids=["missing", "not json", "unknown version", "unknown field", "leaf and redacted hash"])
+], ids=["missing", "not json", "unknown version", "version a list", "checkpoint version an object", "unknown field",
+        "leaf and redacted hash"])
 def test_cli_exits_4_on_an_unreadable_export(tmp_path: Path, capsys: pytest.CaptureFixture[str],
                                             content: str | None) -> None:
     path = tmp_path / "export.json"
@@ -462,6 +529,33 @@ def test_cli_exits_4_on_an_unreadable_export(tmp_path: Path, capsys: pytest.Capt
         path.write_text(content, encoding="utf-8")
     assert cli.main([str(path), "--keys", str(VECTORS / "keys.json")]) == 4
     assert str(path) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--keys", "--anchors"])
+def test_cli_exits_4_on_an_unreadable_keys_or_anchors_file(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                          option: str) -> None:
+    path = tmp_path / "input.json"
+    path.write_text("not json", encoding="utf-8")
+    assert cli.main([str(VECTORS / "valid.export.json"), option, str(path)]) == 4
+    assert str(path) in capsys.readouterr().err
+
+
+def test_cli_exits_2_on_a_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as raised:
+        cli.main([])
+    assert raised.value.code == 2
+
+
+def test_cli_error_message_escapes_control_characters_taken_from_the_export(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "export.json"
+    path.write_text(_valid_export_changed(lambda d: d.update({"x\x1b[2K\rVerdict: pass": 1})), encoding="utf-8")
+    assert cli.main([str(path)]) == 4
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert "\r" not in err
+    assert "x\\x1b[2K\\rVerdict: pass" in err
 
 
 def test_cli_exits_4_when_a_base64_field_holds_non_ascii_text(tmp_path: Path,

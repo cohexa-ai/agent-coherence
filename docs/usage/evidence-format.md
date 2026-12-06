@@ -303,10 +303,18 @@ it.
 An anchored checkpoint whose `log_id` is not the export's fails: one key
 may sign several logs, and coverage counts only for the log it names.
 
-On Amazon S3 with Object Lock, for example, fetch each anchored object by
-version id, and its retention:
+A lock stops a stored version from being changed or deleted, but whoever
+can write to the anchor may still add a newer version of the same object, such
+as a checkpoint re-signed over a rewritten history. Supply every version of
+each anchored object, not only the newest: a version whose root differs from
+the export's root at that size fails.
+
+On Amazon S3 with Object Lock, for example, list every version of each
+anchored object, then fetch each version by its version id, with its
+retention:
 
 ```bash
+aws s3api list-object-versions --bucket BUCKET --prefix KEY
 aws s3api get-object --bucket BUCKET --key KEY --version-id VERSION checkpoint.json
 aws s3api get-object-retention --bucket BUCKET --key KEY --version-id VERSION
 ```
@@ -318,9 +326,9 @@ lock can be removed by a user with the right permission, so record it as
 
 ## What the verifier checks
 
-The text report escapes control and format characters taken from the
-export, so a crafted identifier cannot rewrite the terminal; `--json`
-prints the same strings JSON-escaped.
+The text report and the error messages escape control and format characters
+taken from the input files, so a crafted identifier cannot rewrite the
+terminal; `--json` prints the same strings JSON-escaped.
 
 | Check | Pass | Fail | Cannot tell |
 |---|---|---|---|

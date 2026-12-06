@@ -66,10 +66,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             anchors=_read(args.anchors, parse_anchors) if args.anchors else None,
         )
     except EvidenceFormatError as exc:
-        print(f"{_PROG}: {exc}", file=sys.stderr)
+        print(f"{_PROG}: {_printable(str(exc))}", file=sys.stderr)
         return EXIT_UNREADABLE
     except EvidenceCryptoUnavailable as exc:
-        print(f"{_PROG}: {exc}", file=sys.stderr)
+        print(f"{_PROG}: {_printable(str(exc))}", file=sys.stderr)
         return EXIT_NO_SIGNATURE_LIBRARY
     print(json.dumps(report.to_dict(), indent=2) if args.json else _human(report))
     return EXIT_CODES[report.verdict]
@@ -93,7 +93,7 @@ def _read(path: Path, parse: Callable[[Any], _Parsed]) -> _Parsed:
 
 
 def _printable(text: str) -> str:
-    """Escape control and format characters an export could use to rewrite the terminal."""
+    """Escape control and format characters an input file could use to rewrite the terminal."""
     return "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in text)
 
 

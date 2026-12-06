@@ -417,7 +417,7 @@ def _versioned(value: Any, expected_format: str, where: str) -> dict[str, Any]:
 
 def _known_version(value: dict[str, Any], where: str) -> None:
     version = value.get("format_version")
-    if isinstance(version, bool) or version not in FORMAT_VERSIONS:
+    if not is_known_version(version):
         known = ", ".join(str(v) for v in sorted(FORMAT_VERSIONS))
         raise EvidenceFormatError(f"{where}: format version {version!r} is not one this verifier reads ({known})")
 
@@ -458,6 +458,11 @@ def _array(value: Mapping[str, Any], name: str, where: str) -> list[Any]:
     if not isinstance(item, list):
         raise EvidenceFormatError(f"{where}.{name}: expected an array")
     return item
+
+
+def is_known_version(value: Any) -> bool:
+    """True for a format version this verifier reads; the value is untrusted and may be unhashable."""
+    return isinstance(value, int) and not isinstance(value, bool) and value in FORMAT_VERSIONS
 
 
 def is_digest(value: Any) -> bool:

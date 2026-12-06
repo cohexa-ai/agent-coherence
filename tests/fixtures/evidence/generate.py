@@ -270,6 +270,8 @@ def vectors() -> dict[str, dict]:
         "gap.anchors.json": anchors(gapped),
         "subset.export.json": export(valid, subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ)),
         "rewritten.export.json": export(build_log(rewritten_seq=1), anchor_claims=[claim]),
+        # A subset carries no leaves to rebuild the tree from: only the anchors show the rewrite.
+        "rewritten_subset.export.json": export(build_log(rewritten_seq=1), subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ)),
     }
 
 

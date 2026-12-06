@@ -27,7 +27,6 @@ from typing import Any
 
 from ccs.replay.evidence.format import (
     COMPLIANCE_MODE,
-    FORMAT_VERSIONS,
     TOMBSTONE_DOMAIN,
     AnchoredCheckpoint,
     Checkpoint,
@@ -36,6 +35,7 @@ from ccs.replay.evidence.format import (
     KeyEntry,
     canonical_json,
     is_digest,
+    is_known_version,
     key_fingerprint,
     leaf_hash,
     merkle_roots,
@@ -174,12 +174,14 @@ def _ed25519_verifier() -> SignatureCheck:
     return signature_ok
 
 
+def _entry_hash(entry: Entry) -> bytes:
+    return leaf_hash(entry.leaf) if entry.leaf is not None else entry.redacted_leaf_hash
+
+
 def _context(export: EvidenceExport, anchors: tuple[AnchoredCheckpoint, ...],
              signature_ok: SignatureCheck) -> _Context:
-    leaf_hashes = {
-        entry.seq: leaf_hash(entry.leaf) if entry.leaf is not None else entry.redacted_leaf_hash
-        for entry in export.entries
-    }
+    # Keyed by seq, so a repeated seq keeps only its last entry's hash; the records check fails the repeat.
+    leaf_hashes = {entry.seq: _entry_hash(entry) for entry in export.entries}
     keys: dict[str, KeyEntry] = {}
     for key in export.keys:
         keys.setdefault(key.key_id, key)
@@ -198,10 +200,15 @@ def _context(export: EvidenceExport, anchors: tuple[AnchoredCheckpoint, ...],
 
 def _full_roots(export: EvidenceExport, leaf_hashes: dict[int, bytes],
                 anchors: tuple[AnchoredCheckpoint, ...]) -> dict[int, bytes] | None:
-    if export.kind != "full" or [entry.seq for entry in export.entries] != list(range(export.tree_size)):
+    if export.kind != "full" or not _runs_from_zero([entry.seq for entry in export.entries], export.tree_size):
         return None
     sizes = [cp.tree_size for cp in export.checkpoints] + [a.checkpoint.tree_size for a in anchors]
     return merkle_roots([leaf_hashes[seq] for seq in range(export.tree_size)], sizes)
+
+
+def _runs_from_zero(seqs: Sequence[int], size: int) -> bool:
+    # Compared item by item: the tree size is untrusted and may be far too large to build a range list for.
+    return len(seqs) == size and all(seq == index for index, seq in enumerate(seqs))
 
 
 # --- records: every carried leaf, payload and redaction ---------------------------
@@ -223,7 +230,7 @@ def _check_records(context: _Context) -> CheckResult:
 
 def _sequence_findings(export: EvidenceExport) -> list[Finding]:
     seqs = [entry.seq for entry in export.entries]
-    if export.kind == "full" and seqs != list(range(export.tree_size)):
+    if export.kind == "full" and not _runs_from_zero(seqs, export.tree_size):
         return [Finding(FAIL, f"a full export lists every leaf from 0 to {export.tree_size - 1} once, in order; "
                               f"this one lists {len(seqs)} entries that do not")]
     if export.kind == "subset" and (any(a >= b for a, b in pairwise(seqs)) or any(s >= export.tree_size for s in seqs)):
@@ -240,11 +247,11 @@ def _entry_problems(entry: Entry, context: _Context) -> list[str]:
 
 def _leaf_problems(leaf: Mapping[str, Any], seq: int, payload: bytes | None, context: _Context) -> list[str]:
     kind = leaf.get("kind")
-    if kind not in _LEAF_FIELDS:
+    if not isinstance(kind, str) or kind not in _LEAF_FIELDS:
         return [f"kind {kind!r} is not record, tombstone or gap"]
     problems = [f"field {name} does not belong in a {kind} leaf" for name in sorted(set(leaf) - _LEAF_FIELDS[kind])]
     version = leaf.get("format_version")
-    if isinstance(version, bool) or version not in FORMAT_VERSIONS:
+    if not is_known_version(version):
         problems.append(f"format version {version!r} is not one this verifier reads")
     if isinstance(leaf.get("seq"), bool) or leaf.get("seq") != seq:
         problems.append(f"the leaf document says seq {leaf.get('seq')!r}")
@@ -351,8 +358,8 @@ def _check_inclusion(context: _Context) -> CheckResult:
         Finding(FAIL, f"leaf {entry.seq}: the inclusion proof does not lead to the root of the checkpoint at "
                       f"size {head.tree_size}", entry.seq, entry.seq + 1)
         for entry in export.entries
-        if not verify_inclusion(entry.seq, head.tree_size, context.leaf_hashes[entry.seq],
-                                entry.inclusion_proof or (), head.root_hash)
+        if not verify_inclusion(entry.seq, head.tree_size, _entry_hash(entry), entry.inclusion_proof or (),
+                                head.root_hash)
     ]
     if not findings:
         findings.append(Finding(PASS, f"each of the {len(export.entries)} leaves is proven to be in the tree of "
