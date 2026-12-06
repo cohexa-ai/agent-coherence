@@ -202,11 +202,14 @@ from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
     CallerPrincipalRefused,
+    CasIndeterminate,
+    CasRetryable,
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
     CommitLanding,
     CommitNotAllowed,
+    CommitUnconfirmed,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -4561,6 +4564,17 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     )
 
 
+_OUTCOME_UNKNOWN_STORE_FAULTS: tuple[type[CoherenceError], ...] = (CommitUnconfirmed, CasRetryable)
+"""The store faults a commit route re-raises to its failure envelope instead of
+answering them in its generic ``CoherenceError`` arm. ``CommitUnconfirmed``
+(an indeterminate store call, or a promotion refused after the version moved)
+may follow a commit that landed. ``CasRetryable`` speaks only for the call that
+raised it, and an earlier call of the same commit may have landed. Neither
+settles the commit, and every client reads the envelope as outcome unknown,
+where the generic arm's ``{ok: false, reason}`` reads as a refusal that landed
+nothing."""
+
+
 def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /hooks/post-edit — commit on success, release on failure (KTD-1)."""
     body = req._read_json()
@@ -4662,6 +4676,11 @@ def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer)
             if current_artifact is not None:
                 body["current_version"] = current_artifact.version
             return {**body, **_generation_pair_fields(exc)}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Ahead of the generic arm, whose notice pop would answer a commit
+            # the store may have recorded as a definite preemption, and
+            # consume the notice it read into that answer.
+            raise
         except CoherenceError as exc:
             # A1 + F4: if this commit failed because the grant was preempted
             # silently, enrich the reason with the preemption context so
@@ -4858,6 +4877,9 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
             if current_artifact is not None:
                 body["current_version"] = current_artifact.version
             return body
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (expected > current) or a non-retryable precondition
             # (caller in M/E) — the client raises on the {ok: false, reason}
@@ -6472,6 +6494,9 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
                 session_token=session_token, reason=exc.reason,
             )
             return {"ok": False, "reason": exc.reason}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (expected_version > current) — non-retryable. The
             # client raises on this {ok: false, reason} body.
@@ -6630,6 +6655,9 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
                 session_token=session_token, reason=exc.reason,
             )
             return {"ok": False, "reason": exc.reason}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (a member's expected_version > current) — non-retryable.
             return {"ok": False, "reason": str(exc)}
@@ -8175,6 +8203,9 @@ def _handle_workspace_restore_register(
             # ahead of the generic arm, which would answer it as prose.
             fenced = coordinator.registry.get_artifact(exc.artifact_id)
             return _giver_fenced_body(exc, path=fenced.name if fenced else None)
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's refusal.
+            raise
         except CoherenceError as exc:
             return {"ok": False, "reason": str(exc)}
         body = {
@@ -9645,11 +9676,21 @@ def _consume_for_answer(
     which the watchdog must still count as a late completion.
 
     A deadline that passes after the pop, while the body still renders its
-    answer, still loses what it popped."""
+    answer, still loses what it popped.
+
+    A store fault on the pop (:class:`CasRetryable`, :class:`CasIndeterminate`)
+    returns None too: a notice only enriches the answer, so its failed pop
+    sends the answer unenriched rather than the failure envelope. A retryable
+    pop deleted nothing; an indeterminate one may have, and loses what it
+    popped as a late deadline does. Any other raise still reaches the
+    envelope."""
     try:
         with _abort_guard_without_mark(coordinator.registry, abort):
             return consume()
     except WatchdogAbandoned:
+        return None
+    except (CasRetryable, CasIndeterminate) as exc:
+        logger.warning("preemption notice pop failed; answering without notices: %s", exc)
         return None
 
 
