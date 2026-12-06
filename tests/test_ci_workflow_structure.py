@@ -521,7 +521,7 @@ def test_the_lanes_run_as_tests_conftest_expects() -> None:
 
 MAKEFILE = REPO_ROOT / "Makefile"
 TLA_BINS = ("tla-check-1", "tla-check-2", "tla-check-3")
-# The nine (spec, config) pairs `make tla-check` has always run. Frozen on
+# The ten (spec, config) pairs `make tla-check` runs. Frozen on
 # purpose: a bin that dropped one would check less with every job green.
 # Every config is the spec's _CI one except MESI_Standalone, which has none;
 # AtomicPublish stays out (its state space does not converge in CI).
@@ -536,9 +536,10 @@ TLA_SPEC_CONFIGS = frozenset(
         ("Retention.tla", "Retention_CI.cfg"),
         ("Snapshot.tla", "Snapshot_CI.cfg"),
         ("WorkspaceVersion.tla", "WorkspaceVersion_CI.cfg"),
+        ("BasisGate.tla", "BasisGate_CI.cfg"),
     }
 )
-TLA_SPEC_CONFIG_COUNT = 9
+TLA_SPEC_CONFIG_COUNT = 10
 TLC_RUN = re.compile(r"\$\(TLC\) -config formal/tla/(\S+) formal/tla/(\S+)")
 
 
@@ -562,7 +563,7 @@ def _tlc_pairs(recipe: list[str]) -> list[tuple[str, str]]:
     return [(spec, config) for config, spec in (TLC_RUN.search(line).groups() for line in recipe if "$(TLC)" in line)]
 
 
-def test_the_tla_bins_cover_exactly_the_nine_specs_with_their_configs() -> None:
+def test_the_tla_bins_cover_exactly_the_swept_specs_with_their_configs() -> None:
     """Splitting the sweep must not drop, repeat or re-configure a spec; a
     lower bound in a config silently checks less."""
     assert len(TLA_SPEC_CONFIGS) == TLA_SPEC_CONFIG_COUNT

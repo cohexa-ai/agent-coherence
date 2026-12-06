@@ -6487,7 +6487,9 @@ class SqliteArtifactRegistry:
     def _compare_basis(self, comparands: Mapping[UUID, int]) -> dict[UUID, int | None]:
         """The basis compare step, inside the caller's open transaction: every
         comparand whose current version is not the expected one, ``None`` for
-        one with no row. Read by the statement :meth:`basis_rows` runs."""
+        one with no row. Read by the statement :meth:`basis_rows` runs.
+        Modeled in ``formal/tla/BasisGate.tla``: a change here re-runs its
+        recipes 20-25."""
         rows = self._select_basis_rows([artifact_id.hex for artifact_id in comparands], [])
         current = {UUID(hex=row_id): version for row_id, _name, version in rows}
         return moved_basis_ids(comparands, current)
