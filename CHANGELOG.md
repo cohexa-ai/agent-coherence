@@ -88,23 +88,26 @@ Alpha — APIs may change before `v1.0`.
   **Real Postgres** job, not a required check, starts a Postgres 17 server
   pinned by image digest and runs the `real_substrate` tests in
   `tests/adapters/test_coherent_row.py`,
+  `tests/conformance/test_cross_process_coordinator.py`,
   `tests/conformance/test_tier_honesty.py`,
   `tests/coordinator/test_postgres_provisioning.py`,
-  `tests/coordinator/test_postgres_registry.py` and
-  `tests/coordinator/test_registry_parity.py` with only
+  `tests/coordinator/test_postgres_registry.py`,
+  `tests/coordinator/test_registry_parity.py` and
+  `tests/test_registry_selection.py` with only
   `CCS_TEST_PG_DSN` set. These tests skip themselves without their variables,
   so a guard (`tools/real_postgres_guard.py`) reads the run's JUnit report and
-  fails the job unless every test it lists as must-pass passed and only two
-  skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the
-  real S3 arm (no `CCS_REAL_S3_BUCKET`). The outside-write test now checks by
+  fails the job unless every test it lists as must-pass passed and only three
+  skipped, each for its own reason: the limited-role trigger test (no
+  `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the
+  password-file login test against a server that asks for SCRAM passwords (no
+  `CCS_TEST_PG_SCRAM_DSN`). The outside-write test now checks by
   value: after a separate session updates the row from version 1 to 2, the
   agent's `cas_write` at 1 returns a `CasConflict` with `current_token` `"2"`,
   and `write()` raises `CasVersionConflict` with expected version 1 and current
   version 2. A default-suite test checks the guard's lists against the tests
   the job collects, so a renamed test, a lost marker or an edited skip reason
   fails before it reaches the job.
-- **An internal provisioning script for a Postgres coordinator binding that
-  does not ship yet.**
+- **A provisioning script for the coordinator's Postgres store.**
   `ccs.coordinator.postgres.provisioning.render_provisioning_sql(schema, role)`
   returns one SQL script: the tables, the functions that commit, move
   grants, persist, mark transients, pin and release session cuts, store
@@ -122,11 +125,12 @@ Alpha — APIs may change before `v1.0`.
   SHA-256 of that, so no token reaches the store and the role cannot read a
   session it cannot already name. A capture and a release of one session
   take the same lock, so a release never leaves pins behind the owner row it
-  removed. Nothing in the library applies the script, it is not a supported
-  backend, and its schema may change without a migration. The module
-  docstring states how to apply it and who may call the functions; the Real
-  Postgres job runs its tests.
-- **An internal Postgres registry binding that nothing selects yet.**
+  removed. Nothing in the library applies the script, and its schema may
+  change without a migration. The module docstring states how to apply it
+  and who may call the functions, and the guide's "Keeping coordinator state
+  in Postgres" section shows how to render and apply it; the Real Postgres
+  job runs its tests.
+- **A Postgres registry binding the coordinator can keep its state in.**
   `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` hosts every
   member of the coordinator registry on a store that script provisioned,
   and declares itself complete: the compare-and-set commit and its batch
@@ -149,8 +153,8 @@ Alpha — APIs may change before `v1.0`.
   store keeps content hashes, not bodies, so the binding refuses
   `retain_versions=True` and its two version reads. A parity suite runs the
   shipped registry tests for these members, and its own tests where none
-  ship, against both SQLite and the binding. Nothing in the library
-  constructs it, and it is not a supported backend; it needs the
+  ship, against both SQLite and the binding. The coordinator builds it when
+  its environment selects Postgres (see the next entries); it needs the
   `coherent-row` extra. Three errors are new in
   `ccs.core.exceptions`: `CasRetryable` (nothing landed, such as after a
   deadlock or a lock timeout; retry), `CasIndeterminate`, a
@@ -162,9 +166,9 @@ Alpha — APIs may change before `v1.0`.
   bind caller principals in its store (`is_principal_store_shared`),
   `CoordinatorService` caches only bound principal answers and reads the
   store again for an identity it last found unbound, so a principal bound
-  through another coordinator is honoured at once. The shipped registries
-  declare nothing, so their caching is unchanged. The Real Postgres job runs
-  the binding's tests.
+  through another coordinator is honoured at once. The SQLite registry
+  declares no shared store and the in-memory registry declares nothing, so
+  their caching is unchanged. The Real Postgres job runs the binding's tests.
 - **An effect-outcome record: a caller that drives a side effect outside the
   library (a payment, a deploy, a message) records it under a key it owns
   before the effect runs, so a retry after a timeout or a crash learns that the
@@ -221,7 +225,7 @@ Alpha — APIs may change before `v1.0`.
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
-- **The internal Postgres binding keeps effect-outcome records, with the same
+- **The Postgres binding keeps effect-outcome records, with the same
   refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
   `EffectRecordStore` and decides every begin and settle with the same shared
   rules. Records are per tenant, in an `effect_records` table the coordinator
@@ -237,8 +241,61 @@ Alpha — APIs may change before `v1.0`.
   `ccs.coordinator.postgres.provisioning.render_upgrade_sql` renders the
   script that moves a version-1 store to it in one transaction, keeping every
   row; a bind to a version-1 store is refused and the refusal names the
-  upgrade. Nothing selects the binding yet. The Real Postgres job runs the
-  shared effect-record contract against it.
+  upgrade. No coordinator route serves the record, on either store, so only a
+  `CoordinatorService` built in your own process on the binding begins or
+  settles one. The Real Postgres job runs the shared effect-record contract
+  against it.
+- **A coordinator can keep its state in a Postgres store you provision.** A
+  coordinator reads three environment variables when it starts. With
+  `CCS_REGISTRY_URL` set and not empty, it keeps its state in
+  `PostgresArtifactRegistry` under the schema `CCS_REGISTRY_SCHEMA` names,
+  and reads the login's password once from the file
+  `CCS_REGISTRY_PASSWORD_FILE` names: an absolute path to a regular file the
+  coordinator's user owns, readable by that user alone, with the password on
+  its first line. Unset or empty, it keeps the SQLite store and never imports
+  the driver. A `password`, `passfile`, `service` or `sslpassword` in the URL,
+  or `PGPASSWORD` or `PGSERVICE` in the environment, refuses the start.
+  `PostgresRegistryConfig` gains `password`, passed to the driver as its own
+  argument, and `require_app_role`, with which the bind refuses a login
+  holding more privilege than the provisioning script grants the coordinator
+  role; the coordinator always binds with it. The first Postgres start that
+  passes every check writes `.coherence/registry-backend.json`, which pins
+  the workspace to Postgres under a tenant of its own and stamps the
+  workspace root and the host. A start on SQLite in a pinned workspace, a
+  start from a copy at another root or on another host, and a start whose pin
+  cannot be read are refused. A start that cannot serve from the store it
+  selects raises `BackendBindRefused` (`ccs.core.exceptions`) with one of
+  eleven causes in `BIND_REFUSAL_CAUSES`, and never falls back to SQLite; a
+  backend that lacks a member the coordinator calls, or does not declare
+  `complete = True` and `is_principal_store_shared`, raises its subclass
+  `BackendIncomplete` before any connection. `agent-coherence-coordinator`
+  prints `agent-coherence-coordinator: backend_bind_refused cause=<cause>:
+  <detail>` and exits 2, a detached start leaves that refusal in
+  `.coherence/start-refusal`, the `stale-write-guard-fs` MCP server prints it
+  and exits 2, and `CoherentVolume` raises it in strict mode and in degrade
+  mode warns once and stays detached; a `SubstrateCoordinatorSession` raises
+  it from its constructor, for a start and for a join it refuses. Postgres
+  is refused on a disk that folds file names, including both macOS APFS
+  variants, and on one whose folding cannot be told. With Postgres selected,
+  `agent-coherence-coordinator`, `CoherentVolume` (and so the MCP server) and
+  `SubstrateCoordinatorSession` refuse to join a running coordinator whose
+  `/status` does not say it serves from Postgres, or cannot be read
+  (`backend_mismatch`); with nothing selected, none of them reads `/status`
+  for this. A Postgres start beside a live Node
+  coordinator, which serves SQLite only, is refused. `/status` on a
+  Postgres-backed coordinator adds `"registry_backend": "postgres"` and
+  reports the Postgres store's schema version in `registry_schema_version`;
+  a SQLite coordinator's body is unchanged. A store fault on a commit route
+  answers the coordinator's failure envelope, which a library client raises
+  as `CommitUnconfirmed`. A coordinator
+  that keeps its state in Postgres still serves one workspace on one machine,
+  and the one Postgres primary is a single point of failure. `CCSStore`, the
+  framework adapters, `agent-coherence-replay resolve`, `--check-store` and the offline diagnose
+  readers keep reading SQLite or memory as before. The guide's "Keeping
+  coordinator state in Postgres" section covers selecting, provisioning,
+  the pin, every refusal cause and switching stores. The Real Postgres job
+  runs the selection tests and the five cross-process cases against
+  Postgres.
 
 ### Changed
 
@@ -463,6 +520,13 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **`--prepare-for-migration` stops the coordinator even when releasing grants
+  fails partway.** After it answers, the drain releases every write grant
+  still held and then stops the coordinator. A store read that raised during
+  that walk ended the drain there, so the coordinator kept running. Now the
+  failure is logged as one error, the grants not yet reached stay unreleased,
+  and the coordinator still stops. This holds for every coordinator, whichever
+  store it keeps its state in.
 - **`**/plan.md` no longer matches `myplan.md`
   ([#663](https://github.com/Cohexa-ai/agent-coherence/issues/663)).** In a
   policy pattern with `**`, a `**/` that starts a path segment and has more

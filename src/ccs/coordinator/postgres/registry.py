@@ -26,8 +26,13 @@ reads they depend on. It is every member of the foreign-write detection
 surface and of the SQLite-extended surface too, the preemption notices, the
 extended reads and the status snapshot among them, so the class satisfies
 all three registry protocols. It also hosts the effect-outcome record, the
-separate ``EffectRecordStore`` capability: see Effect records below. Nothing
-in the library selects this registry yet, and it is not a supported backend.
+separate ``EffectRecordStore`` capability: see Effect records below.
+
+Selection. A coordinator builds this registry when ``CCS_REGISTRY_URL``
+selects Postgres (:mod:`ccs.coordinator.backend_selection`), with
+``require_app_role`` set and under the tenant the workspace pin names. A bind
+it refuses refuses the coordinator's start; nothing falls back to SQLite.
+Constructed directly, it runs only the bind checks below.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the

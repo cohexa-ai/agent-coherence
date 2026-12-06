@@ -11,13 +11,13 @@ and how to verify the cryptographic provenance of a published wheel.
 
 The core `agent-coherence` package and its `[diagnose]` extra make **zero
 outbound network requests** in v0 — no telemetry, no submission code, no phoning
-home. Exactly two capabilities make deliberate, opt-in, **user-configured**
-outbound connections, and nothing else does: cross-host coordinator mode and the
-bring-your-own-substrate bindings (both below). Each connects only to an endpoint
-you configure — never the internet at large, never an agent-coherence-controlled
-host.
+home. Exactly three capabilities make deliberate, opt-in, **user-configured**
+outbound connections, and nothing else does: cross-host coordinator mode, the
+bring-your-own-substrate bindings, and a coordinator that keeps its state in
+Postgres (all three below). Each connects only to an endpoint you configure —
+never the internet at large, never an agent-coherence-controlled host.
 
-If you find outbound traffic from this package that is neither of those two
+If you find outbound traffic from this package that is none of those three
 opt-in paths, please [open a security advisory](https://github.com/Cohexa-ai/agent-coherence/security/advisories)
 — it would be a bug.
 
@@ -48,6 +48,17 @@ are invisible to a DSN-text parser — pin `host`/`hostaddr` in the manifest if 
 rely on egress control. The coordinator itself still receives metadata only (a
 content hash, never your bytes); the bytes live in your substrate, which is the
 whole point.
+
+**Coordinator state in Postgres (default OFF).** A coordinator started with
+`CCS_REGISTRY_URL` set and not empty keeps its state in a Postgres store you
+provision, and connects to the server that URL names — your own database, never
+an agent-coherence-controlled host. It needs the `[coherent-row]` extra. The
+coordinator runs inside the process that starts it: the detached worker
+`agent-coherence-coordinator` launches, or a `CoherentVolume`, the MCP server or
+a `SubstrateCoordinatorSession` that starts one. That process opens the
+connection. With `CCS_REGISTRY_URL` unset or empty, the coordinator loads no
+database driver and opens no such connection. [Keeping coordinator state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
+lists what the URL may carry and how to verify the server.
 
 **Client TLS (verified https).** The client can speak `https://` to a
 TLS-terminating front with **enforced certificate verification**. Set
@@ -149,8 +160,11 @@ The `stale-write-guard-fs` MCP server (installed via the `[mcp]` extra —
 calls: a host such as Claude Desktop or Cursor spawns it as a subprocess and
 talks to it over stdin/stdout, and the server coordinates writes through an
 in-process `CoherentVolume` on the local filesystem. There is nothing to firewall
-and no endpoint to configure on this path. See the MCP sections of the
-[README](../README.md#mcp-server-stale-write-guard-fs) and the
+and no endpoint to configure on this path. The one exception is a coordinator
+that keeps its state in Postgres: when the server's environment sets
+`CCS_REGISTRY_URL` and its volume starts the coordinator, the coordinator runs
+in the server's process and connects to that store (above). See the MCP
+sections of the [README](../README.md#mcp-server-stale-write-guard-fs) and the
 [guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the eleven `swg_*`
 tools.
 
@@ -179,7 +193,10 @@ What follows from that:
   behaves as before: any holder of the secret can act as it.
 - The principal separates writers that follow the protocol, and nothing more.
   Every principal is stored in `.coherence/state.db`, which any process running
-  as your OS user can read. `CoherentVolume`, the MCP server and the substrate
+  as your OS user can read, or, when the coordinator keeps its state in
+  Postgres, in the Postgres store instead
+  ([details](guide.md#keeping-coordinator-state-in-postgres)).
+  `CoherentVolume`, the MCP server and the substrate
   session present only the principal issued for their own session, so a request
   from them naming another session is refused. The Claude Code hook client finds
   its principal by the session id in each hook event, so on that surface a wrong
@@ -238,8 +255,9 @@ What follows from that:
   has one; its successor is whoever the giver named; and a completion or an
   overtake is attributed to the session the writing request named, which the
   snapshot-session routes do not check when no principal is presented. The
-  record is kept in `.coherence/state.db` and holds agent ids, versions,
-  statuses and timestamps — no file content and no session id. Treat all of
+  record is kept in `.coherence/state.db`, or in the Postgres store when the
+  coordinator keeps its state there, and holds agent ids, versions, statuses
+  and timestamps — no file content and no session id. Treat all of
   these as a record of cooperating writers, useful for debugging and display,
   not as proof of who wrote.
 - The snapshot-session routes (`/session/read`, `/session/commit`,
@@ -440,6 +458,9 @@ A planted entry under the probe prefix, a `.coherence` on another device than
 the workspace, or a probe step that fails at worst makes the start
 cannot-tell, and the coordinator logs why:
 a disk the start probe cannot classify folds nothing, as before this change.
+A start that keeps its state in Postgres is refused instead, on such a disk
+and on any disk that folds names
+([the disk rule](guide.md#the-disk-rule)).
 `/status` names the result as `fold_profile`, beside `fold_table_unicode`, in
 every view, the `metrics` view included: it says how the workspace disk folds
 names, and nothing about any file.
@@ -622,10 +643,14 @@ tool reads or writes one.
 |---|---|---|---|
 | Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key and its SHA-256, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, the id of the identity that settled the key, and the evidence digest it passed (never the evidence) |
 
-The library's internal Postgres binding, which nothing selects yet, keeps the
-same fields per tenant in an `effect_records` table in its schema. The
-coordinator's role cannot read that table: a record comes back only from a
-function that takes its key, and no function lists keys. Any role holding
+The library's Postgres binding keeps the same fields per tenant in an
+`effect_records` table in its schema. A coordinator that
+[keeps its state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
+serves no route that reads or writes one, so a record is written there only
+when a `CoordinatorService` you build in your own process on the binding
+begins or settles a key. The coordinator's role cannot read that table: a
+record comes back only from a function that takes its key, and no function
+lists keys. Any role holding
 EXECUTE on those functions reads the record of every key it names, in any
 tenant.
 
