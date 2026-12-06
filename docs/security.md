@@ -931,9 +931,12 @@ is, `SECURITY.md` lists the maintained lines. What holds for every line:
   with its attestation, and its GitHub release carries its SBOM, like any
   other release. But that GitHub release is not marked Latest, and the
   release is not published to the MCP Registry, which keeps the newest
-  line's version. Only a final release at or above the repository's latest
-  GitHub release is marked Latest; when the latest release cannot be read,
-  the new release is not marked.
+  line's version. Only a final release at or above every final `vX.Y.Z` tag
+  of the repository is marked Latest, decided just before the GitHub release
+  is created. The tags include a newer line that is tagged but not yet
+  released, so an older-line fix tagged at the same time still stays off
+  Latest. When the tags cannot be read, the new release is not marked, and
+  the release run shows a warning.
 
 ## Supply-chain threat model
 

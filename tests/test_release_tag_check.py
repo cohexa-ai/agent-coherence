@@ -11,9 +11,11 @@
   become a GitHub *pre-release*;
 * ``publish-mcp.yml`` reads that flag back from the GitHub release and keeps
   pre-releases off the MCP Registry;
-* only a final release at or above the repository's latest GitHub release is
-  marked Latest, and only the latest release reaches the MCP Registry, so a
-  fix released on an older support line leaves the newer line in place;
+* only a final release at or above every final release tag in the repository
+  is marked Latest, decided just before the GitHub release is created, and
+  only the latest release reaches the MCP Registry, so a fix released on an
+  older support line leaves the newer line in place, even when both are
+  tagged close together;
 * a ``release/X.Y.x`` support line keeps the stored-format versions of its
   base release ``vX.Y.0``.
 
@@ -32,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -112,20 +115,29 @@ def _package_init(tmp_path: Path, version: str) -> Path:
     return path
 
 
+#: _run_main's default remote: the tag that runs and one older final release.
+_OWN_TAG_AND_AN_OLDER_ONE = ("own", "v0.14.1")
+
+
 def _run_main(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
     tag: str,
     version: str,
-    remote_latest: str | None = "v0.14.1",
+    remote_tags: Sequence[str] | None = _OWN_TAG_AND_AN_OLDER_ONE,
+    extra_args: tuple[str, ...] = (),
 ) -> tuple[int, str]:
+    """Run main() with the remote's tags stubbed; None stubs an unreadable list."""
+    if remote_tags is _OWN_TAG_AND_AN_OLDER_ONE:
+        remote_tags = [tag, "v0.14.1"]
     output = tmp_path / "github_output"
     output.touch()
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/agent-coherence")
-    monkeypatch.setattr(tool, "fetch_latest_release_tag", lambda _repo: remote_latest)
-    code = tool.main(["--tag", tag, "--package-init", str(_package_init(tmp_path, version))])
+    monkeypatch.setattr(tool, "fetch_release_tags", lambda _repo: remote_tags)
+    argv = ["--tag", tag, "--package-init", str(_package_init(tmp_path, version)), *extra_args]
+    code = tool.main(argv)
     return code, output.read_text()
 
 
@@ -142,31 +154,50 @@ def test_main_writes_the_prerelease_output(
 
 
 # ---------------------------------------------------------------------------
-# Latest: a final release at or above the remote's latest release
+# Latest: a final release at or above every final release tag of the remote
 # ---------------------------------------------------------------------------
+
+# The tags GitHub held when this was written, oldest-style ones included:
+# v01..v03 predate the X.Y.Z scheme and parse as versions 1, 2 and 3, so they
+# must not count as releases or no release would ever be marked Latest again.
+_REAL_TAGS = ["v03", "v02", "v01", "v0.16.1", "v0.16.0", "v0.8.4.1", "v0.8.0a1"]
 
 
 @pytest.mark.parametrize(
-    ("tag", "remote_latest", "expected"),
+    ("tag", "remote_tags", "expected"),
     [
-        ("v0.17.0", "v0.16.1", "true"),
-        ("v1.0.0", "v0.16.1", "true"),
-        # A re-run of the release that is already the latest keeps the mark.
-        ("v0.16.1", "v0.16.1", "true"),
+        ("v0.17.0", ["v0.17.0", "v0.16.1"], "true"),
+        ("v1.0.0", ["v1.0.0", "v0.16.1"], "true"),
+        # A re-run of the release that is already the newest keeps the mark.
+        ("v0.16.1", ["v0.16.1", "v0.16.0"], "true"),
         # A fix on an older support line, released after a newer line.
-        ("v0.16.2", "v0.17.0", "false"),
-        ("v0.8.4.1", "v0.16.1", "false"),
-        # Cannot tell is not latest: no lookup answer, or one that is no version.
+        ("v0.16.2", ["v0.17.0", "v0.16.2", "v0.16.1"], "false"),
+        # The same fix while the newer line is tagged but not yet released:
+        # GitHub's Latest still names v0.18.1, the tags already show v0.19.0.
+        ("v0.18.2", ["v0.19.0", "v0.18.2", "v0.18.1"], "false"),
+        ("v0.8.4.1", ["v0.16.1", "v0.8.4.1"], "false"),
+        # Newer pre-releases and dev tags do not hold a final release back.
+        ("v0.17.0", ["v0.18.0rc1", "v0.18.0.dev0", "v0.17.0", "v0.16.1"], "true"),
+        # A newer post-release does; the post-release itself is the newest.
+        ("v0.16.1", ["v0.16.1.post1", "v0.16.1"], "false"),
+        ("v0.16.1.post1", ["v0.16.1.post1", "v0.16.1"], "true"),
+        # Tags that are no X.Y.Z release version are skipped.
+        ("v0.17.0", [*_REAL_TAGS, "v0.17.0", "v1", "v2.0", "v1.0.0-rc1", "plugin-v9.0.0"], "true"),
+        # Cannot tell is not latest: no tag list, or one without this tag.
         ("v0.17.0", None, "false"),
-        ("v0.17.0", "nightly", "false"),
-        ("v0.17.0", "v0.17.0.dev0x", "false"),
+        ("v0.17.0", [], "false"),
+        ("v0.17.0", ["v0.16.1"], "false"),
     ],
 )
-def test_main_marks_latest_only_at_or_above_the_remote_latest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str, remote_latest: str | None, expected: str
+def test_main_marks_latest_only_at_or_above_every_final_release_tag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tag: str,
+    remote_tags: list[str] | None,
+    expected: str,
 ) -> None:
     code, output = _run_main(
-        tmp_path, monkeypatch, tag=tag, version=tag[1:], remote_latest=remote_latest
+        tmp_path, monkeypatch, tag=tag, version=tag[1:], remote_tags=remote_tags
     )
     assert code == 0
     assert output.splitlines() == ["prerelease=false", f"latest={expected}"]
@@ -177,10 +208,18 @@ def test_main_never_marks_a_prerelease_latest(
 ) -> None:
     """GitHub cannot mark a pre-release Latest; asking it to would fail the release."""
     code, output = _run_main(
-        tmp_path, monkeypatch, tag="v0.18.0rc1", version="0.18.0rc1", remote_latest="v0.17.0"
+        tmp_path,
+        monkeypatch,
+        tag="v0.18.0rc1",
+        version="0.18.0rc1",
+        remote_tags=["v0.18.0rc1", "v0.17.0"],
     )
     assert code == 0
     assert output.splitlines() == ["prerelease=true", "latest=false"]
+
+
+def _no_lookup(_repo: str) -> list[str] | None:
+    raise AssertionError("nothing may be looked up here")
 
 
 def test_main_without_a_repository_does_not_mark_latest(
@@ -190,18 +229,81 @@ def test_main_without_a_repository_does_not_mark_latest(
     output.touch()
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
-
-    def _no_lookup(_repo: str) -> str | None:
-        raise AssertionError("no repository was given, so nothing may be looked up")
-
-    monkeypatch.setattr(tool, "fetch_latest_release_tag", _no_lookup)
+    monkeypatch.setattr(tool, "fetch_release_tags", _no_lookup)
     code = tool.main(["--tag", "v0.17.0", "--package-init", str(_package_init(tmp_path, "0.17.0"))])
     assert code == 0
     assert output.read_text().splitlines() == ["prerelease=false", "latest=false"]
-    assert "not marked Latest" in capsys.readouterr().out
+    assert "::warning::" in capsys.readouterr().out
 
 
-_GH_LATEST_STUB = textwrap.dedent(
+@pytest.mark.parametrize(
+    "remote_tags",
+    [
+        pytest.param(None, id="tags-unreadable"),
+        pytest.param(["v0.16.1"], id="own-tag-missing"),
+    ],
+)
+def test_main_warns_when_it_cannot_tell_whether_the_release_is_latest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    remote_tags: list[str] | None,
+) -> None:
+    """A skipped Latest mark also skips the MCP Registry publish, so a run that
+    could not tell must say so as a workflow annotation, not a plain log line."""
+    code, output = _run_main(
+        tmp_path, monkeypatch, tag="v0.17.0", version="0.17.0", remote_tags=remote_tags
+    )
+    assert code == 0
+    assert output.splitlines() == ["prerelease=false", "latest=false"]
+    warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith("::warning::")]
+    assert len(warnings) == 1
+    assert "not marked Latest" in warnings[0]
+
+
+def test_main_below_a_newer_release_says_so_without_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An older-line fix is expected to stay unmarked; that is no warning."""
+    code, output = _run_main(
+        tmp_path,
+        monkeypatch,
+        tag="v0.16.2",
+        version="0.16.2",
+        remote_tags=["v0.17.0", "v0.16.2"],
+    )
+    assert code == 0
+    assert output.splitlines() == ["prerelease=false", "latest=false"]
+    out = capsys.readouterr().out
+    assert "::warning::" not in out
+    assert "v0.17.0" in out
+
+
+@pytest.mark.parametrize(("tag", "expected"), [("v0.17.0", "false"), ("v0.17.0rc1", "true")])
+def test_main_with_no_latest_checks_the_tag_and_looks_nothing_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str, expected: str
+) -> None:
+    """The build job only gates the tag; the release job decides Latest later."""
+    monkeypatch.setattr(tool, "fetch_release_tags", _no_lookup)
+    code, output = _run_main(
+        tmp_path, monkeypatch, tag=tag, version=tag[1:], extra_args=("--no-latest",)
+    )
+    assert code == 0
+    assert output.splitlines() == [f"prerelease={expected}"]
+
+
+def test_main_with_no_latest_still_refuses_a_bad_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tool, "fetch_release_tags", _no_lookup)
+    code, output = _run_main(
+        tmp_path, monkeypatch, tag="v0.17.0", version="0.17.0.dev0", extra_args=("--no-latest",)
+    )
+    assert code == 1
+    assert output == ""
+
+
+_GH_TAGS_STUB = textwrap.dedent(
     """\
     #!/usr/bin/env bash
     echo "$*" >> "$AC_STUB_GH_LOG"
@@ -209,7 +311,9 @@ _GH_LATEST_STUB = textwrap.dedent(
       echo "HTTP 404: Not Found" >&2
       exit 1
     fi
-    printf '%s\\n' "$AC_STUB_LATEST"
+    for tag in $AC_STUB_TAGS; do
+      printf '%s\\n' "$tag"
+    done
     """
 )
 
@@ -217,7 +321,7 @@ _GH_LATEST_STUB = textwrap.dedent(
 def _stub_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Path:
     stub_bin = tmp_path / "bin"
     stub_bin.mkdir()
-    (stub_bin / "gh").write_text(_GH_LATEST_STUB)
+    (stub_bin / "gh").write_text(_GH_TAGS_STUB)
     (stub_bin / "gh").chmod(0o755)
     gh_log = tmp_path / "gh.log"
     gh_log.touch()
@@ -229,36 +333,38 @@ def _stub_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Pat
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
-def test_latest_lookup_asks_github_for_the_latest_release(
+def test_tag_lookup_lists_every_tag_page_of_the_repository(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gh_log = _stub_gh(tmp_path, monkeypatch, AC_STUB_LATEST="v0.16.1")
-    assert tool.fetch_latest_release_tag("example/agent-coherence") == "v0.16.1"
+    gh_log = _stub_gh(tmp_path, monkeypatch, AC_STUB_TAGS="v0.17.0 v0.16.1 v03")
+    assert tool.fetch_release_tags("example/agent-coherence") == ["v0.17.0", "v0.16.1", "v03"]
     assert gh_log.read_text().splitlines() == [
-        "api repos/example/agent-coherence/releases/latest --jq .tag_name"
+        "api --paginate repos/example/agent-coherence/tags?per_page=100 --jq .[].name"
     ]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
-@pytest.mark.parametrize("env", [{"AC_STUB_GH_FAIL": "1"}, {"AC_STUB_LATEST": ""}])
-def test_latest_lookup_that_fails_or_answers_nothing_is_unknown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
-) -> None:
-    _stub_gh(tmp_path, monkeypatch, **{"AC_STUB_LATEST": "v0.16.1", **env})
-    assert tool.fetch_latest_release_tag("example/agent-coherence") is None
+def test_tag_lookup_that_fails_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_gh(tmp_path, monkeypatch, AC_STUB_GH_FAIL="1", AC_STUB_TAGS="v0.17.0")
+    assert tool.fetch_release_tags("example/agent-coherence") is None
 
 
-def test_latest_lookup_without_gh_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tag_lookup_without_gh_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tool.shutil, "which", lambda _name: None)
-    assert tool.fetch_latest_release_tag("example/agent-coherence") is None
+    assert tool.fetch_release_tags("example/agent-coherence") is None
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
+@pytest.mark.parametrize(
+    "env",
+    [{"AC_STUB_GH_FAIL": "1", "AC_STUB_TAGS": ""}, {"AC_STUB_TAGS": ""}],
+    ids=["gh-fails", "gh-answers-nothing"],
+)
 def test_main_with_a_failed_lookup_releases_without_the_latest_mark(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: dict[str, str]
 ) -> None:
-    """The real lookup path end to end: gh fails, the tag still releases, unmarked."""
-    _stub_gh(tmp_path, monkeypatch, AC_STUB_GH_FAIL="1", AC_STUB_LATEST="")
+    """The real lookup path end to end: the tag still releases, unmarked."""
+    _stub_gh(tmp_path, monkeypatch, **env)
     output = tmp_path / "github_output"
     output.touch()
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
@@ -506,21 +612,24 @@ def _step(job: dict, *, step_id: str | None = None, uses: str | None = None) -> 
     raise AssertionError(f"no step with id={step_id!r} uses={uses!r}")
 
 
-def test_release_build_job_runs_the_tag_check_and_exports_its_answer() -> None:
-    build = _jobs(_RELEASE_WORKFLOW)["build"]
-    check = _step(build, step_id="release-tag")
-    run = check["run"]
-    assert "python tools/check_release_tag.py" in run
+def _installs_packaging_then_runs_the_check(step: dict) -> str:
+    run = step["run"]
     # A fresh setup-python interpreter has no `packaging`; without the
     # install the check dies on its import instead of judging the tag.
     assert "python -m pip install packaging" in run
+    assert "python tools/check_release_tag.py" in run
     assert run.index("pip install packaging") < run.index("python tools/check_release_tag.py")
-    assert check["env"]["RELEASE_TAG"] == "${{ github.ref_name }}"
-    # The latest lookup reads this repository's releases through gh, which
-    # needs a token; GITHUB_REPOSITORY is set on every runner.
-    assert check["env"]["GH_TOKEN"] == "${{ github.token }}"
-    assert build["outputs"]["prerelease"] == "${{ steps.release-tag.outputs.prerelease }}"
-    assert build["outputs"]["latest"] == "${{ steps.release-tag.outputs.latest }}"
+    assert step["env"]["RELEASE_TAG"] == "${{ github.ref_name }}"
+    return run
+
+
+def test_release_build_job_gates_the_tag_and_leaves_latest_to_the_release_job() -> None:
+    build = _jobs(_RELEASE_WORKFLOW)["build"]
+    run = _installs_packaging_then_runs_the_check(_step(build, step_id="release-tag"))
+    assert "python tools/check_release_tag.py --no-latest" in run
+    # A Latest answer read here would be stale by the time the release is
+    # created: the PyPI environment can hold the run for hours in between.
+    assert "latest" not in (build.get("outputs") or {})
 
 
 def test_release_tag_check_runs_before_anything_is_built() -> None:
@@ -530,19 +639,47 @@ def test_release_tag_check_runs_before_anything_is_built() -> None:
     assert check_at < build_at
 
 
-def test_github_release_is_marked_prerelease_from_the_tag_check() -> None:
+def test_github_release_job_decides_latest_just_before_it_creates_the_release() -> None:
+    """Two tags pushed close together (a new line and an older-line fix) both
+    pass the build long before either release exists. Deciding Latest right
+    before the release is created, against the tags, lets the later decision
+    see the newer line."""
     job = _jobs(_RELEASE_WORKFLOW)["github-release"]
-    assert "build" in _needs(job), "needs.build.outputs is empty unless build is in needs"
-    release_step = _step(job, uses="softprops/action-gh-release@")
-    assert release_step["with"]["prerelease"] == "${{ needs.build.outputs.prerelease }}"
+    steps = job["steps"]
+    decide = _step(job, step_id="release-tag")
+    run = _installs_packaging_then_runs_the_check(decide)
+    assert "--no-latest" not in run
+    # The tag lookup reads this repository through gh, which needs a token;
+    # GITHUB_REPOSITORY is set on every runner.
+    assert decide["env"]["GH_TOKEN"] == "${{ github.token }}"
+    decide_at = steps.index(decide)
+    release_at = steps.index(_step(job, uses="softprops/action-gh-release@"))
+    assert decide_at < release_at
+    # Nothing but the release itself runs between the decision and the release.
+    assert release_at == decide_at + 1
 
 
-def test_github_release_is_marked_latest_only_from_the_tag_check() -> None:
+def test_github_release_job_checks_out_before_it_downloads_and_keeps_no_token() -> None:
+    """checkout empties a workspace that is not a repository, so it must run
+    before the downloads; the job holds contents: write, so the checkout must
+    not leave that token in .git/config."""
+    job = _jobs(_RELEASE_WORKFLOW)["github-release"]
+    steps = job["steps"]
+    checkout = _step(job, uses="actions/checkout@")
+    assert checkout["with"]["persist-credentials"] is False
+    downloads = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/download-artifact@")]
+    assert downloads
+    assert steps.index(checkout) < min(downloads)
+    assert steps.index(_step(job, uses="actions/setup-python@")) < steps.index(_step(job, step_id="release-tag"))
+
+
+def test_github_release_is_marked_prerelease_and_latest_from_its_own_decision() -> None:
     """Without make_latest GitHub marks every final release Latest, so a fix
     released on an older support line would displace the newer line."""
     job = _jobs(_RELEASE_WORKFLOW)["github-release"]
     release_step = _step(job, uses="softprops/action-gh-release@")
-    assert release_step["with"]["make_latest"] == "${{ needs.build.outputs.latest }}"
+    assert release_step["with"]["prerelease"] == "${{ steps.release-tag.outputs.prerelease }}"
+    assert release_step["with"]["make_latest"] == "${{ steps.release-tag.outputs.latest }}"
 
 
 def test_nothing_publishes_before_the_tag_check_passes() -> None:

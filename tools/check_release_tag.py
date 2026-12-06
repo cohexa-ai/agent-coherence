@@ -12,10 +12,14 @@ workflow can mark the GitHub release as a pre-release. PyPI still receives it,
 and pip installs it only when asked (``--pre`` or an exact pin).
 
 It also decides whether the GitHub release is marked Latest: only a final
-release at or above the repository's latest GitHub release is. The answer
-comes from GitHub, not from the tags in the checkout, which is shallow. When
-the latest release cannot be read, the release is not marked Latest. A fix
-released on an older support line therefore leaves the newer line as Latest.
+release at or above every final ``vX.Y.Z`` tag of the repository is. The tags
+are read from GitHub, not from the checkout, which is shallow, and they
+include a newer line that is tagged but not yet released, so a fix on an
+older support line leaves the newer line Latest even when both are tagged
+close together. The release workflow decides this just before it creates the
+GitHub release, not when it builds: the PyPI publish between the two can wait
+for hours. When the tags cannot be read, or do not include the release's own
+tag, the release is not marked Latest and a ``::warning::`` says so.
 
 With ``--support-line``, it checks instead that a support-line branch
 (``release/X.Y.x``) keeps the stored-format versions of its base release
@@ -26,12 +30,14 @@ user can move along the line without migrating their store.
 Usage:
     RELEASE_TAG=v0.15.0 python tools/check_release_tag.py
     python tools/check_release_tag.py --tag v0.15.0rc1
+    python tools/check_release_tag.py --tag v0.15.0 --no-latest
     python tools/check_release_tag.py --support-line release/0.17.x
 
 When ``GITHUB_OUTPUT`` is set, a successful tag check appends
-``prerelease=true|false`` and ``latest=true|false`` to it for later steps and
-jobs. The latest lookup runs ``gh`` against ``--repo`` (default:
-``$GITHUB_REPOSITORY``); with no repository nothing is looked up.
+``prerelease=true|false`` and, unless ``--no-latest`` is given,
+``latest=true|false`` to it for later steps and jobs. The tag lookup runs
+``gh`` against ``--repo`` (default: ``$GITHUB_REPOSITORY``); with no
+repository nothing is looked up.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -106,13 +112,13 @@ def classify_release(tag: str, version: str) -> ReleaseKind:
     return ReleaseKind(version=version, is_prerelease=parsed.is_prerelease)
 
 
-def fetch_latest_release_tag(repo: str) -> str | None:
-    """The tag of ``repo``'s latest GitHub release, or None when it cannot be read."""
+def fetch_release_tags(repo: str) -> list[str] | None:
+    """Every tag name of ``repo`` on GitHub, or None when they cannot be read."""
     if shutil.which("gh") is None:
         return None
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, repo is passed as one argument
-            ["gh", "api", f"repos/{repo}/releases/latest", "--jq", ".tag_name"],
+            ["gh", "api", "--paginate", f"repos/{repo}/tags?per_page=100", "--jq", ".[].name"],
             capture_output=True,
             text=True,
             timeout=_LOOKUP_TIMEOUT_SEC,
@@ -120,19 +126,41 @@ def fetch_latest_release_tag(repo: str) -> str | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    tag = proc.stdout.strip()
-    return tag if proc.returncode == 0 and tag else None
+    return proc.stdout.split() if proc.returncode == 0 else None
 
 
-def is_latest_release(kind: ReleaseKind, latest_tag: str | None) -> bool:
-    """Whether ``kind`` is at or above ``latest_tag``. Unknown is not latest."""
-    if kind.is_prerelease or latest_tag is None or not latest_tag.startswith("v"):
-        return False
+def release_tag_version(tag: str) -> Version | None:
+    """The version a ``vX.Y.Z`` release tag names, or None for any other tag.
+
+    Only the canonical form counts, with at least three release numbers: the
+    repository's early ``v01``..``v03`` tags would otherwise read as versions
+    1 to 3 and rank above every real release.
+    """
+    if not tag.startswith("v"):
+        return None
     try:
-        latest = Version(latest_tag[1:])
+        version = Version(tag[1:])
     except InvalidVersion:
+        return None
+    return version if str(version) == tag[1:] and len(version.release) >= 3 else None
+
+
+def newest_final_release(tags: Iterable[str]) -> Version | None:
+    """The highest final release among ``tags``; pre-releases and dev releases do not count."""
+    finals = [v for v in map(release_tag_version, tags) if v is not None and not v.is_prerelease]
+    return max(finals, default=None)
+
+
+def is_latest_release(kind: ReleaseKind, tags: Sequence[str] | None) -> bool:
+    """Whether ``kind`` is final and at or above every final release in ``tags``.
+
+    Unknown is not latest: no tag list, or one without the release's own tag,
+    which a list read after the tag was pushed always has.
+    """
+    if kind.is_prerelease or tags is None or f"v{kind.version}" not in tags:
         return False
-    return Version(kind.version) >= latest
+    newest = newest_final_release(tags)
+    return newest is None or Version(kind.version) >= newest
 
 
 def support_line_base_tag(branch: str) -> str:
@@ -204,13 +232,15 @@ def check_support_line(root: Path, branch: str) -> tuple[str, list[str]]:
     return base_tag, moved
 
 
-def _write_step_output(kind: ReleaseKind, *, latest: bool) -> None:
+def _write_step_output(kind: ReleaseKind, *, latest: bool | None) -> None:
+    """Append the outputs; ``latest`` None (not decided) writes no ``latest=`` line."""
     output_path = os.environ.get("GITHUB_OUTPUT")
     if not output_path:
         return
     with open(output_path, "a", encoding="utf-8") as output:
         output.write(f"prerelease={'true' if kind.is_prerelease else 'false'}\n")
-        output.write(f"latest={'true' if latest else 'false'}\n")
+        if latest is not None:
+            output.write(f"latest={'true' if latest else 'false'}\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -224,7 +254,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo",
         default=os.environ.get("GITHUB_REPOSITORY"),
-        help="owner/name whose latest release is compared (default: $GITHUB_REPOSITORY)",
+        help="owner/name whose release tags are compared (default: $GITHUB_REPOSITORY)",
+    )
+    parser.add_argument(
+        "--no-latest",
+        action="store_true",
+        help="check the tag only; leave the Latest decision to the step that creates the release",
     )
     parser.add_argument(
         "--support-line",
@@ -254,16 +289,24 @@ def _main_support_line(root: Path, branch: str) -> int:
 def _decide_latest(kind: ReleaseKind, repo: str | None) -> bool:
     if kind.is_prerelease:
         return False
+    tag = f"v{kind.version}"
+    # A cannot-tell answer is an annotation: it also keeps the release off
+    # the MCP Registry, which publishes only the Latest release.
     if not repo:
-        print("No repository to look up the latest release in: not marked Latest")
+        print("::warning::No repository to read release tags from: not marked Latest")
         return False
-    latest_tag = fetch_latest_release_tag(repo)
-    latest = is_latest_release(kind, latest_tag)
-    if latest_tag is None:
-        print(f"Could not read the latest release of {repo}: not marked Latest")
-    elif not latest:
-        print(f"Below the latest release {latest_tag}: not marked Latest")
-    return latest
+    tags = fetch_release_tags(repo)
+    if tags is None:
+        print(f"::warning::Could not read the tags of {repo}: {tag} is not marked Latest")
+        return False
+    if tag not in tags:
+        print(f"::warning::The tags of {repo} do not include {tag}: not marked Latest")
+        return False
+    if not is_latest_release(kind, tags):
+        print(f"Below the newest release tag v{newest_final_release(tags)}: not marked Latest")
+        return False
+    print(f"At or above every release tag of {repo}: marked Latest")
+    return True
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -280,7 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     label = "a pre-release" if kind.is_prerelease else "a final release"
     print(f"Release tag {args.tag} matches package version {kind.version}, {label}")
-    _write_step_output(kind, latest=_decide_latest(kind, args.repo))
+    latest = None if args.no_latest else _decide_latest(kind, args.repo)
+    _write_step_output(kind, latest=latest)
     return 0
 
 

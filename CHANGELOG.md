@@ -370,13 +370,16 @@ Alpha — APIs may change before `v1.0`.
   dependencies of `pip install agent-coherence`. Earlier SBOMs were taken from
   the release job's own environment and also listed the build and SBOM tools
   and the `[diagnose]` extra's dependencies.
-- **A release below the latest release stays off Latest and off the MCP
+- **A release below the newest release stays off Latest and off the MCP
   Registry.** The release workflow marks a GitHub release Latest only when it
-  is a final release at or above the repository's latest GitHub release, read
-  from GitHub rather than from the checkout's tags; when that cannot be read,
-  the release is not marked. The MCP Registry workflow publishes a release
-  only while it is the latest. A fix released on an older `release/X.Y.x`
-  line therefore leaves the newer line as Latest and on the registry.
+  is a final release at or above every final `vX.Y.Z` tag of the repository,
+  read from GitHub rather than from the checkout, and it decides this just
+  before it creates the GitHub release rather than when it builds. When the
+  tags cannot be read, the release is not marked and the run shows a
+  warning. The MCP Registry workflow publishes a release only while it is the
+  latest. A fix released on an older `release/X.Y.x` line therefore leaves
+  the newer line as Latest and on the registry, even when the two are tagged
+  close together.
 - **Support-line branches get CI and keep their stored formats.** Pull
   requests into `release/**` now run CI. For one, CI also checks that the
   line keeps the SQLite store's `user_version` and the Postgres schema's
