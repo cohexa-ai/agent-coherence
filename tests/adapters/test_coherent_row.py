@@ -175,6 +175,41 @@ def test_read_sentinel_version_fails_closed() -> None:
         _row(conn).read("k")
 
 
+@pytest.mark.parametrize("stored", [b"data", bytearray(b"data"), memoryview(b"data")])
+def test_read_decodes_every_bytes_like_value_to_the_same_bytes(stored: object) -> None:
+    conn = _FakeConnection({"k": (stored, 3)})  # type: ignore[dict-item]
+    value, token = _row(conn).read("k")
+    assert type(value) is bytes
+    assert (value, token) == (b"data", "3")
+
+
+# Values a non-bytea column hands back. `bytes()` turns an int into that many NUL
+# bytes and a list of small ints into bytes, so each would read as content.
+_UNDECODABLE_VALUES = [
+    pytest.param(424242, "int", id="integer-column"),
+    pytest.param([115, 101, 99, 114, 101, 116], "list", id="jsonb-list-of-small-ints"),
+    pytest.param("secret-body", "str", id="text-column"),
+    pytest.param(None, "NoneType", id="null-value"),
+]
+
+
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_read_refuses_a_value_that_is_not_bytes_naming_table_column_and_type(
+    stored: object, type_name: str
+) -> None:
+    conn = _FakeConnection({"k": (stored, 3)})  # type: ignore[dict-item]
+    row = CoherentRow(table="workspace_rows", value_column="body", connection=conn)
+    with pytest.raises(CoherenceError) as excinfo:
+        row.read("k")
+    message = str(excinfo.value)
+    assert "workspace_rows" in message
+    assert '"body"' in message
+    assert type_name in message
+    if stored is not None:  # a NULL carries no data, and "None" is inside "NoneType"
+        assert repr(stored) not in message
+        assert str(stored) not in message
+
+
 # --- cas_write (typed Protocol outcomes) ------------------------------------
 
 
@@ -467,6 +502,30 @@ def test_reconcile_sentinel_version_holds() -> None:
         "k", expected_token="5", intended_hash=_sha(b"")
     )
     assert decision.verdict is ReconcileVerdict.HOLD
+
+
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_reconcile_on_a_value_that_is_not_bytes_holds(stored: object, type_name: str) -> None:
+    # The version reads as landed (expected + 1), so only the value can stop a
+    # verdict; an int decoded by `bytes()` would hash to NUL bytes and re-derive.
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    decision = _row(conn).reconcile_after_unknown(
+        "k", expected_token="5", intended_hash=_sha(b"new")
+    )
+    assert decision.verdict is ReconcileVerdict.HOLD
+    assert decision.observed_bytes is None
+    assert decision.observed_token is None
+
+
+@pytest.mark.parametrize("stored", [bytearray(b"new"), memoryview(b"new")])
+def test_reconcile_converges_on_a_bytes_like_value(stored: object) -> None:
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    decision = _row(conn).reconcile_after_unknown(
+        "k", expected_token="5", intended_hash=_sha(b"new")
+    )
+    assert decision.verdict is ReconcileVerdict.CONVERGE
+    assert decision.observed_bytes == b"new"
+    assert type(decision.observed_bytes) is bytes
 
 
 # --- descriptor + honesty ---------------------------------------------------

@@ -3477,6 +3477,8 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 #   -> StaleView: your cached view moved. reacquire() for fresh bytes, re-decide, retry.
 ```
 
+`CoherentRow` needs a `bytea` value column and an integer version column. A value column that hands back anything other than bytes (`text`, `jsonb`, an integer) makes `read()` raise `CoherenceError` naming the table, column and type, never the value, and makes reconciliation of an unconfirmed write hold.
+
 `CoherentObject` (S3) has the identical surface; its token is the object ETag, captured from the `put_object` response (never computed).
 
 Below `commit()`, each binding's own compare-and-set, `cas_write`, returns a typed result: `CasWritten` (a win, with the new token), `CasConflict` (no write landed) or `CasUnknown` (unconfirmed; reconcile before anything else). It is the substrate leg that `commit()` runs under the coordinator, so calling it directly bypasses the coordinator: a winning bare `cas_write` on an artifact that agents share through a session is a foreign write, which wedges that artifact for every agent (see [Honest scope](#honest-scope)). Agents keep using `commit()`, whose conflict is `CasVersionConflict` and carries no substrate token.

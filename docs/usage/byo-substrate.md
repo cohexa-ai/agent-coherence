@@ -47,6 +47,13 @@ Install the driver (an optional extra):
 pip install "agent-coherence[coherent-row]"     # psycopg v3
 ```
 
+The table needs an id column, a `bytea` value column and an integer version
+column (by default `id`, `value` and `version`; rename them with the
+constructor's `id_column`, `value_column` and `version_column`). `read()` raises
+`CoherenceError` naming the table, column and type when the value column hands
+back anything other than bytes. A `text`, `jsonb` or integer value column is
+refused rather than read as content, and the error never includes the value.
+
 ### 2a. Provision the table once (least privilege)
 
 The binding never runs DDL for you — it *emits* it so you (or your DBA) apply it

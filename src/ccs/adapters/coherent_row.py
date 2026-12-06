@@ -331,6 +331,7 @@ class CoherentRow:
         if connection is None and dsn is None:
             raise ValueError("CoherentRow needs a connection or a dsn (fail-closed)")
         self._table = table
+        self._value_column = value_column
         self._connection = connection
         self._dsn = dsn
         # Bounded waits for a self-owned (dsn) connection: a hung DB then raises
@@ -375,13 +376,14 @@ class CoherentRow:
         Raises :class:`KeyError` if the row is absent and
         :class:`~ccs.core.exceptions.CoherenceError` if the stored version is an
         unusable sentinel (fail-closed — a bogus version must never seed a CAS
-        comparand).
+        comparand) or the stored value is not bytes (the value column is not
+        ``bytea``).
         """
         row = self._fetch_row(artifact_ref)
         if row is None:
             raise KeyError(f"no row {artifact_ref!r} in {self._table}")
         value, version = row
-        return bytes(value), str(self._require_valid_version(version))
+        return self._decode_value(value), str(self._require_valid_version(version))
 
     # --- compare-and-set (the Protocol write leg) -----------------------------
 
@@ -468,8 +470,9 @@ class CoherentRow:
         ``expected + 1`` AND the bytes hash to ``intended_hash`` — the version is
         the authority (a write-counting receipt), the hash is corroboration that
         never converges on its own (byte-identical concurrent writers and no-op
-        rewrites would lie). An absent row or an unusable sentinel version holds
-        (never a match against ``sha256(b"")``); anything else re-derives.
+        rewrites would lie). An absent row, an unusable sentinel version or a
+        value that is not bytes holds (never a match against ``sha256(b"")``);
+        anything else re-derives.
         """
         expected_version = self._parse_token(expected_token)
         row = self._fetch_row(artifact_ref)
@@ -478,7 +481,11 @@ class CoherentRow:
         value, version = row
         if not _is_usable_version(version):
             return ReconcileDecision(ReconcileVerdict.HOLD, None, None)
-        observed = bytes(value)
+        try:
+            observed = self._decode_value(value)
+        except CoherenceError as exc:
+            logger.warning("CoherentRow holds an unconfirmed write: %s", exc)
+            return ReconcileDecision(ReconcileVerdict.HOLD, None, None)
         token = str(version)
         landed_as_mine = version == expected_version + 1 and _sha256_hex(observed) == intended_hash
         verdict = ReconcileVerdict.CONVERGE if landed_as_mine else ReconcileVerdict.RE_DERIVE
@@ -581,6 +588,21 @@ class CoherentRow:
             conn.rollback()
         except Exception:  # noqa: BLE001 - best effort; a rollback failure must not mask the cause
             logger.debug("CoherentRow rollback after error failed", exc_info=True)
+
+    def _decode_value(self, value: object) -> bytes:
+        """Return the stored value as bytes, refusing anything that is not bytes-like.
+
+        ``bytes()`` would accept an int (that many NUL bytes) or a list of small
+        ints, so a non-``bytea`` column would read as content. The message names
+        the table, column and type, never the value, which may be sensitive.
+        """
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        raise CoherenceError(
+            f"value column {_quote_identifier(self._value_column)} in {self._table} "
+            f"holds {type(value).__name__}, not bytes; CoherentRow needs a bytea "
+            "value column"
+        )
 
     @staticmethod
     def _parse_token(token: SubstrateToken) -> int:

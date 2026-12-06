@@ -340,6 +340,17 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **`CoherentRow` refuses a value column that does not hold bytes
+  ([#651](https://github.com/Cohexa-ai/agent-coherence/issues/651)).**
+  `read()` and the reconciliation of an unconfirmed write converted the stored
+  value with `bytes()`, which turns an integer into that many NUL bytes and a
+  list of small integers into bytes. So a table whose value column was not
+  `bytea` read back as content. `read()` now raises `CoherenceError` naming the
+  table, the column and the Python type, never the value, and reconciliation
+  holds instead of deciding on those bytes. `bytes`, `bytearray` and
+  `memoryview` values read as before. The guide and the bring-your-own-substrate
+  page now state that the value column must be `bytea` and the version column an
+  integer.
 - **`agent-coherence-replay` now checks compare-and-swap commits
   ([#613](https://github.com/Cohexa-ai/agent-coherence/issues/613)).**
   Replay used to count a version as committed only when a plain write
