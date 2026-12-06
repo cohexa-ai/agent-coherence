@@ -28,10 +28,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import product
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -54,6 +54,7 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.test_registry_lock_coverage import (
     POSTGRES_STORELESS_MEMBERS,
     _assert_member_holds_lock,
@@ -118,6 +119,22 @@ def test_class_declares_itself_complete_and_satisfies_every_registry_protocol() 
     ``__init__``, as a caller's check on a half-built registry would."""
     reg = _unbound()
     assert PostgresArtifactRegistry.complete is True
+    assert isinstance(reg, RegistryBase)
+    assert isinstance(reg, SqliteExtended)
+    assert isinstance(reg, ForeignWriteDetection)
+
+
+def test_the_binding_declares_the_servers_two_extra_reads_as_class_constants() -> None:
+    """The coordinator's server reads ``holds_writer_lock`` and
+    ``fold_index_profile`` from its registry, and the bind gate requires both.
+    The binding holds no single-writer lock and keeps no fold index. Each is
+    a plain class attribute, never a property, so an instance that never ran
+    ``__init__`` still satisfies the three registry protocols on Python 3.11,
+    whose ``isinstance`` reads every member."""
+    assert vars(PostgresArtifactRegistry)["holds_writer_lock"] is False
+    assert vars(PostgresArtifactRegistry)["fold_index_profile"] is None
+    reg = _unbound()
+    assert (reg.holds_writer_lock, reg.fold_index_profile) == (False, None)
     assert isinstance(reg, RegistryBase)
     assert isinstance(reg, SqliteExtended)
     assert isinstance(reg, ForeignWriteDetection)
@@ -279,13 +296,102 @@ def test_a_session_without_the_configured_timeouts_is_refused() -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 
     token = str(UUID(int=5))
-    unbounded = _ScriptedConnection(row=("read committed", 0, 0, provisioning.SCHEMA_VERSION, token, "on", "on"))
+    unbounded = _ScriptedConnection(row=("read committed", 0, 0, provisioning.SCHEMA_VERSION, token, True, False, "on", "on"))
     with pytest.raises(PostgresBindingError, match="timeouts"):
         _bind_probe()._check_session(unbounded)  # noqa: SLF001
-    bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "on", "on"))
+    bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "on", "on"))
     reg = _bind_probe()
     reg._check_session(bounded)  # noqa: SLF001
     assert reg.coordinator_epoch == UUID(int=5).hex
+
+
+# What the two refusals say: the store must be provisioned again, and the
+# privilege rule a login broke.
+_CATALOG_RULE = "lacks a function this registry calls"
+_PRIVILEGE_RULE = "more privilege than the coordinator role"
+_PASSWORD = "pw-read-from-a-file"
+_PLAIN_DSN = "postgresql://ccs@127.0.0.1:1/ccs"
+
+
+def _bind_row(functions_present: bool = True, over_privileged: bool = False) -> tuple:
+    """The bind statement's answer for a store this registry was written for,
+    then whether every function it calls resolves and whether the login holds
+    more than the coordinator role, then the server's fsync and
+    synchronous_commit."""
+    token = str(UUID(int=5))
+    return ("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, functions_present, over_privileged, "on", "on")
+
+
+@dataclass
+class _RecordingDriver:
+    """A driver whose connect records its arguments, then hands out a live
+    connection answering ``row``, or fails when there is none."""
+
+    row: tuple | None = None
+    connects: list[tuple[tuple, dict]] = field(default_factory=list)
+    Error = _FakeDriverError
+    InterfaceError = _FakeInterfaceError
+    conninfo = SimpleNamespace(conninfo_to_dict=lambda dsn: {})
+
+    def connect(self, *args: object, **kwargs: object) -> _ScriptedConnection:
+        self.connects.append((args, kwargs))
+        if self.row is None:
+            raise _FakeDriverError("could not connect to server")
+        return _ScriptedConnection(row=self.row)
+
+
+def test_the_password_is_its_own_connect_argument_never_part_of_the_dsn() -> None:
+    driver = _RecordingDriver(row=_bind_row())
+    reg = _bind_probe()
+    reg._pg = driver  # noqa: SLF001 - the probe records what the binding dials with
+    reg._config = _config(_PLAIN_DSN, password=_PASSWORD)  # noqa: SLF001
+    reg._connect()  # noqa: SLF001
+    reg._config = _config(_PLAIN_DSN)  # noqa: SLF001
+    reg._connect()  # noqa: SLF001
+
+    (with_password, without_password) = driver.connects
+    assert with_password[0] == (_PLAIN_DSN,)
+    assert with_password[1]["password"] == _PASSWORD
+    assert without_password[0] == (_PLAIN_DSN,)
+    assert "password" not in without_password[1]
+
+
+def test_the_config_repr_shows_neither_the_dsn_nor_the_password() -> None:
+    config = _config(password=_PASSWORD)
+    for text in (repr(config), str(config)):
+        assert _PASSWORD not in text and "s3cret-password" not in text and _FAKE_DSN not in text
+
+
+def test_a_store_missing_a_function_this_registry_calls_is_refused() -> None:
+    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE) as raised:
+        _bind_probe()._check_session(_ScriptedConnection(row=_bind_row(functions_present=False)))  # noqa: SLF001
+    assert "provision" in str(raised.value)
+    assert "drop" not in str(raised.value).lower()
+
+
+def test_more_privilege_than_the_coordinator_role_is_refused_only_when_required() -> None:
+    lenient = _bind_probe()
+    lenient._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
+    assert lenient.coordinator_epoch == UUID(int=5).hex
+
+    strict = _bind_probe()
+    strict._config = _config(require_app_role=True)  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
+        strict._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
+    strict._check_session(_ScriptedConnection(row=_bind_row()))  # noqa: SLF001
+    assert strict.coordinator_epoch == UUID(int=5).hex
+
+
+def test_a_call_after_close_is_refused_without_dialling() -> None:
+    driver = _RecordingDriver()
+    reg = _bind_probe()
+    reg._pg, reg._lock, reg._conn = driver, threading.RLock(), None  # noqa: SLF001 - a store-less registry
+
+    reg.close()
+
+    with pytest.raises(pg_registry.PostgresBindingError, match="closed"):
+        reg.get_state_map(uuid4())
+    assert driver.connects == []
 
 
 def test_every_bind_reads_the_servers_durability_settings(caplog) -> None:
@@ -293,11 +399,11 @@ def test_every_bind_reads_the_servers_durability_settings(caplog) -> None:
     read them, and warns when fsync is off."""
     token = str(UUID(int=5))
     reg = _bind_probe()
-    reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "on", "off")))  # noqa: SLF001
+    reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "on", "off")))  # noqa: SLF001
     assert reg._bind_durability == ("on", "off")  # noqa: SLF001
     assert not caplog.records
     with caplog.at_level(logging.WARNING, logger="ccs.coordinator.postgres.registry"):
-        reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, "off", "on")))  # noqa: SLF001
+        reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "off", "on")))  # noqa: SLF001
     assert reg._bind_durability == ("off", "on")  # noqa: SLF001
     assert ["fsync off" in record.getMessage() for record in caplog.records] == [True]
 
@@ -620,6 +726,185 @@ def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
     with pytest.raises(PostgresBindingError, match="incarnation"):
         reg.get_state_map(uuid4())
     assert reg.coordinator_epoch == first
+
+
+def _signature_of(schema: str, function: str) -> str:
+    """The signature the provisioning script gives ``function``."""
+    (signature,) = [sig for sig in provisioning._signatures(schema) if f".{function}(" in sig]
+    return signature
+
+
+@pytest.mark.real_substrate
+def test_bind_refuses_a_store_missing_a_function_it_calls(store) -> None:
+    """A store provisioned and then stripped of one function by its owner is
+    refused at construction, at whatever schema version it reports."""
+    with store.owner() as conn:
+        conn.execute(f"DROP FUNCTION {_signature_of(_SCHEMA, 'record_foreign_write')}")
+    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE):
+        store.registry()
+
+
+@pytest.mark.real_substrate
+def test_the_owner_binds_unless_the_coordinator_role_is_required(store) -> None:
+    """Every other live test binds as the owner DSN's superuser, which owns
+    the schema: that still binds by default, and is refused once the
+    registry requires the coordinator's own role."""
+    store.registry().close()
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
+        store.registry(require_app_role=True)
+
+
+@pytest.fixture
+def app_store() -> Iterator[AppRoleStore]:
+    """A schema provisioned by an owner that cannot log in, granting to a
+    fresh login role; the schema and every role are dropped afterwards."""
+    with app_role_store(owner_dsn()) as made:
+        yield made
+
+
+def _as_login(store: AppRoleStore, user: str | None = None, **keys: str) -> PostgresArtifactRegistry:
+    """A registry requiring the coordinator role, bound as ``user`` (the
+    role the script granted to, by default) with any other URL ``keys``."""
+    config = PostgresRegistryConfig(dsn=store.url(user, **keys), schema=store.schema, tenant=_TENANT, require_app_role=True)
+    return PostgresArtifactRegistry(config)
+
+
+# A login's setup: it changes the store as the owner DSN, then names the
+# login to bind as and any other keys its URL carries.
+_LoginSetup = Callable[[AppRoleStore], tuple[str, dict[str, str]]]
+
+
+def _granted(statement: str) -> _LoginSetup:
+    """The provisioned role, after ``statement`` grants it one more privilege."""
+
+    def setup(store: AppRoleStore) -> tuple[str, dict[str, str]]:
+        store.run(statement.format(sch=store.schema, app=store.app_role))
+        return store.app_role, {}
+
+    return setup
+
+
+def _schema_owner(store: AppRoleStore) -> tuple[str, dict[str, str]]:
+    store.run(f"ALTER ROLE {store.owner_role} LOGIN")
+    return store.owner_role, {}
+
+
+def _owner_member_without_inherit(store: AppRoleStore) -> tuple[str, dict[str, str]]:
+    """A login that may switch to the owner role without inheriting it. It
+    holds the provisioned role too, which gives it the schema at all, so its
+    bind reaches the privilege check instead of failing on the schema."""
+    login = store.add_login()
+    store.run(f"GRANT {store.app_role} TO {login}", f"GRANT {store.owner_role} TO {login} WITH INHERIT FALSE")
+    return login, {}
+
+
+def _superuser_with_role_option(store: AppRoleStore) -> tuple[str, dict[str, str]]:
+    return store.superuser, {"options": f"-c role={store.app_role}"}
+
+
+def _superuser_with_role_default(store: AppRoleStore) -> tuple[str, dict[str, str]]:
+    login = store.add_login("SUPERUSER")
+    store.run(f"ALTER ROLE {login} SET role = {store.app_role}")
+    return login, {}
+
+
+_BEYOND_THE_SCRIPTS_GRANTS: dict[str, _LoginSetup] = {
+    "schema_owner": _schema_owner,
+    "select_on_session_meta": _granted("GRANT SELECT ON {sch}.session_meta TO {app}"),
+    "insert_on_artifacts": _granted("GRANT INSERT ON {sch}.artifacts TO {app}"),
+    "column_update_on_artifacts": _granted("GRANT UPDATE (content_hash) ON {sch}.artifacts TO {app}"),
+    "delete_on_artifacts": _granted("GRANT DELETE ON {sch}.artifacts TO {app}"),
+    "create_on_schema": _granted("GRANT CREATE ON SCHEMA {sch} TO {app}"),
+}
+
+_MORE_PRIVILEGED_LOGINS: dict[str, _LoginSetup] = {
+    "owner_member_without_inherit": _owner_member_without_inherit,
+    "superuser_with_role_option": _superuser_with_role_option,
+    "superuser_with_role_default": _superuser_with_role_default,
+    "truncate_on_artifacts": _granted("GRANT TRUNCATE ON {sch}.artifacts TO {app}"),
+    "trigger_on_artifacts": _granted("GRANT TRIGGER ON {sch}.artifacts TO {app}"),
+    "column_select_on_session_meta": _granted("GRANT SELECT (tenant_id) ON {sch}.session_meta TO {app}"),
+}
+
+
+@pytest.mark.real_substrate
+def test_the_provisioned_role_binds_and_works_when_the_coordinator_role_is_required(app_store) -> None:
+    """The role the script grants to binds, and registers, commits and reads
+    through what the script grants it and nothing more."""
+    reg, artifact, agent = _as_login(app_store), uuid4(), uuid4()
+    try:
+        reg.register_artifact(_named(artifact, "granted.md"), "")
+        won, _ = _commit(reg, artifact, agent, 1)
+        assert won.version == 2
+        assert reg.get_artifact(artifact).version == 2
+    finally:
+        reg.close()
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("login", sorted(_BEYOND_THE_SCRIPTS_GRANTS))
+def test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused(app_store, login: str) -> None:
+    user, keys = _BEYOND_THE_SCRIPTS_GRANTS[login](app_store)
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE) as raised:
+        _as_login(app_store, user, **keys)
+    assert user not in str(raised.value)
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("login", sorted(_MORE_PRIVILEGED_LOGINS))
+def test_a_login_with_more_privilege_than_the_app_role_is_refused(app_store, login: str) -> None:
+    user, keys = _MORE_PRIVILEGED_LOGINS[login](app_store)
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE) as raised:
+        _as_login(app_store, user, **keys)
+    assert user not in str(raised.value)
+
+
+@pytest.mark.real_substrate
+def test_a_login_whose_session_runs_as_another_role_is_refused(app_store) -> None:
+    """A login holding only the provisioned role, whose URL switches its
+    session to that role, has no privilege of its own beyond it: it is
+    refused because the session's role is not the login."""
+    login = app_store.add_login()
+    app_store.run(f"GRANT {app_store.app_role} TO {login}")
+    _as_login(app_store, login).close()
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
+        _as_login(app_store, login, options=f"-c role={app_store.app_role}")
+
+
+@pytest.mark.real_substrate
+def test_the_privilege_check_finds_a_table_added_after_provisioning(app_store) -> None:
+    """A table the owner adds to the schema later and lets the role read
+    refuses that role, which only a check that lists the schema's tables
+    from the catalog, not from a list of its own, can see."""
+    _as_login(app_store).close()
+    app_store.run(
+        f"SET ROLE {app_store.owner_role}",
+        f"CREATE TABLE {app_store.schema}.added_later (note text)",
+        f"GRANT SELECT ON {app_store.schema}.added_later TO {app_store.app_role}",
+    )
+    with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
+        _as_login(app_store)
+
+
+_RECONNECT_FAULTS: dict[str, tuple[Callable[[AppRoleStore], str], str]] = {
+    "function_dropped": (lambda s: f"DROP FUNCTION {_signature_of(s.schema, 'record_foreign_write')}", _CATALOG_RULE),
+    "insert_granted": (lambda s: f"GRANT INSERT ON {s.schema}.artifacts TO {s.app_role}", _PRIVILEGE_RULE),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("fault", sorted(_RECONNECT_FAULTS))
+def test_a_reconnect_runs_both_bind_checks_again(app_store, fault: str) -> None:
+    """The store changes while the registry's connection is lost between
+    two calls: the reconnect refuses it."""
+    change, rule = _RECONNECT_FAULTS[fault]
+    reg, artifact = _as_login(app_store), uuid4()
+    assert reg.get_state_map(artifact) == {}
+    app_store.run(f"SELECT pg_terminate_backend({_backend_pid(reg)})", change(app_store))
+    with pytest.raises(CasRetryable):
+        reg.get_state_map(artifact)
+    with pytest.raises(pg_registry.PostgresBindingError, match=rule):
+        reg.get_state_map(artifact)
 
 
 @pytest.mark.real_substrate
@@ -3980,8 +4265,7 @@ def test_a_win_a_corruption_and_a_refused_grant_count_nothing_and_fire_nothing(s
 @pytest.mark.real_substrate
 def test_every_handle_on_the_tenant_reads_the_same_totals_and_they_survive_close_and_reopen(store) -> None:
     """Counts are the store's, not a handle's: two handles each counting a
-    refusal both read the sum, and so do the same handle after a close and a
-    handle opened afterwards."""
+    refusal both read the sum, and so does a handle opened after both closed."""
     artifact, agent = uuid4(), uuid4()
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact, version=2)
@@ -3994,7 +4278,6 @@ def test_every_handle_on_the_tenant_reads_the_same_totals_and_they_survive_close
     assert second.conflict_outcome_totals() == expected
     first.close()
     second.close()
-    assert first.conflict_outcome_totals() == expected
     assert store.registry().conflict_outcome_totals() == expected
 
 
@@ -4211,19 +4494,20 @@ def test_a_status_snapshot_reads_only_its_own_tenant(store) -> None:
 
 
 @pytest.mark.real_substrate
-def test_a_call_after_close_reconnects_and_answers(store) -> None:
-    """Declared divergence: the SQLite registry's close is terminal, while
-    this registry's drops its connection, and the next call opens a new one
-    and answers."""
+def test_a_call_after_close_is_refused(store) -> None:
+    """Close is terminal, as the SQLite registry's is: a later call raises
+    without opening a connection, so a handler that outlives a coordinator's
+    shutdown cannot write to the store."""
     reg, artifact = store.registry(), uuid4()
     reg.register_artifact(_named(artifact, "closed.md"), "")
-    dropped, before = reg._conn, _backend_pid(reg)  # noqa: SLF001 - the connection close drops
+    dropped = reg._conn  # noqa: SLF001 - the connection close drops
 
     reg.close()
 
     assert dropped.closed
-    assert reg.get_artifact(artifact).name == "closed.md"
-    assert _backend_pid(reg) != before
+    with pytest.raises(pg_registry.PostgresBindingError, match="closed"):
+        reg.get_artifact(artifact)
+    assert reg._conn is None  # noqa: SLF001 - no connection was opened for the refused call
 
 
 @pytest.mark.real_substrate
@@ -4306,8 +4590,10 @@ def test_every_member_implemented(store) -> None:
     raises ``KeyError`` for a record the store does not hold, so every
     statement the store received was one its schema can run."""
     reg = store.registry()
+    # Close is terminal, so it is called last, after every member it would end.
+    members = sorted(MEMBER_CLASSIFICATION, key=lambda name: (name == "close", name))
 
-    raised = {name: _error_from(reg, name) for name in sorted(MEMBER_CLASSIFICATION)}
+    raised = {name: _error_from(reg, name) for name in members}
 
     retention = {name for name, error in raised.items() if isinstance(error, RetentionNotDeclared)}
     assert retention == {"get_content_at_version", "get_version_record"}

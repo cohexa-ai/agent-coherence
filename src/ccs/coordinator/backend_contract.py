@@ -916,7 +916,15 @@ exactly — :mod:`tests.test_backend_contract` fails if ``registry_protocol.py``
 gains or loses a member without a matching update here (bidirectional drift
 guard). Includes the ``coordinator_epoch`` property (property-omission teeth).
 The effect-outcome record's verbs are not here: see
-:data:`EFFECT_CLASSIFICATION`."""
+:data:`EFFECT_CLASSIFICATION`.
+
+The coordinator's bind gate
+(:func:`ccs.coordinator.backend_selection.open_selected_registry`) reads this
+map's names. Before it builds a backend, the backend's class hierarchy must
+declare every name here plus ``holds_writer_lock`` and ``fold_index_profile``,
+``complete = True``, and ``is_principal_store_shared`` as a bool. The two
+declarations must be plain class attributes: a property or a value set only on
+an instance is no declaration. The effect verbs are not required."""
 
 
 # The effect-outcome record's verbs, on their own ``EffectRecordStore`` Protocol

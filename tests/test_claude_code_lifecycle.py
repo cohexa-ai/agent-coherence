@@ -130,6 +130,28 @@ def test_ensure_coordinator_first_call_binds_and_writes_port(
         stop_coordinator(workspace)
 
 
+def test_the_coordinator_a_start_builds_is_told_it_holds_the_workspace_lock(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start builds its coordinator under the workspace lock and says so:
+    a store with no writer lock of its own relies on it to keep a concurrent
+    start away from its disk probe's files."""
+    told: list[object] = []
+    real_server = lifecycle.CoordinatorHTTPServer
+
+    def recording_server(*args: object, **kwargs: object) -> CoordinatorHTTPServer:
+        told.append(kwargs.get("holds_workspace_lock"))
+        return real_server(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "CoordinatorHTTPServer", recording_server)
+    port = ensure_coordinator(workspace, config=fast_cfg)
+    try:
+        assert port > 0
+        assert told == [True]
+    finally:
+        stop_coordinator(workspace)
+
+
 def test_the_owners_stop_is_installed_before_the_port_is_published(
     workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

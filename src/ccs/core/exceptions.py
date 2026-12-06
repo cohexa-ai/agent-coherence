@@ -778,6 +778,42 @@ CAS_RETRYABLE_REASON = "cas_retryable"
 #: The class reason of :class:`RetentionNotDeclared`: a registry that declares
 #: no version retention was asked to keep or read a version's body.
 RETENTION_NOT_DECLARED_REASON = "retention_not_declared"
+#: The class reason of :class:`BackendBindRefused`: the coordinator refused to
+#: start on the registry backend its environment selects. It never falls back
+#: to another store.
+BACKEND_BIND_REFUSED_REASON = "backend_bind_refused"
+#: The class reason of :class:`BackendIncomplete`: the selected backend lacks a
+#: member or a declaration the coordinator requires, so it was refused before
+#: any connection.
+BACKEND_INCOMPLETE_REASON = "backend_incomplete"
+#: The causes a :class:`BackendBindRefused` carries. A closed set: a caller
+#: branches on ``cause``, never on the message.
+BIND_CAUSE_CONFIG = "config"
+BIND_CAUSE_DRIVER_MISSING = "driver_missing"
+BIND_CAUSE_STATE_LOG = "state_log"
+BIND_CAUSE_BACKEND_PINNED = "backend_pinned"
+BIND_CAUSE_WORKSPACE_MOVED = "workspace_moved"
+BIND_CAUSE_PIN_UNREADABLE = "pin_unreadable"
+BIND_CAUSE_OTHER_RUNTIME = "other_runtime"
+BIND_CAUSE_STORE_UNAVAILABLE = "store_unavailable"
+BIND_CAUSE_STORE_REFUSED = "store_refused"
+BIND_CAUSE_FOLD_PROFILE = "fold_profile"
+BIND_CAUSE_BACKEND_MISMATCH = "backend_mismatch"
+BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
+    {
+        BIND_CAUSE_CONFIG,
+        BIND_CAUSE_DRIVER_MISSING,
+        BIND_CAUSE_STATE_LOG,
+        BIND_CAUSE_BACKEND_PINNED,
+        BIND_CAUSE_WORKSPACE_MOVED,
+        BIND_CAUSE_PIN_UNREADABLE,
+        BIND_CAUSE_OTHER_RUNTIME,
+        BIND_CAUSE_STORE_UNAVAILABLE,
+        BIND_CAUSE_STORE_REFUSED,
+        BIND_CAUSE_FOLD_PROFILE,
+        BIND_CAUSE_BACKEND_MISMATCH,
+    }
+)
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -1699,6 +1735,56 @@ class RetentionNotDeclared(CoherenceError):
 
     def __reduce__(self) -> tuple[type[RetentionNotDeclared], tuple[str]]:
         return (type(self), (self.operation,))
+
+
+class BackendBindRefused(CoherenceError):
+    """The coordinator refused to start on the registry backend its
+    environment selects. It never falls back to another store, so nothing was
+    served.
+
+    ``cause`` is one of :data:`BIND_REFUSAL_CAUSES`; constructing one with any
+    other value raises ``ValueError``. ``detail`` is the line an operator
+    reads. Whoever raises it builds that line from fields only: it carries no
+    URL, host, port, user, password, file contents or driver text. Branch on
+    the type, ``reason`` or ``cause``, never on the message. Rebuilds from its
+    two fields, so it pickles whole.
+    """
+
+    reason = BACKEND_BIND_REFUSED_REASON
+
+    def __init__(self, cause: str, detail: str) -> None:
+        if cause not in BIND_REFUSAL_CAUSES:
+            raise ValueError(f"unknown bind refusal cause: {cause!r}")
+        super().__init__(f"{self.reason} cause={cause}: {detail}")
+        self.cause = cause
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[BackendBindRefused], tuple[str, str]]:
+        return (type(self), (self.cause, self.detail))
+
+
+class BackendIncomplete(BackendBindRefused):
+    """The selected backend was refused before any connection: it lacks a
+    member or an attribute the coordinator reads, or a declaration the gate
+    requires. Every backend must declare ``complete = True`` and
+    ``is_principal_store_shared``.
+
+    ``missing`` names each name that is absent or misdeclared. Its cause is
+    :data:`BIND_CAUSE_CONFIG`: the selected backend cannot be served, whatever
+    the store holds. Rebuilds from ``missing``, so it pickles whole.
+    """
+
+    reason = BACKEND_INCOMPLETE_REASON
+
+    def __init__(self, missing: tuple[str, ...]) -> None:
+        self.missing = tuple(missing)
+        super().__init__(
+            BIND_CAUSE_CONFIG,
+            f"the selected registry backend lacks or does not declare: {', '.join(self.missing)}",
+        )
+
+    def __reduce__(self) -> tuple[type[BackendIncomplete], tuple[tuple[str, ...]]]:
+        return (type(self), (self.missing,))
 
 
 class CoordinatorUnreachable(CoherenceError):

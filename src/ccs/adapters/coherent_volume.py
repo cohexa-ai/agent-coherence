@@ -100,6 +100,7 @@ from ccs.cli._coherence_client import (
 from ccs.cli._coherence_client import (
     post as _coordinator_post,
 )
+from ccs.coordinator.backend_selection import check_joined_backend
 from ccs.coordinator.fold_merge import index_key_of
 from ccs.coordinator.service import BASIS_MAX_MEMBERS
 from ccs.coordinator.sqlite_registry import StoreHeldError
@@ -128,6 +129,7 @@ from ccs.core.exceptions import (
     SPLIT_PAIR_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    BackendBindRefused,
     BasisCheckAbsent,
     CallerPrincipalRefused,
     CasRetriesExhausted,
@@ -788,6 +790,7 @@ _POLICY_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one onc
 #: reason: the retry is a new volume.
 _STATE_DIR_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once .coherence is fixed."
 _STORE_HELD_DEGRADED_NOTE = "This volume stays detached: build a new one once that handle closes."
+_BACKEND_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once the refusal is resolved."
 
 
 def _no_principal_message(rel: str, outcome: str) -> str:
@@ -885,11 +888,13 @@ class _FoldView(NamedTuple):
     """What an attach read of how the coordinator keys file names: the profile
     the volume keys its records by, and ``doubt``, why the volume cannot rely
     on it, which a refuse-mode attach refuses on. ``unanswered``: the read got
-    no usable answer at all."""
+    no usable answer at all. ``status``: the answer itself when it is a JSON
+    object, which the joined-backend check reads, else None."""
 
     profile: FoldProfile
     doubt: str | None = None
     unanswered: bool = False
+    status: dict | None = None
 
 
 def _fold_view_of(status: object) -> _FoldView:
@@ -2185,6 +2190,10 @@ class CoherentVolume:
         except StoreHeldError as exc:
             self._store_held_or_degrade(exc)
             return
+        except BackendBindRefused as exc:
+            # The coordinator this volume started refused the store this environment selects.
+            self._backend_refusal_or_degrade(exc)
+            return
         if port == -1:
             self._unreachable_or_degrade(
                 "coordinator unavailable (could not spawn or attach for this workspace)"
@@ -2244,16 +2253,34 @@ class CoherentVolume:
                 # receives nothing.
                 self._endpoint = None
                 raise RefuseModeUnsupported(_IF_UNHELD_NOT_ADVERTISED_MESSAGE)
-        self._adopt_fold_profile()
+        view = self._read_fold_view()
+        # Before the claim, so a coordinator this volume must not join receives nothing.
+        if self._refused_the_joined_backend(view.status):
+            return
+        self._adopt_fold_profile(view)
         self._claim_principal()
 
-    def _adopt_fold_profile(self) -> None:
+    def _refused_the_joined_backend(self, status: dict | None) -> bool:
+        """Whether this volume refused the coordinator it reached: its
+        environment selects Postgres, and ``status``, the coordinator's
+        default ``/status`` answer, does not say it serves from Postgres or
+        could not be read (None). A coordinator this volume started itself
+        names the store this environment selects, so the check needs no word
+        on who started it."""
+        try:
+            check_joined_backend(status)
+        except BackendBindRefused as exc:
+            self._backend_refusal_or_degrade(exc)
+            return True
+        return False
+
+    def _adopt_fold_profile(self, view: _FoldView) -> None:
         """Key this volume's records as the attached coordinator keys file
-        names. Refuse mode, which promises a holder its file under every
-        spelling, cannot rely on a profile it could not read or one folded by
-        another table, so it fails closed, detached, before the claim, as the
-        capability check above does."""
-        view = self._read_fold_view()
+        names, by ``view``, read from its ``/status``. Refuse mode, which
+        promises a holder its file under every spelling, cannot rely on a
+        profile it could not read or one folded by another table, so it fails
+        closed, detached, before the claim, as the capability check above
+        does."""
         self._fold_profile = view.profile
         if self._on_held != "refuse" or view.doubt is None:
             return
@@ -2268,7 +2295,8 @@ class CoherentVolume:
         failure's type is named, never its text. The same answer says whether
         the coordinator guards a commit's landing window
         (:attr:`guards_commit_landing`), which a volume with no managed globs,
-        whose attach reads no operator view, needs too."""
+        whose attach reads no operator view, needs too, and the view carries
+        the answer for the check of the store the coordinator serves from."""
         try:
             status = _coordinator_get(self._endpoint, "/status")
         except CoordinatorUnavailable as exc:
@@ -2276,7 +2304,7 @@ class CoherentVolume:
         except Exception as exc:  # any other failure to read it is "cannot tell"
             return _FoldView("none", f"{type(exc).__name__} reading /status")
         self._guards_commit_landing = _guards_commit_landing_of(status)
-        return _fold_view_of(status)
+        return _fold_view_of(status)._replace(status=status if isinstance(status, dict) else None)
 
     def _enforcement_failure(self, enforcement: ManagedGlobEnforcement) -> str:
         """The message for an attach the per-glob check did not confirm: which
@@ -6150,6 +6178,20 @@ class CoherentVolume:
         if self._on_error == "strict":
             raise refusal
         self._record_degraded(f"{escape_nonprintable(str(refusal))} {_STORE_HELD_DEGRADED_NOTE}")
+
+    def _backend_refusal_or_degrade(self, refusal: BackendBindRefused) -> None:
+        """A coordinator this volume must not use for the store its
+        environment selects: the one it started refused to start on it, or
+        the one it reached does not serve from Postgres while Postgres is
+        selected. Strict raises the typed refusal; degrade warns once and
+        stays detached, so it cannot say what the coordinator guards."""
+        self._endpoint = None
+        self._guards_commit_landing = None
+        if self._on_error == "strict":
+            raise refusal
+        # The refusal can name a path in the workspace, which can hold any
+        # character: escaped, it cannot drive the terminal or split the line.
+        self._record_degraded(f"{escape_nonprintable(str(refusal))} {_BACKEND_REFUSAL_DEGRADED_NOTE}")
 
     def _failed_read_or_degrade(self, resp: dict, rel: str) -> None:
         """A pre-read the coordinator answered with ``ok: false``, which it does

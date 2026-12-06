@@ -591,7 +591,7 @@ jobs:
   # other jobs never run the Postgres binding against a real server. This one
   # does. A pytest exit of 0 would also pass with every test skipped, so the
   # guard then fails the job unless each test it names as must-pass passed
-  # and only the two it allows skipped, for their stated reasons
+  # and only the three it allows skipped, for their stated reasons
   # (tools/real_postgres_guard.py). Not a required check; like the corpus
   # job it needs nothing.
   real-postgres:
@@ -629,8 +629,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,coherent-row]"
 
-      # Only the owner DSN is set: the limited-role test and the real S3 arm
-      # need a role and a bucket this job does not have, and skip. The
+      # Only the owner DSN is set: the limited-role test, the real S3 arm and
+      # the SCRAM login test need a role, a bucket and a password-checking
+      # server this job does not have, and skip. The
       # provisioning tests create and drop their own NOLOGIN roles, which this
       # superuser DSN allows on a server that lives only as long as the job.
       - name: Run the gated tests against Postgres
@@ -641,10 +642,12 @@ jobs:
           pytest -v -rs --tb=short -m real_substrate -n 0
           --junitxml=real-postgres/junit.xml
           tests/adapters/test_coherent_row.py
+          tests/conformance/test_cross_process_coordinator.py
           tests/conformance/test_tier_honesty.py
           tests/coordinator/test_postgres_provisioning.py
           tests/coordinator/test_postgres_registry.py
           tests/coordinator/test_registry_parity.py
+          tests/test_registry_selection.py
 
       # Runs after a pytest failure too, so the log names every test that
       # did not do what the guard requires.

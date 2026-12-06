@@ -5596,6 +5596,55 @@ def test_adv001_repeated_prepare_for_migration_is_idempotent(
         coordinator._migration_draining = False
 
 
+def test_a_failed_store_read_in_the_migration_walk_is_logged_once_and_the_coordinator_still_stops(
+    coordinator, client: _Client,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The drain's walk over the remaining write grants runs after the
+    answer. A store read that fails partway is logged as one error entry and
+    the coordinator still stops; the answer is the one a clean drain gets.
+
+    Prevents a drain thread that dies on its first failed read and leaves the
+    coordinator serving after the operator asked it to stop for a
+    migration."""
+    from ccs.core.exceptions import CasRetryable
+
+    paths = ["docs/a.md", "docs/b.md", "docs/c.md"]
+    client.post("/policy/track", {"paths": paths})
+    for path in paths:
+        status, _ = client.post("/hooks/pre-read", {"session_id": _sid("walk-reader"), "path": path})
+        assert status == 200
+    real_state_map = coordinator.registry.get_state_map
+    reads: list[object] = []
+
+    def _fails_on_the_second(artifact_id: uuid.UUID) -> dict:
+        reads.append(artifact_id)
+        if len(reads) == 2:
+            raise CasRetryable(artifact_id, "08006")
+        return real_state_map(artifact_id)
+
+    monkeypatch.setattr(coordinator.registry, "get_state_map", _fails_on_the_second)
+    caplog.set_level(logging.INFO, logger="ccs.adapters.claude_code.coordinator_server")
+
+    status, answer = client.post(
+        "/admin/prepare-for-migration", {}, headers_override={"Coherence-Local-Operator": "true"},
+    )
+
+    assert (status, answer) == (200, {
+        "ok": True, "draining": True, "drain_timeout_ms": 5000, "shutdown_scheduled_in_ms": 5100,
+    })
+    deadline = time.monotonic() + 10.0
+    while not coordinator.shutting_down and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert coordinator.shutting_down, "the drain never reached shutdown after a failed store read"
+    assert len(reads) >= 2, "control: the walk reached the read that fails"
+    errors = [
+        r for r in caplog.records
+        if r.name == "ccs.adapters.claude_code.coordinator_server" and r.levelno >= logging.ERROR
+    ]
+    assert len(errors) == 1 and "prepare-for-migration" in errors[0].getMessage(), errors
+
+
 # ----------------------------------------------------------------------
 # P1 #5 — watchdog late-completion detector
 # ----------------------------------------------------------------------
@@ -18290,8 +18339,9 @@ def test_status_metrics_tier_and_refused_operator_tier_never_wait_on_the_registr
 def test_status_answers_500_when_its_registry_read_raises_anything_but_a_lock_timeout(
     coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a lock wait that ran out answers the degraded body; any other
-    failure of the read keeps the dispatcher's 500 and counts no timeout."""
+    """Only a lock wait that ran out, or a store fault, answers the degraded
+    body; any other failure of the read keeps the dispatcher's 500 and counts
+    no timeout."""
     import sqlite3
 
     def _fails(**_kwargs: Any) -> Any:
@@ -18302,6 +18352,76 @@ def test_status_answers_500_when_its_registry_read_raises_anything_but_a_lock_ti
     assert client.get("/status") == (500, {"error": "internal: OperationalError"})
     _, after = client.get("/status?detail=metrics")
     assert after["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+
+
+def _postgres_binding_refusal(*_args: Any, **_kwargs: Any) -> Any:
+    # The binding's own refusal type, as a closed registry raises it. It
+    # imports without the database driver, so this runs without psycopg.
+    from ccs.coordinator.postgres._wire import PostgresBindingError
+
+    raise PostgresBindingError("the registry is closed")
+
+
+def _store_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+    from ccs.core.exceptions import CasRetryable
+
+    raise CasRetryable(None, "08006")
+
+
+#: The store faults a networked store's status read raises.
+_STATUS_STORE_FAULTS = {
+    "retryable": _store_unavailable,
+    "binding_refusal": _postgres_binding_refusal,
+}
+
+
+@pytest.mark.parametrize("fault", list(_STATUS_STORE_FAULTS))
+@pytest.mark.parametrize("tier", list(_REGISTRY_TIERS))
+def test_a_store_fault_in_the_status_read_answers_the_degraded_body_without_counting_a_timeout(
+    tier: str, fault: str, coordinator, client: _Client,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A store that fails the read answers the tier's degraded body -- its two
+    registry lists null and ``degraded: true`` -- logged once, and counts no
+    watchdog timeout, since no wait ran out.
+
+    Prevents a /status that answers 500 while a networked store is briefly
+    unreachable or its registry was closed, which the status command reports
+    as an unreachable coordinator and the volume's strict check as "cannot
+    tell"."""
+    query, headers = _REGISTRY_TIERS[tier]
+    status, normal = client.get(query, headers_override=headers)
+    assert status == 200 and isinstance(normal["tracked_artifacts"], list), normal
+    _, before = client.get("/status?detail=metrics")
+    monkeypatch.setattr(coordinator.registry, "status_snapshot", _STATUS_STORE_FAULTS[fault])
+    caplog.set_level(logging.WARNING, logger="ccs.adapters.claude_code.coordinator_server")
+
+    status, degraded = client.get(query, headers_override=headers)
+
+    assert status == 200, degraded
+    assert degraded["degraded"] is True
+    assert degraded["tracked_artifacts"] is None and degraded["sessions"] is None
+    assert set(degraded) == set(normal) | {"degraded"}
+    assert degraded["policy_summary"] == normal["policy_summary"]
+    assert degraded["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+    _, after = client.get("/status?detail=metrics")
+    assert after["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+    logged = [r for r in caplog.records if "/status" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].levelno == logging.WARNING, logged
+
+
+def test_a_sqlite_coordinators_status_names_no_registry_backend_at_any_tier(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``registry_backend`` appears only on a coordinator that serves from
+    Postgres: on SQLite no tier carries it, the degraded answer included, so
+    the SQLite body keeps its bytes."""
+    for tier, body in _status_tiers(client).items():
+        assert "registry_backend" not in body, tier
+    monkeypatch.setattr(coordinator.registry, "status_snapshot", _store_unavailable)
+    status, degraded = client.get("/status")
+    assert status == 200 and degraded["degraded"] is True, degraded
+    assert "registry_backend" not in degraded
 
 
 @pytest.mark.parametrize("search_root", ["", "src"], ids=["workspace_root", "subdirectory"])

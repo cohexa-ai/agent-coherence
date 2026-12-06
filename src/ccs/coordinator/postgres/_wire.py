@@ -41,9 +41,12 @@ _MISSING_SQLSTATES = frozenset({MISSING_ARTIFACT_SQLSTATE, _NO_DATA_FOUND})
 class PostgresBindingError(RuntimeError):
     """The store refused to bind, or refused a call for a reason that is not
     an arbitration outcome: a session not at READ COMMITTED, a schema of
-    another version, a store whose incarnation changed, or a server error the
-    binding has no typed outcome for. ``sqlstate`` names the server's code
-    when there was one; the driver's message is never included."""
+    another version, a store missing a function the binding calls, a login
+    with more privilege than the coordinator role where that is refused, a
+    store whose incarnation changed, a registry already closed, or a server
+    error the binding has no typed outcome for. ``sqlstate`` names the
+    server's code when there was one; the driver's message is never
+    included."""
 
     def __init__(self, message: str, sqlstate: str | None = None) -> None:
         super().__init__(message)
@@ -52,8 +55,12 @@ class PostgresBindingError(RuntimeError):
 
 @dataclass(frozen=True)
 class PostgresRegistryConfig:
-    """Where the registry's store is and how long a call may wait. The DSN is
-    left out of the repr, since it can carry a password."""
+    """Where the registry's store is, how long a call may wait, and whether
+    the login must be the coordinator's own role. The DSN and the password
+    are left out of the repr. The password, when set, reaches the driver as
+    its own argument, never joined into the DSN. With ``require_app_role``,
+    the bind refuses a login holding more privilege than the provisioning
+    script grants the coordinator role."""
 
     dsn: str = field(repr=False)
     schema: str
@@ -61,6 +68,8 @@ class PostgresRegistryConfig:
     lock_timeout_ms: int = 1500
     statement_timeout_ms: int = 3500
     connect_timeout_s: int = 5
+    password: str | None = field(default=None, repr=False)
+    require_app_role: bool = False
 
     def __post_init__(self) -> None:
         _validate_schema(self.schema)  # the script's own validator, so the two never disagree

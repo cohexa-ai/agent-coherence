@@ -32,33 +32,34 @@ full command-line toolset, and the API reference.
 12. [Crash recovery](#crash-recovery)
 13. [Version retention and read-at-version](#version-retention-and-read-at-version)
 14. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
-15. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
-16. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
-17. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
-18. [Effect fence over HTTP](#effect-fence-over-http)
-19. [Basis check](#basis-check)
-20. [Effect-outcome record](#effect-outcome-record)
-21. [Caller principal](#caller-principal)
-22. [Targeted grant handoff](#targeted-grant-handoff)
-23. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
-24. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
+15. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
+16. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
+17. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
+18. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
+19. [Effect fence over HTTP](#effect-fence-over-http)
+20. [Basis check](#basis-check)
+21. [Effect-outcome record](#effect-outcome-record)
+22. [Caller principal](#caller-principal)
+23. [Targeted grant handoff](#targeted-grant-handoff)
+24. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
+25. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
     - [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)
-25. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
-26. [Inline benchmark mode](#inline-benchmark-mode)
-27. [Telemetry](#telemetry)
-28. [Graceful degradation](#graceful-degradation)
-29. [Examples](#examples)
-30. [Real-workload benchmarks](#real-workload-benchmarks)
-31. [Benchmarking your own workload](#benchmarking-your-own-workload)
-32. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
-33. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
-34. [Replay (v0.8.2+)](#replay-v082)
-35. [Evidence export verification](#evidence-export-verification)
-36. [Command-line tools](#command-line-tools)
-37. [API reference](#api-reference)
-38. [Low-level adapter API](#low-level-adapter-api)
-39. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
-40. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
+26. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
+27. [Inline benchmark mode](#inline-benchmark-mode)
+28. [Telemetry](#telemetry)
+29. [Graceful degradation](#graceful-degradation)
+30. [Examples](#examples)
+31. [Real-workload benchmarks](#real-workload-benchmarks)
+32. [Benchmarking your own workload](#benchmarking-your-own-workload)
+33. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
+34. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
+35. [Replay (v0.8.2+)](#replay-v082)
+36. [Evidence export verification](#evidence-export-verification)
+37. [Command-line tools](#command-line-tools)
+38. [API reference](#api-reference)
+39. [Low-level adapter API](#low-level-adapter-api)
+40. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
+41. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
 
 ---
 
@@ -706,7 +707,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 
 ### What it does not do
 
-- **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts. Cross-host fencing is on the roadmap and is not shipped ([scope](../README.md#what-it-guarantees)).
+- **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts. Cross-host fencing is on the roadmap and is not shipped ([scope](../README.md#what-it-guarantees)). A coordinator that keeps its state in Postgres still serves one workspace on one machine, and the one Postgres primary is then a single point of failure too ([details](#keeping-coordinator-state-in-postgres)).
 - **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy.
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](../README.md#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
@@ -2824,8 +2825,10 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails, `ValueError` on a `bind_host` it refuses, and `RuntimeError`
-when it cannot read the hook secret or start a thread. A `KeyboardInterrupt` or
+the bind fails, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+when it cannot read the hook secret or start a thread, and
+`BackendBindRefused` when it cannot serve from the store its environment
+selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
 `SystemExit` during a start gets the same cleanup and then propagates. On a
 held store a strict `CoherentVolume` raises the `StoreHeldError`, a degrade one
 warns once and stays detached, the `stale-write-guard-fs` server does not
@@ -3448,9 +3451,345 @@ certificate requirements live in
 [`examples/cross_host/README.md`](../examples/cross_host/README.md) and
 [the security guide](security.md).
 
-> An internal, experimental seam formalizes what a networked registry backend
-> would have to provide; it is not a public extension point, and there is nothing
-> for end users to configure today.
+> The coordinator can keep its state in a Postgres store instead of SQLite (see
+> [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)).
+> That changes where one coordinator keeps its state, not how many hosts it
+> serves. The coordinator builds its
+> registry only on its two shipped stores, so the internal contract a registry
+> backend meets is not a public extension point.
+
+## Keeping coordinator state in Postgres
+
+The Python coordinator, the one `agent-coherence-coordinator`, `CoherentVolume`,
+the MCP server and `SubstrateCoordinatorSession` start, keeps its state in
+`.coherence/state.db`, a SQLite file in the workspace. It can keep that state in
+a Postgres store you provision instead. One coordinator still serves one
+workspace on one machine, and its clients reach it the same way. It needs the
+`coherent-row` extra, which installs the Postgres driver, and a workspace on a
+disk that folds no file names, so not a macOS disk today (see
+[The disk rule](#the-disk-rule)).
+
+```bash
+pip install "agent-coherence[coherent-row]"
+```
+
+### Selecting Postgres
+
+Three environment variables select the store. The coordinator reads them from
+the environment of the process that starts it, never from a file in the
+workspace.
+
+| Variable | Meaning |
+|---|---|
+| `CCS_REGISTRY_URL` | Set and non-empty, selects Postgres: a `postgresql://` URL or a libpq connection string. Unset or empty, the coordinator keeps SQLite and loads no database driver. |
+| `CCS_REGISTRY_SCHEMA` | Required with the URL: the schema you provisioned. Lowercase letters, digits and underscores, starting with a letter or an underscore, at most 63 bytes, not `public` and not starting with `pg_`. |
+| `CCS_REGISTRY_PASSWORD_FILE` | Optional: the absolute path of a file whose first line is the login's password. |
+| `CCS_REGISTRY_INSECURE` | Optional: `1`, `true`, `yes` or `on` lets a start reach a store on another host without verifying its certificate. Set it only when the link is secured another way, such as a VPN tunnel; each such start logs a warning. |
+
+```bash
+export CCS_REGISTRY_URL='postgresql://ccs_app@db.internal:5432/coherence?sslmode=verify-full&sslrootcert=/etc/ccs/root.crt'
+export CCS_REGISTRY_SCHEMA=ccs
+export CCS_REGISTRY_PASSWORD_FILE=/etc/ccs/registry-password
+```
+
+A coordinator stops after 15 idle minutes, and whichever process needs it next
+starts it again: a Claude Code session through `agent-coherence-coordinator`, a
+`CoherentVolume`, the MCP server or a `SubstrateCoordinatorSession`. Set the
+same variables for every one of them. A start without them on a workspace that
+Postgres already serves is refused (see [The workspace pin](#the-workspace-pin)).
+
+- **A password comes only from the password file.** It must be an absolute
+  path to a regular file, not a symbolic link, owned by the user the
+  coordinator runs as, with no access for group or others (mode `0600` or
+  `0400`). Its first line, without the newline, is the password: UTF-8 and not
+  empty. It is read once per start, so a new password takes effect at the next
+  start.
+- **The URL carries no credential.** A URL that sets `password` (the
+  `user:password@` form included), `passfile`, `service` or `sslpassword` is
+  refused, and so is a start while `PGPASSWORD` or `PGSERVICE` is set.
+  `PGPASSFILE` and `~/.pgpass` stay allowed. Without a password file, the
+  server's own authentication method decides: peer, a client certificate, or a
+  password libpq reads from such a file.
+- **A client key named by `sslkey` must be an unencrypted file with mode
+  `0600`.**
+- **The server's certificate is verified.** A store reached through a Unix
+  socket, `localhost` or a loopback address is local; an IPv4-mapped address
+  such as `::ffff:127.0.0.1` is not. Any other store is refused unless
+  `sslmode` is `verify-full` or `verify-ca`, in `CCS_REGISTRY_URL` or, when
+  the URL sets no `sslmode`, in `PGSSLMODE`. Put `sslrootcert` beside it,
+  naming the certificate authority that signed the server's certificate.
+  `require` encrypts the connection but checks no certificate, so it is
+  refused too. Every entry of a `host` or `hostaddr` list counts, and so do
+  `PGHOST` and `PGHOSTADDR` when the URL sets neither key. For a link secured
+  another way, set `CCS_REGISTRY_INSECURE=1`.
+
+Any other libpq key may stay in the URL, such as `port`, `sslcert` or
+`application_name`. The coordinator adds its own `lock_timeout` (1500 ms) and
+`statement_timeout` (3500 ms) to the connection's options and connects with a
+5-second timeout; none of the three can be changed. It also sets the
+keepalive settings (`keepalives`, `keepalives_idle`, `keepalives_interval`,
+`keepalives_count`) and `tcp_user_timeout`, which replace any value for them in
+the URL. A session whose timeouts did not take, such as one through a pooler that drops startup options, is
+refused, and so is a session that does not run at READ COMMITTED.
+
+### Provisioning the store
+
+The store is one schema, created by a provisioning script and owned by a role
+that cannot log in, plus a separate login role for the coordinator. Nothing in
+the library applies the script: you render it and apply it.
+
+1. As a superuser, create the owner, let it create the schema, and create the
+   login role the script grants to:
+
+   ```sql
+   CREATE ROLE ccs_owner NOLOGIN;
+   GRANT CREATE ON DATABASE coherence TO ccs_owner;
+   CREATE ROLE ccs_app LOGIN;  -- add a password, or use the authentication your server has
+   ```
+
+   The owner must not be a superuser and must not bypass row-level security;
+   a role created as above is neither.
+
+   An administrator that can create roles (`CREATEROLE`) but is not a
+   superuser can run the same lines only if it owns the database, is a member
+   of the role that owns it, or holds CREATE on it `WITH GRANT OPTION`;
+   otherwise the `GRANT CREATE ON DATABASE` line grants nothing, with only a
+   warning. It must also grant itself the owner it created, or step 3's
+   `SET ROLE ccs_owner` is refused: before Postgres 16 it is not a member of a
+   role it creates, and from 16 the membership it gets has no SET option by
+   default. On Postgres 16 and later:
+
+   ```sql
+   GRANT ccs_owner TO CURRENT_USER WITH SET TRUE;
+   ```
+
+   Before Postgres 16, where `WITH SET` is a syntax error:
+
+   ```sql
+   GRANT ccs_owner TO CURRENT_USER;
+   ```
+
+2. Render the script for the schema and the login role. The call imports no
+   database driver:
+
+   ```bash
+   python -c 'from ccs.coordinator.postgres.provisioning import render_provisioning_sql; print(render_provisioning_sql("ccs", "ccs_app"))' > ccs-provision.sql
+   ```
+
+3. Apply it as the owner, whole and in one transaction, connected as the
+   administrator of step 1:
+
+   ```bash
+   psql -d coherence -v ON_ERROR_STOP=1 --single-transaction -c 'SET ROLE ccs_owner' -f ccs-provision.sql
+   ```
+
+   The schema must not exist yet, and no default privileges or event triggers
+   may grant on the new schema, tables or functions. A failure anywhere leaves
+   nothing behind. Never split the script, and never send it with parameters.
+   The docstring of `ccs.coordinator.postgres.provisioning` lists what it
+   creates and grants.
+
+The login role gets EXECUTE on the functions the coordinator calls, read access
+to some of the schema's tables and nothing more, so every change goes through a
+function. Point `CCS_REGISTRY_URL` at that login. The coordinator refuses to
+bind as a login with more privilege: a superuser, a login whose session
+switches to another role (through the URL's `options` or the role's own
+settings), or one that holds, itself or through any role it may switch to, the
+create privilege on the schema, a write privilege on any of its tables, or read
+access beyond what the script grants. A login that may switch to the owner is
+refused for that reason.
+
+**One schema is one trust domain.** The login role reads every tenant's rows in
+its schema and can act in any tenant. Give each user or party that does not
+trust the others its own schema and login role. The tenant each workspace gets
+keeps names apart; it does not separate access.
+
+**Server logging.** On the store's server, leave `log_statement` at `none` or
+`ddl`, set `log_parameter_max_length` to `0`, keep
+`log_parameter_max_length_on_error` at its default of `0`, and where
+`auto_explain` is loaded, set `auto_explain.log_parameter_max_length` to `0`.
+
+**A store from another build.** A store at schema version 1 is refused when the
+coordinator binds, and the refusal names the script `render_upgrade_sql`
+renders, which moves it to version 2 (see
+[On the Postgres binding](#on-the-postgres-binding)). A store that lacks a
+function this release calls is refused too: provision it again. A store
+provisioned from an unreleased development build can pass with function bodies
+that differ under the same names, so provision such a store again after an
+upgrade.
+
+### The workspace pin
+
+The first Postgres start that passes every check mints a tenant for the
+workspace, `ws-` followed by 32 hex digits, and writes
+`.coherence/registry-backend.json` at mode `0600`. The pin holds four keys:
+`kind` (`postgres`), `tenant`, `root` (the workspace root as the disk spells
+it) and `host`, a host stamp: the SHA-256 of the machine id (`/etc/machine-id`,
+or empty where there is none) and the hostname. Every later start reads the pin
+before it opens a store, whichever store it selects, and a Postgres start binds
+under the pinned tenant.
+
+| `CCS_REGISTRY_URL` | Pin | Workspace disk | The start |
+|---|---|---|---|
+| unset or empty | none | any | serves from SQLite, as before |
+| unset or empty | written at this root on this host | any | refused: `backend_pinned` |
+| set | none | folds nothing | serves from Postgres on a new tenant, then writes the pin |
+| set | written at this root on this host | folds nothing | serves from Postgres on the pinned tenant |
+| either | written at another root or on another host | any | refused: `workspace_moved` |
+| set | none, or written at this root on this host | folds names, or could not be classified | refused: `fold_profile`; no pin is written |
+| either | unreadable | any | refused: `pin_unreadable` |
+
+- **Never copy `.coherence` to another machine or another root, and never
+  commit it.** A copy carries the pin, and a start from a copy at another root,
+  or on a host with another machine id or hostname, is refused
+  `workspace_moved`: it would share the original workspace's tenant.
+- **Containers.** A container that keeps `.coherence/` across recreation must
+  keep a stable hostname and machine id. Otherwise its next start is refused
+  `workspace_moved` until the pin is removed, and the start after that gets a
+  new, empty tenant.
+- **Removing the pin** is how a workspace leaves Postgres. Drain the running
+  coordinator first (see [Switching stores](#switching-stores)). Nothing in the
+  library removes the pin, and no refusal suggests deleting a store.
+
+### When a start is refused
+
+A start that cannot serve from the selected store is refused and serves
+nothing. It never falls back to SQLite. The refusal is a `BackendBindRefused`
+(`ccs.core.exceptions`) whose `reason` is `backend_bind_refused` and whose
+`cause` is one of the eleven below; branch on the type, the `reason` or the
+`cause`, never on the message. The message never carries the URL, host, port,
+user, password or the driver's text. `BackendIncomplete`, a subclass with the
+reason `backend_incomplete` and the cause `config`, names what a registry class
+lacks or does not declare; the two shipped stores pass.
+
+Where the refusal reaches you:
+
+- `agent-coherence-coordinator` prints one line,
+  `agent-coherence-coordinator: backend_bind_refused cause=<cause>: <message>`,
+  and exits `2`. It runs the selection and pin checks itself before it starts a
+  worker. A refusal the detached worker meets later is left in
+  `.coherence/start-refusal`, which the command prints as soon as the worker
+  exits. Joining a running coordinator and `--prepare-for-migration` start
+  nothing, so they skip these checks. With Postgres selected, a join still
+  refuses a coordinator that does not serve from Postgres (`backend_mismatch`;
+  see [Switching stores](#switching-stores)); `--prepare-for-migration` does
+  not check.
+- `CoherentVolume` raises it with `on_error="strict"`, the default; with
+  `on_error="degrade"` it warns once and stays detached.
+- The MCP server prints the same line, prefixed `stale-write-guard-fs:`, and
+  exits `2`.
+- A `SubstrateCoordinatorSession` raises it from its constructor, when the
+  coordinator it starts is refused and, with Postgres selected, when the
+  coordinator it joins does not serve from Postgres (`backend_mismatch`).
+
+| `cause` | When | What to do |
+|---|---|---|
+| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; or the password file breaks a rule | Fix what the line names. |
+| `driver_missing` | Postgres is selected and the driver is not installed | `pip install "agent-coherence[coherent-row]"` |
+| `state_log` | A coordinator you build in your own process with a state-log sink while Postgres is selected: the Postgres store feeds no state log | Build it without the sink, or unset `CCS_REGISTRY_URL`. |
+| `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres | Set the variables, or [switch back to SQLite](#switching-stores). |
+| `workspace_moved` | The pin was written at another root or on another host | Remove the pin after draining; the next Postgres start gets a new, empty tenant. |
+| `pin_unreadable` | The pin is not exactly what a start writes: a link, not a regular file, too large, not JSON, or other keys or values | Restore it, or remove it after draining. |
+| `other_runtime` | Postgres is selected and `.coherence/server.pid` names a running Node coordinator of the Claude Code plugin | Stop that coordinator first. |
+| `store_unavailable` | The store could not be reached or would not log the coordinator in: a refused connection, a name that does not resolve, TLS, a wrong password, a missing database | Check the URL, the network and the credentials. The line does not say which, since the driver's text never leaves. |
+| `store_refused` | The store answered and the bind check refused it. The line gives the reason: a schema version this release does not serve, a missing function, a session not at READ COMMITTED or without its timeouts, a login with more privilege than the coordinator role, or a failed check with its SQLSTATE | Do what the line says. |
+| `fold_profile` | The workspace disk folds file names, or could not be classified | Keep the workspace on a disk that folds nothing. |
+| `backend_mismatch` | Postgres is selected, and the running coordinator does not name Postgres in its `/status` or its `/status` could not be read | If the line says it serves from SQLite: drain and stop it with `--prepare-for-migration` before starting with the URL set, or unset `CCS_REGISTRY_URL` to join it. If the line says its `/status` could not be read: retry, or read its `registry_backend` with `agent-coherence-status --json` (absent means SQLite), before you drain it. |
+
+### The disk rule
+
+With Postgres selected, a start probes how the workspace disk treats file names
+and refuses `fold_profile` unless the disk folds none. A Postgres store keeps no
+fold index and keys each file by the name as sent, so on a disk that folds, two
+spellings of one file would be two records with separate write grants. Both
+case-insensitive and case-sensitive APFS fold, case or the Unicode form of a
+name, so a workspace on a macOS disk is refused today. A disk the probe cannot
+classify is refused too. A Linux disk such as ext4 folds nothing unless
+case-folding is turned on for the workspace's directory. A SQLite start is
+unchanged on every disk (see [One file, many spellings](#one-file-many-spellings)).
+
+### Switching stores
+
+From SQLite to Postgres:
+
+1. Drain the running coordinator: `agent-coherence-coordinator
+   --prepare-for-migration` releases every write grant and stops it.
+2. Set the three variables for every process that may start the coordinator.
+3. The next start serves from Postgres and writes the pin. Nothing is copied
+   from `state.db`: the tenant starts empty, and `state.db` stays as it was.
+
+From Postgres back to SQLite:
+
+1. Drain: `agent-coherence-coordinator --prepare-for-migration`. It needs no
+   `CCS_REGISTRY_URL`, so it works from any shell.
+2. Remove `.coherence/registry-backend.json`, and unset `CCS_REGISTRY_URL` for
+   every process that may start the coordinator.
+3. The next start serves from `.coherence/state.db` as it was when Postgres took
+   over. Nothing comes back from the Postgres tenant, whose rows stay in the
+   store: nothing in the library removes them.
+
+With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
+MCP server and `SubstrateCoordinatorSession` refuse to join a running
+coordinator whose `/status` does not say it serves from Postgres, or cannot be
+read (`backend_mismatch`), rather than use a store their settings did not
+select. With `CCS_REGISTRY_URL` unset or empty, they read no `/status` for this
+and join the running coordinator, whichever store it serves from. A
+`CoherentVolume` given a `remote_endpoint` starts no coordinator, so it makes
+no such check.
+
+### What `/status` shows
+
+A coordinator that serves from Postgres adds `"registry_backend": "postgres"` to
+every `/status` view, the [degraded](#when-the-registry-is-busy) answer
+included. A SQLite-backed coordinator never sends the key, so its absence means
+SQLite. `registry_schema_version` is then the Postgres store's schema version (2
+in this release), which counts different steps from the SQLite store's (11), so
+read it together with `registry_backend`. When the store fails a read, `/status`
+answers the degraded body without counting a watchdog timeout.
+
+### What keeps using SQLite or memory
+
+- `CCSStore` and the framework adapters keep their in-memory registry, whatever
+  the variables say.
+- `agent-coherence-replay resolve` reads a `.coherence/state.db` only; it
+  cannot read versions from a Postgres store.
+- `agent-coherence-coordinator --check-store` answers for `.coherence/state.db`
+  only: it reads neither the pin nor the Postgres store.
+- The offline readers `read_conflict_totals` and `read_foreign_write_report`
+  (`ccs.diagnose`) read a `state.db` only. A Postgres-backed coordinator keeps
+  those counts in its store, where they do not look.
+- No coordinator route or MCP tool serves the
+  [effect-outcome record](#effect-outcome-record), on either store, so a
+  Postgres-backed coordinator keeps no effect records. A `CoordinatorService`
+  you build in your own process on the Postgres binding does (see
+  [On the Postgres binding](#on-the-postgres-binding)).
+
+### Limits
+
+- **One coordinator per workspace, on one machine.** Each workspace gets its own
+  tenant, and the workspace lock keeps one coordinator on it.
+- **The one Postgres primary is a single point of failure.** It orders every
+  decision the coordinator makes, and nothing here replicates the store or fails
+  it over. While it cannot be reached, nothing is decided: a commit gets the
+  coordinator's failure envelope, which every library client raises as
+  `CommitUnconfirmed` (the write may have landed, so re-read first), and
+  `/status` answers degraded.
+- **Stop the coordinator before you provision its store again.** Each
+  provisioning mints an id for the store. A coordinator reads it each time it
+  connects and refuses a store whose id changed since it bound, so one that
+  reconnects to a store provisioned again refuses it. A connection it keeps
+  open does not notice: drain and stop the coordinator
+  (`agent-coherence-coordinator --prepare-for-migration`) first.
+- **Not on a macOS disk** (see [The disk rule](#the-disk-rule)).
+- **The Claude Code plugin's Node coordinator serves from SQLite only and does
+  not read the pin.** Do not run it on a workspace pinned to Postgres. A Postgres
+  start beside a running one is refused (`other_runtime`). With Postgres
+  selected, `agent-coherence-coordinator`, `CoherentVolume`, the MCP server
+  and `SubstrateCoordinatorSession` refuse to join one (`backend_mismatch`).
+- **The checks run where the coordinator builds its registry from the
+  environment.** A `CoordinatorService` you build in your own process on a
+  registry you construct yourself, the Postgres binding included, passes through
+  none of them.
 
 ## BYO substrate bindings (`CoherentRow`, `CoherentObject`)
 
@@ -3529,7 +3868,7 @@ python -m examples.coherent_object.main --baseline # see the silent stale act th
 
 The demos run offline against a local coordinator with an in-memory substrate stand-in so the coordinator-mediated value (invalidation-before-act) is visible with zero setup. For production, point the same binding at a real Postgres / S3 and provision the least-privilege role/policy above. The tier-honesty conformance suite exercises both bindings against **real** substrates behind the `real_substrate` pytest marker (credentialed; `CCS_TEST_PG_DSN`, `CCS_REAL_S3_BUCKET`) — Moto/LocalStack are excluded because they serialize and would false-green a concurrency test.
 
-CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py` and `tests/coordinator/test_registry_parity.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, and the checks of an internal provisioning script and of an internal registry binding that calls it, neither used by any shipped coordinator yet) and only two skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`) and the real S3 arm (no `CCS_REAL_S3_BUCKET`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
+CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals), and five cross-process coordinator cases run with the coordinator's state in Postgres) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
 
 ## Workspace versioning & restore (`WorkspaceVersioner`)
 
@@ -4913,11 +5252,13 @@ key whose effect may already have fired is admitted again. A caller guarding
 an effect that must not happen twice, one its provider would not deduplicate,
 refuses a non-durable admission and does not fire.
 
-### On the internal Postgres binding
+### On the Postgres binding
 
-The library's internal Postgres binding (`ccs.coordinator.postgres`) keeps
-effect records too, with the same refusals, but nothing selects it yet: no
-coordinator in this release runs on it. On that binding:
+The library's Postgres binding (`ccs.coordinator.postgres`) keeps effect
+records too, with the same refusals. A coordinator can
+[keep its state in Postgres](#keeping-coordinator-state-in-postgres), but no
+coordinator route serves the record, so only a `CoordinatorService` you build in
+your own process on the binding begins or settles one. On that binding:
 
 - **Records are per tenant.** A key begun in one tenant is unrecorded in
   another, and each tenant has its own namespace of keys.
@@ -5020,8 +5361,10 @@ silent success into a refusal.
 
 It is not a security boundary. The bearer secret still gives full authority over
 the workspace, and every principal is stored in `.coherence/state.db`, where any
-process running as your OS user can read it. What a principal catches depends on
-the client:
+process running as your OS user can read it, or, when the coordinator keeps its
+state in Postgres, in the Postgres store instead
+([details](#keeping-coordinator-state-in-postgres)). What a principal catches
+depends on the client:
 
 - A long-lived client — `CoherentVolume`, the MCP server, the substrate session —
   is issued one principal for its own session and presents only that one, so a
@@ -8430,7 +8773,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |
@@ -8614,6 +8957,10 @@ one version string covers several schema steps. The number counts the Python
 coordinator's own schema steps. The Claude Code plugin's Node coordinator does
 not send it; it sends `schema_version`, which counts that coordinator's own
 migration steps.
+A coordinator that keeps its state in Postgres also sends
+`"registry_backend": "postgres"` in every view, and its number is the
+Postgres store's schema version, which counts other steps (see
+[What `/status` shows](#what-status-shows)).
 `agent-coherence-status` prints the number at the end of its `Coordinator:`
 header line, for example `schema=10`, and at the end of the summary line with
 `--detail metrics`; `--json` prints the field itself. Against the Node

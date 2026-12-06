@@ -5,8 +5,9 @@
 
 One autocommit connection per registry, checked at bind and on every
 reconnect; one statement per call, sent under the registry's lock, a failure
-typed by its SQLSTATE; the guard that holds that lock across a caller's
-sequence; and the single-row reads of an artifact and its agents.
+typed by its SQLSTATE; a terminal close; the guard that holds that lock
+across a caller's sequence; and the single-row reads of an artifact and its
+agents.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from ccs.coordinator.postgres._wire import (
     _session_options,
     _tcp_bounds,
 )
+from ccs.coordinator.postgres.provisioning import _READABLE_TABLES, _signatures
 from ccs.coordinator.registry_protocol import RetentionPolicy, acquire_by_deadline, note_guard_won
 from ccs.core.exceptions import CasRetryable, WatchdogAbandoned
 from ccs.core.states import MESIState, TransientState
@@ -47,7 +49,42 @@ _SQL_BIND_CHECK = (
     "(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'), "
     "{sch}.schema_version(), "
     "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s), "
+    # Every function the provisioning script creates resolves. The list is
+    # the script's own, read at bind, so a function a later script adds is
+    # checked with no edit here.
+    "NOT EXISTS (SELECT 1 FROM pg_catalog.unnest(%s::text[]) AS f(sig) "
+    "WHERE pg_catalog.to_regprocedure(f.sig) IS NULL), "
+    # Whether the login holds more than the coordinator role. The login, not
+    # the role its session runs as: a superuser whose session switched to the
+    # coordinator role, or a login that may switch to the owner without
+    # inheriting it, would pass a check of current_user alone. So every role
+    # the login may switch to counts, and for each: CREATE on the schema;
+    # SELECT on any column of a table the script does not let the role read;
+    # INSERT or UPDATE on any column of any table; DELETE, TRUNCATE or TRIGGER
+    # on any table, a view or foreign table included, as GRANT ... ON TABLE
+    # names them. The tables come from the catalog, so one added after
+    # provisioning counts too. Privilege names are written in lowercase, as
+    # Postgres accepts them, so none reads as a statement that writes a table.
+    "(EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = session_user AND rolsuper) "
+    "OR current_user <> session_user "
+    "OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles m JOIN pg_catalog.pg_namespace n ON n.nspname = %s "
+    "WHERE pg_catalog.pg_has_role(session_user, m.oid, 'member') "
+    "AND (pg_catalog.has_schema_privilege(m.oid, n.oid, 'create') "
+    "OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c "
+    "WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+    "AND ((c.relname <> ALL (%s::text[]) AND pg_catalog.has_any_column_privilege(m.oid, c.oid, 'select')) "
+    "OR pg_catalog.has_any_column_privilege(m.oid, c.oid, 'insert') "
+    "OR pg_catalog.has_any_column_privilege(m.oid, c.oid, 'update') "
+    "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'delete') "
+    "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'truncate') "
+    "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'trigger')))))), "
     "current_setting('fsync'), current_setting('synchronous_commit')"
+)
+_OVER_PRIVILEGED = (
+    "the login has more privilege than the coordinator role is granted: bind as a login that is not a "
+    "superuser, does not switch to another role, and holds, itself or through any role it may switch to, "
+    "no create privilege on the schema, no insert, update, delete, truncate or trigger privilege on its "
+    "tables, and no select privilege beyond the tables the provisioning script grants"
 )
 _SQL_ARTIFACT = (
     "SELECT name, version, content_hash, size_tokens, owner_generation "
@@ -73,6 +110,20 @@ class _ArtifactRow(NamedTuple):
     owner_generation: int
 
 
+class _BindRow(NamedTuple):
+    """The bind statement's answer, in its column order."""
+
+    isolation: str
+    lock_ms: int
+    statement_ms: int
+    version: int
+    token: str | None
+    functions_present: bool
+    over_privileged: bool
+    fsync: str
+    synchronous_commit: str
+
+
 class _AgentRow(NamedTuple):
     """One row of ``_SQL_AGENT_ROW``, in its column order."""
 
@@ -94,6 +145,8 @@ class _ConnectionMixin:
     # A class default, so the property below answers before __init__ ran:
     # Python 3.11's isinstance against the protocol calls every property.
     _incarnation: str | None = None
+    # Set by close, never cleared: a closed registry dials nothing again.
+    _closed: bool = False
     # The server's fsync and synchronous_commit as the last bind read them.
     _bind_durability: tuple[str, str] | None = None
     _pg: Any
@@ -109,12 +162,16 @@ class _ConnectionMixin:
     def _connect(self) -> Any:
         """A new autocommit connection that passed the bind checks."""
         cfg = self._config
+        # The password is the driver's own argument, so it never sits in a
+        # string that could be logged or echoed with the DSN.
+        password = {} if cfg.password is None else {"password": cfg.password}
         try:
             conn = self._pg.connect(
                 cfg.dsn,
                 autocommit=True,
                 connect_timeout=cfg.connect_timeout_s,
                 options=_session_options(cfg, self._pg.conninfo.conninfo_to_dict(cfg.dsn).get("options")),
+                **password,
                 **_tcp_bounds(cfg),
             )
         except self._pg.Error:
@@ -126,14 +183,18 @@ class _ConnectionMixin:
             raise
         return conn
 
+    def _bind_params(self) -> tuple[object, ...]:
+        """The bind statement's parameters, in its placeholder order."""
+        schema = self._config.schema
+        return (SENTINEL_TENANT_ID, STORE_INCARNATION_ARTIFACT_ID, _signatures(schema), schema, list(_READABLE_TABLES))
+
     def _check_session(self, conn: Any) -> None:
-        """Refuse a session or schema this registry was not written for, in
-        one statement bounded by the connection's own timeouts."""
-        params = (SENTINEL_TENANT_ID, STORE_INCARNATION_ARTIFACT_ID)
+        """Refuse a session, schema or login this registry was not written
+        for, in one statement bounded by the connection's own timeouts."""
         try:
             with conn.cursor() as cur:
-                cur.execute(self._sql(_SQL_BIND_CHECK), params)
-                isolation, lock_ms, statement_ms, version, token, fsync, synchronous_commit = cur.fetchone()
+                cur.execute(self._sql(_SQL_BIND_CHECK), self._bind_params())
+                row = _BindRow(*cur.fetchone())
         except self._pg.Error as exc:
             lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
             if lost or exc.sqlstate in _RETRYABLE_SQLSTATES:
@@ -141,9 +202,10 @@ class _ConnectionMixin:
             raise PostgresBindingError(
                 f"the store failed the bind check (sqlstate {exc.sqlstate})", exc.sqlstate
             ) from None
-        self._require_timeouts(lock_ms, statement_ms)
-        self._accept_session(isolation, version, token)
-        self._note_durability(fsync, synchronous_commit)
+        self._require_timeouts(row.lock_ms, row.statement_ms)
+        self._accept_session(row.isolation, row.version, row.token)
+        self._require_posture(row.functions_present, row.over_privileged)
+        self._note_durability(row.fsync, row.synchronous_commit)
 
     def _note_durability(self, fsync: str, synchronous_commit: str) -> None:
         """Keep the server's durability settings as this bind read them. An
@@ -162,6 +224,14 @@ class _ConnectionMixin:
                 f"not the configured {cfg.lock_timeout_ms} ms and {cfg.statement_timeout_ms} ms"
             )
 
+    def _require_posture(self, functions_present: bool, over_privileged: bool) -> None:
+        """Refuse a store missing a function this registry calls, and, when
+        the config requires the coordinator role, a login holding more."""
+        if not functions_present:
+            raise PostgresBindingError("the store lacks a function this registry calls: provision it again")
+        if over_privileged and self._config.require_app_role:
+            raise PostgresBindingError(_OVER_PRIVILEGED)
+
     def _accept_session(self, isolation: str, version: int, token: str | None) -> None:
         if isolation != "read committed":
             raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
@@ -176,6 +246,8 @@ class _ConnectionMixin:
         self._incarnation = incarnation
 
     def _live_connection(self) -> Any:
+        if self._closed:
+            raise PostgresBindingError("the registry is closed")
         if self._conn is None or self._conn.closed:
             self._conn = self._connect()
         return self._conn
@@ -212,9 +284,12 @@ class _ConnectionMixin:
         return self._run(_Call(_Kind.MUTATE, about, self._sql(template), (self._config.tenant, *params)))
 
     def close(self) -> None:
-        """Close the connection. A later call reconnects, where the SQLite
-        registry's close is terminal (see the registry module's docstring)."""
+        """Close the connection for good, as the SQLite registry's close is
+        terminal: a later call raises ``PostgresBindingError`` without
+        dialling, so a handler that outlives a coordinator's shutdown cannot
+        write to the store."""
         with self._lock:
+            self._closed = True
             self._drop_connection()
 
     # -- guard ------------------------------------------------------------------

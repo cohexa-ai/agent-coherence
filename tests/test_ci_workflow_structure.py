@@ -920,18 +920,20 @@ REAL_PG_REPORT = "real-postgres/junit.xml"
 REAL_PG_FILES = frozenset(
     {
         "tests/adapters/test_coherent_row.py",
+        "tests/conformance/test_cross_process_coordinator.py",
         "tests/conformance/test_tier_honesty.py",
         "tests/coordinator/test_postgres_provisioning.py",
         "tests/coordinator/test_postgres_registry.py",
         "tests/coordinator/test_registry_parity.py",
+        "tests/test_registry_selection.py",
     }
 )
 REAL_PG_PYTEST_ARGS = (
     "pytest", "-v", "-rs", "--tb=short", "-m", "real_substrate", "-n", "0", f"--junitxml={REAL_PG_REPORT}",
 )
-# Each would turn an expected skip into a failure: the job has no limited role
-# and no real bucket.
-REAL_PG_UNSET_VARIABLES = ("CCS_TEST_PG_LIMITED_DSN", "CCS_REAL_S3_BUCKET")
+# Each would turn an expected skip into a failure: the job has no limited role,
+# no real bucket and no server that asks for SCRAM passwords.
+REAL_PG_UNSET_VARIABLES = ("CCS_TEST_PG_LIMITED_DSN", "CCS_REAL_S3_BUCKET", "CCS_TEST_PG_SCRAM_DSN")
 
 
 def _real_pg_steps() -> list[dict[str, Any]]:
