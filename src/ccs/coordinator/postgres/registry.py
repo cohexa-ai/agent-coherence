@@ -224,8 +224,10 @@ part of its answer, each part scoped to the tenant, in one statement, where
 the SQLite registry reads its parts under one lock hold; it is not offered as
 a consistent read of several artifacts across hosts.
 
-Close. ``close`` drops the connection, and a later call opens a new one and
-answers, where the SQLite registry's close is terminal.
+Close. ``close`` is terminal, as the SQLite registry's is: it drops the
+connection, and a later call raises :class:`PostgresBindingError` without
+opening a new one, so a handler that outlives a coordinator's shutdown drain
+cannot write to the store.
 
 Sessions. The store keys a session by the SHA-256 of its token and lists it
 only by the SHA-256 of that key, so no token leaves this process. The sweep's
@@ -236,15 +238,33 @@ ignores.
 Binding. The constructor refuses ``retain_versions=True`` with
 :class:`~ccs.core.exceptions.RetentionNotDeclared` before it imports the
 driver, and refuses, before connecting, an unsafe schema name and a tenant
-that is empty, holds NUL, or is the store's reserved tenant. It then
-refuses, at bind and on every reconnect, a session that is not at READ
-COMMITTED, a schema whose ``schema_version()`` is not the one this module was
-written for, a session whose ``lock_timeout`` and ``statement_timeout`` are
-not the configured ones (a pooler that drops startup options), and, after the
-first bind, a store whose incarnation id has changed. The timeouts are
-connection options, so they bound the bind check itself; a lock or statement
-timeout there raises ``CasRetryable``. Keys are ``UUID.hex``, as the SQLite
-registry stores them, and states are stored by name.
+that is empty, holds NUL, or is the store's reserved tenant. A configured
+password reaches the driver as its own argument, never joined into the DSN,
+and the configuration's repr shows neither. The constructor then refuses,
+in one statement at bind and on every reconnect, a session that is not at
+READ COMMITTED, a schema whose ``schema_version()`` is not the one this
+module was written for, a session whose ``lock_timeout`` and
+``statement_timeout`` are not the configured ones (a pooler that drops
+startup options), a store in which any function the provisioning script
+creates does not resolve, which must be provisioned again, and, after the
+first bind, a store whose incarnation id has changed. The function list is
+the script's own, read at bind. With ``require_app_role`` set in the
+configuration, it also refuses a login with more privilege than the
+provisioning script grants the coordinator role: a superuser login, a
+session whose role differs from its login (set through the URL's options or
+the role's own defaults), or a login that, itself or through any role it may
+switch to, an un-inherited membership included, holds the create privilege
+on the schema, the insert or update privilege on any column of any of its
+tables, the delete, truncate or trigger privilege on any of them, or the
+select privilege on any column of a table the script does not let the
+coordinator role read. The schema's tables are read from the catalog, so a
+table added after provisioning is covered. A dev store whose
+function bodies differ under the same signatures, at the same schema
+version, passes the check: provision dev stores again after an upgrade. The
+timeouts are connection options, so they bound the bind check itself; a
+lock or statement timeout there raises ``CasRetryable``. Keys are
+``UUID.hex``, as the SQLite registry stores them, and states are stored by
+name.
 
 Residuals. Beyond the commit paths above, these remain across coordinators
 and are stated here rather than lost:
@@ -282,8 +302,6 @@ and are stated here rather than lost:
   counts again; and ``detection_runs`` lists the runs of every coordinator on
   the tenant, so a coordinator whose own detector never ran reads another's
   runs as coverage, and an empty answer means no coordinator there ran one.
-- A call after ``close`` reconnects, so a handler that outlives a
-  coordinator's shutdown drain can still write to the store.
 - A refusal whose answer is lost after it landed raises ``CasIndeterminate``,
   so it is counted and fires no callback.
 """
