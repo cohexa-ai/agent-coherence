@@ -89,7 +89,6 @@ unlocked.
 from __future__ import annotations
 
 import errno
-import json
 import logging
 import os
 import sqlite3
@@ -214,6 +213,7 @@ from .registry_protocol import (
     decide_effect_settle,
     decide_transfer_grant,
     effect_basis_digest,
+    effect_basis_from_text,
     effect_basis_lookup,
     effect_basis_text,
     forget_refusal,
@@ -713,7 +713,7 @@ def _effect_record_from_row(row: Sequence[Any]) -> EffectRecord:
         payload_digest=payload_digest,
         state=state,
         owner=UUID(hex=owner),
-        basis=tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis)),
+        basis=effect_basis_from_text(basis),
         begun_at=begun_at,
         settled_at=settled_at,
         settled_by=None if settled_by is None else UUID(hex=settled_by),

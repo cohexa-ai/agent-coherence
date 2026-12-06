@@ -1004,6 +1004,11 @@ def effect_basis_text(basis: Sequence[EffectBasisMember]) -> str:
     return json.dumps([member.to_wire() for member in basis], sort_keys=True, separators=(",", ":"))
 
 
+def effect_basis_from_text(basis_text: str) -> tuple[EffectBasisMember, ...]:
+    """The basis a stored :func:`effect_basis_text` holds, in its order."""
+    return tuple(EffectBasisMember.from_wire(member) for member in json.loads(basis_text))
+
+
 def effect_basis_digest(basis_text: str) -> str:
     """The SHA-256 hex of :func:`effect_basis_text`'s UTF-8 bytes, stored
     beside the text."""
