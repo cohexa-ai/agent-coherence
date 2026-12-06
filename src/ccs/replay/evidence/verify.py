@@ -127,7 +127,7 @@ class _Context:
     roots: dict[int, bytes] | None  # full export only: the tree root at each size a check needs
     signature_ok: SignatureCheck
     tombstones: tuple[tuple[int, Mapping[str, Any], Mapping[str, Any]], ...]
-    backed_redactions: frozenset[Any]  # redacts_seq of every carried tombstone that has a string signature
+    backed_redactions: frozenset[int]  # redacts_seq of every carried tombstone that has a string signature
     proofs: dict[tuple[int, int], Any]  # first consistency proof for each (from_size, to_size)
 
 
@@ -185,8 +185,10 @@ def _context(export: EvidenceExport, anchors: tuple[AnchoredCheckpoint, ...],
         keys.setdefault(key.key_id, key)
     key_order = {key_id: index for index, key_id in enumerate(keys)}
     tombstones = tuple(_tombstones(export))
-    backed = frozenset(header.get("redacts_seq") for _seq, leaf, header in tombstones
-                       if isinstance(leaf.get("signature"), str))
+    # Only integer sequence numbers can name a leaf; the value is untrusted and may be unhashable.
+    backed = frozenset(redacts for _seq, leaf, header in tombstones if isinstance(leaf.get("signature"), str)
+                       for redacts in (header.get("redacts_seq"),)
+                       if isinstance(redacts, int) and not isinstance(redacts, bool))
     proofs: dict[tuple[int, int], Any] = {}
     for proof in export.consistency_proofs:
         proofs.setdefault((proof.from_size, proof.to_size), proof)

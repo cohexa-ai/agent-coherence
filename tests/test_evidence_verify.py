@@ -484,6 +484,16 @@ def test_tombstone_signature_with_non_ascii_text_fails_the_signature_check() -> 
     assert report.verdict == "fail"
 
 
+@pytest.mark.parametrize("redacts", [[3], {"seq": 3}])
+def test_tombstone_naming_its_leaf_with_a_non_integer_fails_records_without_crashing(redacts: Any) -> None:
+    document = copy.deepcopy(_load("valid.export.json"))
+    (tombstone,) = [e for e in document["entries"] if e.get("leaf", {}).get("kind") == "tombstone"]
+    tombstone["leaf"]["header"]["redacts_seq"] = redacts
+    report = _verify(document)
+    assert _verdicts(report)["records"] == "fail"
+    assert report.verdict == "fail"
+
+
 def test_cli_exits_5_without_the_signature_library(monkeypatch: pytest.MonkeyPatch,
                                                    capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.ed25519", None)
