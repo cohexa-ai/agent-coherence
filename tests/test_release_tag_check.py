@@ -30,10 +30,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import textwrap
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -480,7 +482,12 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _write_formats(
-    root: Path, *, sqlite: int, postgres: int | None, sqlite_schema: str = _SQLITE_SCHEMA
+    root: Path,
+    *,
+    sqlite: int,
+    postgres: int | None,
+    sqlite_schema: str = _SQLITE_SCHEMA,
+    postgres_schema: str = _POSTGRES_SCHEMA,
 ) -> None:
     sqlite_file = root / _SQLITE_FILE
     sqlite_file.parent.mkdir(parents=True, exist_ok=True)
@@ -495,17 +502,22 @@ def _write_formats(
         return
     postgres_file.parent.mkdir(parents=True, exist_ok=True)
     postgres_file.write_text(f"SCHEMA_VERSION_FUNCTION = 'schema_version'\nSCHEMA_VERSION = {postgres}\n")
-    postgres_ddl.write_text(_POSTGRES_SCHEMA)
+    postgres_ddl.write_text(postgres_schema)
 
 
 def _support_line_repo(
-    tmp_path: Path, *, sqlite: int = 11, postgres: int | None = 1, tag: str = "v0.17.0"
+    tmp_path: Path,
+    *,
+    sqlite: int = 11,
+    postgres: int | None = 1,
+    tag: str = "v0.17.0",
+    postgres_schema: str = _POSTGRES_SCHEMA,
 ) -> Path:
     """A repository whose ``tag`` carries the given stored-format versions."""
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
-    _write_formats(root, sqlite=sqlite, postgres=postgres)
+    _write_formats(root, sqlite=sqlite, postgres=postgres, postgres_schema=postgres_schema)
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "base")
     _git(root, "tag", "-a", tag, "-m", tag)
@@ -574,7 +586,7 @@ def test_support_line_gaining_a_format_its_base_lacked_fails(
     moved = [line.strip() for line in capsys.readouterr().err.splitlines() if line.startswith("  ")]
     assert moved == [
         "Postgres schema_version(): None at v0.17.0, 1 on release/0.17.x",
-        "Postgres schema: absent at v0.17.0, 3 tables, columns and indexes on release/0.17.x",
+        "Postgres schema: absent at v0.17.0, 3 schema objects on release/0.17.x",
     ]
 
 
@@ -626,7 +638,7 @@ def test_the_checked_versions_are_the_ones_the_stores_stamp() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The schema a store's source creates: its tables, their columns, its indexes
+# The schema objects a store's source creates, drops or changes
 # ---------------------------------------------------------------------------
 
 
@@ -699,6 +711,79 @@ def test_alter_table_add_column_adds_the_column_and_nothing_else() -> None:
         "column agent_states.read_generation",
         "column t.a",
         "column t.b",
+    }
+
+
+def test_routines_triggers_views_types_and_sequences_are_read() -> None:
+    """The Postgres binding writes only through the store's functions, and
+    Postgres knows a function by its parameter list: a function is read with
+    its parameters and what it returns, as written. Its body is not read."""
+    objects = _objects(
+        '''
+        F = """
+        CREATE OR REPLACE FUNCTION {sch}.record_heartbeat(
+            p_tenant_id text,
+            p_tick bigint DEFAULT 0,
+            OUT outcome text
+        )
+        RETURNS record
+        LANGUAGE plpgsql
+        AS $ccs$ BEGIN outcome := 'win'; END $ccs$;
+        """
+        V = "CREATE FUNCTION {version_sig}\\nRETURNS integer LANGUAGE sql IMMUTABLE AS $ccs$ SELECT 2 $ccs$"
+        R = "CREATE FUNCTION s.rows_of(text) RETURNS SETOF text[] STABLE AS $$ SELECT 1 $$"
+        T = "CREATE FUNCTION s.pairs() RETURNS TABLE (a text, b bigint) AS $$ SELECT 1 $$"
+        P = "CREATE PROCEDURE s.tidy() LANGUAGE sql AS $$ SELECT 1 $$"
+        G = (
+            "CREATE OR REPLACE CONSTRAINT TRIGGER audit_after AFTER INSERT OR UPDATE OF a, b "
+            "ON t FOR EACH ROW EXECUTE FUNCTION f()"
+        )
+        H = "CREATE TRIGGER IF NOT EXISTS lite_trigger AFTER INSERT ON t BEGIN SELECT 1; END"
+        W = "CREATE OR REPLACE TEMP VIEW recent AS SELECT 1; CREATE MATERIALIZED VIEW IF NOT EXISTS totals AS SELECT 1"
+        Y = "CREATE TYPE {sch}.outcome AS ENUM ('win', 'lose'); CREATE SEQUENCE IF NOT EXISTS ids"
+        '''
+    )
+    assert objects == {
+        "function record_heartbeat(p_tenant_id text, p_tick bigint default 0, out outcome text) returns record",
+        "function {version_sig} returns integer",
+        "function rows_of(text) returns setof text []",
+        "function pairs() returns table (a text, b bigint)",
+        "procedure tidy()",
+        "trigger audit_after",
+        "trigger lite_trigger",
+        "view recent",
+        "view totals",
+        "type outcome",
+        "sequence ids",
+    }
+
+
+def test_drops_renames_and_column_changes_are_read() -> None:
+    """A migration that drops or renames leaves the CREATE it undoes in the
+    source, so the statement itself is an object of the schema."""
+    objects = _objects(
+        """
+        A = "DROP TABLE IF EXISTS old_a, {sch}.old_b CASCADE"
+        B = "DROP INDEX CONCURRENTLY IF EXISTS idx_old"
+        C = "DROP FUNCTION IF EXISTS {sch}.legacy(text, bigint); DROP TRIGGER audit_after ON t"
+        D = "DROP MATERIALIZED VIEW totals"
+        E = "ALTER TABLE t RENAME COLUMN a TO b; ALTER TABLE t RENAME c TO d; ALTER TABLE t RENAME TO u"
+        F = "ALTER TABLE t DROP COLUMN IF EXISTS e, ALTER COLUMN f TYPE bigint, DROP CONSTRAINT g"
+        G = "ALTER TABLE t RENAME CONSTRAINT h TO i; ALTER TABLE t ALTER CONSTRAINT j DEFERRABLE"
+        """
+    )
+    assert objects == {
+        "drop table old_a",
+        "drop table old_b",
+        "drop index idx_old",
+        "drop function legacy(text, bigint)",
+        "drop trigger audit_after",
+        "drop view totals",
+        "rename column t.a to b",
+        "rename column t.c to d",
+        "rename table t to u",
+        "drop column t.e",
+        "alter column t.f",
     }
 
 
@@ -779,20 +864,24 @@ def test_the_sqlite_schema_read_from_source_is_the_schema_a_new_store_has(tmp_pa
 
 
 def test_the_postgres_schema_read_from_source_is_the_one_provisioning_creates() -> None:
-    """The provisioning script names the one-writer index from a constant;
-    the source holds its placeholder, so indexes are compared by count."""
+    """The provisioning script names the one-writer index and some functions
+    from constants, so the source holds a placeholder (``{fn_name}``) where
+    the script holds a name: those are compared with the name left out."""
     from ccs.coordinator.postgres import provisioning
 
     script = provisioning.render_provisioning_sql("ccs_check", provisioning._PROVISIONING_ROLE)
     provisioned = tool.schema_objects_in_sql(script)
     from_source = tool.read_store_schemas(tool.tree_files(_REPO_ROOT))["Postgres schema"]
     assert from_source is not None
+    templated = {o for o in from_source if re.match(r"\w+ \{\w+\}", o)}
+    assert {o.split()[0] for o in from_source} >= {"table", "column", "index", "function"}
 
-    def split(objects: set[str]) -> tuple[set[str], int]:
-        indexes = {o for o in objects if o.startswith("index ")}
-        return objects - indexes, len(indexes)
+    def unnamed(objects: set[str]) -> Counter[str]:
+        # ``{version_sig}`` stands for ``schema_version()``, parentheses and all.
+        return Counter(re.sub(r"^(\w+) [^\s(]+(\(\))?", r"\1", o) for o in objects)
 
-    assert split(set(from_source)) == split(provisioned)
+    assert from_source - templated <= provisioned
+    assert unnamed(provisioned - (from_source - templated)) == unnamed(templated)
 
 
 @pytest.mark.parametrize(
@@ -827,6 +916,59 @@ def test_support_line_whose_schema_moved_fails_with_one_line_per_object(
     read from the source does not."""
     root = _support_line_repo(tmp_path)
     _write_formats(root, sqlite=11, postgres=1, sqlite_schema=line_schema)
+    assert _check_line(root) == 1
+    err = capsys.readouterr().err
+    assert [line.strip() for line in err.splitlines() if line.startswith("  ")] == moved
+
+
+_POSTGRES_FUNCTION = (
+    _POSTGRES_SCHEMA
+    + '_FN = """CREATE FUNCTION {sch}.touch(p_id text, p_tick bigint) RETURNS bigint AS $ccs$ SELECT 1 $ccs$"""\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("line_schema", "moved"),
+    [
+        pytest.param(
+            _POSTGRES_FUNCTION.replace("p_tick bigint", "p_tick integer"),
+            [
+                "Postgres schema: function touch(p_id text, p_tick integer) returns bigint absent at v0.17.0, "
+                "present on release/0.17.x",
+                "Postgres schema: function touch(p_id text, p_tick bigint) returns bigint present at v0.17.0, "
+                "absent on release/0.17.x",
+            ],
+            id="parameter-type-changed",
+        ),
+        pytest.param(
+            _POSTGRES_FUNCTION.replace("RETURNS bigint", "RETURNS text"),
+            [
+                "Postgres schema: function touch(p_id text, p_tick bigint) returns text absent at v0.17.0, "
+                "present on release/0.17.x",
+                "Postgres schema: function touch(p_id text, p_tick bigint) returns bigint present at v0.17.0, "
+                "absent on release/0.17.x",
+            ],
+            id="return-type-changed",
+        ),
+        pytest.param(
+            _POSTGRES_FUNCTION + '_TR = "CREATE TRIGGER touched AFTER UPDATE ON {sch}.artifacts EXECUTE FUNCTION f()"\n',
+            ["Postgres schema: trigger touched absent at v0.17.0, present on release/0.17.x"],
+            id="trigger-added",
+        ),
+        pytest.param(
+            _POSTGRES_FUNCTION + '_MV = "ALTER TABLE {sch}.artifacts RENAME COLUMN id TO artifact_id"\n',
+            ["Postgres schema: rename column artifacts.id to artifact_id absent at v0.17.0, present on release/0.17.x"],
+            id="column-renamed",
+        ),
+    ],
+)
+def test_support_line_whose_postgres_routines_moved_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], line_schema: str, moved: list[str]
+) -> None:
+    """Postgres keeps a function's old definition until the store is
+    upgraded, so a line that changes one needs an upgrade: a migration."""
+    root = _support_line_repo(tmp_path, postgres_schema=_POSTGRES_FUNCTION)
+    _write_formats(root, sqlite=11, postgres=1, postgres_schema=line_schema)
     assert _check_line(root) == 1
     err = capsys.readouterr().err
     assert [line.strip() for line in err.splitlines() if line.startswith("  ")] == moved

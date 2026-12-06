@@ -413,9 +413,13 @@ Alpha — APIs may change before `v1.0`.
   requests into `release/**` now run CI. For one, CI also checks that the
   line keeps the stored formats of its base release `vX.Y.0`: the SQLite
   store's `user_version`, the Postgres schema's `schema_version()`, and the
-  tables, columns and indexes the SQL in each store's source code creates
-  (`python tools/check_release_tag.py --support-line release/X.Y.x`), since
-  a line takes no store migration. The pre-release readiness check
+  schema objects the SQL in each store's source code creates, drops or
+  changes: tables and their columns, indexes, triggers, views, types,
+  sequences, functions with their parameters and result, and drops and
+  renames (`python tools/check_release_tag.py --support-line
+  release/X.Y.x`), since a line takes no store migration. A definition
+  changed under the same name, such as a column's type or a function's
+  body, is not compared. The pre-release readiness check
   (`tools/check_release_readiness.py`, run before every release) also reads
   the rules GitHub applies to each `release/X.Y.x` branch and fails unless
   they require a pull request and the `Architecture Checks` status check,

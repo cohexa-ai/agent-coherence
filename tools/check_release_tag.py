@@ -24,11 +24,18 @@ tag, the release is not marked Latest and a ``::warning::`` says so.
 With ``--support-line``, it checks instead that a support-line branch
 (``release/X.Y.x``) keeps the stored formats of its base release ``vX.Y.0``:
 the SQLite store's ``user_version`` and the Postgres schema's
-``schema_version()``, and the tables, columns and indexes the SQL in each
-store's source creates. Those are read statically from the string literals
-of the source files, docstrings left out, so a schema change made without a
-version bump is caught too. A support line never takes a store migration,
-so a user can move along the line without migrating their store.
+``schema_version()``, and the schema objects the SQL in each store's source
+creates, drops or changes: tables and their columns, indexes, triggers,
+views, types, sequences, functions and procedures with their parameters and
+result, and a drop or rename of any of them or of a column. Those are read
+statically from the string literals of the source files, docstrings left
+out, so adding, dropping or renaming one of them without a version bump is
+caught too. The reading goes by name: a definition changed under the same
+name, such as a column's type, a constraint, an index's columns, a view's
+query or a function's body, is not compared, and where the source fills a
+name in when it runs, the placeholder is compared. A support line never
+takes a store migration, so a user can move along the line without
+migrating their store.
 
 With ``--check-stored-formats``, a patch release, any tag above ``vX.Y.0``
 on its line (``v0.17.1``, ``v0.8.4.1``, ``v0.17.1rc1``, and ``v0.17.0.1``
@@ -93,8 +100,8 @@ STORED_FORMATS: tuple[tuple[str, str, str], ...] = (
     ("Postgres schema_version()", "src/ccs/coordinator/postgres/_vocab.py", "SCHEMA_VERSION"),
 )
 
-#: Every store's schema: (label, source files). The tables, columns and
-#: indexes the SQL in those files creates are read from their string
+#: Every store's schema: (label, source files). The schema objects the SQL
+#: in those files creates, drops or changes are read from their string
 #: literals, at the base tag and in the tree. A ``*`` matches within one
 #: directory: the Postgres statements are spread over its modules.
 STORE_SCHEMAS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -226,7 +233,7 @@ def read_stored_format_versions(read_file: Callable[[str], str | None]) -> dict[
 
 
 # ---------------------------------------------------------------------------
-# The schema a store's source creates: its tables, their columns, its indexes
+# The schema objects a store's source creates, drops or changes
 # ---------------------------------------------------------------------------
 
 _SQL_IDENT = r"[A-Za-z_{][\w{}$]*"
@@ -246,6 +253,17 @@ _SQL_NOT_A_NAME = frozenset({"IF", "NOT", "EXISTS", "ON", "ONLY", "ADD", "COLUMN
 #: An element of a table's column list that starts with one of these is a
 #: table constraint, not a column.
 _SQL_CONSTRAINT = frozenset({"CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "EXCLUDE", "LIKE"})
+#: Words that may come between ``CREATE`` and the kind of object, in order.
+_SQL_CREATE_MODIFIERS = ("TEMP", "TEMPORARY", "UNLOGGED", "MATERIALIZED", "RECURSIVE", "CONSTRAINT")
+#: Objects read by name alone, and routines, read with their signature.
+_SQL_NAMED_KINDS = ("TRIGGER", "VIEW", "TYPE", "SEQUENCE")
+_SQL_ROUTINE_KINDS = ("FUNCTION", "PROCEDURE")
+_SQL_DROP_KINDS = ("TABLE", "INDEX", *_SQL_ROUTINE_KINDS, *_SQL_NAMED_KINDS)
+#: Words that end a routine's ``RETURNS`` clause.
+_SQL_ROUTINE_OPTIONS = frozenset(
+    "LANGUAGE AS BEGIN RETURN RETURNS IMMUTABLE STABLE VOLATILE STRICT CALLED SECURITY EXTERNAL SET PARALLEL "
+    "COST ROWS WINDOW LEAKPROOF NOT SUPPORT TRANSFORM".split()
+)
 
 _SqlToken = tuple[str, str]
 
@@ -313,6 +331,21 @@ class _SqlCursor:
                 elements[-1].append(token)
         return elements
 
+    def comma(self) -> bool:
+        """Step over a comma when one comes next."""
+        if self.peek() == ("punct", ","):
+            self.advance()
+            return True
+        return False
+
+    def until(self, words: Iterable[str]) -> list[_SqlToken]:
+        """Step over the tokens before the next of ``words``, or a statement's end."""
+        taken: list[_SqlToken] = []
+        while (token := self.peek()) is not None and token != ("punct", ";") and not _is_word(token, words):
+            taken.append(token)
+            self.advance()
+        return taken
+
     def next_action(self) -> bool:
         """Step to the action after the next top-level comma; False at a
         statement's end."""
@@ -348,34 +381,125 @@ def _create_index(cursor: _SqlCursor, objects: set[str]) -> None:
         objects.add(f"index {index}")
 
 
+def _take_kind(cursor: _SqlCursor, kinds: Iterable[str]) -> str | None:
+    """Step over the first of ``kinds`` that comes next; it, lower case."""
+    return next((kind.lower() for kind in kinds if cursor.take(kind)), None)
+
+
+def _sql_text(tokens: Iterable[_SqlToken]) -> str:
+    return " ".join(token.lower() for _, token in tokens)
+
+
+def _parameters(cursor: _SqlCursor) -> str:
+    """The ``( ... )`` that comes next, as written; empty when none does."""
+    elements = cursor.parenthesized()
+    return "(" + ", ".join(map(_sql_text, elements)) + ")" if elements else ""
+
+
+def _routine_signature(cursor: _SqlCursor) -> str:
+    """A routine's parameters and what it returns, as written. Postgres
+    knows a function by its parameter types; a binding also depends on the
+    parameter names and the result. The body is not read."""
+    parameters = _parameters(cursor)
+    if not cursor.take("RETURNS"):
+        return parameters
+    returned = "table " + _parameters(cursor) if cursor.take("TABLE") else _sql_text(cursor.until(_SQL_ROUTINE_OPTIONS))
+    return f"{parameters} returns {returned}"
+
+
+def _create(cursor: _SqlCursor, objects: set[str]) -> None:
+    cursor.take("OR", "REPLACE")
+    for word in _SQL_CREATE_MODIFIERS:
+        cursor.take(word)
+    if cursor.take("TABLE"):
+        _create_table(cursor, objects)
+    elif cursor.take("UNIQUE", "INDEX") or cursor.take("INDEX"):
+        _create_index(cursor, objects)
+    elif kind := _take_kind(cursor, _SQL_ROUTINE_KINDS):
+        name = cursor.name()
+        if name is not None:
+            objects.add(f"{kind} {name}{_routine_signature(cursor)}")
+    elif kind := _take_kind(cursor, _SQL_NAMED_KINDS):
+        cursor.take("IF", "NOT", "EXISTS")
+        name = cursor.name()
+        if name is not None:
+            objects.add(f"{kind} {name}")
+
+
+def _drop(cursor: _SqlCursor, objects: set[str]) -> None:
+    cursor.take("MATERIALIZED")
+    kind = _take_kind(cursor, _SQL_DROP_KINDS)
+    cursor.take("CONCURRENTLY")
+    cursor.take("IF", "EXISTS")
+    while kind is not None and (name := cursor.name()) is not None:
+        objects.add(f"drop {kind} {name}{_parameters(cursor) if kind in ('function', 'procedure') else ''}")
+        if not cursor.comma():
+            return
+
+
+def _column_after(cursor: _SqlCursor, *optional: str) -> str | None:
+    """The column an ``ALTER TABLE`` action names next, past ``COLUMN`` and
+    ``optional`` words; None when the action is on a constraint."""
+    cursor.take("COLUMN")
+    cursor.take(*optional)
+    return None if _is_word(cursor.peek(), _SQL_CONSTRAINT) else cursor.name()
+
+
+def _renamed(cursor: _SqlCursor, table: str) -> str | None:
+    if cursor.take("TO"):
+        return f"rename table {table} to {cursor.name()}"
+    column = _column_after(cursor)
+    if column is None:
+        return None
+    cursor.take("TO")
+    return f"rename column {table}.{column} to {cursor.name()}"
+
+
+def _alter_table_action(cursor: _SqlCursor, table: str) -> str | None:
+    """The object one ``ALTER TABLE`` action adds, drops, renames or alters."""
+    if cursor.take("ADD"):
+        column = _column_after(cursor, "IF", "NOT", "EXISTS")
+        return None if column is None else f"column {table}.{column}"
+    if cursor.take("DROP"):
+        column = _column_after(cursor, "IF", "EXISTS")
+        return None if column is None else f"drop column {table}.{column}"
+    if cursor.take("ALTER"):
+        column = _column_after(cursor)
+        return None if column is None else f"alter column {table}.{column}"
+    return _renamed(cursor, table) if cursor.take("RENAME") else None
+
+
 def _alter_table(cursor: _SqlCursor, objects: set[str]) -> None:
     cursor.take("IF", "EXISTS")
     cursor.take("ONLY")
     table = cursor.name()
-    while table is not None and cursor.take("ADD"):
-        cursor.take("COLUMN")
-        cursor.take("IF", "NOT", "EXISTS")
-        column = None if _is_word(cursor.peek(), _SQL_CONSTRAINT) else cursor.name()
-        if column is not None:
-            objects.add(f"column {table}.{column}")
+    while table is not None:
+        found = _alter_table_action(cursor, table)
+        if found is not None:
+            objects.add(found)
         if not cursor.next_action():
             return
 
 
 def schema_objects_in_sql(sql: str) -> set[str]:
-    """The tables (``table t``), columns (``column t.c``) and named indexes
-    (``index i``) that ``CREATE TABLE``, ``CREATE [UNIQUE] INDEX`` and
-    ``ALTER TABLE ... ADD [COLUMN]`` statements in ``sql`` create."""
+    """The schema objects the statements in ``sql`` create, drop or change:
+    tables (``table t``) with their columns (``column t.c``); named indexes
+    (``index i``), triggers, views, types and sequences; functions and
+    procedures with their parameters and result (``function f(p text)
+    returns bigint``); ``DROP`` of any of these (``drop table t``); and an
+    ``ALTER TABLE`` that adds, drops, renames or alters a column or renames
+    the table (``column t.c``, ``drop column t.c``, ``rename column t.a to
+    b``, ``alter column t.c``, ``rename table t to u``). Names only: a
+    definition that changes under the same name, such as a column's type, a
+    constraint, an index's columns, a view's query or a function's body, is
+    not read."""
     objects: set[str] = set()
     cursor = _SqlCursor(sql)
     while cursor.peek() is not None:
         if cursor.take("CREATE"):
-            for word in ("TEMP", "TEMPORARY", "UNLOGGED"):
-                cursor.take(word)
-            if cursor.take("TABLE"):
-                _create_table(cursor, objects)
-            elif cursor.take("UNIQUE", "INDEX") or cursor.take("INDEX"):
-                _create_index(cursor, objects)
+            _create(cursor, objects)
+        elif cursor.take("DROP"):
+            _drop(cursor, objects)
         elif cursor.take("ALTER", "TABLE"):
             _alter_table(cursor, objects)
         else:
@@ -546,7 +670,7 @@ _Move = tuple[str, str, str]
 
 
 def _count(objects: frozenset[str] | None) -> str:
-    return "absent" if objects is None else f"{len(objects)} tables, columns and indexes"
+    return "absent" if objects is None else f"{len(objects)} schema objects"
 
 
 def _schema_moves(label: str, at_base: frozenset[str] | None, in_tree: frozenset[str] | None) -> list[_Move]:

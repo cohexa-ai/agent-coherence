@@ -69,12 +69,13 @@ jobs:
       # Fails unless the tag is v{__version__}, and refuses a .devN version
       # outright, before anything is built. A patch release (any tag above
       # vX.Y.0, v0.17.0.1 and v0.17.0.post1 included) must keep the stored
-      # formats of vX.Y.0: the store versions and the
-      # tables, columns and indexes the store sources create. The check
-      # fetches vX.Y.0 itself, since this checkout holds only the tag that
-      # runs. The tagged commit must be on main or on the tag's own
-      # release/X.Y.x line, read through gh's compare API; when GitHub does
-      # not answer, the release stops. The pre-release and Latest marks are
+      # formats of vX.Y.0: the store versions and the schema objects
+      # (tables, columns, indexes, functions and more) the store sources
+      # create, drop or change. The check fetches vX.Y.0 itself, since this
+      # checkout holds only the tag that runs. The tagged commit must be on
+      # main or on the tag's own release/X.Y.x line, read through gh's
+      # compare API; when GitHub does not answer, the release stops. The
+      # pre-release and Latest marks are
       # decided again in the github-release job, just before the release is
       # created (--no-latest skips the tag lookup here).
       - name: Verify tag matches package version
