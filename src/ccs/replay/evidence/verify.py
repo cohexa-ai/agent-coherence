@@ -227,13 +227,15 @@ def _check_records(context: _Context) -> CheckResult:
     ]
     if not findings:
         withheld = [entry.seq for entry in export.entries if entry.leaf is None]
-        findings.append(Finding(PASS, f"{len(export.entries)} leaves are well formed and every payload matches its "
-                                      f"digest; leaves withheld under a signed tombstone: {len(withheld)}"))
+        count = len(export.entries)
+        findings.append(Finding(PASS, f"{count} {_number(count, 'leaf is', 'leaves are')} well formed and every "
+                                      f"payload matches its digest; leaves withheld under a signed tombstone: "
+                                      f"{len(withheld)}"))
         if export.kind == "subset":
             # Leaving a tombstone out of a subset hides who else ordered a redaction.
             findings.extend(
-                Finding(CANNOT_TELL, f"leaf {seq} is withheld, and a tombstone this subset leaves out may also "
-                                     f"name it: only a full export shows every party that ordered its redaction",
+                Finding(CANNOT_TELL, f"leaf {seq} is withheld, and a subset need not carry every tombstone that "
+                                     f"names it: only a full export shows every party that ordered its redaction",
                         seq, seq + 1)
                 for seq in withheld
             )
@@ -544,12 +546,14 @@ def _check_anchors(context: _Context) -> CheckResult:
     covered = max((anchor.checkpoint.tree_size for anchor, finding in zip(context.anchors, findings)
                    if finding.verdict == PASS), default=0)
     if covered:
-        findings.append(Finding(PASS, f"{_span(0, covered)} are covered by anchored checkpoints", 0, covered))
+        findings.append(Finding(PASS, f"{_span(0, covered)} {_number(covered, 'is', 'are')} covered by anchored "
+                                      f"checkpoints", 0, covered))
     if covered < size:
-        verb = "lies" if size - covered == 1 else "lie"
-        findings.append(Finding(CANNOT_TELL, f"{_span(covered, size)} {verb} after the last anchored checkpoint "
-                                             f"counted: nothing shows they were not rewritten or that the log did "
-                                             f"not hold more", covered, size))
+        unanchored = size - covered
+        findings.append(Finding(CANNOT_TELL, f"{_span(covered, size)} {_number(unanchored, 'lies', 'lie')} after the "
+                                             f"last anchored checkpoint counted: nothing shows "
+                                             f"{_number(unanchored, 'it was', 'they were')} not rewritten or that "
+                                             f"the log did not hold more", covered, size))
     return CheckResult("anchors", tuple(findings))
 
 
@@ -620,6 +624,10 @@ def _check_gaps(context: _Context) -> CheckResult:
 
 def _span(first: int, end: int) -> str:
     return f"leaf {first}" if end - first == 1 else f"leaves {first} to {end - 1}"
+
+
+def _number(count: int, one: str, many: str) -> str:
+    return one if count == 1 else many
 
 
 def _utc(epoch_ms: int) -> str:

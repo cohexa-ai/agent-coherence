@@ -383,6 +383,24 @@ def test_subset_cannot_tell_whether_a_tombstone_it_leaves_out_also_names_a_withh
     assert _verdicts(_verify("valid.export.json"))["records"] == "pass"
 
 
+def test_subset_that_carries_no_withheld_record_keeps_the_records_check_at_pass() -> None:
+    document = _load("subset.export.json")
+    document["entries"] = [entry for entry in document["entries"] if "leaf" in entry]
+    report = _verify(document)
+    _all_pass_except(report, gaps="cannot_tell")
+    assert not _findings(report, "records", "cannot_tell")
+
+
+def test_messages_about_a_single_leaf_use_the_singular() -> None:
+    document = _load("subset.export.json")
+    document["entries"] = [entry for entry in document["entries"] if entry["seq"] == 5]
+    [passed] = _findings(_verify(document), "records", "pass")
+    assert passed.message.startswith("1 leaf is well formed")
+    report = _verify("truncated.export.json", anchors="anchors_through_10.json")
+    [unanchored] = _findings(report, "anchors", "cannot_tell")
+    assert "nothing shows it was not rewritten" in unanchored.message
+
+
 def test_subset_export_with_an_altered_inclusion_proof_fails() -> None:
     document = _load("subset.export.json")
     proof = document["entries"][1]["inclusion_proof"]
