@@ -13,10 +13,11 @@ Automated checks (each calls ``gh api`` and exits non-zero on failure):
    configured against the ``release.yml`` + ``pypi`` environment pair).
 2. ``main`` branch protection requires PR review.
 3. Tag protection on ``v*`` covers the release tag pattern.
-4. Once a support-line branch (``release/**``) exists on the remote, an
-   active branch ruleset covers those branches and requires a pull
-   request, so a change reaches a support line only through a PR, where
-   CI runs. While no such branch exists the check passes and says so.
+4. Every support-line branch (``release/X.Y.x``) on the remote has
+   GitHub rules that require a pull request and the CI check that runs the
+   stored-format check on it, so a change reaches a support line only
+   through a PR that passed that check. While no such branch exists the
+   check passes and says so.
 
 Manual items the script cannot verify (2FA, typosquat reservations,
 audit-log review) are listed in the final report so the maintainer
@@ -29,19 +30,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
+from urllib.parse import quote
 
 DEFAULT_OWNER = "Cohexa-ai"
 DEFAULT_REPO = "agent-coherence"
 DEFAULT_ENVIRONMENT = "pypi"
 DEFAULT_BRANCH = "main"
 DEFAULT_TAG_PATTERN = "v*"
-DEFAULT_RELEASE_BRANCH_PATTERN = "release/**"
-_BRANCH_PAGE_SIZE = 100  # the most branches GitHub returns in one page
-_WILDCARDS = "*?["
+# The ``name:`` of the ci.yml job that runs ``tools/check_release_tag.py
+# --support-line`` on pull requests into a support line; GitHub reports the job
+# under this check name, so a line's rules must require it.
+SUPPORT_LINE_STATUS_CHECK = "Architecture Checks"
+# Only these are support lines: the release/vX.Y.Z branches past releases were
+# prepared on are pull-request branches, not lines.
+_SUPPORT_LINE = re.compile(r"release/\d+\.\d+\.x")
+_PAGE_SIZE = 100  # the most entries GitHub returns in one page
+_RULESET_HINT = (
+    "classic branch protection is not visible to this check, so protect each "
+    "support line with an active branch ruleset"
+)
 
 __all__ = [
     "CheckResult",
@@ -233,94 +245,124 @@ def check_tag_protection(owner: str, repo: str, pattern: str) -> CheckResult:
     )
 
 
-def _literal_prefix(pattern: str) -> str:
-    cuts = [pattern.index(char) for char in _WILDCARDS if char in pattern]
-    return pattern[: min(cuts, default=len(pattern))]
-
-
-def _read_branch_page(owner: str, repo: str, page: int) -> tuple[list[object], str | None]:
-    """One page of the remote's branch list, or a failure detail."""
-    rc, out, err = _gh_api(f"repos/{owner}/{repo}/branches?per_page={_BRANCH_PAGE_SIZE}&page={page}")
+def _read_page(path: str, page: int) -> tuple[list[object], str | None]:
+    """One page of a GitHub list answer, or a failure detail."""
+    rc, out, err = _gh_api(f"{path}?per_page={_PAGE_SIZE}&page={page}")
     if rc != 0:
         return [], err.strip() or f"gh api returned {rc}"
     try:
-        branches = json.loads(out)
+        entries = json.loads(out)
     except json.JSONDecodeError:
         return [], "response was not valid JSON"
-    if not isinstance(branches, list):
-        return [], f"unexpected response shape: {type(branches).__name__}"
-    return branches, None
+    if not isinstance(entries, list):
+        return [], f"unexpected response shape: {type(entries).__name__}"
+    return entries, None
 
 
-def _branches_matching(owner: str, repo: str, pattern: str) -> tuple[list[str], str | None]:
-    """Names of the remote's branches that ``pattern`` covers, every page read.
-
-    The second value is a failure detail when a page could not be read; the
-    names are then incomplete and unused.
-    """
-    prefix = _literal_prefix(pattern)
-    is_exact = prefix == pattern
-    found: list[str] = []
+def _read_all_pages(path: str) -> tuple[list[object], str | None]:
+    """Every entry of a paginated GitHub list, or a failure detail."""
+    found: list[object] = []
     page = 1
     while True:
-        branches, failure = _read_branch_page(owner, repo, page)
+        entries, failure = _read_page(path, page)
         if failure is not None:
             return [], failure
-        names = [branch.get("name") for branch in branches if isinstance(branch, dict)]
-        found += [
-            name
-            for name in names
-            if isinstance(name, str) and (name == pattern if is_exact else name.startswith(prefix))
-        ]
-        if len(branches) < _BRANCH_PAGE_SIZE:
+        found += entries
+        if len(entries) < _PAGE_SIZE:
             return found, None
         page += 1
 
 
-def _requires_pull_request(ruleset: dict) -> bool:
-    rules = ruleset.get("rules") or []
-    return isinstance(rules, list) and any(
-        isinstance(rule, dict) and rule.get("type") == "pull_request" for rule in rules
-    )
+def _support_lines(owner: str, repo: str) -> tuple[list[str], str | None]:
+    """The remote's ``release/X.Y.x`` branches, every page read, or a failure detail."""
+    entries, failure = _read_all_pages(f"repos/{owner}/{repo}/branches")
+    if failure is not None:
+        return [], failure
+    names = [entry.get("name") if isinstance(entry, dict) else None for entry in entries]
+    if not all(isinstance(name, str) for name in names):
+        return [], "unexpected response shape: a branch without a name"
+    return [name for name in names if _SUPPORT_LINE.fullmatch(name)], None
 
 
-def check_release_branch_protection(owner: str, repo: str, pattern: str) -> CheckResult:
-    """Verify an active branch ruleset covers ``refs/heads/<pattern>`` and
-    requires a pull request, once a branch the pattern covers exists.
+def _required_contexts(rules: list[dict]) -> tuple[set[str], str | None]:
+    """The status-check names the ``required_status_checks`` rules require."""
+    contexts: set[str] = set()
+    for rule in rules:
+        if rule["type"] != "required_status_checks":
+            continue
+        parameters = rule.get("parameters")
+        checks = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+        if not isinstance(checks, list) or not all(
+            isinstance(check, dict) and isinstance(check.get("context"), str) for check in checks
+        ):
+            return set(), "unexpected response shape: a required_status_checks rule without its checks"
+        contexts |= {check["context"] for check in checks}
+    return contexts, None
 
-    Support-line branches (``release/X.Y.x``) take fixes only through a pull
-    request, where CI runs; a ruleset that only stops deletion or force
-    pushes still lets a change land on the line unchecked. Before the first
-    line is cut there is nothing to protect, so the check passes and says the
-    ruleset becomes required once a line exists. When the branch list cannot
-    be read the check fails: it cannot tell whether a line needs protecting.
-    Branches and rulesets are both read through APIs the release workflow's
-    token can reach, so the check runs in the preflight job as well as locally.
+
+def _line_rules(owner: str, repo: str, branch: str) -> tuple[list[dict], str | None]:
+    """GitHub's active rules for ``branch``, every page read, or a failure detail.
+
+    GitHub evaluates every ruleset for the branch, excludes, ``~ALL``,
+    ``~DEFAULT_BRANCH`` and organisation rulesets included, and leaves out
+    rulesets that are disabled or only evaluate. Classic branch protection is
+    not in the answer.
     """
-    expected_ref = f"refs/heads/{pattern}"
-    name = f"Branch protection covers '{pattern}'"
-    branches, lookup_failure = _branches_matching(owner, repo, pattern)
-    if lookup_failure is not None:
-        detail = f"could not list branches to find any matching '{pattern}': {lookup_failure}"
+    entries, failure = _read_all_pages(f"repos/{owner}/{repo}/rules/branches/{quote(branch, safe='/')}")
+    if failure is not None:
+        return [], failure
+    rules = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("type"), str)]
+    if len(rules) != len(entries):
+        return [], "unexpected response shape: a rule without a type"
+    return rules, None
+
+
+def _line_problem(owner: str, repo: str, branch: str) -> str | None:
+    """Why ``branch`` is not protected, or ``None`` when it is."""
+    rules, failure = _line_rules(owner, repo, branch)
+    contexts, shape_failure = _required_contexts(rules)
+    failure = failure or shape_failure
+    if failure is not None:
+        return f"{branch}: could not tell what GitHub's rules require: {failure}"
+    missing = [] if any(rule["type"] == "pull_request" for rule in rules) else ["a pull request"]
+    if SUPPORT_LINE_STATUS_CHECK not in contexts:
+        missing.append(f"the '{SUPPORT_LINE_STATUS_CHECK}' status check")
+    if not missing:
+        return None
+    return f"{branch}: GitHub's rules do not require {' or '.join(missing)}; {_RULESET_HINT}"
+
+
+def check_release_branch_protection(owner: str, repo: str) -> CheckResult:
+    """Verify every support-line branch (``release/X.Y.x``) requires a pull
+    request and the CI check that runs the stored-format check on it.
+
+    A fix reaches a line only through a pull request, where CI checks that
+    the line keeps its stored formats; rules that only stop deletion or force
+    pushes still let a change land unchecked. The check reads GitHub's own
+    evaluation of each line's rules, which the release workflow's token can
+    reach, so it runs in the preflight job as well as locally. Before the
+    first line is cut there is nothing to protect, so the check passes and
+    says so. An answer it cannot read fails it: it cannot tell.
+    """
+    name = "Support lines require a PR and CI"
+    lines, failure = _support_lines(owner, repo)
+    if failure is not None:
+        detail = f"could not tell whether a support line exists: listing branches failed: {failure}"
         return CheckResult(name=name, ok=False, detail=detail)
-    if not branches:
+    if not lines:
         detail = (
-            f"no release branch exists yet (none matches '{pattern}'); an active ruleset "
-            f"requiring a pull request on {expected_ref} is required once one does"
+            "no release branch exists yet (none is named release/X.Y.x); a branch ruleset requiring "
+            f"a pull request and the '{SUPPORT_LINE_STATUS_CHECK}' status check is required once one does"
         )
         return CheckResult(name=name, ok=True, detail=detail)
-    existing = f"{', '.join(branches)} {'exists' if len(branches) == 1 else 'exist'}"
-    covering, failure = _active_rulesets_covering(owner, repo, target="branch", expected_ref=expected_ref)
-    if failure is not None:
-        return CheckResult(name=name, ok=False, detail=f"{existing}; {failure}, so nothing covers {expected_ref}")
-    if not covering:
-        return CheckResult(name=name, ok=False, detail=f"{existing}; no active branch ruleset covers {expected_ref}")
-    protecting = next((ruleset for ruleset in covering if _requires_pull_request(ruleset)), None)
-    if protecting is None:
-        detail = f"{existing}; no active branch ruleset covering {expected_ref} requires a pull request"
-        return CheckResult(name=name, ok=False, detail=detail)
-    ruleset = f"ruleset '{protecting.get('name', protecting['id'])}' (id={protecting['id']})"
-    return CheckResult(name=name, ok=True, detail=f"{existing}; {ruleset} requires a pull request on {expected_ref}")
+    problems = [problem for problem in (_line_problem(owner, repo, line) for line in lines) if problem]
+    if problems:
+        return CheckResult(name=name, ok=False, detail="; ".join(problems))
+    detail = (
+        f"{', '.join(lines)}: GitHub's rules require a pull request and "
+        f"the '{SUPPORT_LINE_STATUS_CHECK}' status check"
+    )
+    return CheckResult(name=name, ok=True, detail=detail)
 
 
 def run_automated_checks(
@@ -330,14 +372,13 @@ def run_automated_checks(
     environment: str,
     branch: str,
     tag_pattern: str,
-    release_branch_pattern: str = DEFAULT_RELEASE_BRANCH_PATTERN,
 ) -> tuple[CheckResult, ...]:
     """Run all automated checks; return them as a tuple in stable order."""
     return (
         check_pypi_environment(owner=owner, repo=repo, env=environment),
         check_branch_protection(owner=owner, repo=repo, branch=branch),
         check_tag_protection(owner=owner, repo=repo, pattern=tag_pattern),
-        check_release_branch_protection(owner=owner, repo=repo, pattern=release_branch_pattern),
+        check_release_branch_protection(owner=owner, repo=repo),
     )
 
 
@@ -375,7 +416,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--environment", default=DEFAULT_ENVIRONMENT)
     parser.add_argument("--branch", default=DEFAULT_BRANCH)
     parser.add_argument("--tag-pattern", default=DEFAULT_TAG_PATTERN)
-    parser.add_argument("--release-branch-pattern", default=DEFAULT_RELEASE_BRANCH_PATTERN)
     return parser
 
 
@@ -388,7 +428,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         environment=args.environment,
         branch=args.branch,
         tag_pattern=args.tag_pattern,
-        release_branch_pattern=args.release_branch_pattern,
     )
     print(format_report(results))
     return 0 if all(r.ok for r in results) else 1

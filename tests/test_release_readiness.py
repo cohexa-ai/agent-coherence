@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from ccs.hardening import release_readiness
 
@@ -277,15 +279,21 @@ def test_tag_protection_check_fails_when_list_call_404s(
 
 
 # -------------------------------------------------------------------- #
-# Support-line branches (release/**) are protected
+# Support-line branches (release/X.Y.x) are protected
 # -------------------------------------------------------------------- #
 
-_RELEASE_REF = "refs/heads/release/**"
 _RELEASE_BRANCH = "release/0.17.x"
+_CI_CHECK = release_readiness.SUPPORT_LINE_STATUS_CHECK
+_SUPPORT_LINE_COMMAND = "python tools/check_release_tag.py --support-line"
+_CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
 
 
 def _branches_path(owner: str, repo: str, page: int) -> str:
     return f"repos/{owner}/{repo}/branches?per_page=100&page={page}"
+
+
+def _rules_path(branch: str, page: int) -> str:
+    return f"repos/o/r/rules/branches/{branch}?per_page=100&page={page}"
 
 
 def _branch_list_routes(
@@ -298,43 +306,44 @@ def _branch_list_routes(
     }
 
 
-def _branch_ruleset(
-    rs_id: int,
-    *,
-    include: list[str],
-    rules: list[dict[str, Any]],
-    enforcement: str = "active",
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    summary = {"id": rs_id, "target": "branch", "enforcement": enforcement, "name": f"rs-{rs_id}"}
-    detail = {
-        "id": rs_id,
-        "name": f"rs-{rs_id}",
-        "target": "branch",
-        "enforcement": enforcement,
-        "conditions": {"ref_name": {"include": include, "exclude": []}},
-        "rules": rules,
+def _rule(rule_type: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+    """One entry of GitHub's ``rules/branches/{branch}`` answer, as measured."""
+    entry: dict[str, Any] = {
+        "type": rule_type,
+        "ruleset_source_type": "Repository",
+        "ruleset_source": "o/r",
+        "ruleset_id": 31,
     }
-    return summary, detail
+    return entry if parameters is None else {**entry, "parameters": parameters}
+
+
+def _status_checks(*contexts: str) -> dict[str, Any]:
+    checks = [{"context": context, "integration_id": 15368} for context in contexts]
+    return _rule(
+        "required_status_checks",
+        {"strict_required_status_checks_policy": False, "required_status_checks": checks},
+    )
+
+
+_PULL_REQUEST = _rule("pull_request", {"required_approving_review_count": 0})
+_PROTECTED = [_rule("deletion"), _PULL_REQUEST, _status_checks("Lint", _CI_CHECK)]
 
 
 def _check_release_branches(
     monkeypatch: pytest.MonkeyPatch,
-    *rulesets: tuple[dict[str, Any], dict[str, Any]],
+    rules: dict[str, list[dict[str, Any]]] | None = None,
+    *,
     branch_pages: Sequence[Sequence[str]] = (("main", "dev", _RELEASE_BRANCH),),
 ) -> release_readiness.CheckResult:
-    """Run the check against ``rulesets`` on a repository whose branches are
-    ``branch_pages``; by default a release branch exists, so a ruleset is due."""
+    """Run the check on a repository whose branches are ``branch_pages`` and
+    whose effective rules, per branch, are ``rules`` (one page each). Any other
+    call, a rulesets read included, fails the test."""
     routes = {
-        **_ruleset_routes(
-            "o",
-            "r",
-            list_payload=[summary for summary, _ in rulesets],
-            detail_payloads={summary["id"]: detail for summary, detail in rulesets},
-        ),
         **_branch_list_routes("o", "r", branch_pages),
+        **{_rules_path(branch, 1): (0, json.dumps(entries), "") for branch, entries in (rules or {}).items()},
     }
     monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
-    return release_readiness.check_release_branch_protection("o", "r", "release/**")
+    return release_readiness.check_release_branch_protection("o", "r")
 
 
 def test_release_branch_check_passes_while_no_release_branch_exists(
@@ -351,29 +360,96 @@ def test_release_branch_check_passes_while_no_release_branch_exists(
     assert "required once one does" in result.detail
 
 
-def test_release_branch_check_fails_when_a_release_branch_exists_without_a_ruleset(
+@pytest.mark.parametrize(
+    "branch",
+    ["release/v0.16.1", "release/0.17", "release/0.17.1", "release/v0.17.x", "release/0.17.x-fix", "x/release/0.17.x"],
+)
+def test_release_branch_check_counts_only_support_line_names(
+    monkeypatch: pytest.MonkeyPatch, branch: str
+) -> None:
+    """Past releases went through ``release/vX.Y.Z`` pull-request branches;
+    those, and any name that is not exactly ``release/X.Y.x``, are no line, so
+    their rules are not read."""
+    result = _check_release_branches(monkeypatch, branch_pages=(("main", branch),))
+    assert result.ok is True
+    assert "no release branch exists yet" in result.detail
+
+
+def test_release_branch_check_passes_when_github_requires_a_pull_request_and_the_ci_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    result = _check_release_branches(monkeypatch)
+    result = _check_release_branches(monkeypatch, {_RELEASE_BRANCH: _PROTECTED})
+    assert result.ok is True
+    assert result.skipped is False
+    assert _RELEASE_BRANCH in result.detail
+    assert _CI_CHECK in result.detail
+
+
+def test_release_branch_check_fails_when_no_rule_requires_a_pull_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line whose rules stop deletion and require the check, but not a pull
+    request, still takes a direct push that no CI run checked."""
+    result = _check_release_branches(
+        monkeypatch, {_RELEASE_BRANCH: [_rule("deletion"), _status_checks(_CI_CHECK)]}
+    )
+    assert result.ok is False
+    assert result.skipped is False
+    assert _RELEASE_BRANCH in result.detail
+    assert "pull request" in result.detail
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        [_PULL_REQUEST],
+        [_PULL_REQUEST, _status_checks("Lint", "Tests (Python 3.11)")],
+        [_PULL_REQUEST, _status_checks("architecture")],
+        [_PULL_REQUEST, _status_checks(_CI_CHECK.lower())],
+        [_PULL_REQUEST, _status_checks()],
+    ],
+    ids=["no-status-rule", "other-checks", "job-id", "other-case", "empty-checks"],
+)
+def test_release_branch_check_fails_unless_the_ci_check_is_required(
+    monkeypatch: pytest.MonkeyPatch, rules: list[dict[str, Any]]
+) -> None:
+    """A pull request alone does not stop a fix that changes a stored format:
+    the rules must require the CI check that compares them, by its exact name."""
+    result = _check_release_branches(monkeypatch, {_RELEASE_BRANCH: rules})
     assert result.ok is False
     assert _RELEASE_BRANCH in result.detail
-    assert _RELEASE_REF in result.detail
+    assert f"'{_CI_CHECK}' status check" in result.detail
 
 
-def test_release_branch_check_passes_when_a_release_branch_has_a_ruleset_requiring_pull_requests(
+def test_release_branch_check_fails_on_classic_branch_protection_and_names_a_ruleset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub's rule answer leaves classic branch protection out, and the
+    release token cannot read it: a line protected only that way fails, and
+    the maintainer is told to protect it with a ruleset."""
+    routes = {
+        _branches_path("o", "r", 1): (0, json.dumps([{"name": _RELEASE_BRANCH, "protected": True}]), ""),
+        _rules_path(_RELEASE_BRANCH, 1): (0, json.dumps([]), ""),
+    }
+    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
+    result = release_readiness.check_release_branch_protection("o", "r")
+    assert result.ok is False
+    assert result.skipped is False
+    assert "classic branch protection" in result.detail
+    assert "branch ruleset" in result.detail
+
+
+def test_release_branch_check_checks_every_support_line(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = _check_release_branches(
         monkeypatch,
-        _branch_ruleset(5, include=["refs/heads/main"], rules=[{"type": "pull_request"}]),
-        _branch_ruleset(
-            6, include=[_RELEASE_REF], rules=[{"type": "deletion"}, {"type": "pull_request"}]
-        ),
+        {"release/0.16.x": _PROTECTED, _RELEASE_BRANCH: [_PULL_REQUEST]},
+        branch_pages=(("main", "release/0.16.x", _RELEASE_BRANCH),),
     )
-    assert result.ok is True
-    assert result.skipped is False
-    assert _RELEASE_REF in result.detail
+    assert result.ok is False
     assert _RELEASE_BRANCH in result.detail
+    assert "release/0.16.x" not in result.detail
 
 
 def test_release_branch_check_reads_every_page_of_branches(
@@ -381,9 +457,25 @@ def test_release_branch_check_reads_every_page_of_branches(
 ) -> None:
     """A line listed past the first page still needs its ruleset."""
     first_page = [f"feat/topic-{number}" for number in range(100)]
-    result = _check_release_branches(monkeypatch, branch_pages=(first_page, [_RELEASE_BRANCH]))
+    result = _check_release_branches(
+        monkeypatch, {_RELEASE_BRANCH: []}, branch_pages=(first_page, [_RELEASE_BRANCH])
+    )
     assert result.ok is False
     assert _RELEASE_BRANCH in result.detail
+
+
+def test_release_branch_check_reads_every_page_of_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rules that protect the line may come after a full first page."""
+    routes = {
+        **_branch_list_routes("o", "r", [("main", _RELEASE_BRANCH)]),
+        _rules_path(_RELEASE_BRANCH, 1): (0, json.dumps([_rule("deletion")] * 100), ""),
+        _rules_path(_RELEASE_BRANCH, 2): (0, json.dumps([_PULL_REQUEST, _status_checks(_CI_CHECK)]), ""),
+    }
+    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
+    result = release_readiness.check_release_branch_protection("o", "r")
+    assert result.ok is True
 
 
 @pytest.mark.parametrize(
@@ -392,115 +484,97 @@ def test_release_branch_check_reads_every_page_of_branches(
         ((1, "", "HTTP 403: Resource not accessible by integration"), "HTTP 403"),
         ((0, "not-json", ""), "not valid JSON"),
         ((0, json.dumps({"message": "Not Found"}), ""), "unexpected response shape"),
+        ((0, json.dumps([_RELEASE_BRANCH]), ""), "unexpected response shape"),
+        ((0, json.dumps([{"commit": {}}]), ""), "unexpected response shape"),
     ],
+    ids=["gh-fails", "not-json", "not-a-list", "entry-not-an-object", "entry-without-a-name"],
 )
 def test_release_branch_check_fails_when_the_branch_lookup_fails(
     monkeypatch: pytest.MonkeyPatch, response: tuple[int, str, str], expected: str
 ) -> None:
     """Cannot tell whether a line exists is not "no line exists": the check
-    fails and says why, before it reads any ruleset."""
+    fails and says why, before it reads any rules."""
     routes = {_branches_path("o", "r", 1): response}
     monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
-    result = release_readiness.check_release_branch_protection("o", "r", "release/**")
+    result = release_readiness.check_release_branch_protection("o", "r")
     assert result.ok is False
     assert result.skipped is False
+    assert "could not tell" in result.detail
     assert expected in result.detail
 
 
-def test_release_branch_check_fails_when_no_ruleset_covers_release_branches(
+def test_release_branch_check_fails_when_a_later_page_of_branches_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    result = _check_release_branches(
-        monkeypatch,
-        _branch_ruleset(5, include=["refs/heads/main"], rules=[{"type": "pull_request"}]),
-    )
+    routes = {
+        **_branch_list_routes("o", "r", [[f"feat/topic-{number}" for number in range(100)]]),
+        _branches_path("o", "r", 2): (1, "", "HTTP 502: Bad Gateway"),
+    }
+    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
+    result = release_readiness.check_release_branch_protection("o", "r")
     assert result.ok is False
-    assert _RELEASE_REF in result.detail
+    assert "could not tell" in result.detail
+    assert "HTTP 502" in result.detail
 
 
-def test_release_branch_check_fails_when_the_covering_ruleset_allows_direct_pushes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A ruleset that only stops deletion still lets a change land on the line
-    without a pull request, so without CI."""
-    result = _check_release_branches(
-        monkeypatch,
-        _branch_ruleset(6, include=[_RELEASE_REF], rules=[{"type": "deletion"}]),
-    )
-    assert result.ok is False
-    assert "pull request" in result.detail
+_SATISFIED = [_PULL_REQUEST, _status_checks(_CI_CHECK)]
 
 
 @pytest.mark.parametrize(
-    "detail_answer",
-    [(1, "", "HTTP 500: Server Error"), (0, "not json", ""), (0, json.dumps([]), "")],
-    ids=["gh-fails", "not-json", "not-an-object"],
+    "answer",
+    [
+        (1, "", "HTTP 500: Server Error"),
+        (0, "not json", ""),
+        (0, json.dumps({"message": "Not Found"}), ""),
+        (0, json.dumps([*_SATISFIED, "pull_request"]), ""),
+        (0, json.dumps([*_SATISFIED, {"ruleset_id": 31}]), ""),
+        (0, json.dumps([*_SATISFIED, _rule("required_status_checks")]), ""),
+        (0, json.dumps([*_SATISFIED, _rule("required_status_checks", {"required_status_checks": "x"})]), ""),
+        (0, json.dumps([*_SATISFIED, _rule("required_status_checks", {"required_status_checks": [{}]})]), ""),
+    ],
+    ids=[
+        "gh-fails",
+        "not-json",
+        "not-a-list",
+        "rule-not-an-object",
+        "rule-without-a-type",
+        "status-rule-without-parameters",
+        "status-checks-not-a-list",
+        "status-check-without-a-context",
+    ],
 )
-def test_release_branch_check_does_not_count_a_ruleset_whose_detail_cannot_be_read(
-    monkeypatch: pytest.MonkeyPatch, detail_answer: tuple[int, str, str]
+def test_release_branch_check_fails_when_the_rules_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, answer: tuple[int, str, str]
 ) -> None:
-    """Only a ruleset read in full can cover the line: one whose conditions
-    could not be read may cover nothing, so the check fails rather than pass."""
-    summary, _detail = _branch_ruleset(7, include=[_RELEASE_REF], rules=[{"type": "pull_request"}])
+    """An answer the check cannot read in full may hide a missing rule, so it
+    fails and says it could not tell, even beside rules that would pass."""
     routes = {
-        **_ruleset_routes("o", "r", list_payload=[summary], detail_payloads={}),
-        "repos/o/r/rulesets/7": detail_answer,
         **_branch_list_routes("o", "r", [("main", _RELEASE_BRANCH)]),
+        _rules_path(_RELEASE_BRANCH, 1): answer,
     }
     monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
-    result = release_readiness.check_release_branch_protection("o", "r", "release/**")
+    result = release_readiness.check_release_branch_protection("o", "r")
     assert result.ok is False
+    assert result.skipped is False
     assert _RELEASE_BRANCH in result.detail
+    assert "could not tell" in result.detail
 
 
-def test_release_branch_check_ignores_a_disabled_ruleset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result = _check_release_branches(
-        monkeypatch,
-        _branch_ruleset(
-            6, include=[_RELEASE_REF], rules=[{"type": "pull_request"}], enforcement="evaluate"
-        ),
-    )
-    assert result.ok is False
-
-
-def test_release_branch_check_does_not_take_a_tag_ruleset(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    summary, detail = _branch_ruleset(6, include=[_RELEASE_REF], rules=[{"type": "pull_request"}])
-    summary = {**summary, "target": "tag"}
-    result = _check_release_branches(monkeypatch, (summary, detail))
-    assert result.ok is False
-
-
-def _check_branches_against_pattern(
-    monkeypatch: pytest.MonkeyPatch, pattern: str, branches: Sequence[str]
-) -> release_readiness.CheckResult:
-    routes = {
-        **_ruleset_routes("o", "r", list_payload=[], detail_payloads={}),
-        **_branch_list_routes("o", "r", [branches]),
-    }
-    monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
-    return release_readiness.check_release_branch_protection("o", "r", pattern)
-
-
-def test_release_branch_check_errs_toward_a_ruleset_for_a_mid_pattern_wildcard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only the literal prefix before the first wildcard is matched, so a
-    branch the full pattern may not cover still requires the ruleset."""
-    result = _check_branches_against_pattern(monkeypatch, "release/*/x", ["main", _RELEASE_BRANCH])
-    assert result.ok is False
-    assert _RELEASE_BRANCH in result.detail
-
-
-def test_release_branch_check_matches_a_pattern_without_wildcards_exactly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    result = _check_branches_against_pattern(monkeypatch, "release/0.17", ["main", _RELEASE_BRANCH])
-    assert result.ok is True
-    assert "no release branch exists yet" in result.detail
+def test_the_required_ci_check_is_the_job_that_checks_a_support_line() -> None:
+    """The check requires a line's rules to name one CI check. That name must
+    stay the ``name:`` of the ci.yml job that runs the stored-format check on
+    pull requests into the line, and the job must report the step's failure:
+    GitHub counts a skipped job as passing a required check, and a step that
+    may fail leaves its job green."""
+    jobs = yaml.safe_load(_CI_WORKFLOW.read_text())["jobs"]
+    named = [job for job in jobs.values() if job.get("name") == _CI_CHECK]
+    assert len(named) == 1, f"{len(named)} ci.yml jobs are named {_CI_CHECK!r}"
+    job = named[0]
+    assert "if" not in job
+    assert "continue-on-error" not in job
+    steps = [step for step in job["steps"] if _SUPPORT_LINE_COMMAND in step.get("run", "")]
+    assert len(steps) == 1, f"{_CI_CHECK!r} runs {len(steps)} {_SUPPORT_LINE_COMMAND!r} steps"
+    assert "continue-on-error" not in steps[0]
 
 
 # -------------------------------------------------------------------- #
@@ -522,22 +596,11 @@ def _all_ok_routes(owner: str, repo: str) -> dict[str, tuple[int, str, str]]:
             json.dumps([
                 {"id": 99, "target": "tag", "enforcement": "active",
                  "name": "Protect v* release tags"},
-                {"id": 100, "target": "branch", "enforcement": "active",
-                 "name": "Protect support lines"},
             ]),
             "",
         ),
-        f"repos/{owner}/{repo}/rulesets/100": (
-            0,
-            json.dumps({
-                "id": 100,
-                "name": "Protect support lines",
-                "conditions": {
-                    "ref_name": {"include": ["refs/heads/release/**"], "exclude": []}
-                },
-                "rules": [{"type": "pull_request"}],
-            }),
-            "",
+        f"repos/{owner}/{repo}/rules/branches/{_RELEASE_BRANCH}?per_page=100&page=1": (
+            0, json.dumps(_PROTECTED), ""
         ),
         f"repos/{owner}/{repo}/rulesets/99": (
             0,
@@ -600,16 +663,13 @@ def test_main_exits_nonzero_when_release_branches_are_unprotected(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     routes = _all_ok_routes("o", "r")
-    del routes["repos/o/r/rulesets/100"]
-    routes["repos/o/r/rulesets"] = (
-        0,
-        json.dumps([{"id": 99, "target": "tag", "enforcement": "active", "name": "Protect v* release tags"}]),
-        "",
-    )
+    routes[_rules_path(_RELEASE_BRANCH, 1)] = (0, json.dumps([_rule("deletion")]), "")
     monkeypatch.setattr(release_readiness, "_gh_api", _routed_gh_stub(routes))
     rc = release_readiness.main(["--owner", "o", "--repo", "r"])
     assert rc == 1
-    assert "refs/heads/release/**" in capsys.readouterr().out
+    captured = capsys.readouterr().out
+    assert captured.count("[FAIL]") == 1
+    assert f"{_RELEASE_BRANCH}: " in captured
 
 
 def test_main_handles_missing_gh_binary(
