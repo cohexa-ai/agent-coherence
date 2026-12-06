@@ -762,8 +762,10 @@ def fetch_compare_status(repo: str, base: str, head: str) -> str | None:
     answers 404; None when it cannot tell."""
     if shutil.which("gh") is None:
         return None
-    # A branch name's slash is sent encoded, so it stays one path segment.
-    endpoint = f"repos/{repo}/compare/{quote(base, safe='')}...{head}"
+    # The branch is named by its full ref, because a bare name also matches a
+    # tag of that name; the slashes are sent encoded, so the ref stays one
+    # path segment.
+    endpoint = f"repos/{repo}/compare/{quote(f'refs/heads/{base}', safe='')}...{head}"
     try:
         proc = subprocess.run(  # noqa: S603 - fixed argv, each value is one argument
             ["gh", "api", endpoint, "--jq", ".status"],

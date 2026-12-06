@@ -1220,7 +1220,10 @@ _GH_COMPARE_STUB = textwrap.dedent(
     """
 )
 
-_LINE = "release%2F0.17.x"
+# Each branch is named by its full ref, so a tag of the same name cannot
+# stand in for it.
+_MAIN = "refs%2Fheads%2Fmain"
+_LINE = "refs%2Fheads%2Frelease%2F0.17.x"
 _needs_bash_for_gh = pytest.mark.skipif(shutil.which("bash") is None, reason="the gh stub is a bash script")
 
 
@@ -1258,9 +1261,9 @@ def test_tag_on_main_passes_after_one_lookup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: str
 ) -> None:
     root, sha = _tagged_repo(tmp_path)
-    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {"main": status})
+    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {_MAIN: status})
     assert _ancestry_main(tmp_path, root) == 0
-    assert gh_log.read_text().splitlines() == [_compare_call("main", sha)]
+    assert gh_log.read_text().splitlines() == [_compare_call(_MAIN, sha)]
     assert "is on main" in capsys.readouterr().out
 
 
@@ -1275,9 +1278,9 @@ def test_tag_on_its_own_release_line_passes(
     line_status: str,
 ) -> None:
     root, sha = _tagged_repo(tmp_path)
-    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {"main": main_status, _LINE: line_status})
+    gh_log = _stub_gh_compare(tmp_path, monkeypatch, {_MAIN: main_status, _LINE: line_status})
     assert _ancestry_main(tmp_path, root) == 0
-    assert gh_log.read_text().splitlines() == [_compare_call("main", sha), _compare_call(_LINE, sha)]
+    assert gh_log.read_text().splitlines() == [_compare_call(_MAIN, sha), _compare_call(_LINE, sha)]
     assert "is on release/0.17.x" in capsys.readouterr().out
 
 
@@ -1285,9 +1288,9 @@ def test_tag_on_its_own_release_line_passes(
 @pytest.mark.parametrize(
     "answers",
     [
-        pytest.param({"main": "ahead", _LINE: "404"}, id="no-such-line"),
-        pytest.param({"main": "diverged", _LINE: "ahead"}, id="ahead-of-the-line"),
-        pytest.param({"main": "ahead", _LINE: "diverged"}, id="off-the-line"),
+        pytest.param({_MAIN: "ahead", _LINE: "404"}, id="no-such-line"),
+        pytest.param({_MAIN: "diverged", _LINE: "ahead"}, id="ahead-of-the-line"),
+        pytest.param({_MAIN: "ahead", _LINE: "diverged"}, id="off-the-line"),
     ],
 )
 def test_tag_on_neither_main_nor_its_line_is_refused(
@@ -1312,16 +1315,45 @@ def test_tag_on_neither_main_nor_its_line_is_refused(
 @pytest.mark.parametrize(
     "answers",
     [
-        pytest.param({"main": "fail"}, id="main-lookup-fails"),
-        pytest.param({"main": "404"}, id="main-not-found"),
+        # A tag named like a branch would answer for its bare name; only the
+        # branch's full ref is asked.
+        pytest.param(
+            {"main": "identical", _MAIN: "ahead", _LINE: "404"},
+            id="tag-named-main",
+        ),
+        pytest.param(
+            {_MAIN: "ahead", "release%2F0.17.x": "identical", _LINE: "404"},
+            id="tag-named-like-the-line",
+        ),
+    ],
+)
+def test_a_tag_named_like_a_branch_does_not_stand_in_for_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answers: dict[str, str],
+) -> None:
+    root, sha = _tagged_repo(tmp_path)
+    gh_log = _stub_gh_compare(tmp_path, monkeypatch, answers)
+    assert _ancestry_main(tmp_path, root) == 1
+    assert "on neither main nor release/0.17.x" in capsys.readouterr().err
+    assert gh_log.read_text().splitlines() == [_compare_call(_MAIN, sha), _compare_call(_LINE, sha)]
+
+
+@_needs_bash_for_gh
+@pytest.mark.parametrize(
+    "answers",
+    [
+        pytest.param({_MAIN: "fail"}, id="main-lookup-fails"),
+        pytest.param({_MAIN: "404"}, id="main-not-found"),
         # A 404 for main is GitHub not knowing main or the commit: a line's
         # answer is not trusted after it.
-        pytest.param({"main": "404", _LINE: "behind"}, id="main-not-found-line-behind"),
-        pytest.param({"main": "blank"}, id="main-answers-nothing"),
-        pytest.param({"main": "null"}, id="main-answers-no-status"),
-        pytest.param({"main": "ahead", _LINE: "fail"}, id="line-lookup-fails"),
-        pytest.param({"main": "ahead", _LINE: "blank"}, id="line-answers-nothing"),
-        pytest.param({"main": "ahead", _LINE: "unexpected"}, id="line-answers-unknown-status"),
+        pytest.param({_MAIN: "404", _LINE: "behind"}, id="main-not-found-line-behind"),
+        pytest.param({_MAIN: "blank"}, id="main-answers-nothing"),
+        pytest.param({_MAIN: "null"}, id="main-answers-no-status"),
+        pytest.param({_MAIN: "ahead", _LINE: "fail"}, id="line-lookup-fails"),
+        pytest.param({_MAIN: "ahead", _LINE: "blank"}, id="line-answers-nothing"),
+        pytest.param({_MAIN: "ahead", _LINE: "unexpected"}, id="line-answers-unknown-status"),
     ],
 )
 def test_ancestry_that_cannot_be_read_is_refused_as_could_not_tell(
@@ -1369,7 +1401,7 @@ def test_both_release_checks_pass_together(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work = _tag_checkout(tmp_path, _release_origin(tmp_path), "v0.17.1")
-    _stub_gh_compare(tmp_path, monkeypatch, {"main": "behind"})
+    _stub_gh_compare(tmp_path, monkeypatch, {_MAIN: "behind"})
     assert _ancestry_main(tmp_path, work, "v0.17.1", "--check-stored-formats") == 0
 
 
