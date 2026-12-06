@@ -8717,6 +8717,86 @@ from ccs.coordinator.service import CrashRecoveryConfig
 from ccs.adapters import OpenAIAgentsAdapter, CoherenceSession
 ```
 
+### Public API manifest
+
+The public-API manifest lists the package's public surface, for tools that
+check code built on `agent-coherence`. It is computed from the installed
+package by `ccs.testing.public_api`, a module that ships in the wheel. The
+module reads the source files and imports nothing else from `ccs`, so the
+manifest matches the exact version installed, and none of the optional
+dependencies need be installed. It holds two keys:
+
+- `modules`: every public module (no part of its dotted name starts with `_`)
+  and the names it makes public: its `__all__` when it declares one,
+  otherwise every top-level function, class and assignment whose name does
+  not start with `_`. Imported names count only when `__all__` lists them.
+- `registry_writer_members`: the registry members that can change stored
+  state, such as `commit_cas`, `set_agent_state` and `record_foreign_write`,
+  read from `SqliteArtifactRegistry`. A member counts as a writer when it, or
+  a helper in `sqlite_registry.py` it calls, calls the read-only guard, opens
+  a write transaction or runs a statement that writes, whether the statement
+  is written in place or kept in a constant of that module or class. A member
+  the registry protocols declare but that registry does not define counts as
+  a writer too.
+
+Print it as JSON, or write it to a file, from the environment the package is
+installed in:
+
+```bash
+python -m ccs.testing.public_api                          # JSON on stdout
+python -m ccs.testing.public_api --output public_api.json
+```
+
+The command exits `0` when it printed or wrote the manifest, `1` when the
+installed sources cannot be read as a public surface or the file cannot be
+written (the reason is on stderr), and `2` on an argument it does not
+understand. Or compute it in Python:
+
+```python
+from ccs.testing.public_api import build_manifest
+
+manifest = build_manifest()
+"CoordinatorService" in manifest["modules"]["ccs.coordinator.service"]  # True
+"commit_cas" in manifest["registry_writer_members"]  # True
+```
+
+Its `format` key is `1`.
+
+### Backend conformance kit
+
+The backend conformance kit ships in the package as
+`ccs.testing.backend_conformance.kit`, so a registry backend written outside
+this repository runs the same scenarios against an installed wheel. Each
+scenario is a function that takes a `RegistryFactory`: an object you write
+that opens a fresh registry of your backend when called, closes everything it
+opened in `close_all()`, and reports `db_path` (the shared store a second
+handle opens, or `None` when there is none). The kit imports and runs without
+pytest; `pip install 'agent-coherence[conformance]'` adds it for your own
+test runner.
+
+```python
+from ccs.testing.backend_conformance import kit
+
+def test_one_writer_wins(tmp_path):
+    factory = MyBackendFactory(tmp_path)          # yours
+    try:
+        kit.assert_cas_arbitration_one_winner(factory)
+        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
+    finally:
+        factory.close_all()
+```
+
+- `assert_*` scenarios are MUST-MATCH: every backend must give the same
+  answer. `assert_declared_*` scenarios take your backend's own declaration,
+  such as `RestartDeclaration.SURVIVES` or `LOST`, and check that it behaves
+  as declared.
+- The kit's own `SqliteFactory` and `InMemoryFactory` run the shipped
+  registries. `SqliteFactory` opens its handles on one store without the
+  store's single-writer lock, which would refuse the second handle, so the
+  concurrency scenarios check what the store's own transactions decide.
+- The concurrency scenarios race two handles in one process. They do not
+  race processes.
+
 ### `gate(volume, path, *, decide, effect)`
 
 Order an escaping side effect (a deploy, an opened PR, a notification) against a shared input so it fires only on the input state it was decided from. `gate()` captures the input's `(version, ownership generation)` pair (one atomic coordinator snapshot, via `volume.read_with_version_generation`), runs `decide`, re-reads the pair at the effect boundary, and fires `effect` only if **both** are unchanged and confirmed — otherwise it raises `StaleView` (a HOLD) before the effect runs. The two comparands answer different questions: the version answers "is the value still the one `decide` saw"; the generation answers "is the grant it was read under still standing". A coordinator sweep that reclaims a stalled holder's grant advances the generation **without** a version move, so a version-only check would fire a reclaimed (zombie) holder's effect — the generation leg holds it. One revocation moves **neither** comparand: a peer's pessimistic write-acquire takes the holder's grant with no commit behind it yet (version unmoved) and no epoch bump (that trigger is deliberately outside the bump set). The gate closes that leg too — the re-read at the effect boundary must itself be served under a *standing* grant; a preempted holder's re-read comes back stale, and the effect holds with the typed `grant_preempted` cause. That re-read is a verification read the coordinator does not re-grant, so the hold is level-triggered: a bare re-gate holds again, and only `reacquire()` clears it.
