@@ -213,10 +213,10 @@ the tree and every checkpoint stays checkable.
 records may be missing, and a withheld tombstone would hide who ordered a
 redaction. The leaf hash commits to the kind, so neither can be withheld
 under the label of a record without changing every root that covers it.
-Because tombstones and gap entries stay readable in every export for as long
-as the log is kept, a tombstone's `actor`, `reason` and other header fields,
-and a gap entry's header, must not hold personal data: name the actor by a
-role or a pseudonymous identifier.
+Because tombstones and gap entries can never be withheld and stay readable
+in every full export for as long as the log is kept, a tombstone's `actor`,
+`reason` and other header fields, and a gap entry's header, must not hold
+personal data: name the actor by a role or a pseudonymous identifier.
 
 A tombstone's header holds:
 
@@ -291,6 +291,9 @@ withheld leaf it carries.
 Any leaf a subset leaves out may be a gap entry, so the `gaps` check answers
 "cannot tell" for every subset export, and a subset never verifies with exit
 code 0. Only a full export can show that none of its leaves is a gap entry.
+A left-out leaf may also be an earlier tombstone for a withheld record the
+subset carries, so a subset cannot show every party that ordered a
+redaction; only a full export shows them all.
 
 ## Anchored checkpoints
 
@@ -449,8 +452,9 @@ re-signed with the real keys. Four more pin down the encoding and the
 proofs: a valid export written with its object keys out of canonical order,
 a valid export with non-ASCII text in a header string and another with a
 `/` in one (the canonical form writes both as they are), and a subset whose
-checkpoint at size 10 comes from a fork, which only the consistency proof
-from size 10 to size 12 shows. `generate.py` in that directory writes them;
-it implements this specification without importing the
-verifier, and signs with two test-only keys whose private halves are derived
-from public labels, so they prove nothing outside the tests.
+checkpoint at size 10 comes from a fork, which, without anchored
+checkpoints, only the consistency proof from size 10 to size 12 shows.
+`generate.py` in that directory writes them; it implements this
+specification without importing the verifier, and signs with two test-only
+keys whose private halves are derived from public labels, so they prove
+nothing outside the tests.
