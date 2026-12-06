@@ -285,7 +285,8 @@ Alpha — APIs may change before `v1.0`.
   `SubstrateCoordinatorSession` refuse to join a running coordinator whose
   `/status` does not say it serves from Postgres, or cannot be read
   (`backend_mismatch`); with nothing selected, none of them reads `/status`
-  for this. A Postgres start beside a live Node
+  for this. A `remote_endpoint` volume starts no coordinator and makes no
+  such check. A Postgres start beside a live Node
   coordinator, which serves SQLite only, is refused. `/status` on a
   Postgres-backed coordinator adds `"registry_backend": "postgres"` and
   reports the Postgres store's schema version in `registry_schema_version`;

@@ -3731,7 +3731,9 @@ MCP server and `SubstrateCoordinatorSession` refuse to join a running
 coordinator whose `/status` does not say it serves from Postgres, or cannot be
 read (`backend_mismatch`), rather than use a store their settings did not
 select. With `CCS_REGISTRY_URL` unset or empty, they read no `/status` for this
-and join the running coordinator, whichever store it serves from.
+and join the running coordinator, whichever store it serves from. A
+`CoherentVolume` given a `remote_endpoint` starts no coordinator, so it makes
+no such check.
 
 ### What `/status` shows
 
