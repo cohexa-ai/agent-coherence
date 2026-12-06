@@ -20,9 +20,12 @@
                              member, never only the first.
      NoMovedTargetCasLeg     the target's compare-and-swap leg never runs on a
                              target that moved or vanished since the
-                             classification: a moved target is a basis move,
-                             never a version_mismatch refusal or a missing-row
-                             error.
+                             classification: a move the registry's compare
+                             sees is a basis move, never a version_mismatch
+                             refusal. The compare-and-swap preconditions run
+                             before that compare; a target gone by then fails
+                             them and nothing is written, which
+                             TargetPreconditionAction covers as a refusal.
      HoldMeansNothingWritten no answer that says nothing was written (a basis
                              move, a target refusal, the nothing-ran hold) is
                              ever sent for a commit that wrote its target.

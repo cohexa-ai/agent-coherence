@@ -416,6 +416,7 @@ def test_sqlite_compares_the_basis_and_commits_in_one_transaction(tmp_path: Path
     ]
     assert [word for _, word in control] == ["BEGIN", "COMMIT"], statements
     (begin_at, _), (commit_at, _) = control
+    assert statements[begin_at].upper().split() == ["BEGIN", "IMMEDIATE"], statements
     compare_start, compare_end = compare_span
     assert begin_at < compare_start < compare_end <= commit_at, statements
     assert isinstance(result, tuple) and result[0].version == 2, result
