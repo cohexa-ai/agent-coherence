@@ -387,7 +387,13 @@ def _fingerprint_findings(keys: Sequence[KeyEntry], fingerprints: Mapping[str, s
     if fingerprints is None:
         return [Finding(CANNOT_TELL, "no key fingerprints were supplied: the keys come only from the export, so "
                                      "its signatures do not show who signed")]
-    return [_fingerprint_finding(key, fingerprints.get(key.key_id)) for key in keys]
+    listed = {key.key_id for key in keys}
+    return [
+        *(_fingerprint_finding(key, fingerprints.get(key.key_id)) for key in keys),
+        *(Finding(CANNOT_TELL, f"a fingerprint was supplied for key {key_id}, which the export does not list: the "
+                               f"log may have rotated to that key after the export ends")
+          for key_id in sorted(set(fingerprints) - listed)),
+    ]
 
 
 def _fingerprint_finding(key: KeyEntry, supplied: str | None) -> Finding:

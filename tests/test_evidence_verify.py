@@ -237,6 +237,14 @@ def test_gap_entry_cannot_tell_and_names_the_range() -> None:
     assert report.verdict == "cannot_tell"
 
 
+def test_gap_entry_beyond_the_calendar_names_its_span_in_milliseconds() -> None:
+    document = copy.deepcopy(_load("gap.export.json"))
+    document["entries"][6]["leaf"]["header"]["to_ms"] = 2**53 - 1
+    report = _verify(document, anchors=None)
+    [finding] = _findings(report, "gaps", "cannot_tell")
+    assert f"{2**53 - 1} ms since the Unix epoch" in finding.message
+
+
 def test_key_fingerprint_that_differs_from_the_supplied_value_fails() -> None:
     report = _verify("valid.export.json", keys="keys_wrong_fingerprint.json")
     _all_pass_except(report, keys="fail")
@@ -256,6 +264,16 @@ def test_a_key_with_no_supplied_fingerprint_cannot_tell() -> None:
     report = _verify("valid.export.json", keys=fingerprints)
     _all_pass_except(report, keys="cannot_tell")
     assert [f.message for f in _findings(report, "keys", "cannot_tell")] == ["no fingerprint was supplied for key k2"]
+    assert report.verdict == "cannot_tell"
+
+
+def test_a_supplied_fingerprint_for_a_key_the_export_does_not_list_cannot_tell() -> None:
+    # The auditor knows of a later key, so the log may have rotated past the export's end.
+    fingerprints = copy.deepcopy(_load("keys.json"))
+    fingerprints["fingerprints"]["k3"] = "0" * 64
+    report = _verify("valid.export.json", keys=fingerprints)
+    _all_pass_except(report, keys="cannot_tell")
+    assert ["k3" in f.message for f in _findings(report, "keys", "cannot_tell")] == [True]
     assert report.verdict == "cannot_tell"
 
 
