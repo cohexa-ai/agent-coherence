@@ -25,8 +25,9 @@ principals, heartbeats, reclamation records, forgetting an agent, and the
 reads they depend on. It is every member of the foreign-write detection
 surface and of the SQLite-extended surface too, the preemption notices, the
 extended reads and the status snapshot among them, so the class satisfies
-all three registry protocols. Nothing in the library selects this registry
-yet, and it is not a supported backend.
+all three registry protocols. It also hosts the effect-outcome record, the
+separate ``EffectRecordStore`` capability: see Effect records below. Nothing
+in the library selects this registry yet, and it is not a supported backend.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
@@ -36,9 +37,25 @@ counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), preemption notices (``_notices``), foreign-write detection
-(``_detection``), and the extended reads and the status snapshot
-(``_snapshot``). This module adds the constructor and the transfer
+(``_detection``), effect records (``_effects``), and the extended reads and
+the status snapshot (``_snapshot``). This module adds the constructor and the transfer
 decision, looked up here on every transfer.
+
+Effect records. A record is kept per tenant, and the store keeps only its
+digests, never a payload or evidence body. A begin and a settle each read
+and decide here with the shared rules, then apply in one call that checks
+again what was decided on: a begin under the anchors of the rows its basis
+names, so no commit to an input lands between its compare and its insert,
+and of two racing begins on one key exactly one is admitted; a settle fenced
+on the record still being ``unknown``. Each commits with
+``synchronous_commit`` on, and an admission's ``durable`` reports whether
+its own commit was written durably (the server's ``fsync`` at that commit),
+which covers a crash and restart of that server and nothing beyond it. The
+reconciler is the caller's per call, as on the shipped registries; the store
+keeps none, so on a tenant shared by coordinators each one's reconciler
+decides the settles it takes.
+A lost answer to a begin or a settle raises ``CasIndeterminate``: the record
+may have been written, so the caller reads it.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -300,6 +317,7 @@ from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
+from ccs.coordinator.postgres._effects import _EffectMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
 from ccs.coordinator.postgres._notices import _NoticeMixin
 from ccs.coordinator.postgres._principals import _PrincipalMixin
@@ -337,6 +355,7 @@ class PostgresArtifactRegistry(
     _AgentMixin,
     _NoticeMixin,
     _DetectionMixin,
+    _EffectMixin,
     _SnapshotMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module

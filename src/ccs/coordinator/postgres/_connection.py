@@ -46,7 +46,8 @@ _SQL_BIND_CHECK = (
     "(SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'), "
     "(SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'), "
     "{sch}.schema_version(), "
-    "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s)"
+    "(SELECT commit_token FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s), "
+    "current_setting('fsync'), current_setting('synchronous_commit')"
 )
 _SQL_ARTIFACT = (
     "SELECT name, version, content_hash, size_tokens, owner_generation "
@@ -93,6 +94,8 @@ class _ConnectionMixin:
     # A class default, so the property below answers before __init__ ran:
     # Python 3.11's isinstance against the protocol calls every property.
     _incarnation: str | None = None
+    # The server's fsync and synchronous_commit as the last bind read them.
+    _bind_durability: tuple[str, str] | None = None
     _pg: Any
     _config: PostgresRegistryConfig
     _lock: threading.RLock
@@ -130,7 +133,7 @@ class _ConnectionMixin:
         try:
             with conn.cursor() as cur:
                 cur.execute(self._sql(_SQL_BIND_CHECK), params)
-                isolation, lock_ms, statement_ms, version, token = cur.fetchone()
+                isolation, lock_ms, statement_ms, version, token, fsync, synchronous_commit = cur.fetchone()
         except self._pg.Error as exc:
             lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
             if lost or exc.sqlstate in _RETRYABLE_SQLSTATES:
@@ -140,6 +143,16 @@ class _ConnectionMixin:
             ) from None
         self._require_timeouts(lock_ms, statement_ms)
         self._accept_session(isolation, version, token)
+        self._note_durability(fsync, synchronous_commit)
+
+    def _note_durability(self, fsync: str, synchronous_commit: str) -> None:
+        """Keep the server's durability settings as this bind read them. An
+        effect record's ``durable`` is read from its own commit instead, since
+        a reload can change either setting after the bind, and the effect
+        functions pin ``synchronous_commit`` on for their own transactions."""
+        self._bind_durability = (fsync, synchronous_commit)
+        if fsync != "on":
+            logger.warning("the Postgres store runs with fsync off, so an effect record it admits is not durable")
 
     def _require_timeouts(self, lock_ms: int, statement_ms: int) -> None:
         cfg = self._config
@@ -153,7 +166,8 @@ class _ConnectionMixin:
         if isolation != "read committed":
             raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
         if version != SCHEMA_VERSION:
-            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}")
+            upgrade = " (apply the script render_upgrade_sql renders to move it)" if version < SCHEMA_VERSION else ""
+            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}{upgrade}")
         if token is None:
             raise PostgresBindingError("the store has no incarnation id")
         incarnation = UUID(token).hex

@@ -221,6 +221,24 @@ Alpha — APIs may change before `v1.0`.
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
+- **The internal Postgres binding keeps effect-outcome records, with the same
+  refusals as the SQLite registry.** `PostgresArtifactRegistry` implements
+  `EffectRecordStore` and decides every begin and settle with the same shared
+  rules. Records are per tenant, in an `effect_records` table the coordinator
+  role cannot read: a record comes back only from a function that takes its
+  key. A begin is admitted by one call that locks the anchors of the rows its
+  basis names, then checks again that the key is unrecorded and those rows
+  are as decided. A settle writes only while the record is still `unknown`.
+  Both commit with `synchronous_commit` on, and `durable` reports the server's
+  `fsync` at the admitting commit; a bind logs a warning when `fsync` is off.
+  An answer lost after the call was sent raises `CasIndeterminate`. The store
+  keeps no reconciler: each coordinator passes its own on every settle. The
+  binding's schema moves to version 2, and
+  `ccs.coordinator.postgres.provisioning.render_upgrade_sql` renders the
+  script that moves a version-1 store to it in one transaction, keeping every
+  row; a bind to a version-1 store is refused and the refusal names the
+  upgrade. Nothing selects the binding yet. The Real Postgres job runs the
+  shared effect-record contract against it.
 
 ### Changed
 
