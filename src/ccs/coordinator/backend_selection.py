@@ -42,6 +42,7 @@ from typing import Any, NoReturn
 from uuid import UUID
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.postgres._vocab import SCHEMA_VERSION as _POSTGRES_SCHEMA_VERSION
 from ccs.coordinator.postgres._vocab import _validate_schema
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
 from ccs.core.exceptions import (
@@ -315,6 +316,28 @@ def _build_sqlite(backend: type, arguments: RegistryArguments) -> Any:
         instance_id=arguments.instance_id,
         on_migrated=arguments.on_migrated,
     )
+
+
+def store_schema_version(kind: str) -> int:
+    """The schema version of the store ``kind`` serves from, as ``/status``
+    reports it: the SQLite store's own ledger number, or the Postgres
+    binding's. A bound store is at that version, or its bind was refused."""
+    if kind == POSTGRES_BACKEND:
+        return _POSTGRES_SCHEMA_VERSION
+    from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION  # noqa: PLC0415
+
+    return SCHEMA_USER_VERSION
+
+
+def store_faults() -> tuple[type[Exception], ...]:
+    """What a registry read raises when its store failed it, whichever
+    backend serves: ``CasRetryable``, and the Postgres binding's refusal, which
+    a closed registry or a reconnect its bind check refuses raises. The
+    binding's type loads without the driver, and only when asked for, so the
+    server names it without importing the binding."""
+    from ccs.coordinator.postgres._wire import PostgresBindingError  # noqa: PLC0415
+
+    return (CasRetryable, PostgresBindingError)
 
 
 def _bind_postgres(backend: type, selection: BackendSelection, tenant: str | None) -> Any:

@@ -137,6 +137,8 @@ from ccs.coordinator.backend_selection import (
     RegistryArguments,
     open_selected_registry,
     read_backend_selection,
+    store_faults,
+    store_schema_version,
 )
 from ccs.coordinator.fold_merge import (
     FoldGroup,
@@ -163,7 +165,6 @@ from ccs.coordinator.service import (
     mint_nonce_problem,
 )
 from ccs.coordinator.sqlite_registry import (
-    SCHEMA_USER_VERSION,
     SqliteArtifactRegistry,
     row_registration,
 )
@@ -8406,9 +8407,12 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     ``"degraded": true`` added, and counts the timeout in
     ``watchdog_timeouts_total``, which that same body shows. Nothing is left
     running behind it. ``degraded`` never appears in a normal body, and a null
-    list means "cannot tell", never "nothing tracked". Any other failure of
-    the read keeps the dispatcher's 500. Pre-grep bounds its registry lookup
-    the same way (:func:`_handle_pre_grep`).
+    list means "cannot tell", never "nothing tracked". A store that fails the
+    read -- ``CasRetryable``, or the Postgres binding's refusal, which a
+    closed registry or a reconnect its bind check refuses raises -- gets the
+    same degraded answer, logged once, and counts no timeout, since no wait
+    ran out. Any other failure of the read keeps the dispatcher's 500.
+    Pre-grep bounds its registry lookup the same way (:func:`_handle_pre_grep`).
 
     AC-07 — metrics-tier stability contract (operator-facing):
 
@@ -8434,14 +8438,21 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
       are facts about this start, so every tier and the degraded answer
       carry them.
 
-      ``registry_schema_version`` is an int, the registry's
-      ``SCHEMA_USER_VERSION``: the store format this coordinator writes. Its
-      VALUE moves with each schema step, which is the point of the field --
-      an older release refuses a store at a newer version -- while the KEY
-      is stable like the rest. It numbers the Python registry's own steps, and
-      only this coordinator sends it: the Node coordinator's body carries
-      neither it nor ``coordinator_backend``, and its ``schema_version``
-      counts a different ledger.
+      ``registry_schema_version`` is an int: the store format this
+      coordinator writes, numbered on the ledger of the backend it serves
+      from -- the SQLite registry's ``SCHEMA_USER_VERSION``, or the Postgres
+      binding's schema version. Its VALUE moves with each schema step, which
+      is the point of the field -- an older release refuses a store at a newer
+      version -- while the KEY is stable like the rest. Only this coordinator
+      sends it: the Node coordinator's body carries neither it nor
+      ``coordinator_backend``, and its ``schema_version`` counts a different
+      ledger.
+
+      ``registry_backend`` is ``"postgres"`` on a coordinator that serves from
+      a Postgres store, at every tier and in the degraded answer, and absent
+      otherwise: its absence means SQLite, so a SQLite body keeps its bytes.
+      Read ``registry_schema_version`` against it: one number on the two
+      backends names two different schemas.
 
       ``pre_edit_if_unheld`` is JSON ``true``: this build refuses a pre-edit
       that sends ``if_unheld: true`` while another agent holds the path. An
@@ -8524,17 +8535,20 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
             )
     except RegistryLockTimeout:
         # #238: counted BEFORE the counters are read, so the answer reports
-        # its own timeout, and logged as a degraded hook is. The body is built
-        # only now, from what needs no registry, with the two registry lists
-        # null -- never empty, which a reader takes for "nothing tracked".
+        # its own timeout, and logged as a degraded hook is.
         coordinator.increment_watchdog_timeout()
         logger.warning(
             "/status could not take the registry lock within its budget; "
             "answering without the registry"
         )
-        degraded = _status_body(coordinator, detail, _status_counters(coordinator))
-        degraded["degraded"] = True
-        req._json(200, degraded)
+        req._json(200, _degraded_status_body(coordinator, detail))
+        return
+    except store_faults() as exc:
+        # The store failed the read: the same "cannot tell" answer, but no
+        # wait ran out, so no watchdog timeout is counted. The fault's text
+        # names no URL, user or driver message.
+        logger.warning("/status could not read the store (%s); answering without the registry", exc)
+        req._json(200, _degraded_status_body(coordinator, detail))
         return
     artifact_by_id, state_by_artifact, transfer_by_artifact = snapshot[:3]
     reclamation_by_artifact = snapshot[3] if operator_tier else {}
@@ -8702,6 +8716,16 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     req._json(200, body)
 
 
+def _degraded_status_body(coordinator: CoordinatorHTTPServer, detail: str) -> dict[str, Any]:
+    """#238: the tier's body built only from what needs no registry, its two
+    registry lists null -- never empty, which a reader takes for "nothing
+    tracked" -- and marked ``degraded``. The counters are read now, so the
+    body reports a timeout counted just before it."""
+    degraded = _status_body(coordinator, detail, _status_counters(coordinator))
+    degraded["degraded"] = True
+    return degraded
+
+
 def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
     """The ``/status`` counter block, at every tier.
 
@@ -8723,13 +8747,16 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         "coordinator_uptime_s": _uptime,  # AC-02: deprecated alias, removed in v0.2
         "coordinator_backend": "python",
         "coordinator_version": _COORDINATOR_VERSION,
-        # #294: the store format this coordinator writes. Its registry is
-        # always the SQLite one, and opening a store either migrates it to this
+        # #294: the store format this coordinator writes, for the backend it
+        # serves from. Opening a store either brings it to that backend's
         # version or refuses it, so the constant names the served store without
         # a registry read -- the metrics tier and the degraded answer make none.
         # Never the bare ``schema_version``: the Node coordinator sends that
         # from its own migration ledger, whose numbers mean different schemas.
-        "registry_schema_version": SCHEMA_USER_VERSION,
+        "registry_schema_version": store_schema_version(coordinator.registry_backend),
+        # Only a Postgres-backed coordinator names its backend, so a SQLite
+        # body keeps its bytes and a reader takes the key's absence for SQLite.
+        **_registry_backend_field(coordinator.registry_backend),
         # A pre-edit that sends ``if_unheld: true`` is refused while another
         # agent holds the path. A coordinator without this key ignores the flag
         # and displaces the holder, so a client that relies on the refusal reads
@@ -8749,6 +8776,12 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         "fold_table_unicode": FOLD_TABLE_UNICODE_VERSION,
         **coordinator.counters_snapshot(),
     }
+
+
+def _registry_backend_field(backend: str) -> dict[str, str]:
+    """``/status``'s ``registry_backend``: present only when the coordinator
+    serves from Postgres, so its absence means SQLite."""
+    return {"registry_backend": backend} if backend == POSTGRES_BACKEND else {}
 
 
 def _advertised_fold_profile(result: _fs_profile.FoldProfileResult) -> str:
@@ -8873,7 +8906,9 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
     3. After drain, snapshot every (agent, artifact) pair still in
        MODIFIED or EXCLUSIVE state — these are orphaned grants from
        sessions that pre-edited but never post-edited (already broken).
-       Invalidate each so the new backend doesn't inherit them.
+       Invalidate each so the new backend doesn't inherit them. A store
+       read that fails ends this walk, logged as one error, and step 4
+       still runs.
     4. ~100ms later (kernel send buffer flush window for the response),
        stop the coordinator the way its owner does
        (:meth:`CoordinatorHTTPServer.request_shutdown`), so a spawned
@@ -8940,33 +8975,43 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
                     break
             time.sleep(0.020)
 
-        # Step 2: invalidate any remaining M/E grants (orphans).
+        # Step 2: invalidate any remaining M/E grants (orphans). A store read
+        # that fails ends the walk as one logged error, and shutdown still
+        # follows: the operator asked this coordinator to stop, and a drain
+        # thread that died here would leave it serving. The catch is broad for
+        # that reason, as the fold merge's is. The answer went out already.
         now = monotonic_seconds()
         released = 0
         errors: list[dict[str, str]] = []
-        for artifact_id in list(coordinator.registry.artifact_ids()):
-            state_map = coordinator.registry.get_state_map(artifact_id)
-            for agent_id, state in list(state_map.items()):
-                if state not in (MESIState.MODIFIED, MESIState.EXCLUSIVE):
-                    continue
-                artifact = coordinator.registry.get_artifact(artifact_id)
-                if artifact is None:
-                    continue
-                try:
-                    coordinator.service.invalidate(
-                        agent_id=agent_id,
-                        artifact_id=artifact_id,
-                        new_version=artifact.version,
-                        issuer_agent_id=agent_id,
-                        issued_at_tick=now,
-                    )
-                    released += 1
-                except CoherenceError as exc:
-                    errors.append({
-                        "artifact_id": str(artifact_id),
-                        "agent_id": str(agent_id),
-                        "reason": str(exc),
-                    })
+        try:
+            for artifact_id in list(coordinator.registry.artifact_ids()):
+                state_map = coordinator.registry.get_state_map(artifact_id)
+                for agent_id, state in list(state_map.items()):
+                    if state not in (MESIState.MODIFIED, MESIState.EXCLUSIVE):
+                        continue
+                    artifact = coordinator.registry.get_artifact(artifact_id)
+                    if artifact is None:
+                        continue
+                    try:
+                        coordinator.service.invalidate(
+                            agent_id=agent_id,
+                            artifact_id=artifact_id,
+                            new_version=artifact.version,
+                            issuer_agent_id=agent_id,
+                            issued_at_tick=now,
+                        )
+                        released += 1
+                    except CoherenceError as exc:
+                        errors.append({
+                            "artifact_id": str(artifact_id),
+                            "agent_id": str(agent_id),
+                            "reason": str(exc),
+                        })
+        except Exception as exc:  # noqa: BLE001 — shutdown must follow whatever the walk raised
+            logger.error(
+                "prepare-for-migration stopped releasing grants (%s: %s); "
+                "shutting down with the rest unreleased", type(exc).__name__, exc,
+            )
         logger.info(
             "prepare-for-migration drained: released=%d errors=%d",
             released, len(errors),

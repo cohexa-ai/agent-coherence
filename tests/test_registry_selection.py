@@ -63,7 +63,7 @@ from ccs.coordinator.backend_selection import (
     read_password_file,
     selected_backend_kind,
 )
-from ccs.coordinator.postgres._vocab import SENTINEL_TENANT_ID
+from ccs.coordinator.postgres._vocab import SCHEMA_VERSION, SENTINEL_TENANT_ID
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.disk_spelling import native_spelling
@@ -999,6 +999,40 @@ def test_a_sqlite_start_beside_a_running_node_coordinator_is_unchanged(
     assert (tmp_path / ".coherence" / "state.db").is_file()
 
 
+# --- /status: the store the coordinator serves from ------------------------------
+
+_STATUS_TIERS = {
+    "metrics": ("/status?detail=metrics", {}),
+    "minimal": ("/status", {}),
+    "full": ("/status?detail=full", {"Coherence-Local-Operator": "true"}),
+}
+
+
+def _status_tier_at(root: Path, port: int, tier: str) -> tuple[int, dict[str, object]]:
+    """``/status`` at ``tier`` from the coordinator serving ``root`` on ``port``."""
+    path, extra = _STATUS_TIERS[tier]
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={**_hook_headers(root), **extra})
+    return _answer(request)
+
+
+def test_a_postgres_backed_status_names_its_backend_and_the_bindings_schema_version(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """The counters every tier carries name the store the coordinator serves
+    from: ``registry_backend`` and the Postgres binding's schema version, not
+    the SQLite store's."""
+    select_backend(POSTGRES_BACKEND)
+    server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+    try:
+        server.serve_in_thread()
+        status, body = _status_tier_at(tmp_path, server.port, "metrics")
+    finally:
+        server.shutdown()
+    assert status == 200, body
+    assert body["registry_backend"] == POSTGRES_BACKEND
+    assert body["registry_schema_version"] == SCHEMA_VERSION
+
+
 # --- the server's start: the disk a Postgres store needs ----------------------
 
 
@@ -1301,3 +1335,36 @@ def test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_not
     assert answer == (200, {"status": "fresh", "version": 1})
     assert read_pin(tmp_path) is not None
     assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_once_it_is_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every tier names the store a joiner and an operator read: ``postgres``
+    and the binding's schema version. Once the registry is closed its reads
+    refuse, and ``/status`` answers its degraded body rather than 500."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    _hold_the_workspace_lock(tmp_path)
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+        try:
+            server.serve_in_thread()
+            bodies = {tier: _status_tier_at(tmp_path, server.port, tier) for tier in _STATUS_TIERS}
+            server.registry.close()
+            closed = _status_tier_at(tmp_path, server.port, "minimal")
+        finally:
+            server.shutdown()
+    for tier, (status, body) in bodies.items():
+        assert status == 200, (tier, body)
+        assert body["registry_backend"] == "postgres", tier
+        # A literal, not the binding's constant: a schema move must be a
+        # visible edit here, as it is in the SQLite bodies the corpus pins.
+        assert body["registry_schema_version"] == 1, tier
+        assert "degraded" not in body, tier
+    status, body = closed
+    assert status == 200 and body["degraded"] is True, body
+    assert body["tracked_artifacts"] is None and body["sessions"] is None
+    assert body["registry_backend"] == "postgres"

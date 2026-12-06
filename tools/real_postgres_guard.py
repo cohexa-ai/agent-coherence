@@ -513,6 +513,7 @@ MUST_PASS = frozenset(
         (_SEL, "test_a_pin_copied_into_another_root_is_refused_as_moved"),
         (_SEL, "test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin"),
         (_SEL, "test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_nothing_and_serves"),
+        (_SEL, "test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_once_it_is_closed"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose
