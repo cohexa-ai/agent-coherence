@@ -5,8 +5,8 @@
         "format_version": 1,
         "key_id": "k1",
         "log_id": "test-log-1",
-        "root_hash": "a9997536022cfbafdb5baf7049f22f64ea12b7c0e6fed9b678eea8b621ebf722",
-        "signature": "FDj8H6r11zVoWfCOnPjRsuCj9/B7fgVX82hBwWAw/R/pamqgfe5EkZHtwpim0RgMlkOgiTUKx+Mz3shf5NL5DA==",
+        "root_hash": "22793439c5815d926b3d9dd6fe8d0f578c06bafebe736e122a8b7823407a43e0",
+        "signature": "6fjRQPgv06Rh0KtOSXfiO8Gj/9srNCK8n3vRFz3qjRs0uV+fxL8DH+W9puBy5Rz2+wQL7dtlr38Y0A18iG8YAQ==",
         "time_ms": 1767225840000,
         "tree_size": 4
       },
@@ -22,8 +22,8 @@
         "format_version": 1,
         "key_id": "k1",
         "log_id": "test-log-1",
-        "root_hash": "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f",
-        "signature": "TavTS4Hzd3Me4EJMHBT+/iMqFvBk7a7qSECpLQrnBz5SkNQzZEs52Ux6vkDkhO6mmfuAtD5nsb/eEx28vLatDQ==",
+        "root_hash": "0c81b9e8f81e36748d10b6e71c29dd8e76b1c48a4f5e17c3cd6b88a6e6ccf994",
+        "signature": "0P9vJSjwd6eIzeZPLbzKZMz4qkg8puuVW3sH/FCoC64uzr3YEilU2FK+gu+ZaXObt8DaI6Aft+p3q7/jTxeIDQ==",
         "time_ms": 1767226080000,
         "tree_size": 8
       },
@@ -39,8 +39,8 @@
         "format_version": 1,
         "key_id": "k2",
         "log_id": "test-log-1",
-        "root_hash": "8c7899d20660841917f4f129572de9fe8d9bf332f2648783e0c1fa4d5f6441c5",
-        "signature": "6Qczjxuel0WN1kbvmfS/qcaqhln+fKeTux9Xdmd/fQzzVtf6UnLzTCgvRUsi/q9WUHCX1G7nK9P5PBvwroFeBQ==",
+        "root_hash": "ad1fbecd8a0b74e3aa220298dbba9e702e988a64d290379ee9062415ac2258f3",
+        "signature": "9vL7u8QjOloPVYTPCf7goTkX5zmxntWWEuNYWXEkuEWHxW5f9paqWlJTRqzHmS1gSKAKclRO5eYfpJdv/qseCg==",
         "time_ms": 1767226200000,
         "tree_size": 10
       },
@@ -56,8 +56,8 @@
         "format_version": 1,
         "key_id": "k2",
         "log_id": "test-log-1",
-        "root_hash": "135367999d06b0d960e26968fb5177f2f722f272a7787dfd0a2820a93cd11072",
-        "signature": "glX6ahOpcpNg6ZKoGtXmkLc8vP6uLy8q0MFbUXbhcP2lDw8JyLQ3tk7DbwyFiKShvC5MSTG6uEx2r005id34BA==",
+        "root_hash": "d63f41ef845ed11d3105f5b93f45e503adb2e6c45975d5e4acd826b150858879",
+        "signature": "te6d0lvg+Zazuwmxihy2DzAi1odfOVbHhgPuT88sh2haYa0Y+H0jhCoPkN4FkZTGwOD3NH59eBMbgC+dwxXCCQ==",
         "time_ms": 1767226320000,
         "tree_size": 12
       },

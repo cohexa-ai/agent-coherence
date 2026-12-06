@@ -36,6 +36,9 @@ BASE_MS = 1_767_225_600_000  # 2026-01-01T00:00:00Z
 CHECKPOINT_DOMAIN = b"agent-coherence-evidence/1 checkpoint\n"
 TOMBSTONE_DOMAIN = b"agent-coherence-evidence/1 tombstone\n"
 REDACTED_SEQ, TOMBSTONE_SEQ = 3, 9
+ACTOR, OTHER_ACTOR = "records-officer@example.test", "another-officer@example.test"
+# A leaf hash commits to these fields apart from the rest of the leaf document.
+HEAD_FIELDS = ("format_version", "seq", "kind")
 # (tree size, signing key): the log rotates from k1 to k2 between sizes 8 and 10.
 CHECKPOINTS = ((4, "k1"), (8, "k1"), (10, "k2"), (12, "k2"))
 KEY_RANGES = {"k1": (1, 8), "k2": (8, None)}
@@ -69,8 +72,13 @@ def public_key(name: str) -> bytes:
 # --- RFC 9162 tree, computed by recursion over leaf hashes -------------------
 
 
+def body_sha256(leaf: dict) -> bytes:
+    return sha(jcs({name: value for name, value in leaf.items() if name not in HEAD_FIELDS}))
+
+
 def leaf_hash(leaf: dict) -> bytes:
-    return sha(b"\x00" + jcs(leaf))
+    head = {"body_sha256": body_sha256(leaf).hex(), **{name: leaf[name] for name in HEAD_FIELDS}}
+    return sha(b"\x00" + jcs(head))
 
 
 def split(n: int) -> int:
@@ -112,6 +120,7 @@ def consistency_path(first: int, hashes: list[bytes], complete: bool = True) -> 
 class Log:
     leaves: list[dict] = field(default_factory=list)
     payloads: dict[int, bytes] = field(default_factory=dict)
+    withheld: set[int] = field(default_factory=set)  # exported as seq, kind and body digest only
 
     @property
     def hashes(self) -> list[bytes]:
@@ -129,9 +138,9 @@ def record(seq: int, outcome: str) -> tuple[dict, bytes]:
     return leaf, payload
 
 
-def tombstone(seq: int, redacted: dict, signed: bool) -> dict:
+def tombstone(seq: int, redacted: dict, signed: bool, actor: str = ACTOR) -> dict:
     header = {
-        "actor": "records-officer@example.test",
+        "actor": actor,
         "key_id": "k2",
         "reason": "erasure request",
         "redacted_leaf_hash": leaf_hash(redacted).hex(),
@@ -155,12 +164,21 @@ def build_log(size: int = 12, *, sign_tombstone: bool = True, gap_seq: int | Non
     for seq in range(size):
         if seq == TOMBSTONE_SEQ:
             log.leaves.append(tombstone(seq, log.leaves[REDACTED_SEQ], sign_tombstone))
+            log.withheld.add(REDACTED_SEQ)
         elif seq == gap_seq:
             log.leaves.append(gap(seq))
         else:
             leaf, payload = record(seq, "rejected" if seq == rewritten_seq else "confirmed")
             log.leaves.append(leaf)
             log.payloads[seq] = payload
+    return log
+
+
+def withhold(log: Log, redacts_seq: int, actor: str = ACTOR) -> Log:
+    """Append a signed tombstone that names leaf *redacts_seq*, and withhold that leaf from exports."""
+    seq = len(log.leaves)
+    log.leaves.append(tombstone(seq, log.leaves[redacts_seq], True, actor))
+    log.withheld.add(redacts_seq)
     return log
 
 
@@ -181,8 +199,8 @@ def checkpoint(log: Log, size: int, key_id: str, log_id: str = LOG_ID) -> dict:
 
 def entry(log: Log, seq: int) -> dict:
     leaf = log.leaves[seq]
-    if seq == REDACTED_SEQ and len(log.leaves) > TOMBSTONE_SEQ:
-        return {"redacted_leaf_hash": leaf_hash(leaf).hex(), "seq": seq}
+    if seq in log.withheld:
+        return {"body_sha256": body_sha256(leaf).hex(), "kind": leaf["kind"], "seq": seq}
     if seq in log.payloads:
         return {"leaf": leaf, "payload": b64(log.payloads[seq]), "seq": seq}
     return {"leaf": leaf, "seq": seq}
@@ -252,6 +270,11 @@ def vectors() -> dict[str, dict]:
         p for p in without_proof["consistency_proofs"] if (p["from_size"], p["to_size"]) != (8, 10)
     ]
     unsigned, gapped = build_log(sign_tombstone=False), build_log(gap_seq=6)
+    # A signed tombstone appended later withholds the gap entry; only a record may be withheld.
+    gap_withheld, after_gap = withhold(build_log(gap_seq=6), 6), (*CHECKPOINTS, (13, "k2"))
+    # Tombstone 9 is withheld and record 3 redacted again under another actor; only a record may be withheld.
+    reattributed = withhold(withhold(build_log(), TOMBSTONE_SEQ, OTHER_ACTOR), REDACTED_SEQ, OTHER_ACTOR)
+    after_reattribution = (*CHECKPOINTS, (14, "k2"))
     claim = {"location": f"s3://example-anchor-bucket/{LOG_ID}/checkpoint-000012.json", "tree_size": 12}
     return {
         "valid.export.json": valid_export,
@@ -268,6 +291,10 @@ def vectors() -> dict[str, dict]:
         "unsigned_tombstone.anchors.json": anchors(unsigned),
         "gap.export.json": export(gapped),
         "gap.anchors.json": anchors(gapped),
+        "gap_withheld.export.json": export(gap_withheld, after_gap),
+        "gap_withheld.anchors.json": anchors(gap_withheld, after_gap),
+        "tombstone_withheld.export.json": export(reattributed, after_reattribution),
+        "tombstone_withheld.anchors.json": anchors(reattributed, after_reattribution),
         "subset.export.json": export(valid, subset=(REDACTED_SEQ, 5, TOMBSTONE_SEQ)),
         "rewritten.export.json": export(build_log(rewritten_seq=1), anchor_claims=[claim]),
         # A subset carries no leaves to rebuild the tree from: only the anchors show the rewrite.

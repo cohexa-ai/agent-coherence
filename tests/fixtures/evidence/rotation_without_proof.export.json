@@ -4,8 +4,8 @@
       "format_version": 1,
       "key_id": "k1",
       "log_id": "test-log-1",
-      "root_hash": "a9997536022cfbafdb5baf7049f22f64ea12b7c0e6fed9b678eea8b621ebf722",
-      "signature": "FDj8H6r11zVoWfCOnPjRsuCj9/B7fgVX82hBwWAw/R/pamqgfe5EkZHtwpim0RgMlkOgiTUKx+Mz3shf5NL5DA==",
+      "root_hash": "22793439c5815d926b3d9dd6fe8d0f578c06bafebe736e122a8b7823407a43e0",
+      "signature": "6fjRQPgv06Rh0KtOSXfiO8Gj/9srNCK8n3vRFz3qjRs0uV+fxL8DH+W9puBy5Rz2+wQL7dtlr38Y0A18iG8YAQ==",
       "time_ms": 1767225840000,
       "tree_size": 4
     },
@@ -13,8 +13,8 @@
       "format_version": 1,
       "key_id": "k1",
       "log_id": "test-log-1",
-      "root_hash": "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f",
-      "signature": "TavTS4Hzd3Me4EJMHBT+/iMqFvBk7a7qSECpLQrnBz5SkNQzZEs52Ux6vkDkhO6mmfuAtD5nsb/eEx28vLatDQ==",
+      "root_hash": "0c81b9e8f81e36748d10b6e71c29dd8e76b1c48a4f5e17c3cd6b88a6e6ccf994",
+      "signature": "0P9vJSjwd6eIzeZPLbzKZMz4qkg8puuVW3sH/FCoC64uzr3YEilU2FK+gu+ZaXObt8DaI6Aft+p3q7/jTxeIDQ==",
       "time_ms": 1767226080000,
       "tree_size": 8
     },
@@ -22,8 +22,8 @@
       "format_version": 1,
       "key_id": "k2",
       "log_id": "test-log-1",
-      "root_hash": "e7bf8fcb0656bffb378d03eba78c76a4a4f60a6daf61b295da970214324a7779",
-      "signature": "UqcHrbmFR4RKLfUs3StFQavVnDlFcaVohClvvjCuNnpIovWUBRbO2bJX8CTBz3/17a9FwSJXgeDyia6ZVDJ3AQ==",
+      "root_hash": "b26d3a4ab42ac2d9d7025cc1f74a70e2c7f6283eb353f8ceaa400420ecccb942",
+      "signature": "P63dqpas0K52gyYtbK6yhTF0KW5uFyPTG1bs/LrtlE46F90SWxtYXZP3ZDLO6Z+PyS9eXkm5xazCXQPsBe6eCQ==",
       "time_ms": 1767226200000,
       "tree_size": 10
     },
@@ -31,8 +31,8 @@
       "format_version": 1,
       "key_id": "k2",
       "log_id": "test-log-1",
-      "root_hash": "8d5adc7157bfdb4575dfd767c8eca53370c0651419562b1e88a9c609d2fbc95f",
-      "signature": "U482mXpW7Dvm+Hujj6UXnQCh8w9xL+aWYCBbGmeaS1wu15x9AL4OVLuLqoWPeoAtwEwlDkbtdl+zJlH+/5b8Cg==",
+      "root_hash": "a3bdd105194f117c4450ab4bfa6d15d4079e5e701956955343d7a1562280a2ca",
+      "signature": "+lWC7wv7CG07LT2pHkQANJlAxapAk+DXZ30eA627AlY8zmuGZclr4RbS9T2VkUO6P+Mob9FAtIk5GqIq2SyuCg==",
       "time_ms": 1767226320000,
       "tree_size": 12
     }
@@ -41,16 +41,16 @@
     {
       "from_size": 4,
       "path": [
-        "4952c263326c88d0186798398765a0e267aa6e0d045e7175d9b4376574d89329"
+        "fbd6f3b49109ef7512a5b51b57c020ef6c3c1a38956910b2e9ef17141ed128b3"
       ],
       "to_size": 8
     },
     {
       "from_size": 10,
       "path": [
-        "3777579a8ea444b89730323da36020e97faaff3b0177eb56a1fb7b89c2a370b7",
-        "0ca7457be4ddeff50712bb5e93f4b4593813670bd511c5fc12c572a73aaccd8e",
-        "f0901682b0f7827f4f04b42bdd8417e12e55062abf46274f82f760d9a4d25f5f"
+        "0134dec98cefe6ec6edad273d7ef32cddcc9983203c02004acf08466df3d6a89",
+        "e56213e028bded2a447d5c4f6380b1a69a2d3e9c64e1f1c0c92def5e3b345e38",
+        "0c81b9e8f81e36748d10b6e71c29dd8e76b1c48a4f5e17c3cd6b88a6e6ccf994"
       ],
       "to_size": 12
     }
@@ -102,7 +102,8 @@
       "seq": 2
     },
     {
-      "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+      "body_sha256": "7e7bf52eeff940a16cf97b25da255b5d4d10b95a0b84128f6b164501f587950f",
+      "kind": "record",
       "seq": 3
     },
     {
@@ -187,13 +188,13 @@
           "actor": "records-officer@example.test",
           "key_id": "k2",
           "reason": "erasure request",
-          "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+          "redacted_leaf_hash": "ebbab11afb5d77bce40522c377abe909de9786e71740b0710505cab103f3c6c3",
           "redacts_seq": 3,
           "time_ms": 1767226140000
         },
         "kind": "tombstone",
         "seq": 9,
-        "signature": "pGryFg7Po7lqjEKQnVZtAP7bsferNJkPNyMg3GRdNaVHfW+QAZafdDf/uDoV912PCgxvVjbo/5ql3cfMhopzCQ=="
+        "signature": "RH5mNARYu7Nr9r48gI+Ci2ah0ZAnAqY9CpGetAmJbcLk+79Fes3VKrHh/ZSAA4l+lMZEFylwpUHy1tTzc2f7Aw=="
       },
       "seq": 9
     },

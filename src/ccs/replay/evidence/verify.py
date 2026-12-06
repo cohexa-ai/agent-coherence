@@ -38,6 +38,7 @@ from ccs.replay.evidence.format import (
     is_known_version,
     key_fingerprint,
     leaf_hash,
+    leaf_hash_from_body,
     merkle_roots,
     verify_consistency,
     verify_inclusion,
@@ -174,14 +175,17 @@ def _ed25519_verifier() -> SignatureCheck:
     return signature_ok
 
 
-def _entry_hash(entry: Entry) -> bytes:
-    return leaf_hash(entry.leaf) if entry.leaf is not None else entry.redacted_leaf_hash
+def _entry_hash(entry: Entry, format_version: int) -> bytes:
+    if entry.leaf is not None:
+        return leaf_hash(entry.leaf)
+    # Every leaf of an export has the export's format version, so a withheld entry does not repeat it.
+    return leaf_hash_from_body(format_version, entry.seq, entry.withheld_kind, entry.body_sha256)
 
 
 def _context(export: EvidenceExport, anchors: tuple[AnchoredCheckpoint, ...],
              signature_ok: SignatureCheck) -> _Context:
     # Keyed by seq, so a repeated seq keeps only its last entry's hash; the records check fails the repeat.
-    leaf_hashes = {entry.seq: _entry_hash(entry) for entry in export.entries}
+    leaf_hashes = {entry.seq: _entry_hash(entry, export.format_version) for entry in export.entries}
     keys: dict[str, KeyEntry] = {}
     for key in export.keys:
         keys.setdefault(key.key_id, key)
@@ -241,7 +245,7 @@ def _sequence_findings(export: EvidenceExport) -> list[Finding]:
 
 def _entry_problems(entry: Entry, context: _Context) -> list[str]:
     if entry.leaf is None:
-        return _redaction_problems(entry.seq, context)
+        return _redaction_problems(entry, context)
     return _leaf_problems(entry.leaf, entry.seq, entry.payload, context)
 
 
@@ -300,9 +304,13 @@ _LEAF_FIELDS = {
 _KIND_PROBLEMS = {"record": _record_problems, "tombstone": _tombstone_problems, "gap": _gap_problems}
 
 
-def _redaction_problems(seq: int, context: _Context) -> list[str]:
+def _redaction_problems(entry: Entry, context: _Context) -> list[str]:
+    # A withheld gap entry would hide that records may be missing, and a withheld tombstone who ordered a
+    # redaction. The leaf hash commits to the kind, so neither can be withheld under the label of a record.
+    if entry.withheld_kind != "record":
+        return [f"the withheld leaf's kind is {entry.withheld_kind!r}; only a record may be withheld"]
     # The tombstone's own check compares the hash it keeps with this leaf's.
-    if seq in context.backed_redactions:
+    if entry.seq in context.backed_redactions:
         return []
     return ["the leaf is withheld, and no signed tombstone in the export names it"]
 
@@ -358,8 +366,8 @@ def _check_inclusion(context: _Context) -> CheckResult:
         Finding(FAIL, f"leaf {entry.seq}: the inclusion proof does not lead to the root of the checkpoint at "
                       f"size {head.tree_size}", entry.seq, entry.seq + 1)
         for entry in export.entries
-        if not verify_inclusion(entry.seq, head.tree_size, _entry_hash(entry), entry.inclusion_proof or (),
-                                head.root_hash)
+        if not verify_inclusion(entry.seq, head.tree_size, _entry_hash(entry, export.format_version),
+                                entry.inclusion_proof or (), head.root_hash)
     ]
     if not findings:
         findings.append(Finding(PASS, f"each of the {len(export.entries)} leaves is proven to be in the tree of "

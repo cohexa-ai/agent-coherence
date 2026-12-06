@@ -13,6 +13,7 @@ cannot tell, and cannot tell is never a pass.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import socket
 import subprocess
@@ -32,6 +33,7 @@ from ccs.replay.evidence import (
     EvidenceFormatError,
     EvidenceReport,
     canonical_json,
+    leaf_hash,
     load_json_file,
     merkle_leaf_hash,
     merkle_roots,
@@ -77,6 +79,19 @@ def _all_pass_except(report: EvidenceReport, **expected: str) -> None:
     verdicts = _verdicts(report)
     assert set(expected) <= set(verdicts), f"the report has no check named {set(expected) - set(verdicts)}"
     assert verdicts == {name: expected.get(name, "pass") for name in verdicts}
+
+
+def _withheld(leaf: dict) -> dict:
+    """A leaf as an export withholds it: its seq, its kind and the digest of the rest."""
+    body = {name: value for name, value in leaf.items() if name not in ("format_version", "seq", "kind")}
+    return {"seq": leaf["seq"], "kind": leaf["kind"], "body_sha256": hashlib.sha256(canonical_json(body)).hexdigest()}
+
+
+def _withheld_leaf_hash(entry: dict, format_version: int = 1) -> str:
+    """The leaf hash of a withheld entry: it takes its format version from the export."""
+    head = {"body_sha256": entry["body_sha256"], "format_version": format_version, "kind": entry["kind"],
+            "seq": entry["seq"]}
+    return merkle_leaf_hash(canonical_json(head)).hex()
 
 
 # --- canonical JSON and the JSON subset ---------------------------------------
@@ -165,6 +180,13 @@ def test_consistency_proofs_match_the_reference_vectors(first: int, second: int,
     assert not verify_consistency(first, second, CT_ROOTS[first], roots[1], [bytes.fromhex(h) for h in path])
 
 
+def test_leaf_hash_commits_to_format_version_seq_and_kind_apart_from_the_body() -> None:
+    leaf = {"format_version": 1, "seq": 7, "kind": "record", "header": {"a": 1}, "payload_sha256": "0" * 64}
+    body_sha256 = hashlib.sha256(b'{"header":{"a":1},"payload_sha256":"' + b"0" * 64 + b'"}').hexdigest()
+    head = b'{"body_sha256":"' + body_sha256.encode() + b'","format_version":1,"kind":"record","seq":7}'
+    assert leaf_hash(leaf) == hashlib.sha256(b"\x00" + head).digest()
+
+
 # --- the scenarios --------------------------------------------------------------
 
 
@@ -212,10 +234,10 @@ def test_key_rotation_without_its_consistency_proof_fails() -> None:
 def test_signed_redaction_tombstone_passes_with_the_payload_absent_and_the_leaf_hash_kept() -> None:
     document = _load("valid.export.json")
     redacted, tombstone = document["entries"][3], document["entries"][9]["leaf"]
-    assert set(redacted) == {"seq", "redacted_leaf_hash"}
+    assert set(redacted) == {"seq", "kind", "body_sha256"} and redacted["kind"] == "record"
     assert tombstone["kind"] == "tombstone" and "signature" in tombstone
     assert tombstone["header"]["redacts_seq"] == 3
-    assert tombstone["header"]["redacted_leaf_hash"] == redacted["redacted_leaf_hash"]
+    assert tombstone["header"]["redacted_leaf_hash"] == _withheld_leaf_hash(redacted)
     assert tombstone["header"]["actor"]
     assert _verdicts(_verify(document))["records"] == "pass"
 
@@ -235,6 +257,34 @@ def test_gap_entry_cannot_tell_and_names_the_range() -> None:
     assert (finding.first_seq, finding.end_seq) == (6, 7)
     assert (finding.from_ms, finding.to_ms) == (header["from_ms"], header["to_ms"])
     assert report.verdict == "cannot_tell"
+
+
+def test_a_gap_entry_withheld_under_a_signed_tombstone_fails() -> None:
+    # Before the leaf hash committed to the kind, this export passed: the withheld gap left no gap to report.
+    report = _verify("gap_withheld.export.json", anchors="gap_withheld.anchors.json")
+    _all_pass_except(report, records="fail")
+    [finding] = _findings(report, "records", "fail")
+    assert (finding.first_seq, "only a record may be withheld" in finding.message) == (6, True)
+    assert report.verdict == "fail"
+
+
+def test_a_tombstone_withheld_under_a_signed_tombstone_fails() -> None:
+    # Tombstone 9 is withheld and record 3 redacted again under another actor: that would re-attribute the redaction.
+    report = _verify("tombstone_withheld.export.json", anchors="tombstone_withheld.anchors.json")
+    _all_pass_except(report, records="fail")
+    [finding] = _findings(report, "records", "fail")
+    assert (finding.first_seq, "only a record may be withheld" in finding.message) == (9, True)
+    assert report.verdict == "fail"
+
+
+def test_a_withheld_gap_entry_relabelled_as_a_record_changes_its_leaf_hash() -> None:
+    document = copy.deepcopy(_load("gap_withheld.export.json"))
+    document["entries"][6]["kind"] = "record"
+    report = _verify(document, anchors="gap_withheld.anchors.json")
+    # The tombstone kept the gap's hash, and the anchored roots cover the gap.
+    _all_pass_except(report, records="fail", tree="fail", anchors="fail")
+    assert {f.first_seq for f in _findings(report, "records", "fail")} == {12}
+    assert report.verdict == "fail"
 
 
 def test_gap_entry_beyond_the_calendar_names_its_span_in_milliseconds() -> None:
@@ -412,8 +462,12 @@ TAMPERING = [
      {"records": "fail", "tree": "fail", "signatures": "fail", "anchors": "fail"}, {9}),
     ("tombstone redacts a later leaf", VALID, lambda e, a: e["entries"][9]["leaf"]["header"].update(redacts_seq=10),
      {"records": "fail", "tree": "fail", "signatures": "fail", "anchors": "fail"}, {3, 9}),
-    ("withheld leaf keeps another hash", VALID, lambda e, a: e["entries"][3].update(redacted_leaf_hash="0" * 64),
+    ("withheld leaf keeps another hash", VALID, lambda e, a: e["entries"][3].update(body_sha256="0" * 64),
      {"records": "fail", "tree": "fail", "anchors": "fail"}, {9}),
+    ("withheld record relabelled a gap", VALID, lambda e, a: e["entries"][3].update(kind="gap"),
+     {"records": "fail", "tree": "fail", "anchors": "fail"}, {3, 9}),
+    ("withheld record moved to another seq", SUBSET, lambda e, a: e["entries"][0].update(seq=2),
+     {"records": "fail", "inclusion": "fail"}, {2}),
     ("tombstone keeps a malformed hash", SUBSET, _subset_without_the_withheld_leaf,
      {"records": "fail", "inclusion": "fail", "signatures": "fail"}, {9}),
     ("gap entry with a reversed span", VALID, lambda e, a: e["entries"].__setitem__(6, {"seq": 6, "leaf": {
@@ -537,9 +591,13 @@ def test_cli_text_report_escapes_control_characters_taken_from_the_export(
     _valid_export_changed(lambda d: d.update(format_version=[1])),
     _valid_export_changed(lambda d: d["checkpoints"][0].update(format_version={"v": 1})),
     _valid_export_changed(lambda d: d.update(note="a field format version 1 does not define")),
-    _valid_export_changed(lambda d: d["entries"][5].update(redacted_leaf_hash="0" * 64)),
+    _valid_export_changed(lambda d: d["entries"][5].update(kind="record", body_sha256="0" * 64)),
+    _valid_export_changed(lambda d: d["entries"][3].pop("kind")),
+    _valid_export_changed(lambda d: d["entries"][5].update(kind="record")),
+    _valid_export_changed(lambda d: d["entries"][3].update(kind=["record"])),
 ], ids=["missing", "not json", "unknown version", "version a list", "checkpoint version an object", "unknown field",
-        "leaf and redacted hash"])
+        "leaf and withheld body", "withheld body without its kind", "carried leaf with a withheld kind",
+        "withheld kind not a string"])
 def test_cli_exits_4_on_an_unreadable_export(tmp_path: Path, capsys: pytest.CaptureFixture[str],
                                             content: str | None) -> None:
     path = tmp_path / "export.json"

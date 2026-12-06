@@ -4,8 +4,8 @@
       "format_version": 1,
       "key_id": "k1",
       "log_id": "test-log-1",
-      "root_hash": "a9997536022cfbafdb5baf7049f22f64ea12b7c0e6fed9b678eea8b621ebf722",
-      "signature": "FDj8H6r11zVoWfCOnPjRsuCj9/B7fgVX82hBwWAw/R/pamqgfe5EkZHtwpim0RgMlkOgiTUKx+Mz3shf5NL5DA==",
+      "root_hash": "22793439c5815d926b3d9dd6fe8d0f578c06bafebe736e122a8b7823407a43e0",
+      "signature": "6fjRQPgv06Rh0KtOSXfiO8Gj/9srNCK8n3vRFz3qjRs0uV+fxL8DH+W9puBy5Rz2+wQL7dtlr38Y0A18iG8YAQ==",
       "time_ms": 1767225840000,
       "tree_size": 4
     },
@@ -13,8 +13,8 @@
       "format_version": 1,
       "key_id": "k1",
       "log_id": "test-log-1",
-      "root_hash": "bf3b56593943765c27bdf30497f0175a3e106954d45b2b423da171f8ead518ee",
-      "signature": "Dz0ERnVV757cDfzG6SNt6PSlYKgG/3nh9mjCwDl4/IEvD5DFzEifcMkpAIc0DTch/rUySW3QYxTjcmsFOqlhBg==",
+      "root_hash": "1e9a4a89790355094866ba0e9d5dd9411c41cf5b90c1865d42fb7c5ead06d64d",
+      "signature": "aSIrOrlarnLoFW842shvXsgTIDgkTZKTi0ao7rzOkTdcC7+EsJ6UfS51u45wp65q3/92gC8dZvOs4vhx0zGuCA==",
       "time_ms": 1767226080000,
       "tree_size": 8
     },
@@ -22,8 +22,8 @@
       "format_version": 1,
       "key_id": "k2",
       "log_id": "test-log-1",
-      "root_hash": "6a74063edbe477764c1a512db7cfcff43e9c0f4e963b5e56712637e399bf9abb",
-      "signature": "Y/s1ZfvVV8F1im6rO8ipe1rb7vGjEOVlaS/943zsCwz22Bdcp5zYCsnhwUIesgGayeuLlz4UJMUBtHjZ6DrHBg==",
+      "root_hash": "40908cf9b661409f75ec1743d44deeaedf9dc142ef3da5ef095cb975fa6fad64",
+      "signature": "nzUssoHqfc7ym/xyJwpbQ+ZivKrujPvP3cPwxlZZv9x0ta6ATNlFjbwdxoHpgiSwsJASlTmAyJ3lIcpOQrhDDg==",
       "time_ms": 1767226200000,
       "tree_size": 10
     },
@@ -31,8 +31,8 @@
       "format_version": 1,
       "key_id": "k2",
       "log_id": "test-log-1",
-      "root_hash": "0ab6037903fdc98fe99c28c8fc64d7a396603eb103beb35ca9917a073e326684",
-      "signature": "N6KqppooXmMEqBu2qzlIIt2l3rjtJRSU/XJkD9F9cYyMyefQA8QCfV83jeK4nR2ADWH59m03bH8DfZePdy+xDw==",
+      "root_hash": "2958f80a13129f7ac56661010cc8a3cb898fc2bf8056a64bad84390889883155",
+      "signature": "Li7ChynHBFhD69y8eWC/vHFFJr1ryv15XUuAopiTnN4TurHytv/k0/Fy33ASepKDCjvnWpefj0n0nq6ePHJwAA==",
       "time_ms": 1767226320000,
       "tree_size": 12
     }
@@ -41,23 +41,23 @@
     {
       "from_size": 4,
       "path": [
-        "f48098d887fba12a1acbee9ba7d5c52194292ac1cb69363e50775c08faba446c"
+        "37d0241b5be1b77b9c4f3ea85f6c39e78639475a9e8ceda29ba1698123705311"
       ],
       "to_size": 8
     },
     {
       "from_size": 8,
       "path": [
-        "3777579a8ea444b89730323da36020e97faaff3b0177eb56a1fb7b89c2a370b7"
+        "0134dec98cefe6ec6edad273d7ef32cddcc9983203c02004acf08466df3d6a89"
       ],
       "to_size": 10
     },
     {
       "from_size": 10,
       "path": [
-        "3777579a8ea444b89730323da36020e97faaff3b0177eb56a1fb7b89c2a370b7",
-        "0ca7457be4ddeff50712bb5e93f4b4593813670bd511c5fc12c572a73aaccd8e",
-        "bf3b56593943765c27bdf30497f0175a3e106954d45b2b423da171f8ead518ee"
+        "0134dec98cefe6ec6edad273d7ef32cddcc9983203c02004acf08466df3d6a89",
+        "e56213e028bded2a447d5c4f6380b1a69a2d3e9c64e1f1c0c92def5e3b345e38",
+        "1e9a4a89790355094866ba0e9d5dd9411c41cf5b90c1865d42fb7c5ead06d64d"
       ],
       "to_size": 12
     }
@@ -109,7 +109,8 @@
       "seq": 2
     },
     {
-      "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+      "body_sha256": "7e7bf52eeff940a16cf97b25da255b5d4d10b95a0b84128f6b164501f587950f",
+      "kind": "record",
       "seq": 3
     },
     {
@@ -192,13 +193,13 @@
           "actor": "records-officer@example.test",
           "key_id": "k2",
           "reason": "erasure request",
-          "redacted_leaf_hash": "63d12e6c594d367d081ec3a74bcdf05581554667b49e4e33076b6d118a00ce83",
+          "redacted_leaf_hash": "ebbab11afb5d77bce40522c377abe909de9786e71740b0710505cab103f3c6c3",
           "redacts_seq": 3,
           "time_ms": 1767226140000
         },
         "kind": "tombstone",
         "seq": 9,
-        "signature": "pGryFg7Po7lqjEKQnVZtAP7bsferNJkPNyMg3GRdNaVHfW+QAZafdDf/uDoV912PCgxvVjbo/5ql3cfMhopzCQ=="
+        "signature": "RH5mNARYu7Nr9r48gI+Ci2ah0ZAnAqY9CpGetAmJbcLk+79Fes3VKrHh/ZSAA4l+lMZEFylwpUHy1tTzc2f7Aw=="
       },
       "seq": 9
     },

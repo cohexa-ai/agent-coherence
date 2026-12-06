@@ -30,6 +30,9 @@ FORMAT_VERSIONS = frozenset({1})
 CHECKPOINT_DOMAIN = b"agent-coherence-evidence/1 checkpoint\n"
 TOMBSTONE_DOMAIN = b"agent-coherence-evidence/1 tombstone\n"
 COMPLIANCE_MODE = "compliance"
+# A leaf hash commits to these fields apart from the rest of the leaf document, so a
+# withheld leaf still shows its position and kind while its body stays hidden.
+LEAF_HEAD_FIELDS = ("format_version", "seq", "kind")
 # Integers beyond 2**53 - 1 lose precision in JSON readers that use doubles,
 # and RFC 8785 serializes numbers as doubles, so the subset stops there.
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -142,9 +145,25 @@ def merkle_node_hash(left: bytes, right: bytes) -> bytes:
     return hashlib.sha256(b"\x01" + left + right).digest()
 
 
+def leaf_body_sha256(leaf: Mapping[str, Any]) -> bytes:
+    """SHA-256 of the canonical leaf document without its format_version, seq and kind."""
+    return hashlib.sha256(canonical_json({name: value for name, value in leaf.items()
+                                          if name not in LEAF_HEAD_FIELDS})).digest()
+
+
+def leaf_hash_from_body(format_version: Any, seq: Any, kind: Any, body_sha256: bytes) -> bytes:
+    """The tree leaf hash of a leaf given its format_version, seq, kind and body digest.
+
+    The values come from untrusted input and are hashed as they are, so a
+    malformed leaf still gets a hash, one no honest tree holds.
+    """
+    head = {"body_sha256": body_sha256.hex(), "format_version": format_version, "kind": kind, "seq": seq}
+    return merkle_leaf_hash(canonical_json(head))
+
+
 def leaf_hash(leaf: Mapping[str, Any]) -> bytes:
-    """The tree leaf hash of a leaf document: the hash of its canonical form."""
-    return merkle_leaf_hash(canonical_json(dict(leaf)))
+    """The tree leaf hash of a leaf document."""
+    return leaf_hash_from_body(leaf.get("format_version"), leaf.get("seq"), leaf.get("kind"), leaf_body_sha256(leaf))
 
 
 def key_fingerprint(public_key: bytes) -> str:
@@ -249,9 +268,10 @@ class KeyEntry:
 @dataclass(frozen=True)
 class Entry:
     seq: int
-    leaf: Mapping[str, Any] | None  # the leaf document, or None for a redacted leaf
+    leaf: Mapping[str, Any] | None  # the leaf document, or None for a withheld leaf
     payload: bytes | None
-    redacted_leaf_hash: bytes | None
+    withheld_kind: str | None  # a withheld leaf's kind and body digest; None for a carried leaf
+    body_sha256: bytes | None
     inclusion_proof: tuple[bytes, ...] | None  # subset exports only
 
 
@@ -348,18 +368,22 @@ def _anchor(value: Any, where: str) -> AnchoredCheckpoint:
 
 def _entry(value: Any, where: str, kind: str) -> Entry:
     required = ("seq", "inclusion_proof") if kind == "subset" else ("seq",)
-    _fields(value, where, required, optional=("leaf", "payload", "redacted_leaf_hash"))
-    if ("leaf" in value) == ("redacted_leaf_hash" in value):
-        raise EvidenceFormatError(f"{where}: carries exactly one of leaf and redacted_leaf_hash")
+    _fields(value, where, required, optional=("leaf", "payload", "kind", "body_sha256"))
+    if ("leaf" in value) == ("body_sha256" in value):
+        raise EvidenceFormatError(f"{where}: carries exactly one of leaf and body_sha256")
+    if ("kind" in value) != ("body_sha256" in value):
+        raise EvidenceFormatError(f"{where}: a withheld leaf carries its kind with its body_sha256, and a carried "
+                                  f"leaf carries neither")
     if "payload" in value and "leaf" not in value:
-        raise EvidenceFormatError(f"{where}: a redacted leaf carries no payload")
+        raise EvidenceFormatError(f"{where}: a withheld leaf carries no payload")
     if "leaf" in value and not isinstance(value["leaf"], dict):
         raise EvidenceFormatError(f"{where}.leaf: expected an object")
     return Entry(
         seq=_integer(value, "seq", where),
         leaf=value.get("leaf"),
         payload=_base64(value, "payload", where) if "payload" in value else None,
-        redacted_leaf_hash=_digest(value, "redacted_leaf_hash", where) if "redacted_leaf_hash" in value else None,
+        withheld_kind=_text(value, "kind", where) if "kind" in value else None,
+        body_sha256=_digest(value, "body_sha256", where) if "body_sha256" in value else None,
         inclusion_proof=_digests(value, "inclusion_proof", where) if kind == "subset" else None,
     )
 
