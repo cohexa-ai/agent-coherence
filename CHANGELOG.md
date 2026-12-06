@@ -419,6 +419,29 @@ Alpha — APIs may change before `v1.0`.
   plugin's Node hook client are not measured yet, and the setting stays off by
   default. The 0.16.1 entry, which says no response was measured, is left as
   released.
+- **The docs say when two restores can lose a write, and which surfaces get an
+  invalidation signal
+  ([#667](https://github.com/Cohexa-ai/agent-coherence/issues/667)).**
+  The guide's restore section and its Limits list now say that two restores
+  of different checkpoints that share a member, run at the same time by two
+  `WorkspaceVersioner` objects, can both report the member `restored` while
+  only the last write is live. The guide called two restores of the same
+  checkpoint the obvious case of this. They are not: both put back the same
+  captured bytes, and when their controllers differ the second one's
+  registration is refused `already_registered`. The README said every write
+  publishes a ~12-token invalidation signal. Only the in-process adapters
+  (`CCSStore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents SDK
+  adapters) send one, under the default `lazy` strategy; 12 tokens is the cost
+  the simulator models for it, and the LangGraph benchmark table counts no
+  tokens for signals. `CoherentVolume`, MCP and Claude Code hook peers learn of
+  a write at their next request. The README's stale-read row and the matching
+  guarantee in `ccs.testing.claim_ladder` now say that `CoherentVolume.write()`
+  and the MCP `swg_write` deny the write on managed paths and that the Claude
+  Code hooks deny it only in strict mode, and that rung adds a proving test for
+  the strict-mode hook deny. The guide's Limits list and its "When each case
+  holds" table add a `/session/commit` win to the cases the commit-landing
+  refusal does not cover, and the Limits list adds the basis check to what is
+  covered by tests rather than a TLA+ spec.
 
 ### Fixed
 
