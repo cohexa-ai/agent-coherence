@@ -10,7 +10,10 @@ store *you already run* — a Postgres row, an S3 object — instead of a store 
 library ships. The coordinator holds only coherence metadata (a monotonic
 version, per-agent MESI state, a fixed-width `content_hash`, and an opaque
 substrate token); it **never holds your bytes**. The bytes stay in your
-substrate. The coherence layer drops *under* it.
+substrate. The coherence layer drops *under* it. Where the coordinator keeps
+that metadata, a SQLite file by default or a Postgres store you provision, is
+a separate choice, covered in
+[the guide](../guide.md#keeping-coordinator-state-in-postgres).
 
 **What it buys you over the substrate's own conditional write.** A native
 `UPDATE … WHERE version = ?` or an S3 `If-Match` already rejects a single lost
@@ -268,10 +271,13 @@ starts a Postgres 17 server pinned by image digest, sets only
 
 ```bash
 pytest -m real_substrate -n 0 \
-  tests/adapters/test_coherent_row.py tests/conformance/test_tier_honesty.py \
+  tests/adapters/test_coherent_row.py \
+  tests/conformance/test_cross_process_coordinator.py \
+  tests/conformance/test_tier_honesty.py \
   tests/coordinator/test_postgres_provisioning.py \
   tests/coordinator/test_postgres_registry.py \
-  tests/coordinator/test_registry_parity.py
+  tests/coordinator/test_registry_parity.py \
+  tests/test_registry_selection.py
 ```
 
 Every real-substrate test skips itself when its variable is unset, so a green
@@ -286,15 +292,20 @@ reads the run's JUnit report and fails the job unless:
   that overtook it; a write whose outcome was unknown, reconciled by its token;
   and a check that `xmin` changes on an update, which records why the binding
   keeps its own version column rather than `xmin` but does not reproduce `xmin`
-  wraparound), the native compare-and-set conformance run against Postgres, and
-  the checks of an internal provisioning script and of an internal registry
-  binding that calls it, including the shared registry contract run against
-  that binding, neither used by any shipped coordinator yet;
-- **two tests skipped, each for its own reason:** the limited-role trigger test,
-  which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and also
-  lacks the table fixture it would need to pass with one:
-  [#660](https://github.com/Cohexa-ai/agent-coherence/issues/660)), and the real S3
-  arm, which needs a bucket in `CCS_REAL_S3_BUCKET`. The job sets neither.
+  wraparound), the native compare-and-set conformance run against Postgres,
+  the checks of the provisioning script and of the registry binding that calls
+  it, including the shared registry contract run against that binding, the
+  selection tests (a coordinator started with its state in Postgres, its
+  workspace pin and its start refusals; see
+  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
+  cross-process coordinator cases run with the coordinator's state in Postgres;
+- **three tests skipped, each for its own reason:** the limited-role trigger
+  test, which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and
+  also lacks the table fixture it would need to pass with one:
+  [#660](https://github.com/Cohexa-ai/agent-coherence/issues/660)); the real S3
+  arm, which needs a bucket in `CCS_REAL_S3_BUCKET`; and the password-file login
+  test, which needs a server that asks for SCRAM passwords in
+  `CCS_TEST_PG_SCRAM_DSN`. The job sets none of the three.
 
 Any other outcome fails the job and names the test: a failure or an error, a
 skip for another reason, a test the guard does not list, or a listed test that

@@ -46,6 +46,8 @@ RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
 REQUIREMENTS_DIAGNOSE = REPO_ROOT / "requirements-diagnose.txt"
 SBOM_REQUIREMENTS_IN = REPO_ROOT / ".github" / "requirements" / "sbom.in"
 SBOM_REQUIREMENTS = REPO_ROOT / ".github" / "requirements" / "sbom.txt"
+RELEASE_TAG_REQUIREMENTS_IN = REPO_ROOT / ".github" / "requirements" / "release-tag.in"
+RELEASE_TAG_REQUIREMENTS = REPO_ROOT / ".github" / "requirements" / "release-tag.txt"
 SECURITY_MD = REPO_ROOT / "docs" / "security.md"
 UV_LOCK = REPO_ROOT / "uv.lock"
 README = REPO_ROOT / "README.md"
@@ -74,6 +76,15 @@ REGENERATE_SBOM = (
     "uv pip compile --generate-hashes --python-version 3.11 "
     "--python-platform x86_64-unknown-linux-gnu "
     ".github/requirements/sbom.in -o .github/requirements/sbom.txt"
+)
+# The one package tools/check_release_tag.py imports beyond the standard
+# library. It has no dependencies, so the hash-pinned file holds it alone.
+RELEASE_TAG_PINS = {"packaging": "26.2"}
+# The command recorded in .github/requirements/release-tag.txt's own header.
+REGENERATE_RELEASE_TAG = (
+    "uv pip compile --generate-hashes --python-version 3.11 "
+    "--python-platform x86_64-unknown-linux-gnu "
+    ".github/requirements/release-tag.in -o .github/requirements/release-tag.txt"
 )
 _PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)")
 _HASH = re.compile(r"--hash=(sha256:[0-9a-f]{64})")
@@ -435,6 +446,34 @@ def test_sbom_requirements_carry_a_hash_for_every_pin() -> None:
     assert not unhashed, f"sbom.txt has pins without hashes: {unhashed}; regenerate it with: {REGENERATE_SBOM}"
     assert REGENERATE_SBOM in SBOM_REQUIREMENTS.read_text()
     assert REGENERATE_SBOM in SBOM_REQUIREMENTS_IN.read_text()
+
+
+# ---------------------------------------------------------------------------
+# .github/requirements/release-tag.txt: the release tag check's dependency
+# ---------------------------------------------------------------------------
+
+
+def test_release_tag_requirements_pin_packaging_alone() -> None:
+    """release-tag.in names packaging at one version, and release-tag.txt
+    holds that version and nothing else."""
+    named = dict(_PIN.findall(RELEASE_TAG_REQUIREMENTS_IN.read_text()))
+    assert {_normalized(name): version for name, version in named.items()} == RELEASE_TAG_PINS
+    pinned = {_normalized(name): version for name, version, _hashes in _pins(RELEASE_TAG_REQUIREMENTS)}
+    assert pinned == RELEASE_TAG_PINS, (
+        f"release-tag.txt disagrees with release-tag.in; regenerate it with: {REGENERATE_RELEASE_TAG}"
+    )
+
+
+def test_release_tag_requirements_carry_a_hash_for_every_pin() -> None:
+    """``pip install --require-hashes`` refuses a file with an unhashed or
+    unpinned line, so the release would stop at its tag check."""
+    pins = _pins(RELEASE_TAG_REQUIREMENTS)
+    unhashed = sorted(f"{name}=={version}" for name, version, hashes in pins if not hashes)
+    assert not unhashed, (
+        f"release-tag.txt has pins without hashes: {unhashed}; regenerate it with: {REGENERATE_RELEASE_TAG}"
+    )
+    assert REGENERATE_RELEASE_TAG in RELEASE_TAG_REQUIREMENTS.read_text()
+    assert REGENERATE_RELEASE_TAG in RELEASE_TAG_REQUIREMENTS_IN.read_text()
 
 
 # ---------------------------------------------------------------------------

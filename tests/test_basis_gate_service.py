@@ -785,9 +785,48 @@ def test_a_move_inside_the_commit_transaction_is_labelled_by_the_classifier(
     tmp_path: Path,
 ) -> None:
     """A writer on a second handle to the same store is outside the service's
-    hold. It moves a member after the classification read the rows; the
-    registry's compare inside the commit transaction catches it, and the hold
-    names the member with its reason."""
+    hold. It moves two members after the classification read the rows; the
+    registry's compare inside the commit transaction catches both, and the
+    hold names every one with its reason, in request order, never only the
+    first."""
+    registry = SqliteArtifactRegistry(tmp_path / "two-handles.db")
+    other = SqliteArtifactRegistry(tmp_path / "two-handles.db")
+    try:
+        service = CoordinatorService(registry)
+        plan = _artifact(service, "plan.md")
+        brief = _artifact(service, "brief.md")
+        budget = _artifact(service, "budget.md")
+        basis = _record(service, plan, brief, budget)
+        real_commit = registry.commit_cas_if_basis
+
+        def other_handle_then_commit(*args, **kwargs):
+            _registry_peer(other, brief)
+            _registry_peer(other, budget)
+            return real_commit(*args, **kwargs)
+
+        registry.commit_cas_if_basis = other_handle_then_commit
+        result = _commit(service, basis, basis[0])
+
+        assert result.answer.answer == ANSWER_HOLD
+        assert result.answer.moved == (
+            MovedMember("brief.md", 1, 2, HOLD_VERSION_MOVED),
+            MovedMember("budget.md", 1, 2, HOLD_VERSION_MOVED),
+        )
+        assert result.answer.recovery == RECOVERY_REDERIVE
+        assert _version(service, plan) == 1
+    finally:
+        other.close()
+        registry.close()
+
+
+@pytest.mark.usefixtures("two_writer_store")
+@pytest.mark.parametrize("change", ["moved", "removed"])
+def test_a_target_changed_inside_the_commit_transaction_holds_as_a_basis_move(
+    tmp_path: Path, change: str
+) -> None:
+    """A second handle moves or removes the TARGET after the classification;
+    the compare inside the registry's transaction holds it as a basis move,
+    never a version_mismatch refusal or a missing-row error."""
     registry = SqliteArtifactRegistry(tmp_path / "two-handles.db")
     other = SqliteArtifactRegistry(tmp_path / "two-handles.db")
     try:
@@ -798,14 +837,54 @@ def test_a_move_inside_the_commit_transaction_is_labelled_by_the_classifier(
         real_commit = registry.commit_cas_if_basis
 
         def other_handle_then_commit(*args, **kwargs):
-            _registry_peer(other, brief)
+            if change == "moved":
+                _registry_peer(other, plan)
+            else:
+                other.remove_artifact(plan)
+            return real_commit(*args, **kwargs)
+
+        registry.commit_cas_if_basis = other_handle_then_commit
+        result = _commit(service, basis, basis[0])
+
+        current, reason = (2, HOLD_VERSION_MOVED) if change == "moved" else (None, HOLD_INPUT_VANISHED)
+        assert result.answer.answer == ANSWER_HOLD
+        assert result.answer.moved == (MovedMember("plan.md", 1, current, reason),)
+        assert result.answer.recovery == RECOVERY_REDERIVE
+        assert result.answer.target is None
+        assert result.artifact is None and result.signals == ()
+        assert registry.conflict_outcome_totals() == {}
+        assert _version(service, plan) == current
+    finally:
+        other.close()
+        registry.close()
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_a_member_registered_again_inside_the_commit_transaction_reads_as_vanished(
+    tmp_path: Path,
+) -> None:
+    """The compare inside the transaction reads versions of the ids the
+    classification resolved: a member deleted and registered again in the
+    window has no row under its old id, so it holds as vanished."""
+    registry = SqliteArtifactRegistry(tmp_path / "two-handles.db")
+    other = SqliteArtifactRegistry(tmp_path / "two-handles.db")
+    try:
+        service = CoordinatorService(registry)
+        plan = _artifact(service, "plan.md")
+        brief = _artifact(service, "brief.md")
+        basis = _record(service, plan, brief)
+        real_commit = registry.commit_cas_if_basis
+
+        def other_handle_then_commit(*args, **kwargs):
+            other.remove_artifact(brief)
+            other.resolve_or_register("brief.md", "h2")
             return real_commit(*args, **kwargs)
 
         registry.commit_cas_if_basis = other_handle_then_commit
         result = _commit(service, basis, basis[0])
 
         assert result.answer.answer == ANSWER_HOLD
-        assert result.answer.moved == (MovedMember("brief.md", 1, 2, HOLD_VERSION_MOVED),)
+        assert result.answer.moved == (MovedMember("brief.md", 1, None, HOLD_INPUT_VANISHED),)
         assert result.answer.recovery == RECOVERY_REDERIVE
         assert _version(service, plan) == 1
     finally:
@@ -1000,6 +1079,28 @@ def test_a_resolve_hook_target_without_registration_is_compared_by_version(
     assert won.answer.committed == CommittedTarget("approvals.json", 2)
     assert again.answer.moved == (MovedMember("approvals.json", 1, 2, HOLD_VERSION_MOVED),)
     assert _version(service, approvals) == 2
+
+
+def test_a_member_registered_again_before_a_resolved_commit_holds_replaced(sqlite_service) -> None:
+    """The classification carries registration identity for a commit: the
+    compare inside the transaction reads versions only."""
+    service = sqlite_service
+    registry = service.registry
+    plan = registry.resolve_or_register("plan.md", "h1")
+    old_brief = registry.resolve_or_register("brief.md", "h2")
+    basis = [BasisMember("brief.md", 1, str(old_brief))]
+    target = BasisMember("plan.md", 1, str(plan))
+    registry.remove_artifact(old_brief)
+    registry.resolve_or_register("brief.md", "h2")
+
+    result = service.commit_if_basis(
+        basis, target, 1, agent_id=uuid4(), content_hash="h3", resolve=_hook(registry)
+    )
+
+    assert result.answer.answer == ANSWER_HOLD
+    assert result.answer.moved == (MovedMember("brief.md", 1, 1, BASIS_MEMBER_REPLACED),)
+    assert result.answer.recovery == RECOVERY_REDERIVE
+    assert _version(service, plan) == 1
 
 
 # ---------------------------------------------------------------------------

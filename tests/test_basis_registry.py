@@ -375,3 +375,51 @@ def test_in_memory_peer_cannot_land_between_the_basis_compare_and_the_commit() -
     assert not peer.is_alive()
     assert isinstance(peer_outcome[0], tuple), peer_outcome
     assert reg.get_artifact(member).version == 2
+
+
+_TRANSACTION_CONTROL = frozenset({"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"})
+
+
+def test_sqlite_compares_the_basis_and_commits_in_one_transaction(tmp_path: Path) -> None:
+    """On SQLite the basis compare and the target's compare-and-swap run in
+    one ``BEGIN IMMEDIATE``: the call sends exactly one BEGIN and one COMMIT,
+    with the compare's read between them. A transaction ended after the
+    compare and a second one begun for the write leaves a window another
+    handle can commit in. The shipped-backends kit's window test cannot see
+    it: its peer waits inside the compare, where the first transaction still
+    holds it off, and the end state is the same whichever side of the gap the
+    peer lands on. The statement trace is what pins it, and it reads the BEGIN
+    mode too, since a deferred BEGIN takes no write lock for the compare."""
+    with SqliteArtifactRegistry(tmp_path / "one-transaction.db") as reg:
+        member = _register(reg, "brief.md")
+        target = _register(reg, "approvals.md")
+        statements: list[str] = []
+        compare_span: list[int] = []
+        real_compare = reg._compare_basis
+
+        def marking_compare(comparands):
+            compare_span.append(len(statements))
+            moved = real_compare(comparands)
+            compare_span.append(len(statements))
+            return moved
+
+        reg._compare_basis = marking_compare
+        reg._conn.set_trace_callback(statements.append)
+        try:
+            result = reg.commit_cas_if_basis(
+                {member: 1}, target, uuid4(), expected_version=1, content_hash="h-mine", tick=5
+            )
+        finally:
+            reg._conn.set_trace_callback(None)
+
+    control = [
+        (at, sql.split()[0].upper())
+        for at, sql in enumerate(statements)
+        if sql.split()[0].upper() in _TRANSACTION_CONTROL
+    ]
+    assert [word for _, word in control] == ["BEGIN", "COMMIT"], statements
+    (begin_at, _), (commit_at, _) = control
+    assert statements[begin_at].upper().split() == ["BEGIN", "IMMEDIATE"], statements
+    compare_start, compare_end = compare_span
+    assert begin_at < compare_start < compare_end <= commit_at, statements
+    assert isinstance(result, tuple) and result[0].version == 2, result

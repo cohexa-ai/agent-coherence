@@ -1186,7 +1186,8 @@ class ArtifactRegistry:
     def _compare_basis(self, comparands: Mapping[UUID, int]) -> dict[UUID, int | None]:
         """The basis compare step: every comparand whose current version is
         not the expected one, ``None`` for one with no record. The caller
-        holds the lock."""
+        holds the lock. Modeled in ``formal/tla/BasisGate.tla``: a change here
+        re-runs its recipes 20-25."""
         current = {
             artifact_id: self._records[artifact_id].artifact.version
             for artifact_id in comparands

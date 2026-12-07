@@ -263,10 +263,12 @@ over the shared names in ``_vocab``, and joined here in a fixed order;
 name them, and GRANT leaves out the owner's own.
 
 What this does not do. Nothing in the library applies the script. The
-internal binding in :mod:`ccs.coordinator.postgres.registry` calls the
-functions, but nothing selects that binding yet; it is not a supported
-backend. Past the upgrade from version 1, the schema may change without one
-until a binding ships on it. ``tenant_id`` partitions the keys but does not isolate tenants: any
+binding in :mod:`ccs.coordinator.postgres.registry` calls the functions, and a
+coordinator builds that binding when ``CCS_REGISTRY_URL`` selects Postgres
+(:mod:`ccs.coordinator.backend_selection`); the guide's section "Keeping
+coordinator state in Postgres" shows how to render and apply this script.
+Past the upgrade from version 1, the schema may change without an upgrade
+script. ``tenant_id`` partitions the keys but does not isolate tenants: any
 role with EXECUTE acts in any tenant. The one-writer rule binds roles that
 hold only EXECUTE; the schema's owner, or a superuser, can drop the index or
 write around the functions.

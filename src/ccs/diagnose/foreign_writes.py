@@ -34,6 +34,11 @@ so the report names what changed and never who changed it.
 Every other read failure — a corrupt store, a locked database, disk I/O — is
 raised rather than mapped to a state, so a broken read can never masquerade as a
 quiet month.
+
+It reads a SQLite ``state.db`` only. A coordinator that keeps its state in
+Postgres records foreign writes in its store, which this reader does not read; a
+``state.db`` left in the workspace holds only what was recorded before the store
+was switched.
 """
 
 from __future__ import annotations

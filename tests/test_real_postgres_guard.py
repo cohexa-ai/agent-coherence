@@ -7,7 +7,7 @@ The job runs the gated real-substrate tests against a real Postgres server and
 hands the guard pytest's JUnit report. A green pytest exit proves little there:
 every gated test skips when its environment variable is missing, so a job that
 lost its database would pass with every test skipped. The guard instead
-requires each named test to have passed, allows exactly two named skips for their stated
+requires each named test to have passed, allows exactly three named skips for their stated
 reasons, and fails on anything else.
 
 The fixture XML below copies the shapes pytest 9 writes: a skip in setup, a
@@ -38,6 +38,8 @@ _TIERS = "tests.conformance.test_tier_honesty"
 _PROV = "tests.coordinator.test_postgres_provisioning"
 _REG = "tests.coordinator.test_postgres_registry"
 _PAR = "tests.coordinator.test_registry_parity"
+_SEL = "tests.test_registry_selection"
+_XPC = "tests.conformance.test_cross_process_coordinator"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
@@ -378,7 +380,26 @@ MUST_PASS = frozenset(
         (_REG, "test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback"),
         (_REG, "test_a_status_snapshot_is_one_statement_whatever_its_flags_and_scope"),
         (_REG, "test_a_status_snapshot_reads_only_its_own_tenant"),
-        (_REG, "test_a_call_after_close_reconnects_and_answers"),
+        (_REG, "test_bind_refuses_a_store_missing_a_function_it_calls"),
+        (_REG, "test_the_owner_binds_unless_the_coordinator_role_is_required"),
+        (_REG, "test_the_provisioned_role_binds_and_works_when_the_coordinator_role_is_required"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[column_update_on_artifacts]"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[create_on_schema]"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[delete_on_artifacts]"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[insert_on_artifacts]"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[schema_owner]"),
+        (_REG, "test_the_schema_owner_and_each_grant_beyond_the_scripts_are_refused[select_on_session_meta]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[column_select_on_session_meta]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[owner_member_without_inherit]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[superuser_with_role_default]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[superuser_with_role_option]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[trigger_on_artifacts]"),
+        (_REG, "test_a_login_with_more_privilege_than_the_app_role_is_refused[truncate_on_artifacts]"),
+        (_REG, "test_a_login_whose_session_runs_as_another_role_is_refused"),
+        (_REG, "test_the_privilege_check_finds_a_table_added_after_provisioning"),
+        (_REG, "test_a_reconnect_runs_both_bind_checks_again[function_dropped]"),
+        (_REG, "test_a_reconnect_runs_both_bind_checks_again[insert_granted]"),
+        (_REG, "test_a_call_after_close_is_refused"),
         (_REG, "test_two_coordinators_resolving_one_path_get_one_id"),
         (_PAR, "test_artifacts_held_by_agent_filters_by_state[postgres]"),
         (_PAR, "test_a_prefix_lists_the_names_under_it_and_the_name_itself[postgres]"),
@@ -460,6 +481,40 @@ MUST_PASS = frozenset(
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_declared_liveness_source_matches_contract[postgres]"),
         (_PROV, "test_every_cascading_foreign_key_has_an_index_leading_with_its_columns"),
+        (_SEL, "test_a_password_in_the_url_is_refused[userinfo]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_password]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[keyword_password]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_passfile]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_service]"),
+        (_SEL, "test_a_password_in_the_url_is_refused[query_sslpassword]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[missing_equals]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unknown_key]"),
+        (_SEL, "test_a_url_libpq_cannot_parse_is_refused_without_its_text[unencodable]"),
+        (_SEL, "test_a_percent_encoded_colon_in_the_user_name_is_accepted"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[no_sslmode]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[require]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[one_of_a_list]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[routable_hostaddr]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[last_sslmode_wins]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[ipv6_loopback]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[default_socket]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[encoded_socket]"),
+        (_SEL, "test_the_transport_rule_reads_the_url_as_libpq_does[verify_full]"),
+        (_SEL, "test_postgres_is_selected_when_configured"),
+        (_SEL, "test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_on_it"),
+        (_SEL, "test_a_pin_copied_into_another_root_is_refused_as_moved"),
+        (_SEL, "test_a_postgres_start_the_store_refuses_at_bind_writes_no_pin"),
+        (_SEL, "test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_nothing_and_serves"),
+        (_SEL, "test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_once_it_is_closed"),
+        (_SEL, "test_a_detached_start_on_a_store_it_cannot_reach_prints_the_refusal_well_inside_the_port_wait"),
+        (_SEL, "test_a_start_with_a_password_in_the_url_exits_2_and_prints_the_password_nowhere"),
+        (_SEL, "test_a_postgres_selected_spawner_refuses_to_join_a_sqlite_coordinator"),
+        (_SEL, "test_unreachable_postgres_fails_to_bind_never_falls_back"),
+        (_XPC, "test_two_client_processes_racing_commits_exactly_one_wins_on_postgres"),
+        (_XPC, "test_pessimistic_holder_blocks_occ_committer_with_other_holder_on_postgres"),
+        (_XPC, "test_zombie_fence_version_unmoved_stale_read_generation_on_postgres"),
+        (_XPC, "test_zombie_after_peer_commit_sees_version_mismatch_on_postgres"),
+        (_XPC, "test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres"),
         (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store"),
         (_PROV, "test_effect_ddl_rerun_is_noop"),
         (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_at_version_1"),
@@ -648,10 +703,16 @@ MUST_PASS = frozenset(
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
 REAL_S3 = (_TIERS, "test_real_s3_native_cas_conformance")
-ALLOWED_SKIP = {LIMITED_ROLE: "CCS_TEST_PG_LIMITED_DSN", REAL_S3: "CCS_REAL_S3_BUCKET"}
+SCRAM_LOGIN = (_SEL, "test_a_password_file_authenticates_a_scram_login")
+ALLOWED_SKIP = {
+    LIMITED_ROLE: "CCS_TEST_PG_LIMITED_DSN",
+    REAL_S3: "CCS_REAL_S3_BUCKET",
+    SCRAM_LOGIN: "CCS_TEST_PG_SCRAM_DSN",
+}
 SKIP_MESSAGES = {
     LIMITED_ROLE: "set CCS_TEST_PG_LIMITED_DSN (non-owner coherence role) to run this test",
     REAL_S3: "set CCS_REAL_S3_BUCKET (a real, non-Moto bucket) to run the real S3 arm",
+    SCRAM_LOGIN: "set CCS_TEST_PG_SCRAM_DSN (owner DSN on a server that asks for SCRAM passwords) to run this test",
 }
 FOREIGN_WRITE = (_ROW, "test_it_foreign_write_moves_version_agent_cas_fails")
 DSN_SKIP = "set CCS_TEST_PG_DSN (owner DSN) to run real Postgres tests"
@@ -659,10 +720,12 @@ DSN_SKIP = "set CCS_TEST_PG_DSN (owner DSN) to run real Postgres tests"
 # job's command to the same files.
 JOB_FILES = (
     "tests/adapters/test_coherent_row.py",
+    "tests/conformance/test_cross_process_coordinator.py",
     "tests/conformance/test_tier_honesty.py",
     "tests/coordinator/test_postgres_provisioning.py",
     "tests/coordinator/test_postgres_registry.py",
     "tests/coordinator/test_registry_parity.py",
+    "tests/test_registry_selection.py",
 )
 
 PASSED = ""
@@ -684,7 +747,7 @@ Case = tuple[tuple[str, str], str]
 
 
 def _healthy() -> list[Case]:
-    """Every must-pass test passing and the two allowed skips, as the job's real
+    """Every must-pass test passing and the three allowed skips, as the job's real
     run reports them."""
     passes = [(key, PASSED) for key in sorted(MUST_PASS)]
     return passes + [(key, _skip(SKIP_MESSAGES[key])) for key in sorted(ALLOWED_SKIP)]
@@ -743,7 +806,7 @@ def _node(key: tuple[str, str]) -> str:
 def test_the_tables_are_the_pinned_literal_copies(guard):
     assert guard.MUST_PASS == MUST_PASS
     assert dict(guard.ALLOWED_SKIP) == ALLOWED_SKIP
-    assert len(guard.ALLOWED_SKIP) == 2
+    assert len(guard.ALLOWED_SKIP) == 3
 
 
 def test_every_gated_pass_and_the_expected_skips_pass(judge):
@@ -751,7 +814,7 @@ def test_every_gated_pass_and_the_expected_skips_pass(judge):
     assert exit_code == 0
     assert lines[0].startswith("PASS")
     assert f"{len(MUST_PASS)} passed" in lines[0]
-    assert "2 skipped" in lines[0]
+    assert "3 skipped" in lines[0]
 
 
 @pytest.mark.parametrize("key", sorted(MUST_PASS))

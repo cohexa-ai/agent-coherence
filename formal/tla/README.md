@@ -1,6 +1,6 @@
 # TLA+ Formal Verification
 
-TLC model checking for the MESI coherence protocol, its crash-recovery extension, the optimistic commit-CAS (OCC), the read-generation fence, the effect-ordering gate, bounded version retention with read-at-version, consistent multi-artifact snapshot sessions, atomic multi-artifact publish, and workspace-restore registration.
+TLC model checking for the MESI coherence protocol, its crash-recovery extension, the optimistic commit-CAS (OCC), the read-generation fence, the effect-ordering gate, bounded version retention with read-at-version, consistent multi-artifact snapshot sessions, atomic multi-artifact publish, workspace-restore registration, and the basis check with its commit under a basis.
 
 ## What is modeled
 
@@ -18,6 +18,7 @@ TLC model checking for the MESI coherence protocol, its crash-recovery extension
 - **Consistent multi-artifact snapshot sessions (Snapshot)** — a session captures a per-artifact version-vector at ONE atomic linearization point (`BeginSessionAction`), reads a coherent cut with no cross-artifact read skew (`NoReadSkewWithinCut`), and holds its pinned versions against the K-bounded GC for its lifetime via the exemptions seam (`PinAlwaysRetained` — `SnapRetainAndCollect` keeps the newest-K window ∪ live-session pins, with session liveness the state the GC reads). Single-artifact commits only — atomic multi-artifact *publish* is modeled separately in `AtomicPublish.tla` (below). The read-skew detector lives in the commit and is vacuous under atomic capture; the split mutant gives it teeth (the `staleApply`/`collectedRead` idiom). Corresponds to `begin_session` / the read-side transaction layer.
 - **Atomic multi-artifact publish (AtomicPublish)** — a write-set-quantified commit action (no other spec in the chain has one; all inherited commits are single-`(agent, artifact)`): a batch of members either all advance to their next version atomically or none do (`NoPartialPublish`), and no peer observes an INVALID for a member of a batch that did not commit (broadcast-after-commit). `EXTENDS OCC` — the write race lives in the version-CAS, which keeps the state space lighter than extending Snapshot. Corresponds to `commit_all` in `src/ccs/coordinator/`. **Held out of the `make tla-check` CI sweep:** the write-set state space (≈ 2^|Artifacts| × MaxVersion^|Artifacts|) exceeds the 5-minute CI budget on the reference machine; the spec parses and the invariant is checkable on a smaller/longer local run, with CI-budget convergence tuning tracked as a follow-up.
 - **Workspace-restore registration (WorkspaceVersion)** — the coordinator-registration layer of the Workspace-Versioning restore engine, modeled as the registration code implements it: the checkpoint status marker machine (`none → in_progress → registered → concluded`, `registered` one-shot and reachable only via a committed/empty registration), the member-class partition (written file members → one `commit_all` batch; S3 members manifest-side; deletes as records; the empty write-set as a no-commit transition), the hash-equality already-registered filter, the comparand-gap HELD → bounded re-drive, the fence-terminal refusal, crash/resume at every step, and a concurrent registered-writer bump. Proves `NoPartialRestoreRegistered` (all-or-nothing registration), `NoVersionRegression` (restore-as-forward-commit — old bytes at a strictly increasing version, never a rollback), and `ExactlyOnceRegistration` (the `registered` marker ∨ the hash filter across every crash window). **STANDALONE** — deliberately not `EXTENDS AtomicPublish`: `commit_all`'s internal all-or-nothing is AtomicPublish's proven theorem (`NoPartialPublish`) and the per-leg CAS arbitration is OCC's `NoLostUpdate`, so `commit_all` enters this model as ONE atomic action, keeping the state space CI-convergent (extending AtomicPublish would inherit exactly the state space that holds it out of the sweep). Corresponds to `WorkspaceVersioner._restore_locked` / `_registration_seam` / `_drive_registration` in `src/ccs/adapters/workspace.py` and `CoordinatorService.register_workspace_restore` in `src/ccs/coordinator/service.py`.
+- **Basis gate (BasisGate)** — the basis check and the commit under a basis (`CoordinatorService.check_basis` / `commit_if_basis`) on the in-memory and SQLite registries, one host, the Python coordinator only: a caller records each input's version, and its registration when it asks for one (`RecordAction`); the coordinator classifies every member and the target at one instant under one hold of its session and registry locks (`AcquireHoldAction`, `LookupAction`, `ClassifyAction`); a commit then compares every resolved id's version again inside the registry's own transaction for the target, before the compare-and-swap leg (`RegistryCommitAction`). Anonymous writers commit, rewind, delete and register a path again; in memory they wait for the hold, and on SQLite they may land at any moment outside the registry's transaction, a superset of what the single-writer lock allows. Proves `NoStaleBasisAdmit`, `NoMissedBasisMove`, `NoMovedTargetCasLeg`, `HoldMeansNothingWritten` and the action property `OnlyTargetWritten`. **STANDALONE**, like WorkspaceVersion: the member compare reads a row's version and registration and nothing else, so no grant or MESI state enters it; the target's grant refusals are OCC's and Fencing's and enter as refusals that write nothing. A change to `ClassifyAction` or `RegistryCommitAction`, or to the code they stand for, re-runs recipes 20–25: they are the reachability proofs for the branches those actions take. Corresponds to `check_basis` / `commit_if_basis` / `_commit_on_held_basis` in `src/ccs/coordinator/service.py`, `classify_member` in `src/ccs/core/basis.py`, `commit_cas_if_basis` in both registries, and the `/basis/*` handlers in `src/ccs/adapters/claude_code/coordinator_server.py`.
 
 ## What is deliberately out of scope
 
@@ -29,8 +30,8 @@ TLC model checking for the MESI coherence protocol, its crash-recovery extension
 | Agent-side caching / `ArtifactCache` | Data-plane concern; protocol model is control-plane only |
 | Token-savings / cost metrics | Observability, not correctness |
 | Strategy-specific behavior (lease TTL, access counts, broadcast) | Strategies compose atop the base protocol; invariants hold regardless of strategy |
-| `delete` operation | Artifact deletion invalidates all holders but does not interact with the sweep. `Artifacts` is a CONSTANT throughout the chain — live-membership guards on every inherited action would be a disproportionate rewrite. Delete-drops-history (cascade) is owned by Python tests |
-| `register_artifact` | No register action exists anywhere in the chain; Retention's initial state retains version 1, covering the trivial case. Per-capture-point coverage is owned by the Python parity suite |
+| `delete` operation | Artifact deletion invalidates all holders but does not interact with the sweep. `Artifacts` is a CONSTANT throughout the chain — live-membership guards on every inherited action would be a disproportionate rewrite. Delete-drops-history (cascade) is owned by Python tests. The standalone `BasisGate.tla`, outside the chain, models a delete and a registration again, for the basis compare only |
+| `register_artifact` | No register action exists anywhere in the MESI chain (`BasisGate.tla`, standalone, has one for registration identity only); Retention's initial state retains version 1, covering the trivial case. Per-capture-point coverage is owned by the Python parity suite |
 | Retention policy changes across runs | `MaxRetained` (K) is a per-run CONSTANT; a re-opened store is equivalent to a fresh bounded store. Policy persistence/toggles are owned by Python tests |
 | Behavioral equivalence (refinement mapping) | `Retention.tla` proves safety **preservation** — the inherited invariants re-checked with retention enabled — not behavioral equivalence to Fencing, which would need a refinement mapping |
 | Cross-**session** write skew (two sessions each read a coherent cut, then each commit a *different* artifact, interleaving) | Session commits validate per-artifact against the pinned base through the inherited version-CAS; a serialization anomaly across two sessions writing disjoint artifacts is not prevented. Distinct from atomic multi-artifact *publish* (one agent committing N artifacts as a unit), which **is** modeled — see `AtomicPublish.tla` / `NoPartialPublish` above |
@@ -71,6 +72,9 @@ formal/tla/
 ├── WorkspaceVersion.tla    # STANDALONE: workspace-restore registration (marker machine, hash filter, fence, crash/resume)
 ├── WorkspaceVersion.cfg    # TLC config: 2 members, MaxVersion=4, MaxAttempts=2 (local deep runs)
 ├── WorkspaceVersion_CI.cfg # TLC config: 2 members, MaxVersion=3, MaxAttempts=1 (CI, ~5s)
+├── BasisGate.tla           # STANDALONE: the basis check and the commit under a basis (two compares; memory and SQLite arms)
+├── BasisGate.cfg           # TLC config: 2 paths, MaxVersion=4, MaxReregistrations=2 (local deep runs)
+├── BasisGate_CI.cfg        # TLC config: 2 paths, MaxVersion=3, MaxReregistrations=1 (CI, ~10s)
 ├── lib/
 │   └── tla2tools.jar       # committed TLC binary (see version below)
 └── README.md               # this file
@@ -85,7 +89,7 @@ make tla-check
 # One of the three bins CI runs as parallel jobs (together they are tla-check)
 make tla-check-1   # EffectGate
 make tla-check-2   # Retention, Snapshot, OCC
-make tla-check-3   # Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion
+make tla-check-3   # Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion, BasisGate
 
 # Individual models
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
@@ -111,6 +115,9 @@ java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
 
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
   -config formal/tla/WorkspaceVersion_CI.cfg formal/tla/WorkspaceVersion.tla -workers auto
+
+java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
+  -config formal/tla/BasisGate_CI.cfg formal/tla/BasisGate.tla -workers auto
 ```
 
 Requires Java 17+. CI uses Temurin via `actions/setup-java`.
@@ -143,8 +150,14 @@ Requires Java 17+. CI uses Temurin via `actions/setup-java`.
 | — | `NoPartialRestoreRegistered` | WorkspaceVersion | No restore registration ever landed a strict, non-empty subset of its commit batch — the WV-layer analog of `NoPartialPublish`, one level up (recipe 12 gives it teeth) |
 | — | `NoVersionRegression` | WorkspaceVersion | A restored member's coordinator version strictly increases while carrying OLD bytes (restore-as-forward-commit) — never a decrement; mirrors `check_monotonic_version` defense-in-depth (recipe 14 gives it teeth) |
 | — | `ExactlyOnceRegistration` | WorkspaceVersion | No registration commit ever re-bumped a member already at its manifest fingerprint — the `registered` marker ∨ the hash filter covers every crash window, incl. crash-after-commit-before-marker and crash-after-marker-before-conclude (recipe 13 gives it teeth) |
+| — | `BGTypeOK` | BasisGate | State types plus well-formedness: on SQLite the registration is the row id; a recorded call has every path recorded; only a commit is admitted or writes; `committed` implies a write |
+| — | `NoStaleBasisAdmit` | BasisGate | A commit under a basis never writes its target while any compared path — a member or the target — is off its recorded version, or its recorded registration when one was recorded, whatever lands between the classification and the registry's transaction. Vacuous in the correct spec; recipes 20–23 give it teeth |
+| — | `NoMissedBasisMove` | BasisGate | At the classification instant every member off its record is named: a `proceed` means all were current, and a hold never names only some (recipes 24 and 25) |
+| — | `NoMovedTargetCasLeg` | BasisGate | The target's compare-and-swap leg never runs on a target that moved or was removed since the classification; a move the registry's compare sees is a basis move, never a `version_mismatch` refusal (recipes 20–22 reach it). The compare-and-swap preconditions run before that transaction, so on the SQLite arm a target removed before them fails them with a missing-row error and writes nothing; the model covers that as a target refusal |
+| — | `HoldMeansNothingWritten` | BasisGate | No answer that says nothing was written (`rederive`, a target refusal, the nothing-ran `version_unconfirmed`) is sent for a commit that wrote its target (recipe 26) |
+| — | `OnlyTargetWritten` | BasisGate (action property, cfg `PROPERTY`) | `[][CallerStep ⇒ …]_bgVars` — a step of the call changes no row but the target's, and the target only by its one win, from the recorded version to the next. A state invariant cannot see it (recipe 27) |
 
-"All seven" above = the MESI-chain specs (`MESI_Standalone` … `Snapshot`, plus `EffectGate` off the Fencing branch); `WorkspaceVersion` is a **standalone** module (see its base-choice header) with its own type/monotonicity analogs, listed separately.
+"All seven" above = the MESI-chain specs (`MESI_Standalone` … `Snapshot`, plus `EffectGate` off the Fencing branch); `WorkspaceVersion` is a **standalone** module (see its base-choice header) with its own type/monotonicity analogs, listed separately. `BasisGate` is standalone too, and its rows are listed separately.
 
 I7 (FlagOffByteIdentity) is a code-level property and is not modelable in TLA+.
 
@@ -191,6 +204,18 @@ I7 (FlagOffByteIdentity) is a code-level property and is not modelable in TLA+.
 | `SeamPriorRun/SeamEmpty/ReadComparands/BudgetExhausted` | `WorkspaceVersioner._registration_seam` / `_drive_registration` — the member-class partition, the seam-level EMPTY, the bounded re-drive (`MAX_RESTORE_LEG_REDRIVES`) |
 | `RegisterCommitAction` | `CoordinatorService.register_workspace_restore` — the hash filter, the service-level EMPTY, ONE `commit_all` batch (WIN/HELD/fence), `check_monotonic_version` defense-in-depth |
 | `NoPartialRestoreRegistered` / `ExactlyOnceRegistration` / `NoVersionRegression` | the Unit-5 registration suites — `tests/coordinator/test_workspace_registration.py` (both registries) + the crash/race scenarios in `tests/adapters/test_workspace_versioner.py` |
+| `RecordAction` (BasisGate) | `CoherentVolume.read_for_basis` / `CoordinatorService.basis_member` / the HTTP pre-read: one member's version and registration, at its own time |
+| `AcquireHoldAction` / `LockTimeoutAction` | `CoordinatorService._basis_hold`: the session lock, then `registry.abort_guard`. A lock not won by the deadline raises `RegistryLockTimeout`, answered as the nothing-ran hold |
+| `LookupAction` | the HTTP resolver (`_basis_resolver` in `coordinator_server.py`), one lookup per member inside the hold. The in-process door finds members by registration in one statement, which the model's one door covers. On the in-memory registry a resolve hook finds no row today and holds every member as vanished ([#768](https://github.com/Cohexa-ai/agent-coherence/issues/768)); a hold writes nothing, so the safety properties still hold, though the model does not show that hold |
+| `ClassifyAction` | `_resolve_basis`'s one `basis_rows` statement, `classify_member`, `_moved_members` |
+| `TargetPreconditionAction` | `_admit_cas` raising before the registry is called; over HTTP `_target_precondition_hold` |
+| `RegistryCommitAction` / `CasStep` | `_commit_on_held_basis` → `commit_cas_if_basis`: `_compare_basis` over the resolved ids' versions inside the lock hold (in memory) or `BEGIN IMMEDIATE` (SQLite), `ROLLBACK` + `BasisMoved` → `_moved_in_transaction`; otherwise `commit_cas`'s legs |
+| `WatchdogAction` | `_run_or_degrade` with the basis answer bodies: `commit_unconfirmed` for every commit the watchdog answers (an abort set before the guard is won runs nothing; one set later may still land); a check's watchdog answer is the nothing-compared hold |
+| `Writer*Action` (BasisGate) | a peer's `commit_cas`, `set_artifact_and_content`, `remove_artifact`, `register_artifact` / `resolve_or_register`; on SQLite, also a second read-write handle |
+| `NoStaleBasisAdmit` / `NoMovedTargetCasLeg` | the two-handle transaction tests in `tests/test_basis_gate_service.py` and `tests/test_basis_registry.py`, the shipped-backends kit (`tests/backend_conformance/test_shipped_backends.py`), and on SQLite the statement trace that pins the compare and the compare-and-swap to one `BEGIN IMMEDIATE` (`test_sqlite_compares_the_basis_and_commits_in_one_transaction`) |
+| `NoMissedBasisMove` | `tests/test_basis_gate_service.py`: every moved member named, the forced-peer check, the resolve-hook reasons |
+| `HoldMeansNothingWritten` | `tests/test_basis_gate_http.py`: a commit abandoned before or inside its hold answers outcome-unknown |
+| `OnlyTargetWritten` | `test_a_win_moves_only_the_target_and_invalidates_peers_only_on_it` in `tests/test_basis_gate_service.py` |
 
 The model abstracts away transient states — the implementation's
 `enforce_transient_timeouts` and transient-skip rule in the sweep are not modeled.
@@ -207,7 +232,7 @@ non-decreasing) holds regardless of the bound.
 
 ## CI time budget
 
-Target: **5 minutes** total across the specs run in CI (the original five measured 4min 32s sequential on the reference machine; Snapshot adds ~18s reference-equivalent on a tight 1-agent × 2-artifact config — see the Snapshot note below; WorkspaceVersion adds ~5s — its standalone base keeps the whole model two orders of magnitude below the chain specs, which is the point of the base choice). The budget stays snug; treat further spec additions as needing their own budget review. `AtomicPublish.tla` is deliberately **held out of this budget** — its write-set state space does not converge inside the 5-minute target on the reference machine, so `make tla-check` does not run it (convergence tuning is a tracked follow-up).
+Target: **5 minutes** total across the specs run in CI (the original five measured 4min 32s sequential on the reference machine; Snapshot adds ~18s reference-equivalent on a tight 1-agent × 2-artifact config — see the Snapshot note below; WorkspaceVersion adds ~5s — its standalone base keeps the whole model two orders of magnitude below the chain specs, which is the point of the base choice; BasisGate adds ~10s — standalone like WorkspaceVersion, with a CI model of about 0.2M states). The budget stays snug; treat further spec additions as needing their own budget review. `AtomicPublish.tla` is deliberately **held out of this budget** — its write-set state space does not converge inside the 5-minute target on the reference machine, so `make tla-check` does not run it (convergence tuning is a tracked follow-up).
 
 | Model | Config | Agents | Artifacts | MaxTicks | Distinct States | Wall Time |
 |-------|--------|--------|-----------|----------|----------------|-----------|
@@ -228,6 +253,11 @@ Target: **5 minutes** total across the specs run in CI (the original five measur
 | Snapshot (local) | `Snapshot.cfg` | 2 | 2 | 4 | — | minutes |
 | WorkspaceVersion (CI) | `WorkspaceVersion_CI.cfg` | — | 2 members | MaxVersion=3 | 104,738 | ~4s |
 | WorkspaceVersion (local) | `WorkspaceVersion.cfg` | — | 2 members | MaxVersion=4 | 204,216 | ~6s |
+| BasisGate (CI) | `BasisGate_CI.cfg` | — | 2 paths | MaxVersion=3 | 222,332 | ~10s |
+| BasisGate (local) | `BasisGate.cfg` | — | 2 paths | MaxVersion=4 | 3,643,896 | ~51s |
+
+BasisGate's two rows were measured 2026-12-06 on an 8-core Intel Mac under load;
+re-measure them on the reference machine.
 
 Fencing, ZombieRevoke, EffectGate, Retention and Snapshot were remeasured 2026-08-31
 (8 cores). Two changes compound here: the epoch bump on a voluntary release makes a new
@@ -272,7 +302,9 @@ request that changes nothing under `formal/tla/`, the `Makefile`, `.github/` or 
 scripts that plan and judge the run (`tools/ci_plan.py`, `tools/ci_gate_verdict.py`) skips
 them, and every other run runs all three. When a spec's time moves, rebalance the bins
 so the slowest stays near the others; `make tla-check` stays the local, sequential way
-to run everything.
+to run everything. `BasisGate` joined `tla-check-3` on 2026-12-06: by the table's
+times that bin goes from about 219s to about 229s, level with `tla-check-2` (about
+230s) and a little above `tla-check-1` (about 221s).
 
 Retention's distinct-state count **equals** Fencing's by design: the retained history is a
 deterministic function of the version window (content abstracted as the version number)
@@ -536,12 +568,136 @@ and confirm TLC finds a counterexample:
     the property sees it. (Verified 2026-11-08: violation found in <1s, 99
     distinct states.)
 
+20. **NoStaleBasisAdmit mutation (drop the compare inside the target's
+    transaction)**: In `BasisGate.tla`, replace `RegistryCommitAction`'s
+    `movedTx` definition (the lines marked `MUTANT BG-1`) with `LET movedTx ==
+    {}`, so an admitted commit goes straight to the compare-and-swap leg. Run
+    TLC on `BasisGate_CI.cfg` with `-workers 1`. TLC should fail with a
+    `NoStaleBasisAdmit` violation on a nine-state trace on the SQLite arm: the
+    caller records `p1` and the target `p2`, takes the hold, looks both up, and
+    the classification admits the commit; a writer outside the registry's
+    transaction commits `p1`; the target's compare-and-swap then wins at its own
+    unchanged version. With more workers TLC may report `NoMovedTargetCasLeg`
+    first, on a trace of the same length in which the writer moves the target
+    instead and the compare-and-swap leg meets the moved version. With `arm`
+    restricted to `"memory"` in `BGInit` the mutant passes (122,412 distinct
+    states): in memory the hold excludes every writer, so the second compare
+    matters only for a writer outside the coordinator's locks, which on SQLite
+    is a second read-write handle on the store. The matching code mutant, `moved
+    = self._compare_basis(comparands)` replaced by `moved = {}` in both
+    registries, fails
+    `test_a_move_inside_the_commit_transaction_is_labelled_by_the_classifier`,
+    `test_a_target_changed_inside_the_commit_transaction_holds_as_a_basis_move`,
+    `test_a_changed_target_is_a_basis_move` and the shipped-backends kit's
+    `test_peer_cannot_land_between_basis_compare_and_commit`. (Verified
+    2026-12-06: violation found in ~9s including JVM start, 54,543 distinct
+    states.)
+
+21. **NoStaleBasisAdmit mutation (the compare and the compare-and-swap as two
+    steps)**: In `BasisGate.tla`, add `"compared"` to `Phases` and to `Held`;
+    replace `RegistryCommitAction`'s `ELSE CasStep` (marked `MUTANT BG-2`) with
+    `ELSE /\ phase' = "compared" /\ UNCHANGED <<storeVars, recVersion,
+    recRegistration, looked, foundId, answer, wrote, flagVars>>`; and add
+    `CasAction == phase = "compared" /\ CasStep /\ UNCHANGED <<arm, mode>>` with
+    `\/ CasAction` in `BGNext`. Run TLC on `BasisGate_CI.cfg` with `-workers 1`.
+    TLC should fail with a `NoStaleBasisAdmit` violation on a ten-state trace on
+    the SQLite arm: the compare inside the transaction passes, a writer commits
+    `p1` before the compare-and-swap, and the compare-and-swap wins. With `arm`
+    restricted to `"memory"` the mutant passes (122,844 distinct states). The
+    matching code mutant ends the SQLite registry's transaction after
+    `_compare_basis` and runs `_commit_cas_in_txn` in a second one. It passes
+    the shipped-backends kit's window test, which waits for its peer inside
+    the compare, while the first transaction still holds the peer off, and
+    ends in the same state whichever side of the gap the peer lands on. It fails
+    `test_sqlite_compares_the_basis_and_commits_in_one_transaction`, which reads
+    the statements the call sends. (Verified 2026-12-06: violation found in ~9s,
+    88,460 distinct states.)
+
+22. **NoStaleBasisAdmit mutation (a commit trusts the compare inside the
+    transaction alone)**: In `ClassifyAction`, replace `IF named /= {}` (marked
+    `MUTANT BG-3`) with `IF named /= {} /\ mode = "check"`, so a commit goes on
+    whatever the classification found. Run TLC on `BasisGate_CI.cfg` with
+    `-workers 1`. TLC should fail with a `NoStaleBasisAdmit` violation on a
+    nine-state trace on the memory arm: a writer removes `p1` after the caller
+    recorded it, the lookup finds no row for it, and the version-only compare
+    inside the transaction has no comparand for an id that never resolved, so
+    the target wins with `p1` gone. The classification is what holds an input
+    that vanished or was registered again before the hold. (Verified 2026-12-06:
+    violation found in ~6s, 46,759 distinct states.)
+
+23. **NoStaleBasisAdmit mutation (two holds in memory)**: Replace
+    `WriterMayStep` (marked `MUTANT BG-4`) with `WriterMayStep == arm = "sqlite"
+    \/ phase /= "looking"`, so in memory a writer may land between the
+    classification and the registry's transaction. Run TLC on `BasisGate_CI.cfg`
+    with `-workers 1`. TLC should fail with a `NoStaleBasisAdmit` violation on a
+    nine-state trace on the memory arm: after the commit is admitted, a writer
+    registers the target again under the same id, at version 1, so the
+    version-only compare and the compare-and-swap both pass. The matching code
+    mutant, `_commit_on_held_basis` run under a second `_basis_hold`, fails
+    `test_the_basis_compare_and_the_commit_share_one_outermost_hold` on both
+    registries. (Verified 2026-12-06: violation found in ~6s, 46,838 distinct
+    states.)
+
+24. **NoMissedBasisMove mutation (versions only)**: Replace
+    `RegistrationDiffers` (marked `MUTANT BG-5`) with `RegistrationDiffers(p) ==
+    FALSE`. Run TLC on `BasisGate_CI.cfg` with `-workers 1`. TLC should fail
+    with a `NoMissedBasisMove` violation on an eight-state trace on the memory
+    arm, on a check: `p2` is recorded with its registration, registered again
+    under the same id at version 1 before the hold, and the check answers
+    `proceed`. The matching code mutant, `classify_member`'s registration arm
+    removed, fails `test_a_resolve_hook_answers_unmanaged_vanished_and_replaced`
+    and
+    `test_a_member_registered_again_before_a_resolved_commit_holds_replaced`.
+    (Verified 2026-12-06: violation found in ~4s, 20,187 distinct states.)
+
+25. **NoMissedBasisMove mutation (first move only)**: Replace `ClassifyAction`'s
+    `named` (marked `MUTANT BG-6`) with `LET named == LET m == {p \in Paths :
+    Classify(p) /= None} IN IF m = {} THEN {} ELSE {CHOOSE p \in m : TRUE}`. Run
+    TLC on `BasisGate_CI.cfg` with `-workers 1`. TLC should fail with a
+    `NoMissedBasisMove` violation on a nine-state trace on the memory arm, on a
+    check: both members move before the hold and the hold names one. The
+    matching code mutant, `_moved_members`'s result cut to its first entry,
+    fails `test_two_moved_members_are_both_named_in_request_order` on both
+    registries. (Verified 2026-12-06: violation found in ~5s, 38,782 distinct
+    states.)
+
+26. **HoldMeansNothingWritten mutation (the watchdog says nothing ran)**:
+    Replace `WatchdogAction`'s answer (marked `MUTANT BG-7`) with `answer' =
+    "version_unconfirmed"`, so a commit the watchdog answered is reported as
+    having run nothing. Run TLC on `BasisGate_CI.cfg` with `-workers 1`. TLC
+    should fail with a `HoldMeansNothingWritten` violation on a nine-state trace
+    on the memory arm: the watchdog answers a commit while its hold looks the
+    members up, and the commit then wins. The matching code mutant,
+    `_BASIS_COMMIT_DEGRADED_RESPONSE` set to the nothing-ran hold body, fails
+    `test_a_commit_abandoned_inside_its_hold_answers_outcome_unknown` and
+    `test_a_commit_abandoned_before_its_hold_answers_outcome_unknown_and_lands_nothing`.
+    (Verified 2026-12-06: violation found in ~6s, 46,522 distinct states.)
+
+27. **OnlyTargetWritten mutation (a win rewrites the inputs)**: Replace the
+    win's `version' = [version EXCEPT ![Target] = @ + 1]` (marked `MUTANT BG-8`)
+    with `version' = [p \in Paths |-> IF p = Target \/ (live[p] /\ version[p] <
+    MaxVersion) THEN version[p] + 1 ELSE version[p]]`. Run TLC on
+    `BasisGate_CI.cfg` with `-workers 1`. TLC should fail with an `Action
+    property OnlyTargetWritten is violated` error on an eight-state trace on the
+    memory arm: a commit wins and moves `p1` too. With the `PROPERTY` line
+    removed from the config the same mutant runs to completion with no error
+    (222,280 distinct states): every state invariant reads the store before the
+    step, so the failure lives in the transition. The matching code mutant,
+    every other resolved member committed after the target's win, fails
+    `test_a_win_moves_only_the_target_and_invalidates_peers_only_on_it` on both
+    registries. (Verified 2026-12-06: violation found in ~5s, 25,118 distinct
+    states.)
+
 These mutations are run manually during development to validate TLC's
 bug-detection capability. The mutated files are not committed. Recipes 5–10
 run TLC directly on their amendment's CI config (`Retention_CI.cfg` /
 `Snapshot_CI.cfg`); recipe 11 runs on `AtomicPublish.cfg`; recipes 12–14 run
 on `WorkspaceVersion_CI.cfg`; recipe 15 runs on `EffectGate_CI.cfg`; recipe 16
-runs on `ZombieRevoke_CI.cfg`; recipes 4, 17, 18 and 19 run on `Fencing_CI.cfg`.
+runs on `ZombieRevoke_CI.cfg`; recipes 4, 17, 18 and 19 run on `Fencing_CI.cfg`;
+recipes 20–27 run on `BasisGate_CI.cfg` with `-workers 1`, since with more
+workers TLC may report another violated property first (recipe 20 names one),
+and a `BasisGate.tla` mutant reaches no other spec, since the module is
+standalone.
 Mutating one amendment cannot affect the specs upstream of it, so the full
 `make tla-check` adds nothing (a `Fencing.tla` mutant does propagate to every
 downstream config, which is why `NoUnearnedCapture` is listed in each of them).

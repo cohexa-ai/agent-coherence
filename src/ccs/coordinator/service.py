@@ -2234,7 +2234,8 @@ class CoordinatorService:
         self, resolved: tuple[_ResolvedMember, ...], write: _BasisWrite
     ) -> BasisCommitResult:
         """The commit half of :meth:`commit_if_basis`, once every compared
-        member resolved unchanged. Caller holds the basis hold."""
+        member resolved unchanged. Caller holds the basis hold. Modeled in
+        ``formal/tla/BasisGate.tla``: a change here re-runs its recipes 20-25."""
         (target,) = [r for r in resolved if r.member == write.target]
         target_id = target.artifact_id
         assert target_id is not None  # an unresolved target is a classification hold

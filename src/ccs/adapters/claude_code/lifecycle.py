@@ -589,6 +589,10 @@ def _build_waiting_out_a_store_holder(
     The workspace lock can come free before the store does: a stop that meets
     a shutdown already draining returns at once. A holder still there after
     the wait is not closing, and its ``StoreHeldError`` propagates.
+
+    The caller holds the workspace lock for the coordinator's life, and the
+    coordinator is told so: a store with no writer lock of its own relies on
+    it to probe the workspace disk.
     """
     build = partial(
         CoordinatorHTTPServer,
@@ -596,6 +600,7 @@ def _build_waiting_out_a_store_holder(
         port=0,
         bind_host=bind_host,
         on_migrated=partial(_log_store_migration, coordinator_root),
+        holds_workspace_lock=True,
     )
     return open_waiting_out_a_holder(
         build, cfg.store_holder_wait_sec, cfg.port_file_retry_interval_sec

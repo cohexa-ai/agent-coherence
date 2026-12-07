@@ -41,6 +41,7 @@ from ccs.cli._coherence_client import err, escape_nonprintable
 from ccs.coordinator.fold_merge import index_key_of
 from ccs.core.exceptions import (
     HOLD_INPUT_VANISHED,
+    BackendBindRefused,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
@@ -1087,11 +1088,12 @@ _REFUSE_MODE_FIX = (
 
 
 def _serve_or_exit(server: FastMCP) -> None:
-    """Serve over stdio. Two refusals the lifespan's attach raises before
+    """Serve over stdio. Three refusals the lifespan's attach raises before
     anything is served end on one stderr line and exit 2, as a refused
     ``.coherence`` does: a refuse-mode start the coordinator cannot honour,
-    and a policy file the start cannot load, lock or write (#499), whose text
-    names the workspace and the file."""
+    a policy file the start cannot load, lock or write (#499), whose text
+    names the workspace and the file, and a coordinator refused for the
+    registry backend this environment selects."""
     try:
         server.run(transport="stdio")
     except* RefuseModeUnsupported as refused:
@@ -1103,6 +1105,12 @@ def _serve_or_exit(server: FastMCP) -> None:
         # The workspace path in this text can hold any character, and a host
         # runs the server unattended: escaped, it cannot drive a terminal or
         # split a log line.
+        err(f"{SERVER_NAME}: {escape_nonprintable(str(refused.exceptions[0]))}")
+        raise SystemExit(2) from None
+    except* BackendBindRefused as refused:
+        # The refusal can name a path in the workspace, and a host runs the
+        # server unattended: escaped, it cannot drive a terminal or split a
+        # log line.
         err(f"{SERVER_NAME}: {escape_nonprintable(str(refused.exceptions[0]))}")
         raise SystemExit(2) from None
 
