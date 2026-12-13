@@ -148,14 +148,17 @@ BASIS_MAX_BOUND_IDS = 999
 
 @dataclass(frozen=True)
 class BasisRow:
-    """One row a basis lookup found: its id, exact name, current version and
-    the registration it carries, a UUID in canonical dashed form that changes
-    whenever a path is registered again."""
+    """One row a basis lookup found: its id, exact name, current version, the
+    registration it carries, a UUID in canonical dashed form that changes
+    whenever a path is registered again, and the content hash its last write
+    recorded (``None`` when none was). A backend that leaves the hash unset
+    holds every member that names one as having no recorded hash."""
 
     artifact_id: UUID
     name: str
     version: int
     registration: str
+    content_hash: str | None = None
 
 
 @dataclass(frozen=True)

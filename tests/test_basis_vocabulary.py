@@ -8,7 +8,9 @@ addition fails here rather than un-matching a consumer's branch.
 
 from __future__ import annotations
 
+import hashlib
 import pickle
+from dataclasses import replace
 from uuid import UUID
 
 import pytest
@@ -23,6 +25,7 @@ from ccs.core.basis import (
     BasisMember,
     CheckedMember,
     CommittedTarget,
+    EffectBasisMember,
     MovedMember,
     ResolvedRow,
     TargetRefusal,
@@ -30,6 +33,7 @@ from ccs.core.basis import (
 )
 from ccs.core.exceptions import (
     BASIS_HOLD_REASONS,
+    BASIS_MEMBER_CONTENT_DIFFERS,
     BASIS_MEMBER_REPLACED,
     BASIS_MEMBER_UNMANAGED,
     HOLD_REASONS,
@@ -39,6 +43,7 @@ from ccs.core.exceptions import (
 
 REG_A = "6f1c2b9e-3d4a-4f5b-8c7d-9e0a1b2c3d4e"
 REG_B = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c3d"
+HASH_A = hashlib.sha256(b"a").hexdigest()
 
 _FROZEN_BASIS_HOLD_REASONS = frozenset(
     {
@@ -47,6 +52,8 @@ _FROZEN_BASIS_HOLD_REASONS = frozenset(
         "version_unconfirmed",
         "basis_member_unmanaged",
         "basis_member_replaced",
+        "basis_member_content_differs",
+        "content_claim_absent",
     }
 )
 _FROZEN_TARGET_REFUSALS = frozenset(
@@ -63,24 +70,28 @@ _FROZEN_TARGET_REFUSALS = frozenset(
 # --------------------------------------------------------------------- sets
 
 
-def test_basis_hold_reasons_equal_the_frozen_five() -> None:
+def test_basis_hold_reasons_equal_the_frozen_seven() -> None:
     assert BASIS_HOLD_REASONS == _FROZEN_BASIS_HOLD_REASONS
-    assert len(BASIS_HOLD_REASONS) == 5
+    assert len(BASIS_HOLD_REASONS) == 7
 
 
 def test_the_shared_reasons_are_the_fence_constants() -> None:
     assert exc.HOLD_VERSION_MOVED in BASIS_HOLD_REASONS
     assert exc.HOLD_INPUT_VANISHED in BASIS_HOLD_REASONS
     assert exc.HOLD_VERSION_UNCONFIRMED in BASIS_HOLD_REASONS
+    assert exc.HOLD_CONTENT_CLAIM_ABSENT in BASIS_HOLD_REASONS
+    assert len(BASIS_HOLD_REASONS & HOLD_REASONS) == 4
     assert BASIS_HOLD_REASONS - HOLD_REASONS == {
         BASIS_MEMBER_UNMANAGED,
         BASIS_MEMBER_REPLACED,
+        BASIS_MEMBER_CONTENT_DIFFERS,
     }
 
 
-def test_the_fence_hold_set_gains_neither_new_string() -> None:
+def test_the_fence_hold_set_gains_none_of_the_basis_strings() -> None:
     assert BASIS_MEMBER_UNMANAGED not in HOLD_REASONS
     assert BASIS_MEMBER_REPLACED not in HOLD_REASONS
+    assert BASIS_MEMBER_CONTENT_DIFFERS not in HOLD_REASONS
     assert len(HOLD_REASONS) == 9
 
 
@@ -110,6 +121,35 @@ def test_member_accepts_no_registration_and_defaults_to_a_file() -> None:
     member = BasisMember("spec.md", 4)
     assert member.registration is None
     assert member.name_kind == "file"
+    assert member.content_hash is None
+
+
+@pytest.mark.parametrize("content_hash", [HASH_A, "f" * 64])
+def test_member_keeps_a_lowercase_sha256_hex_hash_as_given(content_hash: str) -> None:
+    assert BasisMember("spec.md", 4, content_hash=content_hash).content_hash == content_hash
+
+
+@pytest.mark.parametrize(
+    "content_hash",
+    [
+        "",
+        HASH_A[:63],
+        HASH_A + "0",
+        "g" * 64,
+        HASH_A.upper(),
+        HASH_A + "\n",
+        " " + HASH_A[1:],
+        "sha256:" + HASH_A,
+        7,
+        True,
+        HASH_A.encode(),
+        [HASH_A],
+        {"sha256": HASH_A},
+    ],
+)
+def test_member_rejects_a_hash_that_is_not_lowercase_sha256_hex(content_hash: object) -> None:
+    with pytest.raises(ValueError):
+        BasisMember("spec.md", 4, content_hash=content_hash)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("version", [0, -1, 2**63, True, 1.0, "3", None])
@@ -144,10 +184,30 @@ def test_member_canonicalises_every_registration_spelling_to_one_string() -> Non
     assert {BasisMember("a", 1, s).registration for s in spellings} == {REG_A}  # type: ignore[arg-type]
 
 
-def test_member_rebuilds_from_its_own_wire_fields() -> None:
-    member = BasisMember("cfg", 3, REG_A, "key")
+@pytest.mark.parametrize("content_hash", [None, HASH_A])
+def test_member_rebuilds_from_its_own_wire_fields(content_hash: str | None) -> None:
+    member = BasisMember("cfg", 3, REG_A, "key", content_hash=content_hash)
     assert BasisMember(**member.to_wire()) == member
     assert BasisMember.from_wire(member.to_wire()) == member
+
+
+def test_member_wire_form_carries_the_hash_key_only_when_a_hash_is_named() -> None:
+    assert BasisMember("cfg", 3, REG_A).to_wire() == {
+        "path": "cfg",
+        "version": 3,
+        "registration": REG_A,
+        "name_kind": "file",
+    }
+    hashed = BasisMember("cfg", 3, REG_A, content_hash=HASH_A).to_wire()
+    assert hashed.pop("content_hash") == HASH_A
+    assert hashed == BasisMember("cfg", 3, REG_A).to_wire()
+
+
+def test_a_hashed_member_does_not_convert_to_an_effect_basis_member() -> None:
+    hashed = BasisMember("cfg", 3, REG_A, content_hash=HASH_A)
+    with pytest.raises(TypeError):
+        EffectBasisMember(**hashed.to_wire())
+    EffectBasisMember(**replace(hashed, content_hash=None).to_wire())
 
 
 # --------------------------------------------------------------- classifier
@@ -264,6 +324,12 @@ def test_an_answer_name_outside_proceed_and_hold_is_refused(answer: object) -> N
         BasisCheckAnswer.from_wire({"answer": answer})
     with pytest.raises(ValueError):
         BasisCommitAnswer.from_wire({"answer": answer})
+
+
+@pytest.mark.parametrize("reason", ["basis_member_content_differs", "content_claim_absent"])
+def test_a_content_hold_names_an_unmoved_version(reason: str) -> None:
+    moved = MovedMember("a", 4, 4, reason)
+    assert MovedMember.from_wire(moved.to_wire()) == moved
 
 
 def test_a_moved_member_with_a_reason_outside_the_set_is_refused() -> None:

@@ -4558,14 +4558,18 @@ if isinstance(outcome, CasCommitResult):
     print("committed at version", outcome.version)
 ```
 
-`BasisMember(path, version, registration=None, name_kind="file")`, from
-`ccs.core.basis`, is frozen and checked when it is built: `path` is a non-empty
-string; `version` is an integer from 1 to 9223372036854775807, never a `bool`
-and never `0`, the "could not resolve" sentinel; `registration` is a UUID, as a
-`UUID` or a string, kept in canonical dashed form; `name_kind` is `"file"` or
-`"key"`. A member that could only hold is never built. Its four fields are its
-wire form: `to_wire()` returns them as a dict, and `BasisMember(**fields)` or
-`BasisMember.from_wire(fields)` builds the member again.
+`BasisMember(path, version, registration=None, name_kind="file", *,
+content_hash=None)`, from `ccs.core.basis`, is frozen and checked when it is
+built: `path` is a non-empty string; `version` is an integer from 1 to
+9223372036854775807, never a `bool` and never `0`, the "could not resolve"
+sentinel; `registration` is a UUID, as a `UUID` or a string, kept in canonical
+dashed form; `name_kind` is `"file"` or `"key"`; `content_hash` is `None` or a
+lowercase SHA-256 hex digest (see
+[Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read)).
+A member that could only hold is never built. Its fields are its wire form:
+`to_wire()` returns them as a dict, with `content_hash` only when one is named,
+and `BasisMember(**fields)` or `BasisMember.from_wire(fields)` builds the
+member again.
 
 **The registration** is an opaque string that changes when the path's record
 is registered again. A path that is deleted and registered again restarts at
@@ -4618,6 +4622,57 @@ registration beside the version; see
 
 A member built by hand may leave the registration out over HTTP and on
 `CoherentVolume`. It is then compared by version only.
+
+### Naming the content hash of what you read
+
+A version says which commit was current when you read, not which bytes you
+built from. A caller that reads the version again after a peer's commit, but
+writes a payload built from its older copy, passes a version-only check. In
+process, a member can also name the content hash of the bytes the work was
+built from:
+
+```python
+import dataclasses
+import hashlib
+
+member = dataclasses.replace(
+    service.basis_member(plan_id).member,
+    content_hash=hashlib.sha256(bytes_built_from).hexdigest(),
+)
+```
+
+Hash the bytes you built from yourself. Copying `content_hash` from
+`basis_member` proves nothing about the bytes you hold. When the member's
+version and registration are current, the check and the commit compare the
+named hash with the one the coordinator records for that version. A different
+recorded hash holds with `basis_member_content_differs`. No recorded hash
+(none, empty, or the all-`f` placeholder) holds with `content_claim_absent`.
+Both recover with `rederive`. A held commit writes nothing. A moved version
+keeps its own reason whatever hash is named. A member that names no hash is
+compared as before.
+
+What the hash does not cover:
+
+- **It is what the last committer reported.** An in-process `commit()` that
+  passes no hash keeps the previous one, and the framework adapters' writes
+  commit that way. After such a commit, a caller naming the hash of the bytes
+  from before it proceeds, and a commit built from those bytes lands. A caller
+  naming the true hash of the current bytes holds with
+  `basis_member_content_differs`, and reading again cannot clear that until a
+  commit records a hash. Name a hash only for an input whose every writer
+  records one.
+- **An edit made outside the coordinator** moves neither the version nor the
+  recorded hash, so it is not seen.
+- **It checks what you read, not what you write.** Naming the hash of fresh
+  bytes while writing a payload built from stale ones still lands.
+- **The service compares it before the commit**, not inside the registry's
+  own compare. A commit landing in between moves the version, and that
+  compare still holds it.
+- **Effect records keep no hash.** Converting a member that names one to an
+  `EffectBasisMember` raises `TypeError`. Drop it first with
+  `dataclasses.replace(member, content_hash=None)`.
+- **In process only.** `POST /basis/check` and `POST /basis/commit` refuse a
+  member that names a hash with `400`, so `CoherentVolume` raises on one.
 
 ### Checking a basis
 
@@ -4689,8 +4744,8 @@ The check changes no read, baseline or handoff state in the volume.
 This vocabulary answers its own question, "is every input still what I read?",
 not the effect fence's "may this effect still fire under the grant I read it
 with?", and it is not the fence's
-[published vocabulary](#hold-reasons--the-published-vocabulary). Three tokens
-are shared with the fence by value and mean the same thing there; two are its
+[published vocabulary](#hold-reasons--the-published-vocabulary). Four tokens
+are shared with the fence by value and mean the same thing there; three are its
 own; none of the fence's grant reasons arrive here. **`input_vanished` here
 excludes untracked paths**: the fence folds an untracked path into it, while a
 basis check reports it as `basis_member_unmanaged`, because the remedy differs.
@@ -4703,6 +4758,8 @@ a hold.
 | `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name | `rederive` | read the input again and redo the work |
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
+| `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one (in process only) | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
+| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with (in process only) | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
 | `version_unconfirmed` | nothing was compared: the coordinator could not take its locks in time, its watchdog answered, or its handler failed | `retry` | send the same request again later |
 
 `rederive` means an input moved: read the inputs again, redo the work, and
@@ -4713,8 +4770,10 @@ and the map from reason to class is `BASIS_RECOVERY` in `ccs.core.basis`.
 
 Each moved member carries exactly one reason. When several apply, the first in
 this order is the answer: `basis_member_unmanaged`, `basis_member_replaced`,
-`input_vanished`, `version_moved`. `version_unconfirmed` belongs to the whole
-request, never to a member.
+`input_vanished`, `version_moved`, then the content-hash reasons
+`content_claim_absent` or `basis_member_content_differs`, which a member can
+only get when its version is current. `version_unconfirmed` belongs to the
+whole request, never to a member.
 
 ### Committing under a basis
 
@@ -4971,6 +5030,7 @@ reads a pre-read that sends the field alone as a hook read. Send
 | deleted, then registered again | hold `basis_member_replaced` | hold `basis_member_replaced` | hold `basis_member_replaced` |
 | deleted, then written again by `CCSStore` under the same id at the same version | hold `basis_member_replaced`: the in-memory token changed | n/a | n/a |
 | a byte-identical re-save | hold `version_moved` | hold `version_moved` | hold `version_moved` |
+| a member names a content hash the coordinator does not record | hold `basis_member_content_differs`, or `content_claim_absent` when it records none | `400`: the field is refused | raises: the route answers `400` |
 | a member built by hand with no registration | `ValueError`: required in process | compared by version only | compared by version only |
 | tracked and seen, but no content recorded yet | n/a | the pre-read reports `"registration": null`; a member built by hand is compared by version | `read_for_basis` raises until a commit records content |
 | version `0` in a member | `ValueError` | `400` | `ValueError` before sending |
@@ -5004,9 +5064,12 @@ hold; the figures do not include the wait for the locks.
   that follows is not part of the check. When the act is a write of one file,
   use `commit_if_basis`, which compares the basis and commits the target in one
   step.
-- **Versions and registrations only.** No content hash is compared, so a
-  byte-identical re-save moves the version and holds. The ownership generation
-  is not compared either: a sweep that reclaims a grant moves the generation
+- **Versions and registrations, and a content hash only where a member names
+  one.** A byte-identical re-save moves the version and holds, whatever hash a
+  member names; see
+  [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read)
+  for what the hash does not cover. The ownership generation is not compared
+  either: a sweep that reclaims a grant moves the generation
   without moving the version, so a basis still proceeds after it, where the
   [effect fence](#effect-fence-over-http) holds.
 - **Act on the recorded bytes.** Grant state is not consulted, so a peer's

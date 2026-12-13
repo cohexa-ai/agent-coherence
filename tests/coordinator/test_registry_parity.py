@@ -368,6 +368,7 @@ _COLLECTED = {
     ),
     "tests.test_basis_registry": (
         "test_basis_rows_changes_nothing",
+        "test_basis_rows_carry_the_recorded_content_hash",
         "test_a_moved_basis_writes_nothing_and_counts_no_conflict",
         "test_a_changed_target_is_a_basis_move",
         "test_an_unchanged_basis_wins_as_commit_cas_does",
@@ -375,6 +376,14 @@ _COLLECTED = {
         "test_a_record_written_only_by_compare_and_swap_works_as_a_member",
         "test_a_target_listed_at_another_version_is_refused",
         "test_more_ids_than_one_statement_binds_are_refused",
+    ),
+    "tests.test_basis_gate_service": (
+        "test_a_member_naming_the_recorded_hash_proceeds_and_commits",
+        "test_a_member_built_from_bytes_no_longer_recorded_holds_and_writes_nothing",
+        "test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent",
+        "test_a_moved_version_keeps_its_reason_whatever_hash_is_named",
+        "test_a_version_move_and_a_content_difference_are_both_named_in_request_order",
+        "test_a_target_outside_the_basis_naming_another_hash_holds_on_the_target",
     ),
     "tests.test_foreign_write_instrumentation": (
         "test_an_unknown_outcome_is_refused",

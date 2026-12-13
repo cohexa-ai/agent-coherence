@@ -67,8 +67,10 @@ _EXPECTED_HOLD_REASONS: frozenset[str] = frozenset({
     "basis_member_unmanaged",
     "basis_member_replaced",
     "version_unconfirmed",
+    "basis_member_content_differs",
+    "content_claim_absent",
 })
-_EXPECTED_HOLD_REASON_COUNT = 5
+_EXPECTED_HOLD_REASON_COUNT = 7
 
 # The row that pins each reason the harness can reach. A reason may appear in
 # other rows too; this is the one whose removal must turn the coverage test red.
@@ -86,7 +88,12 @@ _EXCLUDED_REASONS: dict[str, str] = {
     # answers it, and the harness cannot hold the registry lock. Pinned by the
     # stalled-registry tests in tests/test_basis_gate_http.py.
     "version_unconfirmed": "degraded: the registry lock is not won inside the deadline",
+    # A member that names a content hash; the /basis routes do not accept one
+    # yet. Pinned by the content-hash tests in tests/test_basis_gate_service.py.
+    "basis_member_content_differs": "a member hash, which the routes refuse",
+    "content_claim_absent": "a member hash, which the routes refuse",
 }
+_MEMBER_HASH_EXCLUSIONS = frozenset({"basis_member_content_differs", "content_claim_absent"})
 
 _CHECK_ROUTE = "/basis/check"
 _COMMIT_ROUTE = "/basis/commit"
@@ -221,9 +228,10 @@ def test_every_hold_reason_has_its_row_or_a_named_exclusion() -> None:
         f"{sorted(BASIS_HOLD_REASONS - rows - excluded)}; unknown names: "
         f"{sorted((rows | excluded) - BASIS_HOLD_REASONS)}"
     )
-    assert excluded == {"version_unconfirmed"}, (
-        "the only exclusion is the degraded hold; any other is a new decision "
-        "and needs its reason written into _EXCLUDED_REASONS"
+    assert excluded == {"version_unconfirmed"} | _MEMBER_HASH_EXCLUSIONS, (
+        "the only exclusions are the degraded hold and the member-hash holds the "
+        "routes cannot carry yet; any other is a new decision and needs its "
+        "reason written into _EXCLUDED_REASONS"
     )
 
     by_name = _by_name()

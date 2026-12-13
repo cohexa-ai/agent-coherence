@@ -462,6 +462,7 @@ class ArtifactRegistry:
                     name=record.artifact.name,
                     version=record.artifact.version,
                     registration=record.registration,
+                    content_hash=record.artifact.content_hash,
                 )
                 for artifact_id, record in self._records.items()
                 if record.registration in wanted_registrations

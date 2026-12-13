@@ -57,7 +57,7 @@ from ccs.core.types import (
 )
 
 _SQL_BASIS_ROWS = (
-    "SELECT artifact_id, name, version FROM {sch}.artifacts "
+    "SELECT artifact_id, name, version, content_hash FROM {sch}.artifacts "
     "WHERE tenant_id = %s AND (artifact_id = ANY(%s) OR name = ANY(%s))"
 )
 
@@ -294,8 +294,14 @@ class _ArbitrationMixin(_CounterMixin):
             return []
         rows = self._read(_SQL_BASIS_ROWS, row_ids, wanted)
         return [
-            BasisRow(artifact_id=UUID(hex=row_id), name=name, version=version, registration=str(UUID(hex=row_id)))
-            for row_id, name, version in rows
+            BasisRow(
+                artifact_id=UUID(hex=row_id),
+                name=name,
+                version=version,
+                registration=str(UUID(hex=row_id)),
+                content_hash=content_hash or None,
+            )
+            for row_id, name, version, content_hash in rows
         ]
 
     def commit_all(

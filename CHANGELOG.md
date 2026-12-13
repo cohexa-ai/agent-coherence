@@ -8,6 +8,22 @@ Alpha — APIs may change before `v1.0`.
 
 ### Added
 
+- **A basis member can name the content hash of the bytes the work was built
+  from, in process
+  ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
+  `BasisMember` takes a keyword-only `content_hash`, a lowercase SHA-256 hex
+  digest checked when the member is built. When the member's version and registration are current,
+  `CoordinatorService.check_basis` and `commit_if_basis` hold with the new
+  reason `basis_member_content_differs` if the coordinator records another hash,
+  and with `content_claim_absent` if it records none; both recover with
+  `rederive`, and a held commit writes nothing. A member that names no hash is
+  compared as before. The recorded hash is whatever the last committer
+  reported: after an in-process `commit()` that passes none, a member naming
+  the hash of the older bytes still proceeds, so name a hash only for an input
+  whose every writer records one. An edit made outside the coordinator moves
+  neither the hash nor the version. The HTTP routes still refuse a member that
+  names a hash. See
+  [Naming the content hash of what you read](docs/guide.md#naming-the-content-hash-of-what-you-read).
 - **The effect gate's `effect=` form, the HTTP effect fence and the
   `swg_gate` MCP tool are documented and tested as pre-fire verdicts that
   record nothing about an effect or its outcome.** After a `proceed`, a
@@ -401,6 +417,10 @@ Alpha — APIs may change before `v1.0`.
 
 ### Changed
 
+- **`BasisRow` carries the recorded `content_hash`
+  ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
+  The shipped registries fill it from `basis_rows`. A third-party backend that leaves it
+  unset holds every member that names a hash with `content_claim_absent`.
 - **A Claude Code edit the coordinator did not decide now tells the model.**
   A `pre-edit` sent to a running coordinator that answered with a `5xx` (every
   handler busy, a failure inside the coordinator, a stop or a migration drain)

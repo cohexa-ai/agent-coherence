@@ -152,6 +152,22 @@ def test_basis_rows_changes_nothing(registry) -> None:
     assert _everything_on(registry, target, agents) == before
 
 
+def test_basis_rows_carry_the_recorded_content_hash(registry) -> None:
+    """Each row carries the hash its last write recorded, whether found by
+    registration or by name, and a row registered with none reads as no claim."""
+    committed = _register(registry, "brief.md")
+    _peer_commit(registry, committed, expected=1)
+    _register(registry, "spec.md")
+    registry.register_artifact(Artifact(id=uuid4(), name="bare.md", version=1), content="")
+
+    by_registration = registry.basis_rows([_registration(registry, n) for n in ("brief.md", "spec.md")], ())
+    by_name = registry.basis_rows((), ("brief.md", "spec.md"))
+    for rows in (by_registration, by_name):
+        assert {row.name: row.content_hash for row in rows} == {"brief.md": "peer-1", "spec.md": "h-spec.md"}
+    (bare,) = registry.basis_rows((), ("bare.md",))
+    assert bare.content_hash is None, bare
+
+
 # ---------------------------------------------------------------------------
 # a moved basis writes nothing
 # ---------------------------------------------------------------------------
