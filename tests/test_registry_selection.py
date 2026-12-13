@@ -2016,6 +2016,14 @@ def test_a_first_start_pins_the_store_id_the_guides_query_reads_as_the_coordinat
     assert rows == [(read_pin(tmp_path).store,)]
 
 
+def test_the_guide_gives_the_query_the_live_test_reads_a_stores_id_with() -> None:
+    """The query an operator copies from the guide is the one a live test
+    runs as the coordinator's login against a first start's pin."""
+    guide = (Path(__file__).resolve().parents[1] / "docs" / "guide.md").read_text()
+    query = _STORE_ID_SQL.format(schema="<schema>")
+    assert " ".join(query.split()) + ";" in " ".join(guide.split())
+
+
 def _a_tool_reporting(directory: Path, name: str, version_line: str) -> Path:
     """An executable ``name`` in ``directory`` that prints ``version_line``."""
     tool = directory / name

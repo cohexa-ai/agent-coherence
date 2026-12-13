@@ -311,10 +311,16 @@ Alpha — APIs may change before `v1.0`.
   holding more privilege than the provisioning script grants the coordinator
   role; the coordinator always binds with it. The first Postgres start that
   passes every check writes `.coherence/registry-backend.json`, which pins
-  the workspace to Postgres under a tenant of its own and stamps the
-  workspace root and the host. A start on SQLite in a pinned workspace, a
-  start from a copy at another root or on another host, and a start whose pin
-  cannot be read are refused. A start that cannot serve from the store it
+  the workspace to Postgres under a tenant of its own, stamps the
+  workspace root and the host, and records the id of the store it bound,
+  in a pin format numbered from 1. A start on SQLite in a pinned workspace,
+  a start from a copy at another root or on another host, and a start whose
+  pin cannot be read are refused, and so is a pinned start bound to another
+  store: another database, another schema, or the same schema provisioned
+  again (`store_refused`, before it serves, leaving the pin as it was). A
+  store restored from `pg_dump`, or upgraded with `render_upgrade_sql`,
+  keeps its id; `PostgresArtifactRegistry.store_incarnation` reports the
+  bound store's id. A start that cannot serve from the store it
   selects raises `BackendBindRefused` (`ccs.core.exceptions`) with one of
   eleven causes in `BIND_REFUSAL_CAUSES`, and never falls back to SQLite; a
   backend that lacks a member the coordinator calls, or does not declare

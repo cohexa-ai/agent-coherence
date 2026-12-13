@@ -635,6 +635,23 @@ file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
 
+### Workspace backend pin
+
+The first Postgres start that passes every check pins the workspace to
+Postgres ([The workspace pin](guide.md#the-workspace-pin)).
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Backend pin | `<workspace>/.coherence/registry-backend.json` | `0600` | The pin's format, `postgres`, the workspace's tenant, the workspace root as the disk spells it, a host stamp (the SHA-256 of the machine id and the hostname, never either one) and the bound store's id. Never the URL, the user or the password |
+
+A start writes it through a private temporary file renamed into place, syncing
+both, so a reader finds no pin or the whole pin. It is never rewritten, and
+nothing in the library removes it. A start reads it without following a
+link, and refuses one that is a link, not a regular file, or not exactly a
+pin it would write (`pin_unreadable`). The store's id is the one every
+coordinator reads from the store at bind; it names the store and grants
+nothing.
+
 ### Effect-outcome records
 
 Registry schema 11 adds an `effect_records` table to every SQLite store. A
