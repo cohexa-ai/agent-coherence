@@ -62,10 +62,12 @@ from ccs.mcp.server import (
     _STATUS_DESC,
     _WRITE_DESC,
     INSTRUCTIONS,
+    _do_gate,
     _do_reacquire,
     _do_read,
     _do_write,
     _do_write_cas,
+    build_server,
 )
 from ccs.mcp.session import OnHeld, SessionConfig
 
@@ -808,3 +810,42 @@ def test_write_cas_refusal_carries_no_pair_keys(tmp_path: Path, fast_cfg: Lifecy
         assert not set(_PAIR_KEYS) & set(sc)
     finally:
         stop_coordinator(tmp_path)
+
+
+# --- swg_gate answers a pre-fire verdict and nothing else ---------------------
+
+# Fields that belong to an effect-outcome record, never to a verdict.
+_RECORD_KEYS = ("state", "record", "idempotency_key", "payload_digest")
+
+
+def test_gate_proceed_carries_the_verdict_and_no_outcome_record_field(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """Permanent: swg_gate is a pre-fire verdict and records nothing about the
+    effect or its outcome. Its proceed answer is exactly the decision and the
+    comparands it checked; an outcome is recorded only through the
+    effect-outcome record's own verbs, never answered here."""
+    _seed(tmp_path)
+    config = _config(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        read = _do_read(vol, config, "data/shared.txt").structuredContent
+        result = _do_gate(vol, config, "data/shared.txt", read["version"], read["owner_generation"])
+
+        assert result.isError is False
+        body = result.structuredContent
+        assert set(body) == {"decision", "path", "version", "owner_generation"}
+        assert body["decision"] == "proceed"
+        assert not set(_RECORD_KEYS) & set(body)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_gate_takes_no_effect_record_input() -> None:
+    """Permanent: swg_gate takes the path and the comparands only, so no
+    caller can hand it a key or digest to record an outcome under."""
+    tools = {tool.name: tool for tool in asyncio.run(build_server().list_tools())}
+
+    assert set(tools["swg_gate"].inputSchema["properties"]) == {
+        "path", "expected_version", "expected_generation",
+    }
