@@ -1,6 +1,6 @@
 {
   "name": "effect-fence-proceed-ignores-effect-record-fields",
-  "description": "Permanent: the effect fence is a pre-fire verdict and records nothing about the effect or its outcome. The request is the all-legs-confirmed proceed request plus the two fields an effect-outcome record is keyed and checked by, idempotency_key and payload_digest. The route reads neither: the answer is the same proceed envelope, verdict only, with no record, state, key or digest echoed back. An outcome is recorded only through the effect-outcome record's own verbs, so a fence that began, read or answered a record for these fields turns this fixture red.",
+  "description": "Permanent: the effect fence is a pre-fire verdict and records nothing about the effect or its outcome. The request is the all-legs-confirmed proceed request plus the two fields an effect-outcome record is keyed and checked by, idempotency_key and payload_digest. The route reads neither: the answer is the same proceed envelope, verdict only, with no record, state, key or digest echoed back. An outcome is recorded only through the effect-outcome record's own verbs. This fixture sees only the answer: a fence that answered a record, state, key or digest for these fields, or answered anything else, turns it red. That the fence stores no record is pinned by test_a_fence_call_with_effect_record_fields_stores_no_effect_record.",
   "setup": {
     "tracked": ["docs/**"],
     "files": {
