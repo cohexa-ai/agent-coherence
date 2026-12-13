@@ -143,7 +143,10 @@ artifacts row's ``commit_token`` and the agent_states row's ``agent``. A CHECK
 refuses any anchor row in the reserved tenant, so every function the script
 renders raises on the key and cannot change these rows. A different id means
 the store was wiped or provisioned again; the same id proves nothing more,
-since a copy of the database carries it too.
+since a copy of the database carries it too. An upgrade keeps the id:
+:func:`render_upgrade_sql` touches neither row, and an upgrade script must
+never change them, since whatever recorded the store's id would otherwise
+take the upgraded store for another one.
 
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:

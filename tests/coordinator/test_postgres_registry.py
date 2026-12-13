@@ -305,6 +305,55 @@ def test_a_session_without_the_configured_timeouts_is_refused() -> None:
     assert reg.coordinator_epoch == UUID(int=5).hex
 
 
+def _bound_to(token: str) -> PostgresArtifactRegistry:
+    """A registry whose bind check read ``token`` as the store's incarnation."""
+    reg = _bind_probe()
+    reg._check_session(_ScriptedConnection(row=_bind_row(token=token)))  # noqa: SLF001
+    return reg
+
+
+@pytest.mark.parametrize("spelling", [str(UUID(int=5)), str(UUID(int=5)).upper(), UUID(int=5).hex])
+def test_the_store_incarnation_is_the_bind_tokens_hex_however_spelled(spelling: str) -> None:
+    """The workspace pin records this value, so it is one spelling: 32
+    lowercase hex digits, whatever form the store's token took."""
+    assert _bound_to(spelling).store_incarnation == UUID(int=5).hex
+    assert re.fullmatch(r"[0-9a-f]{32}", UUID(int=5).hex)
+
+
+def test_the_store_incarnation_does_not_follow_the_coordinator_epoch(monkeypatch) -> None:
+    """The coordinator epoch is the registry contract's, free to change what
+    it reports; the store's incarnation is read from the bind alone."""
+    monkeypatch.setattr(PostgresArtifactRegistry, "coordinator_epoch", property(lambda self: "7" * 32))
+    reg = _bound_to(str(UUID(int=5)))
+    assert reg.coordinator_epoch == "7" * 32
+    assert reg.store_incarnation == UUID(int=5).hex
+
+
+@pytest.mark.parametrize("token", ["not-a-uuid", "", "5" * 31])
+def test_a_malformed_incarnation_token_is_refused_as_a_store_refusal(token: str) -> None:
+    """A token the store holds but that is no UUID is a store this binding
+    cannot identify: refused with the binding's own words, never the token,
+    and carried to the start as a store refusal."""
+    from ccs.coordinator.backend_selection import (  # noqa: PLC0415
+        BIND_CAUSE_STORE_REFUSED,
+        POSTGRES_BACKEND,
+        BackendBindRefused,
+        BackendSelection,
+        _bind_postgres,
+    )
+
+    with pytest.raises(pg_registry.PostgresBindingError, match="incarnation") as raised:
+        _bound_to(token)
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    if token:
+        assert token not in str(raised.value)
+
+    selection = BackendSelection(kind=POSTGRES_BACKEND, url=_PLAIN_DSN, schema=_SCHEMA)
+    with pytest.raises(BackendBindRefused) as refused:
+        _bind_postgres(lambda config: _bound_to(token), selection, _TENANT)
+    assert refused.value.cause == BIND_CAUSE_STORE_REFUSED
+
+
 # What the two refusals say: the store must be provisioned again, and the
 # privilege rule a login broke.
 _CATALOG_RULE = "lacks a function this registry calls"
@@ -313,12 +362,11 @@ _PASSWORD = "pw-read-from-a-file"
 _PLAIN_DSN = "postgresql://ccs@127.0.0.1:1/ccs"
 
 
-def _bind_row(functions_present: bool = True, over_privileged: bool = False) -> tuple:
+def _bind_row(functions_present: bool = True, over_privileged: bool = False, token: str = str(UUID(int=5))) -> tuple:
     """The bind statement's answer for a store this registry was written for,
-    then whether every function it calls resolves and whether the login holds
-    more than the coordinator role, then the server's fsync and
-    synchronous_commit."""
-    token = str(UUID(int=5))
+    holding incarnation ``token``, then whether every function it calls
+    resolves and whether the login holds more than the coordinator role, then
+    the server's fsync and synchronous_commit."""
     return ("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, functions_present, over_privileged, "on", "on")
 
 
@@ -412,6 +460,7 @@ def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
     """Python 3.11 checks a runtime protocol by reading every member,
     properties included, so the property must answer before __init__."""
     assert _unbound().coordinator_epoch == ""
+    assert _unbound().store_incarnation == ""
     assert isinstance(_unbound(), RegistryBase)
 
 

@@ -86,6 +86,7 @@ _OVER_PRIVILEGED = (
     "no create privilege on the schema, no insert, update, delete, truncate or trigger privilege on its "
     "tables, and no select privilege beyond the tables the provisioning script grants"
 )
+_MALFORMED_INCARNATION = "the store's incarnation id is not a UUID, so the binding cannot tell which store it is"
 _SQL_ARTIFACT = (
     "SELECT name, version, content_hash, size_tokens, owner_generation "
     "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
@@ -122,6 +123,20 @@ class _BindRow(NamedTuple):
     over_privileged: bool
     fsync: str
     synchronous_commit: str
+
+
+def _incarnation_hex(token: str) -> str:
+    """The store's incarnation token as 32 lowercase hex digits. A token that
+    is no UUID leaves the binding unable to tell which store it is talking
+    to, so it is refused with fixed words, raised outside the handler so
+    neither the token nor the parse error rides along."""
+    try:
+        incarnation: str | None = UUID(token).hex
+    except ValueError:
+        incarnation = None
+    if incarnation is None:
+        raise PostgresBindingError(_MALFORMED_INCARNATION)
+    return incarnation
 
 
 class _AgentRow(NamedTuple):
@@ -240,7 +255,7 @@ class _ConnectionMixin:
             raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}{upgrade}")
         if token is None:
             raise PostgresBindingError("the store has no incarnation id")
-        incarnation = UUID(token).hex
+        incarnation = _incarnation_hex(token)
         if self._incarnation is not None and incarnation != self._incarnation:
             raise PostgresBindingError("the store's incarnation changed since this registry bound to it")
         self._incarnation = incarnation
@@ -319,6 +334,16 @@ class _ConnectionMixin:
     def coordinator_epoch(self) -> str:
         """The store's incarnation id, read at bind: the same for every
         registry bound to the same store, different after a re-provision."""
+        return self._incarnation or ""
+
+    @property
+    def store_incarnation(self) -> str:
+        """The bound store's incarnation id as 32 lowercase hex digits, or
+        empty before a bind. Only this binding has it: a workspace that
+        served from this store records it, and refuses to start against a
+        store that answers another one. It is read here, not through
+        ``coordinator_epoch``, so what the registry contract's epoch reports
+        can change without changing which store a workspace recorded."""
         return self._incarnation or ""
 
     def retention_meta(self) -> tuple[bool, RetentionPolicy | None]:
