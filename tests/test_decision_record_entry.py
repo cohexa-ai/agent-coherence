@@ -1,8 +1,6 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The decision record's entry: field sets, content-free rule, encoding, time bound and chain check."""
-
 from __future__ import annotations
 
 import dataclasses

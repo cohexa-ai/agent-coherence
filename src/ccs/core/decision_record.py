@@ -11,7 +11,6 @@ can write a consistent chain.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections.abc import Sequence
@@ -22,7 +21,7 @@ from uuid import UUID
 import ccs
 
 from .basis import BASIS_MAX_MEMBERS, EffectBasisMember
-from .substrate import SHA256_HEX_RE
+from .substrate import SHA256_HEX_RE, sha256_hex
 
 DECISION_RECORD_FORMAT = "ccs.decision_record.v1"
 GENESIS_DIGEST = "0" * 64
@@ -43,14 +42,14 @@ BREAK_GENESIS = "not_genesis"
 BREAK_LINK = "prev_digest_mismatch"
 BREAK_SEQ_GAP = "seq_gap"
 
+_TOO_MANY_MEMBERS = f"a basis names at most {BASIS_MAX_MEMBERS} members"
+
 # The largest integer a double holds exactly: a stated time past it is recorded
 # as null rather than as a value some readers would round.
 _MAX_EXACT_MS = 2**53 - 1
 
 
 def _ms_or_none(seconds: float) -> int | None:
-    """Epoch seconds as whole milliseconds, or ``None`` when not finite or past
-    plus or minus ``2**53 - 1``. Never raises: it runs inside the decision's transaction."""
     scaled = seconds * 1000
     if not math.isfinite(scaled):
         return None
@@ -61,11 +60,10 @@ def _ms_or_none(seconds: float) -> int | None:
 def _sha256_hex(text: str) -> str:
     # A path decoded from undecodable bytes holds a lone surrogate; surrogatepass
     # digests it instead of raising inside the decision's transaction.
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return sha256_hex(text.encode("utf-8", "surrogatepass"))
 
 
 def _canonical(fields: dict[str, Any]) -> str:
-    # As effect_basis_text encodes: ASCII only, and exact for integers up to 2**63 - 1.
     return json.dumps(fields, sort_keys=True, separators=(",", ":"))
 
 
@@ -75,17 +73,15 @@ def _require_digests(draft: object, *names: str) -> None:
         if not isinstance(value, str) or SHA256_HEX_RE.match(value) is None:
             raise ValueError(f"{name} must be a SHA-256 hex digest, never the value itself")
 
-_TOO_MANY_MEMBERS = f"a basis names at most {BASIS_MAX_MEMBERS} members"
-
 
 @dataclass(frozen=True, kw_only=True)
 class EffectBeginDraft:
-    """An effect begin as decided, admitted when ``refusal`` is ``None``. A
-    stale-basis refusal's members are recorded by their positions in ``basis``."""
+    """An effect begin as decided, admitted when ``refusal`` is ``None``. ``caller`` is the
+    owner it named; a stale-basis refusal's members are recorded by position in ``basis``."""
 
     kind: ClassVar[str] = KIND_EFFECT_BEGIN
-    win: ClassVar[str] = VERDICT_ADMITTED
-    caller: UUID  # the owner the begin named
+    success_verdict: ClassVar[str] = VERDICT_ADMITTED
+    caller: UUID
     key_sha256: str
     stated_at: float
     payload_digest: str
@@ -106,7 +102,8 @@ class EffectBeginDraft:
              "name_kind": member.name_kind}
             for member in self.basis
         ]
-        stale = [index for index, member in enumerate(self.basis) if member in self.stale_members]
+        stale_members = frozenset(self.stale_members)
+        stale = [index for index, member in enumerate(self.basis) if member in stale_members]
         return {"caller": str(self.caller), "key_sha256": self.key_sha256,
                 "stated_at_ms": _ms_or_none(self.stated_at), "payload_digest": self.payload_digest,
                 "basis_digest": self.basis_digest, "members": members, "stale": stale}
@@ -114,12 +111,12 @@ class EffectBeginDraft:
 
 @dataclass(frozen=True, kw_only=True)
 class EffectSettleDraft:
-    """An effect settle as decided, settled when ``refusal`` is ``None``. The
-    evidence is seen only as the digest the settler computed over it."""
+    """An effect settle as decided, settled when ``refusal`` is ``None``. ``caller`` is the
+    settler as given; the evidence is seen only as the digest it computed over it."""
 
     kind: ClassVar[str] = KIND_EFFECT_SETTLE
-    win: ClassVar[str] = VERDICT_SETTLED
-    caller: UUID  # the settler as given
+    success_verdict: ClassVar[str] = VERDICT_SETTLED
+    caller: UUID
     key_sha256: str
     stated_at: float
     settled_as: str
@@ -138,13 +135,13 @@ class EffectSettleDraft:
 
 @dataclass(frozen=True, kw_only=True)
 class BasisCommitDraft:
-    """A basis commit as decided, committed at ``committed_version`` when
+    """A basis commit by the agent ``caller``, committed at ``committed_version`` when
     ``refusal`` is ``None``. ``members`` pairs each compared name with its version;
     the registry compares versions only, so the other member fields are null."""
 
     kind: ClassVar[str] = KIND_BASIS_COMMIT
-    win: ClassVar[str] = VERDICT_COMMITTED
-    caller: UUID  # the committing agent
+    success_verdict: ClassVar[str] = VERDICT_COMMITTED
+    caller: UUID
     members: tuple[tuple[str, int], ...]
     target_name: str
     expected_version: int
@@ -168,7 +165,7 @@ class RecordBracketDraft:
     """A ``record_on`` or ``record_off`` bracket. It names the library version
     that wrote it, so a reader can look up which decisions that span covers."""
 
-    win: ClassVar[None] = None
+    success_verdict: ClassVar[None] = None
     refusal: ClassVar[None] = None
     kind: str
 
@@ -201,7 +198,7 @@ def chain_entry(draft: DecisionDraft, head: DecisionEntry | None, *,
     """The entry after ``head``, the store's newest entry, or the first entry of
     a store that has none. ``recorded_at_ms`` is the registry's clock."""
     seq, prev_digest = (1, GENESIS_DIGEST) if head is None else (head.fields()["seq"] + 1, head.digest)
-    verdict = draft.win if draft.refusal is None else VERDICT_REFUSED
+    verdict = draft.success_verdict if draft.refusal is None else VERDICT_REFUSED
     body = _canonical({
         "format": DECISION_RECORD_FORMAT, "seq": seq, "prev_digest": prev_digest, "instance_id": instance_id,
         "kind": draft.kind, "verdict": verdict, "reason": draft.refusal, "recorded_at_ms": recorded_at_ms,
