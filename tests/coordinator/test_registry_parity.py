@@ -368,6 +368,7 @@ _COLLECTED = {
     ),
     "tests.test_basis_registry": (
         "test_basis_rows_changes_nothing",
+        "test_basis_rows_carry_the_recorded_content_hash",
         "test_a_moved_basis_writes_nothing_and_counts_no_conflict",
         "test_a_changed_target_is_a_basis_move",
         "test_an_unchanged_basis_wins_as_commit_cas_does",

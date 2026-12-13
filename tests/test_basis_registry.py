@@ -31,6 +31,7 @@ from ccs.coordinator.registry_protocol import BASIS_MAX_BOUND_IDS, BasisMoved
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, row_registration
 from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import OTHER_HOLDER_REASON, STALE_READ_GENERATION_REASON
+from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact, ConflictDetail
 
@@ -150,6 +151,22 @@ def test_basis_rows_changes_nothing(registry) -> None:
     registry.basis_rows((_registration(registry, "approvals.md"), str(uuid4())), ("approvals.md", "never.md"))
 
     assert _everything_on(registry, target, agents) == before
+
+
+def test_basis_rows_carry_the_recorded_content_hash(registry) -> None:
+    """Each row carries the hash its last write recorded, whether found by
+    registration or by name, and a row registered with none reads as no claim."""
+    committed = _register(registry, "brief.md")
+    _peer_commit(registry, committed, expected=1)
+    _register(registry, "spec.md")
+    registry.register_artifact(Artifact(id=uuid4(), name="bare.md", version=1), content="")
+
+    by_registration = registry.basis_rows([_registration(registry, n) for n in ("brief.md", "spec.md")], ())
+    by_name = registry.basis_rows((), ("brief.md", "spec.md"))
+    for rows in (by_registration, by_name):
+        assert {row.name: row.content_hash for row in rows} == {"brief.md": "peer-1", "spec.md": "h-spec.md"}
+    (bare,) = registry.basis_rows((), ("bare.md",))
+    assert not coordinator_holds_content_claim(bare.content_hash), bare
 
 
 # ---------------------------------------------------------------------------

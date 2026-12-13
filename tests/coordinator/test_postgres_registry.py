@@ -2212,8 +2212,8 @@ def test_basis_rows_finds_rows_by_registration_or_name_each_once(store) -> None:
     rows = reg.basis_rows([str(one), one.hex, str(other_tenant)], [f"{one.hex}.md", f"{two.hex}.md", "missing.md"])
     assert sorted(rows, key=lambda row: row.artifact_id.hex) == sorted(
         [
-            BasisRow(artifact_id=one, name=f"{one.hex}.md", version=3, registration=str(one)),
-            BasisRow(artifact_id=two, name=f"{two.hex}.md", version=1, registration=str(two)),
+            BasisRow(artifact_id=one, name=f"{one.hex}.md", version=3, registration=str(one), content_hash="h0"),
+            BasisRow(artifact_id=two, name=f"{two.hex}.md", version=1, registration=str(two), content_hash="h0"),
         ],
         key=lambda row: row.artifact_id.hex,
     )

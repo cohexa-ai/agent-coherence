@@ -355,6 +355,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_commit_all_conflicts_are_counted_per_failing_member[postgres]"),
         (_PAR, "test_repeat_conflicts_accumulate[postgres]"),
         (_PAR, "test_basis_rows_changes_nothing[postgres]"),
+        (_PAR, "test_basis_rows_carry_the_recorded_content_hash[postgres]"),
         (_PAR, "test_a_moved_basis_writes_nothing_and_counts_no_conflict[postgres]"),
         (_PAR, "test_a_changed_target_is_a_basis_move[postgres-moved-target_in_basis]"),
         (_PAR, "test_a_changed_target_is_a_basis_move[postgres-moved-target_outside_basis]"),

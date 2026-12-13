@@ -3747,8 +3747,9 @@ class SqliteArtifactRegistry:
                 name=name,
                 version=version,
                 registration=row_registration(UUID(hex=row_id)),
+                content_hash=content_hash or None,
             )
-            for row_id, name, version in rows
+            for row_id, name, version, content_hash in rows
         ]
 
     def get_artifact(self, artifact_id: UUID) -> Optional[Artifact]:
@@ -6497,15 +6498,16 @@ class SqliteArtifactRegistry:
         Modeled in ``formal/tla/BasisGate.tla``: a change here re-runs its
         recipes 20-25."""
         rows = self._select_basis_rows([artifact_id.hex for artifact_id in comparands], [])
-        current = {UUID(hex=row_id): version for row_id, _name, version in rows}
+        current = {UUID(hex=row_id): version for row_id, _name, version, _hash in rows}
         return moved_basis_ids(comparands, current)
 
     def _select_basis_rows(
         self, row_ids: Sequence[str], names: Sequence[str]
-    ) -> list[tuple[str, str, int]]:
-        """The one statement a basis is read with: ``(id, name, version)`` of
-        every row whose id (hex) or exact name is listed, each row once. The
-        caller holds the lock and has kept the lists within the statement cap."""
+    ) -> list[tuple[str, str, int, str]]:
+        """The one statement a basis is read with: ``(id, name, version,
+        content_hash)`` of every row whose id (hex) or exact name is listed,
+        each row once. The caller holds the lock and has kept the lists within
+        the statement cap."""
         clauses = []
         if row_ids:
             clauses.append(f"id {_in_clause(row_ids)}")
@@ -6514,7 +6516,7 @@ class SqliteArtifactRegistry:
         if not clauses:
             return []
         return self._conn.execute(
-            f"SELECT id, name, version FROM artifacts WHERE {' OR '.join(clauses)}",
+            f"SELECT id, name, version, content_hash FROM artifacts WHERE {' OR '.join(clauses)}",
             (*row_ids, *names),
         ).fetchall()
 
