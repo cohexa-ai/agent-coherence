@@ -127,9 +127,8 @@ _STATEMENTS: tuple[tuple[str, str], ...] = (
         "at the instant of the check.",
     ),
     (
-        "versions only: a same-bytes re-save holds",
-        "No content hash is compared, so a byte-identical re-save moves the version "
-        "and holds.",
+        "a same-bytes re-save holds, whatever hash a member names",
+        "A byte-identical re-save moves the version and holds, whatever hash a member names;",
     ),
     (
         "single host, cooperative writers, the Python coordinator only",

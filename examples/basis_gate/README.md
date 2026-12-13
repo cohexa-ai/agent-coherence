@@ -81,9 +81,12 @@ outcome = vol.commit_if_basis(basis, "tasks/approvals.md", approvals_version, ap
 - **Use the recorded bytes.** A proceed says the recorded versions are still
   current. Build the act from the bytes `read_for_basis` returned, not from a
   later read of the disk.
-- **Versions and registrations only.** A byte-identical re-save moves the
+- **Versions and registrations.** A byte-identical re-save moves the
   version and holds. A file deleted and created again is told apart by its
-  registration, even when its version starts over.
+  registration, even when its version starts over. These scripts name no
+  content hash. In process, a member can also name the hash of the bytes the
+  work was built from; over HTTP and on the volume, a member that names one is
+  refused.
 - **Single host, cooperative.** The readers, the peer and the actor share one
   local coordinator, and each calls the check; nothing intercepts a writer that
   does not.
