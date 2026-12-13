@@ -34,7 +34,7 @@ import time
 import types
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
@@ -47,7 +47,6 @@ from ccs.adapters.claude_code.backend_pin import (
     BackendPin,
     HostIdentity,
     host_stamp,
-    mint_tenant,
     pin_path,
     read_pin,
     stamp_of,
@@ -96,6 +95,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.types import Artifact
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
+from tests.workspace_pin_helpers import PINNED_STORE, pin_for
 
 _URL = "postgresql://app@db.invalid/ccs?sslmode=verify-full"
 _SCHEMA = "ccs_sel_it"
@@ -955,9 +955,9 @@ def select_backend(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReque
 def postgres_stub(swap_backend: Callable[[str, type], None]) -> _Calls:
     """A complete stand-in for the Postgres binding: a server starts on it,
     and each construction records the config, so the tenant it was bound
-    under."""
+    under. It reports :data:`PINNED_STORE` as its store's id."""
     calls = _Calls()
-    swap_backend(POSTGRES_BACKEND, _stub_backend(calls))
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls, store_incarnation=PINNED_STORE))
     return calls
 
 
@@ -991,13 +991,6 @@ def stand_in_disk(monkeypatch: pytest.MonkeyPatch) -> _Disk:
 
 def _bound_tenants(calls: _Calls) -> list[str]:
     return [args[0].tenant for args, _ in calls.constructed]
-
-
-def _pin_here(workspace: Path, **fields: str) -> BackendPin:
-    """A pin as a first Postgres start at ``workspace`` on this host writes
-    it, then ``fields`` over it."""
-    pin = BackendPin(POSTGRES_BACKEND, mint_tenant(), native_spelling(workspace), host_stamp())
-    return replace(pin, **fields)
 
 
 def _start(root: Path, **kwargs: object) -> CoordinatorHTTPServer:
@@ -1070,7 +1063,7 @@ def test_a_server_with_no_url_and_no_pin_serves_from_sqlite_as_before(
 def test_a_sqlite_start_on_a_postgres_pinned_workspace_is_refused_before_its_store_exists(
     select_backend: Callable[[str], None], tmp_path: Path
 ) -> None:
-    pin = _pin_here(tmp_path)
+    pin = pin_for(tmp_path)
     write_pin(tmp_path, pin)
     err = _refused_start(tmp_path)
     assert err.cause == BIND_CAUSE_BACKEND_PINNED
@@ -1094,7 +1087,7 @@ def test_a_pin_written_on_another_host_or_at_another_root_is_refused_as_moved(
         "another_host": {"host": stamp_of(HostIdentity("0" * 32, "another-host"))},
         "another_root": {"root": native_spelling(tmp_path / "original")},
     }[moved]
-    pin = _pin_here(tmp_path, **elsewhere)
+    pin = pin_for(tmp_path, **elsewhere)
     write_pin(tmp_path, pin)
     err = _refused_start(tmp_path)
     assert err.cause == BIND_CAUSE_WORKSPACE_MOVED
@@ -1110,13 +1103,65 @@ def test_a_first_postgres_start_pins_its_minted_tenant_and_the_next_start_reuses
     select_backend(POSTGRES_BACKEND)
     first = _start(tmp_path, holds_workspace_lock=True)
     pin = read_pin(tmp_path)
-    assert pin == BackendPin(POSTGRES_BACKEND, pin.tenant, native_spelling(tmp_path), host_stamp())
+    assert pin == BackendPin(POSTGRES_BACKEND, pin.tenant, native_spelling(tmp_path), host_stamp(), PINNED_STORE)
     assert stat.S_IMODE(pin_path(tmp_path).stat().st_mode) == 0o600
     pinned_bytes = pin_path(tmp_path).read_bytes()
     second = _start(tmp_path, holds_workspace_lock=True)
     assert _bound_tenants(postgres_stub) == [pin.tenant, pin.tenant]
     assert pin_path(tmp_path).read_bytes() == pinned_bytes
     assert first.registry_backend == second.registry_backend == POSTGRES_BACKEND
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def test_a_first_postgres_start_pins_the_bound_stores_id_never_the_coordinator_epoch(
+    select_backend: Callable[[str], None], swap_backend: Callable[[str, type], None], stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """The pin records the store's incarnation id, read from the binding's
+    own member: the coordinator epoch is the registry contract's to change.
+    A second start leaves the pin as the first wrote it."""
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls, coordinator_epoch="c" * 32, store_incarnation="d" * 32))
+    select_backend(POSTGRES_BACKEND)
+    _start(tmp_path, holds_workspace_lock=True)
+    written = json.loads(pin_path(tmp_path).read_bytes())
+    assert (written["store"], written["format"], type(written["format"])) == ("d" * 32, 1, int)
+    pinned_bytes = pin_path(tmp_path).read_bytes()
+    _start(tmp_path, holds_workspace_lock=True)
+    assert pin_path(tmp_path).read_bytes() == pinned_bytes
+
+
+# A Postgres binding that reports no usable store id: none, an empty one, or
+# one not in the 32 lowercase hex digits a pin records.
+_NO_STORE_ID = {
+    "absent": _LEFT_OUT,
+    "empty": "",
+    "none": None,
+    "uppercase": "D" * 32,
+    "hyphenated": "dddddddd-dddd-dddd-dddd-dddddddddddd",
+}
+
+
+@pytest.mark.parametrize("case", list(_NO_STORE_ID))
+def test_a_first_postgres_start_on_a_store_with_no_usable_id_is_refused_with_nothing_written(
+    case: str,
+    select_backend: Callable[[str], None],
+    swap_backend: Callable[[str, type], None],
+    stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """A first start never serves without writing its pin, and never writes
+    a pin that records no store: it refuses before the disk probe, the
+    secret and the port, and closes the store."""
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls, store_incarnation=_NO_STORE_ID[case]))
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    assert len(calls.constructed) == 1 and len(calls.closed) == 1
+    assert stand_in_disk.lock_states == []
+    assert not pin_path(tmp_path).exists()
+    assert not (tmp_path / ".coherence" / "hook.secret").exists()
     assert not (tmp_path / ".coherence" / "state.db").exists()
 
 
@@ -1173,7 +1218,7 @@ def test_a_server_feeding_a_state_log_with_postgres_selected_is_refused_with_no_
     """The state-log refusal comes first: whatever the workspace holds, the
     configuration cannot be served."""
     if pinned_elsewhere:
-        write_pin(tmp_path, _pin_here(tmp_path, host=stamp_of(HostIdentity("", "another-host"))))
+        write_pin(tmp_path, pin_for(tmp_path, host=stamp_of(HostIdentity("", "another-host"))))
     select_backend(POSTGRES_BACKEND)
     emitted: list[dict] = []
     err = _refused_start(tmp_path, state_log=emitted.append, instance_id="state-log")

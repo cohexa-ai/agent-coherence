@@ -36,7 +36,7 @@ import pytest
 
 import ccs.adapters.claude_code.coordinator_server as coordinator_server_module
 import ccs.adapters.coherent_volume as coherent_volume_module
-from ccs.adapters.claude_code.backend_pin import BackendPin, host_stamp, mint_tenant, write_pin
+from ccs.adapters.claude_code.backend_pin import write_pin
 from ccs.adapters.claude_code.coordinator_server import (
     merge_policy_globs,
     read_subagent_id,
@@ -61,7 +61,6 @@ from ccs.adapters.coherent_volume import (
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, escape_nonprintable
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, StoreHeldError
 from ccs.core.basis import BasisMember
-from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     BIND_CAUSE_BACKEND_MISMATCH,
     BIND_CAUSE_BACKEND_PINNED,
@@ -81,6 +80,7 @@ from ccs.core.exceptions import (
 from tests.coherence_link_helpers import TARGET_BYTES, plant_link, target_snapshot
 from tests.coordinator_helpers import ANSWERED_TEXT, answer_with_status, serve_in_process, write_holders
 from tests.loopback_helpers import refused_endpoint, refusing_port
+from tests.workspace_pin_helpers import pin_for
 
 
 @pytest.fixture
@@ -1511,7 +1511,7 @@ def test_a_volume_whose_own_start_refuses_the_backend_raises_or_stays_detached(
     a start refusal, and a strict one raising it untyped."""
     root = tmp_path / "ws\n\x1b]0;PWNED\x07"
     _seed(root)
-    write_pin(root, BackendPin("postgres", mint_tenant(), native_spelling(root), host_stamp()))
+    write_pin(root, pin_for(root))
     monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
     try:
         if on_error == "strict":

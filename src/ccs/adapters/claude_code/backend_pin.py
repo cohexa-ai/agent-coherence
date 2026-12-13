@@ -2,14 +2,24 @@
 # The Coherence Protocol for AI Agents
 
 """The workspace's backend pin, its host stamp, and the checks a coordinator
-start runs before it builds its registry.
+start runs before it builds its registry and once its store is bound.
 
 Once a workspace has served from Postgres, ``.coherence/registry-backend.json``
-fixes its backend and its tenant. It holds exactly four keys: ``kind``
-(``postgres``), ``tenant`` (``ws-`` and a random UUID's hex, minted by the
-first Postgres start), ``root`` (the workspace root as the disk spells it) and
-``host`` (the host stamp). It is written atomically at mode 0600, and only
-once a first Postgres start has passed every check.
+fixes its backend, its tenant and its store. It holds exactly six keys:
+``format`` (the JSON integer 1), ``kind`` (``postgres``), ``tenant`` (``ws-``
+and a random UUID's hex, minted by the first Postgres start), ``root`` (the
+workspace root as the disk spells it), ``host`` (the host stamp) and
+``store`` (the bound store's incarnation id, 32 lowercase hex digits). It is
+written atomically at mode 0600, and only once a first Postgres start has
+passed every check. The writer refuses any pin its own reader would not read
+back, so no pin that records no store is ever written.
+
+Within a format the pin is read exactly: a key named twice, a key missing or
+extra, or a value of the wrong type or shape leaves it unreadable. A release
+that changes the pin raises ``format`` and still reads every format released
+before it. A pin in the four-key shape development builds wrote before pins
+recorded their store, and a pin whose format a later release wrote, are each
+refused in words of their own; neither is filled in or guessed at.
 
 The host stamp is the SHA-256 hex of the machine id (``/etc/machine-id`` where
 present, else empty) and the hostname. A ``.coherence`` copied to another
@@ -22,6 +32,9 @@ the pin's root and stamp, whichever backend is selected; a start without
 Postgres on a pinned workspace; and, with Postgres, a running Node coordinator
 named in ``server.pid``. Postgres opens no ``state.db``, so without that last
 check nothing would stop it serving beside the plugin's Node coordinator.
+:func:`settle_store` runs once a Postgres start's store is bound: a first
+start's pin records the bound store's id, and a store that reports no usable
+id is refused.
 Every refusal is a :class:`~ccs.core.exceptions.BackendBindRefused` whose line
 names a file but none of the pin's contents. A refusal about the pin says to
 remove it after draining; none suggests deleting a store.
@@ -36,7 +49,8 @@ import os
 import re
 import secrets
 import socket
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -55,6 +69,7 @@ from ccs.core.exceptions import (
     BIND_CAUSE_OTHER_RUNTIME,
     BIND_CAUSE_PIN_UNREADABLE,
     BIND_CAUSE_STATE_LOG,
+    BIND_CAUSE_STORE_REFUSED,
     BIND_CAUSE_WORKSPACE_MOVED,
     BackendBindRefused,
 )
@@ -63,21 +78,33 @@ PIN_FILE_NAME = "registry-backend.json"
 #: Far above any pin this module writes; a larger file is not one.
 PIN_MAX_BYTES = 16384
 MACHINE_ID_FILE = Path("/etc/machine-id")
+#: The pin format this module writes, and the only one it reads.
+PIN_FORMAT = 1
 
-_PIN_KEYS = frozenset({"kind", "tenant", "root", "host"})
+_PIN_KEYS = frozenset({"format", "kind", "tenant", "root", "host", "store"})
+# What development builds wrote before pins recorded their store: refused in
+# words of its own, never filled in.
+_EARLIER_PIN_KEYS = frozenset({"kind", "tenant", "root", "host"})
 # The shape every minted tenant has: the binding refuses some other strings.
 _TENANT_SHAPE = re.compile(r"ws-[0-9a-f]{32}")
+# A store's incarnation id as the Postgres binding reports it.
+_STORE_SHAPE = re.compile(r"[0-9a-f]{32}")
 _TENANT_PREFIX = "ws-"
+_ABSENT = object()
+# A refusal's line, built from the pin's path.
+_Refusal = Callable[[Path], str]
 
 
 @dataclass(frozen=True)
 class BackendPin:
-    """The pin's four fields."""
+    """The pin's six fields."""
 
     kind: str
     tenant: str
     root: str
     host: str
+    store: str
+    format: int = PIN_FORMAT
 
 
 @dataclass(frozen=True)
@@ -90,12 +117,15 @@ class HostIdentity:
 
 @dataclass(frozen=True)
 class StartPlan:
-    """What the start checks allow: the tenant a Postgres start binds under,
-    and the pin to write once every later check passed (``None`` when the
-    workspace is already pinned, or the start is not on Postgres)."""
+    """What the start checks allow. A Postgres start sets the tenant it binds
+    under and exactly one of the other two: ``pin_to_write`` on a first
+    start, the pin it minted, whose ``store`` :func:`settle_store` fills in
+    once the store is bound; ``pinned_store`` on a pinned start, the store
+    the pin records. A start without Postgres sets none of them."""
 
     tenant: str | None = None
     pin_to_write: BackendPin | None = None
+    pinned_store: str | None = None
 
 
 def pin_path(coordinator_root: Path) -> Path:
@@ -133,41 +163,87 @@ def mint_tenant() -> str:
 def read_pin(coordinator_root: Path) -> BackendPin | None:
     """The workspace's pin, ``None`` when there is none, or
     :class:`BackendBindRefused` (``pin_unreadable``) for anything else at its
-    name: a link, not a regular file, too large, unreadable, not JSON, or not
-    exactly the four keys with string values, kind ``postgres`` and a minted
-    tenant. A pin that cannot be read is never guessed at."""
+    name: a link, not a regular file, too large, unreadable, not JSON, a key
+    named twice, a format this module does not read, or not exactly the six
+    keys with an integer format of 1, string values, kind ``postgres``, a
+    minted tenant and a store id. A pin that cannot be read is never guessed
+    at."""
     path = pin_path(coordinator_root)
     read = read_state_file(path.parent, PIN_FILE_NAME, max_bytes=PIN_MAX_BYTES)
     if read.status is ReadStatus.ABSENT:
         return None
-    pin = _parse_pin(read.data) if read.status is ReadStatus.READ else None
-    if pin is None:
-        raise BackendBindRefused(BIND_CAUSE_PIN_UNREADABLE, _unreadable_refusal(path))
-    return pin
+    outcome = _parse_pin(read.data) if read.status is ReadStatus.READ else _unreadable_refusal
+    if isinstance(outcome, BackendPin):
+        return outcome
+    raise BackendBindRefused(BIND_CAUSE_PIN_UNREADABLE, outcome(path))
 
 
-def _parse_pin(data: bytes | None) -> BackendPin | None:
-    """``None`` rather than a raise from inside the handler, so a refusal
-    keeps no context: a decode error holds the file's bytes."""
+def _parse_pin(data: bytes | None) -> BackendPin | _Refusal:
+    """The pin ``data`` holds, or the refusal to raise for it: returned, not
+    raised from inside a handler, so a refusal keeps no context, as a decode
+    error holds the file's bytes."""
+    fields = _json_object(data)
+    if fields is None:
+        return _unreadable_refusal
+    pin_format = fields.get("format", _ABSENT)
+    if pin_format is _ABSENT:
+        return _earlier_refusal if _is_earlier_pin(fields) else _unreadable_refusal
+    # JSON true and 1.0 both compare equal to 1: only an integer is a format.
+    if type(pin_format) is not int:
+        return _unreadable_refusal
+    if pin_format > PIN_FORMAT:
+        return _later_refusal
+    pin = _format_one_pin(fields) if pin_format == PIN_FORMAT else None
+    return _unreadable_refusal if pin is None else pin
+
+
+def _json_object(data: bytes | None) -> dict[str, object] | None:
     try:
-        fields = json.loads(data or b"")
+        fields = json.loads(data or b"", object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(fields, dict) or fields.keys() != _PIN_KEYS:
+    return fields if isinstance(fields, dict) else None
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """An object's keys and values, refusing a key named twice: the parse
+    would keep the last one, and the pin is read exactly."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("a key is named twice")
+    return fields
+
+
+def _is_earlier_pin(fields: dict[str, object]) -> bool:
+    """Whether ``fields`` is exactly a pin a development build wrote before
+    pins recorded their store; anything else without a format is
+    unreadable."""
+    if fields.keys() != _EARLIER_PIN_KEYS or not all(isinstance(value, str) for value in fields.values()):
+        return False
+    return fields["kind"] == POSTGRES_BACKEND and bool(_TENANT_SHAPE.fullmatch(str(fields["tenant"])))
+
+
+def _format_one_pin(fields: dict[str, object]) -> BackendPin | None:
+    """A format-1 pin: exactly the six keys, every value but the format a
+    string, kind ``postgres``, a minted tenant and a store id."""
+    strings = {key: value for key, value in fields.items() if key != "format"}
+    if fields.keys() != _PIN_KEYS or not all(isinstance(value, str) for value in strings.values()):
         return None
-    if not all(isinstance(value, str) for value in fields.values()):
-        return None
-    pin = BackendPin(**fields)
+    pin = BackendPin(**strings)
     if pin.kind != POSTGRES_BACKEND or not _TENANT_SHAPE.fullmatch(pin.tenant):
         return None
-    return pin
+    return pin if _STORE_SHAPE.fullmatch(pin.store) else None
 
 
 def write_pin(coordinator_root: Path, pin: BackendPin) -> None:
     """Write ``pin`` at mode 0600 through a private temporary file renamed
     into place, so a reader sees no pin or the whole pin. Both the file and
     the rename are synced: the pin is the workspace's only record of its
-    tenant."""
+    tenant. A pin :func:`read_pin` would not read back as itself raises
+    ``ValueError`` before anything is created."""
+    data = json.dumps(asdict(pin), sort_keys=True).encode() + b"\n"
+    if _parse_pin(data) != pin:
+        raise ValueError("refusing to write a backend pin this module would not read back")
     check_coherence_dir(coordinator_root)
     path = pin_path(coordinator_root)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -175,7 +251,7 @@ def write_pin(coordinator_root: Path, pin: BackendPin) -> None:
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(json.dumps(asdict(pin), sort_keys=True).encode() + b"\n")
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -211,9 +287,27 @@ def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> Sta
         return StartPlan()
     _refuse_running_node_coordinator(coordinator_root)
     if pin is not None:
-        return StartPlan(tenant=pin.tenant)
-    minted = BackendPin(POSTGRES_BACKEND, mint_tenant(), native_spelling(coordinator_root), host_stamp())
+        return StartPlan(tenant=pin.tenant, pinned_store=pin.store)
+    minted = BackendPin(POSTGRES_BACKEND, mint_tenant(), native_spelling(coordinator_root), host_stamp(), store="")
     return StartPlan(tenant=minted.tenant, pin_to_write=minted)
+
+
+def settle_store(plan: StartPlan, bound_store: object) -> BackendPin | None:
+    """Run once a start's store is bound, with ``bound_store`` the id the
+    Postgres binding reports for it: the pin a first start writes, recording
+    that id, or :class:`BackendBindRefused` (``store_refused``) when the id
+    is not one a pin can record. Any other start writes no pin."""
+    if plan.pin_to_write is None:
+        return None
+    return replace(plan.pin_to_write, store=_store_id(bound_store))
+
+
+def _store_id(bound_store: object) -> str:
+    """``bound_store`` when it is a store id as a pin records one; else the
+    refusal, since a start never pins a store it cannot name."""
+    if isinstance(bound_store, str) and _STORE_SHAPE.fullmatch(bound_store):
+        return bound_store
+    raise BackendBindRefused(BIND_CAUSE_STORE_REFUSED, _NO_STORE_ID)
 
 
 def _refuse_moved_pin(coordinator_root: Path, pin: BackendPin) -> None:
@@ -254,6 +348,27 @@ def _unreadable_refusal(path: Path) -> str:
         f"{path} is not a backend pin this coordinator can read, and it fixes this workspace's backend "
         f"and tenant; restore it, or remove {path} after draining"
     )
+
+
+def _earlier_refusal(path: Path) -> str:
+    return (
+        f"{path} is in an earlier pin format, written by a development build before pins recorded the "
+        f"store they were written against, and this coordinator does not read it; remove {path} after "
+        "draining, and the next start pins a new tenant on the store it binds"
+    )
+
+
+def _later_refusal(path: Path) -> str:
+    return (
+        f"{path} was written by a later release, in a pin format this coordinator does not read; start "
+        f"this workspace with that release, or remove {path} after draining to start it on a new tenant"
+    )
+
+
+_NO_STORE_ID = (
+    "the Postgres binding reports no store id a workspace pin can record, so this start cannot pin, "
+    "or check, the store it serves from"
+)
 
 
 def _other_runtime_refusal(pid_file: Path, pid: int) -> str:

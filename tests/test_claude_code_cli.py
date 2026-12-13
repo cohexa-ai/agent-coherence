@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 from ccs.adapters.claude_code import lifecycle
-from ccs.adapters.claude_code.backend_pin import BackendPin, host_stamp, mint_tenant, read_pin, write_pin
+from ccs.adapters.claude_code.backend_pin import BackendPin, pin_path, read_pin, write_pin
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
     ensure_coordinator,
@@ -55,7 +55,6 @@ from ccs.cli._coherence_client import (
     resolve_endpoint,
 )
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
-from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
 from tests.coherence_link_helpers import plant_link, target_snapshot
 from tests.pid_lock_helpers import (
@@ -63,6 +62,7 @@ from tests.pid_lock_helpers import (
     release_coordinator_lock,
     write_coordinator_pid_file,
 )
+from tests.workspace_pin_helpers import pin_for
 
 
 @pytest.fixture
@@ -3959,7 +3959,7 @@ def _select_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _pin_to_postgres(workspace: Path) -> BackendPin:
     """Pin ``workspace`` as a first Postgres start there would have."""
-    pin = BackendPin("postgres", mint_tenant(), native_spelling(workspace), host_stamp())
+    pin = pin_for(workspace)
     write_pin(workspace, pin)
     return pin
 
@@ -4017,6 +4017,31 @@ def test_a_start_on_a_postgres_pinned_workspace_without_the_url_is_refused_befor
     assert "CCS_REGISTRY_URL" in line
     assert not (git_workspace / ".coherence" / "state.db").exists()
     assert read_pin(git_workspace) == pin
+
+
+def test_a_pin_in_the_earlier_format_is_refused_by_the_cli_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pin a development build wrote before pins recorded their store: the
+    CLI itself refuses it on one line naming the format change and the
+    remedy, and spawns no worker that would refuse it unseen."""
+    pin = pin_for(git_workspace)
+    earlier = {"kind": pin.kind, "tenant": pin.tenant, "root": pin.root, "host": pin.host}
+    path = pin_path(git_workspace)
+    path.parent.mkdir(mode=0o700)
+    path.write_text(json.dumps(earlier))
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=pin_unreadable: ")
+    assert "earlier pin format" in line and "after draining" in line
+    assert pin.tenant not in line and pin.host not in line
+    assert json.loads(path.read_bytes()) == earlier
 
 
 def test_a_url_without_the_driver_is_refused_by_the_cli_before_a_worker_spawns(
