@@ -25,10 +25,12 @@ from uuid import UUID
 
 from .exceptions import (
     BASIS_HOLD_REASONS,
+    BASIS_MEMBER_CONTENT_DIFFERS,
     BASIS_MEMBER_REPLACED,
     BASIS_MEMBER_UNMANAGED,
     COMMIT_UNCONFIRMED_REASON,
     GIVER_FENCED_REASON,
+    HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_INPUT_VANISHED,
     HOLD_VERSION_MOVED,
     HOLD_VERSION_UNCONFIRMED,
@@ -37,6 +39,7 @@ from .exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
 )
+from .substrate import SHA256_HEX_RE
 
 # What the caller does next. ``rederive``: an input moved, so re-read and redo
 # the work (re-running the check alone never helps). ``retry``: nothing moved,
@@ -45,14 +48,18 @@ RECOVERY_REDERIVE = "rederive"
 RECOVERY_RETRY = "retry"
 RECOVERY_CLASSES: frozenset[str] = frozenset({RECOVERY_REDERIVE, RECOVERY_RETRY})
 
-# One total map over the five basis reasons: a new reason cannot join the closed
-# set without a recovery class, because the tests pin the map's keys to it.
+# One total map over the basis reasons: a new reason cannot join the closed set
+# without a recovery class, because the tests pin the map's keys to it. Both
+# content-hash reasons rederive: any commit that records a hash also moves the
+# version, so the same request can never succeed later.
 BASIS_RECOVERY: Mapping[str, str] = MappingProxyType(
     {
         HOLD_VERSION_MOVED: RECOVERY_REDERIVE,
         HOLD_INPUT_VANISHED: RECOVERY_REDERIVE,
         BASIS_MEMBER_UNMANAGED: RECOVERY_REDERIVE,
         BASIS_MEMBER_REPLACED: RECOVERY_REDERIVE,
+        BASIS_MEMBER_CONTENT_DIFFERS: RECOVERY_REDERIVE,
+        HOLD_CONTENT_CLAIM_ABSENT: RECOVERY_REDERIVE,
         HOLD_VERSION_UNCONFIRMED: RECOVERY_RETRY,
     }
 )
@@ -134,22 +141,34 @@ def _check_name_kind(name_kind: object) -> None:
         raise ValueError(f"name_kind must be one of {sorted(NAME_KINDS)}")
 
 
+def _check_content_hash(value: object) -> None:
+    # ValueError for every bad value, a non-string included, so a door that
+    # parses members answers a malformed request rather than failing.
+    if value is not None and not (isinstance(value, str) and SHA256_HEX_RE.match(value)):
+        raise ValueError(f"content_hash must be 64 lowercase hex characters, got {value!r}")
+
+
 @dataclass(frozen=True)
 class BasisMember:
     """One input the caller read: its path, the confirmed version it read, the
-    registration the read was made under, and what the path names.
+    registration the read was made under, what the path names, and optionally
+    the SHA-256 of the bytes the caller's work was built from.
 
     Validated on construction, so a member that could only hold (an unconfirmed
-    version 0, a malformed registration) never exists. The registration is
-    optional: a member built by hand may omit it and is then compared by version
-    only. The fields are the serialized form; another process rebuilds the
-    member with ``BasisMember(**fields)``.
+    version 0, a malformed registration or hash) never exists. The registration
+    is optional: a member built by hand may omit it and is then compared by
+    version only. A member that names a content hash is also compared against
+    the hash the coordinator records; one that names none is not. The fields are
+    the serialized form; another process rebuilds the member with
+    ``BasisMember(**fields)``.
     """
 
     path: str
     version: int
     registration: str | None = None
     name_kind: str = NAME_KIND_FILE
+    _: KW_ONLY
+    content_hash: str | None = None
 
     def __post_init__(self) -> None:
         _check_path(self.path)
@@ -159,14 +178,20 @@ class BasisMember:
                 self, "registration", canonical_registration(self.registration)
             )
         _check_name_kind(self.name_kind)
+        _check_content_hash(self.content_hash)
 
     def to_wire(self) -> dict[str, Any]:
-        return {
+        wire: dict[str, Any] = {
             "path": self.path,
             "version": self.version,
             "registration": self.registration,
             "name_kind": self.name_kind,
         }
+        # Absent rather than null, so a member that names no hash keeps the
+        # serialized form it had before members could name one.
+        if self.content_hash is not None:
+            wire["content_hash"] = self.content_hash
+        return wire
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, Any]) -> BasisMember:
@@ -180,7 +205,8 @@ class EffectBasisMember:
     registration it was read under.
 
     Validated on construction by the rules :class:`BasisMember` uses, and a
-    basis-check member converts to one without loss. It carries the owner
+    basis-check member that names no content hash converts to one without
+    loss; one that names a hash must drop it first. It carries the owner
     generation as well because the effect gate captures one: ``None`` says no
     generation was read and is never taken for ``0``, which is a real
     generation. The optional fields are keyword-only, since a positional swap

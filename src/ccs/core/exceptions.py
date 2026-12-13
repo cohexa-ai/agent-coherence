@@ -103,29 +103,36 @@ HOLD_REASONS: frozenset[str] = frozenset(
     }
 )
 
-# Basis-check hold reasons. A basis check holds for the five reasons below; the
-# fence's three are reused by value (one string, one meaning), and the two new
-# ones say the member's path no longer names the thing that was read:
+# Basis-check hold reasons. A basis check holds for the seven reasons below; the
+# fence's four are reused by value (one string, one meaning). Two of the basis
+# check's own say the member's path no longer names the thing that was read:
 # ``basis_member_unmanaged`` (the path is now outside the managed set) and
 # ``basis_member_replaced`` (the record was deleted and registered again, so a
-# version number alone no longer identifies what was read). Kept apart from
+# version number alone no longer identifies what was read). The third,
+# ``basis_member_content_differs``, says a member named the hash of the bytes it
+# read and the coordinator records another hash at that version. Kept apart from
 # HOLD_REASONS because the fence's closed set is a wire contract of its own.
 BASIS_MEMBER_UNMANAGED = "basis_member_unmanaged"
 BASIS_MEMBER_REPLACED = "basis_member_replaced"
+BASIS_MEMBER_CONTENT_DIFFERS = "basis_member_content_differs"
 
 BASIS_HOLD_REASONS: frozenset[str] = frozenset(
     {
         HOLD_VERSION_MOVED,
         HOLD_INPUT_VANISHED,
         HOLD_VERSION_UNCONFIRMED,
+        HOLD_CONTENT_CLAIM_ABSENT,
         BASIS_MEMBER_UNMANAGED,
         BASIS_MEMBER_REPLACED,
+        BASIS_MEMBER_CONTENT_DIFFERS,
     }
 )
 """The closed set a basis check answers with. ``input_vanished`` here excludes a
 path that is untracked by policy: the fence folds that case into it, a basis
 check reports it as ``basis_member_unmanaged`` because the caller's remedy
-differs (the path left the managed set, it did not disappear)."""
+differs (the path left the managed set, it did not disappear).
+``content_claim_absent`` keeps the fence's meaning: a member named a content
+hash, and the coordinator records none for that path to compare it with."""
 
 # ---------------------------------------------------------------------------
 # read-at-version rejection vocabulary (plan item N v1, Unit 4 / R5)

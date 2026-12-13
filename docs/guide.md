@@ -4675,8 +4675,8 @@ The check changes no read, baseline or handoff state in the volume.
 This vocabulary answers its own question, "is every input still what I read?",
 not the effect fence's "may this effect still fire under the grant I read it
 with?", and it is not the fence's
-[published vocabulary](#hold-reasons--the-published-vocabulary). Three tokens
-are shared with the fence by value and mean the same thing there; two are its
+[published vocabulary](#hold-reasons--the-published-vocabulary). Four tokens
+are shared with the fence by value and mean the same thing there; three are its
 own; none of the fence's grant reasons arrive here. **`input_vanished` here
 excludes untracked paths**: the fence folds an untracked path into it, while a
 basis check reports it as `basis_member_unmanaged`, because the remedy differs.
@@ -4689,6 +4689,8 @@ a hold.
 | `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name | `rederive` | read the input again and redo the work |
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
+| `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one (in process only) | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
+| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with (in process only) | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
 | `version_unconfirmed` | nothing was compared: the coordinator could not take its locks in time, its watchdog answered, or its handler failed | `retry` | send the same request again later |
 
 `rederive` means an input moved: read the inputs again, redo the work, and
@@ -4699,8 +4701,10 @@ and the map from reason to class is `BASIS_RECOVERY` in `ccs.core.basis`.
 
 Each moved member carries exactly one reason. When several apply, the first in
 this order is the answer: `basis_member_unmanaged`, `basis_member_replaced`,
-`input_vanished`, `version_moved`. `version_unconfirmed` belongs to the whole
-request, never to a member.
+`input_vanished`, `version_moved`, then the content-hash reasons
+`content_claim_absent` or `basis_member_content_differs`, which a member can
+only get when its version is current. `version_unconfirmed` belongs to the
+whole request, never to a member.
 
 ### Committing under a basis
 
