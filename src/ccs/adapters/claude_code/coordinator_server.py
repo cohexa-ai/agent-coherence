@@ -1643,11 +1643,6 @@ class CoordinatorHTTPServer:
         # watchdog pool has no thread until the first request, so only the store
         # needs closing here; the pin write closes the port it follows.
         try:
-            # First, before the disk probe, the secret and the port: a store
-            # that is not the pinned one, or that has no id a pin can record,
-            # serves nothing. So a bind refusal comes first, then the store's,
-            # then the disk's. Only the Postgres binding has the id, and it is
-            # no registry member.
             pin = settle_store(self.coordinator_root, start, getattr(self.registry, "store_incarnation", None))
             self._finish_construction(port)
             self._pin_first_postgres_start(pin)

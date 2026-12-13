@@ -85,16 +85,12 @@ MACHINE_ID_FILE = Path("/etc/machine-id")
 PIN_FORMAT = 1
 
 _PIN_KEYS = frozenset({"format", "kind", "tenant", "root", "host", "store"})
-# What development builds wrote before pins recorded their store: refused in
-# words of its own, never filled in.
 _EARLIER_PIN_KEYS = frozenset({"kind", "tenant", "root", "host"})
 # The shape every minted tenant has: the binding refuses some other strings.
 _TENANT_SHAPE = re.compile(r"ws-[0-9a-f]{32}")
-# A store's incarnation id as the Postgres binding reports it.
 _STORE_SHAPE = re.compile(r"[0-9a-f]{32}")
 _TENANT_PREFIX = "ws-"
 _ABSENT = object()
-# A refusal's line, built from the pin's path.
 _Refusal = Callable[[Path], str]
 
 
@@ -221,7 +217,7 @@ def _is_earlier_pin(fields: dict[str, object]) -> bool:
     """Whether ``fields`` is exactly a pin a development build wrote before
     pins recorded their store; anything else without a format is
     unreadable."""
-    if fields.keys() != _EARLIER_PIN_KEYS or not all(isinstance(value, str) for value in fields.values()):
+    if not _exactly_string_fields(fields, _EARLIER_PIN_KEYS):
         return False
     return fields["kind"] == POSTGRES_BACKEND and bool(_TENANT_SHAPE.fullmatch(str(fields["tenant"])))
 
@@ -229,13 +225,20 @@ def _is_earlier_pin(fields: dict[str, object]) -> bool:
 def _format_one_pin(fields: dict[str, object]) -> BackendPin | None:
     """A format-1 pin: exactly the six keys, every value but the format a
     string, kind ``postgres``, a minted tenant and a store id."""
-    strings = {key: value for key, value in fields.items() if key != "format"}
-    if fields.keys() != _PIN_KEYS or not all(isinstance(value, str) for value in strings.values()):
+    if not _exactly_string_fields(fields, _PIN_KEYS):
         return None
-    pin = BackendPin(**strings)
+    pin = BackendPin(**{key: value for key, value in fields.items() if key != "format"})
     if pin.kind != POSTGRES_BACKEND or not _TENANT_SHAPE.fullmatch(pin.tenant):
         return None
     return pin if _STORE_SHAPE.fullmatch(pin.store) else None
+
+
+def _exactly_string_fields(fields: dict[str, object], keys: frozenset[str]) -> bool:
+    """Whether ``fields`` has exactly ``keys``, each a string but the
+    format."""
+    if fields.keys() != keys:
+        return False
+    return all(isinstance(value, str) for key, value in fields.items() if key != "format")
 
 
 def write_pin(coordinator_root: Path, pin: BackendPin) -> None:

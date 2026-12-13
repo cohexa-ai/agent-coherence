@@ -333,9 +333,7 @@ def _postgres_backend() -> type:
 
 # The only backends the server is built on; each passes the gate below.
 _BACKENDS: dict[str, Callable[[], type]] = {SQLITE_BACKEND: _sqlite_backend, POSTGRES_BACKEND: _postgres_backend}
-# What the server reads from every registry beyond the registry protocols.
-# It also reads the Postgres binding's ``store_incarnation``, which no other
-# backend has, so the gate does not require it.
+# What the server reads from its registry beyond the registry protocols.
 _SERVER_READS = ("holds_writer_lock", "fold_index_profile")
 _PROTOCOLS = (RegistryBase, SqliteExtended, ForeignWriteDetection)
 # What the server calls on a registry that holds the single-writer lock.

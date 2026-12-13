@@ -1142,8 +1142,6 @@ def test_a_first_postgres_start_pins_the_bound_stores_id_never_the_coordinator_e
     assert pin_path(tmp_path).read_bytes() == pinned_bytes
 
 
-# A Postgres binding that reports no usable store id: none, an empty one, or
-# one not in the 32 lowercase hex digits a pin records.
 _NO_STORE_ID = {
     "absent": _LEFT_OUT,
     "empty": "",
@@ -1851,8 +1849,6 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
 
 # --- live: a pinned start on a store other than its own -------------------------
 
-# How an operator reads a store's id, as the guide gives it: one row the
-# coordinator's own login can read, in the spelling a workspace pin records.
 _STORE_ID_SQL = (
     "SELECT replace(commit_token, '-', '') FROM {schema}.artifacts"
     " WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__'"

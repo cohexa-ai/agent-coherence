@@ -42,10 +42,8 @@ _TENANT = "ws-" + "0123456789abcdef" * 2
 _HOST = "f" * 64
 _STORE = "fedcba9876543210" * 2
 _FIELDS = {"format": 1, "kind": "postgres", "tenant": _TENANT, "root": "/srv/workspace", "host": _HOST, "store": _STORE}
-# The four keys a development build wrote before pins recorded their store.
 _EARLIER_FIELDS = {key: value for key, value in _FIELDS.items() if key not in ("format", "store")}
 
-# What tells the three refusals apart.
 _GENERIC = "is not a backend pin this coordinator can read"
 _EARLIER = "earlier pin format"
 _LATER = "later release"
@@ -118,7 +116,6 @@ def _without(*keys: str) -> dict[str, object]:
     return {key: value for key, value in _FIELDS.items() if key not in keys}
 
 
-# Each case, and the words its refusal carries.
 _UNREADABLE: dict[str, tuple[Callable[[Path], None], str]] = {
     "unknown_kind": (_json({**_FIELDS, "kind": "sqlite"}), _GENERIC),
     "extra_key": (_json({**_FIELDS, "note": "x"}), _GENERIC),
