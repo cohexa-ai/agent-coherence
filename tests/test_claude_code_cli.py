@@ -54,6 +54,8 @@ from ccs.cli._coherence_client import (
     post_with_stored_principal,
     resolve_endpoint,
 )
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
 from tests.coherence_link_helpers import plant_link, target_snapshot
@@ -62,6 +64,7 @@ from tests.pid_lock_helpers import (
     release_coordinator_lock,
     write_coordinator_pid_file,
 )
+from tests.test_registry_selection import _Calls, _stand_in_parser, _stub_backend
 from tests.workspace_pin_helpers import pin_for
 
 
@@ -4168,6 +4171,50 @@ def test_the_detached_worker_records_its_refusal_as_the_line_the_parent_prints(
     _spawn_as(monkeypatch, _Worker(pid=os.getpid(), exit_code=2))
     assert coherence_coordinator._spawn_detached(workspace, quiet=False) == 2
     assert capsys.readouterr().err == printed
+
+
+def _select_a_store_reporting(monkeypatch: pytest.MonkeyPatch, store: str) -> None:
+    """Select Postgres, with stand-ins for the URL parse and for the binding,
+    which reports ``store`` as its store's id."""
+    _stand_in_parser(monkeypatch, {"user": "ccs_app", "host": "store.invalid", "dbname": "ccs", "sslmode": "verify-full"})
+    binding = _stub_backend(_Calls(), store_incarnation=store)
+    monkeypatch.setitem(backend_selection._BACKENDS, POSTGRES_BACKEND, lambda: binding)  # noqa: SLF001
+    _select_postgres(monkeypatch)
+
+
+def test_a_start_pinned_to_another_store_spawns_and_prints_the_workers_store_refusal(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only the worker binds the store, so only it can see that the store is
+    not the one the pin records: the CLI's own check spawns it, and prints the
+    ``store_refused`` line the worker leaves. Prevents a store refusal that
+    never reaches the user who started the workspace, and a check before the
+    spawn that refuses a store it has not bound."""
+    write_pin(git_workspace, pin_for(git_workspace, store="a" * 32))
+    pinned = pin_path(git_workspace).read_bytes()
+    _select_a_store_reporting(monkeypatch, "b" * 32)
+    _no_wait_after_a_start(monkeypatch)
+    try:
+        assert coherence_coordinator.main(["--root", str(git_workspace), "--_daemonized"]) == 2
+    finally:
+        stop_coordinator(git_workspace)
+    record = (git_workspace / ".coherence" / "start-refusal").read_text(encoding="utf-8")
+    capsys.readouterr()
+    spawned: list[object] = []
+
+    def spawn(*args: object, **kwargs: object) -> _Worker:
+        spawned.append(args)
+        (git_workspace / ".coherence" / "start-refusal").write_text(record, encoding="utf-8")
+        return _Worker(pid=os.getpid(), exit_code=2)
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", spawn)
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    line = _one_line(capsys.readouterr().err)
+    assert (rc, len(spawned)) == (2, 1)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=store_refused: ")
+    assert "a" * 32 not in line and "b" * 32 not in line
+    assert pin_path(git_workspace).read_bytes() == pinned
 
 
 def test_the_detached_workers_refusal_record_carries_no_url(
