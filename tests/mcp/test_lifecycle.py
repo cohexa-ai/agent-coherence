@@ -23,17 +23,17 @@ import pytest
 import ccs.adapters.coherent_volume as coherent_volume_module
 import ccs.cli._coherence_client as client_module
 import ccs.mcp.server as server_module
-from ccs.adapters.claude_code.backend_pin import BackendPin, host_stamp, mint_tenant, write_pin
+from ccs.adapters.claude_code.backend_pin import write_pin
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import CoordinatorUnavailable, escape_nonprintable
-from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import CoherenceDirRefused, CoherenceError, CoordinatorUnreachable
 from ccs.mcp.server import build_server, lifespan
 from ccs.mcp.session import SessionConfig, build_volume
 from tests.adapters.test_coherent_volume_other_holder import _NOT_ADVERTISED, _POST_EDIT, _PRE_EDIT, _Wire
 from tests.coherence_link_helpers import plant_link
 from tests.coordinator_helpers import serve_in_process, write_holders
+from tests.workspace_pin_helpers import pin_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -349,7 +349,7 @@ def test_the_server_whose_coordinator_start_refuses_the_backend_ends_on_one_line
     exit 1."""
     root = tmp_path / workspace
     _seed(root)
-    write_pin(root, BackendPin("postgres", mint_tenant(), native_spelling(root), host_stamp()))
+    write_pin(root, pin_for(root))
 
     try:
         result = _run_the_server_selecting(root, None)

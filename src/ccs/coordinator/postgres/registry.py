@@ -1,7 +1,7 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""A registry on a shared Postgres store, for coordinators on several hosts.
+"""A registry on a Postgres store, for one coordinator per workspace on one machine.
 
 :class:`PostgresArtifactRegistry` hosts the coordinator's registry on the
 schema :func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql`
@@ -32,7 +32,11 @@ Selection. A coordinator builds this registry when ``CCS_REGISTRY_URL``
 selects Postgres (:mod:`ccs.coordinator.backend_selection`), with
 ``require_app_role`` set and under the tenant the workspace pin names. A bind
 it refuses refuses the coordinator's start; nothing falls back to SQLite.
-Constructed directly, it runs only the bind checks below.
+``store_incarnation`` reports the bound store's incarnation id, which a first
+start records in the workspace pin and every later start compares before it
+serves. It is no registry member, and the pin never takes the id from
+``coordinator_epoch``. Constructed directly, it runs only the bind checks
+below.
 
 Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the

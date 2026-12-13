@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 from ccs.adapters.claude_code import lifecycle
-from ccs.adapters.claude_code.backend_pin import BackendPin, host_stamp, mint_tenant, read_pin, write_pin
+from ccs.adapters.claude_code.backend_pin import BackendPin, pin_path, read_pin, write_pin
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
     ensure_coordinator,
@@ -54,8 +54,9 @@ from ccs.cli._coherence_client import (
     post_with_stored_principal,
     resolve_endpoint,
 )
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
-from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
 from tests.coherence_link_helpers import plant_link, target_snapshot
 from tests.pid_lock_helpers import (
@@ -63,6 +64,8 @@ from tests.pid_lock_helpers import (
     release_coordinator_lock,
     write_coordinator_pid_file,
 )
+from tests.test_registry_selection import _Calls, _stand_in_parser, _stub_backend
+from tests.workspace_pin_helpers import pin_for
 
 
 @pytest.fixture
@@ -3959,7 +3962,7 @@ def _select_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _pin_to_postgres(workspace: Path) -> BackendPin:
     """Pin ``workspace`` as a first Postgres start there would have."""
-    pin = BackendPin("postgres", mint_tenant(), native_spelling(workspace), host_stamp())
+    pin = pin_for(workspace)
     write_pin(workspace, pin)
     return pin
 
@@ -4017,6 +4020,31 @@ def test_a_start_on_a_postgres_pinned_workspace_without_the_url_is_refused_befor
     assert "CCS_REGISTRY_URL" in line
     assert not (git_workspace / ".coherence" / "state.db").exists()
     assert read_pin(git_workspace) == pin
+
+
+def test_a_pin_in_the_earlier_format_is_refused_by_the_cli_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pin a development build wrote before pins recorded their store: the
+    CLI itself refuses it on one line naming the format change and the
+    remedy, and spawns no worker that would refuse it unseen."""
+    pin = pin_for(git_workspace)
+    earlier = {"kind": pin.kind, "tenant": pin.tenant, "root": pin.root, "host": pin.host}
+    path = pin_path(git_workspace)
+    path.parent.mkdir(mode=0o700)
+    path.write_text(json.dumps(earlier))
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=pin_unreadable: ")
+    assert "earlier pin format" in line and "after draining" in line
+    assert pin.tenant not in line and pin.host not in line
+    assert json.loads(path.read_bytes()) == earlier
 
 
 def test_a_url_without_the_driver_is_refused_by_the_cli_before_a_worker_spawns(
@@ -4143,6 +4171,50 @@ def test_the_detached_worker_records_its_refusal_as_the_line_the_parent_prints(
     _spawn_as(monkeypatch, _Worker(pid=os.getpid(), exit_code=2))
     assert coherence_coordinator._spawn_detached(workspace, quiet=False) == 2
     assert capsys.readouterr().err == printed
+
+
+def _select_a_store_reporting(monkeypatch: pytest.MonkeyPatch, store: str) -> None:
+    """Select Postgres, with stand-ins for the URL parse and for the binding,
+    which reports ``store`` as its store's id."""
+    _stand_in_parser(monkeypatch, {"user": "ccs_app", "host": "store.invalid", "dbname": "ccs", "sslmode": "verify-full"})
+    binding = _stub_backend(_Calls(), store_incarnation=store)
+    monkeypatch.setitem(backend_selection._BACKENDS, POSTGRES_BACKEND, lambda: binding)  # noqa: SLF001
+    _select_postgres(monkeypatch)
+
+
+def test_a_start_pinned_to_another_store_spawns_and_prints_the_workers_store_refusal(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only the worker binds the store, so only it can see that the store is
+    not the one the pin records: the CLI's own check spawns it, and prints the
+    ``store_refused`` line the worker leaves. Prevents a store refusal that
+    never reaches the user who started the workspace, and a check before the
+    spawn that refuses a store it has not bound."""
+    write_pin(git_workspace, pin_for(git_workspace, store="a" * 32))
+    pinned = pin_path(git_workspace).read_bytes()
+    _select_a_store_reporting(monkeypatch, "b" * 32)
+    _no_wait_after_a_start(monkeypatch)
+    try:
+        assert coherence_coordinator.main(["--root", str(git_workspace), "--_daemonized"]) == 2
+    finally:
+        stop_coordinator(git_workspace)
+    record = (git_workspace / ".coherence" / "start-refusal").read_text(encoding="utf-8")
+    capsys.readouterr()
+    spawned: list[object] = []
+
+    def spawn(*args: object, **kwargs: object) -> _Worker:
+        spawned.append(args)
+        (git_workspace / ".coherence" / "start-refusal").write_text(record, encoding="utf-8")
+        return _Worker(pid=os.getpid(), exit_code=2)
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", spawn)
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    line = _one_line(capsys.readouterr().err)
+    assert (rc, len(spawned)) == (2, 1)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=store_refused: ")
+    assert "a" * 32 not in line and "b" * 32 not in line
+    assert pin_path(git_workspace).read_bytes() == pinned
 
 
 def test_the_detached_workers_refusal_record_carries_no_url(

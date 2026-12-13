@@ -30,7 +30,10 @@ before any connection. After construction and bind, the registry must
 satisfy the three registry protocols and, when it holds the single-writer
 lock, offer the fold members the server then calls; one that does not is
 closed and refused. A Postgres bind failure is refused with its cause, never
-answered by building SQLite.
+answered by building SQLite. A Postgres start then checks the bound store
+against the workspace's pin through ``store_incarnation``, which only the
+binding has; that check is the server's, not the gate's, and a binding
+without the member is refused there.
 
 Refusal messages are built from fixed words and variable names only. They are
 left unescaped here; whoever prints one escapes it.

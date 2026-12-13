@@ -99,7 +99,7 @@ from ccs.adapters.claude_code.auth import (
     verify_bearer,
     verify_host,
 )
-from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, write_pin
+from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, settle_store, write_pin
 from ccs.adapters.claude_code.bash_path_detector import detect_tracked_paths
 from ccs.adapters.claude_code.bash_write_detector import detect_tracked_writes
 from ccs.adapters.claude_code.disk_content import hash_regular_file
@@ -1617,8 +1617,9 @@ class CoordinatorHTTPServer:
 
         # Wire storage + coordinator service. The backend comes from this
         # process's environment; once Postgres has served here, the workspace
-        # pin fixes it and the tenant. Every start check runs before any store
-        # is opened, and nothing falls back to another backend.
+        # pin fixes it, the tenant and the store. Every start check but the
+        # store's runs before any store is opened, and nothing falls back to
+        # another backend.
         db_path = self.coordinator_root / ".coherence" / "state.db"
         selection = read_backend_selection()
         start = check_start(self.coordinator_root, selection.kind, state_log is not None)
@@ -1642,8 +1643,9 @@ class CoordinatorHTTPServer:
         # watchdog pool has no thread until the first request, so only the store
         # needs closing here; the pin write closes the port it follows.
         try:
+            pin = settle_store(self.coordinator_root, start, getattr(self.registry, "store_incarnation", None))
             self._finish_construction(port)
-            self._pin_first_postgres_start(start.pin_to_write)
+            self._pin_first_postgres_start(pin)
         except BaseException:
             self.registry.close()
             raise

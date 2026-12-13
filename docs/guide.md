@@ -3616,25 +3616,34 @@ renders, which moves it to version 2 (see
 function this release calls is refused too: provision it again. A store
 provisioned from an unreleased development build can pass with function bodies
 that differ under the same names, so provision such a store again after an
-upgrade.
+upgrade. A store provisioned again is a new store with a new id, so every
+workspace pinned to it is then refused `store_refused` (see
+[The workspace pin](#the-workspace-pin)): drain each one and remove its pin,
+and its next start gets a new, empty tenant. An upgrade keeps the store's id.
 
 ### The workspace pin
 
 The first Postgres start that passes every check mints a tenant for the
 workspace, `ws-` followed by 32 hex digits, and writes
-`.coherence/registry-backend.json` at mode `0600`. The pin holds four keys:
-`kind` (`postgres`), `tenant`, `root` (the workspace root as the disk spells
-it) and `host`, a host stamp: the SHA-256 of the machine id (`/etc/machine-id`,
-or empty where there is none) and the hostname. Every later start reads the pin
-before it opens a store, whichever store it selects, and a Postgres start binds
-under the pinned tenant.
+`.coherence/registry-backend.json` at mode `0600`. The pin holds six keys:
+`format` (`1`), `kind` (`postgres`), `tenant`, `root` (the workspace root as
+the disk spells it), `host`, a host stamp: the SHA-256 of the machine id
+(`/etc/machine-id`, or empty where there is none) and the hostname, and
+`store`, the id the store was given when it was provisioned, as 32 hex digits.
+Every later start reads the pin before it opens a store, whichever store it
+selects. A Postgres start binds under the pinned tenant, and serves only if
+the store it bound carries the id the pin records; otherwise it is refused
+`store_refused` before it serves, and the pin stays as it was. A pin in an
+earlier format, written by a development build before pins recorded the
+store, and a pin in a later release's format are refused `pin_unreadable`.
 
 | `CCS_REGISTRY_URL` | Pin | Workspace disk | The start |
 |---|---|---|---|
 | unset or empty | none | any | serves from SQLite, as before |
 | unset or empty | written at this root on this host | any | refused: `backend_pinned` |
 | set | none | folds nothing | serves from Postgres on a new tenant, then writes the pin |
-| set | written at this root on this host | folds nothing | serves from Postgres on the pinned tenant |
+| set | written at this root on this host, for the store it binds | folds nothing | serves from Postgres on the pinned tenant |
+| set | written at this root on this host, for another store | any | refused: `store_refused`; the pin is unchanged |
 | either | written at another root or on another host | any | refused: `workspace_moved` |
 | set | none, or written at this root on this host | folds names, or could not be classified | refused: `fold_profile`; no pin is written |
 | either | unreadable | any | refused: `pin_unreadable` |
@@ -3651,6 +3660,25 @@ under the pinned tenant.
   coordinator first (see [Switching stores](#switching-stores)). Nothing in the
   library removes the pin, and no refusal suggests deleting a store.
 
+**Moving or restoring a store.** A copy of a store made with `pg_dump`, and
+restored with `psql` or `pg_restore`, keeps the store's id, so a workspace
+pinned to the original starts on the copy. Before the dump, drain every
+workspace pinned to the store (`agent-coherence-coordinator
+--prepare-for-migration` in each), and start none of them until the copy is
+selected. Restore under the same schema name into an empty database where the
+owner role and the coordinator's login exist, and retire the original. Never serve from both
+copies: a start on either passes the check, and each would hold what the other
+does not. A restore also takes the coordination state back to the dump: what
+was recorded after it is gone. To read a store's id, run this as the
+coordinator's login, with your schema's name:
+
+```sql
+SELECT replace(commit_token, '-', '') FROM <schema>.artifacts
+ WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
+```
+
+It returns the 32 hex digits a pin records in `store`.
+
 ### When a start is refused
 
 A start that cannot serve from the selected store is refused and serves
@@ -3666,11 +3694,13 @@ Where the refusal reaches you:
 
 - `agent-coherence-coordinator` prints one line,
   `agent-coherence-coordinator: backend_bind_refused cause=<cause>: <message>`,
-  and exits `2`. It runs the selection and pin checks itself before it starts a
-  worker. A refusal the detached worker meets later is left in
-  `.coherence/start-refusal`, which the command prints as soon as the worker
-  exits. Joining a running coordinator and `--prepare-for-migration` start
-  nothing, so they skip these checks. With Postgres selected, a join still
+  and exits `2`. It runs the selection checks itself before it starts a
+  worker, and checks the pin's shape, root and host; the worker checks the
+  store's id once the store answers. A refusal the detached worker meets
+  later is left in `.coherence/start-refusal`, which the command prints as
+  soon as the worker exits. Joining a running coordinator and
+  `--prepare-for-migration` start nothing, so they skip these checks: a join
+  does not compare stores. With Postgres selected, a join still
   refuses a coordinator that does not serve from Postgres (`backend_mismatch`;
   see [Switching stores](#switching-stores)); `--prepare-for-migration` does
   not check.
@@ -3689,10 +3719,10 @@ Where the refusal reaches you:
 | `state_log` | A coordinator you build in your own process with a state-log sink while Postgres is selected: the Postgres store feeds no state log | Build it without the sink, or unset `CCS_REGISTRY_URL`. |
 | `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres | Set the variables, or [switch back to SQLite](#switching-stores). |
 | `workspace_moved` | The pin was written at another root or on another host | Remove the pin after draining; the next Postgres start gets a new, empty tenant. |
-| `pin_unreadable` | The pin is not exactly what a start writes: a link, not a regular file, too large, not JSON, or other keys or values | Restore it, or remove it after draining. |
+| `pin_unreadable` | The pin is not exactly what a start writes: a link, not a regular file, too large, not JSON, or other keys or values; or it is in an earlier pin format, written by a development build before pins recorded the store, or in a later release's format | Restore it, or remove it after draining. A later release's pin: start the workspace with that release. |
 | `other_runtime` | Postgres is selected and `.coherence/server.pid` names a running Node coordinator of the Claude Code plugin | Stop that coordinator first. |
 | `store_unavailable` | The store could not be reached or would not log the coordinator in: a refused connection, a name that does not resolve, TLS, a wrong password, a missing database | Check the URL, the network and the credentials. The line does not say which, since the driver's text never leaves. |
-| `store_refused` | The store answered and the bind check refused it. The line gives the reason: a schema version this release does not serve, a missing function, a session not at READ COMMITTED or without its timeouts, a login with more privilege than the coordinator role, or a failed check with its SQLSTATE | Do what the line says. |
+| `store_refused` | The store answered and the bind check refused it, or it is not the store the workspace's pin records. The line gives the reason: a schema version this release does not serve, a missing function, a session not at READ COMMITTED or without its timeouts, a login with more privilege than the coordinator role, or a failed check with its SQLSTATE; or another store: another database, another schema, or the same schema provisioned again | Do what the line says. For another store: select the pinned store, or, if it was provisioned again or is gone, remove the pin after draining; the next start pins a new, empty tenant. |
 | `fold_profile` | The workspace disk folds file names, or could not be classified | Keep the workspace on a disk that folds nothing. |
 | `backend_mismatch` | Postgres is selected, and the running coordinator does not name Postgres in its `/status` or its `/status` could not be read | If the line says it serves from SQLite: drain and stop it with `--prepare-for-migration` before starting with the URL set, or unset `CCS_REGISTRY_URL` to join it. If the line says its `/status` could not be read: retry, or read its `registry_backend` with `agent-coherence-status --json` (absent means SQLite), before you drain it. |
 
@@ -3779,7 +3809,9 @@ answers the degraded body without counting a watchdog timeout.
   connects and refuses a store whose id changed since it bound, so one that
   reconnects to a store provisioned again refuses it. A connection it keeps
   open does not notice: drain and stop the coordinator
-  (`agent-coherence-coordinator --prepare-for-migration`) first.
+  (`agent-coherence-coordinator --prepare-for-migration`) first. Then remove
+  the pin of every workspace pinned to that store: until then, each start
+  there is refused `store_refused`.
 - **Not on a macOS disk** (see [The disk rule](#the-disk-rule)).
 - **The Claude Code plugin's Node coordinator serves from SQLite only and does
   not read the pin.** Do not run it on a workspace pinned to Postgres. A Postgres
@@ -3868,7 +3900,7 @@ python -m examples.coherent_object.main --baseline # see the silent stale act th
 
 The demos run offline against a local coordinator with an in-memory substrate stand-in so the coordinator-mediated value (invalidation-before-act) is visible with zero setup. For production, point the same binding at a real Postgres / S3 and provision the least-privilege role/policy above. The tier-honesty conformance suite exercises both bindings against **real** substrates behind the `real_substrate` pytest marker (credentialed; `CCS_TEST_PG_DSN`, `CCS_REAL_S3_BUCKET`) — Moto/LocalStack are excluded because they serialize and would false-green a concurrency test.
 
-CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals), and five cross-process coordinator cases run with the coordinator's state in Postgres) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
+CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals, among them a pinned start on another store and a store restored from a dump, through wrappers that run the server's own `pg_dump`, `pg_restore` and `psql`), and five cross-process coordinator cases run with the coordinator's state in Postgres) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
 
 ## Workspace versioning & restore (`WorkspaceVersioner`)
 

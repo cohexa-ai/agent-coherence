@@ -629,6 +629,22 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev,coherent-row]"
 
+      # The dump tests need pg_dump, pg_restore and psql of the server's own
+      # major version, and the runner's are of another. Each wrapper runs the
+      # service container's own tool, where 127.0.0.1:5432 is the server too.
+      # The container's id reaches the script through the environment alone.
+      - name: Put the server's own client tools on PATH
+        env:
+          SERVICE_ID: ${{ job.services.postgres.id }}
+        run: |
+          tools="$RUNNER_TEMP/pg-client-tools"
+          mkdir -p "$tools"
+          for tool in pg_dump pg_restore psql; do
+            printf '#!/bin/sh\nexec docker exec -i %s %s "$@"\n' "$SERVICE_ID" "$tool" > "$tools/$tool"
+            chmod +x "$tools/$tool"
+          done
+          echo "$tools" >> "$GITHUB_PATH"
+
       # Only the owner DSN is set: the limited-role test, the real S3 arm and
       # the SCRAM login test need a role, a bucket and a password-checking
       # server this job does not have, and skip. The

@@ -280,6 +280,10 @@ pytest -m real_substrate -n 0 \
   tests/test_registry_selection.py
 ```
 
+Before the tests, the job puts wrappers on `PATH` that run the server's own
+`pg_dump`, `pg_restore` and `psql` inside its container: the dump tests need
+tools of the server's major version, and fail rather than skip without them.
+
 Every real-substrate test skips itself when its variable is unset, so a green
 pytest run could mean nothing ran. A guard (`tools/real_postgres_guard.py`)
 reads the run's JUnit report and fails the job unless:
@@ -296,7 +300,9 @@ reads the run's JUnit report and fails the job unless:
   the checks of the provisioning script and of the registry binding that calls
   it, including the shared registry contract run against that binding, the
   selection tests (a coordinator started with its state in Postgres, its
-  workspace pin and its start refusals; see
+  workspace pin and its start refusals, among them a pinned start on another
+  database, another schema or the same schema provisioned again, and a store
+  restored from a plain and a custom-format dump; see
   [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
   cross-process coordinator cases run with the coordinator's state in Postgres;
 - **three tests skipped, each for its own reason:** the limited-role trigger

@@ -143,7 +143,10 @@ artifacts row's ``commit_token`` and the agent_states row's ``agent``. A CHECK
 refuses any anchor row in the reserved tenant, so every function the script
 renders raises on the key and cannot change these rows. A different id means
 the store was wiped or provisioned again; the same id proves nothing more,
-since a copy of the database carries it too.
+since a copy of the database carries it too. An upgrade keeps the id:
+:func:`render_upgrade_sql` touches neither row, and an upgrade script must
+never change them, since whatever recorded the store's id would otherwise
+take the upgraded store for another one.
 
 Errors and version. A function's own refusal of malformed input carries a
 private SQLSTATE that Postgres never raises itself:
@@ -267,11 +270,14 @@ binding in :mod:`ccs.coordinator.postgres.registry` calls the functions, and a
 coordinator builds that binding when ``CCS_REGISTRY_URL`` selects Postgres
 (:mod:`ccs.coordinator.backend_selection`); the guide's section "Keeping
 coordinator state in Postgres" shows how to render and apply this script.
-Past the upgrade from version 1, the schema may change without an upgrade
-script. ``tenant_id`` partitions the keys but does not isolate tenants: any
-role with EXECUTE acts in any tenant. The one-writer rule binds roles that
-hold only EXECUTE; the schema's owner, or a superuser, can drop the index or
-write around the functions.
+An upgrade with :func:`render_upgrade_sql` moves a store forward where it is
+and keeps its id. A schema change with no such step means provisioning the
+store again, which gives it a new id, so every workspace pinned to it is
+refused until each one is drained and its pin removed. ``tenant_id``
+partitions the keys but does not isolate tenants: any role with EXECUTE acts
+in any tenant. The one-writer rule binds roles that hold only EXECUTE; the
+schema's owner, or a superuser, can drop the index or write around the
+functions.
 """
 
 from __future__ import annotations
