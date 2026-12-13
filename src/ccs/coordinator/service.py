@@ -39,6 +39,7 @@ from ccs.core.basis import (  # BASIS_MAX_MEMBERS is re-exported: callers import
 )
 from ccs.core.commit_landing import FileProbe, ProbeFailed
 from ccs.core.exceptions import (
+    BASIS_MEMBER_CONTENT_DIFFERS,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_CLAIMED_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
@@ -51,6 +52,7 @@ from ccs.core.exceptions import (
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
     HANDOFF_NOT_SUCCESSOR_REASON,
+    HOLD_CONTENT_CLAIM_ABSENT,
     NOT_RETAINED_REASON,
     OCC_CALLER_TRANSIENT_REASON,
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
@@ -82,6 +84,7 @@ from ccs.core.exceptions import (
     SessionInvalidated,
     StaleReadGeneration,
 )
+from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.hashing import compute_content_hash
 from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.states import MESIState, TransientState
@@ -4837,7 +4840,8 @@ def _with_target(
         return (*members, target)
     if named != [target]:
         raise ValueError(
-            "the target names a member but disagrees with its path, version or registration"
+            "the target names a member but disagrees with its path, version, "
+            "registration or content hash"
         )
     return members
 
@@ -4878,7 +4882,21 @@ def _classified(
         row=resolved,
         name_held_by_other_record=name_held_by_other_record,
     )
+    if reason is None and row is not None:
+        reason = _content_reason(member.content_hash, row.content_hash)
     return _ResolvedMember(member, None if row is None else row.artifact_id, resolved, reason)
+
+
+def _content_reason(named: str | None, recorded: str | None) -> str | None:
+    """The hold for a member whose version and registration are current: none
+    unless it names a content hash, and then none only when the coordinator
+    records that exact hash. Asked after the classifier, so a matching hash
+    never clears a hold the classifier found."""
+    if named is None:
+        return None
+    if not coordinator_holds_content_claim(recorded):
+        return HOLD_CONTENT_CLAIM_ABSENT
+    return None if recorded == named else BASIS_MEMBER_CONTENT_DIFFERS
 
 
 def _by_registration(

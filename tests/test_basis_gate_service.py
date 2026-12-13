@@ -25,6 +25,7 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -48,8 +49,10 @@ from ccs.core.basis import (
     TargetRefusal,
 )
 from ccs.core.exceptions import (
+    BASIS_MEMBER_CONTENT_DIFFERS,
     BASIS_MEMBER_REPLACED,
     BASIS_MEMBER_UNMANAGED,
+    HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_INPUT_VANISHED,
     HOLD_VERSION_MOVED,
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
@@ -621,6 +624,7 @@ _TARGET_DISAGREES = "the target names a member but disagrees"
         ("target disagrees with its member's version", _TARGET_DISAGREES),
         ("target disagrees with its member's registration", _TARGET_DISAGREES),
         ("target names a member's registration under another path", _TARGET_DISAGREES),
+        ("target disagrees with its member's content hash", "registration or content hash"),
         ("target without registration", "the target needs the registration"),
         ("expected version is not the target's", "but expected at version 2"),
         ("neither content nor hash", "needs content or content_hash"),
@@ -641,6 +645,8 @@ def test_a_malformed_commit_raises(service, case: str, message: str) -> None:
         target = BasisMember("plan.md", 1, str(uuid4()))
     elif case == "target names a member's registration under another path":
         target = BasisMember("approvals.json", 1, member.registration)
+    elif case == "target disagrees with its member's content hash":
+        target = replace(member, content_hash=compute_content_hash("v1"))
     elif case == "target without registration":
         target = BasisMember("approvals.json", 1)
     elif case == "expected version is not the target's":
@@ -1101,6 +1107,123 @@ def test_a_member_registered_again_before_a_resolved_commit_holds_replaced(sqlit
     assert result.answer.moved == (MovedMember("brief.md", 1, 1, BASIS_MEMBER_REPLACED),)
     assert result.answer.recovery == RECOVERY_REDERIVE
     assert _version(service, plan) == 1
+
+
+# ---------------------------------------------------------------------------
+# members that name a content hash
+# ---------------------------------------------------------------------------
+
+
+def _hashed(member: BasisMember, body: str) -> BasisMember:
+    """The member naming the hash of the bytes the caller built from."""
+    return replace(member, content_hash=compute_content_hash(body))
+
+
+def test_a_member_naming_the_recorded_hash_proceeds_and_commits(service) -> None:
+    plan = _artifact(service, "plan.md", "plan v1")
+    approvals = _artifact(service, "approvals.json", "approvals v1")
+    basis = [_hashed(_record(service, plan)[0], "plan v1")]
+    target = _hashed(_record(service, approvals)[0], "approvals v1")
+
+    assert service.check_basis([*basis, target]).answer == ANSWER_PROCEED
+    assert _commit(service, basis, target).answer.committed == CommittedTarget("approvals.json", 2)
+
+
+def test_a_member_built_from_bytes_no_longer_recorded_holds_and_writes_nothing(service) -> None:
+    """A caller re-reads only the version after a peer's commit and writes a
+    payload built from its old copy. Naming the hash of that copy holds;
+    naming none lands over the peer's change."""
+    plan = _artifact(service, "plan.md", "old")
+    _peer_commit(service, plan, "old + peer line")
+    reader = uuid4()
+    service.registry.set_agent_state(plan, reader, MESIState.SHARED, tick=5)
+    (current,) = _record(service, plan)
+    stale = _hashed(current, "old")
+    before = _snapshot(service, [plan], [reader])
+
+    check = service.check_basis([stale])
+    held = _commit(service, [stale], stale, body="old + my line")
+
+    moved = (MovedMember("plan.md", 2, 2, BASIS_MEMBER_CONTENT_DIFFERS),)
+    assert (check.answer, check.moved, check.recovery) == (ANSWER_HOLD, moved, RECOVERY_REDERIVE)
+    assert (held.answer.answer, held.answer.moved) == (ANSWER_HOLD, moved)
+    assert held.answer.recovery == RECOVERY_REDERIVE
+    assert held.artifact is None and held.signals == ()
+    assert _snapshot(service, [plan], [reader]) == before
+    landed = _commit(service, [current], current, body="old + my line")
+    assert landed.answer.committed == CommittedTarget("plan.md", 3)
+
+
+@pytest.mark.parametrize("recorded", [None, "", "f" * 64], ids=["none", "empty", "sentinel"])
+def test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent(
+    service, recorded: str | None
+) -> None:
+    bare = uuid4()
+    service.registry.register_artifact(
+        Artifact(id=bare, name="bare.md", version=1, content_hash=recorded), content=""
+    )
+    (member,) = _record(service, bare)
+    moved = (MovedMember("bare.md", 1, 1, HOLD_CONTENT_CLAIM_ABSENT),)
+
+    for content_hash in (compute_content_hash(""), "f" * 64):
+        hashed = replace(member, content_hash=content_hash)
+        check = service.check_basis([hashed])
+        held = _commit(service, [hashed], hashed)
+        assert (check.answer, check.moved, check.recovery) == (ANSWER_HOLD, moved, RECOVERY_REDERIVE)
+        assert (held.answer.moved, held.answer.recovery) == (moved, RECOVERY_REDERIVE)
+    assert service.check_basis([member]).answer == ANSWER_PROCEED
+    assert _version(service, bare) == 1
+
+
+def test_a_moved_version_keeps_its_reason_whatever_hash_is_named(service) -> None:
+    spec = _artifact(service, "spec.md", "same bytes")
+    (member,) = _record(service, spec)
+    _peer_commit(service, spec, "same bytes")
+
+    for body in ("other bytes", "same bytes"):
+        assert service.check_basis([_hashed(member, body)]).moved == (
+            MovedMember("spec.md", 1, 2, HOLD_VERSION_MOVED),
+        )
+
+
+def test_a_version_move_and_a_content_difference_are_both_named_in_request_order(
+    service,
+) -> None:
+    plan = _artifact(service, "plan.md")
+    brief = _artifact(service, "brief.md", "brief v1")
+    plan_member, brief_member = _record(service, plan, brief)
+    _peer_commit(service, plan)
+
+    assert service.check_basis([plan_member, _hashed(brief_member, "brief v0")]).moved == (
+        MovedMember("plan.md", 1, 2, HOLD_VERSION_MOVED),
+        MovedMember("brief.md", 1, 1, BASIS_MEMBER_CONTENT_DIFFERS),
+    )
+
+
+def test_a_target_outside_the_basis_naming_another_hash_holds_on_the_target(service) -> None:
+    brief = _artifact(service, "brief.md")
+    approvals = _artifact(service, "approvals.json", "approvals v1")
+    basis = _record(service, brief)
+    (target,) = _record(service, approvals)
+
+    result = _commit(service, basis, _hashed(target, "approvals v0"))
+
+    assert result.answer.moved == (
+        MovedMember("approvals.json", 1, 1, BASIS_MEMBER_CONTENT_DIFFERS),
+    )
+    assert _version(service, approvals) == 1
+
+
+def test_a_resolve_hook_compares_a_named_content_hash(sqlite_service) -> None:
+    registry = sqlite_service.registry
+    registry.resolve_or_register("plan.md", compute_content_hash("plan v1"))
+    member = BasisMember("plan.md", 1)
+    resolve = _hook(registry)
+
+    assert sqlite_service.check_basis([_hashed(member, "plan v1")], resolve=resolve).moved == ()
+    assert sqlite_service.check_basis([_hashed(member, "plan v0")], resolve=resolve).moved == (
+        MovedMember("plan.md", 1, 1, BASIS_MEMBER_CONTENT_DIFFERS),
+    )
 
 
 # ---------------------------------------------------------------------------
