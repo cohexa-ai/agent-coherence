@@ -48,8 +48,10 @@ def _chain(*drafts: object) -> list[dr.DecisionEntry]:
 
 
 @pytest.mark.parametrize(("seconds", "millis"), [
-    *((seconds, None) for seconds in (1e13, 1.7e308, -1.7e308, math.nan, math.inf, -math.inf, 9_007_199_254_741)),
-    (1.7e9, 1_700_000_000_000), (0.0, 0), (9_007_199_254_740, 9_007_199_254_740_000),
+    *((seconds, None) for seconds in (1e13, -1e13, 1.7e308, -1.7e308, math.nan, math.inf, -math.inf)),
+    *((sign * 9_007_199_254_741, None) for sign in (1, -1)),
+    (1.7e9, 1_700_000_000_000), (0.0, 0),
+    *((sign * 9_007_199_254_740, sign * 9_007_199_254_740_000) for sign in (1, -1)),
 ])
 def test_a_stated_time_is_exact_milliseconds_inside_the_bound_and_null_outside(seconds: float, millis) -> None:
     assert dr._ms_or_none(seconds) == millis
@@ -78,7 +80,7 @@ def test_the_encoding_is_canonical_ascii_only_and_digests_every_field_but_the_di
 
 @pytest.mark.parametrize(("draft", "verdict", "extra"), [
         (_begin(), "admitted", {"caller", "key_sha256", "stated_at_ms", "payload_digest", "basis_digest", "members", "stale"}),
-        (_settle(refusal="effect_not_owner"), "refused", {"caller", "key_sha256", "stated_at_ms", "settled_as", "evidence_digest", "reconciler_named"}),
+        (_settle(), "settled", {"caller", "key_sha256", "stated_at_ms", "settled_as", "evidence_digest", "reconciler_named"}),
         (_commit(), "committed", {"caller", "members", "target"}),
         (dr.RecordBracketDraft(dr.KIND_RECORD_ON), None, {"library_version"}),
         (dr.RecordBracketDraft(dr.KIND_RECORD_OFF), None, {"library_version"}),
@@ -100,6 +102,18 @@ def test_members_hash_their_names_and_keep_what_was_compared() -> None:
     assert begin.fields()["members"][1]["path_sha256"] == _sha(undecodable)
     assert commit.fields()["members"] == [{**member, "name_kind": None}]
     assert commit.fields()["target"]["path_sha256"] == _sha(RAW_TARGET)
+    compared = tuple((f"f{index}.md", 1) for index in range(BASIS_MAX_MEMBERS + 1))
+    assert len(_chain(_commit(members=compared))[0].fields()["members"]) == BASIS_MAX_MEMBERS + 1
+
+
+def test_each_field_records_the_value_it_was_given() -> None:
+    begin, settle, commit = (entry.fields() for entry in _chain(_begin(), _settle(reconciler_named=True), _commit()))
+    assert begin["caller"] == settle["caller"] == commit["caller"] == str(CALLER)
+    assert begin["key_sha256"] == settle["key_sha256"] == _sha(RAW_KEY)
+    assert (begin["payload_digest"], begin["basis_digest"]) == (_sha(RAW_PAYLOAD), _sha("basis"))
+    assert (settle["settled_as"], settle["reconciler_named"]) == ("confirmed", True)
+    assert settle["evidence_digest"] == _sha(RAW_EVIDENCE)
+    assert (commit["target"]["expected_version"], commit["target"]["committed_version"]) == (7, 8)
 
 
 def test_a_stale_refusal_names_its_stale_members_by_position() -> None:
@@ -116,7 +130,6 @@ def test_a_stale_refusal_names_its_stale_members_by_position() -> None:
         lambda: _begin(basis=tuple(EffectBasisMember(f"f{index}.md", 1) for index in range(BASIS_MAX_MEMBERS + 1))),
         lambda: _settle(key_sha256=RAW_KEY),
         lambda: _settle(evidence_digest=RAW_EVIDENCE),
-        lambda: _commit(members=tuple((f"f{index}.md", 1) for index in range(BASIS_MAX_MEMBERS + 1))),
         lambda: dr.RecordBracketDraft("effect_begin"),
 ])
 def test_a_draft_that_would_record_raw_content_or_too_many_members_is_refused(build) -> None:
@@ -129,6 +142,7 @@ def test_an_intact_chain_has_no_break_from_genesis_or_from_a_known_digest() -> N
     assert [entry.fields()["seq"] for entry in entries] == [1, 2, 3, 4]
     assert entries[0].fields()["prev_digest"] == dr.GENESIS_DIGEST == "0" * 64
     assert dr.chain_breaks(entries, dr.GENESIS_DIGEST) == dr.chain_breaks(entries[2:], entries[1].digest) == ()
+    assert dr.chain_breaks(entries[2:], None) == ()
 
 
 def test_a_replaced_entry_a_missing_number_and_a_wrong_start_are_breaks() -> None:

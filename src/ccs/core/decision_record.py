@@ -136,8 +136,8 @@ class EffectSettleDraft:
 @dataclass(frozen=True, kw_only=True)
 class BasisCommitDraft:
     """A basis commit by the agent ``caller``, committed at ``committed_version`` when
-    ``refusal`` is ``None``. ``members`` pairs each compared name with its version;
-    the registry compares versions only, so the other member fields are null."""
+    ``refusal`` is ``None``. ``members`` pairs each compared name with its version; the
+    registry bounds how many and compares versions only, so the other member fields are null."""
 
     kind: ClassVar[str] = KIND_BASIS_COMMIT
     success_verdict: ClassVar[str] = VERDICT_COMMITTED
@@ -147,10 +147,6 @@ class BasisCommitDraft:
     expected_version: int
     committed_version: int | None
     refusal: str | None = None
-
-    def __post_init__(self) -> None:
-        if len(self.members) > BASIS_MAX_MEMBERS:
-            raise ValueError(_TOO_MANY_MEMBERS)
 
     def details(self) -> dict[str, Any]:
         unread = {"owner_generation": None, "registration": None, "name_kind": None}
