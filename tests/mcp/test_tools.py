@@ -814,7 +814,6 @@ def test_write_cas_refusal_carries_no_pair_keys(tmp_path: Path, fast_cfg: Lifecy
 
 # --- swg_gate answers a pre-fire verdict and nothing else ---------------------
 
-# Fields that belong to an effect-outcome record, never to a verdict.
 _RECORD_KEYS = ("state", "record", "idempotency_key", "payload_digest")
 
 

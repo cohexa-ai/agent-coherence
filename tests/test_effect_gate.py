@@ -1175,8 +1175,6 @@ def _assert_nothing_recorded(watch: _StoreWatch, *, held: bool = False) -> None:
         return
     before, after = watch.rows_mark, _store_rows(watch.db_path)
     if held:
-        # The held mark is taken inside decide, while the gate's own session
-        # is open; its teardown empties these.
         assert all(after[name] == [] for name in _SESSION_TABLES)
         before, after = (
             {name: rows for name, rows in snapshot.items() if name not in _SESSION_TABLES}
