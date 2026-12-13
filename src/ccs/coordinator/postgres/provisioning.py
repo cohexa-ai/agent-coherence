@@ -270,15 +270,14 @@ binding in :mod:`ccs.coordinator.postgres.registry` calls the functions, and a
 coordinator builds that binding when ``CCS_REGISTRY_URL`` selects Postgres
 (:mod:`ccs.coordinator.backend_selection`); the guide's section "Keeping
 coordinator state in Postgres" shows how to render and apply this script.
-Every change to the schema ships an in-place step of
-:func:`render_upgrade_sql`, so a store moves forward where it is and keeps its
-id: a step carries no sentinel DDL, and its test shows the store's id
-unchanged. A schema change that cannot keep the id is a breaking change, since
-every workspace pinned to the store is then refused; its changelog entry says
-to drain each such workspace and remove its pin. ``tenant_id`` partitions the
-keys but does not isolate tenants: any role with EXECUTE acts in any tenant.
-The one-writer rule binds roles that hold only EXECUTE; the schema's owner, or
-a superuser, can drop the index or write around the functions.
+An upgrade with :func:`render_upgrade_sql` moves a store forward where it is
+and keeps its id. A schema change with no such step means provisioning the
+store again, which gives it a new id, so every workspace pinned to it is
+refused until each one is drained and its pin removed. ``tenant_id``
+partitions the keys but does not isolate tenants: any role with EXECUTE acts
+in any tenant. The one-writer rule binds roles that hold only EXECUTE; the
+schema's owner, or a superuser, can drop the index or write around the
+functions.
 """
 
 from __future__ import annotations
