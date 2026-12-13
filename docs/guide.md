@@ -3662,10 +3662,11 @@ store, and a pin in a later release's format are refused `pin_unreadable`.
 
 **Moving or restoring a store.** A copy of a store made with `pg_dump`, and
 restored with `psql` or `pg_restore`, keeps the store's id, so a workspace
-pinned to the original starts on the copy. Drain the coordinator before the
-dump (`agent-coherence-coordinator --prepare-for-migration`), restore under the
-same schema name into an empty database where the owner role and the
-coordinator's login exist, and retire the original. Never serve from both
+pinned to the original starts on the copy. Before the dump, drain every
+workspace pinned to the store (`agent-coherence-coordinator
+--prepare-for-migration` in each), and start none of them until the copy is
+selected. Restore under the same schema name into an empty database where the
+owner role and the coordinator's login exist, and retire the original. Never serve from both
 copies: a start on either passes the check, and each would hold what the other
 does not. A restore also takes the coordination state back to the dump: what
 was recorded after it is gone. To read a store's id, run this as the
