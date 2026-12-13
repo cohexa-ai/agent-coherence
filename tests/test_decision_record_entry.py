@@ -31,9 +31,9 @@ def _canonical(fields: dict) -> str:
 
 
 _member = partial(EffectBasisMember, RAW_PATH, 3)
-_begin = partial(dr.EffectBeginDraft, caller=CALLER, key_sha256=_sha(RAW_KEY), stated_at=1.7e9,
+_begin = partial(dr.EffectBeginDraft, caller=CALLER, key=RAW_KEY, stated_at=1.7e9,
                  payload_digest=_sha(RAW_PAYLOAD), basis_digest=_sha("basis"), basis=(_member(),))
-_settle = partial(dr.EffectSettleDraft, caller=CALLER, key_sha256=_sha(RAW_KEY), stated_at=1.7e9,
+_settle = partial(dr.EffectSettleDraft, caller=CALLER, key=RAW_KEY, stated_at=1.7e9,
                   settled_as="confirmed", evidence_digest=_sha(RAW_EVIDENCE), reconciler_named=False)
 _commit = partial(dr.BasisCommitDraft, caller=CALLER, members=((RAW_PATH, 3),), target_name=RAW_TARGET,
                   expected_version=7, committed_version=8)
@@ -124,11 +124,9 @@ def test_a_stale_refusal_names_its_stale_members_by_position() -> None:
 
 
 @pytest.mark.parametrize("build", [
-        lambda: _begin(key_sha256=RAW_KEY),
         lambda: _begin(payload_digest=RAW_PAYLOAD),
         lambda: _begin(basis_digest="B" * 64),
         lambda: _begin(basis=tuple(EffectBasisMember(f"f{index}.md", 1) for index in range(BASIS_MAX_MEMBERS + 1))),
-        lambda: _settle(key_sha256=RAW_KEY),
         lambda: _settle(evidence_digest=RAW_EVIDENCE),
         lambda: dr.RecordBracketDraft("effect_begin"),
 ])

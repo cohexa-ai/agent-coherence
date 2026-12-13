@@ -4,7 +4,8 @@
 """The decision record's entry: one content-free, chained entry per decision.
 
 Builds, encodes and chains entries; reads and writes no store. Keys and paths
-appear only as SHA-256 digests. The chain shows a store is not the history a
+are hashed here and appear only as SHA-256 digests; payloads and evidence
+arrive as the caller's digests. The chain shows a store is not the history a
 reader already saw, but it is not tamper evidence: whoever can write the store
 can write a consistent chain.
 """
@@ -82,7 +83,7 @@ class EffectBeginDraft:
     kind: ClassVar[str] = KIND_EFFECT_BEGIN
     success_verdict: ClassVar[str] = VERDICT_ADMITTED
     caller: UUID
-    key_sha256: str
+    key: str
     stated_at: float
     payload_digest: str
     basis_digest: str
@@ -91,7 +92,7 @@ class EffectBeginDraft:
     stale_members: tuple[EffectBasisMember, ...] = ()
 
     def __post_init__(self) -> None:
-        _require_digests(self, "key_sha256", "payload_digest", "basis_digest")
+        _require_digests(self, "payload_digest", "basis_digest")
         if len(self.basis) > BASIS_MAX_MEMBERS:
             raise ValueError(_TOO_MANY_MEMBERS)
 
@@ -104,7 +105,7 @@ class EffectBeginDraft:
         ]
         stale_members = frozenset(self.stale_members)
         stale = [index for index, member in enumerate(self.basis) if member in stale_members]
-        return {"caller": str(self.caller), "key_sha256": self.key_sha256,
+        return {"caller": str(self.caller), "key_sha256": _sha256_hex(self.key),
                 "stated_at_ms": _ms_or_none(self.stated_at), "payload_digest": self.payload_digest,
                 "basis_digest": self.basis_digest, "members": members, "stale": stale}
 
@@ -117,7 +118,7 @@ class EffectSettleDraft:
     kind: ClassVar[str] = KIND_EFFECT_SETTLE
     success_verdict: ClassVar[str] = VERDICT_SETTLED
     caller: UUID
-    key_sha256: str
+    key: str
     stated_at: float
     settled_as: str
     evidence_digest: str
@@ -125,10 +126,10 @@ class EffectSettleDraft:
     refusal: str | None = None
 
     def __post_init__(self) -> None:
-        _require_digests(self, "key_sha256", "evidence_digest")
+        _require_digests(self, "evidence_digest")
 
     def details(self) -> dict[str, Any]:
-        return {"caller": str(self.caller), "key_sha256": self.key_sha256,
+        return {"caller": str(self.caller), "key_sha256": _sha256_hex(self.key),
                 "stated_at_ms": _ms_or_none(self.stated_at), "settled_as": self.settled_as,
                 "evidence_digest": self.evidence_digest, "reconciler_named": self.reconciler_named}
 
