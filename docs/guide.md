@@ -4477,6 +4477,20 @@ version lets that gate fire where this fence holds. It is in-process Python
 only — no HTTP route and no tool reaches it — and it answers in its own
 fired/held result types, not in the vocabulary above.
 
+**A verdict, not a record.** `POST /hooks/effect-fence` answers whether the
+effect may fire and records nothing about the effect or its outcome: a request
+that also carries `idempotency_key` or `payload_digest` gets the same answer,
+and the answer never carries a record. `CoordinatorService.effect_gate` called
+with `effect=` records nothing about the effect either, and when the effect
+raises, the same exception propagates out of the gate. So once the answer is
+`proceed`, a timeout or failure inside your effect leaves its outcome unknown,
+and a later `proceed` on the same input is not evidence that the effect did not
+fire. A timeout of the fence call itself is a hold, as above; a timeout of the
+effect after a `proceed` is not. To be able to tell after a timeout or crash
+whether the effect already ran, keep its outcome in an
+[effect-outcome record](#effect-outcome-record), begun before the effect and
+settled after it.
+
 ## Basis check
 
 A check, a review or an approval reads several shared files, records what it
@@ -7705,6 +7719,16 @@ blindly. The server validates every file URI — path traversal and any access t
 the coordinator's own state directory are rejected — and fails closed on IO
 errors. Strict-mode, managed-path scoped.
 
+**`swg_gate` is a verdict, not a record.** It answers whether the action may go
+ahead and records nothing about the action or its outcome: a `proceed` carries
+the decision, the path and the two comparands it checked, and nothing else, and
+the tool takes no key or digest to record an outcome under. So once `swg_gate`
+answers `proceed`, a timeout or failure in the action you dispatch leaves its
+outcome unknown, and a later `proceed` for the same read is not evidence that
+the action did not happen. Asking `swg_gate` again cannot tell you; an outcome
+you need to know after a timeout belongs in an
+[effect-outcome record](#effect-outcome-record).
+
 **Refuse mode: `SWG_ON_HELD=refuse`.** By default `swg_write` takes a file from
 whoever holds it, and the holder finds out at its next write. Start the server
 with `SWG_ON_HELD=refuse` and its volume is built with `on_held="refuse"` (see
@@ -9358,6 +9382,8 @@ the surface that can answer that leg.
 **Fail-closed comparands.** An unconfirmed version (`0` — a degraded read) or an unconfirmed generation (`None` — a coordinator deny, a degraded read, an out-of-band edit the coordinator could not confirm, an older coordinator daemon from before this release's generation reporting, or the Claude Code plugin's Node coordinator, which reports no generation at all) always HOLDs, so `gate()` on a volume attached to the Node coordinator holds every time. In particular, this gate against an older coordinator daemon HOLDs loudly rather than silently reverting to the generation-blind check — restart the coordinator on the current version to clear it.
 
 **Scope.** Escaping effects only — a pure *write* effect uses `volume.write_cas_at(path, expected_version, content)` directly. The gate *orders* effects and never rolls one back, so for an escaping effect there is a residual re-read→fire window it narrows but cannot close. Single-host and cooperative (the caller opts in). Gating several mutually-consistent inputs at once is a coordinator-side operation, not this single-input wrapper.
+
+**A verdict, not a record.** Called as above, with only `decide` and `effect`, `gate()` is a pre-fire verdict: it records nothing about the effect or its outcome. If `effect` raises — a timeout from the service it calls, say — the exception propagates out of `gate()` and nothing notes that the effect may have started, so a later `gate()` that fires on the unchanged input is not evidence that the first effect did not happen. To be able to tell after a timeout or crash whether the effect already ran, keep its outcome in an [effect-outcome record](#effect-outcome-record), begun before the effect and settled after it.
 
 ---
 

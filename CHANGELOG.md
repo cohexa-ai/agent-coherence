@@ -24,6 +24,19 @@ Alpha — APIs may change before `v1.0`.
   neither the hash nor the version. The HTTP routes still refuse a member that
   names a hash. See
   [Naming the content hash of what you read](docs/guide.md#naming-the-content-hash-of-what-you-read).
+- **The effect gate's `effect=` form, the HTTP effect fence and the
+  `swg_gate` MCP tool are documented and tested as pre-fire verdicts that
+  record nothing about an effect or its outcome.** After a `proceed`, a
+  timeout inside the effect leaves its outcome unknown, and a later `proceed`
+  is not evidence that the effect did not fire; the guide's sections on the
+  fence, the MCP server and `gate()` now say so and point to the
+  effect-outcome record for keeping an outcome. Tests pin each surface:
+  `CoordinatorService.effect_gate` stores no effect record or other row and
+  logs nothing, whether the effect raises, returns or is held, and a timeout
+  propagates as the same exception after one call; `POST /hooks/effect-fence`
+  answers exactly `{"verdict": "proceed"}` to a request that also carries
+  `idempotency_key` and `payload_digest`, and stores no record; `swg_gate`'s
+  proceed answer and input schema carry no record field.
 - **A basis check: a caller that read several files records the version and
   registration of each, and later learns in one step whether every one is
   unchanged, and commits one file only if they all are
