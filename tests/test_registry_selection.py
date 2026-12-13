@@ -97,6 +97,7 @@ from ccs.core.exceptions import (
     CoherenceError,
 )
 from ccs.core.types import Artifact
+from tests.coordinator import _pg_client_tools as pg_client_tools
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator._pg_client_tools import (
     CUSTOM,
@@ -2047,6 +2048,57 @@ def test_the_servers_own_client_tool_is_found_on_the_path(monkeypatch: pytest.Mo
     tool = _a_tool_reporting(tmp_path, "pg_dump", "pg_dump (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)")
     monkeypatch.setenv("PATH", str(tmp_path))
     assert require_client_tool("pg_dump", 17) == str(tool)
+
+
+_TOOL_PASSWORD = "tool-pw-7f3a"
+
+
+def _a_tool_recording(directory: Path, name: str) -> None:
+    """An executable ``name`` in ``directory``, of major version 17, that
+    records its arguments and the password its environment gives it."""
+    tool = directory / name
+    tool.write_text(
+        "#!/bin/sh\n"
+        f"if [ \"$1\" = --version ]; then echo '{name} (PostgreSQL) 17.12'; exit 0; fi\n"
+        f"printf '%s\\n' \"$@\" > '{directory}/argv'\n"
+        f"printf '%s' \"${{PGPASSWORD-unset}}\" > '{directory}/password'\n"
+    )
+    tool.chmod(0o755)
+
+
+def _stand_in_conninfo(monkeypatch: pytest.MonkeyPatch, parsed: dict[str, str]) -> None:
+    """psycopg's conninfo functions as stand-ins: the parse answers
+    ``parsed``, and the build joins what it is given."""
+    conninfo = types.ModuleType("psycopg.conninfo")
+    conninfo.conninfo_to_dict = lambda dsn: dict(parsed)  # type: ignore[attr-defined]
+    conninfo.make_conninfo = lambda base="", **params: " ".join(f"{k}={v}" for k, v in params.items())  # type: ignore[attr-defined]
+    package = types.ModuleType("psycopg")
+    package.conninfo = conninfo  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "psycopg", package)
+    monkeypatch.setitem(sys.modules, "psycopg.conninfo", conninfo)
+
+
+@pytest.mark.parametrize("tool", ["pg_dump", "psql", "pg_restore"])
+def test_a_client_tool_gets_the_store_password_from_its_environment_not_its_arguments(
+    tool: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Other users on a machine can read a process's arguments, so a password
+    there shows for as long as a dump or a restore runs. Prevents a
+    developer's store password reaching the process list."""
+    _a_tool_recording(tmp_path, tool)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("PGPASSWORD", raising=False)
+    monkeypatch.setattr(pg_client_tools, "server_major", lambda dsn: 17)
+    _stand_in_conninfo(monkeypatch, {"host": "db.invalid", "user": "owner", "password": _TOOL_PASSWORD, "dbname": "ccs"})
+    dsn = f"postgresql://owner:{_TOOL_PASSWORD}@db.invalid/ccs"
+    if tool == "pg_dump":
+        dump_schema(dsn, "ccs_it", PLAIN)
+    else:
+        restore(dsn, b"", PLAIN if tool == "psql" else CUSTOM)
+    argv = (tmp_path / "argv").read_text().splitlines()
+    assert [arg for arg in argv if arg.startswith("--dbname=")] == ["--dbname=host=db.invalid user=owner dbname=ccs"]
+    assert not [arg for arg in argv if _TOOL_PASSWORD in arg]
+    assert (tmp_path / "password").read_text() == _TOOL_PASSWORD
 
 
 # --- live: the coordinator command, started as a hook starts it ----------------

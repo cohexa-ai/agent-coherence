@@ -10,7 +10,8 @@ operator's tools would write. The Real Postgres job puts wrappers on ``PATH``
 that run the database container's own tools. A tool that is missing, or of
 another major version, fails the test rather than skipping it: the tests that
 call this helper have already found the owner DSN, so a skip would hide a dump
-that never ran.
+that never ran. A tool gets the DSN's password through its environment, never
+its arguments, which other users can read in the process list.
 
 :func:`scratch_database` makes an empty database beside the owner DSN's and
 drops it afterwards, ending its connections first. Inside
@@ -20,6 +21,7 @@ context: a role that holds privileges in a database cannot be dropped.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -62,26 +64,42 @@ def dump_schema(dsn: str, schema: str, dump_format: str) -> bytes:
     """``schema`` dumped, owners and grants included, in ``dump_format``
     (:data:`PLAIN` or :data:`CUSTOM`)."""
     tool = require_client_tool("pg_dump", server_major(dsn))
-    return _run([tool, f"--format={dump_format}", f"--schema={schema}", f"--dbname={dsn}"], b"")
+    dbname, env = _tool_connection(dsn)
+    return _run([tool, f"--format={dump_format}", f"--schema={schema}", dbname], b"", env)
 
 
 def restore(dsn: str, dump: bytes, dump_format: str) -> None:
     """``dump`` restored into the database ``dsn`` names, in one transaction
     that stops at the first error."""
     major = server_major(dsn)
+    dbname, env = _tool_connection(dsn)
     if dump_format == PLAIN:
         # Without -f the single transaction does not apply, and without
         # ON_ERROR_STOP a failed statement still commits the rest.
         tool = require_client_tool("psql", major)
-        argv = [tool, "-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-", f"--dbname={dsn}"]
+        argv = [tool, "-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "-", dbname]
     else:
-        argv = [require_client_tool("pg_restore", major), "--single-transaction", f"--dbname={dsn}"]
-    _run(argv, dump)
+        argv = [require_client_tool("pg_restore", major), "--single-transaction", dbname]
+    _run(argv, dump, env)
 
 
-def _run(argv: list[str], stdin: bytes) -> bytes:
-    """``argv``'s standard output; the test fails on any other exit than 0."""
-    answer = subprocess.run(argv, input=stdin, capture_output=True, timeout=_TOOL_SECONDS, check=False)
+def _tool_connection(dsn: str) -> tuple[str, dict[str, str]]:
+    """The ``--dbname`` argument for ``dsn`` without its password, and the
+    environment that carries the password to the tool instead."""
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo  # noqa: PLC0415 - the live half needs the extra
+
+    params = conninfo_to_dict(dsn)
+    password = params.pop("password", None)
+    env = dict(os.environ)
+    if password is not None:
+        env["PGPASSWORD"] = str(password)
+    return f"--dbname={make_conninfo('', **params)}", env
+
+
+def _run(argv: list[str], stdin: bytes, env: dict[str, str]) -> bytes:
+    """``argv``'s standard output, run with ``env``; the test fails on any
+    other exit than 0."""
+    answer = subprocess.run(argv, input=stdin, env=env, capture_output=True, timeout=_TOOL_SECONDS, check=False)
     if answer.returncode != 0:
         pytest.fail(f"{argv[0]} exited {answer.returncode}: {answer.stderr.decode(errors='replace')[-2000:]}")
     return answer.stdout
