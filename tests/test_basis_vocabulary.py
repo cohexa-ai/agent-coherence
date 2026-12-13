@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import pickle
+from dataclasses import replace
 from uuid import UUID
 
 import pytest
@@ -206,6 +207,7 @@ def test_a_hashed_member_does_not_convert_to_an_effect_basis_member() -> None:
     hashed = BasisMember("cfg", 3, REG_A, content_hash=HASH_A)
     with pytest.raises(TypeError):
         EffectBasisMember(**hashed.to_wire())
+    EffectBasisMember(**replace(hashed, content_hash=None).to_wire())
 
 
 # --------------------------------------------------------------- classifier

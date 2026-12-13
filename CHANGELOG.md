@@ -18,8 +18,11 @@ Alpha — APIs may change before `v1.0`.
   and with `content_claim_absent` if it records none; both recover with
   `rederive`, and a held commit writes nothing. A member that names no hash is
   compared as before. The recorded hash is whatever the last committer
-  reported, and an edit made outside the coordinator moves neither it nor the
-  version. The HTTP routes still refuse a member that names a hash. See
+  reported: after an in-process `commit()` that passes none, a member naming
+  the hash of the older bytes still proceeds, so name a hash only for an input
+  whose every writer records one. An edit made outside the coordinator moves
+  neither the hash nor the version. The HTTP routes still refuse a member that
+  names a hash. See
   [Naming the content hash of what you read](docs/guide.md#naming-the-content-hash-of-what-you-read).
 - **A basis check: a caller that read several files records the version and
   registration of each, and later learns in one step whether every one is

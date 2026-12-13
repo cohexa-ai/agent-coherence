@@ -1154,6 +1154,25 @@ def test_a_member_built_from_bytes_no_longer_recorded_holds_and_writes_nothing(s
     assert landed.answer.committed == CommittedTarget("plan.md", 3)
 
 
+def test_a_commit_naming_no_hash_leaves_the_older_hash_recorded(service) -> None:
+    """The limit the guide states: a commit() that passes no hash keeps the
+    previous one, so the current bytes' hash holds and the older bytes' hash
+    proceeds and lands."""
+    plan = _artifact(service, "plan.md", "old")
+    out = _artifact(service, "out.md")
+    peer = uuid4()
+    service.fetch(FetchRequest(artifact_id=plan, requesting_agent_id=peer, requested_at_tick=1))
+    service.write(agent_id=peer, artifact_id=plan)
+    service.commit(agent_id=peer, artifact_id=plan, content="old + peer line")
+    current, target = _record(service, plan, out)
+
+    assert service.check_basis([_hashed(current, "old + peer line")]).moved == (
+        MovedMember("plan.md", 2, 2, BASIS_MEMBER_CONTENT_DIFFERS),
+    )
+    landed = _commit(service, [_hashed(current, "old")], target, body="built from old")
+    assert landed.answer.committed == CommittedTarget("out.md", 2)
+
+
 @pytest.mark.parametrize("recorded", [None, "", "f" * 64], ids=["none", "empty", "sentinel"])
 def test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent(
     service, recorded: str | None

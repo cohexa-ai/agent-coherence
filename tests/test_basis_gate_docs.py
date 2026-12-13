@@ -131,6 +131,10 @@ _STATEMENTS: tuple[tuple[str, str], ...] = (
         "A byte-identical re-save moves the version and holds, whatever hash a member names;",
     ),
     (
+        "after a commit that records no hash, the older bytes' hash proceeds",
+        "a caller naming the hash of the bytes from before it proceeds",
+    ),
+    (
         "single host, cooperative writers, the Python coordinator only",
         "**One host, cooperative writers, the Python coordinator only.**",
     ),

@@ -4640,9 +4640,13 @@ compared as before.
 What the hash does not cover:
 
 - **It is what the last committer reported.** An in-process `commit()` that
-  passes no hash keeps the previous one. After such a commit, a caller naming
-  the true hash of the current bytes holds with `basis_member_content_differs`.
-  Reading again cannot clear that until a commit records a hash.
+  passes no hash keeps the previous one, and the framework adapters' writes
+  commit that way. After such a commit, a caller naming the hash of the bytes
+  from before it proceeds, and a commit built from those bytes lands. A caller
+  naming the true hash of the current bytes holds with
+  `basis_member_content_differs`, and reading again cannot clear that until a
+  commit records a hash. Name a hash only for an input whose every writer
+  records one.
 - **An edit made outside the coordinator** moves neither the version nor the
   recorded hash, so it is not seen.
 - **It checks what you read, not what you write.** Naming the hash of fresh

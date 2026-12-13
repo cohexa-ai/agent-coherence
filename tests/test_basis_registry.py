@@ -31,7 +31,6 @@ from ccs.coordinator.registry_protocol import BASIS_MAX_BOUND_IDS, BasisMoved
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, row_registration
 from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import OTHER_HOLDER_REASON, STALE_READ_GENERATION_REASON
-from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact, ConflictDetail
 
@@ -166,7 +165,7 @@ def test_basis_rows_carry_the_recorded_content_hash(registry) -> None:
     for rows in (by_registration, by_name):
         assert {row.name: row.content_hash for row in rows} == {"brief.md": "peer-1", "spec.md": "h-spec.md"}
     (bare,) = registry.basis_rows((), ("bare.md",))
-    assert not coordinator_holds_content_claim(bare.content_hash), bare
+    assert bare.content_hash is None, bare
 
 
 # ---------------------------------------------------------------------------
