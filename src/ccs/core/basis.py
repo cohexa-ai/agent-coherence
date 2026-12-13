@@ -49,9 +49,7 @@ RECOVERY_RETRY = "retry"
 RECOVERY_CLASSES: frozenset[str] = frozenset({RECOVERY_REDERIVE, RECOVERY_RETRY})
 
 # One total map over the basis reasons: a new reason cannot join the closed set
-# without a recovery class, because the tests pin the map's keys to it. Both
-# content-hash reasons rederive: any commit that records a hash also moves the
-# version, so the same request can never succeed later.
+# without a recovery class, because the tests pin the map's keys to it.
 BASIS_RECOVERY: Mapping[str, str] = MappingProxyType(
     {
         HOLD_VERSION_MOVED: RECOVERY_REDERIVE,
@@ -142,8 +140,6 @@ def _check_name_kind(name_kind: object) -> None:
 
 
 def _check_content_hash(value: object) -> None:
-    # ValueError for every bad value, a non-string included, so a door that
-    # parses members answers a malformed request rather than failing.
     if value is not None and not (isinstance(value, str) and SHA256_HEX_RE.match(value)):
         raise ValueError(f"content_hash must be 64 lowercase hex characters, got {value!r}")
 
@@ -187,8 +183,6 @@ class BasisMember:
             "registration": self.registration,
             "name_kind": self.name_kind,
         }
-        # Absent rather than null, so a member that names no hash keeps the
-        # serialized form it had before members could name one.
         if self.content_hash is not None:
             wire["content_hash"] = self.content_hash
         return wire

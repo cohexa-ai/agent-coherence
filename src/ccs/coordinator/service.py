@@ -4888,10 +4888,6 @@ def _classified(
 
 
 def _content_reason(named: str | None, recorded: str | None) -> str | None:
-    """The hold for a member whose version and registration are current: none
-    unless it names a content hash, and then none only when the coordinator
-    records that exact hash. Asked after the classifier, so a matching hash
-    never clears a hold the classifier found."""
     if named is None:
         return None
     if not coordinator_holds_content_claim(recorded):
