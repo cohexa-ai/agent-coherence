@@ -20152,6 +20152,25 @@ def test_a_verify_only_fence_read_of_a_changed_file_carries_no_out_of_band_notic
     assert "outside the coordinator" not in json.dumps(body), body
 
 
+def test_a_verify_only_fence_read_of_a_path_with_no_row_registers_nothing(
+    coordinator, client: _Client,
+) -> None:
+    """#792: the fence's verification read must not register a row or grant
+    SHARED, or the fence compares against a row its own check just made. Fails
+    if the read leaves a row behind: the plain read after it would then see the
+    row's hash as changed instead of a first observation."""
+    reader = str(uuid.uuid4())
+    verified = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md",
+        "content_hash": _hash("bytes the fence saw"), "verify_only": True})
+    assert verified[0] == 200 and verified[1]["status"] == "fresh", verified
+    assert "version" not in verified[1], verified
+
+    plain = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": _hash("other bytes")})
+    assert plain[0] == 200 and plain[1] == {"status": "fresh", "version": 1}, plain
+
+
 def test_a_strict_reader_a_peer_invalidated_without_a_commit_is_told_the_write_is_in_flight(
     strict_plan_coordinator, strict_plan_client: _Client,
 ) -> None:
