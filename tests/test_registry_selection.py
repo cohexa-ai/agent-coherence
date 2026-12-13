@@ -34,8 +34,9 @@ import time
 import types
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -46,6 +47,7 @@ from ccs.adapters.claude_code.auth import load_secret
 from ccs.adapters.claude_code.backend_pin import (
     BackendPin,
     HostIdentity,
+    _other_store_refusal,
     host_stamp,
     pin_path,
     read_pin,
@@ -70,6 +72,7 @@ from ccs.coordinator.backend_selection import (
     read_password_file,
     selected_backend_kind,
 )
+from ccs.coordinator.postgres import provisioning
 from ccs.coordinator.postgres._vocab import SCHEMA_VERSION, SENTINEL_TENANT_ID
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
@@ -95,6 +98,14 @@ from ccs.core.exceptions import (
 )
 from ccs.core.types import Artifact
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
+from tests.coordinator._pg_client_tools import (
+    CUSTOM,
+    PLAIN,
+    dump_schema,
+    require_client_tool,
+    restore,
+    scratch_database,
+)
 from tests.workspace_pin_helpers import PINNED_STORE, pin_for
 
 _URL = "postgresql://app@db.invalid/ccs?sslmode=verify-full"
@@ -1704,10 +1715,14 @@ def _hold_the_workspace_lock(root: Path) -> None:
 
 
 def _select_store(monkeypatch: pytest.MonkeyPatch, store: AppRoleStore) -> None:
+    _select_named(monkeypatch, store.url(), store.schema)
+
+
+def _select_named(monkeypatch: pytest.MonkeyPatch, url: str, schema: str) -> None:
     for name in _SELECTION_VARIABLES:
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("CCS_REGISTRY_URL", store.url())
-    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", store.schema)
+    monkeypatch.setenv("CCS_REGISTRY_URL", url)
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", schema)
 
 
 @pytest.mark.real_substrate
@@ -1832,6 +1847,202 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
     assert status == 200 and body["degraded"] is True, body
     assert body["tracked_artifacts"] is None and body["sessions"] is None
     assert body["registry_backend"] == "postgres"
+
+
+# --- live: a pinned start on a store other than its own -------------------------
+
+# How an operator reads a store's id, as the guide gives it: one row the
+# coordinator's own login can read, in the spelling a workspace pin records.
+_STORE_ID_SQL = (
+    "SELECT replace(commit_token, '-', '') FROM {schema}.artifacts"
+    " WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__'"
+)
+_FRESH_READ = (200, {"status": "fresh", "version": 1})
+
+
+def _serve_one_read(root: Path) -> tuple[int, dict[str, object]]:
+    """A start of ``root``, readied as the lifecycle readies it, that serves
+    one pre-read and stops."""
+    (root / ".coherence").mkdir(parents=True, mode=0o700, exist_ok=True)
+    server = CoordinatorHTTPServer(root, port=0, holds_workspace_lock=True)
+    try:
+        server.serve_in_thread()
+        return _pre_read(server)
+    finally:
+        server.shutdown()
+
+
+def _as_recorded(answer: tuple[int, dict[str, Any]]) -> tuple[int, str, dict[str, Any]]:
+    """A stale pre-read's code, status and summary, without the moment the
+    warning was made: the rest comes from what the store records, the last
+    commit's time included. The warning's prose is built from the summary."""
+    code, body = answer
+    summary = {key: value for key, value in body["summary"].items() if key != "warning_generated_at_unix_ts"}
+    return code, body["status"], summary
+
+
+def _url_on(store: AppRoleStore, database_dsn: str) -> str:
+    """The coordinator login's URL on the database ``database_dsn`` names."""
+    return replace(store, owner_dsn=database_dsn).url()
+
+
+def _provision_for(store: AppRoleStore, database_dsn: str, schema: str) -> None:
+    """``schema`` provisioned in the database ``database_dsn`` names by the
+    store's owner role, granting to the store's own login, so that nothing
+    but the store's id tells it from the store itself."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+    from psycopg import sql  # noqa: PLC0415
+
+    with psycopg.connect(database_dsn, autocommit=True) as conn:
+        database, owner = sql.Identifier(conn.info.dbname), sql.Identifier(store.owner_role)
+        conn.execute(sql.SQL("GRANT CREATE ON DATABASE {} TO {}").format(database, owner))
+        conn.execute(f"SET ROLE {store.owner_role}")
+        conn.execute(provisioning.render_provisioning_sql(schema, store.app_role))
+
+
+def _rows_under(database_dsn: str, schema: str, tenant: str) -> list[tuple[str, int]]:
+    """Each artifact ``schema`` holds under ``tenant``, read by the owner."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(database_dsn) as conn:
+        query = f"SELECT name, version FROM {schema}.artifacts WHERE tenant_id = %s ORDER BY name"
+        return conn.execute(query, (tenant,)).fetchall()
+
+
+def _assert_the_pin_refuses_another_store(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selection: tuple[str, str]
+) -> None:
+    """The workspace pinned at ``tmp_path / "pinned"`` is refused on the
+    store ``selection`` (a URL and a schema) names, in the store check's own
+    words and none of the bind check's, its pin untouched; a workspace with
+    no pin serves there as a first start, as the same login."""
+    pinned, fresh = tmp_path / "pinned", tmp_path / "fresh"
+    pinned_bytes = pin_path(pinned).read_bytes()
+    _select_named(monkeypatch, *selection)
+    err = _refused_start(pinned)
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    assert err.detail == _other_store_refusal(pin_path(pinned))
+    assert pin_path(pinned).read_bytes() == pinned_bytes
+    assert _serve_one_read(fresh) == _FRESH_READ
+    assert read_pin(fresh).store != read_pin(pinned).store
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_on_another_schema_is_refused_and_records_nothing_there(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        assert _serve_one_read(tmp_path / "pinned") == _FRESH_READ
+        other = f"{store.schema}_other"
+        _provision_for(store, dsn, other)
+        _assert_the_pin_refuses_another_store(monkeypatch, tmp_path, (store.url(), other))
+        rows = _rows_under(dsn, other, read_pin(tmp_path / "pinned").tenant)
+    assert rows == []
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_on_a_store_provisioned_in_another_database_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        assert _serve_one_read(tmp_path / "pinned") == _FRESH_READ
+        with scratch_database(dsn) as other_dsn:
+            _provision_for(store, other_dsn, store.schema)
+            _assert_the_pin_refuses_another_store(monkeypatch, tmp_path, (_url_on(store, other_dsn), store.schema))
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_on_its_schema_provisioned_again_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        assert _serve_one_read(tmp_path / "pinned") == _FRESH_READ
+        store.run(f"DROP SCHEMA {store.schema} CASCADE")
+        _provision_for(store, dsn, store.schema)
+        _assert_the_pin_refuses_another_store(monkeypatch, tmp_path, (store.url(), store.schema))
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("dump_format", [PLAIN, CUSTOM], ids=["plain", "custom"])
+def test_a_pinned_store_restored_from_a_dump_into_another_database_serves_what_it_held(
+    dump_format: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A copy binds as the same store. Dumped after a commit, restored under
+    the same schema name into an empty database with its owner and grants,
+    and the original dropped, it serves the pinned workspace's tenant what
+    the original held."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        assert _serve_one_read(tmp_path) == _FRESH_READ
+        held = _serve_one_read(tmp_path)
+        pin = read_pin(tmp_path)
+        dump = dump_schema(dsn, store.schema, dump_format)
+        with scratch_database(dsn) as copy_dsn:
+            restore(copy_dsn, dump, dump_format)
+            store.run(f"DROP SCHEMA {store.schema} CASCADE")
+            _select_named(monkeypatch, _url_on(store, copy_dsn), store.schema)
+            restored = _serve_one_read(tmp_path)
+            rows = _rows_under(copy_dsn, store.schema, pin.tenant)
+    assert _as_recorded(held)[:2] == (200, "stale")
+    assert _as_recorded(restored) == _as_recorded(held)
+    assert rows == [("CLAUDE.md", 1)]
+    assert read_pin(tmp_path) == pin
+
+
+@pytest.mark.real_substrate
+def test_a_first_start_pins_the_store_id_the_guides_query_reads_as_the_coordinator_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        _serve_one_read(tmp_path)
+        with psycopg.connect(store.url()) as conn:
+            rows = conn.execute(_STORE_ID_SQL.format(schema=store.schema)).fetchall()
+    assert rows == [(read_pin(tmp_path).store,)]
+
+
+def _a_tool_reporting(directory: Path, name: str, version_line: str) -> Path:
+    """An executable ``name`` in ``directory`` that prints ``version_line``."""
+    tool = directory / name
+    tool.write_text(f"#!/bin/sh\necho '{version_line}'\n")
+    tool.chmod(0o755)
+    return tool
+
+
+@pytest.mark.parametrize("found", ["missing", "another_major", "no_version"])
+def test_a_dump_test_fails_rather_than_skips_without_the_servers_own_client_tool(
+    found: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A dump test has found the owner DSN before it looks for its tools,
+    so a skip would read as green with no dump ever taken."""
+    lines = {"another_major": "pg_dump (PostgreSQL) 16.9", "no_version": "pg_dump"}
+    if found in lines:
+        _a_tool_reporting(tmp_path, "pg_dump", lines[found])
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(BaseException) as raised:
+        require_client_tool("pg_dump", 17)
+    assert raised.type is pytest.fail.Exception
+
+
+def test_the_servers_own_client_tool_is_found_on_the_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tool = _a_tool_reporting(tmp_path, "pg_dump", "pg_dump (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert require_client_tool("pg_dump", 17) == str(tool)
 
 
 # --- live: the coordinator command, started as a hook starts it ----------------

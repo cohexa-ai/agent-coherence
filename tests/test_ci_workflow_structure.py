@@ -934,6 +934,12 @@ REAL_PG_PYTEST_ARGS = (
 # Each would turn an expected skip into a failure: the job has no limited role,
 # no real bucket and no server that asks for SCRAM passwords.
 REAL_PG_UNSET_VARIABLES = ("CCS_TEST_PG_LIMITED_DSN", "CCS_REAL_S3_BUCKET", "CCS_TEST_PG_SCRAM_DSN")
+# The dump tests need the server's own major version of each tool, and fail
+# without it. The service container has them; a wrapper on PATH runs each
+# there, given the container's id through the environment.
+REAL_PG_CLIENT_STEP = "Put the server's own client tools on PATH"
+REAL_PG_CLIENT_TOOLS = ("pg_dump", "pg_restore", "psql")
+REAL_PG_SERVICE_ID = "${{ job.services.postgres.id }}"
 
 
 def _real_pg_steps() -> list[dict[str, Any]]:
@@ -988,9 +994,25 @@ def test_the_real_postgres_job_runs_the_gated_files_and_nothing_narrows_it() -> 
     assert step["env"] == {"CCS_TEST_PG_DSN": REAL_PG_DSN}
     job = _jobs()[REAL_PG_JOB]
     assert "env" not in job
-    assert [s.get("name") for s in job["steps"] if "env" in s] == [REAL_PG_RUN_STEP]
+    assert [s.get("name") for s in job["steps"] if "env" in s] == [REAL_PG_CLIENT_STEP, REAL_PG_RUN_STEP]
     for variable in REAL_PG_UNSET_VARIABLES:
         assert not any(variable in text for text in _strings(job)), variable
+
+
+def test_the_real_postgres_job_puts_the_servers_own_client_tools_on_path_before_the_tests() -> None:
+    """Before the tests run, one step writes a wrapper for each tool that runs
+    it inside the service container, and puts them first on ``PATH``. The
+    container's id reaches the script through the environment alone: no
+    ``${{ }}`` is pasted into it."""
+    step = _real_pg_step(REAL_PG_CLIENT_STEP)
+    assert step["env"] == {"SERVICE_ID": REAL_PG_SERVICE_ID}
+    script = step["run"]
+    assert "${{" not in script
+    assert "for tool in " + " ".join(REAL_PG_CLIENT_TOOLS) + "; do" in script.splitlines()[2]
+    assert 'exec docker exec -i %s %s "$@"' in script and '"$SERVICE_ID" "$tool"' in script
+    assert script.splitlines()[-1] == 'echo "$tools" >> "$GITHUB_PATH"'
+    names = [step.get("name") for step in _real_pg_steps()]
+    assert names.index(REAL_PG_CLIENT_STEP) < names.index(REAL_PG_RUN_STEP)
 
 
 def test_the_real_postgres_guard_judges_every_run_and_nothing_swallows_a_failure() -> None:

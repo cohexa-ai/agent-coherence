@@ -760,6 +760,28 @@ def test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it(s
 
 
 @pytest.mark.real_substrate
+def test_an_upgrade_keeps_the_stores_incarnation_id(store) -> None:
+    """An upgraded store is the same store: the id the previous release's
+    store carried is the one the binding reports once it is upgraded, so a
+    workspace pinned before the upgrade still starts on it."""
+    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+
+    with store.owner() as conn:
+        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
+        conn.execute(_version_1_script(_SCHEMA))
+        (token,) = conn.execute(
+            f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
+            (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID),
+        ).fetchone()
+        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+    registry = store.registry()
+    try:
+        assert registry.store_incarnation == UUID(token).hex
+    finally:
+        registry.close()
+
+
+@pytest.mark.real_substrate
 def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 
