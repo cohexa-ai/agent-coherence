@@ -32,9 +32,12 @@ the pin's root and stamp, whichever backend is selected; a start without
 Postgres on a pinned workspace; and, with Postgres, a running Node coordinator
 named in ``server.pid``. Postgres opens no ``state.db``, so without that last
 check nothing would stop it serving beside the plugin's Node coordinator.
-:func:`settle_store` runs once a Postgres start's store is bound: a first
-start's pin records the bound store's id, and a store that reports no usable
-id is refused.
+:func:`settle_store` runs once a Postgres start's store is bound, before
+anything else the start does: a first start's pin records the bound store's
+id; a pinned start bound to any store but the one its pin records is refused,
+whether the URL or the schema names another database or another schema, or
+the pinned schema was provisioned again; and a store that reports no usable
+id is refused on either.
 Every refusal is a :class:`~ccs.core.exceptions.BackendBindRefused` whose line
 names a file but none of the pin's contents. A refusal about the pin says to
 remove it after draining; none suggests deleting a store.
@@ -273,7 +276,9 @@ def _sync_directory(directory: Path) -> None:
 def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> StartPlan:
     """Every check a start on backend ``kind`` runs before its registry is
     built, in order, or :class:`BackendBindRefused`. A start without Postgres
-    on an unpinned workspace reads only that there is no pin."""
+    on an unpinned workspace reads only that there is no pin. A Postgres
+    start's later refusals come in this order: the bind's own, then the
+    store check :func:`settle_store` runs, then the disk's."""
     postgres = kind == POSTGRES_BACKEND
     if postgres and feeds_state_log:
         # The factory's own words: it refuses the same pairing.
@@ -292,14 +297,21 @@ def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> Sta
     return StartPlan(tenant=minted.tenant, pin_to_write=minted)
 
 
-def settle_store(plan: StartPlan, bound_store: object) -> BackendPin | None:
+def settle_store(coordinator_root: Path, plan: StartPlan, bound_store: object) -> BackendPin | None:
     """Run once a start's store is bound, with ``bound_store`` the id the
-    Postgres binding reports for it: the pin a first start writes, recording
-    that id, or :class:`BackendBindRefused` (``store_refused``) when the id
-    is not one a pin can record. Any other start writes no pin."""
-    if plan.pin_to_write is None:
+    Postgres binding reports for it. A first start gets the pin it writes,
+    recording that id; a pinned start bound to the store its pin records gets
+    none. A store whose id no pin can record, or a pinned start bound to any
+    other store, is refused (``store_refused``). A start not on Postgres
+    settles nothing."""
+    if plan.pin_to_write is None and plan.pinned_store is None:
         return None
-    return replace(plan.pin_to_write, store=_store_id(bound_store))
+    store = _store_id(bound_store)
+    if plan.pin_to_write is not None:
+        return replace(plan.pin_to_write, store=store)
+    if store != plan.pinned_store:
+        raise BackendBindRefused(BIND_CAUSE_STORE_REFUSED, _other_store_refusal(pin_path(coordinator_root)))
+    return None
 
 
 def _store_id(bound_store: object) -> str:
@@ -340,6 +352,15 @@ def _pinned_refusal(path: Path) -> str:
         f"{path} pins this workspace to Postgres, and {REGISTRY_URL_ENV} is not set: "
         f"set {REGISTRY_URL_ENV} and {REGISTRY_SCHEMA_ENV} to start it, "
         f"or remove {path} after draining to start it on SQLite"
+    )
+
+
+def _other_store_refusal(path: Path) -> str:
+    return (
+        f"{path} pins this workspace to the Postgres store it was written against, and {REGISTRY_URL_ENV} "
+        f"and {REGISTRY_SCHEMA_ENV} select another: another database, another schema, or the same schema "
+        "provisioned again; set them to select the pinned store, or, if that store was provisioned again or "
+        f"is gone, remove {path} after draining, and the next start pins a new, empty tenant"
     )
 
 

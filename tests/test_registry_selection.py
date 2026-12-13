@@ -1165,6 +1165,113 @@ def test_a_first_postgres_start_on_a_store_with_no_usable_id_is_refused_with_not
     assert not (tmp_path / ".coherence" / "state.db").exists()
 
 
+def _pinned_to(root: Path, store: str) -> BackendPin:
+    """``root`` pinned, by a first start on this host, to ``store``."""
+    pin = pin_for(root, store=store)
+    write_pin(root, pin)
+    return pin
+
+
+def _assert_refused_on_another_store(err: BackendBindRefused, root: Path, pin: BackendPin) -> None:
+    """The line names the pin, both variables that select a store, the ways
+    a store can be another, and removing the pin after draining; it carries
+    neither the pin's store nor the bound one."""
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    _assert_pin_line(err, root, pin)
+    assert "CCS_REGISTRY_URL" in err.detail and "CCS_REGISTRY_SCHEMA" in err.detail
+    assert "provisioned again" in err.detail
+    _assert_not_echoed(err, pin.store, "b" * 32, "c" * 32, "d" * 32)
+
+
+def test_a_pinned_postgres_start_bound_to_another_store_is_refused_before_it_serves(
+    select_backend: Callable[[str], None],
+    swap_backend: Callable[[str, type], None],
+    stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """A URL or schema naming another database, another schema, or the same
+    schema provisioned again binds the pinned tenant on a store that does
+    not hold it. The start refuses before the disk probe, the secret and the
+    port, closes the store, and leaves the pin as it was."""
+    pin = _pinned_to(tmp_path, "a" * 32)
+    pinned_bytes = pin_path(tmp_path).read_bytes()
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls, store_incarnation="b" * 32))
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    _assert_refused_on_another_store(err, tmp_path, pin)
+    assert _bound_tenants(calls) == [pin.tenant] and len(calls.closed) == 1
+    assert stand_in_disk.lock_states == []
+    assert pin_path(tmp_path).read_bytes() == pinned_bytes
+    assert not (tmp_path / ".coherence" / "hook.secret").exists()
+    assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+def test_the_store_check_runs_before_the_disk_check(
+    select_backend: Callable[[str], None],
+    swap_backend: Callable[[str, type], None],
+    stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """On a disk the start would refuse, the store mismatch is what is
+    reported: the store is checked before anything past the bind runs."""
+    stand_in_disk.answer = FoldProfileResult(profile="caseless", status="classified")
+    pin = _pinned_to(tmp_path, "a" * 32)
+    swap_backend(POSTGRES_BACKEND, _stub_backend(_Calls(), store_incarnation="b" * 32))
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    _assert_refused_on_another_store(err, tmp_path, pin)
+    assert stand_in_disk.lock_states == []
+
+
+@pytest.mark.parametrize(
+    ("pinned", "serves"), [("c" * 32, False), ("d" * 32, True)], ids=["pinned_epoch", "pinned_store"]
+)
+def test_a_pinned_start_compares_the_bound_stores_id_never_the_coordinator_epoch(
+    pinned: str,
+    serves: bool,
+    select_backend: Callable[[str], None],
+    swap_backend: Callable[[str, type], None],
+    stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """A binding whose coordinator epoch is ``c``s and whose store is ``d``s:
+    a pin holding the epoch is refused, and one holding the store serves and
+    is left as it was."""
+    pin = _pinned_to(tmp_path, pinned)
+    pinned_bytes = pin_path(tmp_path).read_bytes()
+    stub = _stub_backend(_Calls(), coordinator_epoch="c" * 32, store_incarnation="d" * 32)
+    swap_backend(POSTGRES_BACKEND, stub)
+    select_backend(POSTGRES_BACKEND)
+    if serves:
+        assert _start(tmp_path, holds_workspace_lock=True).registry_backend == POSTGRES_BACKEND
+    else:
+        _assert_refused_on_another_store(_refused_start(tmp_path, holds_workspace_lock=True), tmp_path, pin)
+    assert pin_path(tmp_path).read_bytes() == pinned_bytes
+
+
+@pytest.mark.parametrize("case", list(_NO_STORE_ID))
+def test_a_pinned_postgres_start_on_a_store_with_no_usable_id_is_refused(
+    case: str,
+    select_backend: Callable[[str], None],
+    swap_backend: Callable[[str, type], None],
+    stand_in_disk: _Disk,
+    tmp_path: Path,
+) -> None:
+    """A store that cannot be named is never taken for the pinned one, and
+    the refusal says the store has no id, not that it is another store."""
+    _pinned_to(tmp_path, PINNED_STORE)
+    pinned_bytes = pin_path(tmp_path).read_bytes()
+    calls = _Calls()
+    swap_backend(POSTGRES_BACKEND, _stub_backend(calls, store_incarnation=_NO_STORE_ID[case]))
+    select_backend(POSTGRES_BACKEND)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    assert "reports no store id" in err.detail and "provisioned again" not in err.detail
+    assert len(calls.closed) == 1 and stand_in_disk.lock_states == []
+    assert pin_path(tmp_path).read_bytes() == pinned_bytes
+
+
 def test_a_postgres_start_refused_at_bind_writes_no_pin(
     select_backend: Callable[[str], None], swap_backend: Callable[[str, type], None], tmp_path: Path
 ) -> None:

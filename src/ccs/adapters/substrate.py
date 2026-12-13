@@ -550,7 +550,8 @@ class SubstrateCoordinatorSession:
     device, raises :class:`~ccs.core.exceptions.CoherenceDirRefused` before
     anything is probed or written (#498); no retry clears it. A start the
     store gate refuses (a workspace pinned to Postgres started without
-    ``CCS_REGISTRY_URL`` included) and, with ``CCS_REGISTRY_URL`` set, a
+    ``CCS_REGISTRY_URL``, or bound to a store other than the one its pin
+    records, included) and, with ``CCS_REGISTRY_URL`` set, a
     running coordinator whose ``/status`` does not say it serves from Postgres
     or cannot be read, raise the typed
     :class:`~ccs.core.exceptions.BackendBindRefused`, naming its cause, before

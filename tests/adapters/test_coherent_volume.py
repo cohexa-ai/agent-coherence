@@ -59,11 +59,14 @@ from ccs.adapters.coherent_volume import (
     uninstall,
 )
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, escape_nonprintable
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, StoreHeldError
 from ccs.core.basis import BasisMember
 from ccs.core.exceptions import (
     BIND_CAUSE_BACKEND_MISMATCH,
     BIND_CAUSE_BACKEND_PINNED,
+    BIND_CAUSE_STORE_REFUSED,
     BackendBindRefused,
     CasRetriesExhausted,
     CasVersionConflict,
@@ -80,6 +83,7 @@ from ccs.core.exceptions import (
 from tests.coherence_link_helpers import TARGET_BYTES, plant_link, target_snapshot
 from tests.coordinator_helpers import ANSWERED_TEXT, answer_with_status, serve_in_process, write_holders
 from tests.loopback_helpers import refused_endpoint, refusing_port
+from tests.test_registry_selection import _Calls, _stand_in_parser, _stub_backend
 from tests.workspace_pin_helpers import pin_for
 
 
@@ -1527,6 +1531,38 @@ def test_a_volume_whose_own_start_refuses_the_backend_raises_or_stays_detached(
         assert str(warned).isprintable(), repr(warned)
     finally:
         stop_coordinator(root)
+
+
+def _select_a_postgres_stand_in(monkeypatch: pytest.MonkeyPatch, store: str) -> None:
+    """Select Postgres here, with stand-ins for the URL parse and the binding,
+    which reports ``store`` as its store's id."""
+    for name in ("CCS_REGISTRY_URL", "CCS_REGISTRY_SCHEMA", "CCS_REGISTRY_PASSWORD_FILE", "PGPASSWORD", "PGSERVICE"):
+        monkeypatch.delenv(name, raising=False)
+    _stand_in_parser(monkeypatch, {"user": "app", "host": "db.invalid", "dbname": "ccs", "sslmode": "verify-full"})
+    stub = _stub_backend(_Calls(), store_incarnation=store)
+    monkeypatch.setitem(backend_selection._BACKENDS, POSTGRES_BACKEND, lambda: stub)
+    monkeypatch.setenv("CCS_REGISTRY_URL", "postgresql://app@db.invalid/ccs")
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", "ccs_vol_it")
+
+
+def test_a_strict_volume_on_a_workspace_pinned_to_another_store_raises_the_store_refusal(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The coordinator this volume starts binds a store that is not the one
+    the workspace's pin records, and refuses before it serves: a strict
+    volume raises the typed refusal. Prevents a volume serving the pinned
+    tenant, empty, from another store."""
+    root = tmp_path / "ws"
+    _seed(root)
+    write_pin(root, pin_for(root, store="a" * 32))
+    _select_a_postgres_stand_in(monkeypatch, "b" * 32)
+    try:
+        with pytest.raises(BackendBindRefused) as raised:
+            CoherentVolume(root, managed=("data/**",), on_error="strict", config=fast_cfg)
+    finally:
+        stop_coordinator(root)
+    assert raised.value.cause == BIND_CAUSE_STORE_REFUSED
+    assert "provisioned again" in str(raised.value)
 
 
 @contextlib.contextmanager

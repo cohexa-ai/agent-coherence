@@ -1617,8 +1617,9 @@ class CoordinatorHTTPServer:
 
         # Wire storage + coordinator service. The backend comes from this
         # process's environment; once Postgres has served here, the workspace
-        # pin fixes it and the tenant. Every start check runs before any store
-        # is opened, and nothing falls back to another backend.
+        # pin fixes it, the tenant and the store. Every start check but the
+        # store's runs before any store is opened, and nothing falls back to
+        # another backend.
         db_path = self.coordinator_root / ".coherence" / "state.db"
         selection = read_backend_selection()
         start = check_start(self.coordinator_root, selection.kind, state_log is not None)
@@ -1643,9 +1644,11 @@ class CoordinatorHTTPServer:
         # needs closing here; the pin write closes the port it follows.
         try:
             # First, before the disk probe, the secret and the port: a store
-            # with no id a pin can record serves nothing. Only the Postgres
-            # binding has the id, and it is no registry member.
-            pin = settle_store(start, getattr(self.registry, "store_incarnation", None))
+            # that is not the pinned one, or that has no id a pin can record,
+            # serves nothing. So a bind refusal comes first, then the store's,
+            # then the disk's. Only the Postgres binding has the id, and it is
+            # no registry member.
+            pin = settle_store(self.coordinator_root, start, getattr(self.registry, "store_incarnation", None))
             self._finish_construction(port)
             self._pin_first_postgres_start(pin)
         except BaseException:
