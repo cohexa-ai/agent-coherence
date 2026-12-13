@@ -166,12 +166,12 @@ Alpha — APIs may change before `v1.0`.
   extended reads and the status snapshot. Each change is one call to the
   script's functions. A transfer is decided by the same function the shipped
   registries use and applied in one call that takes each path's anchor and
-  writes only if the paths are unchanged since the decision. When several
-  coordinators share the store, it serializes what one coordinator's lock
-  serialized for registration, removal, principal claims and notices: one
-  name gets one id, a removal waits out every writer already holding the
-  artifact, the first principal claimed for an identity is honoured by every
-  coordinator, and a notice is delivered at most once. The module docstring
+  writes only if the paths are unchanged since the decision. The store
+  serializes what one coordinator's lock serialized for registration,
+  removal, principal claims and notices: one name gets one id, a removal
+  waits out every writer already holding the artifact, the first principal
+  claimed for an identity is honoured, and a notice is delivered at most
+  once. The module docstring
   names the one Postgres primary every coordinator then depends on, the clock
   each stored time comes from, and what remains across coordinators. The
   store keeps content hashes, not bodies, so the binding refuses

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""A registry on a shared Postgres store, for coordinators on several hosts.
+"""A registry on a Postgres store, for one coordinator per workspace on one machine.
 
 :class:`PostgresArtifactRegistry` hosts the coordinator's registry on the
 schema :func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql`
