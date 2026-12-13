@@ -41,9 +41,14 @@ constant, never a substring of a human message.
 
 from __future__ import annotations
 
+import hashlib
+import inspect
+import sqlite3
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -63,10 +68,12 @@ from ccs.core.types import (
     Artifact,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginAdmitted,
     EffectFired,
     EffectHeld,
     VersionedContent,
 )
+from tests.effect_basis_helpers import BasisInput, current_basis
 
 _HB_TIMEOUT = 120
 # How long a peer writer started inside the atomic gate's check-to-commit span
@@ -1075,3 +1082,230 @@ class TestEdges:
             assert reg.get_session_cut(tok) is not None  # still live
         finally:
             sql.close()
+
+
+# ===========================================================================
+# G — A pre-fire verdict: the gate records nothing about the effect.
+# ===========================================================================
+
+# The gate's own session writes these while it is open and empties them when
+# it ends, so only a snapshot taken inside ``decide`` sees rows in them.
+_SESSION_TABLES = ("session_pins", "session_meta")
+
+
+def _store_rows(db_path: Path) -> dict[str, list[tuple[object, ...]]]:
+    """Every table's rows in the SQLite store at ``db_path``, read through a
+    read-only connection, so a wrong path refuses instead of opening an empty
+    new file."""
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        names = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return {
+            name: sorted(conn.execute(f'SELECT * FROM "{name}"').fetchall(), key=repr)
+            for name in names
+        }
+    finally:
+        conn.close()
+
+
+@dataclass
+class _StoreWatch:
+    """A registry whose state log is captured, and what it held at the mark."""
+
+    registry: Any
+    log: list[dict[str, Any]]
+    db_path: Path | None
+    artifact_id: UUID = field(default_factory=uuid4)
+    log_mark: tuple[int, int] = (0, 0)
+    rows_mark: dict[str, list[tuple[object, ...]]] = field(default_factory=dict)
+
+    def mark(self) -> None:
+        self.log_mark = (len(self.log), self.registry._seq)  # noqa: SLF001 -- every log entry reserves one
+        if self.db_path is not None:
+            self.rows_mark = _store_rows(self.db_path)
+
+    def close(self) -> None:
+        if self.db_path is not None:
+            self.registry.close()
+
+
+def _watched_registry(tmp_path: Path, arm: str) -> _StoreWatch:
+    """A registry of ``arm`` with a captured state log, one artifact at
+    version 1 and one logged agent-state change, so the capture is shown to be
+    wired before any gate runs."""
+    log: list[dict[str, Any]] = []
+    options: dict[str, Any] = {
+        "state_log": log.append,
+        "instance_id": "effect-gate-records-nothing",
+        "retain_versions": True,
+    }
+    db_path = tmp_path / "gate_records_nothing.db" if arm == "sqlite" else None
+    registry = ArtifactRegistry(**options) if db_path is None else SqliteArtifactRegistry(db_path, **options)
+    watch = _StoreWatch(registry, log, db_path)
+    _register(registry, watch.artifact_id, "orders/17.json", "ORDER-V1")
+    registry.set_agent_state(watch.artifact_id, uuid4(), MESIState.SHARED, tick=1)
+    assert log and registry._seq > 0, "the state-log capture is not wired"  # noqa: SLF001
+    return watch
+
+
+def _run_gate(watch: _StoreWatch, decide: Any, effect: Any) -> EffectFired | EffectHeld:
+    return CoordinatorService(watch.registry).effect_gate(
+        read_set=[watch.artifact_id], owner=uuid4(), decide=decide, effect=effect
+    )
+
+
+def _effect_records(watch: _StoreWatch) -> list[object]:
+    """What the effect-outcome record holds; the SQLite store is closed and
+    read from disk, so nothing still in memory can hide a row."""
+    if watch.db_path is None:
+        return list(watch.registry._effect_records.values())  # noqa: SLF001 -- the store under test
+    watch.registry.close()
+    return _store_rows(watch.db_path)["effect_records"]
+
+
+def _assert_nothing_recorded(watch: _StoreWatch, *, held: bool = False) -> None:
+    """No state-log entry since the mark, no effect record, and on SQLite
+    every table as it was at the mark."""
+    assert (len(watch.log), watch.registry._seq) == watch.log_mark, (  # noqa: SLF001
+        "the gate call appended a state-log entry; a pre-fire verdict logs no outcome "
+        "(if this is session bookkeeping, narrow the window rather than drop the check)"
+    )
+    assert _effect_records(watch) == []
+    if watch.db_path is None:
+        return
+    before, after = watch.rows_mark, _store_rows(watch.db_path)
+    if held:
+        # The held mark is taken inside decide, while the gate's own session
+        # is open; its teardown empties these.
+        assert all(after[name] == [] for name in _SESSION_TABLES)
+        before, after = (
+            {name: rows for name, rows in snapshot.items() if name not in _SESSION_TABLES}
+            for snapshot in (before, after)
+        )
+    assert after == before
+
+
+class TestRecordsNoOutcome:
+    """Permanent: ``effect_gate`` in its ``effect=`` form is a pre-fire verdict.
+    It answers whether the effect may fire and stores nothing about the effect
+    or its outcome, whether the effect raises, returns or is held. An outcome
+    is recorded only through the effect-outcome record's own verbs, so a change
+    that makes the gate record one must fail here."""
+
+    @pytest.mark.parametrize("arm", ["in_memory", "sqlite"])
+    def test_effect_that_times_out_propagates_after_one_call_and_records_nothing(
+        self, tmp_path: Path, arm: str
+    ) -> None:
+        watch = _watched_registry(tmp_path, arm)
+        try:
+            calls: list[object] = []
+            timeout = TimeoutError("no answer from the payment service")
+
+            def effect(decision: object) -> object:
+                calls.append(decision)
+                raise timeout
+
+            watch.mark()
+            with pytest.raises(TimeoutError) as raised:
+                _run_gate(watch, lambda view: "charge order 17", effect)
+            assert raised.value is timeout
+            assert calls == ["charge order 17"]
+            _assert_nothing_recorded(watch)
+        finally:
+            watch.close()
+
+    @pytest.mark.parametrize("arm", ["in_memory", "sqlite"])
+    def test_effect_that_returns_runs_once_and_records_nothing(
+        self, tmp_path: Path, arm: str
+    ) -> None:
+        watch = _watched_registry(tmp_path, arm)
+        try:
+            calls: list[object] = []
+
+            def effect(decision: object) -> str:
+                calls.append(decision)
+                return "receipt for order 17"
+
+            watch.mark()
+            outcome = _run_gate(watch, lambda view: "charge order 17", effect)
+            assert isinstance(outcome, EffectFired)
+            assert outcome.result == "receipt for order 17"
+            assert calls == ["charge order 17"]
+            _assert_nothing_recorded(watch)
+        finally:
+            watch.close()
+
+    @pytest.mark.parametrize("arm", ["in_memory", "sqlite"])
+    def test_held_effect_never_runs_and_records_nothing(
+        self, tmp_path: Path, arm: str
+    ) -> None:
+        watch = _watched_registry(tmp_path, arm)
+        try:
+            calls: list[object] = []
+
+            def decide(view: SessionView) -> str:
+                _peer_commit_cas(watch.registry, watch.artifact_id, uuid4(), expected=1, body="ORDER-V2")
+                watch.mark()
+                return "charge order 17"
+
+            outcome = _run_gate(watch, decide, calls.append)
+            assert isinstance(outcome, EffectHeld)
+            assert calls == []
+            _assert_nothing_recorded(watch, held=True)
+        finally:
+            watch.close()
+
+    @pytest.mark.parametrize("arm", ["in_memory", "sqlite"])
+    def test_committing_gate_records_no_effect_outcome(
+        self, tmp_path: Path, arm: str
+    ) -> None:
+        """The ``commit=`` form stores its commit by design, and no outcome."""
+        watch = _watched_registry(tmp_path, arm)
+        try:
+            outcome = CoordinatorService(watch.registry).effect_gate(
+                read_set=[watch.artifact_id],
+                owner=uuid4(),
+                decide=lambda view: "write order 17",
+                commit=(watch.artifact_id, "ORDER-V2"),
+            )
+            assert isinstance(outcome, EffectFired)
+            assert _effect_records(watch) == []
+        finally:
+            watch.close()
+
+    def test_the_store_comparison_sees_an_effect_record(self, tmp_path: Path) -> None:
+        """The comparison above can see a record: one ``effect_begin`` between
+        two reads of the store changes it."""
+        db_path = tmp_path / "control.db"
+        registry = SqliteArtifactRegistry(db_path)
+        try:
+            basis = current_basis(registry, BasisInput("orders/17.json"))
+            before = _store_rows(db_path)
+            begun = registry.effect_begin(
+                "charge-order-17",
+                payload_digest=hashlib.sha256(b"charge order 17").hexdigest(),
+                basis_members=basis,
+                owner=uuid4(),
+                begun_at=1_700_000_000.0,
+            )
+            assert isinstance(begun, EffectBeginAdmitted)
+        finally:
+            registry.close()
+        after = _store_rows(db_path)
+        assert "effect_records" in before
+        assert (len(before["effect_records"]), len(after["effect_records"])) == (0, 1)
+        assert after != before
+
+    def test_the_gate_takes_no_idempotency_key(self) -> None:
+        """No key-shaped argument, so a recording path cannot hide behind a
+        keyword the tests above never pass."""
+        gate = CoordinatorService(ArtifactRegistry()).effect_gate
+        assert not {"idempotency_key", "payload_digest", "key"} & set(inspect.signature(gate).parameters)
+        with pytest.raises(TypeError, match="idempotency_key"):
+            gate(
+                read_set=[],
+                owner=uuid4(),
+                decide=lambda view: None,
+                effect=lambda decision: None,
+                idempotency_key="charge-order-17",
+            )
