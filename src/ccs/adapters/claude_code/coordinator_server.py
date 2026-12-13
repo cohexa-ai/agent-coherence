@@ -1055,7 +1055,7 @@ def validate_session_id(
     """
     if not isinstance(session_id, str):
         return ("MISSING", "missing session_id")
-    if not _SESSION_ID_RE.match(session_id):
+    if not _SESSION_ID_RE.fullmatch(session_id):
         return ("MALFORMED", "session_id must be a UUID (8-4-4-4-12 hex with hyphens)")
     return None
 

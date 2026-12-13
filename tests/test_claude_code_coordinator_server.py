@@ -44,6 +44,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     decide_tracked_read,
     merge_policy_globs,
     session_to_agent_id,
+    validate_session_id,
     write_start_policy,
 )
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
@@ -177,6 +178,20 @@ def test_wrong_bearer_returns_401(coordinator) -> None:
         assert False, "expected 401"
     except urlerror.HTTPError as e:
         assert e.code == 401
+
+
+def test_session_id_with_a_trailing_newline_is_refused(client: _Client) -> None:
+    """`$` also matches before a trailing newline, so `.match` let `<uuid>\\n` through as a second agent."""
+    clean_session_id = _sid("trailing-newline")
+    assert validate_session_id(clean_session_id) is None
+    assert validate_session_id(clean_session_id + "\n") == (
+        "MALFORMED",
+        "session_id must be a UUID (8-4-4-4-12 hex with hyphens)",
+    )
+    status, _body = client.post(
+        "/hooks/pre-read", {"session_id": clean_session_id + "\n", "path": "CLAUDE.md"}
+    )
+    assert status == 400
 
 
 def test_bad_host_returns_403(client: _Client) -> None:

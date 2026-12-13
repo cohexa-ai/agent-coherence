@@ -676,6 +676,15 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **A session id with a trailing newline is refused instead of becoming a
+  second agent
+  ([#222](https://github.com/Cohexa-ai/agent-coherence/issues/222)).**
+  `validate_session_id` checked the id with `.match`, and `$` also matches just
+  before a final newline, so `<uuid>\n` passed and then hashed to a different
+  agent than the clean id. It could not find the grant its clean twin held, and
+  `pre-read` added it as a phantom peer. The id is now checked with
+  `.fullmatch`, so the coordinator answers 400 as the Node coordinator already
+  does.
 - **`--prepare-for-migration` stops the coordinator even when releasing grants
   fails partway.** After it answers, the drain releases every write grant
   still held and then stops the coordinator. A store read that raised during
