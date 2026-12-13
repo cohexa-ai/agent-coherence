@@ -61,6 +61,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.states import MESIState
 from tests.coherence_link_helpers import TARGET_BYTES, plant_link, release_fifo, target_snapshot
+from tests.test_effect_records import _effect_row_count
 
 # Test helper: deterministic UUID4-shaped strings for short test labels.
 # Sessions now must be UUIDs (A3 validation); tests use this to keep label
@@ -10265,6 +10266,33 @@ def test_the_fence_call_mutates_nothing(
     assert status == 200
     assert body["verdict"] == expect, f"the {arm} arm did not take its branch"
     assert _u4_observable(server, agent_id, artifact_id, sid) == before
+
+
+def test_a_fence_call_with_effect_record_fields_stores_no_effect_record(served_decider) -> None:
+    """Permanent: the fence is a pre-fire verdict and records nothing about the
+    effect or its outcome. A proceed request that also carries the fields an
+    effect-outcome record is keyed and checked by still answers the verdict
+    alone, and the coordinator stores no record; an outcome is recorded only
+    through the record's own verbs."""
+    server, client = served_decider
+    sid, _agent_id, artifact_id = _u3a_seed(
+        server, _U3A_WARN_PATH, recorded_hash=_hash("canonical"),
+        state=MESIState.SHARED, version=2,
+    )
+    version, generation = _u4_captured(server, artifact_id)
+    status, minted = client.post(
+        "/principal/claim", {"session_id": sid, "mint_nonce": uuid.uuid4().hex})
+    assert status == 200 and minted["ok"] is True, minted
+    body = _u4_body(
+        sid, _U3A_WARN_PATH, version=version, generation=generation,
+        content_hash=_hash("canonical"),
+    )
+    body.update(idempotency_key="charge-order-17", payload_digest=_hash("charge order 17: 12 EUR"))
+
+    status, answer = client.post(_U4_ROUTE, body, principal=minted["principal"])
+
+    assert (status, answer) == (200, {"verdict": "proceed"})
+    assert _effect_row_count(server.registry) == 0
 
 
 # ----------------------------------------------------------------------
