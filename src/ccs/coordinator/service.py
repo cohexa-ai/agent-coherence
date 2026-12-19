@@ -121,6 +121,7 @@ from ccs.core.types import (
     VersionedReadRejection,
     WorkspaceRegistrationResult,
     WorkspaceRestoreWrite,
+    utf8_bytes_or_none,
 )
 
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
@@ -4805,6 +4806,9 @@ def _validated_basis(
             "a member is found by it"
         )
     paths = [member.path for member in members]
+    encoded_paths = [utf8_bytes_or_none(path) for path in paths]
+    if any(encoded is None or b"\x00" in encoded for encoded in encoded_paths):
+        raise ValueError("every basis path must be UTF-8 text with no NUL")
     registrations = [m.registration for m in members if m.registration is not None]
     if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
         raise ValueError("a basis names each path and each registration once")
