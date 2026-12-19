@@ -229,6 +229,14 @@ def test_a_byte_identical_resave_moves_the_version_and_holds(service) -> None:
     )
 
 
+@pytest.mark.parametrize("path", ["inputs/\udc80bad.md", "inputs/\x00bad.md"])
+def test_a_basis_path_the_store_cannot_bind_is_refused_as_malformed(service, path) -> None:
+    """Both registries refuse a non-UTF-8 or NUL path instead of disagreeing or raising UnicodeEncodeError."""
+    ghost = BasisMember(path, 1, registration=str(uuid4()))
+    with pytest.raises(ValueError, match="UTF-8 text with no NUL"):
+        service.check_basis([ghost])
+
+
 def test_an_unknown_member_holds_input_vanished_and_mints_nothing(service) -> None:
     plan = _artifact(service, "plan.md")
     ghost = BasisMember("ghost.md", 1, registration=str(uuid4()))
