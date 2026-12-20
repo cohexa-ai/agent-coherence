@@ -207,9 +207,7 @@ Alpha — APIs may change before `v1.0`.
   removal, principal claims and notices: one name gets one id, a removal
   waits out every writer already holding the artifact, the first principal
   claimed for an identity is honoured, and a notice is delivered at most
-  once. The module docstring
-  names the one Postgres primary the coordinator then depends on and the clock
-  each stored time comes from. The
+  once. The
   store keeps content hashes, not bodies, so the binding refuses
   `retain_versions=True` and its two version reads. A parity suite runs the
   shipped registry tests for these members, and its own tests where none
@@ -448,8 +446,11 @@ Alpha — APIs may change before `v1.0`.
   coordinator that keeps its state in Postgres still serves one workspace on
   one machine: one coordinator per workspace and per Postgres tenant, and
   several coordinators on one tenant, on one machine or several, are not
-  supported in this release. The one Postgres primary is a single point of
-  failure, with no replication or failover, and a Postgres start on a disk
+  supported in this release. The Postgres server may run on another machine,
+  reached over verified TLS; that moves where the one coordinator keeps its
+  state, not how many machines it serves. The one Postgres primary is a
+  single point of failure, with no replication or failover, and a Postgres
+  start on a disk
   that folds file names is refused. `CCSStore`, the
   framework adapters, `agent-coherence-replay resolve`, `--check-store` and the offline diagnose
   readers keep reading SQLite or memory as before. The guide's "Keeping
@@ -811,15 +812,6 @@ Alpha — APIs may change before `v1.0`.
   commit now holds with `basis_member_content_differs`, and one naming the hash
   of the committed bytes proceeds. A simulated source mutation records the hash
   of its new body.
-- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
-  coordinator's state directory spelled in another letter case.** A path is
-  already refused when its first component is `.coherence` in any letter case,
-  because a case-insensitive disk such as the macOS default maps every
-  spelling to the one directory. The name a symbolic link resolves to is now
-  held to the same rule. Before, a link inside the workspace whose target
-  spelled the directory in another case was accepted, so on such a disk a read
-  or write through it reached the coordinator's own state. Every path tool now
-  answers `invalid_path` for it, whether or not the directory exists yet.
 - **A bearer that is not printable ASCII text on one line is refused before any
   request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
   secret with a line break, tab, other control character or non-ASCII character,
@@ -958,6 +950,15 @@ Alpha — APIs may change before `v1.0`.
   a multi-file one `PublishMaterializationError`; and code that catches
   `CoherenceError` from a volume method now also catches this refusal. See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
+  coordinator's state directory spelled in another letter case.** A path is
+  already refused when its first component is `.coherence` in any letter case,
+  because a case-insensitive disk such as the macOS default maps every
+  spelling to the one directory. The name a symbolic link resolves to is now
+  held to the same rule. Before, a link inside the workspace whose target
+  spelled the directory in another case was accepted, so on such a disk a read
+  or write through it reached the coordinator's own state. Every path tool now
+  answers `invalid_path` for it, whether or not the directory exists yet.
 - **An empty `CCS_REMOTE_CA_FILE` no longer makes the remote-mode client
   trust the system's certificate authorities
   ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).** The
@@ -1022,14 +1023,20 @@ Alpha — APIs may change before `v1.0`.
   settles are synced at `synchronous=FULL` (#666).
 - `CoordinatorService.effect_gate` with `effect=` fires the effect when its
   session ended after `decide`'s last read and no member moved, since the
-  re-validate step compares versions only; its docstring says a dead session
-  never fires. A read through the ended session raises `SessionInvalidated`,
-  and the commit form refuses at its commit (#463).
+  re-validate step compares versions only. A read through the ended session
+  raises `SessionInvalidated`, and the commit form raises at its commit and
+  writes nothing (#463).
 - With the coordinator's state in Postgres, a store answer lost on a
   `pre-edit`, a post-edit failure release or a session-stop release is
-  answered as a refusal or a grant still held, not as an unknown outcome, so
-  a grant that did land stays until the heartbeat sweep reclaims it, about 10
-  minutes later (#778).
+  answered as a refusal or a grant still held, not as an unknown outcome. A
+  `CoherentVolume` raises that refusal as `StaleView`; in a Claude Code
+  session it carries no `permissionDecision`, so Claude Code decides the edit
+  as it otherwise would, unless `.coherence/hook_on_held` holds `refuse` and
+  the file is strict. A grant left held this way stays held until its holder
+  releases it again (a Claude Code session at its next `session-stop`, a
+  `CoherentVolume` at `release()`, `reacquire()` or `close()`), or until the
+  sweep reclaims it, by default from a holder quiet for 10 minutes or one
+  that has held the path for 30 (#778).
 - The verification read behind `gate()` and `swg_gate` registers a tracked
   path the coordinator holds no record of, at version 1 with a `SHARED` grant
   for the caller. The fence then proceeds for an input captured at version 1,
