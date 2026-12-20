@@ -996,7 +996,13 @@ def principal_refusal_reason(exc: urllib.error.HTTPError) -> str | None:
     for a 400)."""
     if exc.code != 400:
         return None
-    body = http_status_from_error(exc)
+    return principal_refusal_reason_in(http_status_from_error(exc))
+
+
+def principal_refusal_reason_in(body: dict[str, Any] | None) -> str | None:
+    """:func:`principal_refusal_reason` over a 400 body already read, for a
+    caller that reads the body for something else too: an error body can be
+    read only once."""
     reason = body.get("reason") if isinstance(body, dict) else None
     if isinstance(reason, str) and reason in CALLER_PRINCIPAL_REFUSAL_REASONS:
         return reason
