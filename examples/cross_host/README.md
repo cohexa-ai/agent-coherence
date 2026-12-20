@@ -1,9 +1,9 @@
-# Cross-host coherence demo — stale-write deny + effect ordering
+# Remote coordinator demo — stale-write deny + effect ordering
 
 Two clients coordinate **one** centralized coordinator over the network.
 
-- **Scenario 1 — stale-write deny.** A stale write is denied by version-CAS
-  *across the host boundary*, and the loser recovers via re-read + retry — no
+- **Scenario 1 — stale-write deny.** A stale write sent over the network is denied
+  by the one coordinator's version-CAS, and the loser recovers via re-read + retry — no
   silent lost update.
 - **Scenario 2 — effect ordering.** An effect gated on `config@vN` fires when the
   config is unchanged and is held when the config advanced under the agent —
@@ -12,8 +12,7 @@ Two clients coordinate **one** centralized coordinator over the network.
 **Honest scope (demo-grade).** Each limitation is named explicitly:
 
 - **Single centralized coordinator.** A single point of failure, single-region —
-  not distributed, replicated, or highly available. The production (HA) version
-  is a separate effort.
+  not distributed, replicated, or highly available.
 - **Coordinator-version-only, not unmediated shared-filesystem coherence.** The
   shared artifact is **tracked** on the coordinator (so it is versioned) but
   **not strict** — the deny is the optimistic version-CAS; no strict
@@ -60,7 +59,7 @@ fixed-must-prevent**. The deny is *measured against its absence*, not asserted.
 The baseline reproduces the classic un-coordinated, convention-only lost update —
 a concrete failure this library prevents in the with-coordination pass.
 
-## 2. Cross-host (the real demo — Linux netns or two VMs)
+## 2. Over a private network (Linux netns or two VMs)
 
 The genuine non-loopback bind (and `verify_host`'s validated-bind branch) runs
 **only** here. Two ingredients:
@@ -115,8 +114,8 @@ RFC 5280-strict. Use a private CA (not a self-signed certificate) and supply it 
 ### Docker (recommended — genuine cross-container, one command, verified)
 
 Two containers on a private-range bridge — **separate network namespaces, real
-RFC-1918 IPs** — with one centralized coordinator. This is the genuine cross-host
-topology (not loopback) and runs anywhere Docker does:
+RFC-1918 IPs** — with one centralized coordinator. This is a real non-loopback
+topology (separate network namespaces, one coordinator) and runs anywhere Docker does:
 
 ```
 bash examples/cross_host/docker/run.sh
@@ -174,4 +173,4 @@ there or that the link is really encrypted; it records the posture and serves. T
 demo binds beyond loopback, so it sets `CCS_SERVE_INSECURE=1` (already wired into
 the Docker compose service). Set it **narrowly** (per-compose-service), never as a
 persistent global. Production hardening (TLS/mTLS termination) is tracked
-separately; this cross-host mode remains experimental and default-off.
+separately; this remote mode is experimental, demo-grade and default-off.

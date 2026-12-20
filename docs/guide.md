@@ -96,7 +96,7 @@ pip install "agent-coherence[coherent-object]"
 # Substrate conformance corpus (for foreign implementations; not part of [all])
 pip install "agent-coherence[conformance]"
 
-# Everything (langgraph + crewai + otel + langsmith + benchmark + diagnose + openai-agents + mistral + mcp + coherent-row + coherent-object)
+# Everything (langgraph + crewai + otel + langsmith + benchmark + diagnose + openai-agents + mistral + mcp + coherent-row + coherent-object + evidence)
 pip install "agent-coherence[all]"
 ```
 
@@ -862,7 +862,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 
 ### What it does not do
 
-- **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts. Cross-host fencing is on the roadmap and is not shipped ([scope](../README.md#what-it-guarantees)). A coordinator that keeps its state in Postgres still serves one workspace on one machine, and the one Postgres primary is then a single point of failure too ([details](#keeping-coordinator-state-in-postgres)).
+- **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts ([scope](../README.md#what-it-guarantees)). A coordinator that keeps its state in Postgres still serves one workspace on one machine, and the one Postgres primary is then a single point of failure too ([details](#keeping-coordinator-state-in-postgres)).
 - **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy.
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](../README.md#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
@@ -1785,6 +1785,15 @@ opened. Durable retention is opt-in — a deployment that doesn't enable it stor
 no version content. (The Claude Code hook/HTTP coordinator carries only content
 hashes on the wire, so durable retention there is inert: there are no bodies to
 store. It is an in-process-embedder feature.)
+
+**What an acknowledged commit survives.** `SqliteArtifactRegistry` opens its
+store in WAL mode at `synchronous=NORMAL`. A commit it has acknowledged, a
+`write_cas` or an `atomic_publish` included, survives a crash of the process
+that holds the store, but a power loss or an operating-system crash can roll it
+back: the store then comes back without it, while the file may already hold the
+commit's bytes. Only an effect-outcome record's begin and settle are synced at
+`synchronous=FULL` (see **Effect-outcome records** below), and no setting
+changes this ([#666](https://github.com/Cohexa-ai/agent-coherence/issues/666)).
 
 **One writer per store.** A store has one read-write `SqliteArtifactRegistry`
 at a time. Each read-write open takes an exclusive lock on a file beside the
@@ -3604,11 +3613,11 @@ file is refused until it calls `reacquire()` (see
 `write_cas` / `atomic_publish` CAS paths hold no lock at all — a loser just re-reads
 and retries.
 
-### Cross-host mode (experimental, default off)
+### Remote coordinator mode (experimental, demo-grade, default off)
 
 Everything above is single-host. An experimental, demo-grade remote mode — gated
 entirely by `CCS_REMOTE_COORDINATOR=1` (default off, loopback path byte-unchanged)
-— lets a volume connect to a coordinator on another host: `CCS_REMOTE_HOST` /
+— lets a volume reach one coordinator over the network: `CCS_REMOTE_HOST` /
 `CCS_REMOTE_PORT` name the endpoint, and the bearer secret arrives via
 `CCS_REMOTE_SECRET_FILE` (a mounted regular file holding one line of printable
 ASCII text — never an inline env var; a symlink, FIFO or pipe, socket, device or
@@ -3650,6 +3659,15 @@ workspace on one machine, and its clients reach it the same way. It needs the
 `coherent-row` extra, which installs the Postgres driver, and a workspace on a
 disk that folds no file names, so not a macOS disk today (see
 [The disk rule](#the-disk-rule)).
+
+**Experimental, and off by default.** Keeping coordinator state in Postgres is
+experimental in this release. It is still one coordinator per workspace on one
+machine: run one coordinator per Postgres tenant, since several coordinators on
+one tenant, on one machine or several, are not supported in this release. The
+one Postgres primary is a single point of failure, and nothing replicates the
+store or fails it over. The Postgres server may run on another machine, reached
+over verified TLS; that moves where one coordinator keeps its state, not how
+many machines it serves.
 
 ```bash
 pip install "agent-coherence[coherent-row]"
@@ -3988,6 +4006,25 @@ answers the degraded body without counting a watchdog timeout.
   coordinator's failure envelope, which every library client raises as
   `CommitUnconfirmed` (the write may have landed, so re-read first), and
   `/status` answers degraded.
+- **A lost store answer on a grant can leave a file held.** When the answer to
+  a store call is lost, the call may or may not have landed. The commit routes
+  answer that as outcome unknown, which every library client raises as
+  `CommitUnconfirmed`. A `pre-edit` answers it as a refusal, which a
+  `CoherentVolume` raises as `StaleView`. In a Claude Code session that refusal
+  carries no `permissionDecision`, so Claude Code decides the edit as it
+  otherwise would, unless `.coherence/hook_on_held` holds `refuse` and the file
+  is strict; an edit that goes ahead with no grant behind it is refused at
+  `post-edit` and not recorded. The release after a failed `post-edit` and the
+  `session-stop` release report the grant as still held, whether or not the
+  release landed. Nothing is written twice. A grant left held this way stays
+  held until its holder releases it again, or until the sweep reclaims it, by
+  default from a holder quiet for 10 minutes or one that has held the path for
+  30. A Claude Code session releases it at its next `session-stop`, sent when a
+  turn ends; a `CoherentVolume` when it calls `release()` on the file,
+  `reacquire()` or `close()`. Until then, a peer that asks not to take a held
+  file (`on_held="refuse"`, `SWG_ON_HELD=refuse`, or `.coherence/hook_on_held`
+  holding `refuse`) is refused it
+  ([#778](https://github.com/Cohexa-ai/agent-coherence/issues/778)).
 - **Stop the coordinator before you provision its store again.** Each
   provisioning mints an id for the store. A coordinator reads it each time it
   connects and refuses a store whose id changed since it bound, so one that
@@ -4583,6 +4620,13 @@ and they are established from opposite sides:
   observed, or its row vanished between the lookup and the read. Recovery is to
   get the path tracked and read once through the coordinator, so a record
   exists to compare against.
+  Only `POST /hooks/effect-fence` answers this way. The verification read
+  behind `gate()` and `swg_gate` registers a tracked path the coordinator
+  holds no record of at version 1 and grants the caller `SHARED`, so they
+  proceed for an input captured at version 1, even when the file changed
+  after the capture, hold `version_moved` for a later capture, and leave the
+  record and the grant behind
+  ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
 - **The caller** establishes it itself when its own input no longer exists. The
   coordinator cannot see your workspace, so it will never report this for you;
   detect it and treat it as a hold under this same identifier. Recovery is to
@@ -4660,6 +4704,12 @@ a peer's write-acquire that preempts the session's grant without moving any
 version lets that gate fire where this fence holds. It is in-process Python
 only — no HTTP route and no tool reaches it — and it answers in its own
 fired/held result types, not in the vocabulary above.
+With `effect=`, a session that ends after `decide`'s last read, for example
+one the liveness sweep reaps, does not stop the effect: the re-validate step
+compares the members' versions, not whether the session is still live, so with
+no member moved the effect fires. A read through the session after it ended raises
+`SessionInvalidated`, and the commit form refuses at its commit and writes
+nothing ([#463](https://github.com/Cohexa-ai/agent-coherence/issues/463)).
 
 **A verdict, not a record.** `POST /hooks/effect-fence` answers whether the
 effect may fire and records nothing about the effect or its outcome: a request
@@ -5274,6 +5324,11 @@ hold; the figures do not include the wait for the locks.
   that follows is not part of the check. When the act is a write of one file,
   use `commit_if_basis`, which compares the basis and commits the target in one
   step.
+- **Only the inputs you pass.** The check compares the members it is given
+  and nothing else. A retry that leaves out an input the decision read, or
+  that reads an input again and passes the new member with work built from
+  the old bytes, proceeds. Record the basis once, with every input the
+  decision read, and build the act from those bytes.
 - **Versions and registrations, and a content hash only where a member names
   one.** A byte-identical re-save moves the version and holds, whatever hash a
   member names; see
@@ -5437,8 +5492,14 @@ the call returns. The record holds:
 - `basis`, every input the decision read, in order, each an
   `EffectBasisMember(path, version, *, owner_generation=None, registration=None, name_kind="file")`
   from `ccs.core.basis`. It is checked when it is built by the rules a
-  basis-check `BasisMember` follows, and a `BasisMember` converts to one
-  without loss: `EffectBasisMember(**member.to_wire())`. `owner_generation`
+  basis-check `BasisMember` follows. A `BasisMember` that names no content
+  hash, as `read_for_basis` and `CoordinatorService.basis_member` return it,
+  converts to one without loss: `EffectBasisMember(**member.to_wire())` keeps
+  its path, version, registration and `name_kind`, and leaves
+  `owner_generation` `None`, since a basis-check member carries none. One that
+  names a hash raises `TypeError` there, because an effect record keeps no
+  hash: drop it first with `dataclasses.replace(member, content_hash=None)`,
+  and the begin then compares that input without its hash. `owner_generation`
   is `None` when no generation was read, never `0`, which is a real
   generation. A begin on a fresh key compares the basis with the store (see
   below), and the admitted begin's basis is stored as given: it records why
@@ -5787,10 +5848,10 @@ coordinator that keeps its state there. On that binding:
   server's `fsync` setting at that commit. It covers a crash and restart of
   that server and nothing beyond it. A bind logs a warning when the server
   runs with `fsync` off.
-- **The store keeps no reconciler.** Each coordinator passes its own on every
-  settle, and a settle is decided by the reconciler of the coordinator that
-  takes it: one that names none lets each key's owner settle its key in that
-  tenant.
+- **The store keeps no reconciler.** The coordinator passes the reconciler it
+  was started with on every settle, so a settle is decided by the reconciler of
+  the coordinator serving the tenant at that moment. One started with none lets
+  each key's owner settle its key in that tenant.
 - **A store provisioned at schema version 1 is refused at bind** until the
   script `render_upgrade_sql` in `ccs.coordinator.postgres.provisioning`
   renders has moved it to version 2. The upgrade keeps every row and runs in
@@ -8734,7 +8795,7 @@ Correctness demos lead; the token-savings / hit-rate demos follow.
 | Workspace versioning & restore | `python -m examples.workspace_versioning.main` | Checkpoint a mixed file + S3 workspace, then restore it with per-member honesty (`restored` / `conflict` / delete leg / forward-only skip); `--baseline` shows the unrecoverable loss first (offline, no keys) |
 | Session handoff | `python -m examples.session_handoff.main` | Two sessions, each a real OS process, share a scratch file and hand off through a checkpoint: plain file I/O loses the second session's line with nothing raised; `CoherentVolume` denies the stale write and both lines survive; a rewind lands cleanly when the handing-off session stopped and concludes `conflict` when it is still writing (offline, no keys) |
 | Conversations stale-read | `python -m examples.conversations_stale_read.main` | Two agents share one conversation; client-cache invalidation (offline, no keys) |
-| Cross-host (experimental) | `python examples/cross_host/main.py` | Stale-write deny + effect ordering across a host boundary (local smoke; Docker runner in `examples/cross_host/`) |
+| Remote coordinator (experimental, demo-grade) | `python examples/cross_host/main.py` | Stale-write deny + effect ordering for volumes that reach one coordinator over the network (local smoke; Docker runner in `examples/cross_host/`) |
 | LangGraph planner | `python -m examples.langgraph_planner.main` | 4-agent, 1 artifact, 75% hit rate |
 | Code review pipeline | `python -m examples.code_review.main` | 3-agent, SHARED state transitions |
 | Research pipeline | `python -m examples.research_pipeline.main` | 4-agent, 3 artifacts, 60% hit rate |
@@ -9931,7 +9992,7 @@ adapter.commit_outputs(
 ### AutoGen
 
 ```bash
-pip install "agent-coherence[autogen]"
+pip install agent-coherence
 ```
 
 ```python
