@@ -596,6 +596,11 @@ class PrincipalPosture(Enum):
     #: One request is refused without a principal whatever identity it names:
     #: a pre-edit that opts in with ``if_unheld: true``.
     REQUIRE = "require"
+    #: Refuse an absent principal whatever identity the request names, decided
+    #: from the request alone before any binding is read, and refuse a foreign
+    #: one. For routes no client older than the principal sends, where what a
+    #: request may do rests on proving the identity it names.
+    REQUIRE_PRESENTED = "require_presented"
     #: Admit an absent principal, bound identity or not, and count it (a local
     #: diagnostic, not a flip trigger — KTD4); refuse a foreign one, so a
     #: presented principal is always CHECKED, never ignored.
@@ -827,10 +832,11 @@ def _admit_caller(
     :meth:`PresentedCaller.attributed_agent_id`, which owns the rule: a
     presented principal must be the bound one; none may be presented only for
     an identity nobody has claimed. An accept-class request presenting none is
-    admitted under the unverified derivation. Every admission without a
-    principal — accept-class, or require-class on an unbound identity — is
-    counted (a local diagnostic, KTD4); every refusal is counted separately and
-    logged, by :func:`_refuse_caller`.
+    admitted under the unverified derivation; a require-presented one is
+    refused, from the request alone, whatever identity it names. Every
+    admission without a principal — accept-class, or require-class on an
+    unbound identity — is counted (a local diagnostic, KTD4); every refusal is
+    counted separately and logged, by :func:`_refuse_caller`.
 
     The gate runs BEFORE any handler mutation — the display-name registration,
     the heartbeat, the re-grounding flag, a notice drain, a grant — so a
@@ -849,6 +855,9 @@ def _admit_caller(
     if posture is PrincipalPosture.ACCEPT and presented.principal is None:
         coordinator.increment_caller_principal_absent()
         return unverified
+    if posture is PrincipalPosture.REQUIRE_PRESENTED and presented.principal is None:
+        _refuse_caller(req, coordinator, CALLER_PRINCIPAL_ABSENT_REASON)
+        return None
     try:
         agent_id = _attributed_within_deadline(req, coordinator, presented)
     except CallerPrincipalRefused as exc:

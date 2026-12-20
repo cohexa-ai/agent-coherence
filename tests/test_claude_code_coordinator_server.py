@@ -11693,6 +11693,67 @@ def test_posture_table_classifies_every_session_id_route_with_no_residual() -> N
         assert entry.harm.strip(), f"{route} states no harm for its class"
 
 
+def _require_presented_on_pre_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``/hooks/pre-read`` the strictest posture, so the gate's branch for
+    it is reached through a real request."""
+    import ccs.adapters.claude_code.coordinator_server as mod
+
+    monkeypatch.setitem(
+        mod._CALLER_PRINCIPAL_POSTURE,
+        ("POST", "/hooks/pre-read"),
+        mod.RoutePrincipalPosture(mod.PrincipalPosture.REQUIRE_PRESENTED, "a route under test"),
+    )
+
+
+def test_a_require_presented_route_refuses_an_absent_principal_for_any_identity_before_a_binding_read(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strictest posture refuses a request that presents no principal
+    whether the identity it names is bound or was never claimed, with the
+    typed absent refusal, counted as refused and never as an admission
+    without a principal. Decided from the request alone: no binding is read.
+    Prevents an unclaimed identity's request passing as an older client's."""
+    _require_presented_on_pre_read(monkeypatch)
+    bound = str(uuid.uuid4())
+    _explicit_claim(client, bound)
+
+    def no_binding_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("read a binding for a request that presents no principal")
+
+    monkeypatch.setattr(coordinator.service, "is_caller_principal_bound", no_binding_read)
+    monkeypatch.setattr(coordinator.service, "validate_caller_principal", no_binding_read)
+    before = _principal_counts(coordinator)
+
+    answers = [
+        client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=None)
+        for sid in (bound, str(uuid.uuid4()))
+    ]
+
+    after = _principal_counts(coordinator)
+    assert answers == [(400, _PRINCIPAL_ABSENT_REFUSAL)] * 2
+    assert (after[0] - before[0], after[1] - before[1]) == (0, 2)
+
+
+def test_a_require_presented_route_refuses_a_foreign_principal_and_admits_the_bound_one(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A presented principal is checked as on every class: the bound one is
+    admitted, another session's is foreign, and so is any principal for an
+    identity nobody claimed."""
+    _require_presented_on_pre_read(monkeypatch)
+    owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+    owner_principal = _explicit_claim(client, owner)
+    foreign_principal = _explicit_claim(client, other)
+
+    def send(sid: str, principal: str) -> tuple[int, dict]:
+        return client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=principal)
+
+    assert send(owner, foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    assert send(str(uuid.uuid4()), foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    admitted = send(owner, owner_principal)
+    assert admitted[0] == 200 and not _principal_refused(admitted), admitted
+
+
 # --- the gate under registry contention: bounded by the handler watchdog ------
 #
 # A require-class gate asks whether the named session is BOUND; for a session
