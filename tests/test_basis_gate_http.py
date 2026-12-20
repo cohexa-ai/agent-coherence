@@ -543,9 +543,7 @@ def _target_shares_a_registration(body: dict) -> None:
 
 
 _REGISTRATION = str(uuid.UUID(int=7))
-_V1_HASH = _bytes_hash(b"v1\n")  # the hash of the bytes plan.md starts with
-#: Each content hash a member, a target or a commit refuses: only 64 lowercase
-#: hex characters name the bytes a row records.
+_V1_HASH = _bytes_hash(b"v1\n")
 _BAD_HASHES: dict[str, object] = {
     "uppercase": "A" * 64, "a trailing newline": _V1_HASH + "\n", "63 characters": _V1_HASH[:63],
     "empty": "", "an int": 5, "a bool": True, "a list": [_V1_HASH],

@@ -3913,9 +3913,10 @@ _BASIS_MEMBER_FIELDS: frozenset[str] = frozenset(
     {"path", "version", "registration", "name_kind", "content_hash"})
 """The strict schema of the two routes and of a member (the target is
 described like one). A member's ``content_hash`` is the hash of the bytes it
-read; the commit's top-level ``content_hash`` is the hash of those it writes. Any other field is a 400, ``agentId`` and
-``subagent_id`` included: the hook routes' fallback spelling of the subagent
-id is not read here, so a request has one reading."""
+read; the commit's top-level ``content_hash`` is the hash of those it writes.
+Any other field is a 400, ``agentId`` and ``subagent_id`` included: the hook
+routes' fallback spelling of the subagent id is not read here, so a request
+has one reading."""
 
 _BASIS_LOCK_RESERVE_SEC = 0.5
 """How long before the handler watchdog's deadline the basis routes stop

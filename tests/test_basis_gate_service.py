@@ -617,7 +617,6 @@ def test_a_handed_off_giver_is_fenced_and_the_successors_win_labels_the_handoff(
 
 
 _TARGET_DISAGREES = "the target names a member but disagrees"
-#: Written hashes a commit given no body refuses: none is a hash a member can name.
 _BAD_WRITTEN_HASHES = {
     "written hash in uppercase": "A" * 64,
     "written hash with a trailing newline": "a" * 64 + "\n",
