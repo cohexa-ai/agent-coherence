@@ -52,7 +52,14 @@ from ccs.adapters.claude_code.coordinator_server import (
     caller_principal_identity,
     validate_session_id,
 )
-from ccs.adapters.claude_code.regular_file import ReadStatus, RegularFileRead, read_state_file
+from ccs.adapters.claude_code.regular_file import (
+    LinkRefused,
+    NotRegularFile,
+    ReadStatus,
+    RegularFileRead,
+    open_regular,
+    read_state_file,
+)
 from ccs.adapters.claude_code.state_dir import dir_link_refusal, state_file_link_refusal
 from ccs.core.disk_spelling import native_spelling, resolve_links
 from ccs.core.exceptions import (
@@ -389,20 +396,34 @@ def _read_ca_bundle(ca_file: str) -> str:
     """Read a private-CA PEM bundle with the same discipline as ``_read_secret``.
 
     A CA bundle is a *trust anchor* — a symlink swap or a writable file between
-    check and use is the same attack class as a swapped bearer file, so we open
-    with ``O_NOFOLLOW`` (refuse symlinks), reject a group/world-*writable* file
-    (the ``0o022`` bits — readable is fine, certs are public), and read ONCE via
-    the fd (no path re-open → no TOCTOU). The bytes are handed to the SSL context
-    as ``cadata`` so the path is never re-opened.
+    check and use is the same attack class as a swapped bearer file, so it is
+    opened as a regular file only (``open_regular``: a symlink, FIFO, socket,
+    device or directory is refused at once, never followed, waited on or read),
+    a group/world-*writable* file is rejected (the ``0o022`` bits — readable is
+    fine, certs are public), and it is read ONCE via the fd (no path re-open →
+    no TOCTOU). The text is handed to the SSL context as ``cadata`` so the path
+    is never re-opened. A bundle with no non-whitespace text is refused.
 
-    Any failure (missing / unreadable / symlink / loose perms) is normalized to
-    a :class:`~ccs.core.exceptions.TlsConfigError` naming the path — never a raw
-    ``OSError`` / ``ssl.SSLError`` leaking out.
+    Any failure (missing / unreadable / symlink / not a regular file / loose
+    perms / empty) is normalized to a :class:`~ccs.core.exceptions.TlsConfigError`
+    naming the path — never a raw ``OSError`` / ``ssl.SSLError`` leaking out.
     """
     try:
-        fd = os.open(ca_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = open_regular(Path(ca_file))
+    except LinkRefused as exc:
+        # The typed errors already carry the path, so their text is not repeated.
+        raise TlsConfigError(
+            f"CCS_REMOTE_CA_FILE {ca_file!r} is a symlink, and symlinks are refused; "
+            "point it at a regular, readable PEM file",
+            path=ca_file,
+        ) from exc
+    except NotRegularFile as exc:
+        raise TlsConfigError(
+            f"CCS_REMOTE_CA_FILE {ca_file!r} is not a regular file (a FIFO, device or "
+            "directory); it must be a regular, readable PEM file",
+            path=ca_file,
+        ) from exc
     except OSError as exc:
-        # Missing, or a symlink (ELOOP), or otherwise unopenable — fail closed.
         raise TlsConfigError(
             f"CCS_REMOTE_CA_FILE {ca_file!r} could not be opened "
             f"({exc.strerror or exc}); it must be a regular, readable PEM file "
@@ -421,7 +442,7 @@ def _read_ca_bundle(ca_file: str) -> str:
                     "cannot be swapped (e.g. 0644)",
                     path=ca_file,
                 )
-            return handle.read()
+            bundle = handle.read()
     except UnicodeDecodeError as exc:
         raise TlsConfigError(
             f"CCS_REMOTE_CA_FILE {ca_file!r} is not a text PEM file ({exc})",
@@ -432,6 +453,13 @@ def _read_ca_bundle(ca_file: str) -> str:
             f"CCS_REMOTE_CA_FILE {ca_file!r} could not be read ({exc.strerror or exc})",
             path=ca_file,
         ) from exc
+    if not bundle.strip():
+        raise TlsConfigError(
+            f"CCS_REMOTE_CA_FILE {ca_file!r} holds no certificate; it must contain at least "
+            "one PEM certificate",
+            path=ca_file,
+        )
+    return bundle
 
 
 def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
@@ -455,8 +483,9 @@ def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
     cadata = _read_ca_bundle(ca_file) if ca_file else None
     try:
         ctx = ssl.create_default_context(cadata=cadata)
-    except ssl.SSLError as exc:
-        # e.g. cadata present but not valid PEM — normalize to a typed config error.
+    except (ssl.SSLError, TypeError) as exc:
+        # e.g. cadata present but not valid PEM, or (TypeError) not ASCII text —
+        # normalize to a typed config error.
         raise TlsConfigError(
             f"CCS_REMOTE_CA_FILE {ca_file!r} does not contain a valid PEM certificate "
             f"({exc})",
@@ -737,33 +766,68 @@ class RemoteCoordinatorConfig:
     def _read_secret(env: dict[str, str]) -> str | None:
         """Read the bearer from ``CCS_REMOTE_SECRET_FILE`` (not an inline env var).
 
-        Hardened: refuses to follow a symlinked secret file (``O_NOFOLLOW`` — an
-        attacker able to set the env var could otherwise repoint it at any
-        readable file), and warns if the file is group/world-accessible (``0600``
-        expected, like the local ``hook.secret``). Fails closed (returns ``None``)
-        on any error.
+        Hardened: the file is opened as a regular file only (a symlink — which an
+        attacker able to set the env var could otherwise repoint at any readable
+        file — FIFO, socket, device or directory is refused at once), and a warning
+        is logged if it is group/world-accessible (``0600`` expected, like the local
+        ``hook.secret``). The secret must be one line of printable ASCII text.
+        Fails closed (returns ``None``) on any error, with one warning saying why;
+        no warning ever carries the file's content.
         """
         secret_path = (env.get("CCS_REMOTE_SECRET_FILE") or "").strip()
         if not secret_path:
             return None
         try:
-            fd = os.open(secret_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
-            return None  # missing, or a symlink (ELOOP) — fail closed
-        try:
-            with os.fdopen(fd, encoding="utf-8") as handle:
-                mode = os.fstat(handle.fileno()).st_mode
-                if mode & 0o077:
-                    logger.warning(
-                        "CCS_REMOTE_SECRET_FILE %s is group/world-accessible (mode %o); "
-                        "tighten it to 0600",
-                        secret_path,
-                        mode & 0o777,
-                    )
-                secret = handle.read().strip()
-        except OSError:
+            return _read_remote_secret(secret_path)
+        except _SecretRefused as refusal:
+            if os.path.lexists(secret_path):
+                logger.warning(
+                    "CCS_REMOTE_SECRET_FILE %s was not read (%s); no bearer will be sent",
+                    secret_path,
+                    refusal,
+                )
+            else:
+                # The value may be the secret itself pasted in place of a path.
+                logger.warning("CCS_REMOTE_SECRET_FILE names no existing file; no bearer will be sent")
             return None
-        return secret or None
+
+
+class _SecretRefused(Exception):
+    """The remote secret file was not used. The message is a fixed reason that
+    never carries the file's content."""
+
+
+def _read_remote_secret(secret_path: str) -> str:
+    """Return the stripped secret in ``secret_path``, or raise
+    :class:`_SecretRefused` saying why it is not usable as a bearer."""
+    try:
+        fd = open_regular(Path(secret_path))
+    except LinkRefused as exc:
+        raise _SecretRefused("it is a symlink, and symlinks are refused") from exc
+    except NotRegularFile as exc:
+        raise _SecretRefused("it is not a regular file") from exc
+    except OSError as exc:
+        raise _SecretRefused(f"it could not be read: {exc.strerror or type(exc).__name__}") from exc
+    try:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            mode = os.fstat(handle.fileno()).st_mode
+            if mode & 0o077:
+                logger.warning(
+                    "CCS_REMOTE_SECRET_FILE %s is group/world-accessible (mode %o); tighten it to 0600",
+                    secret_path,
+                    mode & 0o777,
+                )
+            secret = handle.read().strip()
+    except UnicodeDecodeError:
+        # The decode error's repr carries the bytes read, so it is never chained.
+        raise _SecretRefused("it is not UTF-8 text") from None
+    except OSError as exc:
+        raise _SecretRefused(f"it could not be read: {exc.strerror or type(exc).__name__}") from exc
+    if not secret:
+        raise _SecretRefused("it is empty")
+    if not (secret.isascii() and secret.isprintable()):
+        raise _SecretRefused("it is not printable ASCII text on one line")
+    return secret
 
 
 def get(
