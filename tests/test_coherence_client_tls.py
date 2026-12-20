@@ -219,6 +219,7 @@ class TestTlsContextFactory:
         with pytest.raises(TlsConfigError) as exc:
             build_tls_context(ca_file=str(target))
         assert "not a regular file" in str(exc.value)
+        assert str(exc.value).count(str(target)) == 1
         assert isinstance(exc.value.__cause__, NotRegularFile)
 
     @pytest.mark.parametrize("text", ["", " \n\t\n"], ids=["empty", "whitespace"])
