@@ -17,10 +17,8 @@ Alpha — APIs may change before `v1.0`.
   reason `basis_member_content_differs` if the coordinator records another hash,
   and with `content_claim_absent` if it records none; both recover with
   `rederive`, and a held commit writes nothing. A member that names no hash is
-  compared as before. The recorded hash is whatever the last committer
-  reported: after an in-process `commit()` that passes none, a member naming
-  the hash of the older bytes still proceeds, so name a hash only for an input
-  whose every writer records one. An edit made outside the coordinator moves
+  compared as before. A commit that passes no hash records the hash of the
+  body it commits. An edit made outside the coordinator moves
   neither the hash nor the version. The HTTP routes still refuse a member that
   names a hash. See
   [Naming the content hash of what you read](docs/guide.md#naming-the-content-hash-of-what-you-read).
@@ -726,6 +724,16 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **An in-process `commit()` that passes no content hash records the hash of
+  the body it commits
+  ([#824](https://github.com/Cohexa-ai/agent-coherence/issues/824)).** It kept
+  the previous commit's hash while the version moved, so the recorded hash
+  described bytes the commit had replaced. The framework adapters' writes commit
+  this way, and the `Artifact` they return carries the same hash as the
+  record. A basis member naming the hash of the bytes from before such a
+  commit now holds with `basis_member_content_differs`, and one naming the hash
+  of the committed bytes proceeds. A simulated source mutation records the hash
+  of its new body.
 - **A bearer that is not printable ASCII text on one line is refused before any
   request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
   secret with a line break, tab, other control character or non-ASCII character,
