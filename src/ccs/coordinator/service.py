@@ -2836,8 +2836,6 @@ class CoordinatorService:
                 **pair,
             )
 
-        # The previous hash describes the bytes this commit replaces, so a
-        # commit that names none records the hash of the body it commits.
         commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
         self.registry.set_agent_transient(
             artifact_id,
