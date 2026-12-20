@@ -4,7 +4,11 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
-## [Unreleased]
+## [0.17.0] - 2026-12-20
+
+**A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; a plain write is refused rather than lost while another session's compare-and-swap commit of the file is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads, writes or names a file in the coordinator's state directory; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
+
+**Upgrade note:** back up `.coherence/` before the first start: the registry schema moves from 10 to 11 (one new table, `effect_records`), a writer of this release migrates `state.db` and `workspace.db` on its first read-write open with no step back, and 0.16.0 and 0.16.1 then refuse the store with `SchemaVersionError`, `reason` `schema_newer`; read-only tools of this release, such as `agent-coherence-replay resolve`, refuse a version-10 store with `schema_older` until a writer of this release has opened it. The guide's [Upgrading from 0.16.1](docs/guide.md#upgrading-from-0161) section gives the steps and lists every change. Upgrade the coordinator and its clients (`CoherentVolume`, `CoherentRow`, `CoherentObject`, the MCP server, the hook client and the console scripts) together. A `CoherentVolume.write()` made while another session's compare-and-swap commit of the file is still reaching disk now raises `CommitLanding`, a `StaleView`, in both `on_error` modes, and `swg_write` answers `commit_landing` with `recover: read_then_merge`. Every `CoherentVolume` method that takes a path raises `WorkspacePathRefused`, a `CoherenceError`, for a path into `.coherence`, and the MCP path tools answer it `invalid_path`; a write stages its bytes in `<name>.<16 hex digits>.tmp`, and a directory the volume may search but not list now answers `EACCES`. In remote mode, which stays experimental and off by default, `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` must name regular files, not a pipe (process substitution, `<(...)`, included), a socket, a device or a directory; the secret must be one line of printable ASCII, or the client sends no bearer, and the CA bundle must hold a certificate, or `TlsConfigError` is raised. A bearer that is not one line of printable ASCII, passed to `resolve_remote_endpoint` or read from `.coherence/hook.secret` in local mode too, now raises `CoordinatorUnavailable` before any request. A `**/` that starts a path segment now matches whole directories only, so `**/plan.md` no longer tracks `myplan.md` in policy files or `managed` globs, and a policy file nested deeper than 64 levels, or with an alias to a list or mapping, loads as not valid YAML. The Python hook client's `pre-edit` prints the could-not-verify advisory where it printed `{}` for a `5xx`, a transport failure or a failure envelope; the held-file deny, the split-pair read refusal and the effect gate's split-pair hold have new wording, so a script that matches those texts byte for byte must accept it. `CasConflict` compares its new `current_token`, so match a refusal with `isinstance`; `CoherentRow.read()` raises `CoherenceError` for a value column that does not hold bytes; `agent-coherence-replay` now checks compare-and-swap commits, so a trace that replayed clean can now fail; and `agent-coherence-coordinator --prepare-for-migration` now stops the coordinator's process and exits `2` when the workspace lock stays held after the port closed. A registry you write for an in-process `CoordinatorService` must add `basis_rows` and `commit_cas_if_basis`, and fill `BasisRow.content_hash`, before the basis calls work on it. Every `/status` view adds `pre_edit_commit_landing`, `pre_edit_commit_landing_refusals_total`, `commit_landing_expired_admits_total` and `effect_reconciler_named`, and the MCP server has thirteen tools. Keeping coordinator state in Postgres is experimental and off by default: one coordinator per workspace and per Postgres tenant, and the one primary is a single point of failure. Building from source needs setuptools 77 or newer. Plugin 0.7.1 works with this release, whose schema change does not touch the Node coordinator's own store; pair it with plugin 0.8.0 or later, whose Node coordinator and Node hook client match `**/` the same way and whose Node hook client follows `.coherence/hook_on_held`. With an older plugin they can disagree with this release on names such as `myplan.md`.
 
 ### Added
 
@@ -108,8 +112,8 @@ Alpha — APIs may change before `v1.0`.
   compare and the commit send one `BEGIN IMMEDIATE` and one `COMMIT`.
 - **The Claude Code plugin's Node hook client follows the same refusal of
   edits of held strict files, and the shared fixtures carry the two stderr
-  lines and are checked against the plugin's copy.** In plugin releases after
-  0.7.1, the Node hook client reads `.coherence/hook_on_held` with the same
+  lines and are checked against the plugin's copy.** In plugin 0.8.0 and
+  later, the Node hook client reads `.coherence/hook_on_held` with the same
   values as this package's hook client and gives the same decisions and deny
   texts, so the setting also reaches sessions that run it, as most plugin
   installs do. It bounds the whole decision by one 5-second deadline, where
@@ -138,8 +142,7 @@ Alpha — APIs may change before `v1.0`.
   `isinstance`. The native-CAS conformance run now checks that a refused bare
   `cas_write` reports either no token or the token read after the refusal,
   never the comparand; a binding that returns `CasConflict()` passes
-  unchanged. A binding that sets the field needs a library release newer than
-  0.16.1.
+  unchanged. A binding that sets the field needs 0.17.0 or later.
 - **CI runs the Postgres binding against a real Postgres server.** A new
   **Real Postgres** job, not a required check, starts a Postgres 17 server
   pinned by image digest and runs the `real_substrate` tests in
@@ -186,7 +189,8 @@ Alpha — APIs may change before `v1.0`.
   and who may call the functions, and the guide's "Keeping coordinator state
   in Postgres" section shows how to render and apply it; the Real Postgres
   job runs its tests.
-- **A Postgres registry binding the coordinator can keep its state in.**
+- **A Postgres registry binding the coordinator can keep its state in
+  (experimental).**
   `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` hosts every
   member of the coordinator registry on a store that script provisioned,
   and declares itself complete: the compare-and-set commit and its batch
@@ -204,8 +208,8 @@ Alpha — APIs may change before `v1.0`.
   waits out every writer already holding the artifact, the first principal
   claimed for an identity is honoured, and a notice is delivered at most
   once. The module docstring
-  names the one Postgres primary every coordinator then depends on, the clock
-  each stored time comes from, and what remains across coordinators. The
+  names the one Postgres primary the coordinator then depends on and the clock
+  each stored time comes from. The
   store keeps content hashes, not bodies, so the binding refuses
   `retain_versions=True` and its two version reads. A parity suite runs the
   shipped registry tests for these members, and its own tests where none
@@ -218,11 +222,10 @@ Alpha — APIs may change before `v1.0`.
   the outcome is unknown and the caller re-reads first, and
   `RetentionNotDeclared`, a `CoherenceError` raised by a registry that keeps
   no bodies when it is asked to keep or read a version's body. One service
-  change comes with it: on a registry that declares that other coordinators
-  bind caller principals in its store (`is_principal_store_shared`),
-  `CoordinatorService` caches only bound principal answers and reads the
-  store again for an identity it last found unbound, so a principal bound
-  through another coordinator is honoured at once. The SQLite registry
+  change comes with it: on a registry that declares a shared principal store
+  (`is_principal_store_shared`), `CoordinatorService` caches only bound
+  principal answers and reads the store again for an identity it last found
+  unbound. The SQLite registry
   declares no shared store and the in-memory registry declares nothing, so
   their caching is unchanged. The Real Postgres job runs the binding's tests.
 - **An effect-outcome record: a caller that drives a side effect outside the
@@ -301,6 +304,9 @@ Alpha — APIs may change before `v1.0`.
   read names it, and one the coordinator does not track is refused. Begin
   and settle are refused during a migration drain, and the record is still
   read. The Claude Code plugin's Node coordinator answers `404` on all three.
+  The record lives in the store of the one coordinator that took it; a
+  `remote_endpoint` volume reaches it through remote mode, which stays
+  experimental and adds no guarantee across machines.
   `CoherentVolume.effect_begin`, `effect_settle` and `get_effect_record` call
   the routes as the volume's session, retry nothing, and raise
   `CommitUnconfirmed`, `EffectInputInvalid` or `EffectRecordUnsupported`;
@@ -326,17 +332,24 @@ Alpha — APIs may change before `v1.0`.
   session and prints the identity and the line to write, and
   `agent-coherence-effect-settle` and `agent-coherence-effect-record` settle
   and read a key as the session their required `--session` names, presenting
-  its stored principal. On one host under one OS user the reconciler rule
+  its stored principal. Both exit `0` when the key was settled or its record
+  read, `1` for a usage error (nothing is sent), `2` for a refusal, an
+  unreachable coordinator, a TLS or HTTP failure, an answer the coordinator
+  could not confirm, or an `ok` answer that is not the key's record, and `4`
+  when the coordinator does not serve the verb. The wire form of a record and
+  of each answer is public as `ccs.core.effect_wire`. On one host under one OS user the reconciler rule
   separates writers that follow the protocol, not processes: the guide's
   "Naming a reconciler" section states what any process of that user can do.
   A new protocol corpus pins every route's answers on both coordinators.
 - **The backend conformance kit ships in the package, as
-  `ccs.testing.backend_conformance.kit`.** A registry backend written outside
-  this repository can run the same MUST-MATCH and declared-behaviour
-  scenarios against an installed wheel, without this repository's test tree
-  and without pytest; `pip install 'agent-coherence[conformance]'` adds pytest
-  for your own runner. Each scenario takes a factory you write for your
-  backend. The kit's `SqliteFactory` now opens its handles on one store
+  `ccs.testing.backend_conformance.kit`.** It runs the MUST-MATCH and
+  declared-behaviour scenarios of the registry contract against a registry
+  from an installed wheel, without this repository's test tree and without
+  pytest; `pip install 'agent-coherence[conformance]'` adds pytest for your
+  own runner. Each scenario takes a factory that builds the registry under
+  test. The kit checks a registry against the contract; it does not make one
+  usable by the coordinator, which builds only the stores this package ships:
+  SQLite, and Postgres when its environment selects it. The kit's `SqliteFactory` now opens its handles on one store
   without the store's single-writer lock itself, so the shipped SQLite arm
   runs from an installed wheel as it does in this repository. See the guide's
   "Backend conformance kit" section.
@@ -362,9 +375,10 @@ Alpha — APIs may change before `v1.0`.
   basis names, then checks again that the key is unrecorded and those rows
   are as decided. A settle writes only while the record is still `unknown`.
   Both commit with `synchronous_commit` on, and `durable` reports the server's
-  `fsync` at the admitting commit; a bind logs a warning when `fsync` is off.
+  `fsync` at the admitting commit, which covers a crash and restart of that
+  one server and nothing beyond it; a bind logs a warning when `fsync` is off.
   An answer lost after the call was sent raises `CasIndeterminate`. The store
-  keeps no reconciler: each coordinator passes its own on every settle. The
+  keeps no reconciler: the coordinator passes its own on every settle. The
   binding's schema moves to version 2, and
   `ccs.coordinator.postgres.provisioning.render_upgrade_sql` renders the
   script that moves a version-1 store to it in one transaction, keeping every
@@ -373,7 +387,8 @@ Alpha — APIs may change before `v1.0`.
   routes from its tenant through the same service calls. The Real Postgres
   job runs the shared effect-record contract against the binding, but not
   yet the routes of a Postgres-backed coordinator.
-- **A coordinator can keep its state in a Postgres store you provision.** A
+- **A coordinator can keep its state in a Postgres store you provision
+  (experimental, off by default).** A
   coordinator reads three environment variables when it starts. With
   `CCS_REGISTRY_URL` set and not empty, it keeps its state in
   `PostgresArtifactRegistry` under the schema `CCS_REGISTRY_SCHEMA` names,
@@ -424,11 +439,15 @@ Alpha — APIs may change before `v1.0`.
   coordinator, which serves SQLite only, is refused. `/status` on a
   Postgres-backed coordinator adds `"registry_backend": "postgres"` and
   reports the Postgres store's schema version in `registry_schema_version`;
-  a SQLite coordinator's body is unchanged. A store fault on a commit route
-  answers the coordinator's failure envelope, which a library client raises
-  as `CommitUnconfirmed`. A coordinator
-  that keeps its state in Postgres still serves one workspace on one machine,
-  and the one Postgres primary is a single point of failure. `CCSStore`, the
+  a SQLite coordinator's body carries no `registry_backend` key. A store fault
+  on a commit route answers the coordinator's failure envelope, which a
+  library client raises as `CommitUnconfirmed`. This store is experimental. A
+  coordinator that keeps its state in Postgres still serves one workspace on
+  one machine: one coordinator per workspace and per Postgres tenant, and
+  several coordinators on one tenant, on one machine or several, are not
+  supported in this release. The one Postgres primary is a single point of
+  failure, with no replication or failover, and a Postgres start on a disk
+  that folds file names is refused. `CCSStore`, the
   framework adapters, `agent-coherence-replay resolve`, `--check-store` and the offline diagnose
   readers keep reading SQLite or memory as before. The guide's "Keeping
   coordinator state in Postgres" section covers selecting, provisioning,
@@ -471,6 +490,8 @@ Alpha — APIs may change before `v1.0`.
 
 - **The remote secret and CA files must be regular files
   ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
+  This is remote mode (`CCS_REMOTE_COORDINATOR=1`), which stays experimental
+  and off by default.
   `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` are refused at once when they
   name a symlink, FIFO or pipe, socket, device or directory. On macOS this now
   includes process substitution (`<(...)`), which yields a pipe; write the content
@@ -670,7 +691,6 @@ Alpha — APIs may change before `v1.0`.
   added SQLite columns and a table, 0.9.3 also moved the store from version
   1 to 2, and 0.14.1 added a table, so each would now ship as a minor
   release.
-
 - **The bring-your-own-substrate examples call methods their classes have
   ([#649](https://github.com/Cohexa-ai/agent-coherence/issues/649)).**
   The examples in the README, the guide and `docs/usage/byo-substrate.md`
@@ -800,8 +820,8 @@ Alpha — APIs may change before `v1.0`.
 - **A bearer that is not printable ASCII text on one line is refused before any
   request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
   secret with a line break, tab, other control character or non-ASCII character,
-  as it already did for an empty one. A `.coherence/hook.secret` like that, or one
-  that is not UTF-8, makes `resolve_endpoint` raise `CoordinatorUnavailable`
+  as it already did for an empty one. In local mode too, a `.coherence/hook.secret`
+  like that, or one that is not UTF-8, makes `resolve_endpoint` raise `CoordinatorUnavailable`
   naming the file. An endpoint built any other way with such a bearer is refused
   when a request is made: `CoordinatorUnavailable` with `never_sent` set, and
   nothing is sent.
@@ -832,8 +852,8 @@ Alpha — APIs may change before `v1.0`.
   `docs/**/plan.md` no longer matches `docs/myplan.md`, and a volume with
   `managed=("**/plan.md",)` no longer treats `myplan.md` as managed. A `**/`
   that ends a pattern (`docs/**/`) and a `**` inside a segment (`a**/b`) match
-  as before. The plugin's Node coordinator matches the same way from its next
-  release. Until then, an older plugin's Node coordinator or Node hook client
+  as before. The plugin's Node coordinator and Node hook client match the same
+  way from plugin 0.8.0. An older plugin's Node coordinator or Node hook client
   can disagree with this release on such names, including a `CoherentVolume`
   from this release attached to that coordinator.
 - **`StaleReadGeneration` carries its `reason` token
@@ -867,7 +887,8 @@ Alpha — APIs may change before `v1.0`.
   show that read as an AMBIGUOUS stale-read entry. Such entries are counted in
   the summary and leave the exit code unchanged.
 - **A policy file nested more than 64 levels deep is refused before the parser
-  reaches Python's recursion limit (#696).** A policy file is a flat list of
+  reaches Python's recursion limit
+  ([#696](https://github.com/Cohexa-ai/agent-coherence/issues/696)).** A policy file is a flat list of
   patterns. The Python coordinator now counts how deep a file's lists and
   mappings nest, using PyYAML's event parser, which does not recurse. It
   refuses a file nested deeper than 64 levels as not valid YAML, before
@@ -882,7 +903,8 @@ Alpha — APIs may change before `v1.0`.
   holds itself. An alias of a string still loads. The plugin's Node coordinator
   does not cap nesting yet.
 - **The held-file deny no longer says the file comes free after 10 to 30
-  minutes (#628).** The opt-in deny the hook client gives for an edit of a
+  minutes ([#628](https://github.com/Cohexa-ai/agent-coherence/issues/628)).**
+  The opt-in deny the hook client gives for an edit of a
   strict-mode file another agent holds (`.coherence/hook_on_held`) said the
   file comes free when that agent lets go of it "or after 10 to 30 minutes".
   The Node coordinator runs no timer: it gives the file to an opted-in edit
@@ -892,7 +914,8 @@ Alpha — APIs may change before `v1.0`.
   coordinators. A script or prompt that matches this deny byte for byte must
   accept the new wording.
 - **`agent-coherence-coordinator --prepare-for-migration` stops the
-  coordinator's process, not only its port (#510).** It printed
+  coordinator's process, not only its port
+  ([#510](https://github.com/Cohexa-ai/agent-coherence/issues/510)).** It printed
   `coordinator shutdown clean` and exited 0 while the detached worker lived on,
   holding the workspace lock and its port line in `server.pid`, so no session
   start, CLI start or `CoherentVolume` could bring a coordinator up until
@@ -932,6 +955,28 @@ Alpha — APIs may change before `v1.0`.
   a multi-file one `PublishMaterializationError`; and code that catches
   `CoherenceError` from a volume method now also catches this refusal. See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+- **An empty `CCS_REMOTE_CA_FILE` no longer makes the remote-mode client
+  trust the system's certificate authorities
+  ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).** The
+  client passed the file's content to `ssl.create_default_context` as its only
+  CA data. An empty file passed none, so Python loaded the system's default
+  trust store, and the client accepted a coordinator certificate signed by
+  any authority that store trusts, not only by the private CA the file was
+  meant to hold. An empty or whitespace-only bundle now raises
+  `TlsConfigError` naming the path, and nothing is sent. Remote mode
+  (`CCS_REMOTE_COORDINATOR=1`) stays experimental and off by default.
+- **A malformed coordinator bearer no longer reaches exception text
+  ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536),
+  [#870](https://github.com/Cohexa-ai/agent-coherence/pull/870)).** A bearer
+  holding a line break or another control character, read from
+  `CCS_REMOTE_SECRET_FILE` or `.coherence/hook.secret` or passed in code, went
+  into the request's `Authorization` header. The `ValueError` Python's HTTP
+  client raises for an invalid header value quotes the whole header, bearer
+  included, and the client let it propagate, so a caller that logged or
+  printed the error exposed the secret. Such a bearer is now refused before
+  any request with `CoordinatorUnavailable`, which carries no part of it and
+  no exception chain. A secret file whose content breaks the rule leaves the
+  client with no bearer and logs the reason, never the content.
 
 ### Known limitations
 
@@ -967,6 +1012,70 @@ Alpha — APIs may change before `v1.0`.
   never writes its bytes, and other sessions' plain writes of the file are
   refused for up to 60 seconds, where before they healed it at once. The
   committer's own plain write still heals it at once (#670).
+- The SQLite store runs in WAL mode at `synchronous=NORMAL`, so a commit the
+  coordinator has acknowledged survives a crash of its process but not a
+  power loss or an operating-system crash: the store can come back without it
+  while the file already holds its bytes. Only effect-outcome begins and
+  settles are synced at `synchronous=FULL` (#666).
+- `CoordinatorService.effect_gate` with `effect=` fires the effect when its
+  session ended after `decide`'s last read and no member moved, since the
+  re-validate step compares versions only; its docstring says a dead session
+  never fires. A read through the ended session raises `SessionInvalidated`,
+  and the commit form refuses at its commit (#463).
+- With the coordinator's state in Postgres, a store answer lost on a
+  `pre-edit`, a post-edit failure release or a session-stop release is
+  answered as a refusal or a grant still held, not as an unknown outcome, so
+  a grant that did land stays until the heartbeat sweep reclaims it, about 10
+  minutes later (#778).
+- The verification read behind `gate()` and `swg_gate` registers a tracked
+  path the coordinator holds no record of, at version 1 with a `SHARED` grant
+  for the caller. The fence then proceeds for an input captured at version 1,
+  even when the file changed after the capture, where
+  `POST /hooks/effect-fence` holds `input_vanished`, and holds
+  `version_moved` for a later capture (#792).
+- A basis check compares only the members it is given: a retry that leaves
+  out an input the decision read, or passes a freshly read member with work
+  built from the old bytes, proceeds.
+- When all eight of the Python coordinator's handler slots are busy it
+  answers `503`. This package's hook client now tells the model when a
+  `pre-edit` was not checked, but the edit still goes ahead; its other hook
+  events, and every hook of the Claude Code plugin's Node hook client, still
+  turn that answer, a client timeout or a dropped connection into `{}`, so a
+  stale warning is lost and, in strict mode, a deny becomes an allow (#223,
+  #414).
+- A peer that sends a byte before each timeout (#393), or reconnects as each
+  connection is dropped (#394), still holds the Python coordinator's handler
+  slots, and a `POST /handoff/transfer` of 64 paths holds one for about 0.1 s
+  (#280).
+- When a Claude Code session's caller principal is refused and claiming again
+  cannot fix it, both hook clients answer `{}` and write one line to stderr,
+  so the session's later edits run uncoordinated and the model is not told
+  (#258).
+- In strict mode a Bash or Grep deny says that retrying the same command will
+  be denied again, but the identical retry is allowed (#242), and a Read and a
+  Write sent in one message, or a Read of part of a file, can let a whole-file
+  write built from an old copy through (#624).
+- The hook client's refusal of edits of held strict files stays off by default
+  (#519), and with it on a shell command can still write a strict file another
+  session holds (#516).
+- Foreign-write detection misses writes when the coordinator root is not the
+  top of the git work tree that holds the file (#241).
+- A `stale-write-guard-fs` server that exits without closing its volume leaves
+  its write grants standing until the coordinator takes them back (#591); a
+  model that runs both the plugin's hooks and a refuse-mode MCP server is two
+  sessions to the coordinator (#592); a grant held by an attempt the volume no
+  longer records cannot be given back from the MCP server (#596); and a
+  `swg_write` refused for its caller principal after its grant was taken says
+  nothing about that grant (#599).
+- In displace mode a strict `CoherentVolume` reads a pre-edit answer that is
+  neither `ok: false` nor degraded as an admit (#590).
+- A `CoherentVolume` from 0.16.0 or earlier that reads through a coordinator
+  from 0.16.1 or later can have a stale view healed by its second plain read
+  (#629).
+- Repeated `write_cas` conflicts add a `conflict_counters` row per refused
+  attempt, so the table grows without bound (#539), and a warn-mode re-read
+  of a file a formatter rewrote after its commit is still warned stale a
+  minute later (#527).
 
 ## [0.16.1] - 2026-11-15
 

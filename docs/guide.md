@@ -108,8 +108,12 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 This release moves the workspace store to registry schema 11, which adds the
 table that holds [effect-outcome records](#effect-outcome-record). That step
-cannot be undone, so take a copy of the store first. Every other change is in
-the [CHANGELOG](../CHANGELOG.md).
+cannot be undone, so take a copy of the store first. Upgrade the coordinator
+and every client that talks to it together: the Claude Code hook client, the
+console scripts, `CoherentVolume` with the MCP server built on it,
+`CoherentRow` and `CoherentObject`. The changes a 0.16.1 user can notice are
+under [What changes for a 0.16.1 user](#what-changes-for-a-0161-user); the
+[CHANGELOG](../CHANGELOG.md) has every change.
 
 ### Back up `.coherence/` before the first start
 
@@ -150,6 +154,151 @@ before.
 Putting the copy back forgets every effect-outcome record begun after it was
 taken, so a begin on one of those keys is admitted again. Reconcile those
 effects with their providers before any caller begins one of them again.
+
+### The Claude Code plugin
+
+Plugin 0.7.1 works with this release: the Node coordinator keeps its own
+store, which the schema change does not touch. Pair this release with plugin
+0.8.0 or later to get the same `**/` matching in the Node coordinator and the
+Node hook client, and the Node hook client's refusal of held strict files.
+With an older plugin, the Node coordinator and the Node hook client still
+match `**/plan.md` against names such as `myplan.md`, so they can disagree
+with this release on those names, including a `CoherentVolume` from this
+release attached to that Node coordinator.
+
+### What changes for a 0.16.1 user
+
+**Writes and paths**
+
+- **A plain write while a commit lands.** On this package's coordinator, a
+  `CoherentVolume.write()` made while another session's compare-and-swap
+  commit of the file is still reaching disk raises `CommitLanding`, a
+  `StaleView` carrying `path`, `committed_version` and `expires_in_sec`, in
+  both `on_error` modes, where it used to succeed, and writes nothing.
+  `swg_write` answers it as `reason: commit_landing`,
+  `recover: read_then_merge`. Wait about a second, then `read_with_version()`
+  and `write_cas_at()` at the version that read returns (see
+  [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
+- **The coordinator's state directory.** Every `CoherentVolume` method that
+  takes a path raises `WorkspacePathRefused`, a `CoherenceError` with `reason`
+  `workspace_path_refused`, for a path that resolves into `.coherence` in any
+  letter case (`kind` `coordinator_state`) or has a link on it that the
+  resolve did not follow (`kind` `link_on_path`), before it sends anything.
+  The MCP path tools answer it as `invalid_path`, `recover: fix_path`. A write
+  now stages its bytes in `<name>.<16 hex digits>.tmp`, and the volume needs
+  read permission on every directory on a file's path: a directory that may
+  be searched but not listed answers `EACCES`. A single-file `atomic_publish`
+  refused at the file raises the refusal itself, a multi-file one
+  `PublishMaterializationError`.
+- **`**/` matches whole directories.** In a policy pattern or a `managed`
+  glob, a `**/` that starts a path segment and has more pattern after it
+  matches zero or more whole directories: `**/plan.md` no longer matches
+  `myplan.md`, and `docs/**/plan.md` no longer matches `docs/myplan.md`. A
+  file that matched only the old way is no longer tracked, strict or managed;
+  name it in the pattern if you want it coordinated.
+- **Deeply nested policy files.** A `tracked.yaml`, `ignored.yaml` or
+  `strict_mode.yaml` nested deeper than 64 levels, or one with an alias to a
+  list or mapping, loads as not valid YAML.
+
+**Remote mode**
+
+Remote mode (`CCS_REMOTE_COORDINATOR=1`) stays experimental and off by
+default.
+
+- `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` must name regular files.
+  A symlink, FIFO or pipe, socket, device or directory is refused at once, and
+  on macOS that includes process substitution (`<(...)`): write the content to
+  a file. A CA bundle with no certificate text, or one that is not ASCII
+  text, raises `TlsConfigError`. A secret that is not one line of printable
+  ASCII text, or not UTF-8, leaves the client with no bearer and logs a
+  warning.
+- `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a secret with
+  a line break, a tab, another control character or a non-ASCII character, as
+  it did for an empty one. In local mode too, a `.coherence/hook.secret` like
+  that, or one that is not UTF-8, makes `resolve_endpoint` raise
+  `CoordinatorUnavailable` naming the file, and an endpoint built any other
+  way with such a bearer is refused at its first request with
+  `CoordinatorUnavailable`, `never_sent` set.
+
+**Claude Code hooks**
+
+- **A `pre-edit` the coordinator did not decide.** For a `5xx`, a transport
+  failure other than a refused connection, or the coordinator's failure
+  envelope, this package's hook client now prints the could-not-verify
+  advisory as added context, where it printed `{}`. The edit still goes
+  ahead. The plugin's Node hook client is unchanged.
+- **New wording.** The held-file deny (`.coherence/hook_on_held`) now says the
+  file comes free when the holder lets go of it, or at the latest once it has
+  held it for 30 minutes. The split-pair read refusal and the effect gate's
+  split-pair hold now say to retry for up to about a minute. A script or
+  prompt that matches these texts byte for byte must accept the new wording.
+
+**Python API**
+
+- `CasConflict` gains `current_token` and compares it, so an exact `==`
+  against `CasConflict()` no longer matches a refusal from `CoherentRow`,
+  which reports the row version it found. Use `isinstance`, and never pass
+  `current_token` back as `expected_token`.
+- `CoherentRow.read()` raises `CoherenceError` for a value column that does
+  not hold bytes. The value column must be `bytea` and the version column an
+  integer.
+- An in-process `commit()` that passes no content hash records the hash of
+  the body it commits, where it kept the previous commit's hash. The
+  `Artifact` the framework adapters return carries that hash.
+- `StaleReadGeneration` has a class-level `reason`, `"stale_read_generation"`.
+- A compare-and-swap's `CommitUnconfirmed` message now gives the committer's
+  own recovery.
+
+**Registries you write**
+
+- The registry protocol gains `basis_rows` and `commit_cas_if_basis`. A
+  registry you write for an in-process `CoordinatorService` against 0.16.1
+  must add both before the basis calls work on it, and fill
+  `BasisRow.content_hash`: a backend that leaves it unset holds every member
+  that names a hash with `content_claim_absent`.
+- Effect-outcome records are a separate, optional capability,
+  `EffectRecordStore`, and `RegistryBase` is unchanged. On a registry without
+  it, the effect calls raise `EffectRecordUnsupported`.
+
+**Coordinator answers and starts**
+
+- Every `/status` view adds `pre_edit_commit_landing`,
+  `pre_edit_commit_landing_refusals_total`,
+  `commit_landing_expired_admits_total` and `effect_reconciler_named`.
+- A coordinator start reads `.coherence/effect-reconciler.json`. A file there
+  that does not name one reconciler refuses the start with
+  `CoherenceDirRefused`, `kind` `effect_reconciler_invalid`, and
+  `--check-store` answers `coherence_dir_refused`. With no such file nothing
+  changes.
+- Keeping coordinator state in Postgres is new, experimental and off by
+  default; with nothing selected, a coordinator keeps its SQLite store as
+  before (see
+  [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)).
+
+**Console scripts**
+
+- `agent-coherence-coordinator --prepare-for-migration` now stops the
+  coordinator's process, not only its port, and exits `2` when the workspace
+  lock is still held, or cannot be checked, 15 seconds after the port closed.
+- `agent-coherence-replay` now checks versions won by compare-and-swap
+  commits, so a trace that replayed clean can now report a version regression
+  or a stale read among them. A compare-and-swap that reads its comparand in
+  the tick it commits can show as an AMBIGUOUS stale-read entry, which leaves
+  the exit code unchanged.
+
+**MCP server**
+
+- Two new tools, `swg_effect_begin` and `swg_effect_settle`, make thirteen. A
+  host that lists tools by name must add them.
+- A host that matches `reason` or `recover` must accept `commit_landing` and
+  `read_then_merge` from `swg_write`. `swg_status` adds
+  `guards_commit_landing`, and `swg_read` reports `registration` when the
+  coordinator reports one.
+
+**Building from source**
+
+- Building from source needs setuptools 77 or newer, which build isolation
+  fetches by default.
 
 ---
 
@@ -745,7 +894,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
-| One agent commits a file with compare-and-swap, and another agent writes the same file with a plain write in the moment before the first agent's bytes reach disk. | On this package's coordinator, `CoherentVolume.write()` raises `CommitLanding` and `swg_write` answers `commit_landing`. Nothing is written. The agent waits about a second, re-reads, and commits with compare-and-swap at the version that read returns. The Claude Code hooks admit the edit, and the commit's bytes then overwrite it. | The file is a managed path that this package's coordinator holds in strict mode, and the plain writer is a `CoherentVolume` or MCP server from a release newer than 0.16.1 that has attached locally, not through `remote_endpoint`. The commit's bytes land within 60 seconds, no second compare-and-swap of the file wins before they do, the commit does not go through the HTTP `/session/commit` route, the coordinator does not restart in between, and no write that skips the check (a hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) lands first. The committing agent's own plain write is never refused ([details](#mixing-plain-and-compare-and-swap-writers)). |
+| One agent commits a file with compare-and-swap, and another agent writes the same file with a plain write in the moment before the first agent's bytes reach disk. | On this package's coordinator, `CoherentVolume.write()` raises `CommitLanding` and `swg_write` answers `commit_landing`. Nothing is written. The agent waits about a second, re-reads, and commits with compare-and-swap at the version that read returns. The Claude Code hooks admit the edit, and the commit's bytes then overwrite it. | The file is a managed path that this package's coordinator holds in strict mode, and the plain writer is a `CoherentVolume` or MCP server from 0.17.0 or later that has attached locally, not through `remote_endpoint`. The commit's bytes land within 60 seconds, no second compare-and-swap of the file wins before they do, the commit does not go through the HTTP `/session/commit` route, the coordinator does not restart in between, and no write that skips the check (a hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) lands first. The committing agent's own plain write is never refused ([details](#mixing-plain-and-compare-and-swap-writers)). |
 | A review or an approval reads several files, records what it read, and is acted on later, perhaps from another process, after a peer edited some of them. | `check_basis` and `POST /basis/check` hold and name every input that moved, with the version it was read at, its version now and why. `commit_if_basis` and `POST /basis/commit` hold and write nothing. With nothing moved, the commit writes only its target, so other readers' recorded versions stay current. | The inputs were read through the coordinator and recorded with their versions and registrations (`read_for_basis`, or a pre-read with `want_registration`), the writers commit through the coordinator, and the Python coordinator serves the check. A `proceed` is true at its instant only, so when the act is a file write, use the commit form. Versions only: a byte-identical re-save holds, and a sweep's reclaim of a grant does not ([details](#basis-check)). |
 
 ### When you do not need this
@@ -2169,7 +2318,7 @@ here:
 **Upgrading.** A plain write that the coordinator used to admit inside another
 session's window is refused now:
 
-| What happened (this package's coordinator) | 0.16.1 | Releases newer than 0.16.1 |
+| What happened (this package's coordinator) | 0.16.1 | 0.17.0 and later |
 |---|---|---|
 | a `write()` of a strict file while another session's compare-and-swap commit of it is recorded but not yet on disk, from a volume the coordinator would otherwise admit | succeeded, and the commit's bytes then overwrote it | raises `CommitLanding`, a `StaleView` subclass, in both `on_error` modes; nothing is written |
 | a `swg_write` of such a file | succeeded, and was overwritten the same way | answers `commit_landing`, `recover: read_then_merge`, `retryable: false` |
@@ -2585,7 +2734,7 @@ coordinator on its store, which refuses it.
   which is off by default, and then only on edits of strict-mode paths, so by
   default a Claude Code session's edit takes a file a refuse-mode volume
   holds, as on this package's coordinator. This package's hook client and the
-  plugin's Node hook client in plugin releases after 0.7.1 both follow the
+  plugin's Node hook client in plugin 0.8.0 and later both follow the
   setting; the Node hook client of plugin 0.7.1 and earlier never opts in, and
   displaces whatever the setting says. Those sessions are usually the other
   writers, so unless the setting is on and the volume's files are strict-mode
@@ -4073,7 +4222,7 @@ Offline, deterministic, no API keys. `--baseline` first demonstrates the loss (n
 
 The workspace family ships in the packaged conformance corpus (`ccs.testing.substrate_conformance`), so a foreign implementation of workspace checkpoint/restore can be tested against the same scenarios ours is. Implement the `WorkspaceConformanceBinding` protocol and **declare your capabilities honestly** (`declares_versioned` / `declares_pinnable` / `declares_restart_survival`); the suite splits into **MUST-MATCH** scenarios every implementation must reproduce (one-winner restore arbitration, torn-cut detection, bounded termination under contention, restore-as-forward-commit, ABSENT-is-a-fact) and **DECLARED** scenarios pinned to your own declarations (versioned vs unversioned history, pinnable vs `restorable-unpinned`, restart survival) — a binding passes by satisfying observable outcomes, never by mimicking our internals. The corpus imports and runs without pytest; `pip install 'agent-coherence[conformance]'` adds it so skipped scenarios report as skips under your test runner. The restore-registration design is model-checked (`formal/tla/WorkspaceVersion.tla`, run in CI).
 
-The native-CAS arm (`run_native_cas_conformance`) also checks what a refused bare `cas_write` reports: either no token or the token a read returns after the refusal, never the comparand it lost with. A binding that returns `CasConflict()` passes unchanged. A binding that sets `current_token` must report `None` when its read after the refusal returns the expected token (a re-inserted row, a content-hash token restored), since reporting it would invite re-driving the stale comparand; the corpus cannot provoke that case, so the rule is the implementer's to keep. Setting the field needs a library release newer than 0.16.1.
+The native-CAS arm (`run_native_cas_conformance`) also checks what a refused bare `cas_write` reports: either no token or the token a read returns after the refusal, never the comparand it lost with. A binding that returns `CasConflict()` passes unchanged. A binding that sets `current_token` must report `None` when its read after the refusal returns the expected token (a re-inserted row, a content-hash token restored), since reporting it would invite re-driving the stale comparand; the corpus cannot provoke that case, so the rule is the implementer's to keep. Setting the field needs 0.17.0 or later.
 
 The corpus's race scenarios run across real OS **process** boundaries: contenders are spawned processes rendezvoused at a barrier before their racing section, so a binding whose "compare-and-swap" is a read-then-write under an in-process lock is caught rather than false-greened — in-process serialization satisfies no clause of the contract. A binding that genuinely cannot be raced across processes (an in-memory fake) is not silently skipped; it declares the reason and the run report prints the exemption. Two further axes ship with the corpus. **Durability**: a binding's `CapabilityDescriptor` can declare the regime an acknowledged write survives (`in-process`, `process-crash`, or `os-crash`) together with the configuration facts the claim rides on; the corpus verifies the process-crash grade locally by SIGKILLing a writer after its acknowledged commit and reading the store back, while fsync-grade discrimination and managed-cluster failover runs are recorded as declared exemptions with their reasons rather than skipped. **The claim ladder** (`ccs.testing.claim_ladder`): every guarantee this project claims is a rung pairing its guarantee text with the exact README claim-phrases it backs and the tests that would fail without it — the repo's own suite resolves every named test at collection time and drift-guards the README in both directions, so a claim cannot outlive its proof, and no cross-host rung exists to claim.
 
@@ -7357,7 +7506,7 @@ keeps none of them. A refuse-mode `CoherentVolume` types each answer for you; se
 | When the request is decided | Answer | `/status` counter | What the client does |
 |---|---|---|---|
 | Python coordinator from 0.16.1, or Node coordinator from plugin 0.7.1: it carries a subagent id that is present but not 1 to 64 characters of `[A-Za-z0-9_-]` | HTTP `400`, `{"error": "agent_id must be 1-64 chars of [A-Za-z0-9_-]"}`, decided ahead of the principal and tracked-path checks | none | send a well-formed subagent id, or none for the parent session: no retry clears it |
-| Node coordinator in plugin releases after 0.7.1: it names a file under the reserved `subject:` prefix, as sent, tidied or folded by the workspace disk, or a key (`"name_kind": "key"`) under that prefix that no tracked pattern covers | HTTP `400`, `"reason": "subject_unsupported"`, decided ahead of the tracked-path check; the route's own request-shape `400`s come first | none | stop: that coordinator supports no subjects, so no retry clears it |
+| Node coordinator in plugin 0.8.0 and later: it names a file under the reserved `subject:` prefix, as sent, tidied or folded by the workspace disk, or a key (`"name_kind": "key"`) under that prefix that no tracked pattern covers | HTTP `400`, `"reason": "subject_unsupported"`, decided ahead of the tracked-path check; the route's own request-shape `400`s come first | none | stop: that coordinator supports no subjects, so no retry clears it |
 | Python coordinator: it presents no principal header, or an empty or whitespace-only one | HTTP `400`, `"reason": "caller_principal_absent"` | `caller_principal_refused_total` | claim a principal, then send again; claiming binds the session (see the client rules below) |
 | Python coordinator: it presents a principal that is not the one bound to the session | HTTP `400`, `"reason": "caller_principal_foreign"` | `caller_principal_refused_total` | claim again with the same nonce, then send again |
 | Python coordinator: the caller-principal check or the pre-edit work runs past the 4-second handler budget | `unavailable` (see **Under load**) | `watchdog_timeouts_total` | back off, then release |
@@ -7370,7 +7519,7 @@ keeps none of them. A refuse-mode `CoherentVolume` types each answer for you; se
 | no other agent holds the path EXCLUSIVE or MODIFIED | the admit an ordinary `pre-edit` gets, but never with a collision warning: the decision displaced nobody, even when a holder let go just before it | as for an ordinary `pre-edit` | proceed |
 | Node coordinator: the grant is made, and only delivering the caller's queued notices finds the store busy | the admit, without the notices, which stay queued for the caller's next answer | none | proceed |
 | anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping or draining for a migration), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
-| a Claude Code hook client sends it, this package's or the plugin's Node hook client in plugin releases after 0.7.1, in a workspace whose `.coherence/hook_on_held` holds `refuse` | any row above | as in that row | lets the edit go ahead on an admit; passes the strict deny and the `handed_off` deny to Claude Code unchanged; turns `other_holder` into a deny naming the holder; denies on every other answer and on no answer, and sends no release (see [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)) |
+| a Claude Code hook client sends it, this package's or the plugin's Node hook client in plugin 0.8.0 and later, in a workspace whose `.coherence/hook_on_held` holds `refuse` | any row above | as in that row | lets the edit go ahead on an admit; passes the strict deny and the `handed_off` deny to Claude Code unchanged; turns `other_holder` into a deny naming the holder; denies on every other answer and on no answer, and sends no release (see [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)) |
 
 **When the path comes free.** The refusal carries no retry hint because none
 exists. Committing does not end a grant: a holder that commits keeps the path
@@ -7547,7 +7696,7 @@ coordinator in these ways:
   SQLite transaction, so a grant another process is writing to the same store
   cannot land between them, and plugin releases after 0.6.0 run one
   coordinator per workspace.
-- **No `subject:` names.** In plugin releases after 0.7.1 it refuses a name
+- **No `subject:` names.** In plugin 0.8.0 and later it refuses a name
   under the reserved `subject:` prefix on `pre-edit`, `post-edit` and
   `post-edit-cas`, opted in or not, with HTTP `400` and
   `"reason": "subject_unsupported"`, and grants and commits nothing: it
@@ -7567,7 +7716,7 @@ coordinator in these ways:
   path, its workspace turned on
   [the hook client's refusal](#refusing-a-held-strict-file-in-claude-code-sessions),
   and the session runs a hook client that reads that setting: this package's,
-  or the plugin's Node hook client in plugin releases after 0.7.1.
+  or the plugin's Node hook client in plugin 0.8.0 and later.
 - **Tracked paths only.** An opted-in request on an untracked path, presenting
   its principal on the Python coordinator, is admitted with `{"ok": true}` and
   no check, and so is one on a held path that was untracked afterwards; the
@@ -7663,7 +7812,7 @@ coordinator in these ways:
   foreign-write detection, so neither applies there.
 - The Claude Code hooks opt in only behind a workspace setting that is off by
   default, read by this package's hook client and by the plugin's Node hook
-  client in plugin releases after 0.7.1 (see
+  client in plugin 0.8.0 and later (see
   [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)).
   A new kind of deny on the edit path is shown to the model and changes how it
   retries. Of the setting's three denies, only the one for a coordinator that
@@ -7720,7 +7869,7 @@ Claude Code does not show the model the stderr of a hook that exits `0`.
 
 **Which sessions it reaches.** Both Claude Code hook clients read the
 setting: this package's, `agent-coherence-hook-client`, and the Claude Code
-plugin's Node hook client in plugin releases after 0.7.1. They read the same
+plugin's Node hook client in plugin 0.8.0 and later. They read the same
 values, and for a file both count as strict and the same coordinator answer
 they give the same decision and the same deny text, byte for byte: the deny
 texts, the setting's values, the two stderr lines and the table from
