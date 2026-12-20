@@ -25,8 +25,7 @@ denied until the writer re-reads. The scope is deliberately narrow and exact:
   `reacquire()` (re-mint identity + a mandatory fresh read) and rewrites.
 - **Out of scope in v1** — concurrent-write serialization (this is
   single-writer-by-invalidation, not a mutex; two writes whose critical sections
-  interleave are not ordered for you) and multi-host coordination. Both are
-  explicitly deferred.
+  interleave are not ordered for you). It is explicitly deferred.
 - **Boundary** — a writer that re-reads the fresh bytes and then writes a buffer
   it computed *before* that read is not caught by any layer (the honest claim is
   "write from the bytes `read()`/`reacquire()` returned").

@@ -4020,7 +4020,8 @@ answers the degraded body without counting a watchdog timeout.
   held until its holder releases it again, or until the sweep reclaims it, by
   default from a holder quiet for 10 minutes or one that has held the path for
   30. A Claude Code session releases it at its next `session-stop`, sent when a
-  turn ends; a `CoherentVolume` when it calls `release()` on the file,
+  turn completes normally (a turn ended by an interrupt or an API error sends
+  none); a `CoherentVolume` when it calls `release()` on the file,
   `reacquire()` or `close()`. Until then, a peer that asks not to take a held
   file (`on_held="refuse"`, `SWG_ON_HELD=refuse`, or `.coherence/hook_on_held`
   holding `refuse`) is refused it

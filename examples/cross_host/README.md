@@ -33,7 +33,7 @@ Two clients coordinate **one** centralized coordinator over the network.
   a lock; across hosts, network latency widens the window between version-check
   and effect.
 
-All cross-host behavior is gated by `CCS_REMOTE_COORDINATOR`; the default
+All remote behavior is gated by `CCS_REMOTE_COORDINATOR`; the default
 loopback path is unchanged.
 
 ## 1. Local smoke (any platform — proves the mechanism, not a host boundary)
@@ -138,7 +138,7 @@ left as a Linux-host exercise.
 
 ## Security boundary
 
-Before recording or sharing a cross-host run, the demo upholds these properties:
+Before recording or sharing a remote run, the demo upholds these properties:
 the relaxed Host-allowlist still rejects (403) any non-bind host; `bind_host` is
 validated to RFC-1918/4193 (wildcard, loopback aliases, link-local, CGNAT, and
 public addresses are all rejected); the bearer secret is provisioned via a
@@ -172,5 +172,5 @@ assertions, not enforcement** — the coordinator cannot verify a proxy is reall
 there or that the link is really encrypted; it records the posture and serves. This
 demo binds beyond loopback, so it sets `CCS_SERVE_INSECURE=1` (already wired into
 the Docker compose service). Set it **narrowly** (per-compose-service), never as a
-persistent global. Production hardening (TLS/mTLS termination) is tracked
-separately; this remote mode is experimental, demo-grade and default-off.
+persistent global. This remote mode is experimental, demo-grade and
+default-off.
