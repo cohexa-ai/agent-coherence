@@ -868,7 +868,7 @@ def _admit_caller(
     admitted under the unverified derivation; a require-presented one is
     refused, from the request alone, whatever identity it names. Every
     admission without a principal — accept-class, or require-class on an
-    unbound identity — is counted (a local diagnostic, KTD4); every refusal is
+    unbound identity — is counted (a local diagnostic); every refusal is
     counted separately and logged, by :func:`_refuse_caller`.
 
     The gate runs BEFORE any handler mutation — the display-name registration,
@@ -4509,12 +4509,12 @@ def _read_effect_basis(
         raise EffectInputInvalid("basis", f"basis must be a list of 1 to {BASIS_MAX_MEMBERS} members")
     read: list[tuple[EffectBasisMember, RequestName]] = []
     for index, item in enumerate(raw):
-        member = _read_effect_member(item, coordinator, index)
-        if any(_names_one_row(member, earlier) for earlier in read):
+        entry = _read_effect_member(item, coordinator, index)
+        if any(_names_one_row(entry, earlier) for earlier in read):
             raise EffectInputInvalid(
                 "basis", f"basis[{index}] names a path, file or registration an earlier member names"
             )
-        read.append(member)
+        read.append(entry)
     return tuple(read)
 
 

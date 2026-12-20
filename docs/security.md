@@ -169,7 +169,7 @@ that keeps its state in Postgres: when the server's environment sets
 `CCS_REGISTRY_URL` and its volume starts the coordinator, the coordinator runs
 in the server's process and connects to that store (above). See the MCP
 sections of the [README](../README.md#mcp-server-stale-write-guard-fs) and the
-[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the eleven `swg_*`
+[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the thirteen `swg_*`
 tools.
 
 ## Who the coordinator can tell apart
