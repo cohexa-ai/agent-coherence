@@ -269,6 +269,80 @@ def test_a_stale_basis_is_refused_with_each_stale_member_as_the_agent_passed_it(
     assert vol.get_effect_record(KEY) is None
 
 
+#: A link inside the workspace to :data:`PLAN`.
+_LINK = "data/link.md"
+
+
+def _read_as_basis(vol: CoherentVolume, root: Path, path: str) -> list[EffectBasisInput]:
+    read = _do_read(vol, _config(root), path).structuredContent
+    return [EffectBasisInput(
+        path, read["version"], owner_generation=read["owner_generation"], registration=read.get("registration")
+    )]
+
+
+def test_a_basis_read_through_a_link_in_the_workspace_is_admitted_and_recorded_under_the_file(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """``swg_read`` of a link reads the file it names, so a begin naming the
+    link must reach that file's row: otherwise it is refused stale on every
+    try, and its next step (read again, begin again) never ends."""
+    (workspace / _LINK).symlink_to("plan.md")
+    vol = _vol(workspace, fast_cfg)
+
+    begun = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", _read_as_basis(vol, workspace, _LINK)))
+
+    assert begun.isError is False, begun.structuredContent
+    assert begun.structuredContent["state"] == "unknown"
+    assert [member.path for member in vol.get_effect_record(KEY).basis] == [PLAN]
+
+
+def test_a_stale_member_named_through_a_link_is_listed_as_the_agent_passed_it(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The agent re-reads what ``stale_members`` lists, so it must list the
+    name the agent used, not the file the link led to."""
+    (workspace / _LINK).symlink_to("plan.md")
+    vol = _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    basis = _read_as_basis(vol, workspace, _LINK)
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+
+    stale = _do_effect_begin(vol, config, EffectBeginCall(KEY, "abc", basis))
+
+    body = stale.structuredContent
+    assert (body["reason"], body["recover"]) == ("effect_basis_stale", _REREAD)
+    assert [member["path"] for member in body["stale_members"]] == [_LINK]
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_a_basis_link_that_loops_is_the_invalid_path_answer_not_an_untyped_error(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    (workspace / "data" / "loop.md").symlink_to("loop.md")
+    vol = _vol(workspace, fast_cfg)
+
+    refused = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", [EffectBasisInput("data/loop.md", 1)]))
+
+    body = refused.structuredContent
+    assert (body["reason"], body["recover"]) == ("invalid_path", "fix_path")
+    assert str(workspace) not in body["detail"]
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_a_basis_link_into_coordinator_state_is_the_invalid_path_answer(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    (workspace / "data" / "state.md").symlink_to("../.coherence/tracked.yaml")
+    vol = _vol(workspace, fast_cfg)
+
+    refused = _do_effect_begin(
+        vol, _config(workspace), EffectBeginCall(KEY, "abc", [EffectBasisInput("data/state.md", 1)])
+    )
+
+    assert (refused.structuredContent["reason"], refused.structuredContent["recover"]) == ("invalid_path", "fix_path")
+    assert vol.get_effect_record(KEY) is None
+
+
 def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_only_deny(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:

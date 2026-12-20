@@ -24,7 +24,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -75,7 +75,7 @@ from ccs.mcp.status import (
     handoff_from_status,
     status_text,
 )
-from ccs.mcp.uri import UriValidationError, validate_uri
+from ccs.mcp.uri import UriValidationError, resolve_link_key, validate_uri
 
 logger = logging.getLogger(__name__)
 
@@ -475,7 +475,8 @@ _EFFECT_BEGIN_DESC = (
     "key you choose, BEFORE you fire it, so that it fires at most once under that key. Pass "
     "payload, the exact text you will send, which is hashed here as UTF-8 and never stored or "
     "logged, and basis, each input your decision read as swg_read returned it: path and "
-    "version, and owner_generation and registration when that read returned them. Answers "
+    "version, and owner_generation and registration when that read returned them; a path "
+    "that is a link inside the workspace names the file it links to, as swg_read reads it. Answers "
     "{key, state, durable}: state=unknown means the key is now recorded, so fire the effect "
     "once, then record its outcome with swg_effect_settle; durable=false means the record does "
     "not survive a coordinator restart. Every refusal is an error result with reason, recover "
@@ -1017,20 +1018,36 @@ def _text_digest(input_name: str, text: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _basis_members(config: SessionConfig, basis: list[EffectBasisInput]) -> tuple[EffectBasisMember, ...]:
-    """``basis`` as the members the volume sends, each path resolved as every
-    tool resolves one. A member outside its bounds is refused with fixed text
-    that never echoes a value."""
-    members = []
+def _basis_members(
+    config: SessionConfig, basis: list[EffectBasisInput]
+) -> tuple[tuple[EffectBasisMember, ...], dict[str, str]]:
+    """``basis`` as the members the volume sends, and the path each member was
+    passed as. Each path is checked as every tool checks one, then followed
+    through any link to the file a swg_read of it reads, so the member reaches
+    that file's row, not the link's. A member outside its bounds is refused
+    with fixed text that never echoes a value."""
+    members: list[EffectBasisMember] = []
+    passed_as: dict[str, str] = {}
     for index, item in enumerate(basis):
-        key = validate_uri(item.path, root=config.root)
+        passed = validate_uri(item.path, root=config.root)
+        key = resolve_link_key(passed, root=config.root)
         try:
             members.append(EffectBasisMember(
                 key, item.version, owner_generation=item.owner_generation, registration=item.registration
             ))
         except ValueError:
             raise EffectInputInvalid("basis", _basis_member_bounds(index)) from None
-    return tuple(members)
+        passed_as[key] = passed
+    return tuple(members), passed_as
+
+
+def _as_passed(outcome: EffectBeginRefused, passed_as: dict[str, str]) -> EffectBeginRefused:
+    """``outcome`` with each stale member named by the path the agent passed,
+    which is what it reads again; a name the request did not send is kept."""
+    named = tuple(
+        replace(member, path=passed_as.get(member.path, member.path)) for member in outcome.stale_members
+    )
+    return replace(outcome, stale_members=named)
 
 
 def _basis_member_bounds(index: int) -> str:
@@ -1070,7 +1087,7 @@ def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: Effect
     """Record ``call.key`` before the agent fires the effect it names. Only
     the payload's digest leaves this process."""
     try:
-        members = _basis_members(config, call.basis)
+        members, passed_as = _basis_members(config, call.basis)
         digest = _text_digest("payload", call.payload)
     except UriValidationError as exc:
         return _client_error_result("invalid_path", "fix_path", str(exc))
@@ -1083,7 +1100,7 @@ def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: Effect
     except CoherenceError as exc:
         return effect_deny_result(exc, "begin")
     if isinstance(outcome, EffectBeginRefused):
-        return _effect_refusal("swg_effect_begin", call.key, outcome)
+        return _effect_refusal("swg_effect_begin", call.key, _as_passed(outcome, passed_as))
     structured = {"key": call.key, "state": outcome.record.state, "durable": outcome.durable}
     return _ok_result(structured, _begun_text(outcome.durable))
 

@@ -7962,7 +7962,9 @@ A begin the coordinator admits answers `key`, `state` (`unknown`) and
 effect must not happen twice, only when `durable` is `true`. Every other
 answer is a typed deny that says not to fire, carrying `key`, `state` when
 the key has a record, and on `effect_basis_stale` the `stale_members` as
-passed. A settle answers `key` and the settled `state`.
+passed. A settle answers `key` and the settled `state`. A basis path that is
+a link inside the workspace names the file it links to, the one `swg_read`
+reads through it, and `stale_members` still lists the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
