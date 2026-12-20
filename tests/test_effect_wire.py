@@ -253,6 +253,10 @@ def test_a_record_the_codec_cannot_read_raises_value_error(wire: Any) -> None:
     [
         pytest.param({"ok": False, "reason": "effect_not_found", "record": None, "stale_members": []}, id="settle reason"),
         pytest.param({"ok": False, "reason": "made_up", "record": None, "stale_members": []}, id="unknown reason"),
+        pytest.param(
+            {"ok": False, "reason": "made_up", "record": record_to_wire(_record()), "stale_members": []},
+            id="unknown reason with a record",
+        ),
         pytest.param({"ok": True, "record": record_to_wire(_record())}, id="admitted with no durability"),
         pytest.param({"ok": True, "record": record_to_wire(_record()), "durable": 1}, id="durability not a bool"),
         pytest.param({"ok": 1, "record": record_to_wire(_record()), "durable": True}, id="ok not a bool"),
@@ -270,6 +274,7 @@ def test_a_begin_answer_the_codec_cannot_read_raises_value_error(wire: Any) -> N
         pytest.param({"ok": False, "reason": EFFECT_OUTCOME_UNKNOWN_REASON, "record": None}, id="begin reason"),
         pytest.param({"ok": False, "reason": EFFECT_NOT_OWNER_REASON, "record": None}, id="refusal missing its record"),
         pytest.param({"ok": True, "record": None}, id="taken with no record"),
+        pytest.param({"ok": False, "reason": "made_up", "record": record_to_wire(_record())}, id="unknown reason"),
     ],
 )
 def test_a_settle_answer_the_codec_cannot_read_raises_value_error(wire: Any) -> None:
