@@ -42,6 +42,7 @@
       "coordinator_version": "<IGNORED>",
       "detail": "full",
       "effect_fence_holds_total": 0,
+      "effect_reconciler_named": false,
       "endpoint_counters": "<IGNORED>",
       "fold_profile": "<IGNORED>",
       "fold_table_unicode": "<IGNORED>",

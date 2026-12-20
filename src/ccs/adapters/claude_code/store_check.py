@@ -80,6 +80,7 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO
 
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.regular_file import open_regular
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 
@@ -263,7 +264,9 @@ def check_store(coordinator_root: Path) -> StoreCheck:
        read-write handle that is not a running coordinator has the store open
        (``cannot_tell(store_held)``, #453). A writer open that lands inside
        that probe retries for a tenth of a second before it reads the probe
-       as a holder.
+       as a holder. Then read the reconciler file as a start does: one it
+       cannot read as one reconciler is ``coherence_dir_refused``
+       (``effect_reconciler_invalid``).
     3. Resolve ``state.db``'s path (the root's own ancestors may be links)
        and name every file read below from it; a link made at ``state.db``
        after the check resolves to its target, beside which SQLite keeps the
@@ -290,6 +293,9 @@ def check_store(coordinator_root: Path) -> StoreCheck:
             return _live(db_path, pid_file)
         if _store_held(db_path):
             return _held(db_path)
+        # A start reads it before it opens the store, and refuses one it
+        # cannot read as one reconciler; joining a running one reads nothing.
+        read_effect_reconciler(coordinator_root)
         uncopied = _answer_from_stat(db_path)
         if uncopied is not None:
             return uncopied

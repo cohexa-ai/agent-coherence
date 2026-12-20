@@ -26,6 +26,7 @@ single-uid single-host. v1.1 wires ``O_NOFOLLOW`` into the adapter open.
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
@@ -74,6 +75,36 @@ def validate_uri(uri: object, *, root: Path) -> str:
     #    component symlinks; a target resolving outside root escapes the guard.
     _reject_path_escape(root, key)
     return key
+
+
+def resolve_link_key(key: str, *, root: Path) -> str:
+    """The key of the file ``key`` names once every link in it is followed,
+    relative to the real root: the name a ``CoherentVolume`` read asks the
+    coordinator about, since the volume resolves a path the same way first.
+
+    ``key`` is one :func:`validate_uri` returned. A link that loops is
+    refused, on every Python version alike, and the resolved key is validated
+    again, since the name a link leads to is not the name the client sent.
+    """
+    root_real = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root_real, key))
+    _refuse_link_loop(target)
+    try:
+        resolved = Path(target).relative_to(root_real)
+    except ValueError:
+        raise UriValidationError("path escapes the workspace root (traversal or symlink)") from None
+    return validate_uri(resolved.as_posix(), root=Path(root_real))
+
+
+def _refuse_link_loop(target: str) -> None:
+    """A non-strict ``realpath`` stops at a link that loops instead of raising
+    (``Path.resolve`` raises on some versions), so the loop shows only when
+    the result is followed."""
+    try:
+        os.stat(target)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UriValidationError("path is a symlink loop") from None
 
 
 def _targets_coherence_state(key: str) -> bool:

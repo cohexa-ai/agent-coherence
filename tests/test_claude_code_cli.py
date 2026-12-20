@@ -4162,6 +4162,53 @@ def test_no_detach_prints_a_backend_refusal_the_start_raises_after_the_cli_check
     assert "cause=backend_pinned" in _one_line(captured.err)
 
 
+def _plant_malformed_reconciler_file(root: Path) -> Path:
+    """A reconciler file a start cannot read as one reconciler: no identity."""
+    path = root.resolve() / ".coherence" / "effect-reconciler.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_text('{"format": 1}')
+    return path
+
+
+def test_a_start_over_a_malformed_reconciler_file_is_refused_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The detached worker's stderr is /dev/null, so the CLI reads the file
+    itself where it would spawn one: its refusal reaches the user on one line,
+    and nothing starts. Prevents a start that only times out."""
+    path = _plant_malformed_reconciler_file(git_workspace)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert _one_line(captured.err).startswith(
+        f"agent-coherence-coordinator: refusing {path}: it is not in the form this release reads"
+    )
+    assert sorted(os.listdir(path.parent)) == ["effect-reconciler.json"]
+
+
+@pytest.mark.parametrize("mode", ["--no-detach", "--_daemonized"])
+def test_a_start_over_a_malformed_reconciler_file_prints_its_refusal_and_exits_2(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], mode: str,
+) -> None:
+    path = _plant_malformed_reconciler_file(git_workspace)
+    _no_wait_after_a_start(monkeypatch)
+
+    try:
+        rc = coherence_coordinator.main(["--root", str(git_workspace), mode])
+    finally:
+        stop_coordinator(git_workspace)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert f"refusing {path}: it is not in the form this release reads" in _one_line(captured.err)
+    assert not (path.parent / "state.db").exists()
+
+
 def test_the_detached_worker_records_its_refusal_as_the_line_the_parent_prints(
     no_selection: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

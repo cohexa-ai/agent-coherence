@@ -441,11 +441,14 @@ migration: it is one-way.
 | `unusable` | 14 | fail on the store itself; `reason` says how |
 | `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below) |
 | `cannot_tell` | 16 | unknown: the check could not observe the answer; `reason` says why |
-| `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)); `message` is the text a start prints, naming the path |
+| `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)), or `.coherence/effect-reconciler.json` cannot be read as one reconciler (see [Naming a reconciler](#naming-a-reconciler)); `message` is the text a start prints, naming the path |
 
 `coherence_dir_refused` comes before `live`: like a start, the check looks at
 `.coherence` before anything else, and it looks again before each copy of the
-store.
+store. The reconciler file is the exception. A start reads it only when it
+would open the store, so the check reads it after it finds no coordinator
+running and no other handle on the store, and a running coordinator answers
+`live` whatever the file holds.
 
 `live` says only that a coordinator is running now, so it carries no store
 schema. After an upgrade, that coordinator can be one of the old build: it
@@ -494,11 +497,14 @@ and check again.
     is not a directory.
   - `coherence_special_entry`: an entry directly inside `.coherence` is a
     FIFO, socket or device.
+  - `effect_reconciler_invalid`: `.coherence/effect-reconciler.json` is there
+    and cannot be read as one reconciler (see
+    [Naming a reconciler](#naming-a-reconciler)).
 
 The check's own reasons are constants in `ccs.adapters.claude_code.store_check`
 (`COORDINATOR_RUNNING_REASON` and the rest, collected in
-`STORE_CHECK_REASONS`, which also holds the three `coherence_dir_refused`
-reasons). Those three are in `ccs.core.exceptions` too, collected in
+`STORE_CHECK_REASONS`, which also holds the four `coherence_dir_refused`
+reasons). Those four are in `ccs.core.exceptions` too, collected in
 `COHERENCE_DIR_REFUSAL_KINDS`, and so are the store's (below).
 
 Exit 1 means the directory is not a git repository, and exit 2 a usage error.
@@ -2869,7 +2875,7 @@ leaves `.coherence`, and everything a link in it names, as they were.
 | `agent-coherence-coordinator` | prints the text on one line and exits `2` before it probes a port or starts a worker, and so does `--prepare-for-migration` |
 | `agent-coherence-coordinator --check-store` | answers `coherence_dir_refused`, exit `17` (see [Checking a store](#checking-a-store-before-a-coordinator-starts)) |
 | `agent-coherence-workspace` | exits `2`; under `--json` the envelope's `reason` is `coherence_dir_refused` |
-| the Claude Code plugin's Node coordinator | refuses the same workspaces in plugin releases after 0.6.0 |
+| the Claude Code plugin's Node coordinator | refuses the same workspaces in plugin releases after 0.6.0, except that it does not read `.coherence/effect-reconciler.json`, so a reconciler file it cannot read does not stop it (see [Naming a reconciler](#naming-a-reconciler)) |
 
 The commands and hooks that talk to a coordinator already running
 (`agent-coherence-status`, `-track`, `-untrack`, the handoff commands and the
@@ -2891,7 +2897,9 @@ When several entries break the same rule, it names the first in sorted order
 and counts the rest. `CoherenceDirRefused` is a `CoherenceError` (import both
 from `ccs.core.exceptions`) whose `reason` is `coherence_dir_refused`. Its
 `kind` says which rule refused the workspace: `coherence_link`,
-`coherence_not_a_directory` or `coherence_special_entry`, collected in
+`coherence_not_a_directory`, `coherence_special_entry` or
+`effect_reconciler_invalid` (a reconciler file a start cannot read; see
+[Naming a reconciler](#naming-a-reconciler)), collected in
 `COHERENCE_DIR_REFUSAL_KINDS`. Its `path` is the path it refused. It is not a
 `CoordinatorUnreachable`: no retry, and no coordinator started later, clears
 it. Branch on `reason` and `kind`, not on the text. A host that writes into
@@ -3761,6 +3769,13 @@ From Postgres back to SQLite:
    over. Nothing comes back from the Postgres tenant, whose rows stay in the
    store: nothing in the library removes them.
 
+Effect-outcome records stay in the store that took them, and nothing copies
+them either way. After a switch, a key begun on the old store has no record on
+the new one, so a begin of a key whose effect may already have fired is
+admitted there. Before you switch, settle every key that is still `unknown`
+(see [Effect-outcome record](#effect-outcome-record)), and after it, begin no
+key the old store holds.
+
 With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
 MCP server and `SubstrateCoordinatorSession` refuse to join a running
 coordinator whose `/status` does not say it serves from Postgres, or cannot be
@@ -3791,11 +3806,6 @@ answers the degraded body without counting a watchdog timeout.
 - The offline readers `read_conflict_totals` and `read_foreign_write_report`
   (`ccs.diagnose`) read a `state.db` only. A Postgres-backed coordinator keeps
   those counts in its store, where they do not look.
-- No coordinator route or MCP tool serves the
-  [effect-outcome record](#effect-outcome-record), on either store, so a
-  Postgres-backed coordinator keeps no effect records. A `CoordinatorService`
-  you build in your own process on the Postgres binding does (see
-  [On the Postgres binding](#on-the-postgres-binding)).
 
 ### Limits
 
@@ -4494,6 +4504,15 @@ whether the effect already ran, keep its outcome in an
 [effect-outcome record](#effect-outcome-record), begun before the effect and
 settled after it.
 
+**Recording the outcome over HTTP.** The same coordinator keeps that record
+for any HTTP client: `POST /hooks/effect-begin` before the effect,
+`POST /hooks/effect-settle` once its outcome is known, and
+`POST /hooks/effect-record` to read a key back. Unlike this route, all three
+require the caller principal of the session they name, and their refusal
+reasons are the record's own, listed in
+[Refusals and what to do](#refusals-and-what-to-do). See
+[The record over HTTP](#the-record-over-http).
+
 ## Basis check
 
 A check, a review or an approval reads several shared files, records what it
@@ -5139,16 +5158,20 @@ learns the outcome. A begin on a key that is already recorded is refused, never
 admitted again, so a retry learns that the first attempt may already have fired
 instead of firing it again.
 
-The record is offered in process, on `CoordinatorService`, and kept by the
-registry: on disk by a file-backed `SqliteArtifactRegistry` store, and for the
-life of the process by the in-memory `ArtifactRegistry` or a SQLite store
-opened on `:memory:`. There is no HTTP route or MCP tool for it.
+The record is kept by the registry: on disk by a file-backed
+`SqliteArtifactRegistry` store, and for the life of the process by the
+in-memory `ArtifactRegistry` or a SQLite store opened on `:memory:`. It is
+offered in process on `CoordinatorService`, by the Python coordinator over
+HTTP (see [The record over HTTP](#the-record-over-http)), on `CoherentVolume`
+(see [From a `CoherentVolume`](#from-a-coherentvolume)), and to MCP clients as
+`swg_effect_begin` and `swg_effect_settle` (see **Effect tools** under
+[`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)).
 
 ### States
 
 | State | Stored | What it says about the effect |
 |---|---|---|
-| `not_attempted` | never | there is no record: the key was never begun on this store, and `get_effect_record` returns `None` |
+| `not_attempted` | never | there is no record: the key was never begun on this store, or its record was lost (a `durable: false` record across a restart or crash, or a store deleted or restored from an older copy), which may hide an effect that ran; `get_effect_record` returns `None` |
 | `unknown` | by a begin | begun and not settled: the effect may or may not have happened |
 | `confirmed` | by a settle | the caller reports that the effect happened |
 | `rejected` | by a settle | the caller reports that the effect did not happen; the key stays spent |
@@ -5168,7 +5191,7 @@ changes again. The state names are constants in `ccs.core.types`, collected in
 |---|---|
 | `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
 | `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence_digest, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
-| `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key never begun |
+| `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key with no record (never begun, or its record lost) |
 
 The outcome and record types are in `ccs.core.types`. `abort` is a server
 handler's watchdog event; leave it out in process.
@@ -5209,7 +5232,7 @@ service.effect_settle(key, caller=INVOICER, settled_as="confirmed",
                       evidence_digest=hashlib.sha256(proof.encode("utf-8")).hexdigest(),
                       settled_at=time.time())
 
-record = service.get_effect_record(key)  # None for a key never begun
+record = service.get_effect_record(key)  # None for a key with no record
 ```
 
 **Begin.** `effect_begin` inserts an `unknown` record only when the key has no
@@ -5280,7 +5303,7 @@ is named, or `effect_not_owner` while none is; then `effect_already_settled`.
 Two settles of one key never both land.
 
 **Read.** `get_effect_record(key)` returns the record, or `None` for a key
-never begun: `not_attempted` is never stored. A key outside its
+with no record, never begun or with its record lost: `not_attempted` is never stored. A key outside its
 [bound](#input-bounds) raises `EffectInputInvalid`, as it does for a begin or
 a settle. On SQLite it also works on a read-only open. A record holds no raw
 evidence and no secret, so a refusal carries the stored record whole.
@@ -5297,12 +5320,12 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` if it did not |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (another attempt of the owner may hold the key) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
 | `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
-| `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys |
+| `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
 | `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
@@ -5314,6 +5337,113 @@ owner, or by the reconciler while one is named. Nothing times it out, and this
 release has no call that lists or releases such keys. Reconcile it: learn from
 the provider whether the effect happened. If it did, settle `confirmed`. If it
 did not, settle `rejected`, and begin the next attempt under a new key.
+
+### The record over HTTP
+
+The Python coordinator serves the record to any client that holds the
+workspace's bearer secret, as three routes beside `POST /hooks/effect-fence`:
+
+| Route | Request body | Answer, HTTP 200 |
+|---|---|---|
+| `POST /hooks/effect-begin` | `session_id`, `key`, `payload_digest` and `basis`, a list of members, each with `path`, `version` and, optionally, `owner_generation`, `registration` and `name_kind` (`file`, the default, or `key`) | `{"ok": true, "record", "durable"}`, or `{"ok": false, "reason", "record", "stale_members"}` |
+| `POST /hooks/effect-settle` | `session_id`, `key`, `settled_as` (`confirmed` or `rejected`) and `evidence_digest` | `{"ok": true, "record"}`, or `{"ok": false, "reason", "record"}` |
+| `POST /hooks/effect-record` | `session_id` and `key` | `{"ok": true, "record"}`, or `{"ok": false, "reason": "effect_not_found", "record": null}` |
+
+A body may also carry `agent_id`, a subagent id, which is checked and not
+recorded; any other field is a `400` naming it, and so is a basis member with
+any other field, `content_hash` included. A `record` is the stored
+record as JSON: `key`, `payload_digest`, `state`, `owner`, `basis`,
+`begun_at`, `settled_at`, `settled_by` and `evidence_digest`, the identities
+written as dashed UUIDs and `null` where a field is unset. The reasons, and
+what to do about each, are those of
+[Refusals and what to do](#refusals-and-what-to-do). Each `stale_members`
+entry is the member as you sent it, with its path as you spelled it and every
+optional field it left out as `null`, or `file` for `name_kind`. A refused
+begin or settle wrote nothing.
+
+- **The caller is the session.** The owner a begin records, and the settler a
+  settle records, is the session-level identity of `session_id`, derived as
+  [Naming the successor](#naming-the-successor) shows, never one folded with
+  `agent_id`. Every request must present the
+  [caller principal](#caller-principal) that `POST /principal/claim` bound to
+  that session, so a session claims one before its first call. A request
+  without one is answered `400` with `reason` `caller_principal_absent`,
+  whether or not the session has claimed one, before anything is read.
+- **A basis path is looked up as a read names it.** Each member's `path` goes
+  through the coordinator's request-name check, so a spelling that names the
+  same tracked file finds its record. An untracked path is a `400`.
+- **A refused input is a `400`**: `{"error", "reason": "effect_input_invalid",
+  "input"}`, where `input` names the field and the text never repeats its
+  value. The bounds are those of [Input bounds](#input-bounds).
+- **An answer that may have landed is never `ok: true`.** A begin or settle
+  the coordinator could not finish in time, or whose work failed, answers
+  `{"ok": false, "degraded": true, "reason": "commit_unconfirmed", "held_by"}`.
+  The record may have been written: do not fire. After a lost begin, send the
+  same begin again, whose answer is the key's record, not this attempt's: an
+  `effect_outcome_unknown` answer cannot tell this begin from an earlier one
+  that fired, so it never means the effect did not fire. After a lost settle,
+  read the key with `POST /hooks/effect-record` before settling again: no
+  record there means it was lost after the effect ran. A read cut short answers
+  `{"ok": false, "degraded": true}`, which says nothing about the key.
+- **Nothing retries.** Never begin a key again in a loop on
+  `effect_outcome_unknown`: the key stays `unknown` until it is settled.
+- **A registry that keeps no effect records** answers
+  `{"ok": false, "reason": "effect_record_unsupported"}` on all three.
+- **During a migration drain** begin and settle are refused with `503`, and
+  the record is still read.
+- **Size.** A begin's body may be up to 1 MiB, which 64 members at the longest
+  path fit in; every other route keeps the usual limit.
+- **The Claude Code plugin's Node coordinator** answers `404` on all three.
+
+### From a `CoherentVolume`
+
+A `CoherentVolume` attached to a Python coordinator sends the same three calls
+over those routes, as its own session:
+
+| Call | Returns |
+|---|---|
+| `volume.effect_begin(key, *, payload_digest, basis_members)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
+| `volume.effect_settle(key, *, settled_as, evidence_digest)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
+| `volume.get_effect_record(key)` | the `EffectRecord`, or `None` for a key with no record (never begun, or its record lost) |
+
+Build each basis member from a read of the input:
+`EffectBasisMember(**volume.read_for_basis(path)[1].to_wire())`. To record the
+owner generation as well, read with
+`data, version, generation = volume.read_with_version_generation(path, want_registration=True)`
+and build
+`EffectBasisMember(path, version, owner_generation=generation, registration=volume.last_read_registration)`;
+`last_read_registration` is `None` when the coordinator reported no
+registration for that read, and the member then names none. The volume names
+each member's path as its reads name it, from its root and through any link,
+so a member built from the path you read reaches the row that read reached,
+and the record names the file. Links are followed when the begin is sent, not
+when the read ran: a link retargeted since the read names another file, which
+only a member carrying its registration tells apart, so pass the registration,
+or build the member with `read_for_basis`, whose member names the file its
+read reached. A refusal's `stale_members` hold each member as you passed it.
+A member path that leaves the volume's root, runs into a link that loops, or
+holds a character no file name can (a NUL, a lone surrogate) is refused with
+`EffectInputInvalid` naming `basis` before anything is sent. The owner is
+the volume's session, whichever attempt of it begins the key, so a
+`reacquire()` or a lost `write_cas`, each of which starts a new attempt, does
+not stop the volume settling its keys. The volume never retries a begin or a
+settle, and in both `on_error` modes it raises:
+
+- `CommitUnconfirmed` when the begin or settle may have landed. Do not fire.
+  After a lost begin, begin again with the same key: the answer is the key's
+  record, not this attempt's, so `effect_outcome_unknown` never means the
+  effect did not run. After a lost settle, read the key with
+  `get_effect_record` before settling again: `None` there means the record
+  was lost after the effect ran.
+- `EffectInputInvalid` for an input the coordinator refused, naming it.
+- `EffectRecordUnsupported` against a coordinator that keeps no effect
+  records: the Node coordinator, a Python one older than this release, or a
+  registry without them.
+- `CallerPrincipalRefused`, as for any request of the volume.
+
+Each volume is a session of its own, which ends with it. A key a volume began
+and did not settle before its process stopped is settled only by a named
+reconciler.
 
 ### The owner must outlive the caller's process
 
@@ -5332,23 +5462,108 @@ compares them in constant time.
 
 ### Naming a reconciler
 
-A coordinator may name one identity as the settler of every key:
+A workspace may name one identity as the settler of every key. While one is
+named, a settle is taken only when its caller is that identity, for any key,
+whoever began it. Every other settle is refused `effect_reconciler_only`, the
+key's owner included, so an agent session can no longer mark its own effect
+`confirmed` or `rejected`. The reconciler, a process you run apart from the
+workers, looks each `unknown` key up with the provider and settles it,
+including the keys of workers that died before they settled. While none is
+named, each key's owner settles it.
 
-```python
-RECONCILER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/reconciler")
-service = CoordinatorService(registry, effect_reconciler=RECONCILER)
+That has a cost. While a reconciler is named, a worker cannot record its own
+success: every key it begins stays `unknown` until the reconciler settles it.
+No call lists the keys in `unknown`, so the reconciler needs its own list of
+the keys to look at, such as one each worker appends to before it begins.
+
+**The coordinator reads the reconciler from `.coherence/effect-reconciler.json`
+at every start**, and from nowhere else. No environment variable, flag or
+route names it: the first process to need the coordinator starts it, and its
+settings would then decide who may settle. To name one:
+
+1. Run `agent-coherence-effect-identity`. It mints a new session for the
+   reconciler and prints the session, the identity that session's caller
+   principal binds to, and the line to write:
+
+   ```text
+   agent-coherence-effect-identity: session <session id>
+   agent-coherence-effect-identity: identity <identity>
+   agent-coherence-effect-identity: write to .coherence/effect-reconciler.json: {"format": 1, "reconciler": "<identity>"}
+   agent-coherence-effect-identity: run agent-coherence-effect-settle and -record with --session <session id>
+   ```
+
+2. Write the JSON object that the third line ends with, as printed, to
+   `.coherence/effect-reconciler.json`.
+3. Restart the coordinator so that it reads the file:
+   `agent-coherence-coordinator --prepare-for-migration` stops it, releasing
+   every write grant, and the next start reads the file.
+4. Check that `agent-coherence-status --json` shows
+   `"effect_reconciler_named": true`. Every `/status` view carries that flag,
+   and none names the identity.
+
+The reconciler settles and reads keys as that session:
+
+```bash
+agent-coherence-effect-settle --session <session id> --rejected --evidence-digest <sha256 hex> billing/invoice-0042/charge
+agent-coherence-effect-record --session <session id> billing/invoice-0042/charge
 ```
 
-While a reconciler is named, a settle is taken only when its `caller` is that
-identity, for any key, whoever began it. Every other settle is refused
-`effect_reconciler_only`, the key's owner included, so an agent session can no
-longer mark its own effect `confirmed` or `rejected`. The reconciler, a
-process you run apart from the workers, looks each `unknown` key up with the
-provider and settles it, including the keys of workers that died before they
-settled. While none is named, each key's owner settles it. The service holds
-the reconciler from the moment it is built and passes it to the registry on
-every settle; this release reads it from no configuration file, environment
-variable or route.
+`--session` is required, and neither command acts as the session
+`CLAUDE_CODE_SESSION_ID` names, so an agent's shell never acts as the
+reconciler by accident. A session id written in uppercase is refused, since
+it derives another identity. Each run presents the session's caller
+principal, which the first run claims and stores under `.coherence/`, as the
+handoff commands do. Neither starts a coordinator: when none is running, as
+after an idle stop, start one with `agent-coherence-coordinator` first.
+`--evidence-digest` is
+the SHA-256 of your proof of the outcome (see [Evidence](#evidence)). Exit
+codes: `0` done; `1` a usage error, with nothing sent; `2` refused,
+unreachable, an answer the coordinator could not confirm, or an `ok` answer
+the command cannot read as the key's (for a settle, in the outcome and with
+the evidence sent), after which you read the key before you settle it again; `4` a coordinator that does not
+serve the routes. A reconciler in another language posts to
+[the routes](#the-record-over-http) as that session, presenting its
+principal.
+
+The file holds exactly `{"format": 1, "reconciler": "<identity>"}`, the
+identity a version-5 UUID written dashed and lowercase. A start never reads a
+file it cannot read as one reconciler as naming none, which would let each
+key's owner settle. A raw session id (a version-4 UUID), an uppercase
+spelling, another field, or a file over 256 bytes or not a regular file
+refuses every start of a coordinator, whichever process starts it:
+`agent-coherence-coordinator`, or a `CoherentVolume` or the MCP server whose
+attach starts one. The start fails with one line naming the file and the
+command that prints the identity, as `CoherenceDirRefused` with `kind`
+`effect_reconciler_invalid`, and `agent-coherence-coordinator --check-store`
+answers `coherence_dir_refused` with the same line. A link at the file's name
+is never followed and refuses the start the same way, with `kind`
+`coherence_link`. A client that joins a coordinator already running reads
+nothing, so a file written or broken while one runs takes effect at the next
+start. Remove the file to name no reconciler. The Claude Code plugin's Node
+coordinator does not read the file and serves none of the routes.
+
+**Keep the reconciler's session to the reconciler.** Its session id and the
+`.coherence/caller-principal-<id>` files its first run stores are its
+credential. Never give that session to an agent, a Claude Code hook or an MCP
+server, which would then settle as the reconciler. To replace it, run
+`agent-coherence-effect-identity` again, write the new line, restart the
+coordinator and check `/status`.
+
+**On one host, under one OS user, this is a convention, not a separation.**
+Every process that runs as the workspace's user can read the bearer secret
+and the reconciler's principal files, and can remove or rewrite
+`.coherence/effect-reconciler.json`. A removed or rewritten file takes effect
+at the next start, including the restart after an idle stop, and from then
+on lets each key's owner, or another identity, settle. The rule keeps a
+well-behaved agent from settling its own effects; it does not stop a process
+of the same user that sets out to. Have the reconciler check
+`effect_reconciler_named` in `/status` before each pass, and stop when it
+reads `false`.
+
+A `CoordinatorService` you build in your own process takes the reconciler as
+an argument, `CoordinatorService(registry, effect_reconciler=identity)`, with
+`identity` a `uuid.UUID`. Pass the identity `agent-coherence-effect-identity`
+printed, so that the same reconciler settles in process and over HTTP.
 
 ### Durable and in-memory admissions
 
@@ -5366,10 +5581,13 @@ refuses a non-durable admission and does not fire.
 ### On the Postgres binding
 
 The library's Postgres binding (`ccs.coordinator.postgres`) keeps effect
-records too, with the same refusals. A coordinator can
-[keep its state in Postgres](#keeping-coordinator-state-in-postgres), but no
-coordinator route serves the record, so only a `CoordinatorService` you build in
-your own process on the binding begins or settles one. On that binding:
+records too, with the same refusals. A coordinator that
+[keeps its state in Postgres](#keeping-coordinator-state-in-postgres) serves
+[the routes](#the-record-over-http) from its tenant, through the same service
+calls, and a `CoordinatorService` you build in your own process on the binding
+begins and settles in the same way. The tests run the binding's effect-record
+contract against a real Postgres server, but not yet the routes of a
+coordinator that keeps its state there. On that binding:
 
 - **Records are per tenant.** A key begun in one tenant is unrecorded in
   another, and each tenant has its own namespace of keys.
@@ -5451,7 +5669,12 @@ and a value outside its bound raises `EffectInputInvalid`:
 - **No listing and no release.** No call lists the keys stuck in `unknown` or
   releases one: only a settle, by the key's owner or by the named reconciler,
   moves a key.
-- **In process only.** No HTTP route or MCP tool serves the record.
+- **One kind of coordinator.** The Python coordinator serves the routes; the
+  Claude Code plugin's Node coordinator serves none of them and does not read
+  the reconciler file.
+- **No separation between same-user processes.** A named reconciler is a
+  convention that every process of the workspace's user can lift (see
+  [Naming a reconciler](#naming-a-reconciler)).
 
 ### Upgrading
 
@@ -7702,7 +7925,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 
 | Tool | What it does |
 |---|---|
-| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Retry `swg_reacquire` + `swg_read` for up to about a minute first, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it, so `swg_write` the reacquired content to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key |
+| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Retry `swg_reacquire` + `swg_read` for up to about a minute first, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it, so `swg_write` the reacquired content to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it with the version in a `swg_effect_begin` basis |
 | `swg_write` | Guarded write — a stale view or foreign edit returns a typed `stale_view` deny with `recover: reacquire`, never a silent overwrite. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
 | `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
@@ -7713,6 +7936,8 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
+| `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation` and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
+| `swg_effect_settle` | Records the outcome the agent found: `key`, `settled_as` (`confirmed` or `rejected`) and `evidence` (the proof of the outcome, as text, which the server hashes). Answers `key` and `state`. While the workspace names a reconciler, it stays listed and every call is refused `effect_reconciler_only` |
 | `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
 
 Denials are machine-readable: an agent parses the typed payload (for example
@@ -7730,7 +7955,45 @@ answers `proceed`, a timeout or failure in the action you dispatch leaves its
 outcome unknown, and a later `proceed` for the same read is not evidence that
 the action did not happen. Asking `swg_gate` again cannot tell you; an outcome
 you need to know after a timeout belongs in an
-[effect-outcome record](#effect-outcome-record).
+[effect-outcome record](#effect-outcome-record), which the effect tools below
+keep.
+
+**Effect tools: `swg_effect_begin` and `swg_effect_settle`.** They keep an
+[effect-outcome record](#effect-outcome-record) for an action the agent
+dispatches: begin before it, settle once its outcome is known. Both are
+listed on every server, whether or not the workspace names a reconciler. The
+server hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256,
+so the agent never computes a digest; it never stores, sends or logs either
+text. Send the same `payload` text each time for one effect: another text is
+another digest. A text holding a lone surrogate has no UTF-8 form and is
+refused `effect_input_invalid`. The owner of a key is the server's session,
+which ends with the server, so a key the server began and did not settle
+before it stopped is settled only by a named reconciler (see
+[Naming a reconciler](#naming-a-reconciler)).
+
+A begin the coordinator admits answers `key`, `state` (`unknown`) and
+`durable`, and never `ok`: fire only after such an answer, and when the
+effect must not happen twice, only when `durable` is `true`. Every other
+answer is a typed deny that says not to fire, carrying `key`, `state` when
+the key has a record, and on `effect_basis_stale` the `stale_members` as
+passed. A settle answers `key` and the settled `state`. A basis path that is
+a link inside the workspace names the file it links to, the one `swg_read`
+reads through it, and `stale_members` still lists the path as you passed it.
+
+| `reason` | `recover` | What it means |
+|---|---|---|
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another attempt of the same session may hold the key and be firing it); when a reconciler is named, or you cannot tell, report the key instead |
+| `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
+| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
+| `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
+| `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
+| `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |
+| `effect_not_owner` | `stop_and_report` | another session began the key |
+| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key |
+| `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries |
+| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value |
+| `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |
+| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key and payload. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle the effect already fired: a begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost, so do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
 
 **Refuse mode: `SWG_ON_HELD=refuse`.** By default `swg_write` takes a file from
 whoever holds it, and the holder finds out at its next write. Start the server
@@ -8902,6 +9165,7 @@ All bundled CLIs are installed as console scripts when you
 | `agent-coherence-migrate-rules` | — | Propose `permissions.deny` entries from prose rules in `CLAUDE.md`. `--apply` writes them into `.claude/settings.local.json` under a lock file, and exits 2 without touching the settings when it cannot take that lock |
 | `agent-coherence-workspace` | — | Checkpoint / list / status / restore a workspace of file and forward-only members; see [Workspace versioning & restore](#workspace-versioning--restore-workspaceversioner) |
 | `agent-coherence-transfer`, `agent-coherence-accept`, `agent-coherence-decline`, `agent-coherence-withdraw` | — | Hand a path from one Claude Code session to another, and accept, decline or withdraw the handoff; see [Handoff commands](#handoff-commands) |
+| `agent-coherence-effect-identity`, `agent-coherence-effect-settle`, `agent-coherence-effect-record` | — | Mint the effect reconciler's session and print the identity to name in `.coherence/effect-reconciler.json`, then settle and read effect-outcome records as that session; see [Naming a reconciler](#naming-a-reconciler) |
 
 Run any command with `--help` for the full option list.
 
@@ -9132,7 +9396,11 @@ that sends `"on_commit_landing": "refuse"` on a strict path while another
 session's compare-and-swap commit of the file has not reached disk; see
 [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)),
 `fold_profile` and `fold_table_unicode` (how this coordinator keys file names;
-see [One file, many spellings](#one-file-many-spellings)) and the counters:
+see [One file, many spellings](#one-file-many-spellings)),
+`effect_reconciler_named` (JSON `true` when this start read a reconciler from
+`.coherence/effect-reconciler.json`, `false` when there is no file; it never
+names the identity; see [Naming a reconciler](#naming-a-reconciler)) and the
+counters:
 `endpoint_counters`, request counts by route, and the rest, such as
 `watchdog_timeouts_total`, `sweep_reclaims_total`,
 `caller_principal_absent_total`, `pre_edit_commit_landing_refusals_total`

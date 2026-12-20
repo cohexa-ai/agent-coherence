@@ -77,6 +77,7 @@ _COHERENCE_DIR_REFUSED = "coherence_dir_refused"
 #: (#511): the start's own refusal kinds.
 _COHERENCE_LINK = "coherence_link"
 _COHERENCE_SPECIAL_ENTRY = "coherence_special_entry"
+_EFFECT_RECONCILER_INVALID = "effect_reconciler_invalid"
 
 #: FROZEN duplicates of the check's own reasons (#345).
 _COORDINATOR_RUNNING = "coordinator_running"
@@ -728,6 +729,30 @@ def test_a_link_planted_during_the_copy_reads_coherence_dir_refused(
     assert result.message == entry_link_refusal(_db(root))
     assert len(copies) == 1
     assert list(check_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("shape", ["absent", "v10"])
+def test_a_malformed_reconciler_file_reads_coherence_dir_refused_as_a_start_refuses_it(
+    shape: str, parent: Path, check_tmp: Path, copies: list[str],
+) -> None:
+    """A start reads ``.coherence/effect-reconciler.json`` before it opens
+    its store and refuses one it cannot read as one reconciler, so the check
+    answers ``coherence_dir_refused`` with that kind and the start's own
+    text, copies nothing, and agrees with a start. Prevents ``fresh`` or
+    ``current`` for a workspace no coordinator starts on."""
+    root = parent / "ws"
+    _build(shape, root)
+    reconciler_file = _coherence_dir(root) / "effect-reconciler.json"
+    reconciler_file.write_text('{"format": 1}')
+
+    result = _assert_untouched_check(root, parent, check_tmp)
+
+    assert (result.outcome.value, result.reason, result.found_version) == (
+        _COHERENCE_DIR_REFUSED, _EFFECT_RECONCILER_INVALID, None,
+    )
+    assert result.message.startswith(f"refusing {reconciler_file}: it is not in the form this release reads")
+    assert copies == []
+    assert _start_outcome(root) == (_COHERENCE_DIR_REFUSED, None)
 
 
 # ----------------------------------------------------------------------

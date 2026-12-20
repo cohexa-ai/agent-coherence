@@ -48,6 +48,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 )
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
 from ccs.coordinator.service import ReleaseRequest
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     COHERENCE_LINK_KIND,
     HOLD_REASONS,
@@ -11416,11 +11417,13 @@ def _principal_refused(response: tuple[int, dict]) -> bool:
 
 #: FROZEN duplicate of the posture table (route -> class). Never derived from
 #: ``_CALLER_PRINCIPAL_POSTURE``: a derived expectation moves with the edit that
-#: breaks it. Twenty-five routes: the eighteen the plan enumerates, the mint,
+#: breaks it. Twenty-eight routes: the eighteen the plan enumerates, the mint,
 #: the four grant-handoff verbs (#185), which are require-class: each acts
-#: as the named session on a claim or a handoff record, and the two basis
+#: as the named session on a claim or a handoff record, the two basis
 #: routes: the check is accept-class (its answer does not depend on who asks
-#: and it records nothing), the commit require-class like post-edit-cas.
+#: and it records nothing), the commit require-class like post-edit-cas, and
+#: the three effect-record routes, which refuse an absent principal whatever
+#: identity they name (no client older than the principal sends them).
 #: ``pre-edit`` is require-class: a bound session's caller without its
 #: principal could take an EXCLUSIVE grant it can neither commit nor release.
 _EXPECTED_ROUTE_POSTURE: dict[tuple[str, str], str] = {
@@ -11449,8 +11452,11 @@ _EXPECTED_ROUTE_POSTURE: dict[tuple[str, str], str] = {
     ("POST", "/handoff/withdraw"): "require",
     ("POST", "/basis/check"): "accept",
     ("POST", "/basis/commit"): "require",
+    ("POST", "/hooks/effect-begin"): "require_presented",
+    ("POST", "/hooks/effect-settle"): "require_presented",
+    ("POST", "/hooks/effect-record"): "require_presented",
 }
-_EXPECTED_POSTURE_ROUTE_COUNT = 25
+_EXPECTED_POSTURE_ROUTE_COUNT = 28
 
 _NEVER_MINTED_TOKEN = "A" * 43  # in session-token shape, never issued
 
@@ -11517,6 +11523,15 @@ def _posture_body(route: tuple[str, str], sid: str) -> dict:
             "basis": [{"path": "posture.md", "version": 1}],
             "target": {"path": "posture.md", "version": 1}, "content_hash": h,
         },
+        # A begin member must be tracked to pass the route's checks.
+        "/hooks/effect-begin": {
+            "key": "posture-key", "payload_digest": h,
+            "basis": [{"path": "plan.md", "version": 1}],
+        },
+        "/hooks/effect-settle": {
+            "key": "posture-key", "settled_as": "rejected", "evidence_digest": h,
+        },
+        "/hooks/effect-record": {"key": "posture-key"},
     }
     return {"session_id": sid, **bodies[path]}
 
@@ -11613,6 +11628,17 @@ def test_each_session_id_route_answers_its_posture_class(
             "absent": (0, 1), "foreign": (0, 1), "valid": (0, 0),
             "unbound": (1, 0), "foreign_unbound": (0, 1),
         }, "a refusal is counted as refused, the admitted unbound request as absent"
+    elif posture == "require_presented":
+        assert answers["absent"] == (400, _PRINCIPAL_ABSENT_REFUSAL)
+        assert answers["foreign"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+        assert not _principal_refused(answers["valid"]), answers["valid"]
+        assert answers["unbound"] == (400, _PRINCIPAL_ABSENT_REFUSAL), (
+            "a route no older client sends refuses an absent principal for any identity")
+        assert answers["foreign_unbound"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+        assert moved == {
+            "absent": (0, 1), "foreign": (0, 1), "valid": (0, 0),
+            "unbound": (0, 1), "foreign_unbound": (0, 1),
+        }, "every request without the bound principal is refused and counted as refused"
     elif posture == "accept":
         assert not _principal_refused(answers["absent"]), answers["absent"]
         assert answers["foreign"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
@@ -11672,17 +11698,23 @@ def test_posture_table_classifies_every_session_id_route_with_no_residual() -> N
     ``/workspace/restore/status`` and ``/workspace/restore/member`` derive a
     controller from the session id and gate on the checkpoint's receiver and
     registration claim (#191), so require-class is what binds them to a
-    bound receiver's principal; the frozen expectation pins that decision."""
+    bound receiver's principal; the frozen expectation pins that decision.
+
+    The effect routes read it in the one helper they share, so a handler
+    that hands its request to that helper reads one too."""
     import inspect
 
     from ccs.adapters.claude_code.coordinator_server import (
         _CALLER_PRINCIPAL_POSTURE,
         _ROUTES,
+        _read_effect_caller,
     )
 
+    assert 'body.get("session_id")' in inspect.getsource(_read_effect_caller)
     reads_session_id = {
         route for route, handler in _ROUTES.items()
         if 'body.get("session_id")' in inspect.getsource(handler)
+        or "_serve_effect(" in inspect.getsource(handler)
     }
     assert set(_CALLER_PRINCIPAL_POSTURE) == reads_session_id
     assert {
@@ -11691,6 +11723,67 @@ def test_posture_table_classifies_every_session_id_route_with_no_residual() -> N
     assert len(_CALLER_PRINCIPAL_POSTURE) == _EXPECTED_POSTURE_ROUTE_COUNT
     for route, entry in _CALLER_PRINCIPAL_POSTURE.items():
         assert entry.harm.strip(), f"{route} states no harm for its class"
+
+
+def _require_presented_on_pre_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``/hooks/pre-read`` the strictest posture, so the gate's branch for
+    it is reached through a real request."""
+    import ccs.adapters.claude_code.coordinator_server as mod
+
+    monkeypatch.setitem(
+        mod._CALLER_PRINCIPAL_POSTURE,
+        ("POST", "/hooks/pre-read"),
+        mod.RoutePrincipalPosture(mod.PrincipalPosture.REQUIRE_PRESENTED, "a route under test"),
+    )
+
+
+def test_a_require_presented_route_refuses_an_absent_principal_for_any_identity_before_a_binding_read(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strictest posture refuses a request that presents no principal
+    whether the identity it names is bound or was never claimed, with the
+    typed absent refusal, counted as refused and never as an admission
+    without a principal. Decided from the request alone: no binding is read.
+    Prevents an unclaimed identity's request passing as an older client's."""
+    _require_presented_on_pre_read(monkeypatch)
+    bound = str(uuid.uuid4())
+    _explicit_claim(client, bound)
+
+    def no_binding_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("read a binding for a request that presents no principal")
+
+    monkeypatch.setattr(coordinator.service, "is_caller_principal_bound", no_binding_read)
+    monkeypatch.setattr(coordinator.service, "validate_caller_principal", no_binding_read)
+    before = _principal_counts(coordinator)
+
+    answers = [
+        client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=None)
+        for sid in (bound, str(uuid.uuid4()))
+    ]
+
+    after = _principal_counts(coordinator)
+    assert answers == [(400, _PRINCIPAL_ABSENT_REFUSAL)] * 2
+    assert (after[0] - before[0], after[1] - before[1]) == (0, 2)
+
+
+def test_a_require_presented_route_refuses_a_foreign_principal_and_admits_the_bound_one(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A presented principal is checked as on every class: the bound one is
+    admitted, another session's is foreign, and so is any principal for an
+    identity nobody claimed."""
+    _require_presented_on_pre_read(monkeypatch)
+    owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+    owner_principal = _explicit_claim(client, owner)
+    foreign_principal = _explicit_claim(client, other)
+
+    def send(sid: str, principal: str) -> tuple[int, dict]:
+        return client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=principal)
+
+    assert send(owner, foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    assert send(str(uuid.uuid4()), foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    admitted = send(owner, owner_principal)
+    assert admitted[0] == 200 and not _principal_refused(admitted), admitted
 
 
 # --- the gate under registry contention: bounded by the handler watchdog ------
@@ -14013,9 +14106,15 @@ def test_a_refused_pre_edit_costs_its_session_the_deny_and_says_so(served_decide
 
 # --- a REFUSED require-class request leaves every piece of state as it was ---
 
+#: The routes a principal refusal must leave untouched and an admission moves:
+#: every require-class route, and the two effect routes that write a record.
 _REQUIRE_CLASS_ROUTES = sorted(
-    route for route, posture in _EXPECTED_ROUTE_POSTURE.items() if posture == "require"
+    [route for route, posture in _EXPECTED_ROUTE_POSTURE.items() if posture == "require"]
+    + [("POST", "/hooks/effect-begin"), ("POST", "/hooks/effect-settle")]
 )
+#: The key the seeded peer began, and the one a refused begin names.
+_SEEDED_EFFECT_KEY = "peer-began-this-key"
+_REFUSED_BEGIN_KEY = "refused-begin-key"
 #: FROZEN duplicate of the per-route attempt counters (``_ENDPOINT_COUNTER_NAMES``)
 #: for the require class: the one counter besides the refusal counter a refused
 #: request may move — it counts attempts by contract. The workspace routes have
@@ -14031,6 +14130,8 @@ _ATTEMPT_COUNTER = {
     "/handoff/decline": "handoff_decline_total",
     "/handoff/withdraw": "handoff_withdraw_total",
     "/basis/commit": "basis_commit_total",
+    "/hooks/effect-begin": "effect_begin_total",
+    "/hooks/effect-settle": "effect_settle_total",
 }
 _REFUSED_SUBAGENT = "sub-refused"
 
@@ -14083,6 +14184,10 @@ def _seed_a_claimed_peer(coordinator, client: _Client) -> dict:
         preempter_agent_id=seed["peer_agent"], preempted_at_unix_ts=1234.0,
     )
     coordinator.mark_compact_pending(caller)
+    coordinator.service.effect_begin(
+        _SEEDED_EFFECT_KEY, payload_digest=_hash("peer-effect"),
+        basis_members=[EffectBasisMember("spec.md", 1)], caller=seed["peer_agent"], begun_at=1.0,
+    )
     return {
         **seed, "artifact_id": artifact_id, "other_artifact_id": other_id,
         "checkpoint_id": record.checkpoint_id,
@@ -14137,6 +14242,15 @@ def _refused_request_body(route: tuple[str, str], seed: dict, *, subagent: bool)
             "basis": [{"path": "spec.md", "version": 1}],
             "target": {"path": "spec.md", "version": 1}, "content_hash": h,
         },
+        # Admitted, the begin records a new key and the settle settles the
+        # key the peer began.
+        "/hooks/effect-begin": {
+            "key": _REFUSED_BEGIN_KEY, "payload_digest": h,
+            "basis": [{"path": "spec.md", "version": 1}],
+        },
+        "/hooks/effect-settle": {
+            "key": _SEEDED_EFFECT_KEY, "settled_as": "rejected", "evidence_digest": h,
+        },
     }
     body = {"session_id": seed["peer"], **bodies[path]}
     if subagent:
@@ -14181,6 +14295,9 @@ def _refusal_observable(coordinator, seed: dict) -> dict:
             for a in artifacts
         },
         "transfer_record": reg.get_transfer_record(seed["artifact_id"]),
+        "effect_records": {
+            key: reg.get_effect_record(key) for key in (_SEEDED_EFFECT_KEY, _REFUSED_BEGIN_KEY)
+        },
         "conflicts": reg.conflict_outcome_totals(),
         "agent_names": sorted((str(a), n) for a, n in coordinator.agent_names_snapshot()),
         "compact_pending": coordinator.has_compact_pending(seed["peer"]),
@@ -20487,7 +20604,7 @@ def test_a_server_failing_at_its_first_step_after_the_store_open_closes_the_stor
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def failing_service(registry: object) -> None:
+    def failing_service(registry: object, **options: object) -> None:
         raise RuntimeError("service failed")
 
     monkeypatch.setattr(mod, "CoordinatorService", failing_service)
@@ -20503,7 +20620,7 @@ def test_a_server_interrupted_after_the_store_open_closes_the_store(
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def interrupted_service(registry: object) -> None:
+    def interrupted_service(registry: object, **options: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(mod, "CoordinatorService", interrupted_service)

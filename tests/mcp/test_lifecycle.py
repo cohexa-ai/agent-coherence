@@ -365,6 +365,34 @@ def test_the_server_whose_coordinator_start_refuses_the_backend_ends_on_one_line
     assert not any(byte < 0x20 or byte == 0x7F for byte in result.stderr.replace(b"\n", b"")), result.stderr
 
 
+@pytest.mark.parametrize("workspace", ["ws", "ws\n\x1b]0;PWNED\x07"], ids=["plain", "control-characters"])
+def test_the_server_whose_coordinator_start_refuses_the_reconciler_file_ends_on_one_line_and_exits_2(
+    tmp_path: Path, workspace: str
+) -> None:
+    """A ``.coherence/effect-reconciler.json`` the coordinator start cannot
+    read as one reconciler: the server stops before it serves, on one stderr
+    line naming the file with the workspace's control characters escaped, and
+    exit 2. Prevents a traceback in the host's log, with the path raw in its
+    last line, and exit 1."""
+    root = tmp_path / workspace
+    _seed(root)
+    reconciler_file = root.resolve() / ".coherence" / "effect-reconciler.json"
+    reconciler_file.parent.mkdir(mode=0o700)
+    reconciler_file.write_text('{"format": 1}')
+
+    try:
+        result = _run_the_server(root, "displace")
+    finally:
+        stop_coordinator(root)
+
+    refusal = _refusal_line(result)
+    assert refusal.startswith(
+        f"stale-write-guard-fs: refusing {escape_nonprintable(str(reconciler_file))}: "
+        "it is not in the form this release reads"
+    ), refusal
+    assert not any(byte < 0x20 or byte == 0x7F for byte in result.stderr.replace(b"\n", b"")), result.stderr
+
+
 def test_a_postgres_selected_server_refuses_to_join_a_sqlite_coordinator_on_one_line_and_exits_2(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

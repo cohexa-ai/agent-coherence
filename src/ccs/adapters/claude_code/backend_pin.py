@@ -181,7 +181,7 @@ def _parse_pin(data: bytes | None) -> BackendPin | _Refusal:
     """The pin ``data`` holds, or the refusal to raise for it: returned, not
     raised from inside a handler, so a refusal keeps no context, as a decode
     error holds the file's bytes."""
-    fields = _json_object(data)
+    fields = strict_json_object(data)
     if fields is None:
         return _unreadable_refusal
     pin_format = fields.get("format", _ABSENT)
@@ -196,7 +196,11 @@ def _parse_pin(data: bytes | None) -> BackendPin | _Refusal:
     return _unreadable_refusal if pin is None else pin
 
 
-def _json_object(data: bytes | None) -> dict[str, object] | None:
+def strict_json_object(data: bytes | None) -> dict[str, object] | None:
+    """The JSON object ``data`` holds, or ``None`` for anything else: not
+    JSON, not an object, nested past the parser's depth, or a key named
+    twice. A state file is read exactly, so a parse that would keep the last
+    of two values is no answer."""
     try:
         fields = json.loads(data or b"", object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError):

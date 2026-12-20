@@ -113,6 +113,7 @@
     "counts",
     "detail",
     "effect_fence_holds_total",
+    "effect_reconciler_named",
     "endpoint_counters",
     "fold_profile",
     "fold_table_unicode",

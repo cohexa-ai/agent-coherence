@@ -69,8 +69,8 @@ from ccs.adapters.claude_code.lifecycle import (
     stop_coordinator,
 )
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.cli import coherence_coordinator
-from ccs.cli._coherence_client import get, post, resolve_endpoint
+from ccs.cli import coherence_coordinator, coherence_effect
+from ccs.cli._coherence_client import get, post, post_with_stored_principal, resolve_endpoint
 from ccs.core.exceptions import StaleView
 from tests.pid_lock_helpers import write_coordinator_pid_file
 from tests.protocol_corpus.harness import (
@@ -1133,6 +1133,83 @@ def test_prepare_for_migration_ends_the_detached_worker(workspace: Path) -> None
     assert_hook_output(PYTHON_CLIENT.edit(workspace, Caller.new()), {})
     with coordinator_process(workspace, command):
         PYTHON_CLIENT.take(workspace, Caller.new())
+
+
+_EFFECT_KEY = "post-weekly-summary"
+_EFFECT_WORKER = """
+import json, sys, time
+from pathlib import Path
+from ccs.cli._coherence_client import post_with_stored_principal, resolve_endpoint
+root, session, key, path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+endpoint = resolve_endpoint(root)
+post_with_stored_principal(endpoint, root, "/hooks/pre-read", {"session_id": session, "path": path})
+answer = post_with_stored_principal(endpoint, root, "/hooks/effect-begin", {
+    "session_id": session, "key": key, "payload_digest": "a" * 64, "basis": [{"path": path, "version": 1}],
+})
+print(json.dumps(answer), flush=True)
+time.sleep(600)
+"""
+"""A worker that begins a key as a hook session does, presenting its stored
+principal, prints the answer, and is killed before it settles."""
+_EFFECT_SETTLE = "import sys; from ccs.cli.coherence_effect import settle_main; sys.exit(settle_main(sys.argv[1:]))"
+
+
+def _effect_post(root: Path, route: str, body: dict[str, Any]) -> dict[str, Any]:
+    """One effect request as the session ``body`` names, presenting the
+    principal that session stored."""
+    return post_with_stored_principal(resolve_endpoint(root), root, route, body)
+
+
+def _begin_then_die(root: Path, worker: str) -> dict[str, Any]:
+    """Run the worker until it has begun :data:`_EFFECT_KEY`, then SIGKILL it."""
+    env = {**os.environ, "PYTHONPATH": str(_SRC)}
+    argv = (sys.executable, "-c", _EFFECT_WORKER, str(root), worker, _EFFECT_KEY, PLAN)
+    with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+        try:
+            line = process.stdout.readline()
+        finally:
+            process.send_signal(signal.SIGKILL)
+            process.wait()
+    assert process.returncode == -signal.SIGKILL, process.stderr.read()
+    return json.loads(line)
+
+
+def test_the_named_reconciler_settles_the_key_of_a_worker_killed_after_it_began(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The file names the identity the identity verb printed; a detached
+    coordinator serves the workspace. A worker begins a key and is killed. A
+    fresh process runs the settle verb as the reconciler's session: it exits
+    0 naming the reconciler's identity, the record reads back rejected and
+    settled by it, and the worker's own settle is refused
+    ``effect_reconciler_only``. Prevents a key whose owner died staying
+    unknown for ever, and the owner's identity settling it instead."""
+    assert coherence_effect.identity_main([]) == 0
+    printed = [line.split(": ", 1)[1] for line in capsys.readouterr().out.splitlines()]
+    reconciler, identity = printed[0].removeprefix("session "), printed[1].removeprefix("identity ")
+    apply_setup(workspace, {"tracked": [PLAN], "files": {PLAN: "plan v1\n"}})
+    (workspace / ".coherence" / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": identity}))
+    worker = str(uuid.uuid4())
+    command = (sys.executable, "-m", "ccs.cli.coherence_coordinator", "--_daemonized", "--root", str(workspace))
+    with coordinator_process(workspace, command):
+        begun = _begin_then_die(workspace, worker)
+        settle = subprocess.run(
+            (sys.executable, "-c", _EFFECT_SETTLE, "--root", str(workspace), "--session", reconciler,
+             "--rejected", "--evidence-digest", "e" * 64, _EFFECT_KEY),
+            env={**os.environ, "PYTHONPATH": str(_SRC)}, capture_output=True, text=True,
+            timeout=_HOOK_TIMEOUT_SEC,
+        )
+        record = _effect_post(workspace, "/hooks/effect-record", {"session_id": reconciler, "key": _EFFECT_KEY})
+        owners_settle = _effect_post(workspace, "/hooks/effect-settle", {
+            "session_id": worker, "key": _EFFECT_KEY, "settled_as": "confirmed", "evidence_digest": "f" * 64,
+        })
+
+    assert (begun["ok"], begun["record"]["state"]) == (True, "unknown")
+    assert settle.returncode == 0, settle.stderr
+    assert f"acting as session agent {identity}" in settle.stdout
+    assert (record["record"]["state"], record["record"]["settled_by"]) == ("rejected", identity)
+    assert record["record"]["owner"] == str(session_to_agent_id(worker))
+    assert (owners_settle["ok"], owners_settle["reason"]) == (False, "effect_reconciler_only")
 
 
 @pytest.mark.parametrize("later", HOOK_CLIENTS)

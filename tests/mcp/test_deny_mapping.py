@@ -24,6 +24,7 @@ import pytest
 import ccs.mcp.deny as deny
 from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
 from ccs.core.exceptions import (
+    EFFECT_REASONS,
     GIVER_FENCED_REASON,
     HANDOFF_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
@@ -38,6 +39,8 @@ from ccs.core.exceptions import (
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
@@ -48,6 +51,8 @@ from ccs.core.exceptions import (
 from ccs.mcp.deny import (
     coordinator_unavailable_result,
     deny_result,
+    effect_deny_result,
+    effect_refusal_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
     write_deny_result,
@@ -318,6 +323,29 @@ def test_a_coherence_dir_refusal_is_a_stop_that_says_a_person_must_fix_the_direc
     for phrase in ("stop", "nothing was written", "report", "real directory", "mount", "restart", "other route"):
         assert phrase in words.lower(), phrase
     assert "retry" not in words.lower()
+
+
+def test_a_reconciler_file_refusal_is_a_stop_that_names_the_file_not_a_link():
+    """The same stop for a start that refused ``.coherence/effect-reconciler.json``,
+    whose next step names that file, never a link or a directory to replace,
+    and says a person must fix or remove it before the server restarts."""
+    exc = CoherenceDirRefused(
+        "effect_reconciler_invalid",
+        f"{_DIR_REFUSED_PATH}/effect-reconciler.json",
+        f"refusing {_DIR_REFUSED_PATH}/effect-reconciler.json: it is not in the form this release reads",
+    )
+
+    result = deny_result(exc)
+
+    sc = result.structuredContent
+    assert (sc["reason"], sc["recover"], sc["retryable"]) == (_DIR_REFUSED_REASON, "stop_and_report", False)
+    assert sc["detail"] == str(exc)
+    words = sc["next_step"]
+    assert [item.text for item in result.content[1:]] == [words]
+    for phrase in ("stop", "nothing was written", "report", ".coherence/effect-reconciler.json", "restart", "other route"):
+        assert phrase in words.lower(), phrase
+    for phrase in ("symlink", "real directory", "mount", "retry"):
+        assert phrase not in words.lower(), phrase
 
 
 def test_a_split_pair_refusal_keeps_the_stale_view_answer():
@@ -1255,3 +1283,171 @@ def test_a_vocabulary_reason_with_no_row_fails_closed_rather_than_raising(monkey
 
     assert (rowless.structuredContent["reason"], rowless.structuredContent["recover"]) == ("internal_error", "none")
     assert unranked.structuredContent["reason"] == "handoff_newer"
+
+
+# --- the effect tools' rows ----------------------------------------------------
+
+#: FROZEN duplicate (never read off the code under test): the recover verb each
+#: effect reason answers. None is retryable, and none is ``internal_error``.
+_EFFECT_RECOVER = {
+    "effect_outcome_unknown": "reconcile",
+    "effect_already_confirmed": "effect_done",
+    "effect_key_rejected": "new_key",
+    "effect_payload_mismatch": "check_key",
+    "effect_basis_stale": "reread_and_decide",
+    "effect_not_found": "check_key",
+    "effect_not_owner": "stop_and_report",
+    "effect_reconciler_only": "stop_and_report",
+    "effect_already_settled": "check_state",
+    "effect_input_invalid": "fix_input",
+    "effect_record_unsupported": "stop_and_report",
+}
+
+
+def test_the_effect_table_has_one_row_for_every_effect_reason_and_no_other() -> None:
+    """The rows are keyed by exactly the effect vocabulary, which the frozen
+    table above also covers. Prevents an effect reason added to the
+    vocabulary reaching an agent as ``internal_error``."""
+    assert set(deny.EFFECT_REFUSALS) == EFFECT_REASONS == set(_EFFECT_RECOVER)
+
+
+@pytest.mark.parametrize("reason", sorted(_EFFECT_RECOVER))
+def test_every_effect_refusal_is_a_typed_deny_with_its_verb_and_a_next_step(reason: str) -> None:
+    result = effect_refusal_result(reason, "refused", {"key": "k", "state": "unknown"})
+
+    body = result.structuredContent
+    assert result.isError is True
+    assert (body["reason"], body["recover"], body["retryable"]) == (reason, _EFFECT_RECOVER[reason], False)
+    assert body["reason"] != "internal_error"
+    assert isinstance(body["next_step"], str) and body["next_step"]
+    assert (body["key"], body["state"], body["detail"]) == ("k", "unknown", "refused")
+
+
+@pytest.mark.parametrize("reason", ["effect_bogus", "handoff_not_held", None, 3])
+def test_an_effect_refusal_reason_outside_the_vocabulary_fails_closed(reason: object) -> None:
+    """A reason the effect table has no row for, a handoff reason included,
+    answers ``internal_error``; a ``reason`` among the extra fields never
+    reaches the top level."""
+    result = effect_refusal_result(reason, "refused", {"reason": "effect_already_confirmed"})
+
+    assert (result.structuredContent["reason"], result.structuredContent["recover"]) == ("internal_error", "none")
+
+
+def test_the_effect_tools_own_raises_answer_their_rows() -> None:
+    """An input outside its bounds names the input; a registry that keeps no
+    effect records is a stop. Neither is the shared table's internal_error."""
+    invalid = effect_deny_result(EffectInputInvalid("basis", "basis member 0 is outside its bounds"), "begin")
+    unsupported = effect_deny_result(EffectRecordUnsupported("no records"), "settle")
+
+    assert (invalid.structuredContent["reason"], invalid.structuredContent["recover"]) == (
+        "effect_input_invalid", "fix_input",
+    )
+    assert invalid.structuredContent["input"] == "basis"
+    assert (unsupported.structuredContent["reason"], unsupported.structuredContent["recover"]) == (
+        "effect_record_unsupported", "stop_and_report",
+    )
+
+
+def test_a_subclass_of_an_effect_raise_does_not_inherit_its_row() -> None:
+    class _Narrower(EffectInputInvalid):
+        pass
+
+    assert effect_deny_result(_Narrower("key", "d"), "begin").structuredContent["reason"] == "internal_error"
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_an_unconfirmed_begin_or_settle_says_do_not_fire_and_begin_the_same_key_again(verb: str) -> None:
+    """Retryable, since the same call again is safe, but the verb is
+    ``begin_again``, never the shared ``read_then_retry``, which names no
+    effect; the next step says not to fire first."""
+    result = effect_deny_result(CommitUnconfirmed("may have landed"), verb)
+
+    body = result.structuredContent
+    assert (body["reason"], body["recover"], body["retryable"]) == ("commit_unconfirmed", "begin_again", True)
+    assert body["next_step"].startswith("Do not fire the effect")
+    assert "Call swg_effect_begin" in body["next_step"] and "same key" in body["next_step"]
+    assert body["detail"] == "may have landed"
+
+
+def test_the_outcome_unknown_row_says_do_not_fire_do_not_begin_again_and_do_not_change_the_key() -> None:
+    step = effect_refusal_result("effect_outcome_unknown", "d", {}).structuredContent["next_step"]
+
+    for words in ("Do not fire the effect", "do not begin this key again", "do not change the key"):
+        assert words in step, words
+    assert "effect_reconciler_only" in step and "report the key" in step
+
+
+def test_the_not_found_row_says_a_lost_record_may_hide_a_fired_effect_and_not_to_fire_or_begin_again() -> None:
+    """A settle answers ``effect_not_found`` after its effect fired when the
+    record was lost, as a ``durable=false`` begin's is across a coordinator
+    restart. A row that read as a mistyped key alone would send the agent to
+    begin the key again, or under a new key, and fire the effect twice."""
+    step = effect_refusal_result("effect_not_found", "d", {}).structuredContent["next_step"]
+
+    for words in (
+        "durable=false", "may already have fired", "do not fire it again",
+        "do not begin this key again", "do not begin it under a new key", "Report the key",
+    ):
+        assert words in step, words
+
+
+def test_the_unconfirmed_begin_step_never_reads_an_outcome_unknown_answer_as_proof_nothing_fired() -> None:
+    """A begin of a recorded key answers ``effect_outcome_unknown`` for any
+    record still unknown, an earlier begin's that fired included, and the
+    answer cannot tell which. The step sends the agent to that refusal's own
+    next step, and never says the effect did not fire."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), "begin").structuredContent["next_step"]
+
+    assert "did not fire" not in step
+    assert "follow that refusal's own next step, effect_outcome_unknown included" in step
+    assert "an earlier begin of the same key that may have fired the effect" in step
+
+
+def test_the_unconfirmed_settle_step_reads_an_admitted_or_stale_probe_as_a_lost_record() -> None:
+    """After a lost settle the effect already fired. A probe begin that is then
+    admitted, or refused stale (only a key with no record can be), means the
+    record was lost: firing on that admission would fire the effect twice."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), "settle").structuredContent["next_step"]
+
+    assert (
+        "If that begin is admitted instead, or refused effect_basis_stale, the key's record was "
+        "lost after your effect fired"
+    ) in step
+    assert "do not fire it again, and do not begin the key again or under a new key" in step
+    assert "Settle an admitted key with the outcome you already know" in step
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_a_second_lost_answer_stops_instead_of_retrying_again(verb: str) -> None:
+    """The row is retryable once; a coordinator fault that loses every answer
+    must not loop the agent."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), verb).structuredContent["next_step"]
+
+    assert "answers commit_unconfirmed again, do not fire and do not call it again" in step
+
+
+def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
+    """Another attempt of the same session may hold the key and be firing it:
+    a rejected settle on no evidence yet sends the agent to a new key, and the
+    effect fires twice."""
+    step = effect_refusal_result("effect_outcome_unknown", "d", {}).structuredContent["next_step"]
+
+    assert "rejected only if it did not happen and cannot still happen" in step
+    assert "or may still happen, stop and report" in step
+
+
+def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:
+    step = effect_refusal_result("effect_payload_mismatch", "d", {}).structuredContent["next_step"]
+
+    assert step.startswith("Do not fire the effect")
+    assert step.index("must not fire under any key") < step.index("takes a new key")
+    assert "with state confirmed that step is done" in step
+
+
+@pytest.mark.parametrize("reason", sorted(_EFFECT_RECOVER))
+def test_no_effect_row_tells_the_agent_to_fire(reason: str) -> None:
+    """Every row's next step opens with what did not happen or must not:
+    never an instruction to fire."""
+    step = effect_refusal_result(reason, "d", {}).structuredContent["next_step"]
+
+    assert step.startswith(("Do not fire", "Nothing changed", "Nothing was recorded")), step

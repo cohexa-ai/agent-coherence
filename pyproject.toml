@@ -61,6 +61,14 @@ agent-coherence-transfer = "ccs.cli.coherence_handoff:transfer_main"
 agent-coherence-accept = "ccs.cli.coherence_handoff:accept_main"
 agent-coherence-decline = "ccs.cli.coherence_handoff:decline_main"
 agent-coherence-withdraw = "ccs.cli.coherence_handoff:withdraw_main"
+# The effect reconciler's verbs. identity mints a reconciler session and prints
+# the line to write into .coherence/effect-reconciler.json; settle and record
+# act as the session --session names (required, with no fallback to
+# CLAUDE_CODE_SESSION_ID) and present its stored caller principal. Served by
+# the Python coordinator only: against the Node coordinator they exit 4.
+agent-coherence-effect-identity = "ccs.cli.coherence_effect:identity_main"
+agent-coherence-effect-settle = "ccs.cli.coherence_effect:settle_main"
+agent-coherence-effect-record = "ccs.cli.coherence_effect:record_main"
 # Scans workspace CLAUDE.md for prose tool-class rules ("use rg, not grep",
 # "never sudo") and proposes permissions.deny entries. Flag-only by default;
 # --apply writes to settings.local.json after a confirmation prompt.

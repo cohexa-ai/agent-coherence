@@ -66,7 +66,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -115,6 +115,7 @@ from ccs.adapters.claude_code.door import (
     resolve_requested,
     stored_file_policy,
 )
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
@@ -175,11 +176,18 @@ from ccs.core.basis import (
     BasisCheckAnswer,
     BasisCommitAnswer,
     BasisMember,
+    EffectBasisMember,
     TargetRefusal,
 )
 from ccs.core.clock import monotonic_seconds
 from ccs.core.commit_landing import FileProbe, ProbeFailed, probe_file
 from ccs.core.disk_spelling import native_spelling
+from ccs.core.effect_wire import (
+    BeginOutcome,
+    begin_outcome_to_wire,
+    record_answer_to_wire,
+    settle_outcome_to_wire,
+)
 from ccs.core.exceptions import (
     BIND_CAUSE_FOLD_PROFILE,
     CALLER_PRINCIPAL_ABSENT_REASON,
@@ -187,6 +195,7 @@ from ccs.core.exceptions import (
     CHECKPOINT_UNKNOWN_REASON,
     COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     GIVER_FENCED_REASON,
     HANDLER_FAILURE_REASON_PREFIX,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
@@ -221,6 +230,8 @@ from ccs.core.exceptions import (
     CommitLanding,
     CommitNotAllowed,
     CommitUnconfirmed,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -246,6 +257,7 @@ from ccs.core.types import (
     Artifact,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginRefused,
     FenceComparands,
     InvalidationSignal,
     MultiCommitConflict,
@@ -257,6 +269,10 @@ from ccs.core.types import (
     VersionedContent,
     VersionedReadRejection,
     WorkspaceRestoreWrite,
+    check_effect_key,
+    check_evidence_digest,
+    check_payload_digest,
+    check_settled_as,
 )
 
 logger = logging.getLogger(__name__)
@@ -595,6 +611,11 @@ class PrincipalPosture(Enum):
     #: One request is refused without a principal whatever identity it names:
     #: a pre-edit that opts in with ``if_unheld: true``.
     REQUIRE = "require"
+    #: Refuse an absent principal whatever identity the request names, decided
+    #: from the request alone before any binding is read, and refuse a foreign
+    #: one. For routes no client older than the principal sends, where what a
+    #: request may do rests on proving the identity it names.
+    REQUIRE_PRESENTED = "require_presented"
     #: Admit an absent principal, bound identity or not, and count it (a local
     #: diagnostic, not a flip trigger — KTD4); refuse a foreign one, so a
     #: presented principal is always CHECKED, never ignored.
@@ -613,6 +634,7 @@ class RoutePrincipalPosture:
 
 
 _REQUIRE = PrincipalPosture.REQUIRE
+_REQUIRE_PRESENTED = PrincipalPosture.REQUIRE_PRESENTED
 _ACCEPT = PrincipalPosture.ACCEPT
 
 _CALLER_PRINCIPAL_POSTURE: dict[tuple[str, str], RoutePrincipalPosture] = {
@@ -771,22 +793,42 @@ _CALLER_PRINCIPAL_POSTURE: dict[tuple[str, str], RoutePrincipalPosture] = {
         "the optimistic commit under a recorded basis: bumps the target's "
         "version and records last_writer_id under the named identity, and "
         "completes or overtakes a handoff of the target as that identity")),
+    # -- the effect-outcome record --------------------------------------------
+    # No client older than the principal calls these, so none admits an absent
+    # principal for an identity nobody claimed.
+    ("POST", "/hooks/effect-begin"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "records an effect key with the named identity as its owner, the one "
+        "identity that may settle it while no reconciler is named. Without a "
+        "principal any bearer holder could begin a key as another session, "
+        "own its settle, and park it unknown")),
+    ("POST", "/hooks/effect-settle"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "records an effect's outcome as the named identity. While a reconciler "
+        "is named only the reconciler may settle, and while none is only the "
+        "identity that began the key; without a principal any bearer holder "
+        "could settle as either, and mark an effect that ran as rejected")),
+    ("POST", "/hooks/effect-record"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "reads an effect record, which names its owner and its settler. It "
+        "writes nothing, and is served on the posture of the two routes that "
+        "write one, so every effect route proves the identity it names")),
 }
 """Route -> caller-principal posture, over EVERY route that reads a
 ``session_id`` and no other. The require-class harm is what an absent
 principal admits for an identity a client has CLAIMED; a request naming an
 identity nobody claimed (a client predating the principal) is admitted and
-counted on every class, as it was before, except a pre-edit that opts in with
-``if_unheld: true``, which is refused without a principal whatever identity it
-names. An accept-class entry states what an absent principal is nonetheless
+counted on the require and accept classes (the mint reads no principal), as it
+was before, with two exceptions that refuse an absent principal whatever
+identity the request names: a pre-edit that opts in
+with ``if_unheld: true``, and every route of the require-presented class (the
+effect begin, settle and record routes). An accept-class entry states what an absent principal is nonetheless
 ALLOWED to do there — the accepted behaviour, not only the harm it rules out.
 The lookup in :func:`_admit_caller` has no
 default: a route missing here fails loudly (500) rather than falling to a
 residual class, and a test pins the key set to the routes that read one."""
 
-# Sent for a session that IS bound, and for an opted-in pre-edit whatever
-# session it names; any other request from a session nobody claimed is
-# admitted without a principal.
+# Sent on a require-class route for a session that IS bound, and, whatever
+# session it names, for an opted-in pre-edit and for any request to a
+# require-presented route; an accept-class request, or a require-class one from
+# a session nobody claimed, is admitted without a principal.
 _CALLER_PRINCIPAL_ABSENT_ERROR = (
     f"missing {CALLER_PRINCIPAL_HEADER} header: this route requires the caller "
     f"principal that POST /principal/claim bound to the session_id it names "
@@ -826,10 +868,11 @@ def _admit_caller(
     :meth:`PresentedCaller.attributed_agent_id`, which owns the rule: a
     presented principal must be the bound one; none may be presented only for
     an identity nobody has claimed. An accept-class request presenting none is
-    admitted under the unverified derivation. Every admission without a
-    principal — accept-class, or require-class on an unbound identity — is
-    counted (a local diagnostic, KTD4); every refusal is counted separately and
-    logged, by :func:`_refuse_caller`.
+    admitted under the unverified derivation; a require-presented one is
+    refused, from the request alone, whatever identity it names. Every
+    admission without a principal — accept-class, or require-class on an
+    unbound identity — is counted (a local diagnostic); every refusal is
+    counted separately and logged, by :func:`_refuse_caller`.
 
     The gate runs BEFORE any handler mutation — the display-name registration,
     the heartbeat, the re-grounding flag, a notice drain, a grant — so a
@@ -848,6 +891,9 @@ def _admit_caller(
     if posture is PrincipalPosture.ACCEPT and presented.principal is None:
         coordinator.increment_caller_principal_absent()
         return unverified
+    if posture is PrincipalPosture.REQUIRE_PRESENTED and presented.principal is None:
+        _refuse_caller(req, coordinator, CALLER_PRINCIPAL_ABSENT_REASON)
+        return None
     try:
         agent_id = _attributed_within_deadline(req, coordinator, presented)
     except CallerPrincipalRefused as exc:
@@ -1461,6 +1507,10 @@ class CoordinatorHTTPServer:
             # The basis check and the commit under a basis, on the same rule.
             "basis_check_total": 0,
             "basis_commit_total": 0,
+            # The three effect-record routes, on the same rule.
+            "effect_begin_total": 0,
+            "effect_settle_total": 0,
+            "effect_record_total": 0,
         }
         self._endpoint_counters_lock = threading.Lock()
 
@@ -1623,6 +1673,9 @@ class CoordinatorHTTPServer:
         db_path = self.coordinator_root / ".coherence" / "state.db"
         selection = read_backend_selection()
         start = check_start(self.coordinator_root, selection.kind, state_log is not None)
+        # Read at every start, before any store is opened: a file that names
+        # no single reconciler refuses the start rather than naming none.
+        self.effect_reconciler: UUID | None = read_effect_reconciler(self.coordinator_root)
         # Kept for /status: the backend this coordinator serves from.
         self.registry_backend: str = selection.kind
         # SQLite keeps every argument it always had. Postgres takes none of
@@ -1682,7 +1735,7 @@ class CoordinatorHTTPServer:
         # reads the profile before the untracked fast path, which must not
         # wait on the registry lock a long registry call may hold.
         self.fold_index_profile: FoldProfile | None = self.registry.fold_index_profile
-        self.service = CoordinatorService(self.registry)
+        self.service = CoordinatorService(self.registry, effect_reconciler=self.effect_reconciler)
         self.policy = TrackedArtifactPolicy.load(self.coordinator_root)
 
         # Shared secret (auth) — generated on first spawn, persisted across restarts.
@@ -2800,12 +2853,13 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
             # transfer encoding is not supported by http.server in any
             # case, so a missing/zero Content-Length already short-circuits
             # above.
-            if n > MAX_REQUEST_BODY_BYTES:
+            cap = _REQUEST_BODY_CAPS.get(self._route_key, MAX_REQUEST_BODY_BYTES)
+            if n > cap:
                 self._json(
                     413,
                     {
                         "error": (
-                            f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes "
+                            f"request body exceeds {cap} bytes "
                             f"(Content-Length={n})"
                         )
                     },
@@ -4252,6 +4306,362 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     _run_or_degrade(
         req, coordinator, work, degraded_response=_BASIS_COMMIT_DEGRADED_RESPONSE, effects=effects,
     )
+
+
+# ----------------------------------------------------------------------
+# POST /hooks/effect-begin, /hooks/effect-settle and /hooks/effect-record
+# ----------------------------------------------------------------------
+#
+# The effect-outcome record over HTTP. A caller begins a key before an
+# irreversible effect runs, settles it with the outcome it reconciled after,
+# and reads it back. The service and the registry decide every answer; these
+# routes add the strict schema, the request door for the basis paths, a
+# principal posture that requires a presented principal, and an answer for
+# every state the coordinator cannot confirm in time. A begin or settle that
+# may have landed never answers ``ok: true``. Python coordinator only: the
+# Node backend answers 404.
+
+_EFFECT_BEGIN_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-begin")
+_EFFECT_SETTLE_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-settle")
+_EFFECT_RECORD_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-record")
+_EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {_EFFECT_BEGIN_ROUTE, _EFFECT_SETTLE_ROUTE, _EFFECT_RECORD_ROUTE}
+)
+
+_EFFECT_RECORD_FIELDS: frozenset[str] = frozenset({"session_id", "agent_id", "key"})
+_EFFECT_BEGIN_FIELDS: frozenset[str] = _EFFECT_RECORD_FIELDS | {"payload_digest", "basis"}
+_EFFECT_SETTLE_FIELDS: frozenset[str] = _EFFECT_RECORD_FIELDS | {"settled_as", "evidence_digest"}
+_EFFECT_MEMBER_FIELDS: frozenset[str] = frozenset(
+    {"path", "version", "owner_generation", "registration", "name_kind"}
+)
+"""The strict schema of the three routes and of a basis member. Any other field
+is a 400 naming it, ``agentId``, ``subagent_id`` and a member's
+``content_hash`` included."""
+
+EFFECT_BEGIN_MAX_BODY_BYTES = 1024 * 1024
+"""The body cap of ``/hooks/effect-begin``; every other route keeps
+:data:`MAX_REQUEST_BODY_BYTES`. The largest basis the service admits is 64
+members whose paths are each at :data:`MAX_PATH_LEN` characters, and a
+character JSON escapes as a surrogate pair takes 12 bytes: about 786 KB, plus
+a key of at most 255 bytes and the envelope. A smaller cap would refuse with
+413 a begin the service admits in process."""
+
+_REQUEST_BODY_CAPS: dict[tuple[str, str], int] = {_EFFECT_BEGIN_ROUTE: EFFECT_BEGIN_MAX_BODY_BYTES}
+"""The routes whose body cap is not :data:`MAX_REQUEST_BODY_BYTES`."""
+
+_EFFECT_MEMBER_RULE = (
+    "must be an object of path, version and, optionally, owner_generation, "
+    "registration and name_kind: a path, a version of at least 1, a "
+    "generation of at least 0 or null, a registration UUID or null, and "
+    "file or key"
+)
+
+_EFFECT_WIRE_INPUTS: dict[str, str] = {"basis_members": "basis"}
+"""The request field an input the service names is sent as, where the two
+differ."""
+
+
+def _effect_unconfirmed(held_by: str) -> dict:
+    """A begin's or settle's answer when it may have landed: never ``ok:
+    true``, which a client reads as admitted, and no reason a client reads
+    as nothing written."""
+    return {"ok": False, "degraded": True, "reason": COMMIT_UNCONFIRMED_REASON, "held_by": held_by}
+
+
+_EFFECT_WRITE_DEGRADED_RESPONSE: dict = _effect_unconfirmed("watchdog_timeout")
+"""``/hooks/effect-begin`` and ``/hooks/effect-settle`` answered by the
+watchdog: the work may have won the registry lock and may still land."""
+
+_EFFECT_WRITE_INTERNAL_RESPONSE: dict = _effect_unconfirmed("handler_error")
+"""The same two routes when their work or their gate raised, possibly after
+the write landed (a Postgres store's ``CasRetryable`` or ``CasIndeterminate``
+included)."""
+
+_EFFECT_RECORD_DEGRADED_RESPONSE: dict = {"ok": False, "degraded": True}
+"""``/hooks/effect-record`` cut short or raising: no record and no reason, so
+a client reads it as no answer, never as a key never begun."""
+
+_EFFECT_UNSUPPORTED_ANSWER: dict = {"ok": False, "reason": EFFECT_RECORD_UNSUPPORTED_REASON}
+"""Any effect route on a registry that keeps no effect records: nothing
+reached it."""
+
+
+@dataclass(frozen=True)
+class _EffectCaller:
+    """What every effect request carries: who acts, and the key."""
+
+    session_id: str
+    subagent_id: str | None
+    key: str
+
+
+@dataclass(frozen=True)
+class _EffectBeginRequest:
+    caller: _EffectCaller
+    payload_digest: str
+    basis: tuple[tuple[EffectBasisMember, RequestName], ...]
+
+
+@dataclass(frozen=True)
+class _EffectSettleRequest:
+    caller: _EffectCaller
+    settled_as: str
+    evidence_digest: str
+
+
+@dataclass(frozen=True)
+class _EffectRecordRequest:
+    caller: _EffectCaller
+
+
+_EffectRequest = _EffectBeginRequest | _EffectSettleRequest | _EffectRecordRequest
+
+
+@dataclass(frozen=True)
+class _EffectCall:
+    """The caller's session-level identity, which the service records as the
+    owner or settler, and the watchdog's abort."""
+
+    identity: UUID
+    abort: WatchdogAbort
+
+
+@dataclass(frozen=True)
+class _EffectRoute:
+    """One effect route: how it reads a request, what its work does, and what
+    the watchdog answers in its place."""
+
+    read: Callable[[dict, CoordinatorHTTPServer], _EffectRequest]
+    act: Callable[[CoordinatorHTTPServer, Any, _EffectCall], dict]
+    degraded: dict
+
+
+def _effect_input_body(exc: EffectInputInvalid) -> dict:
+    """The 400 for a refused effect input: its fixed text, the reason and the
+    field, never the value."""
+    field = _EFFECT_WIRE_INPUTS.get(exc.input_name, exc.input_name)
+    return {"error": str(exc), "reason": exc.reason, "input": field}
+
+
+def _present(body: dict, name: str) -> object:
+    """``body[name]``, or the refusal naming it as missing."""
+    if name not in body:
+        raise EffectInputInvalid(name, f"missing {name}")
+    return body[name]
+
+
+def _read_effect_caller(body: dict, fields: frozenset[str]) -> _EffectCaller:
+    """The session, the key and the subagent id, checked in that order after
+    the schema; raises :class:`EffectInputInvalid` naming the first refused
+    field. A malformed subagent id is refused, never read as the parent."""
+    refused = validate_session_id(body.get("session_id"))
+    if refused:
+        raise EffectInputInvalid("session_id", refused[1])
+    unknown = sorted(set(body) - fields)
+    if unknown:
+        raise EffectInputInvalid(unknown[0], f"unknown field: this route reads only {', '.join(sorted(fields))}")
+    key = check_effect_key(_present(body, "key"))
+    if has_malformed_subagent_id(body):
+        raise EffectInputInvalid("agent_id", _MALFORMED_SUBAGENT_ERROR)
+    return _EffectCaller(body["session_id"], read_subagent_id(body), key)
+
+
+def _effect_member(raw: dict, name: RequestName) -> EffectBasisMember | None:
+    """The member ``raw`` describes under ``name``, or ``None`` when one of
+    its values is out of bounds. The constructor's own message repeats the
+    value, so it is dropped here."""
+    try:
+        return EffectBasisMember(
+            name.requested, raw["version"],
+            owner_generation=raw.get("owner_generation"),
+            registration=raw.get("registration"), name_kind=name.kind,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_effect_member(
+    raw: object, coordinator: CoordinatorHTTPServer, index: int
+) -> tuple[EffectBasisMember, RequestName]:
+    """One basis member and its request name, through the door every
+    path-taking route uses; a lookup only, made later. A member the
+    coordinator does not track is refused: the begin's stale check treats
+    every member as tracked, so a refusal for it would never clear."""
+    refused = EffectInputInvalid("basis", f"basis[{index}] {_EFFECT_MEMBER_RULE}")
+    if not isinstance(raw, dict) or not set(raw) <= _EFFECT_MEMBER_FIELDS or "version" not in raw:
+        raise refused
+    if raw.get("name_kind", "file") not in ("file", "key"):
+        raise refused
+    name = _read_request_name(raw, coordinator)
+    if isinstance(name, str):
+        raise EffectInputInvalid("basis", f"basis[{index}].path: {name}")
+    member = _effect_member(raw, name)
+    if member is None:
+        raise refused
+    if not is_tracked_request(coordinator, name):
+        raise EffectInputInvalid("basis", f"basis[{index}] names a path this coordinator does not track")
+    return member, name
+
+
+def _read_effect_basis(
+    raw: object, coordinator: CoordinatorHTTPServer
+) -> tuple[tuple[EffectBasisMember, RequestName], ...]:
+    """The basis: 1 to :data:`BASIS_MAX_MEMBERS` members, no two reaching one
+    row as far as the request shows."""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= BASIS_MAX_MEMBERS:
+        raise EffectInputInvalid("basis", f"basis must be a list of 1 to {BASIS_MAX_MEMBERS} members")
+    read: list[tuple[EffectBasisMember, RequestName]] = []
+    for index, item in enumerate(raw):
+        entry = _read_effect_member(item, coordinator, index)
+        if any(_names_one_row(entry, earlier) for earlier in read):
+            raise EffectInputInvalid(
+                "basis", f"basis[{index}] names a path, file or registration an earlier member names"
+            )
+        read.append(entry)
+    return tuple(read)
+
+
+def _read_effect_begin(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectBeginRequest:
+    caller = _read_effect_caller(body, _EFFECT_BEGIN_FIELDS)
+    payload_digest = check_payload_digest(_present(body, "payload_digest"))
+    basis = _read_effect_basis(_present(body, "basis"), coordinator)
+    return _EffectBeginRequest(caller, payload_digest, basis)
+
+
+def _read_effect_settle(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectSettleRequest:
+    caller = _read_effect_caller(body, _EFFECT_SETTLE_FIELDS)
+    settled_as = check_settled_as(_present(body, "settled_as"))
+    evidence_digest = check_evidence_digest(_present(body, "evidence_digest"))
+    return _EffectSettleRequest(caller, settled_as, evidence_digest)
+
+
+def _read_effect_record(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectRecordRequest:
+    return _EffectRecordRequest(_read_effect_caller(body, _EFFECT_RECORD_FIELDS))
+
+
+def _stored_member(
+    coordinator: CoordinatorHTTPServer, member: EffectBasisMember, name: RequestName
+) -> EffectBasisMember:
+    """``member`` under the name of the row its request name reaches, so the
+    store finds the row the caller read whatever spelling it sent. A name
+    that reaches no row keeps its tidied form and reads as stale. The
+    registration stays as sent."""
+    artifact_id = find_requested(coordinator, name)
+    artifact = None if artifact_id is None else coordinator.registry.get_artifact(artifact_id)
+    return replace(member, path=name.name if artifact is None else artifact.name)
+
+
+def _begin_answer(outcome: BeginOutcome, sent: Mapping[EffectBasisMember, EffectBasisMember]) -> dict:
+    """The begin's wire answer, each stale member as the caller sent it."""
+    if isinstance(outcome, EffectBeginRefused) and outcome.stale_members:
+        stale = tuple(sent.get(member, member) for member in outcome.stale_members)
+        outcome = replace(outcome, stale_members=stale)
+    return begin_outcome_to_wire(outcome)
+
+
+def _act_effect_begin(
+    coordinator: CoordinatorHTTPServer, request: _EffectBeginRequest, call: _EffectCall
+) -> dict:
+    """Resolve the basis, then begin: the lookups run in the watched work, so
+    they share the route's deadline and its degraded answer."""
+    sent = {_stored_member(coordinator, member, name): member for member, name in request.basis}
+    outcome = coordinator.service.effect_begin(
+        request.caller.key, payload_digest=request.payload_digest, basis_members=list(sent),
+        caller=call.identity, begun_at=_payloads.now_unix(), abort=call.abort,
+    )
+    return _begin_answer(outcome, sent)
+
+
+def _act_effect_settle(
+    coordinator: CoordinatorHTTPServer, request: _EffectSettleRequest, call: _EffectCall
+) -> dict:
+    outcome = coordinator.service.effect_settle(
+        request.caller.key, caller=call.identity, settled_as=request.settled_as,
+        evidence_digest=request.evidence_digest, settled_at=_payloads.now_unix(), abort=call.abort,
+    )
+    return settle_outcome_to_wire(outcome)
+
+
+def _act_effect_record(
+    coordinator: CoordinatorHTTPServer, request: _EffectRecordRequest, call: _EffectCall
+) -> dict:
+    return record_answer_to_wire(coordinator.service.get_effect_record(request.caller.key, abort=call.abort))
+
+
+_EFFECT_BEGIN = _EffectRoute(_read_effect_begin, _act_effect_begin, _EFFECT_WRITE_DEGRADED_RESPONSE)
+_EFFECT_SETTLE = _EffectRoute(_read_effect_settle, _act_effect_settle, _EFFECT_WRITE_DEGRADED_RESPONSE)
+_EFFECT_RECORD = _EffectRoute(_read_effect_record, _act_effect_record, _EFFECT_RECORD_DEGRADED_RESPONSE)
+
+
+def _serve_effect(req: _RequestProtocol, coordinator: CoordinatorHTTPServer, route: _EffectRoute) -> None:
+    """Read and check the request, admit its caller, then run the route's work
+    under the watchdog with its abort. A refused input answers 400 before the
+    caller is admitted; the gate refuses an absent principal from the request
+    alone; nothing reads the registry before both."""
+    body = req._read_json()
+    if body is None:
+        return
+    try:
+        request = route.read(body, coordinator)
+    except EffectInputInvalid as exc:
+        req._json(400, _effect_input_body(exc))
+        return
+    caller = request.caller
+    if _admit_caller(req, coordinator, _presented_caller(req, caller.session_id, caller.subagent_id)) is None:
+        return
+    call = _EffectCall(caller_principal_identity(caller.session_id), WatchdogAbort())
+
+    def work() -> dict:
+        try:
+            return route.act(coordinator, request, call)
+        except EffectRecordUnsupported:
+            return dict(_EFFECT_UNSUPPORTED_ANSWER)
+
+    _run_or_degrade(req, coordinator, work, degraded_response=route.degraded, abort=call.abort)
+
+
+def _handle_effect_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-begin — record an effect's key before it runs.
+
+    Request::
+
+        {"session_id": "<uuid>", "agent_id": "<subagent id>",   # agent_id optional
+         "key": "<1-255 UTF-8 bytes>", "payload_digest": "<64 hex>",
+         "basis": [{"path": "<tracked path>", "version": <int >= 1>,
+                    "owner_generation": <int >= 0 | null>,
+                    "registration": "<uuid>" | null, "name_kind": "file"|"key"}, ...]}
+
+    Answers, HTTP 200: ``{"ok": true, "record", "durable"}`` for an admitted
+    begin, and ``{"ok": false, "reason", "record", "stale_members"}`` for a
+    refused one, each stale member as the caller sent it. The owner is the
+    caller's session-level identity: a subagent id is checked, never folded
+    in. A refused input is HTTP 400 ``{"error", "reason":
+    "effect_input_invalid", "input"}``. An answer that may have landed is
+    ``{"ok": false, "degraded": true, "reason": "commit_unconfirmed",
+    "held_by"}``. Registers no session. Refused during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_BEGIN)
+
+
+def _handle_effect_settle(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-settle — record the outcome reconciled for a key.
+
+    Request: ``{session_id, agent_id?, key, settled_as, evidence_digest}``,
+    ``settled_as`` being ``confirmed`` or ``rejected``. Answers, HTTP 200:
+    ``{"ok": true, "record"}`` or ``{"ok": false, "reason", "record"}``.
+    While a reconciler is named only it settles; while none is, only the
+    identity that began the key. 400 and the degraded answer as for
+    :func:`_handle_effect_begin`. Refused during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_SETTLE)
+
+
+def _handle_effect_record(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-record — read a key's record.
+
+    Request: ``{session_id, agent_id?, key}``. Answers, HTTP 200: ``{"ok":
+    true, "record"}``, or ``{"ok": false, "reason": "effect_not_found",
+    "record": null}`` for a key never begun; cut short, ``{"ok": false,
+    "degraded": true}``. Writes nothing and serves during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_RECORD)
 
 
 def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
@@ -8776,6 +9186,11 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         # metrics tier and the degraded answer carry them too.
         "fold_profile": _advertised_fold_profile(coordinator.fold_profile),
         "fold_table_unicode": FOLD_TABLE_UNICODE_VERSION,
+        # Whether the workspace's reconciler file named a reconciler at this
+        # start, so only it may settle an effect record. Never the identity:
+        # a reconciler checks this before each pass, and the file can change
+        # under a coordinator that runs on.
+        "effect_reconciler_named": coordinator.effect_reconciler is not None,
         **coordinator.counters_snapshot(),
     }
 
@@ -9106,6 +9521,13 @@ _ROUTES: dict[tuple[str, str], Callable] = {
     # refused then. Python-only: the Node backend answers them 404.
     _BASIS_CHECK_ROUTE: _handle_basis_check,
     _BASIS_COMMIT_ROUTE: _handle_basis_commit,
+    # The effect-outcome record: begin, settle and read a key. Registered HERE
+    # so they ride the one dispatcher seam. Begin and settle write and are
+    # refused during a migration drain; the read serves. Python-only: the
+    # Node backend answers them 404.
+    _EFFECT_BEGIN_ROUTE: _handle_effect_begin,
+    _EFFECT_SETTLE_ROUTE: _handle_effect_settle,
+    _EFFECT_RECORD_ROUTE: _handle_effect_record,
     # WV plan Unit 3 — workspace-checkpoint endpoints. Registered HERE so they
     # ride the central verify_bearer + verify_host seam like every route. The
     # POST threads a watchdog abort Event into the service's abort_guard (the
@@ -9150,6 +9572,11 @@ _MIGRATION_REJECTED_ROUTES: set[tuple[str, str]] = {
     # The commit under a basis bumps the target's version: the same strand
     # hazard as /hooks/post-edit-cas. /basis/check writes nothing and serves.
     _BASIS_COMMIT_ROUTE,
+    # An effect begin records a key and a settle its outcome: letting either
+    # land mid-migration writes a record the imminent shutdown may strand on
+    # the old store. The read of a record writes nothing and serves.
+    _EFFECT_BEGIN_ROUTE,
+    _EFFECT_SETTLE_ROUTE,
     # WV Unit 5: the restore registration is a version-bumping write
     # initiation (its commit_all rides the same strand hazard). The restore
     # PROGRESS routes (/workspace/restore/status, /workspace/restore/member)
@@ -9183,6 +9610,9 @@ _ENDPOINT_COUNTER_NAMES: dict[tuple[str, str], str] = {
     ("POST", "/handoff/withdraw"): "handoff_withdraw_total",
     _BASIS_CHECK_ROUTE: "basis_check_total",
     _BASIS_COMMIT_ROUTE: "basis_commit_total",
+    _EFFECT_BEGIN_ROUTE: "effect_begin_total",
+    _EFFECT_SETTLE_ROUTE: "effect_settle_total",
+    _EFFECT_RECORD_ROUTE: "effect_record_total",
     # /admin/prepare-for-migration intentionally not counted — it
     # initiates shutdown, so counting it would never be observable via
     # subsequent /status calls (coordinator is already down).
@@ -9358,6 +9788,9 @@ _CALLER_GATE_DEGRADED_RESPONSE: dict[tuple[str, str], dict] = {
     ("POST", "/handoff/withdraw"): _HANDOFF_WITHDRAW_DEGRADED_RESPONSE,
     _BASIS_CHECK_ROUTE: _BASIS_CHECK_DEGRADED_RESPONSE,
     _BASIS_COMMIT_ROUTE: _BASIS_COMMIT_DEGRADED_RESPONSE,
+    _EFFECT_BEGIN_ROUTE: _EFFECT_WRITE_DEGRADED_RESPONSE,
+    _EFFECT_SETTLE_ROUTE: _EFFECT_WRITE_DEGRADED_RESPONSE,
+    _EFFECT_RECORD_ROUTE: _EFFECT_RECORD_DEGRADED_RESPONSE,
 }
 """What a route answers when its caller-principal gate cannot decide within the
 handler watchdog: exactly what its handler passes ``_run_or_degrade`` for a
@@ -9587,6 +10020,9 @@ _INTERNAL_ERROR_RESPONSE: dict[tuple[str, str], dict] = {
     _EFFECT_FENCE_ROUTE: _EFFECT_FENCE_INTERNAL_HOLD_RESPONSE,
     _BASIS_CHECK_ROUTE: _BASIS_CHECK_INTERNAL_HOLD_RESPONSE,
     _BASIS_COMMIT_ROUTE: _BASIS_COMMIT_INTERNAL_HOLD_RESPONSE,
+    _EFFECT_BEGIN_ROUTE: _EFFECT_WRITE_INTERNAL_RESPONSE,
+    _EFFECT_SETTLE_ROUTE: _EFFECT_WRITE_INTERNAL_RESPONSE,
+    _EFFECT_RECORD_ROUTE: _EFFECT_RECORD_DEGRADED_RESPONSE,
 }
 """The routes whose answer to a raise is a hold rather than the
 ``{"ok": false, "reason": "internal: <Type>"}`` envelope: a client branching
@@ -9625,6 +10061,12 @@ def _answer_handler_error(
     ``failed`` names what raised, for the log. Only the exception's own text
     reaches the log and only its TYPE reaches the body; the lookup's operands
     (a presented principal) are in neither."""
+    if isinstance(exc, EffectInputInvalid) and req._route_key in _EFFECT_ROUTES:
+        # A refusal the service typed, raised inside the work after the
+        # route's own checks (two spellings the door resolved to one row):
+        # nothing was stored, so it is the route's 400, never a failure.
+        req._json(400, _effect_input_body(exc))
+        return
     logger.exception("%s failed: %s", failed, exc)
     internal = _INTERNAL_ERROR_RESPONSE.get(req._route_key)
     if internal is not None:

@@ -1,0 +1,24 @@
+{
+  "name": "effect-record-node-settle-route-does-not-exist-404",
+  "description": "ASYMMETRY. The sibling Node coordinator does not serve /hooks/effect-settle and answers 404 with the shared error envelope, sent with the harness's valid bearer so the 404 is about routing rather than auth. The day Node serves the route this row goes red.",
+  "setup": {},
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-settle",
+    "body": {
+      "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "key": "corpus-effect-key",
+      "settled_as": "confirmed",
+      "evidence_digest": "efda397f8b5a3996bc4aa081e105919fd7edc360037fa382da313ef42dc9c9c7"
+    }
+  },
+  "expected": {
+    "status": 404,
+    "body": {
+      "error": "not found"
+    }
+  },
+  "backends": [
+    "node"
+  ]
+}

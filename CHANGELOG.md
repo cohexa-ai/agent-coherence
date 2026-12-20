@@ -271,11 +271,60 @@ Alpha — APIs may change before `v1.0`.
   record in its own process instead. The verbs live on a separate, optional
   registry capability, `EffectRecordStore` in
   `ccs.coordinator.registry_protocol`, so `RegistryBase` is unchanged and a
-  registry written against it needs nothing new. There is no HTTP route or
-  MCP tool for the record. The guide's "Effect-outcome record" section
+  registry written against it needs nothing new. The record is also served
+  over HTTP, from `CoherentVolume` and over MCP (see the next entry). The
+  guide's "Effect-outcome record" section
   documents every reason and what a caller does with it, and
   `tests/test_effect_records_docs.py` checks its reason table against
   `EFFECT_REASONS`.
+- **The effect-outcome record over HTTP, from `CoherentVolume` and over MCP,
+  and a reconciler a workspace names in `.coherence/`.** The Python
+  coordinator serves `POST /hooks/effect-begin`, `POST /hooks/effect-settle`
+  and `POST /hooks/effect-record` beside the effect fence. Each takes a strict
+  schema and requires the caller principal of the session it names, whether
+  or not that session has claimed one (`400` with `caller_principal_absent`
+  otherwise), and records that session's session-level identity as the owner
+  or settler. A begin answers `{"ok": true, "record", "durable"}`, or its
+  refusal with `reason`, `record` and `stale_members`; a settle answers
+  `{"ok": true, "record"}` or its refusal; a read answers the stored record
+  or `effect_not_found`. An input outside its bounds is a `400` with `reason`
+  `effect_input_invalid` naming the input, never its value; a begin or settle
+  the coordinator could not finish answers `degraded` with `reason`
+  `commit_unconfirmed`, and may have landed; a registry without records
+  answers `effect_record_unsupported`. A begin's body may be up to 1 MiB, so
+  64 basis members at the longest path fit; each basis path is looked up as a
+  read names it, and one the coordinator does not track is refused. Begin
+  and settle are refused during a migration drain, and the record is still
+  read. The Claude Code plugin's Node coordinator answers `404` on all three.
+  `CoherentVolume.effect_begin`, `effect_settle` and `get_effect_record` call
+  the routes as the volume's session, retry nothing, and raise
+  `CommitUnconfirmed`, `EffectInputInvalid` or `EffectRecordUnsupported`;
+  `read_with_version_generation(path, want_registration=True)` and
+  `last_read_registration` give a basis member its registration beside the
+  owner generation. The MCP server adds `swg_effect_begin(key, payload,
+  basis)` and `swg_effect_settle(key, settled_as, evidence)`, which makes
+  thirteen tools. They hash the payload and evidence text as UTF-8 and send
+  only the SHA-256, never storing, sending or logging the text, and answer
+  each refusal as a typed deny with its own `recover` verb; an answer that
+  may have landed is `commit_unconfirmed` with `recover: begin_again`.
+  `swg_read` reports `registration` when the coordinator reports one. A
+  workspace names its reconciler in `.coherence/effect-reconciler.json`,
+  `{"format": 1, "reconciler": "<identity>"}`, which every coordinator start
+  reads: while one is named, only that identity settles, and
+  `swg_effect_settle` stays listed and is refused `effect_reconciler_only`.
+  A file a start cannot read as one reconciler refuses the start with
+  `CoherenceDirRefused`, `kind` `effect_reconciler_invalid`, the fourth kind
+  in `COHERENCE_DIR_REFUSAL_KINDS`, and `agent-coherence-coordinator
+  --check-store` answers `coherence_dir_refused` for it. Every `/status` view
+  carries `effect_reconciler_named`, never the identity. Three console
+  scripts serve the reconciler: `agent-coherence-effect-identity` mints its
+  session and prints the identity and the line to write, and
+  `agent-coherence-effect-settle` and `agent-coherence-effect-record` settle
+  and read a key as the session their required `--session` names, presenting
+  its stored principal. On one host under one OS user the reconciler rule
+  separates writers that follow the protocol, not processes: the guide's
+  "Naming a reconciler" section states what any process of that user can do.
+  A new protocol corpus pins every route's answers on both coordinators.
 - **The backend conformance kit ships in the package, as
   `ccs.testing.backend_conformance.kit`.** A registry backend written outside
   this repository can run the same MUST-MATCH and declared-behaviour
@@ -315,10 +364,10 @@ Alpha — APIs may change before `v1.0`.
   `ccs.coordinator.postgres.provisioning.render_upgrade_sql` renders the
   script that moves a version-1 store to it in one transaction, keeping every
   row; a bind to a version-1 store is refused and the refusal names the
-  upgrade. No coordinator route serves the record, on either store, so only a
-  `CoordinatorService` built in your own process on the binding begins or
-  settles one. The Real Postgres job runs the shared effect-record contract
-  against it.
+  upgrade. A coordinator that keeps its state in Postgres serves the effect
+  routes from its tenant through the same service calls. The Real Postgres
+  job runs the shared effect-record contract against the binding, but not
+  yet the routes of a Postgres-backed coordinator.
 - **A coordinator can keep its state in a Postgres store you provision.** A
   coordinator reads three environment variables when it starts. With
   `CCS_REGISTRY_URL` set and not empty, it keeps its state in

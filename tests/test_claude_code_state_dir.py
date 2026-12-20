@@ -54,7 +54,8 @@ _DEADLINE_SEC = 5
 #: sidecar, a policy file, a name no coordinator uses, and one a ``.*`` glob
 #: misses.
 _ENTRY_NAMES = [
-    "server.pid", "hook.secret", ".gitignore", "state.db-wal", "tracked.yaml", "notes.txt", "..x",
+    "server.pid", "hook.secret", ".gitignore", "state.db-wal", "tracked.yaml", "effect-reconciler.json",
+    "notes.txt", "..x",
 ]
 
 

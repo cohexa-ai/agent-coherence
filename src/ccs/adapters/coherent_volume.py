@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import io
 import logging
@@ -59,9 +60,9 @@ import uuid
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypeVar
 
 from ccs.adapters.claude_code.coordinator_server import (
     parse_agent_id,
@@ -90,8 +91,9 @@ from ccs.cli._coherence_client import (
     coordinator_backend,
     decide_principal_recovery,
     escape_nonprintable,
+    http_status_from_error,
     principal_refusal_message,
-    principal_refusal_reason,
+    principal_refusal_reason_in,
     resolve_endpoint,
 )
 from ccs.cli._coherence_client import (
@@ -112,13 +114,24 @@ from ccs.core.basis import (
     BasisCommitAnswer,
     BasisMember,
     CommittedTarget,
+    EffectBasisMember,
     TargetRefusal,
 )
 from ccs.core.disk_spelling import native_spelling
+from ccs.core.effect_wire import (
+    BeginOutcome,
+    SettleOutcome,
+    begin_outcome_from_wire,
+    record_answer_from_wire,
+    settle_outcome_from_wire,
+)
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_CLAIMED_REASON,
     COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EFFECT_INPUT_INVALID_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     GIVER_FENCED_REASON,
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
@@ -142,6 +155,8 @@ from ccs.core.exceptions import (
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     HandoffPathsInvalid,
     InternalConcurrencyError,
@@ -158,6 +173,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.fence import confirmed_generation
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile, tidy_path
+from ccs.core.types import EffectBeginRefused, EffectRecord
 
 logger = logging.getLogger(__name__)
 
@@ -307,13 +323,16 @@ def _is_commit_leg(endpoint_path: str, payload: dict) -> bool:
     """Whether a request is a commit leg: write()'s ``success: true``
     post-edit (not the release it sends on the same route), the
     compare-and-swap of ``write_cas`` and ``write_cas_at``,
-    ``atomic_publish``'s batch commit, or ``commit_if_basis``'s commit under
-    a basis. Whether one of these reached the coordinator decides what a
-    strict volume raises when it gets no answer or an HTTP 5xx. Classified
+    ``atomic_publish``'s batch commit, ``commit_if_basis``'s commit under a
+    basis, or an effect begin or settle. Whether one of these reached the
+    coordinator decides what a strict volume raises when it gets no answer or
+    an HTTP 5xx. Classified
     here, by route, rather than by a keyword each caller passes, so every
     call keeps ``_post``'s two-argument shape, which stand-ins for ``_post``
     rely on."""
     if endpoint_path in ("/hooks/post-edit-cas", "/session/commit_all", _BASIS_COMMIT_ROUTE):
+        return True
+    if endpoint_path in _EFFECT_WRITE_ROUTES:
         return True
     return endpoint_path == "/hooks/post-edit" and payload.get("success") is True
 
@@ -530,10 +549,164 @@ def _basis_route_not_served_message(route: str) -> str:
     )
 
 
+_EFFECT_BEGIN_ROUTE = "/hooks/effect-begin"
+_EFFECT_SETTLE_ROUTE = "/hooks/effect-settle"
+_EFFECT_RECORD_ROUTE = "/hooks/effect-record"
+#: The routes that write an effect record: a commit leg each (see
+#: :func:`_is_commit_leg`), since an answer lost after sending may follow a
+#: record that landed.
+_EFFECT_WRITE_ROUTES = frozenset({_EFFECT_BEGIN_ROUTE, _EFFECT_SETTLE_ROUTE})
+#: The effect routes, which only the Python coordinator serves: a 404 on one
+#: raises :class:`~ccs.core.exceptions.EffectRecordUnsupported`, and its 400
+#: carries the refused input.
+_EFFECT_ROUTES = _EFFECT_WRITE_ROUTES | {_EFFECT_RECORD_ROUTE}
+_EFFECT_VERBS = {_EFFECT_BEGIN_ROUTE: "begin", _EFFECT_SETTLE_ROUTE: "settle"}
+
+
+def _effect_not_served_message(route: str) -> str:
+    """What an effect request raises
+    (:class:`~ccs.core.exceptions.EffectRecordUnsupported`) when the
+    coordinator does not serve its route or keeps no effect records."""
+    return (
+        f"the coordinator keeps no effect records for {route} (it does not serve the "
+        "route, or its registry keeps none), so nothing ran and nothing was recorded. "
+        "Only the Python coordinator serves the effect routes, on a registry that keeps "
+        "effect records."
+    )
+
+
+def _effect_not_recorded_message(route: str, detail: str) -> str:
+    """What a strict begin or settle raises
+    (:class:`~ccs.core.exceptions.CoordinatorUnreachable`) when it never left
+    this client. ``detail`` is the client's own text, never the coordinator's."""
+    return (
+        f"the effect {_EFFECT_VERBS[route]} did not land: the coordinator did not "
+        f"record it ({detail}). Nothing changed; do not run the effect on this answer."
+    )
+
+
+def _effect_unconfirmed_message(route: str) -> str:
+    """What a begin or settle raises
+    (:class:`~ccs.core.exceptions.CommitUnconfirmed`) when it may have landed:
+    no usable answer after the request may have arrived, an HTTP 5xx, the
+    coordinator's outcome-unknown answer, or an answer this client cannot
+    read. Built from constants: no coordinator text."""
+    if route == _EFFECT_BEGIN_ROUTE:
+        return (
+            "the effect begin could not be confirmed: the coordinator may have recorded "
+            "the key, so whether it is recorded is unknown. Do not run the effect on this "
+            "answer. Begin again with the same key. If the key is recorded, that begin "
+            "answers its record, effect_outcome_unknown for a record still unknown, and the "
+            "record cannot tell this begin from an earlier begin of the key that may have "
+            "run the effect: that answer never means the effect did not run."
+        )
+    return (
+        "the effect settle could not be confirmed: the coordinator may have recorded the "
+        "outcome, so whether it did is unknown. Read the key's record before settling "
+        "again: a key already settled refuses a second settle."
+    )
+
+
+#: What a record read raises when it got no answer it can read: degrade mode
+#: warned of the failure, the coordinator could not read the record in time,
+#: or the answer is one this client cannot classify.
+_EFFECT_RECORD_UNREAD_MESSAGE = (
+    "the effect record could not be read: the coordinator gave no record this client "
+    "can read, so nothing is known about the key. Nothing changed; read it again."
+)
+
+
+def _effect_input_refusal(body: dict | None) -> EffectInputInvalid | None:
+    """The :class:`~ccs.core.exceptions.EffectInputInvalid` an effect route's
+    400 carries, or ``None`` for any other 400. The coordinator's text is
+    escaped: it names the refused input's bound, never its value."""
+    if not isinstance(body, dict) or body.get("reason") != EFFECT_INPUT_INVALID_REASON:
+        return None
+    name, error = body.get("input"), body.get("error")
+    if not isinstance(name, str) or not isinstance(error, str):
+        return None
+    return EffectInputInvalid(escape_nonprintable(name), escape_nonprintable(error))
+
+
+def _effect_route_refusal(route: str, status: int, body: dict | None) -> CoherenceError | None:
+    """What an effect route's HTTP refusal raises in both ``on_error`` modes:
+    its 400's refused input, or its 404's unsupported store. Either way the
+    coordinator answered and nothing ran. ``None`` for any other answer."""
+    if route not in _EFFECT_ROUTES:
+        return None
+    if status == 404:
+        return EffectRecordUnsupported(_effect_not_served_message(route))
+    return _effect_input_refusal(body) if status == 400 else None
+
+
+def _is_effect_unsupported(resp: object) -> bool:
+    """Whether ``resp`` is the answer of a coordinator whose registry keeps no
+    effect records."""
+    return isinstance(resp, dict) and resp.get("reason") == EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+_Outcome = TypeVar("_Outcome", BeginOutcome, SettleOutcome)
+
+
+def _effect_write_answer(decode: Callable[[object], _Outcome], resp: object, route: str) -> _Outcome:
+    """The outcome a begin or settle answered. Anything else may follow a
+    record that landed: the coordinator's outcome-unknown answer, its failure
+    envelope, a reason outside the outcome's set, or a body this client
+    cannot read, so each raises ``CommitUnconfirmed``."""
+    if _is_effect_unsupported(resp):
+        raise EffectRecordUnsupported(_effect_not_served_message(route))
+    try:
+        return decode(resp)
+    except ValueError:
+        raise CommitUnconfirmed(_effect_unconfirmed_message(route)) from None
+
+
+def _stale_as_passed(outcome: BeginOutcome, passed_as: dict[str, EffectBasisMember]) -> BeginOutcome:
+    """``outcome`` with each stale member as the caller passed it, path and
+    ``name_kind`` alike, so the caller reads again the path it holds; a
+    member the request did not send is kept as answered."""
+    if not isinstance(outcome, EffectBeginRefused) or not outcome.stale_members:
+        return outcome
+    passed = tuple(passed_as.get(member.path, member) for member in outcome.stale_members)
+    return replace(outcome, stale_members=passed)
+
+
+def _is_link_loop(path: Path) -> bool:
+    """Whether following ``path`` runs into a link that loops. From Python
+    3.13 a non-strict resolve stops at such a link instead of raising, so the
+    loop shows only when the result is followed."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return False
+
+
+def _member_path_refused(index: int, why: str) -> EffectInputInvalid:
+    """A basis member path no read of the volume names, refused by its place
+    in the basis; the text never repeats the path."""
+    return EffectInputInvalid("basis", f"basis[{index}] names a path {why}, so no read of this volume reaches it")
+
+
+def _effect_record_answer(resp: object) -> EffectRecord | None:
+    """The record a read answered, ``None`` for a key with no record (never
+    begun, or its record lost), or the
+    raise for an answer that says nothing about the key. ``resp`` is ``None``
+    only after degrade mode warned of its failure."""
+    if _is_effect_unsupported(resp):
+        raise EffectRecordUnsupported(_effect_not_served_message(_EFFECT_RECORD_ROUTE))
+    if _is_failure_envelope(resp):
+        raise CoordinatorFailed(_EFFECT_RECORD_UNREAD_MESSAGE)
+    try:
+        return record_answer_from_wire(resp)
+    except ValueError:
+        raise CoherenceError(_EFFECT_RECORD_UNREAD_MESSAGE) from None
+
+
 def _basis_detached_message(verb: str) -> str:
-    """What a basis call raises on a volume with no coordinator attached, in
-    both ``on_error`` modes: a degrade volume's best-effort mode has no
-    answer to give for a basis."""
+    """What a basis or effect call raises on a volume with no coordinator
+    attached, in both ``on_error`` modes: a degrade volume's best-effort mode
+    has no answer to give for a basis or an effect record."""
     return (
         f"this CoherentVolume has no coordinator attached, so it cannot {verb}: no "
         "coordinator can confirm it, and silence is never taken for unchanged. Nothing "
@@ -789,6 +962,9 @@ _POLICY_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one onc
 #: What a degrade volume adds to a refused ``.coherence`` (#498), for the same
 #: reason: the retry is a new volume.
 _STATE_DIR_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once .coherence is fixed."
+_RECONCILER_FILE_REFUSAL_DEGRADED_NOTE = (
+    "This volume stays detached: build a new one once .coherence/effect-reconciler.json is fixed or removed."
+)
 _STORE_HELD_DEGRADED_NOTE = "This volume stays detached: build a new one once that handle closes."
 _BACKEND_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once the refusal is resolved."
 
@@ -1868,7 +2044,8 @@ class CoherentVolume:
         failed attempt keeps that window open: every ``read``,
         ``read_with_version``, ``read_with_version_generation``, ``write``,
         ``write_cas``, ``write_cas_at``, ``atomic_publish``, ``read_for_basis``,
-        ``check_basis`` and ``commit_if_basis`` retries until one attaches.
+        ``check_basis``, ``commit_if_basis``, ``effect_begin``,
+        ``effect_settle`` and ``get_effect_record`` retries until one attaches.
 
         The operations that send a request pass through here first, so a
         closed volume raises here, before anything is sent. :meth:`release`
@@ -4458,6 +4635,172 @@ class CoherentVolume:
                 return member
         return described
 
+    def effect_begin(
+        self, key: str, *, payload_digest: str, basis_members: Iterable[EffectBasisMember]
+    ) -> BeginOutcome:
+        """Record ``key`` at the coordinator before running the effect it names.
+
+        ``payload_digest`` is the lowercase SHA-256 hex digest of the effect's
+        payload, which never leaves this process. ``basis_members`` are the
+        inputs the decision to run it read, each at the confirmed version
+        read. Each member is sent named as this volume's reads name its path,
+        from the volume's root and through every link, so a member built from
+        the path a read was given reaches the row that read reached; and as
+        what this volume's paths name (keys on a remote coordinator, files
+        otherwise), whatever its own ``name_kind`` says. Links are followed
+        when the begin is sent, not when the read ran: a link retargeted since
+        the read names another file, which only a member carrying the
+        registration it was read under tells apart (a member from
+        :meth:`read_for_basis` names the file its read reached). The
+        coordinator records this volume's session as the owner, whichever
+        attempt of it begins the key, and the record names each member by the
+        row its name reached: the file's recorded name, or the key.
+
+        Returns :class:`~ccs.core.types.EffectBeginAdmitted` (run the effect,
+        then settle the key) or :class:`~ccs.core.types.EffectBeginRefused`
+        (do not run it; its reason says why, and its ``stale_members`` hold
+        each stale member as passed). Nothing is retried here, and
+        ``effect_outcome_unknown`` is not a cue to begin again in a loop: the
+        key stays ``unknown`` until it is settled.
+
+        Apart from naming each member, inputs are not checked here; the
+        coordinator's check is the one check. Raises, in both ``on_error``
+        modes unless noted:
+        :class:`~ccs.core.exceptions.EffectInputInvalid` naming an input the
+        coordinator refused, nothing recorded, or naming ``basis`` for a
+        member path that leaves the volume's root, runs into a link loop or
+        holds a character no file name can (a NUL, a lone surrogate), which
+        no read names, nothing sent;
+        :class:`~ccs.core.exceptions.EffectRecordUnsupported` when the
+        coordinator keeps no effect records (the Node coordinator, an older
+        Python one, a registry without them);
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` when the begin may
+        have landed (no usable answer after it may have arrived, an HTTP 5xx,
+        the coordinator's outcome-unknown answer, an answer this client
+        cannot read): do not run the effect, and begin again with the same
+        key; strict :class:`~ccs.core.exceptions.CoordinatorUnreachable` when
+        it never left; :class:`~ccs.core.exceptions.CallerPrincipalRefused`
+        as any request; :class:`~ccs.core.exceptions.CoherenceError` on a
+        detached volume; :class:`TypeError` for a member that is not an
+        :class:`~ccs.core.basis.EffectBasisMember`.
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("begin an effect")
+            basis, passed_as = self._effect_basis_wire(basis_members)
+            body = {
+                "session_id": self._session_id, "key": key, "payload_digest": payload_digest, "basis": basis,
+            }
+            resp = self._post_effect_write(_EFFECT_BEGIN_ROUTE, body)
+            outcome = _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
+            return _stale_as_passed(outcome, passed_as)
+
+    def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:
+        """Record the outcome of the effect ``key`` names: ``settled_as`` is
+        ``confirmed`` (it happened) or ``rejected`` (it did not), and
+        ``evidence_digest`` the lowercase SHA-256 hex digest of what showed
+        it.
+
+        While the coordinator names no reconciler, only the session that
+        began the key settles it, whichever of its attempts asks; while it
+        names one, only the reconciler does, and this call is refused
+        ``effect_reconciler_only``.
+
+        Returns :class:`~ccs.core.types.EffectSettled` or
+        :class:`~ccs.core.types.EffectSettleRefused`, never retried here.
+        Raises as :meth:`effect_begin` does; a
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` here means the
+        outcome may be recorded: read the key's record
+        (:meth:`get_effect_record`) before settling again.
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("settle an effect")
+            body = {
+                "session_id": self._session_id, "key": key,
+                "settled_as": settled_as, "evidence_digest": evidence_digest,
+            }
+            resp = self._post_effect_write(_EFFECT_SETTLE_ROUTE, body)
+            return _effect_write_answer(settle_outcome_from_wire, resp, _EFFECT_SETTLE_ROUTE)
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The coordinator's record of ``key``, or ``None`` when it has none:
+        the key was never begun, or its record was lost (a ``durable=False``
+        record across a restart or crash, or a store deleted or restored from
+        an older copy), which may hide an effect that ran. Reads only: any
+        session may read any key.
+
+        Raises :class:`~ccs.core.exceptions.EffectInputInvalid` and
+        :class:`~ccs.core.exceptions.EffectRecordUnsupported` as
+        :meth:`effect_begin` does. A read that gets no answer this client can
+        use raises as any read does: strict
+        :class:`~ccs.core.exceptions.CoordinatorUnreachable` or
+        :class:`~ccs.core.exceptions.CoordinatorFailed`, and
+        :class:`~ccs.core.exceptions.CoherenceError` for an answer that says
+        nothing about the key (degrade mode's warned failure, the
+        coordinator's cut-short read, a body this client cannot read).
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("read an effect record")
+            resp = self._post(_EFFECT_RECORD_ROUTE, {"session_id": self._session_id, "key": key})
+            return _effect_record_answer(resp)
+
+    def _require_effect_endpoint(self, verb: str) -> None:
+        """Attach if a fork dropped the endpoint; refuse a detached volume,
+        having sent nothing."""
+        self._ensure_attached()
+        if self._endpoint is None:
+            raise CoherenceError(_basis_detached_message(verb))
+
+    def _effect_basis_wire(
+        self, basis_members: Iterable[object]
+    ) -> tuple[list[dict], dict[str, EffectBasisMember]]:
+        """The members on the wire, each named as this volume's reads name its
+        path and marked what this volume's paths name, and the member each
+        name was passed as."""
+        wire: list[dict] = []
+        passed_as: dict[str, EffectBasisMember] = {}
+        for index, member in enumerate(basis_members):
+            if not isinstance(member, EffectBasisMember):
+                raise TypeError(f"basis_members must hold EffectBasisMember, got {type(member).__name__}")
+            name = self._effect_member_name(member.path, index)
+            wire.append({**member.to_wire(), "path": name, "name_kind": self._basis_name_kind()})
+            passed_as[name] = member
+        return wire, passed_as
+
+    def _effect_member_name(self, path: str, index: int) -> str:
+        """``path`` as this volume's reads name it: from the root, through every
+        link. A remote volume's reads name its own disk's files the same way
+        and send the name as a key. A path that leaves the root, runs into a
+        link loop or holds a character no file name can names no file a read
+        reaches, so it is refused before anything is sent."""
+        try:
+            abs_path, name = self._to_relative(path)
+        except CoherenceError:
+            raise _member_path_refused(index, "outside this volume's root") from None
+        except RuntimeError:  # before Python 3.13, a non-strict resolve raises on a loop
+            raise _member_path_refused(index, "through a link that loops") from None
+        except ValueError:  # a NUL or a lone surrogate, which the resolve cannot pass to the disk
+            raise _member_path_refused(index, "with a character no file name can hold") from None
+        if _is_link_loop(abs_path):
+            raise _member_path_refused(index, "through a link that loops")
+        return name
+
+    def _post_effect_write(self, route: str, body: dict) -> object:
+        """Send one begin or settle and return its answer, mapped as
+        :meth:`_post_basis_commit` maps an unanswered commit: never sent ->
+        ``CoordinatorUnreachable``; anything else unanswered, in either mode,
+        -> ``CommitUnconfirmed``, because it may have landed. Sent once."""
+        try:
+            resp = self._post(route, body)
+        except _CommitNotAnswered as no_answer:
+            if no_answer.never_sent:
+                raise CoordinatorUnreachable(
+                    _effect_not_recorded_message(route, no_answer.detail)
+                ) from no_answer.__cause__
+            raise CommitUnconfirmed(_effect_unconfirmed_message(route)) from no_answer.__cause__
+        if resp is None:
+            raise CommitUnconfirmed(_effect_unconfirmed_message(route))
+        return resp
+
     def atomic_publish(
         self,
         writes: Sequence[tuple[str | os.PathLike[str], int, bytes | bytearray | str]],
@@ -4969,6 +5312,18 @@ class CoherentVolume:
         record" from "not told" asks ``/status`` after one, as the MCP read
         tool does."""
         return self._last_read_denied
+
+    @property
+    def last_read_registration(self) -> str | None:
+        """The registration of the row the most recent
+        :meth:`read_with_version_generation` read its version from, when that
+        call passed ``want_registration=True`` and the coordinator reported
+        one. ``None`` otherwise: a call that did not ask, an answer with no
+        registration (only the Python coordinator reports one) or a ``null``
+        one (it records no content for the file), and a read that raised. A
+        caller that names the read in an effect basis passes it as the
+        member's ``registration``."""
+        return self._last_read_registration
 
     def _note_read_handoff(self, rel: str, resp: object) -> None:
         """Keep the ``handoff`` key a pre-read answer carried for
@@ -5485,8 +5840,12 @@ class CoherentVolume:
         route raises :class:`~ccs.core.exceptions.CoherenceError` naming the
         route, in both modes: a coordinator answers 404 only for a route it
         does not serve, so nothing ran. A 404 on a basis route raises
-        :class:`~ccs.core.exceptions.BasisCheckAbsent` the same way. Any other
-        status follows ``on_error``.
+        :class:`~ccs.core.exceptions.BasisCheckAbsent` the same way, and one on
+        an effect route :class:`~ccs.core.exceptions.EffectRecordUnsupported`;
+        an effect route's 400 naming a refused input raises
+        :class:`~ccs.core.exceptions.EffectInputInvalid`, in both modes, before
+        any principal refusal is read from it. Any other status follows
+        ``on_error``.
 
         Every raise for a rejected request happens OUTSIDE the ``except``
         block, so the ``HTTPError`` never rides the raised error's chain: its
@@ -5505,7 +5864,10 @@ class CoherentVolume:
                 extra_headers=caller_principal_headers(self._principal),
             )
         except urllib.error.HTTPError as exc:
-            status, reason = exc.code, principal_refusal_reason(exc)
+            status = exc.code
+            # Read once: an effect route's 400 is checked for its refused input
+            # before the principal refusal.
+            refused_body = http_status_from_error(exc) if status == 400 else None
         except CoordinatorUnavailable as exc:
             message = f"coordinator request to {endpoint_path} failed: {exc}"
             if typed and commit_leg:
@@ -5538,6 +5900,10 @@ class CoherentVolume:
                 "secret (CCS_REMOTE_SECRET_FILE) does not match the coordinator's "
                 "hook.secret"
             )
+        effect_refusal = _effect_route_refusal(endpoint_path, status, refused_body)
+        if effect_refusal is not None:
+            raise effect_refusal
+        reason = principal_refusal_reason_in(refused_body)
         if reason is not None:
             return _Sent(None, reason)
         if status == 404 and endpoint_path in _SESSION_AND_HANDOFF_ROUTES:
@@ -5656,8 +6022,17 @@ class CoherentVolume:
     #: epoch bump). Per-instance and overwritten each call, like its sibling.
     _last_read_stale: bool = False
 
+    #: The registration the most recent :meth:`read_with_version_generation`
+    #: reported when it asked for one; the public face is
+    #: :attr:`last_read_registration`. Cleared at the start of every such call.
+    _last_read_registration: str | None = None
+
     def read_with_version_generation(
-        self, path: str | os.PathLike[str], *, observe: bool = True
+        self,
+        path: str | os.PathLike[str],
+        *,
+        observe: bool = True,
+        want_registration: bool = False,
     ) -> tuple[bytes, int, int | None]:
         """Read current bytes + the coordinator's authoritative
         ``(version, owner_generation)`` pair.
@@ -5684,9 +6059,15 @@ class CoherentVolume:
         verification read still returns: its bytes are discarded, and the fence
         classifies it from ``_last_read_denied`` and ``_last_read_split``,
         which are set either way.
+
+        ``want_registration=True`` also asks the coordinator for the
+        registration of the row the version was read from, which
+        :attr:`last_read_registration` then reports. Off, the request is the
+        one every other read sends, unchanged.
         """
         with self._single_op_guard():
-            result = self._read_with_version(path, observe=observe)
+            self._last_read_registration = None
+            result = self._read_with_version(path, observe=observe, want_registration=want_registration)
             # A strict-mode deny is reported as a REFUSED read, not merely as a
             # missing generation: they need different answers (a plain deny
             # clears with reacquire; a coordinator that cannot report generations at
@@ -5701,6 +6082,7 @@ class CoherentVolume:
             self._last_read_stale = result.stale_status
             if observe:
                 self._refuse_split_pair(result)
+            self._last_read_registration = result.registration
             return result.data, result.version, result.owner_generation
 
     def _read_with_version(
@@ -6167,7 +6549,12 @@ class CoherentVolume:
             raise refusal
         # The volume prints this text itself, and a cloned repository chose the
         # name in it: escaped, it cannot drive the terminal or split the line.
-        self._record_degraded(f"{escape_nonprintable(str(refusal))} {_STATE_DIR_REFUSAL_DEGRADED_NOTE}")
+        note = (
+            _RECONCILER_FILE_REFUSAL_DEGRADED_NOTE
+            if refusal.kind == EFFECT_RECONCILER_INVALID_KIND
+            else _STATE_DIR_REFUSAL_DEGRADED_NOTE
+        )
+        self._record_degraded(f"{escape_nonprintable(str(refusal))} {note}")
 
     def _store_held_or_degrade(self, refusal: StoreHeldError) -> None:
         """Another read-write handle kept the workspace's store past the

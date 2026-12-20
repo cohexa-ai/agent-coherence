@@ -19,12 +19,14 @@ the contract is testable against a real coordinator without a FastMCP client.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import ClassVar
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -39,21 +41,26 @@ from ccs.adapters.coherent_volume import (
 from ccs.adapters.effect_gate import check_fence
 from ccs.cli._coherence_client import err, escape_nonprintable
 from ccs.coordinator.fold_merge import index_key_of
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     HOLD_INPUT_VANISHED,
     BackendBindRefused,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    EffectInputInvalid,
     HandoffPathsInvalid,
     PolicyFileRefused,
     RefuseModeUnsupported,
 )
+from ccs.core.types import EffectBeginRefused, EffectSettleRefused
 from ccs.mcp.deny import (
     HANDOFF_LANDED_TRANSFER,
     cas_exhausted_result,
     coordinator_unavailable_result,
     deny_result,
+    effect_deny_result,
+    effect_refusal_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
@@ -68,7 +75,7 @@ from ccs.mcp.status import (
     handoff_from_status,
     status_text,
 )
-from ccs.mcp.uri import UriValidationError, validate_uri
+from ccs.mcp.uri import UriValidationError, resolve_link_key, validate_uri
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +108,16 @@ Three guarantees, all single-host and fail-closed:
      stands. On a deny, do not take the action: swg_reacquire, re-read,
      re-decide.
      The verdict is true as of that call; the dispatch after it is still yours.
+
+EFFECT RECORD: before an irreversible external action that must not happen
+twice, swg_effect_begin(key, payload, basis) records it under a key you choose,
+with the text you will send and each input your decision read (the path,
+version, owner_generation and registration that swg_read returned). It answers
+state=unknown: fire the action once, then record its outcome with
+swg_effect_settle(key, settled_as, evidence), confirmed or rejected, with the
+text that showed it. A coordinator that names a reconciler refuses every
+session's settle with effect_reconciler_only: its reconciler settles. Never
+begin under a new key to get past a refusal unless its next_step says so.
 
 WRITE HOLDS, in both modes: swg_write takes a write grant on the path it writes
 and keeps it after the write. swg_release(path) gives back that one path and
@@ -182,6 +199,21 @@ it again unless next_step says to. The recover verbs:
     only a new server session regains it.
   stop, stop_and_report, none: stop, do not write the path by any other route,
     and report the detail to your user or host.
+The effect tools' verbs, each with a next_step to follow:
+  reconcile: do not fire, do not begin the key again and do not change it; an
+    earlier begin may have fired, so find out whether it did, then settle it.
+  effect_done: the effect under this key happened; do not fire it again.
+  new_key: the effect under this key did not happen and the key is spent; a
+    new attempt takes a new key.
+  check_key: the key names another payload's effect, or has no record here; a
+    key your begin admitted may have lost its record after the effect fired,
+    so never begin it again or under a new key.
+  reread_and_decide: swg_read each stale member, decide again, begin again.
+  check_state: the key is already settled; compare its state with yours.
+  begin_again: the answer was lost; do not fire, and swg_effect_begin the same
+    key and payload; its next_step says what each answer means (after a lost
+    settle, an admitted begin means the record was lost: do not fire again).
+  fix_input: fix the input the refusal names.
 
 OUT OF GUARANTEE (do not rely on this server for): writers on DIFFERENT hosts or
 across a synced/network mount; divergent-history reconciliation; semantic/content
@@ -212,7 +244,9 @@ _READ_DESC = (
     "swg_write_cas; KEEP BOTH version and owner_generation and pass them to "
     "swg_gate before any irreversible external action you decide from this "
     "read (owner_generation=null means this coordinator does not report "
-    "generations, so swg_gate will hold). When the path has a handoff record "
+    "generations, so swg_gate will hold). The result also carries registration, "
+    "the record the version was read from, when the coordinator reports one; pass "
+    "it with the version in a swg_effect_begin basis. When the path has a handoff record "
     "the result also carries handoff: the record as it concerns this session "
     "(role giver, successor or bystander, the two session_agent_ids, "
     "version_at_transfer, hold_shape, status, live); handoff_unknown=true "
@@ -436,6 +470,46 @@ _WITHDRAW_DESC = (
     "to stop and report." + _HANDOFF_CLAUSE + _SCOPE_CLAUSE
 )
 
+_EFFECT_BEGIN_DESC = (
+    "Record an irreversible external effect (a webhook, a deploy, a posted message) under a "
+    "key you choose, BEFORE you fire it, so that it fires at most once under that key. Pass "
+    "payload, the exact text you will send, which is hashed here as UTF-8 and never stored or "
+    "logged, and basis, each input your decision read as swg_read returned it: path and "
+    "version, and owner_generation and registration when that read returned them; a path "
+    "that is a link inside the workspace names the file it links to, as swg_read reads it. Answers "
+    "{key, state, durable}: state=unknown means the key is now recorded, so fire the effect "
+    "once, then record its outcome with swg_effect_settle; durable=false means the record does "
+    "not survive a coordinator restart. Every refusal is an error result with reason, recover "
+    "and next_step, and nothing was recorded: effect_outcome_unknown, an earlier begin of this "
+    "key may have fired, so do not fire, do not begin again and do not change the key "
+    "(recover=reconcile); effect_already_confirmed, it happened (recover=effect_done); "
+    "effect_key_rejected, it did not happen and the key is spent (recover=new_key); "
+    "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
+    "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
+    "each (recover=reread_and_decide); effect_input_invalid (recover=fix_input); "
+    "effect_record_unsupported, this coordinator keeps no effect records "
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
+    "begin again with the same key and follow that answer's own next step "
+    "(recover=begin_again)." + _SCOPE_CLAUSE
+)
+_EFFECT_SETTLE_DESC = (
+    "Record the outcome of an effect a swg_effect_begin admitted: settled_as=confirmed if it "
+    "happened, rejected if it did not, and evidence, the text that showed it (a receipt, a "
+    "response), which is hashed here as UTF-8 and never stored or logged. Only the session that "
+    "began the key settles it, and only while the coordinator names no reconciler: a "
+    "coordinator that names one refuses every session's settle with effect_reconciler_only "
+    "(recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
+    "changes nothing: effect_not_found, no record under the key; if it is the key your begin "
+    "admitted, the record was lost and the effect may have fired, so do not fire it again or "
+    "begin it under any key, and report the key (recover=check_key); "
+    "effect_not_owner, another session began it (recover=stop_and_report); "
+    "effect_already_settled, whose state the answer carries (recover=check_state); "
+    "effect_input_invalid (recover=fix_input); effect_record_unsupported "
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire again: "
+    "a begin of the key that is then admitted means its record was lost after the effect "
+    "fired (recover=begin_again)." + _SCOPE_CLAUSE
+)
+
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"
 
 # The per-session bound on consecutive CAS conflicts for one path (the
@@ -539,7 +613,7 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     if not volume.is_attached:
         return coordinator_unavailable_result(f"coordinator unattached; cannot read {path}")
     try:
-        data, version, owner_generation = volume.read_with_version_generation(key)
+        data, version, owner_generation = volume.read_with_version_generation(key, want_registration=True)
     except FileNotFoundError as exc:
         return _client_error_result("file_not_found", "check_path", str(exc))
     except CoherenceError as exc:
@@ -561,6 +635,11 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
         "owner_generation": owner_generation,
         "encoding": "utf-8",
     }
+    # Only when the coordinator reported one: a key with no value would read
+    # as a registration to pass in a basis.
+    registration = volume.last_read_registration
+    if registration is not None:
+        structured["registration"] = registration
     # The read's provenance (#185): the path's transfer record projected for
     # this session, only when the path has one, so a read of a path with no
     # record answers exactly what it did before. A strict deny never carries
@@ -892,6 +971,159 @@ def _do_withdraw(volume: CoherentVolume, config: SessionConfig, path: str) -> Ca
     return _do_handoff_verb(volume, config, "withdraw", path)
 
 
+@dataclass(frozen=True)
+class EffectBasisInput:
+    """One input your decision read, as swg_read returned it: path and
+    version, and owner_generation and registration when that read returned
+    them. Any other key is refused, so a misspelt one never drops out of the
+    check unseen."""
+
+    __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
+
+    path: str
+    version: int
+    owner_generation: int | None = None
+    registration: str | None = None
+
+
+@dataclass(frozen=True)
+class EffectBeginCall:
+    """The arguments of one ``swg_effect_begin`` call."""
+
+    key: str
+    payload: str
+    basis: list[EffectBasisInput]
+
+
+@dataclass(frozen=True)
+class EffectSettleCall:
+    """The arguments of one ``swg_effect_settle`` call."""
+
+    key: str
+    settled_as: str
+    evidence: str
+
+
+def _text_digest(input_name: str, text: str) -> str:
+    """The SHA-256 hex digest of ``text``'s UTF-8 bytes. The text itself goes
+    no further: it is never stored, sent or logged. A string with no UTF-8
+    form (it holds a lone surrogate) is refused rather than hashed in some
+    other form a reader could not reproduce."""
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EffectInputInvalid(
+            input_name, f"the {input_name} holds a lone surrogate, so it has no UTF-8 form to hash"
+        ) from None
+    return hashlib.sha256(data).hexdigest()
+
+
+def _basis_members(
+    config: SessionConfig, basis: list[EffectBasisInput]
+) -> tuple[tuple[EffectBasisMember, ...], dict[str, str]]:
+    """``basis`` as the members the volume sends, and the path each member was
+    passed as. Each path is checked as every tool checks one, then followed
+    through any link to the file a swg_read of it reads, so the member reaches
+    that file's row, not the link's. A member outside its bounds is refused
+    with fixed text that never echoes a value."""
+    members: list[EffectBasisMember] = []
+    passed_as: dict[str, str] = {}
+    for index, item in enumerate(basis):
+        passed = validate_uri(item.path, root=config.root)
+        key = resolve_link_key(passed, root=config.root)
+        try:
+            members.append(EffectBasisMember(
+                key, item.version, owner_generation=item.owner_generation, registration=item.registration
+            ))
+        except ValueError:
+            raise EffectInputInvalid("basis", _basis_member_bounds(index)) from None
+        passed_as[key] = passed
+    return tuple(members), passed_as
+
+
+def _as_passed(outcome: EffectBeginRefused, passed_as: dict[str, str]) -> EffectBeginRefused:
+    """``outcome`` with each stale member named by the path the agent passed,
+    which is what it reads again; a name the request did not send is kept."""
+    named = tuple(
+        replace(member, path=passed_as.get(member.path, member.path)) for member in outcome.stale_members
+    )
+    return replace(outcome, stale_members=named)
+
+
+def _basis_member_bounds(index: int) -> str:
+    return (
+        f"basis member {index} is outside its bounds: its version must be a whole number from 1, "
+        "its owner_generation a whole number from 0 or null, and its registration the value "
+        "swg_read returned"
+    )
+
+
+def _effect_refusal(tool: str, key: str, outcome: EffectBeginRefused | EffectSettleRefused) -> CallToolResult:
+    """A refused begin or settle as the agent reads it: its row, the key, the
+    record's state when the refusal carries a record, and each stale member as
+    the agent passed it."""
+    extra: dict = {"key": key}
+    detail = f"{tool} refused ({outcome.reason}): nothing changed."
+    if outcome.record is not None:
+        extra["state"] = outcome.record.state
+        detail += f" The key's record is {outcome.record.state}."
+    stale = getattr(outcome, "stale_members", ())
+    if stale:
+        extra["stale_members"] = [
+            {name: value for name, value in member.to_wire().items() if name != "name_kind"}
+            for member in stale
+        ]
+    return effect_refusal_result(outcome.reason, detail, extra)
+
+
+def _begun_text(durable: bool) -> str:
+    text = "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+    if durable:
+        return text
+    return text + "; this record does not survive a coordinator restart (durable=false)"
+
+
+def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: EffectBeginCall) -> CallToolResult:
+    """Record ``call.key`` before the agent fires the effect it names. Only
+    the payload's digest leaves this process."""
+    try:
+        members, passed_as = _basis_members(config, call.basis)
+        digest = _text_digest("payload", call.payload)
+    except UriValidationError as exc:
+        return _client_error_result("invalid_path", "fix_path", str(exc))
+    except EffectInputInvalid as exc:
+        return effect_deny_result(exc, "begin")
+    if not volume.is_attached:
+        return coordinator_unavailable_result("coordinator unattached; cannot begin an effect")
+    try:
+        outcome = volume.effect_begin(call.key, payload_digest=digest, basis_members=members)
+    except CoherenceError as exc:
+        return effect_deny_result(exc, "begin")
+    if isinstance(outcome, EffectBeginRefused):
+        return _effect_refusal("swg_effect_begin", call.key, _as_passed(outcome, passed_as))
+    structured = {"key": call.key, "state": outcome.record.state, "durable": outcome.durable}
+    return _ok_result(structured, _begun_text(outcome.durable))
+
+
+def _do_effect_settle(volume: CoherentVolume, call: EffectSettleCall) -> CallToolResult:
+    """Record the outcome of the effect ``call.key`` names. Only the
+    evidence's digest leaves this process."""
+    try:
+        digest = _text_digest("evidence", call.evidence)
+    except EffectInputInvalid as exc:
+        return effect_deny_result(exc, "settle")
+    if not volume.is_attached:
+        return coordinator_unavailable_result("coordinator unattached; cannot settle an effect")
+    try:
+        outcome = volume.effect_settle(call.key, settled_as=call.settled_as, evidence_digest=digest)
+    except CoherenceError as exc:
+        return effect_deny_result(exc, "settle")
+    if isinstance(outcome, EffectSettleRefused):
+        return _effect_refusal("swg_effect_settle", call.key, outcome)
+    state = outcome.record.state
+    return _ok_result({"key": call.key, "state": state}, f"settled the key as {state}")
+
+
 # --- registration ------------------------------------------------------------
 
 
@@ -907,7 +1139,11 @@ def register_tools(server: FastMCP) -> None:
     ``swg_release`` gives back this session's write grant on one path and
     keeps every other hold (#504);
     ``swg_transfer``/``swg_accept``/``swg_decline``/``swg_withdraw`` hand this
-    session's own claims to another session (#185).
+    session's own claims to another session (#185);
+    ``swg_effect_begin``/``swg_effect_settle`` record an external effect under
+    a key and its outcome. Both are always listed: a coordinator that names a
+    reconciler refuses every session's settle, rather than this server hiding
+    the tool.
     """
 
     @server.tool(
@@ -1038,6 +1274,30 @@ def register_tools(server: FastMCP) -> None:
         async with sctx.lock:
             return _do_withdraw(sctx.volume, sctx.config, path)
 
+    @server.tool(
+        name="swg_effect_begin",
+        description=_EFFECT_BEGIN_DESC,
+        annotations=ToolAnnotations(readOnlyHint=False),
+        structured_output=False,
+    )
+    async def swg_effect_begin(
+        key: str, payload: str, basis: list[EffectBasisInput], ctx: Context
+    ) -> CallToolResult:
+        sctx = _server_context(ctx)
+        async with sctx.lock:
+            return _do_effect_begin(sctx.volume, sctx.config, EffectBeginCall(key, payload, basis))
+
+    @server.tool(
+        name="swg_effect_settle",
+        description=_EFFECT_SETTLE_DESC,
+        annotations=ToolAnnotations(readOnlyHint=False),
+        structured_output=False,
+    )
+    async def swg_effect_settle(key: str, settled_as: str, evidence: str, ctx: Context) -> CallToolResult:
+        sctx = _server_context(ctx)
+        async with sctx.lock:
+            return _do_effect_settle(sctx.volume, EffectSettleCall(key, settled_as, evidence))
+
 
 def build_server() -> FastMCP:
     """Build the FastMCP server (lifespan wired, tools registered)."""
@@ -1088,12 +1348,13 @@ _REFUSE_MODE_FIX = (
 
 
 def _serve_or_exit(server: FastMCP) -> None:
-    """Serve over stdio. Three refusals the lifespan's attach raises before
+    """Serve over stdio. Four refusals the lifespan's attach raises before
     anything is served end on one stderr line and exit 2, as a refused
     ``.coherence`` does: a refuse-mode start the coordinator cannot honour,
     a policy file the start cannot load, lock or write (#499), whose text
-    names the workspace and the file, and a coordinator refused for the
-    registry backend this environment selects."""
+    names the workspace and the file, a coordinator refused for the
+    registry backend this environment selects, and a coordinator start that
+    refuses ``.coherence``, its reconciler file included."""
     try:
         server.run(transport="stdio")
     except* RefuseModeUnsupported as refused:
@@ -1107,7 +1368,7 @@ def _serve_or_exit(server: FastMCP) -> None:
         # split a log line.
         err(f"{SERVER_NAME}: {escape_nonprintable(str(refused.exceptions[0]))}")
         raise SystemExit(2) from None
-    except* BackendBindRefused as refused:
+    except* (BackendBindRefused, CoherenceDirRefused) as refused:
         # The refusal can name a path in the workspace, and a host runs the
         # server unattended: escaped, it cannot drive a terminal or split a
         # log line.

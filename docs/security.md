@@ -177,7 +177,7 @@ that keeps its state in Postgres: when the server's environment sets
 `CCS_REGISTRY_URL` and its volume starts the coordinator, the coordinator runs
 in the server's process and connects to that store (above). See the MCP
 sections of the [README](../README.md#mcp-server-stale-write-guard-fs) and the
-[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the eleven `swg_*`
+[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the thirteen `swg_*`
 tools.
 
 ## Who the coordinator can tell apart
@@ -277,6 +277,24 @@ What follows from that:
   `/session/begin` returns, and attribute a commit to the session that token was
   issued for. That stops one snapshot session committing through another's
   token; it does not verify the `session_id` named at `/session/begin`.
+- The [effect-outcome record](guide.md#the-record-over-http)'s routes
+  (`/hooks/effect-begin`, `/hooks/effect-settle` and `/hooks/effect-record`)
+  refuse a request that names a session without that session's principal,
+  whether or not the session has claimed one (`caller_principal_absent`), and
+  one that presents another session's. A record's owner and settler are the
+  session-level identity that principal verifies. While
+  `.coherence/effect-reconciler.json` names a reconciler, only a request
+  presenting the reconciler session's principal settles a key. The
+  `agent-coherence-effect-settle` and `-record` commands act as the session
+  their required `--session` names, never the one `CLAUDE_CODE_SESSION_ID`
+  names, and claim and store that session's principal as the handoff
+  commands do. This too separates writers that follow the protocol and
+  nothing more: any process running as your OS user can read the
+  reconciler's principal files, and can remove or rewrite the reconciler
+  file, which a coordinator reads again at its next start, including the
+  restart after an idle stop. `/status` carries `effect_reconciler_named`,
+  never the identity, so a reconciler can check before each pass that one is
+  still named (see [Naming a reconciler](guide.md#naming-a-reconciler)).
 
 **A process on the coordinator's port.** A client finds the coordinator
 through the port in `.coherence/server.pid` and sends the secret with every
@@ -582,13 +600,15 @@ The Claude Code hook client runs one process per hook event, so it keeps each
 session's [caller principal](guide.md#caller-principal) on disk beside
 `hook.secret`, keyed by the session's agent id — the one-way hash of the session
 id that `/status` shows, never the raw session id. The
-[handoff commands](guide.md#handoff-commands) read and write the same two
-files for the session they act as. `CoherentVolume`, the MCP server and the
+[handoff commands](guide.md#handoff-commands) and the effect reconciler's
+`agent-coherence-effect-settle` and `-record` (see
+[Naming a reconciler](guide.md#naming-a-reconciler)) read and write the same
+two files for the session they act as. `CoherentVolume`, the MCP server and the
 substrate session hold theirs in memory and write neither file.
 
 | File | Path | Mode | Created when |
 |---|---|---|---|
-| Mint nonce | `<workspace>/.coherence/caller-principal-<agent-id>.nonce` | `0600` | The session's first hook event with no stored principal, or the first handoff command (`agent-coherence-transfer`, `-accept`, `-decline`, `-withdraw`) naming a session with none, unless `server.pid` names the plugin's Node backend — *before* the claim is sent, so an older Python coordinator that then answers `404` leaves the file behind too. Created exclusively (`O_CREAT` with `O_EXCL`) and never rewritten; two hook processes racing on a new session share the winner's nonce |
+| Mint nonce | `<workspace>/.coherence/caller-principal-<agent-id>.nonce` | `0600` | The session's first hook event with no stored principal, or the first handoff command (`agent-coherence-transfer`, `-accept`, `-decline`, `-withdraw`) or effect command (`agent-coherence-effect-settle`, `-record`) naming a session with none, unless `server.pid` names the plugin's Node backend — *before* the claim is sent, so an older Python coordinator that then answers `404` leaves the file behind too. Created exclusively (`O_CREAT` with `O_EXCL`) and never rewritten; two hook processes racing on a new session share the winner's nonce |
 | Caller principal | `<workspace>/.coherence/caller-principal-<agent-id>.principal` | `0600` | When the claim binds. Written to a private temporary file (`O_CREAT` with `O_EXCL`, `0600`) and renamed over the stored file, and replaced the same way when a refused request is recovered by claiming again |
 
 The nonce is what lets the session re-obtain its principal after a lost claim
@@ -663,21 +683,26 @@ nothing.
 ### Effect-outcome records
 
 Registry schema 11 adds an `effect_records` table to every SQLite store. A
-record is written only when a caller in process begins or settles a key
-through `CoordinatorService` on a `SqliteArtifactRegistry` (see
-[Effect-outcome record](guide.md#effect-outcome-record)); no HTTP route or MCP
-tool reads or writes one.
+record is written when a caller begins or settles a key: in process through
+`CoordinatorService`, or through the Python coordinator's
+`/hooks/effect-begin` and `/hooks/effect-settle` routes, which
+`CoherentVolume`, the MCP server's `swg_effect_begin` and `swg_effect_settle`
+tools and the `agent-coherence-effect-settle` command call (see
+[Effect-outcome record](guide.md#effect-outcome-record)). The MCP tools
+hash the payload and evidence text they are given in their own process and
+send only the digests; they never store, send or log the text.
 
 | File | Path | Mode | Holds |
 |---|---|---|---|
 | Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key and its SHA-256, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, the id of the identity that settled the key, and the evidence digest it passed (never the evidence) |
+| Effect reconciler | `<workspace>/.coherence/effect-reconciler.json` | as you write it | `{"format": 1, "reconciler": "<identity>"}`: the session-level identity of the one session that settles every key. Never the session id or a principal. You write it; no command of this package writes or removes it. A start reads it without following a link, and refuses one that is a link, larger than 256 bytes or not exactly that form |
 
 The library's Postgres binding keeps the same fields per tenant in an
 `effect_records` table in its schema. A coordinator that
 [keeps its state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
-serves no route that reads or writes one, so a record is written there only
-when a `CoordinatorService` you build in your own process on the binding
-begins or settles a key. The coordinator's role cannot read that table: a
+writes and reads them there through the same routes, and a
+`CoordinatorService` you build in your own process on the binding does the
+same directly. The coordinator's role cannot read that table: a
 record comes back only from a function that takes its key, and no function
 lists keys. Any role holding
 EXECUTE on those functions reads the record of every key it names, in any
@@ -694,13 +719,15 @@ What this means for sensitive content:
   or a basis path that names a person or holds a secret puts it in the store,
   so choose keys that do neither. The key's SHA-256, stored beside it, names
   the key without hiding it.
-- **Who may settle.** A coordinator that names a reconciler
-  (`CoordinatorService(..., effect_reconciler=...)`) lets only that identity
+- **Who may settle.** A coordinator that names a reconciler, in
+  `.coherence/effect-reconciler.json` or in process with
+  `CoordinatorService(..., effect_reconciler=...)`, lets only that identity
   settle, for every key; every other settle, the owner's included, is refused
   `effect_reconciler_only`. With none named, only the identity that began a
   key may settle it. Either way the identities are UUIDs compared in constant
   time, and a settle is only as trustworthy as the way the caller's identity
-  was established.
+  was established: over HTTP, the caller principal and the same-user limit
+  [above](#who-the-coordinator-can-tell-apart).
 - **No retention and no purge.** This release keeps every record for as long
   as the store exists: there is no retention bound, no expiry and no way to
   delete one record. To remove records, remove the store together with its
