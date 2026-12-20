@@ -9,7 +9,7 @@ Alpha — APIs may change before `v1.0`.
 ### Added
 
 - **A basis member can name the content hash of the bytes the work was built
-  from, in process
+  from, in process, over HTTP and on `CoherentVolume`
   ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
   `BasisMember` takes a keyword-only `content_hash`, a lowercase SHA-256 hex
   digest checked when the member is built. When the member's version and registration are current,
@@ -19,8 +19,12 @@ Alpha — APIs may change before `v1.0`.
   `rederive`, and a held commit writes nothing. A member that names no hash is
   compared as before. A commit that passes no hash records the hash of the
   body it commits. An edit made outside the coordinator moves
-  neither the hash nor the version. The HTTP routes still refuse a member that
-  names a hash. See
+  neither the hash nor the version. `POST /basis/check` and `POST /basis/commit`
+  take the member's and the target's `content_hash` and hold the same way, and
+  `CoherentVolume.check_basis` and `commit_if_basis` send it. On `/basis/commit`
+  the top-level `content_hash` is the hash of the bytes written, recorded as
+  given; it must be 64 lowercase hex characters, in process too when a basis
+  commit is given no body. See
   [Naming the content hash of what you read](docs/guide.md#naming-the-content-hash-of-what-you-read).
 - **The effect gate's `effect=` form, the HTTP effect fence and the
   `swg_gate` MCP tool are documented and tested as pre-fire verdicts that
@@ -69,7 +73,8 @@ Alpha — APIs may change before `v1.0`.
   `on_error` modes rather than take silence for unchanged, and raise
   `BasisCheckAbsent` against a coordinator that does not serve them, such as
   the Claude Code plugin's Node coordinator. The check compares versions and
-  registrations only: a byte-identical re-save holds, and grant state and the
+  registrations, and a content hash only where a member names one: a
+  byte-identical re-save holds, and grant state and the
   ownership generation are not consulted. `examples/basis_gate/` adds
   `stale_check.py` and `stale_approval.py`, and the guide's "Basis check"
   section documents every answer, the HTTP tables, the measured lock-hold
