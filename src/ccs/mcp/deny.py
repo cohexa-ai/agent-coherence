@@ -1045,9 +1045,11 @@ EFFECT_OUTCOME_UNKNOWN_NEXT_STEP = (
     "earlier begin of this key may have fired, and its outcome is unknown until the key is "
     "settled. Find out from the outside system whether that effect happened. If this session "
     "began the key, record what you found with swg_effect_settle: confirmed if it happened, "
-    "rejected if it did not, with the text that showed it. A coordinator that names a "
-    "reconciler refuses that settle with effect_reconciler_only; then, or if you cannot tell "
-    "whether it happened, stop and report the key to your user or host."
+    "rejected only if it did not happen and cannot still happen (another attempt of this "
+    "session may hold the key and be firing it now), with the text that showed it. A "
+    "coordinator that names a reconciler refuses that settle with effect_reconciler_only; "
+    "then, or if you cannot tell whether it happened or may still happen, stop and report the "
+    "key to your user or host."
 )
 EFFECT_DONE_RECOVER = "effect_done"
 EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
@@ -1074,9 +1076,20 @@ EFFECT_BASIS_STALE_NEXT_STEP = (
     "nothing was recorded. swg_read each path stale_members lists, decide again from what it "
     "returns, and begin again with what that read returned; the key is still unused."
 )
+# Settle is the only effect call that answers effect_not_found, and an agent
+# settles after it fired: a record lost since its begin (a durable=false record
+# across a restart or crash, a store deleted or restored from an older copy)
+# answers not-found for an effect that may have run, so the row never reads as
+# a mistyped key alone.
 EFFECT_NOT_FOUND_NEXT_STEP = (
-    "Nothing changed: no effect is recorded under this key. Check that it is the key a "
-    "swg_effect_begin of this effect admitted; a key never begun has no outcome to record."
+    "Nothing changed: this coordinator has no record under this key. If it is not the exact "
+    "key your swg_effect_begin of this effect admitted, settle again with that key. If it is, "
+    "the record was lost (a begin that answered durable=false may not survive a restart or "
+    "crash of the coordinator or of its store, and a store deleted or restored from an older "
+    "copy has forgotten its keys), and "
+    "the effect may already have fired: do not fire it again, do not begin this key again and "
+    "do not begin it under a new key. Report the key, and what you know of its outcome, to "
+    "your user or host."
 )
 EFFECT_NOT_OWNER_NEXT_STEP = (
     "Nothing changed: only the session that began this key settles it, and this is another "
@@ -1126,20 +1139,37 @@ EFFECT_REFUSALS: dict[str, _Terminal] = {
 # A begin or settle whose answer was lost may have landed. Sending the same
 # call again is safe (a recorded key answers by its record, and a settled key
 # refuses a second settle), so the row is retryable, and its verb sends the
-# agent to a begin of the same key, whose answer is the key's record.
+# agent to a begin of the same key, whose answer is the key's record. That
+# record is the key's, not this attempt's: an effect_outcome_unknown answer
+# cannot tell this begin from an earlier one that fired, so the begin step
+# hands the agent to that refusal's own row and never reads it as proof. After
+# a lost settle the effect already fired, so a probe begin that is admitted (or
+# refused stale, which only a key with no record can be) means the record was
+# lost, and the settle step says not to fire again. A second lost answer stops,
+# as a coordinator fault does, rather than looping.
 EFFECT_BEGIN_AGAIN_RECOVER = "begin_again"
 EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
     "begin": (
         "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
         "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
-        "basis, and follow what it answers: state unknown if this begin did not land, "
-        "effect_outcome_unknown if it did, and then you know the effect did not fire."
+        "basis. If that begin is admitted (an answer with durable and no reason), this "
+        "coordinator held no record of the key: follow that answer as any begin's. If it is "
+        "refused, follow that refusal's own next step, effect_outcome_unknown included: a "
+        "refusal that carries the key's state answers from the key's record, which cannot tell "
+        "this begin from an earlier begin of the same key that may have fired the effect. If "
+        "that begin answers commit_unconfirmed again, do not fire and do not call it again: "
+        "report the key to your user or host."
     ),
     "settle": (
         "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
-        "answer cannot tell. Call swg_effect_begin with the same key and payload: it answers the "
-        "key's record, effect_already_confirmed or effect_key_rejected if a settle landed, or "
-        "effect_outcome_unknown if none did, and then settle the key again."
+        "answer cannot tell. Call swg_effect_begin with the same key and payload. If the key is "
+        "still recorded, that begin answers its record: effect_already_confirmed or "
+        "effect_key_rejected if a settle landed, or effect_outcome_unknown if none did, and then "
+        "settle the key again. If that begin is admitted instead, or refused "
+        "effect_basis_stale, the key's record was lost after your effect fired: do not fire it "
+        "again, and do not begin the key again or under a new key. Settle an admitted key with "
+        "the outcome you already know, and report the key to your user or host. If that begin "
+        "answers commit_unconfirmed again, do not fire and do not call it again: report the key."
     ),
 }
 

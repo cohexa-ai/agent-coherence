@@ -79,8 +79,10 @@ _EVIDENCE = _sha("the mail server's receipt")
 _BEGIN_UNCONFIRMED = (
     "the effect begin could not be confirmed: the coordinator may have recorded "
     "the key, so whether it is recorded is unknown. Do not run the effect on this "
-    "answer. Begin again with the same key: it answers the key's record, "
-    "effect_outcome_unknown if this begin landed."
+    "answer. Begin again with the same key. If the key is recorded, that begin "
+    "answers its record, effect_outcome_unknown for a record still unknown, and the "
+    "record cannot tell this begin from an earlier begin of the key that may have "
+    "run the effect: that answer never means the effect did not run."
 )
 _SETTLE_UNCONFIRMED = (
     "the effect settle could not be confirmed: the coordinator may have recorded the "

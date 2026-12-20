@@ -1377,6 +1377,65 @@ def test_the_outcome_unknown_row_says_do_not_fire_do_not_begin_again_and_do_not_
     assert "effect_reconciler_only" in step and "report the key" in step
 
 
+def test_the_not_found_row_says_a_lost_record_may_hide_a_fired_effect_and_not_to_fire_or_begin_again() -> None:
+    """A settle answers ``effect_not_found`` after its effect fired when the
+    record was lost, as a ``durable=false`` begin's is across a coordinator
+    restart. A row that read as a mistyped key alone would send the agent to
+    begin the key again, or under a new key, and fire the effect twice."""
+    step = effect_refusal_result("effect_not_found", "d", {}).structuredContent["next_step"]
+
+    for words in (
+        "durable=false", "may already have fired", "do not fire it again",
+        "do not begin this key again", "do not begin it under a new key", "Report the key",
+    ):
+        assert words in step, words
+
+
+def test_the_unconfirmed_begin_step_never_reads_an_outcome_unknown_answer_as_proof_nothing_fired() -> None:
+    """A begin of a recorded key answers ``effect_outcome_unknown`` for any
+    record still unknown, an earlier begin's that fired included, and the
+    answer cannot tell which. The step sends the agent to that refusal's own
+    next step, and never says the effect did not fire."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), "begin").structuredContent["next_step"]
+
+    assert "did not fire" not in step
+    assert "follow that refusal's own next step, effect_outcome_unknown included" in step
+    assert "an earlier begin of the same key that may have fired the effect" in step
+
+
+def test_the_unconfirmed_settle_step_reads_an_admitted_or_stale_probe_as_a_lost_record() -> None:
+    """After a lost settle the effect already fired. A probe begin that is then
+    admitted, or refused stale (only a key with no record can be), means the
+    record was lost: firing on that admission would fire the effect twice."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), "settle").structuredContent["next_step"]
+
+    assert (
+        "If that begin is admitted instead, or refused effect_basis_stale, the key's record was "
+        "lost after your effect fired"
+    ) in step
+    assert "do not fire it again, and do not begin the key again or under a new key" in step
+    assert "Settle an admitted key with the outcome you already know" in step
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_a_second_lost_answer_stops_instead_of_retrying_again(verb: str) -> None:
+    """The row is retryable once; a coordinator fault that loses every answer
+    must not loop the agent."""
+    step = effect_deny_result(CommitUnconfirmed("may have landed"), verb).structuredContent["next_step"]
+
+    assert "answers commit_unconfirmed again, do not fire and do not call it again" in step
+
+
+def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
+    """Another attempt of the same session may hold the key and be firing it:
+    a rejected settle on no evidence yet sends the agent to a new key, and the
+    effect fires twice."""
+    step = effect_refusal_result("effect_outcome_unknown", "d", {}).structuredContent["next_step"]
+
+    assert "rejected only if it did not happen and cannot still happen" in step
+    assert "or may still happen, stop and report" in step
+
+
 def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:
     step = effect_refusal_result("effect_payload_mismatch", "d", {}).structuredContent["next_step"]
 

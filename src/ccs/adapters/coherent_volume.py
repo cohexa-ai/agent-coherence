@@ -594,8 +594,10 @@ def _effect_unconfirmed_message(route: str) -> str:
         return (
             "the effect begin could not be confirmed: the coordinator may have recorded "
             "the key, so whether it is recorded is unknown. Do not run the effect on this "
-            "answer. Begin again with the same key: it answers the key's record, "
-            "effect_outcome_unknown if this begin landed."
+            "answer. Begin again with the same key. If the key is recorded, that begin "
+            "answers its record, effect_outcome_unknown for a record still unknown, and the "
+            "record cannot tell this begin from an earlier begin of the key that may have "
+            "run the effect: that answer never means the effect did not run."
         )
     return (
         "the effect settle could not be confirmed: the coordinator may have recorded the "
@@ -659,7 +661,8 @@ def _effect_write_answer(decode: Callable[[object], _Outcome], resp: object, rou
 
 
 def _effect_record_answer(resp: object) -> EffectRecord | None:
-    """The record a read answered, ``None`` for a key never begun, or the
+    """The record a read answered, ``None`` for a key with no record (never
+    begun, or its record lost), or the
     raise for an answer that says nothing about the key. ``resp`` is ``None``
     only after degrade mode warned of its failure."""
     if _is_effect_unsupported(resp):
@@ -4677,8 +4680,11 @@ class CoherentVolume:
             return _effect_write_answer(settle_outcome_from_wire, resp, _EFFECT_SETTLE_ROUTE)
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
-        """The coordinator's record of ``key``, or ``None`` when the key was
-        never begun. Reads only: any session may read any key.
+        """The coordinator's record of ``key``, or ``None`` when it has none:
+        the key was never begun, or its record was lost (a ``durable=False``
+        record across a restart or crash, or a store deleted or restored from
+        an older copy), which may hide an effect that ran. Reads only: any
+        session may read any key.
 
         Raises :class:`~ccs.core.exceptions.EffectInputInvalid` and
         :class:`~ccs.core.exceptions.EffectRecordUnsupported` as

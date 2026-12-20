@@ -815,17 +815,20 @@ _CALLER_PRINCIPAL_POSTURE: dict[tuple[str, str], RoutePrincipalPosture] = {
 ``session_id`` and no other. The require-class harm is what an absent
 principal admits for an identity a client has CLAIMED; a request naming an
 identity nobody claimed (a client predating the principal) is admitted and
-counted on every class, as it was before, except a pre-edit that opts in with
-``if_unheld: true``, which is refused without a principal whatever identity it
-names. An accept-class entry states what an absent principal is nonetheless
+counted on the require and accept classes (the mint reads no principal), as it
+was before, with two exceptions that refuse an absent principal whatever
+identity the request names: a pre-edit that opts in
+with ``if_unheld: true``, and every route of the require-presented class (the
+effect begin, settle and record routes). An accept-class entry states what an absent principal is nonetheless
 ALLOWED to do there — the accepted behaviour, not only the harm it rules out.
 The lookup in :func:`_admit_caller` has no
 default: a route missing here fails loudly (500) rather than falling to a
 residual class, and a test pins the key set to the routes that read one."""
 
-# Sent for a session that IS bound, and for an opted-in pre-edit whatever
-# session it names; any other request from a session nobody claimed is
-# admitted without a principal.
+# Sent on a require-class route for a session that IS bound, and, whatever
+# session it names, for an opted-in pre-edit and for any request to a
+# require-presented route; an accept-class request, or a require-class one from
+# a session nobody claimed, is admitted without a principal.
 _CALLER_PRINCIPAL_ABSENT_ERROR = (
     f"missing {CALLER_PRINCIPAL_HEADER} header: this route requires the caller "
     f"principal that POST /principal/claim bound to the session_id it names "

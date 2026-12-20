@@ -243,6 +243,29 @@ def test_tool_descriptions_state_the_scope() -> None:
     assert "heterogeneous_scope_detectable=false" in _STATUS_DESC
 
 
+def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_second_firing() -> None:
+    """The model reads the descriptions before any deny: the settle
+    description's ``effect_not_found`` clause says a lost record may hide a
+    fired effect, and the begin description's lost-answer clause sends the
+    agent to the retried begin's own next step."""
+    descriptions = _registered_descriptions()
+    settle, begin = descriptions["swg_effect_settle"], descriptions["swg_effect_begin"]
+
+    assert "the effect may have fired, so do not fire it again or begin it under any key" in settle
+    assert "follow that answer's own next step (recover=begin_again)" in begin
+    assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
+
+
+def test_the_instructions_gloss_check_key_and_begin_again_without_a_path_to_a_second_firing() -> None:
+    """The verb glosses in the server instructions are read before any deny:
+    ``check_key`` must not read as a mistyped key alone, and ``begin_again``
+    must not present the probe begin as a plain read."""
+    instructions = " ".join(INSTRUCTIONS.split())
+
+    assert "a key your begin admitted may have lost its record after the effect fired" in instructions
+    assert "after a lost settle, an admitted begin means the record was lost: do not fire again" in instructions
+
+
 #: FROZEN duplicates of what the registered ``swg_status`` description must
 #: name (never imported from the code under test): the session's
 #: ``principal_claim`` with its five values, and the two coordinator counters.

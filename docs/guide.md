@@ -5169,7 +5169,7 @@ HTTP (see [The record over HTTP](#the-record-over-http)), on `CoherentVolume`
 
 | State | Stored | What it says about the effect |
 |---|---|---|
-| `not_attempted` | never | there is no record: the key was never begun on this store, and `get_effect_record` returns `None` |
+| `not_attempted` | never | there is no record: the key was never begun on this store, or its record was lost (a `durable: false` record across a restart or crash, or a store deleted or restored from an older copy), which may hide an effect that ran; `get_effect_record` returns `None` |
 | `unknown` | by a begin | begun and not settled: the effect may or may not have happened |
 | `confirmed` | by a settle | the caller reports that the effect happened |
 | `rejected` | by a settle | the caller reports that the effect did not happen; the key stays spent |
@@ -5189,7 +5189,7 @@ changes again. The state names are constants in `ccs.core.types`, collected in
 |---|---|
 | `CoordinatorService.effect_begin(key, *, payload_digest, basis_members, caller, begun_at, abort=None)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
 | `CoordinatorService.effect_settle(key, *, caller, settled_as, evidence_digest, settled_at, abort=None)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
-| `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key never begun |
+| `CoordinatorService.get_effect_record(key, *, abort=None)` | the `EffectRecord`, or `None` for a key with no record (never begun, or its record lost) |
 
 The outcome and record types are in `ccs.core.types`. `abort` is a server
 handler's watchdog event; leave it out in process.
@@ -5230,7 +5230,7 @@ service.effect_settle(key, caller=INVOICER, settled_as="confirmed",
                       evidence_digest=hashlib.sha256(proof.encode("utf-8")).hexdigest(),
                       settled_at=time.time())
 
-record = service.get_effect_record(key)  # None for a key never begun
+record = service.get_effect_record(key)  # None for a key with no record
 ```
 
 **Begin.** `effect_begin` inserts an `unknown` record only when the key has no
@@ -5301,7 +5301,7 @@ is named, or `effect_not_owner` while none is; then `effect_already_settled`.
 Two settles of one key never both land.
 
 **Read.** `get_effect_record(key)` returns the record, or `None` for a key
-never begun: `not_attempted` is never stored. A key outside its
+with no record, never begun or with its record lost: `not_attempted` is never stored. A key outside its
 [bound](#input-bounds) raises `EffectInputInvalid`, as it does for a begin or
 a settle. On SQLite it also works on a read-only open. A record holds no raw
 evidence and no secret, so a refusal carries the stored record whole.
@@ -5318,12 +5318,12 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` if it did not |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (another attempt of the owner may hold the key) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
 | `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
-| `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys |
+| `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
 | `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
@@ -5376,8 +5376,12 @@ begin or settle wrote nothing.
 - **An answer that may have landed is never `ok: true`.** A begin or settle
   the coordinator could not finish in time, or whose work failed, answers
   `{"ok": false, "degraded": true, "reason": "commit_unconfirmed", "held_by"}`.
-  The record may have been written: do not fire, and send the same begin
-  again, whose answer is the key's record. A read cut short answers
+  The record may have been written: do not fire. After a lost begin, send the
+  same begin again, whose answer is the key's record, not this attempt's: an
+  `effect_outcome_unknown` answer cannot tell this begin from an earlier one
+  that fired, so it never means the effect did not fire. After a lost settle,
+  read the key with `POST /hooks/effect-record` before settling again: no
+  record there means it was lost after the effect ran. A read cut short answers
   `{"ok": false, "degraded": true}`, which says nothing about the key.
 - **Nothing retries.** Never begin a key again in a loop on
   `effect_outcome_unknown`: the key stays `unknown` until it is settled.
@@ -5398,7 +5402,7 @@ over those routes, as its own session:
 |---|---|
 | `volume.effect_begin(key, *, payload_digest, basis_members)` | `EffectBeginAdmitted(record, durable)` or `EffectBeginRefused(reason, record, stale_members)` |
 | `volume.effect_settle(key, *, settled_as, evidence_digest)` | `EffectSettled(record)` or `EffectSettleRefused(reason, record)` |
-| `volume.get_effect_record(key)` | the `EffectRecord`, or `None` for a key never begun |
+| `volume.get_effect_record(key)` | the `EffectRecord`, or `None` for a key with no record (never begun, or its record lost) |
 
 Build each basis member from a read of the input:
 `EffectBasisMember(**volume.read_for_basis(path)[1].to_wire())`. To record the
@@ -5413,8 +5417,12 @@ the volume's session, whichever attempt of it begins the key, so a
 not stop the volume settling its keys. The volume never retries a begin or a
 settle, and in both `on_error` modes it raises:
 
-- `CommitUnconfirmed` when the begin or settle may have landed. Do not fire,
-  and begin again with the same key: the answer is the key's record.
+- `CommitUnconfirmed` when the begin or settle may have landed. Do not fire.
+  After a lost begin, begin again with the same key: the answer is the key's
+  record, not this attempt's, so `effect_outcome_unknown` never means the
+  effect did not run. After a lost settle, read the key with
+  `get_effect_record` before settling again: `None` there means the record
+  was lost after the effect ran.
 - `EffectInputInvalid` for an input the coordinator refused, naming it.
 - `EffectRecordUnsupported` against a coordinator that keeps no effect
   records: the Node coordinator, a Python one older than this release, or a
@@ -7958,18 +7966,18 @@ passed. A settle answers `key` and the settled `state`.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
-| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it; when a reconciler is named, report the key instead |
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another attempt of the same session may hold the key and be firing it); when a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
 | `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
 | `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
-| `effect_not_found` | `check_key` | no record under this key |
+| `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |
 | `effect_not_owner` | `stop_and_report` | another session began the key |
 | `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key |
 | `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries |
 | `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value |
 | `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |
-| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key and payload, whose answer is the key's state. The only retryable effect deny |
+| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key and payload. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle the effect already fired: a begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost, so do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
 
 **Refuse mode: `SWG_ON_HELD=refuse`.** By default `swg_write` takes a file from
 whoever holds it, and the holder finds out at its next write. Start the server

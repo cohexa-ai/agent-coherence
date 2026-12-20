@@ -205,11 +205,14 @@ The effect tools' verbs, each with a next_step to follow:
   effect_done: the effect under this key happened; do not fire it again.
   new_key: the effect under this key did not happen and the key is spent; a
     new attempt takes a new key.
-  check_key: the key names another payload's effect, or none.
+  check_key: the key names another payload's effect, or has no record here; a
+    key your begin admitted may have lost its record after the effect fired,
+    so never begin it again or under a new key.
   reread_and_decide: swg_read each stale member, decide again, begin again.
   check_state: the key is already settled; compare its state with yours.
   begin_again: the answer was lost; do not fire, and swg_effect_begin the same
-    key and payload to learn the key's record.
+    key and payload; its next_step says what each answer means (after a lost
+    settle, an admitted begin means the record was lost: do not fire again).
   fix_input: fix the input the refusal names.
 
 OUT OF GUARANTEE (do not rely on this server for): writers on DIFFERENT hosts or
@@ -484,7 +487,8 @@ _EFFECT_BEGIN_DESC = (
     "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
     "each (recover=reread_and_decide); effect_input_invalid (recover=fix_input); "
     "effect_record_unsupported, this coordinator keeps no effect records "
-    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire "
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
+    "begin again with the same key and follow that answer's own next step "
     "(recover=begin_again)." + _SCOPE_CLAUSE
 )
 _EFFECT_SETTLE_DESC = (
@@ -494,12 +498,15 @@ _EFFECT_SETTLE_DESC = (
     "began the key settles it, and only while the coordinator names no reconciler: a "
     "coordinator that names one refuses every session's settle with effect_reconciler_only "
     "(recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
-    "changes nothing: effect_not_found, no effect is recorded under the key (recover=check_key); "
+    "changes nothing: effect_not_found, no record under the key; if it is the key your begin "
+    "admitted, the record was lost and the effect may have fired, so do not fire it again or "
+    "begin it under any key, and report the key (recover=check_key); "
     "effect_not_owner, another session began it (recover=stop_and_report); "
     "effect_already_settled, whose state the answer carries (recover=check_state); "
     "effect_input_invalid (recover=fix_input); effect_record_unsupported "
-    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire again "
-    "(recover=begin_again)." + _SCOPE_CLAUSE
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire again: "
+    "a begin of the key that is then admitted means its record was lost after the effect "
+    "fired (recover=begin_again)." + _SCOPE_CLAUSE
 )
 
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"

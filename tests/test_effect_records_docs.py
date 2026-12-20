@@ -131,6 +131,27 @@ def test_no_cross_host_or_availability_wording_about_the_record(guide: str) -> N
     assert not offending, f"the guide claims cross-host or availability behaviour for the record: {offending}"
 
 
+def _rows_starting(guide: str, prefix: str) -> list[str]:
+    return [line for line in guide.splitlines() if line.startswith(prefix)]
+
+
+def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire(guide: str) -> None:
+    """A record lost since its begin answers not-found for an effect that may
+    have run, and an ``effect_outcome_unknown`` answer is the key's record,
+    not the caller's attempt. Each guide row and paragraph that covers either
+    says so, so a caller reading the guide alone never fires twice."""
+    service_row, mcp_row = _rows_starting(guide, "| `effect_not_found` |")
+    assert "durable: false" in service_row and "may already have happened" in service_row
+    for words in ("durable: false", "may already have fired", "under a new key", "report the key"):
+        assert words in mcp_row, words
+    (lost_answer,) = _rows_starting(guide, "| `commit_unconfirmed` | `begin_again` |")
+    assert "it never means the effect did not fire" in lost_answer
+    assert "After a lost settle the effect already fired" in lost_answer
+    section = _normalized(_effect_section(guide))
+    assert "so it never means the effect did not fire. After a lost settle, read the key" in section
+    assert "never means the effect did not run. After a lost settle, read the key with `get_effect_record`" in section
+
+
 def _first_python_block(section: str, heading: str) -> str:
     """The first ```python block under ``heading`` in ``section``."""
     assert f"\n{heading}\n" in section, f"the effect-outcome record section has no {heading!r}"
