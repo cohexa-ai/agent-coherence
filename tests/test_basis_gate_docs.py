@@ -131,8 +131,13 @@ _STATEMENTS: tuple[tuple[str, str], ...] = (
         "A byte-identical re-save moves the version and holds, whatever hash a member names;",
     ),
     (
-        "after a commit that records no hash, the older bytes' hash proceeds",
-        "a caller naming the hash of the bytes from before it proceeds",
+        "a commit given no hash records its body's hash, so the older bytes' hash holds",
+        "An in-process `commit()` given none records the hash of the body it commits",
+    ),
+    (
+        "after a commit, the hash of the bytes from before it holds",
+        "a caller naming the hash of the bytes from before it holds with "
+        "`basis_member_content_differs`",
     ),
     (
         "single host, cooperative writers, the Python coordinator only",

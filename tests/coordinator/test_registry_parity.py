@@ -381,6 +381,7 @@ _COLLECTED = {
         "test_a_member_naming_the_recorded_hash_proceeds_and_commits",
         "test_a_member_built_from_bytes_no_longer_recorded_holds_and_writes_nothing",
         "test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent",
+        "test_a_commit_naming_no_hash_records_the_hash_of_its_body",
         "test_a_moved_version_keeps_its_reason_whatever_hash_is_named",
         "test_a_version_move_and_a_content_difference_are_both_named_in_request_order",
         "test_a_target_outside_the_basis_naming_another_hash_holds_on_the_target",

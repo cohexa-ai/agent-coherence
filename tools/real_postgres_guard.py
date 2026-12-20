@@ -391,6 +391,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent[postgres-none]"),
         (_PAR, "test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent[postgres-empty]"),
         (_PAR, "test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent[postgres-sentinel]"),
+        (_PAR, "test_a_commit_naming_no_hash_records_the_hash_of_its_body[postgres]"),
         (_PAR, "test_a_moved_version_keeps_its_reason_whatever_hash_is_named[postgres]"),
         (_PAR, "test_a_version_move_and_a_content_difference_are_both_named_in_request_order[postgres]"),
         (_PAR, "test_a_target_outside_the_basis_naming_another_hash_holds_on_the_target[postgres]"),

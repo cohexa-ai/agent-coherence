@@ -2763,6 +2763,10 @@ class CoordinatorService:
     ) -> tuple[Artifact, list[InvalidationSignal]]:
         """Commit modified content under the A6 abort guard (see _commit_impl).
 
+        The commit records ``content_hash`` as given, or the hash of
+        ``content`` when none is given, so a caller that passes a stand-in
+        body must pass the hash of the bytes it committed.
+
         ``caller`` is the caller's session-level identity; ``None``
         compares ``agent_id`` itself."""
         with self.registry.abort_guard(abort):
@@ -2832,6 +2836,7 @@ class CoordinatorService:
                 **pair,
             )
 
+        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2844,7 +2849,7 @@ class CoordinatorService:
             id=artifact.id,
             name=artifact.name,
             version=next_version,
-            content_hash=content_hash if content_hash is not None else artifact.content_hash,
+            content_hash=commit_hash,
             size_tokens=size_tokens if size_tokens is not None else artifact.size_tokens,
             depends_on=artifact.depends_on,
         )
@@ -2893,7 +2898,6 @@ class CoordinatorService:
                     victim_state=state,
                 )
             )
-        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
         self.registry.set_agent_state(
             artifact_id, agent_id, MESIState.MODIFIED,
             trigger="commit", tick=issued_at_tick, content_hash=commit_hash,
