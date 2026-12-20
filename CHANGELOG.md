@@ -726,6 +726,14 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **A bearer that is not printable ASCII text on one line is refused before any
+  request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
+  secret with a line break, tab, other control character or non-ASCII character,
+  as it already did for an empty one. A `.coherence/hook.secret` like that, or one
+  that is not UTF-8, makes `resolve_endpoint` raise `CoordinatorUnavailable`
+  naming the file. An endpoint built any other way with such a bearer is refused
+  when a request is made: `CoordinatorUnavailable` with `never_sent` set, and
+  nothing is sent.
 - **A FIFO at `CCS_REMOTE_SECRET_FILE` or `CCS_REMOTE_CA_FILE` no longer hangs
   the client ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
   A FIFO with no writer at the secret path blocked reading the remote-mode config,

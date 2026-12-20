@@ -599,12 +599,25 @@ def _read_bearer(coherence_dir: Path, secret_file: Path) -> str:
     if result.status is not ReadStatus.READ or result.data is None:
         raise CoordinatorUnavailable(f"could not read {secret_file}: {result.error}") from result.error
 
-    bearer = result.data.decode("utf-8").strip()
+    # Bytes that are not UTF-8 decode to U+FFFD, which the text rule refuses.
+    bearer = result.data.decode("utf-8", errors="replace").strip()
     if not bearer:
         raise CoordinatorUnavailable(
             f"{secret_file} is empty; restart with `agent-coherence-coordinator`"
         )
+    if not _is_printable_ascii_line(bearer):
+        raise CoordinatorUnavailable(
+            f"{secret_file} is not printable ASCII text on one line; remove it and "
+            "restart with `agent-coherence-coordinator`"
+        )
     return bearer
+
+
+def _is_printable_ascii_line(text: str) -> bool:
+    """True for printable ASCII with no line break, tab or other control
+    character: the only text a bearer may be. The empty string passes; each
+    reader refuses it with its own message."""
+    return text.isascii() and text.isprintable()
 
 
 #: Truthy env values that enable cross-host remote mode (mirrors the
@@ -701,11 +714,19 @@ def resolve_remote_endpoint(
     :class:`InsecureTransportRefused` is raised (the ack acknowledges an
     out-of-band-secured link). Loopback ``http`` is byte-unchanged. See
     :func:`_guard_plaintext_bearer` for the verified-TLS positive signal (Unit 2).
+
+    ``secret`` must be printable ASCII text on one line; an empty one, or one
+    with a line break, tab, other control character or non-ASCII character,
+    raises :class:`CoordinatorUnavailable` with a message that does not hold it.
     """
     if not host:
         raise CoordinatorUnavailable("remote coordinator host is empty")
     if not secret:
         raise CoordinatorUnavailable("remote coordinator bearer secret is empty")
+    if not _is_printable_ascii_line(secret):
+        raise CoordinatorUnavailable(
+            "remote coordinator bearer secret is not printable ASCII text on one line"
+        )
     _guard_plaintext_bearer(host, os.environ if env is None else env, scheme)
     return CoordinatorEndpoint(
         port=port, bearer=secret, host=host, scheme=scheme, ca_file=ca_file
@@ -824,9 +845,21 @@ def _read_remote_secret(secret_path: str) -> str:
         raise _SecretRefused(f"it could not be read: {exc.strerror or type(exc).__name__}") from exc
     if not secret:
         raise _SecretRefused("it is empty")
-    if not (secret.isascii() and secret.isprintable()):
+    if not _is_printable_ascii_line(secret):
         raise _SecretRefused("it is not printable ASCII text on one line")
     return secret
+
+
+def _bearer_headers(endpoint: CoordinatorEndpoint) -> dict[str, str]:
+    """The ``Authorization`` and ``Host`` headers of every request. A bearer
+    that is not printable ASCII text on one line is refused before anything is
+    sent, however the endpoint was built."""
+    if not _is_printable_ascii_line(endpoint.bearer):
+        raise CoordinatorUnavailable(
+            "the coordinator bearer is not printable ASCII text on one line; nothing was sent",
+            never_sent=True,
+        )
+    return {"Authorization": f"Bearer {endpoint.bearer}", "Host": endpoint.host}
 
 
 def get(
@@ -844,10 +877,7 @@ def get(
     for the elevated ``/status?detail=full`` tier without hard-coding
     that header here."""
     _refuse_if_coordinator_departed(endpoint)
-    headers: dict[str, str] = {
-        "Authorization": f"Bearer {endpoint.bearer}",
-        "Host": endpoint.host,
-    }
+    headers = _bearer_headers(endpoint)
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(
@@ -880,11 +910,7 @@ def post(
     """
     _refuse_if_coordinator_departed(endpoint)
     payload = json.dumps(body).encode("utf-8")
-    headers: dict[str, str] = {
-        "Authorization": f"Bearer {endpoint.bearer}",
-        "Host": endpoint.host,
-        "Content-Type": "application/json",
-    }
+    headers = {**_bearer_headers(endpoint), "Content-Type": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(
