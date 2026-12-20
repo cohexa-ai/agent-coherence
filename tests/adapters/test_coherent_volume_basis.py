@@ -1081,6 +1081,8 @@ def test_a_writer_naming_the_hash_it_built_from_holds_then_lands_after_a_re_read
     assert write_holders(server, _A) == set()
 
     assert vol.check_basis([stale]) == BasisCheckAnswer("hold", moved=held, recovery="rederive")
+    with pytest.raises(StaleView):
+        vol.read_for_basis(_A)  # a check's hold starts no new attempt; a held commit does
     assert vol.commit_if_basis([stale], _A, 2, old + b"my line\n") == BasisCommitAnswer(
         "hold", moved=held, recovery="rederive",
     )
