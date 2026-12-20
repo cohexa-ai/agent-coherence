@@ -425,8 +425,9 @@ Alpha — APIs may change before `v1.0`.
   to a file instead. A CA bundle with no certificate text (empty or whitespace only)
   raises `TlsConfigError` naming the path. The secret must be one line of printable
   ASCII text once outer whitespace is stripped; any other secret leaves the client
-  with no bearer. Each refused secret logs one warning with the reason, naming the
-  path when something exists at it and never the file's content.
+  with no bearer. A refused secret logs a warning with the reason, naming the path
+  when something exists at it and never the file's content. The separate warning
+  for a group- or world-accessible file is unchanged and still comes first.
 - **`BasisRow` carries the recorded `content_hash`
   ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
   The shipped registries fill it from `basis_rows`. A third-party backend that leaves it
