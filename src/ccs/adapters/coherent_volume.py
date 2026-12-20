@@ -4375,7 +4375,9 @@ class CoherentVolume:
         could not compare in time is a ``hold`` with ``version_unconfirmed``
         and ``retry``. The check registers, grants and changes nothing, here
         or at the coordinator; members built by hand without a registration
-        are compared by version only.
+        are not compared on one. A member naming the hash of the bytes it
+        was built from (``replace(member, content_hash=...)``) is also
+        compared on the hash the coordinator records.
 
         Silence is never taken for unchanged. In both ``on_error`` modes a
         detached volume raises :class:`~ccs.core.exceptions.CoherenceError`;
@@ -4442,7 +4444,7 @@ class CoherentVolume:
         A target that names a member of ``basis`` is that member, and
         ``expected_target_version`` must be its version; any other target is
         compared by version only (list it in ``basis`` to have its
-        registration compared too).
+        registration and named content hash compared too).
 
         Returns, on a win, the :class:`CasCommitResult` that
         :meth:`write_cas_at` returns: the committed version and what the win
@@ -4644,7 +4646,8 @@ class CoherentVolume:
             if _names_one_row(target_row, (member.path, self._basis_key(member.path), member.registration)):
                 if member.version != described.version:
                     raise ValueError(
-                        "target names a basis member but disagrees with its path, version or registration"
+                        "target names a basis member but disagrees with its path, version, registration"
+                        " or content hash"
                     )
                 return member
         return described

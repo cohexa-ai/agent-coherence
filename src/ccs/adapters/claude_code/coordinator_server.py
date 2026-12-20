@@ -250,7 +250,7 @@ from ccs.core.fence import (
 )
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile
 from ccs.core.states import MESIState
-from ccs.core.substrate import ArbitrationTier, RestoreTier
+from ccs.core.substrate import SHA256_HEX_RE, ArbitrationTier, RestoreTier
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_OVERTAKEN,
@@ -3909,11 +3909,14 @@ _BASIS_COMMIT_ROUTE: tuple[str, str] = ("POST", "/basis/commit")
 
 _BASIS_CHECK_FIELDS: frozenset[str] = frozenset({"session_id", "agent_id", "basis"})
 _BASIS_COMMIT_FIELDS: frozenset[str] = _BASIS_CHECK_FIELDS | {"target", "content_hash"}
-_BASIS_MEMBER_FIELDS: frozenset[str] = frozenset({"path", "version", "registration", "name_kind"})
+_BASIS_MEMBER_FIELDS: frozenset[str] = frozenset(
+    {"path", "version", "registration", "name_kind", "content_hash"})
 """The strict schema of the two routes and of a member (the target is
-described like one). Any other field is a 400, ``agentId`` and
-``subagent_id`` included: the hook routes' fallback spelling of the subagent
-id is not read here, so a request has one reading."""
+described like one). A member's ``content_hash`` is the hash of the bytes it
+read; the commit's top-level ``content_hash`` is the hash of those it writes.
+Any other field is a 400, ``agentId`` and ``subagent_id`` included: the hook
+routes' fallback spelling of the subagent id is not read here, so a request
+has one reading."""
 
 _BASIS_LOCK_RESERVE_SEC = 0.5
 """How long before the handler watchdog's deadline the basis routes stop
@@ -3988,10 +3991,11 @@ def _unknown_fields(body: dict, allowed: frozenset[str]) -> str | None:
 def _read_basis_member(raw: object, coordinator: CoordinatorHTTPServer, what: str) -> _ReadMember | str:
     """One member (or the target) and its request name, or the 400 text
     prefixed with ``what``. The path and ``name_kind`` pass the gate every
-    path-taking route runs before any lookup; the version and registration
-    are held to the rules :class:`BasisMember` enforces in process."""
+    path-taking route runs before any lookup; the version, registration and
+    content hash are held to the rules :class:`BasisMember` enforces in
+    process (``null`` names none)."""
     if not isinstance(raw, dict):
-        return f"{what} must be an object of path, version, registration and name_kind"
+        return f"{what} must be an object of path, version, registration, name_kind and content_hash"
     unknown = _unknown_fields(raw, _BASIS_MEMBER_FIELDS)
     if unknown is not None:
         return f"{what}: {unknown}"
@@ -3999,7 +4003,10 @@ def _read_basis_member(raw: object, coordinator: CoordinatorHTTPServer, what: st
     if isinstance(name, str):
         return f"{what}: {name}"
     try:
-        member = BasisMember(name.requested, raw.get("version"), raw.get("registration"), name.kind)
+        member = BasisMember(
+            name.requested, raw.get("version"), raw.get("registration"), name.kind,
+            content_hash=raw.get("content_hash"),
+        )
     except ValueError as exc:
         return f"{what}: {exc}"
     return member, name
@@ -4039,8 +4046,8 @@ def _read_basis_target(
     raw: object, read: list[_ReadMember], coordinator: CoordinatorHTTPServer
 ) -> _ReadMember | str:
     """The commit's target, or the 400 text. A target that names a member
-    must be that member: the same file, version and registration, so one row
-    never carries two comparands. An agreeing target is answered as the
+    must be that member: the same file, version, registration and content
+    hash, so one row never carries two comparands. An agreeing target is answered as the
     member itself, whatever spelling it used, so the service sees the very
     member it compares."""
     target = _read_basis_member(raw, coordinator, "target")
@@ -4050,19 +4057,25 @@ def _read_basis_target(
     if not named:
         return target
     (member, name), (described, described_name) = named[0], target
-    if len(named) > 1 or (name.kind, name.key, member.version, member.registration) != (
+    if len(named) > 1 or (
+        name.kind, name.key, member.version, member.registration, member.content_hash
+    ) != (
         described_name.kind, described_name.key, described.version, described.registration,
+        described.content_hash,
     ):
-        return "target names a basis member but disagrees with its path, version or registration"
+        return "target names a basis member but disagrees with its path, version, registration or content hash"
     return named[0]
 
 
 def _commit_hash_error(content_hash: object) -> str | None:
-    """The 400 text for a commit's ``content_hash``, required as on
-    ``/hooks/post-edit-cas`` and named when missing, or ``None``."""
+    """The 400 text for a commit's ``content_hash``, or ``None``: required,
+    named when missing, and 64 lowercase hex like a member's, so every hash
+    a commit records is one a member can name."""
     if content_hash is None:
         return "missing content_hash"
-    return validate_content_hash(content_hash, required=True)
+    if isinstance(content_hash, str) and SHA256_HEX_RE.match(content_hash):
+        return None
+    return "content_hash must be 64 lowercase hex characters (sha-256)"
 
 
 def _read_basis_request(
@@ -4141,10 +4154,13 @@ def _handle_basis_check(req: _RequestProtocol, coordinator: CoordinatorHTTPServe
 
         {"session_id": "<uuid>", "agent_id": "<subagent id>",   # agent_id optional
          "basis": [{"path": "<relative path>", "version": <int >= 1>,
-                    "registration": "<uuid>", "name_kind": "file"|"key"}, ...]}
+                    "registration": "<uuid>", "name_kind": "file"|"key",
+                    "content_hash": "<64 lowercase hex>"}, ...]}
 
-    ``registration`` and ``name_kind`` are optional; a member without a
-    registration is compared by version only. Answers, HTTP 200::
+    ``registration``, ``name_kind`` and ``content_hash`` are optional. A
+    member naming the hash of the bytes it read is also compared on the hash
+    its row records; a member without a registration is not compared on one.
+    Answers, HTTP 200::
 
         {"answer": "proceed", "checked": {path: {"expected", "current"}}}
         {"answer": "hold", "moved": [{"path", "expected", "current", "reason"}],
@@ -4230,8 +4246,9 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Request: ``/basis/check``'s, plus ``"target"`` (described like a member;
     its ``version`` is the expected target version) and ``"content_hash"``
-    (64 hex). A target that names a member must be that member. Answers,
-    HTTP 200:
+    (64 lowercase hex, the hash of the bytes written). A target that names a member
+    must be that member, its content hash included; any other target is
+    compared on the hash it names. Answers, HTTP 200:
 
     - won: ``{"answer": "proceed", "committed": {"path", "version"}}``, plus
       the ``handoff`` key the compare-and-swap route attaches;

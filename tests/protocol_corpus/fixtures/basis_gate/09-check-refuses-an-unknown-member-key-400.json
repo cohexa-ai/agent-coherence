@@ -1,6 +1,6 @@
 {
   "name": "basis-check-refuses-an-unknown-member-key-400",
-  "description": "CLIENT ERROR. A member carrying a key outside path, version, registration and name_kind is refused with 400 and names the member by position.",
+  "description": "CLIENT ERROR. A member carrying a key outside path, version, registration, name_kind and content_hash is refused with 400 and names the member by position.",
   "setup": {
     "tracked": [
       "docs/**"

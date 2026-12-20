@@ -84,9 +84,9 @@ outcome = vol.commit_if_basis(basis, "tasks/approvals.md", approvals_version, ap
 - **Versions and registrations.** A byte-identical re-save moves the
   version and holds. A file deleted and created again is told apart by its
   registration, even when its version starts over. These scripts name no
-  content hash. In process, a member can also name the hash of the bytes the
-  work was built from; over HTTP and on the volume, a member that names one is
-  refused.
+  content hash. A member can also name the hash of the bytes the work was
+  built from, in process, over HTTP and on the volume, and then holds when the
+  coordinator records another hash or none.
 - **Single host, cooperative.** The readers, the peer and the actor share one
   local coordinator, and each calls the check; nothing intercepts a writer that
   does not.

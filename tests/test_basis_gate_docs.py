@@ -30,6 +30,7 @@ _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 _SECTION_HEADING = "## Basis check"
 _REASON_TABLE_HEADING = "### Hold reasons and recovery"
 _TARGET_TABLE_HEADING = "### The target block"
+_HASH_REASONS = frozenset({"basis_member_content_differs", "content_claim_absent"})
 
 
 def _normalized(text: str) -> str:
@@ -98,6 +99,14 @@ def test_recovery_column_is_the_recovery_map(section: str) -> None:
     assert documented == dict(BASIS_RECOVERY)
 
 
+def test_the_hash_reasons_are_not_documented_as_in_process_only(section: str) -> None:
+    """Both content-hash holds reach HTTP and ``CoherentVolume`` too."""
+    rows = _first_table(section, _REASON_TABLE_HEADING)
+    hash_rows = [row for row in rows if _token(row["reason"]) in _HASH_REASONS]
+    assert len(hash_rows) == len(_HASH_REASONS)
+    assert not [row for row in hash_rows if "in process only" in row["What it means"]]
+
+
 def test_target_table_is_exactly_the_refusal_set(section: str) -> None:
     """The target-block reasons the guide explains are
     ``BASIS_TARGET_REFUSAL_REASONS``, and none of them is a basis hold
@@ -138,6 +147,11 @@ _STATEMENTS: tuple[tuple[str, str], ...] = (
         "after a commit, the hash of the bytes from before it holds",
         "a caller naming the hash of the bytes from before it holds with "
         "`basis_member_content_differs`",
+    ),
+    (
+        "a member's hash is what was read; the commit's top-level hash is what is written",
+        "A member's or the target's `content_hash` is the hash of what you read; the "
+        "top-level `content_hash` is the hash of the bytes you write.",
     ),
     (
         "single host, cooperative writers, the Python coordinator only",

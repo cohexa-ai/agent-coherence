@@ -4665,15 +4665,16 @@ registration beside the version; see
 [Asking a pre-read for the registration](#asking-a-pre-read-for-the-registration).
 
 A member built by hand may leave the registration out over HTTP and on
-`CoherentVolume`. It is then compared by version only.
+`CoherentVolume`. It is then compared by its version, and by the content hash
+it names, if any.
 
 ### Naming the content hash of what you read
 
 A version says which commit was current when you read, not which bytes you
 built from. A caller that reads the version again after a peer's commit, but
-writes a payload built from its older copy, passes a version-only check. In
-process, a member can also name the content hash of the bytes the work was
-built from:
+writes a payload built from its older copy, passes a version-only check. A
+member can also name the content hash of the bytes the work was built from, in
+process, over HTTP (the member's `content_hash`) and on `CoherentVolume`:
 
 ```python
 import dataclasses
@@ -4714,8 +4715,12 @@ What the hash does not cover:
 - **Effect records keep no hash.** Converting a member that names one to an
   `EffectBasisMember` raises `TypeError`. Drop it first with
   `dataclasses.replace(member, content_hash=None)`.
-- **In process only.** `POST /basis/check` and `POST /basis/commit` refuse a
-  member that names a hash with `400`, so `CoherentVolume` raises on one.
+- **A hash recorded in uppercase or with a trailing newline matches no
+  member.** The first `/hooks/pre-read` of a path, `/hooks/post-edit`,
+  `/hooks/post-edit-cas` and `/workspace/restore/register` accept such a hash
+  and record it as sent, while a member names 64 lowercase hex characters. A
+  member naming the hash of those bytes holds with
+  `basis_member_content_differs` until a commit records the lowercase hash.
 
 ### Checking a basis
 
@@ -4801,8 +4806,8 @@ a hold.
 | `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name | `rederive` | read the input again and redo the work |
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
-| `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one (in process only) | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
-| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with (in process only) | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
+| `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
+| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
 | `version_unconfirmed` | nothing was compared: the coordinator could not take its locks in time, its watchdog answered, or its handler failed | `retry` | send the same request again later |
 
 `rederive` means an input moved: read the inputs again, redo the work, and
@@ -4853,15 +4858,17 @@ member, at the version you expect it to be:
 
 - A target that names a member (the same path over HTTP and on the volume, two
   spellings of one file included; the same path or registration in process) is
-  that member, and must agree with its version and registration. Otherwise the
+  that member, and must agree with its version, registration and content
+  hash. Otherwise the
   request is malformed: HTTP `400`, or `ValueError`. One record never carries
   two comparands.
 - A target outside the basis, such as an approvals file the approval did not
   read as an input, is compared in the same hold and, on SQLite, the same
   transaction. A moved or unresolvable target holds in `moved` with a member
   reason, so you re-derive. Over HTTP and on the volume such a target carries
-  no registration and is compared by version only; list it as a member too to
-  have its registration compared. In process the target needs its
+  no registration; list it as a member too to have its registration compared.
+  Over HTTP it may name a content hash and is compared on it; on the volume it
+  names one only by being listed in `basis`. In process the target needs its
   registration, like every member.
 
 **Answers.** Moves of the basis and refusals of the target stay apart:
@@ -4900,7 +4907,8 @@ and `RegistryLockTimeout` means nothing ran.
 **On `CoherentVolume`**, `commit_if_basis(basis, target, expected_target_version,
 content)` takes the target as a path and the content as bytes. A target that
 names a member is that member, and `expected_target_version` must be its
-version; any other target is compared by version only. A win writes `content`
+version; any other target is compared by version only, so a target names a
+content hash only as a listed member. A win writes `content`
 to disk and returns the `CasCommitResult` that `write_cas_at` returns: the
 committed version, and what the win did to a live handoff of the target. A
 hold returns the `BasisCommitAnswer` and leaves the disk untouched. It raises,
@@ -4965,15 +4973,23 @@ takes, and answer HTTP `200` for every outcome above. A malformed request is
 |---|---|---|
 | `path` | string | the workspace-relative path read, or a key when `name_kind` is `"key"` |
 | `version` | integer from 1 to 9223372036854775807 | the version the read confirmed, sent as a JSON number |
-| `registration` | UUID string or `null`, optional | the registration the read reported; absent or `null` compares the member by version only |
+| `registration` | UUID string or `null`, optional | the registration the read reported; absent or `null` compares no registration |
 | `name_kind` | `"file"` or `"key"`, optional | what `path` names; `"file"` when absent |
+| `content_hash` | 64 lowercase hex characters or `null`, optional | the sha-256 hex digest of the bytes you read, compared with the hash the coordinator records; absent or `null` names none |
 
 **`POST /basis/commit`** takes the check's fields, plus:
 
 | Field | Type | What it is |
 |---|---|---|
 | `target` | a member | the file to commit. Its `version` is the version you expect it to be. A target that names a basis member must equal that member |
-| `content_hash` | 64 hex characters | the lowercase sha-256 hex digest of the exact bytes you commit; required, as on `/hooks/post-edit-cas` |
+| `content_hash` | 64 lowercase hex characters | the sha-256 hex digest of the exact bytes you write; required. Uppercase or a trailing newline is refused, unlike on `/hooks/post-edit-cas` |
+
+**Two hashes, two meanings.** A member's or the target's `content_hash` is the
+hash of what you read; the top-level `content_hash` is the hash of the bytes
+you write. The coordinator never sees those bytes and records the top-level
+hash as given, so send the hash of exactly the bytes you write: a recorded hash
+of older bytes lets a later member that names it proceed. A target that names
+a listed member repeats that member's hash.
 
 The answers are the JSON bodies shown in
 [Checking a basis](#checking-a-basis) and
@@ -4995,19 +5011,21 @@ The `400` answer is `{"error": "<text>"}`, naming what to fix:
 - `basis must be a non-empty list of members`, or `basis names at most 64
   members, got N`;
 - for a member, prefixed `basis[i]` (or `target` for the target): `must be an
-  object of path, version, registration and name_kind`; `unknown field 'k'`;
+  object of path, version, registration, name_kind and content_hash`;
+  `unknown field 'k'`;
   the path check every path-taking route runs (`missing or empty path`, which
   a `name_kind` other than `"file"` or `"key"` gets too, `path must be relative
   (no leading /)`, `path contains '..' traversal`, `path contains control
   characters`, `path exceeds 1024 chars`); `version must be an integer, got
-  X`; `version must be between 1 and 9223372036854775807, got N`; and
-  `registration must be a UUID, got X`;
+  X`; `version must be between 1 and 9223372036854775807, got N`;
+  `registration must be a UUID, got X`; and `content_hash must be 64
+  lowercase hex characters, got X`;
 - `basis[i]: basis names one path, file or registration twice`: the same path,
   two spellings the coordinator keys as one file, or the same registration;
-- `target names a basis member but disagrees with its path, version or
-  registration`;
-- on `/basis/commit`, `missing content_hash`, or `content_hash must be 64 hex
-  characters (sha-256)`;
+- `target names a basis member but disagrees with its path, version,
+  registration or content hash`;
+- on `/basis/commit`, `missing content_hash`, or `content_hash must be 64
+  lowercase hex characters (sha-256)`;
 - `agent_id must be 1-64 chars of [A-Za-z0-9_-]`.
 
 **Caller principal.** `/basis/check` is accept-class and `/basis/commit` is
@@ -5073,8 +5091,8 @@ reads a pre-read that sends the field alone as a hook read. Send
 | deleted, then registered again | hold `basis_member_replaced` | hold `basis_member_replaced` | hold `basis_member_replaced` |
 | deleted, then written again by `CCSStore` under the same id at the same version | hold `basis_member_replaced`: the in-memory token changed | n/a | n/a |
 | a byte-identical re-save | hold `version_moved` | hold `version_moved` | hold `version_moved` |
-| a member names a content hash the coordinator does not record | hold `basis_member_content_differs`, or `content_claim_absent` when it records none | `400`: the field is refused | raises: the route answers `400` |
-| a member built by hand with no registration | `ValueError`: required in process | compared by version only | compared by version only |
+| a member names a content hash the coordinator does not record | hold `basis_member_content_differs`, or `content_claim_absent` when it records none | the same holds | the same holds |
+| a member built by hand with no registration | `ValueError`: required in process | compared by version and any hash it names | compared by version and any hash it names |
 | tracked and seen, but no content recorded yet | n/a | the pre-read reports `"registration": null`; a member built by hand is compared by version | `read_for_basis` raises until a commit records content |
 | version `0` in a member | `ValueError` | `400` | `ValueError` before sending |
 | another agent holds a member EXCLUSIVE or MODIFIED | not consulted | not consulted | not consulted |
@@ -5150,9 +5168,10 @@ hold; the figures do not include the wait for the locks.
   pre-read reports `"registration": null` and `read_for_basis` raises. A commit
   of the file through the coordinator records its content; reading again does
   not.
-- **A member built by hand with no registration is compared by version only**,
-  over HTTP and on `CoherentVolume`, so a path deleted and registered again at
-  the same version passes it. In process every member needs its registration.
+- **A member built by hand with no registration is compared by version and
+  any hash it names**, over HTTP and on `CoherentVolume`, so a path deleted and
+  registered again at the same version passes it unless the member names the
+  hash of other bytes. In process every member needs its registration.
 - **A large basis can exceed the request limit.** The coordinator refuses a
   request body over 64 KiB with `413` before reading it, and 64 members whose
   paths are near the 1024-character limit pass that size: nothing is checked,
