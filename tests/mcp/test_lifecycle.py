@@ -23,6 +23,7 @@ import pytest
 import ccs.adapters.coherent_volume as coherent_volume_module
 import ccs.cli._coherence_client as client_module
 import ccs.mcp.server as server_module
+from ccs.adapters.claude_code.backend_pin import write_pin
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import CoordinatorUnavailable, escape_nonprintable
@@ -32,6 +33,7 @@ from ccs.mcp.session import SessionConfig, build_volume
 from tests.adapters.test_coherent_volume_other_holder import _NOT_ADVERTISED, _POST_EDIT, _PRE_EDIT, _Wire
 from tests.coherence_link_helpers import plant_link
 from tests.coordinator_helpers import serve_in_process, write_holders
+from tests.workspace_pin_helpers import pin_for
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -325,6 +327,97 @@ def test_the_server_whose_strict_policy_write_fails_says_tracked_was_written_and
     )
 
 
+def _run_the_server_selecting(root: Path, url: str | None) -> subprocess.CompletedProcess[bytes]:
+    """Run the console script with ``CCS_REGISTRY_URL=url``, or without it."""
+    env = {key: value for key, value in _subprocess_env(root).items() if key != "CCS_REGISTRY_URL"}
+    if url is not None:
+        env["CCS_REGISTRY_URL"] = url
+    return subprocess.run(
+        [sys.executable, "-c", _MAIN], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60
+    )
+
+
+@pytest.mark.parametrize("workspace", ["ws", "ws\n\x1b]0;PWNED\x07"], ids=["plain", "control-characters"])
+def test_the_server_whose_coordinator_start_refuses_the_backend_ends_on_one_line_and_exits_2(
+    tmp_path: Path, workspace: str
+) -> None:
+    """A workspace pinned to Postgres, and a host that sets no
+    ``CCS_REGISTRY_URL``: the coordinator the server's attach starts refuses,
+    and the server stops before it serves, on one stderr line naming the pin
+    with the workspace's control characters escaped, and exit 2. Prevents a
+    traceback in the host's log, with the path raw in its last line, and
+    exit 1."""
+    root = tmp_path / workspace
+    _seed(root)
+    write_pin(root, pin_for(root))
+
+    try:
+        result = _run_the_server_selecting(root, None)
+    finally:
+        stop_coordinator(root)
+
+    refusal = _refusal_line(result)
+    shown_pin = escape_nonprintable(str(root.resolve() / ".coherence" / "registry-backend.json"))
+    assert refusal.startswith(
+        f"stale-write-guard-fs: backend_bind_refused cause=backend_pinned: {shown_pin} pins this workspace"
+    ), refusal
+    assert "CCS_REGISTRY_URL" in refusal, refusal
+    assert not any(byte < 0x20 or byte == 0x7F for byte in result.stderr.replace(b"\n", b"")), result.stderr
+
+
+@pytest.mark.parametrize("workspace", ["ws", "ws\n\x1b]0;PWNED\x07"], ids=["plain", "control-characters"])
+def test_the_server_whose_coordinator_start_refuses_the_reconciler_file_ends_on_one_line_and_exits_2(
+    tmp_path: Path, workspace: str
+) -> None:
+    """A ``.coherence/effect-reconciler.json`` the coordinator start cannot
+    read as one reconciler: the server stops before it serves, on one stderr
+    line naming the file with the workspace's control characters escaped, and
+    exit 2. Prevents a traceback in the host's log, with the path raw in its
+    last line, and exit 1."""
+    root = tmp_path / workspace
+    _seed(root)
+    reconciler_file = root.resolve() / ".coherence" / "effect-reconciler.json"
+    reconciler_file.parent.mkdir(mode=0o700)
+    reconciler_file.write_text('{"format": 1}')
+
+    try:
+        result = _run_the_server(root, "displace")
+    finally:
+        stop_coordinator(root)
+
+    refusal = _refusal_line(result)
+    assert refusal.startswith(
+        f"stale-write-guard-fs: refusing {escape_nonprintable(str(reconciler_file))}: "
+        "it is not in the form this release reads"
+    ), refusal
+    assert not any(byte < 0x20 or byte == 0x7F for byte in result.stderr.replace(b"\n", b"")), result.stderr
+
+
+def test_a_postgres_selected_server_refuses_to_join_a_sqlite_coordinator_on_one_line_and_exits_2(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that sets ``CCS_REGISTRY_URL``, on a workspace whose running
+    coordinator another volume started on SQLite: the server's attach reads a
+    ``/status`` that names no ``registry_backend`` and refuses, so the server
+    stops before it serves, on one stderr line naming ``CCS_REGISTRY_URL``,
+    and exit 2. No text shows the URL. Prevents a server that writes through
+    a SQLite store while its host selected Postgres."""
+    url = "postgresql://app:hunter2@db.invalid/ccs"
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    starter = CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+    try:
+        result = _run_the_server_selecting(tmp_path, url)
+    finally:
+        starter.close()
+        stop_coordinator(tmp_path)
+
+    refusal = _refusal_line(result)
+    assert refusal.startswith("stale-write-guard-fs: backend_bind_refused cause=backend_mismatch: "), refusal
+    assert "CCS_REGISTRY_URL" in refusal and "serves this workspace from SQLite" in refusal, refusal
+    assert b"hunter2" not in result.stderr and b"db.invalid" not in result.stderr, result.stderr
+
+
 # --- SWG_ON_HELD: the refuse-mode opt-in --------------------------------------
 
 
@@ -405,10 +498,12 @@ def test_a_refuse_mode_start_a_coordinator_cannot_honour_ends_on_one_line_and_ex
 def test_a_displace_mode_write_sends_only_the_requests_it_always_sent(
     tmp_path: Path, monkeypatch, wire: _Wire, on_held: str | None
 ) -> None:
-    """Without refuse mode, ``swg_write`` asks the coordinator what it asked
-    before the option existed: a pre-edit with no ``if_unheld``, then the
+    """Without refuse mode, ``swg_write`` sends no ``if_unheld``: a pre-edit
+    carrying only what every write sends (its session, path and attempt, and
+    the ``on_commit_landing`` request every write makes, #670), then the
     post-edit, and nothing else. Prevents a server started without the option
-    opting its writes in, or paying an extra request for the option."""
+    opting its writes in to ``if_unheld``, or paying an extra request for the
+    option."""
     monkeypatch.setenv("SWG_ROOT", str(tmp_path))
     monkeypatch.setenv("SWG_MANAGED", "data/**")
     if on_held is None:
@@ -427,7 +522,8 @@ def test_a_displace_mode_write_sends_only_the_requests_it_always_sent(
 
     assert structured == {"ok": True, "path": "data/shared.txt"}
     assert routes == [_PRE_EDIT, _POST_EDIT]
-    assert sorted(pre_edit) == ["agent_id", "path", "session_id"]
+    assert sorted(pre_edit) == ["agent_id", "on_commit_landing", "path", "session_id"]
+    assert pre_edit["on_commit_landing"] == "refuse"
     assert (tmp_path / "data/shared.txt").read_bytes() == b"v2"
 
 

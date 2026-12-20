@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 import stat
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 #: Names a link in ``.coherence`` may take: what a start writes, reads or
 #: creates beside the store, the policy files and their locks, the logs, a
@@ -78,6 +81,30 @@ def release_fifo(fifo: Path) -> None:
         fifo.unlink(missing_ok=True)
     finally:
         os.close(fd)
+
+
+def call_beside_fifo(call: Callable[[], Any], fifo: Path) -> Any:
+    """Run ``call`` on a daemon thread and return what it returned or raised.
+    ``fifo`` is released whatever happens, so a call that opens it fails the
+    deadline here instead of hanging the run."""
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(call())
+        except Exception as exc:
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=10)
+        blocked = worker.is_alive()
+    finally:
+        release_fifo(fifo)
+        worker.join(timeout=5)
+    assert not blocked, f"the call blocked on the FIFO at {fifo}"
+    return outcome[0]
 
 
 @dataclass(frozen=True)

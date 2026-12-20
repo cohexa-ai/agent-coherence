@@ -21,6 +21,7 @@ import importlib.util
 import os
 import sys
 import types
+from collections.abc import Callable
 
 import pytest
 
@@ -68,7 +69,9 @@ class _FakeConnection:
     ``rows`` maps an id to ``(value, version)``. An ``UPDATE ... WHERE version =
     ?`` only matches when the stored version equals the expected one, and lands
     ``OLD.version + 1`` (the owner-trigger semantics). Set ``raise_on_execute`` /
-    ``raise_on_commit`` to simulate a driver failure.
+    ``raise_on_commit`` to simulate a driver failure, ``raise_on_select`` to fail
+    only the reads, and ``after_update`` to run another writer's change between
+    an UPDATE and the next statement.
     """
 
     def __init__(self, rows: dict[str, tuple[bytes, int]] | None = None) -> None:
@@ -78,6 +81,8 @@ class _FakeConnection:
         self.rolled_back = 0
         self.raise_on_execute: BaseException | None = None
         self.raise_on_commit: BaseException | None = None
+        self.raise_on_select: BaseException | None = None
+        self.after_update: Callable[[dict[str, tuple[bytes, int]]], None] | None = None
         self._last_row: tuple | None = None
         self._last_rowcount = 0
 
@@ -97,6 +102,8 @@ class _FakeConnection:
         if self.raise_on_execute is not None:
             raise self.raise_on_execute
         if sql.lstrip().upper().startswith("SELECT"):
+            if self.raise_on_select is not None:
+                raise self.raise_on_select
             (ref,) = params
             row = self.rows.get(ref)
             self._last_row = row
@@ -112,6 +119,8 @@ class _FakeConnection:
             else:
                 self._last_row = None
                 self._last_rowcount = 0
+            if self.after_update is not None:
+                self.after_update(self.rows)
 
 
 @pytest.fixture
@@ -166,6 +175,41 @@ def test_read_sentinel_version_fails_closed() -> None:
         _row(conn).read("k")
 
 
+@pytest.mark.parametrize("stored", [b"data", bytearray(b"data"), memoryview(b"data")])
+def test_read_decodes_every_bytes_like_value_to_the_same_bytes(stored: object) -> None:
+    conn = _FakeConnection({"k": (stored, 3)})  # type: ignore[dict-item]
+    value, token = _row(conn).read("k")
+    assert type(value) is bytes
+    assert (value, token) == (b"data", "3")
+
+
+# Values a non-bytea column hands back. `bytes()` turns an int into that many NUL
+# bytes and a list of small ints into bytes, so each would read as content.
+_UNDECODABLE_VALUES = [
+    pytest.param(424242, "int", id="integer-column"),
+    pytest.param([115, 101, 99, 114, 101, 116], "list", id="jsonb-list-of-small-ints"),
+    pytest.param("secret-body", "str", id="text-column"),
+    pytest.param(None, "NoneType", id="null-value"),
+]
+
+
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_read_refuses_a_value_that_is_not_bytes_naming_table_column_and_type(
+    stored: object, type_name: str
+) -> None:
+    conn = _FakeConnection({"k": (stored, 3)})  # type: ignore[dict-item]
+    row = CoherentRow(table="workspace_rows", value_column="body", connection=conn)
+    with pytest.raises(CoherenceError) as excinfo:
+        row.read("k")
+    message = str(excinfo.value)
+    assert "workspace_rows" in message
+    assert '"body"' in message
+    assert type_name in message
+    if stored is not None:  # a NULL carries no data, and "None" is inside "NoneType"
+        assert repr(stored) not in message
+        assert str(stored) not in message
+
+
 # --- cas_write (typed Protocol outcomes) ------------------------------------
 
 
@@ -183,6 +227,95 @@ def test_cas_write_conflict_on_zero_rowcount() -> None:
     outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
     assert isinstance(outcome, CasConflict)
     assert conn.rows["k"] == (b"old", 6)  # nothing landed
+    assert outcome.current_token == _row(conn).read("k")[1] == "6"
+
+
+def test_a_refusal_reports_the_token_read_back_not_one_computed() -> None:
+    """Another writer moved the row twice: the refusal reports what a read
+    returns afterwards, not the next version after the comparand."""
+    conn = _FakeConnection({"k": (b"seed", 5)})
+    conn.rows["k"] = (b"outside-1", 6)
+    conn.rows["k"] = (b"outside-2", 7)
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token == "7"
+
+
+def test_a_refusal_reports_a_write_that_landed_after_it() -> None:
+    """The token is read after the refusal, so a write landing between the
+    refused UPDATE and that read is what gets reported."""
+    conn = _FakeConnection({"k": (b"peer", 6)})
+    conn.after_update = lambda rows: rows.__setitem__("k", (b"later", 7))
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token == "7"
+
+
+@pytest.mark.parametrize(
+    "after_refusal",
+    [
+        pytest.param(lambda rows: rows.__setitem__("k", (b"re-inserted", 5)), id="expected-version-read-back"),
+        pytest.param(lambda rows: rows.pop("k"), id="row-deleted"),
+        pytest.param(lambda rows: rows.__setitem__("k", (b"legacy", 0)), id="sentinel-version"),
+    ],
+)
+def test_a_refusal_reports_no_token_it_cannot_vouch_for(
+    after_refusal: Callable[[dict[str, tuple[bytes, int]]], None],
+) -> None:
+    """A read-back equal to the comparand would invite re-driving it, and a
+    vanished row or unusable version has no token: all report None, no raise."""
+    conn = _FakeConnection({"k": (b"peer", 6)})
+    conn.after_update = after_refusal
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token is None
+
+
+@pytest.mark.parametrize("error_name", ["OperationalError", "ProgrammingError"])
+def test_a_failed_read_after_a_refusal_keeps_the_refusal(
+    fake_psycopg: types.ModuleType, error_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refusal is confirmed before the read, so a failing read reports no
+    token rather than an unknown outcome or an error, and leaks no DSN text."""
+    conn = _FakeConnection({"k": (b"peer", 6)})
+    conn.raise_on_select = getattr(fake_psycopg, error_name)("down; dsn=postgresql://u:hunter2@db/app")
+    with caplog.at_level("DEBUG", logger="ccs.adapters.coherent_row"):
+        outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token is None
+    assert conn.rolled_back >= 1
+    assert "hunter2" not in caplog.text
+    assert error_name in caplog.text  # the cause stays diagnosable without the driver text
+
+
+def test_a_failed_read_after_a_refusal_drops_an_owned_connection(
+    fake_psycopg: types.ModuleType,
+) -> None:
+    conns: list[_FakeConnection] = []
+
+    def fake_connect(dsn, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        conn = _FakeConnection({"k": (b"peer", 6)})
+        if not conns:
+            conn.raise_on_select = fake_psycopg.OperationalError("server closed")  # type: ignore[attr-defined]
+        conns.append(conn)
+        return conn
+
+    fake_psycopg.connect = fake_connect  # type: ignore[attr-defined]
+    row = CoherentRow(table="workspace_rows", dsn="postgresql://u:sec@db/app")
+    outcome = row.cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert isinstance(outcome, CasConflict) and outcome.current_token is None
+    assert row.read("k") == (b"peer", "6")  # the next call dials a fresh connection
+    assert len(conns) == 2
+
+
+def test_a_failed_read_after_a_refusal_keeps_a_borrowed_connection(
+    fake_psycopg: types.ModuleType,
+) -> None:
+    conn = _FakeConnection({"k": (b"peer", 6)})
+    conn.raise_on_select = fake_psycopg.OperationalError("server closed")  # type: ignore[attr-defined]
+    row = _row(conn)
+    row.cas_write("k", expected_token="5", new_bytes=b"mine")
+    assert row._connection is conn  # caller-owned: never dropped
 
 
 def test_cas_write_unknown_on_operational_error_during_execute(
@@ -371,6 +504,46 @@ def test_reconcile_sentinel_version_holds() -> None:
     assert decision.verdict is ReconcileVerdict.HOLD
 
 
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_reconcile_on_a_value_that_is_not_bytes_holds(stored: object, type_name: str) -> None:
+    # The version reads as landed (expected + 1), so only the value can stop a
+    # verdict; an int decoded by `bytes()` would hash to NUL bytes and re-derive.
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    decision = _row(conn).reconcile_after_unknown(
+        "k", expected_token="5", intended_hash=_sha(b"new")
+    )
+    assert decision.verdict is ReconcileVerdict.HOLD
+    assert decision.observed_bytes is None
+    assert decision.observed_token is None
+
+
+@pytest.mark.parametrize(("stored", "type_name"), _UNDECODABLE_VALUES)
+def test_reconcile_on_a_value_that_is_not_bytes_logs_the_cause_without_the_value(
+    stored: object, type_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    row = CoherentRow(table="workspace_rows", value_column="body", connection=conn)
+    with caplog.at_level("DEBUG", logger="ccs.adapters.coherent_row"):
+        row.reconcile_after_unknown("k", expected_token="5", intended_hash=_sha(b"new"))
+    assert "workspace_rows" in caplog.text
+    assert '"body"' in caplog.text
+    assert type_name in caplog.text
+    if stored is not None:  # a NULL carries no data, and "None" is inside "NoneType"
+        assert repr(stored) not in caplog.text
+        assert str(stored) not in caplog.text
+
+
+@pytest.mark.parametrize("stored", [bytearray(b"new"), memoryview(b"new")])
+def test_reconcile_converges_on_a_bytes_like_value(stored: object) -> None:
+    conn = _FakeConnection({"k": (stored, 6)})  # type: ignore[dict-item]
+    decision = _row(conn).reconcile_after_unknown(
+        "k", expected_token="5", intended_hash=_sha(b"new")
+    )
+    assert decision.verdict is ReconcileVerdict.CONVERGE
+    assert decision.observed_bytes == b"new"
+    assert type(decision.observed_bytes) is bytes
+
+
 # --- descriptor + honesty ---------------------------------------------------
 
 
@@ -529,16 +702,33 @@ def test_it_trigger_authority_ignores_client_new_version(real_pg) -> None:
 
 @pytest.mark.real_substrate
 def test_it_foreign_write_moves_version_agent_cas_fails(real_pg) -> None:
+    """A separate Postgres session moves the row from version 1 to 2 after the
+    agent read it: the agent's compare-and-set at 1 is refused and names 2, and
+    write() raises the conflict with both versions.
+
+    It does not prove the outside write is detected before the agent writes:
+    only that the refusal names the version that overtook it. The outsider is a
+    separate session in the same OS process, not another process or host, and
+    the test covers the binding alone, not the coordinated session, a write to a
+    different key, or a Postgres-backed registry."""
     dsn, table = real_pg
     import psycopg  # noqa: PLC0415
 
     agent = CoherentRow(table=table, dsn=dsn)
     _bytes, token = agent.read("row1")
+    assert token == "1"
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:  # a non-agent writer
         cur.execute(f'UPDATE "{table}" SET value = %s WHERE id = %s', (b"foreign", "row1"))
         conn.commit()
-    with pytest.raises(CasVersionConflict):
+
+    outcome = agent.cas_write("row1", expected_token=token, new_bytes=b"from-agent")
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token == "2"
+
+    with pytest.raises(CasVersionConflict) as raised:
         agent.write("row1", expected_token=token, new_bytes=b"from-agent")
+    assert raised.value.expected_version == 1
+    assert raised.value.current_version == 2
 
 
 @pytest.mark.real_substrate

@@ -54,6 +54,7 @@ from tests.coordinator.test_checkpoint_registration_schema import (
     _revert_to_v9_shape,
 )
 from tests.coordinator_helpers import no_sqlite_connection_left_open
+from tests.pid_lock_helpers import hold_coordinator_lock, release_coordinator_lock
 from tests.store_images import kill_writer_mid_flight
 from tests.test_sqlite_registry import (
     _build_raw_v1_db,
@@ -76,6 +77,7 @@ _COHERENCE_DIR_REFUSED = "coherence_dir_refused"
 #: (#511): the start's own refusal kinds.
 _COHERENCE_LINK = "coherence_link"
 _COHERENCE_SPECIAL_ENTRY = "coherence_special_entry"
+_EFFECT_RECONCILER_INVALID = "effect_reconciler_invalid"
 
 #: FROZEN duplicates of the check's own reasons (#345).
 _COORDINATOR_RUNNING = "coordinator_running"
@@ -151,8 +153,8 @@ def _build(shape: str, root: Path) -> None:
         _revert_to_v9_shape(_current(root))
     elif shape == "v7":
         _revert_to_v7_shape(_current(root))
-    elif shape == "v11":
-        _sql(_current(root), "PRAGMA user_version = 11")
+    elif shape == "v12":
+        _sql(_current(root), "PRAGMA user_version = 12")
     elif shape == "uv_negative":
         _sql(_current(root), "PRAGMA user_version = -1")
     elif shape == "node_stamp":
@@ -316,7 +318,7 @@ def _assert_untouched_check(
         ("v9", _WILL_MIGRATE, 9, None),
         ("v7", _WILL_MIGRATE, 7, None),
         ("raw_v1", _WILL_MIGRATE, 1, None),
-        ("v11", _NEWER, 11, _SCHEMA_NEWER),
+        ("v12", _NEWER, 12, _SCHEMA_NEWER),
         ("node_stamp", _FOREIGN, None, _CROSS_RUNTIME),
         ("node_v3", _FOREIGN, None, _CROSS_RUNTIME),
         ("corrupt_meta", _UNUSABLE, SCHEMA_USER_VERSION, _REGISTRY_META_INCOMPLETE),
@@ -358,6 +360,24 @@ def test_check_store_answers_what_the_spawn_does_and_touches_nothing(
     assert _spawn_truth(root, tmp_path / "truth") == _truth(outcome, found)
     # Only a store that exists is copied; an absent one is answered from a stat.
     assert len(copies) == (0 if shape == "absent" else 1)
+
+
+def test_workspace_lock_held_tells_held_free_and_cannot_tell(tmp_path: Path) -> None:
+    """Prevents a lock probe that fails from reading as a free lock, which let
+    prepare-for-migration report a stop it could not check (#510)."""
+    coherence = tmp_path / ".coherence"
+    coherence.mkdir()
+    pid_file = coherence / "server.pid"
+    assert store_check.workspace_lock_held(tmp_path) is False, "no server.pid"
+    pid_file.write_text("1\n")
+    assert store_check.workspace_lock_held(tmp_path) is False, "nobody holds it"
+    hold_coordinator_lock(pid_file)
+    assert store_check.workspace_lock_held(tmp_path) is True
+    release_coordinator_lock(pid_file)
+    moved = coherence / "server.pid.moved"
+    pid_file.rename(moved)
+    pid_file.symlink_to(moved)
+    assert store_check.workspace_lock_held(tmp_path) is None, "a link is never probed"
 
 
 def test_a_negative_user_version_reads_unusable_with_a_backup_remedy(
@@ -414,13 +434,14 @@ elif mode == "fresh_v9":
     from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
     keep.append(SqliteArtifactRegistry(db))
     conn = sqlite3.connect(db, isolation_level=None)
+    conn.execute("DROP TABLE effect_records")
     conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN receiver")
     conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN registered_by")
     conn.execute("PRAGMA user_version = 9")
     keep.append(conn)
-elif mode == "uv11":
+elif mode == "uv12":
     conn = sqlite3.connect(db, isolation_level=None)
-    conn.execute("PRAGMA user_version = 11")
+    conn.execute("PRAGMA user_version = 12")
     keep.append(conn)
 elif mode == "spill":
     # Rollback-journal store: an uncommitted transaction large enough to
@@ -471,9 +492,9 @@ def _hot_fresh_v9(root: Path) -> None:
     assert _sidecar(_db(root), "-wal").stat().st_size > 0
 
 
-def _hot_uv11_in_wal(root: Path) -> None:
+def _hot_uv12_in_wal(root: Path) -> None:
     _build("v10", root)
-    _kill_writer_mid_flight("uv11", _db(root))
+    _kill_writer_mid_flight("uv12", _db(root))
     assert _header_user_version(_db(root)) == SCHEMA_USER_VERSION
     assert _sidecar(_db(root), "-wal").stat().st_size > 0
 
@@ -491,10 +512,10 @@ def _hot_journal_on_v1(root: Path) -> None:
     [
         (_hot_migrated_in_wal, _CURRENT, SCHEMA_USER_VERSION),
         (_hot_fresh_v9, _WILL_MIGRATE, 9),
-        (_hot_uv11_in_wal, _NEWER, 11),
+        (_hot_uv12_in_wal, _NEWER, 12),
         (_hot_journal_on_v1, _WILL_MIGRATE, 1),
     ],
-    ids=["v7-migrated-only-in-wal", "fresh-v9-create", "uv11-only-in-wal", "hot-journal-v1"],
+    ids=["v7-migrated-only-in-wal", "fresh-v9-create", "uv12-only-in-wal", "hot-journal-v1"],
 )
 def test_check_store_reads_through_a_hot_wal_or_journal_like_the_spawn(
     build, outcome: str, found: int,
@@ -504,7 +525,7 @@ def test_check_store_reads_through_a_hot_wal_or_journal_like_the_spawn(
     ``-wal`` or ``-journal``, not in the db file's header. The check copies
     the sidecars with the db, so it answers what the spawn will see: a v7
     store already migrated in its WAL is current; an older build's fresh
-    create (header 0, WAL 9) will migrate; a WAL-only ``user_version`` 11 is
+    create (header 0, WAL 9) will migrate; a WAL-only ``user_version`` 12 is
     newer; a hot journal rolls back to v1, which will migrate. Prevents the
     exact false answer #345 is about — "fresh, nothing to migrate" for a
     store the spawn migrates — and the check replaying the original's WAL or
@@ -708,6 +729,30 @@ def test_a_link_planted_during_the_copy_reads_coherence_dir_refused(
     assert result.message == entry_link_refusal(_db(root))
     assert len(copies) == 1
     assert list(check_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("shape", ["absent", "v10"])
+def test_a_malformed_reconciler_file_reads_coherence_dir_refused_as_a_start_refuses_it(
+    shape: str, parent: Path, check_tmp: Path, copies: list[str],
+) -> None:
+    """A start reads ``.coherence/effect-reconciler.json`` before it opens
+    its store and refuses one it cannot read as one reconciler, so the check
+    answers ``coherence_dir_refused`` with that kind and the start's own
+    text, copies nothing, and agrees with a start. Prevents ``fresh`` or
+    ``current`` for a workspace no coordinator starts on."""
+    root = parent / "ws"
+    _build(shape, root)
+    reconciler_file = _coherence_dir(root) / "effect-reconciler.json"
+    reconciler_file.write_text('{"format": 1}')
+
+    result = _assert_untouched_check(root, parent, check_tmp)
+
+    assert (result.outcome.value, result.reason, result.found_version) == (
+        _COHERENCE_DIR_REFUSED, _EFFECT_RECONCILER_INVALID, None,
+    )
+    assert result.message.startswith(f"refusing {reconciler_file}: it is not in the form this release reads")
+    assert copies == []
+    assert _start_outcome(root) == (_COHERENCE_DIR_REFUSED, None)
 
 
 # ----------------------------------------------------------------------

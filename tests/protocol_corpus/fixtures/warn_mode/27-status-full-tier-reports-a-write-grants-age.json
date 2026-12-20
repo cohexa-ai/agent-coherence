@@ -42,6 +42,7 @@
       "coordinator_version": "<IGNORED>",
       "detail": "full",
       "effect_fence_holds_total": 0,
+      "effect_reconciler_named": false,
       "endpoint_counters": "<IGNORED>",
       "fold_profile": "<IGNORED>",
       "fold_table_unicode": "<IGNORED>",
@@ -53,9 +54,12 @@
       "in_flight_drain_timed_out": false,
       "intra_task_acquire_release_total": 0,
       "policy_summary": "<IGNORED>",
+      "pre_edit_commit_landing": true,
       "pre_edit_if_unheld": true,
       "pre_edit_other_holder_denials_total": 0,
-      "registry_schema_version": 10,
+      "pre_edit_commit_landing_refusals_total": 0,
+      "commit_landing_expired_admits_total": 0,
+      "registry_schema_version": 11,
       "sessions": [
         {
           "agent_id": "<UUID>",

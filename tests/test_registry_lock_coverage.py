@@ -260,6 +260,16 @@ EXEMPT_MEMBERS = frozenset({
     "coordinator_epoch",  # _coordinator_epoch: minted/loaded at construction
     "instance_id",        # _instance_id: minted/loaded at construction
     "retention_meta",     # _retain_versions/_retention_policy: constructor-final
+    "complete",                   # sqlite: a class constant, never assigned
+    "is_principal_store_shared",  # sqlite: a class constant, never assigned
+})
+
+# The Postgres registry's members that answer without reaching its store, so
+# take no lock: each argues why at its entry, as above.
+POSTGRES_STORELESS_MEMBERS = frozenset({
+    "get_content_at_version",  # hash-only store: refused before any statement
+    "get_version_record",      # hash-only store: refused before any statement
+    "fold_bucket_peers",       # names kept exact, no fold index: always no peers
 })
 
 # The full public surface, frozen (KTD4): discovery below compares against
@@ -267,15 +277,16 @@ EXEMPT_MEMBERS = frozenset({
 # enrolling it runs it through the lock check.
 INMEM_SURFACE = frozenset({
     "abort_guard", "adjust_checkpoint_pin_refcount", "all_session_meta",
-    "artifact_ids", "bind_caller_principal", "capture_version_vector",
+    "artifact_ids", "basis_rows", "bind_caller_principal", "capture_version_vector",
     "claim_checkpoint_registration", "clear_agent_transient",
-    "commit_all", "commit_cas", "conflict_outcome_totals", "coordinator_epoch",
+    "commit_all", "commit_cas", "commit_cas_if_basis", "conflict_outcome_totals",
+    "coordinator_epoch", "effect_begin", "effect_settle",
     "artifacts_with_detection_edge", "clear_detection_edges",
     "close_detection_run", "create_checkpoint", "detection_runs",
     "detection_uncoverable", "evict_transfer_records", "foreign_write_totals",
     "forget_agent", "get_agent_state", "get_agent_transient", "get_artifact",
     "get_artifact_and_generation", "get_caller_principal", "get_checkpoint",
-    "get_checkpoint_members",
+    "get_checkpoint_members", "get_effect_record",
     "get_content", "get_content_at_version", "get_last_reclamation",
     "get_owner_generation", "get_read_generation", "get_session_cut",
     "get_session_meta", "get_state_map", "get_transfer_record", "get_transient_map",
@@ -298,6 +309,8 @@ SQLITE_SURFACE = INMEM_SURFACE | frozenset({
     "lookup_artifact_id_by_name", "peek_preemption_notice",
     "pop_pending_notices", "pop_preemption_notice", "record_preemption_notice",
     "resolve_or_register", "status_snapshot",
+    # Class constants the coordinator's bind gate reads.
+    "complete", "is_principal_store_shared",
 })
 
 
@@ -389,6 +402,15 @@ def _synth_value(param: inspect.Parameter):
         )}
     if name == "read_set":
         return [uuid4()]
+    if name == "basis":
+        # A mapping of id -> expected version, which the basis commit
+        # validates before its lock: an id alone never reaches the hold.
+        return {uuid4(): 1}
+    if name == "registrations":
+        # Parsed as UUIDs before the lock, the same shape as `basis`.
+        return [str(uuid4())]
+    if name == "names":
+        return ["synth.md"]
     if name == "abort":
         return None
     if "UUID" in ann or name.endswith("agent_id") or name.endswith("artifact_id") or name == "owner":
@@ -450,7 +472,13 @@ def test_sqlite_surface_is_enrolled() -> None:
 
 
 def test_exemptions_are_only_the_immutable_accessors() -> None:
-    assert EXEMPT_MEMBERS == {"coordinator_epoch", "instance_id", "retention_meta"}
+    assert EXEMPT_MEMBERS == {
+        "coordinator_epoch",
+        "instance_id",
+        "retention_meta",
+        "complete",
+        "is_principal_store_shared",
+    }
 
 
 @pytest.mark.parametrize("member", sorted(INMEM_SURFACE - EXEMPT_MEMBERS))

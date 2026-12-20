@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from ccs.mcp.uri import UriValidationError, validate_uri
+from ccs.mcp.uri import UriValidationError, resolve_link_key, validate_uri
 
 # --- happy + canonicalisation ------------------------------------------------
 
@@ -137,6 +137,83 @@ def test_symlink_within_root_allowed(tmp_path: Path) -> None:
     assert validate_uri("data/alias.txt", root=ws) == "data/alias.txt"
 
 
+# --- a link resolved to the file it names, as a volume's read resolves it ------
+
+
+def _workspace_with_a_real_file(tmp_path: Path) -> Path:
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    (ws / "data" / "real.txt").write_text("x")
+    return ws
+
+
+def test_a_link_inside_the_root_resolves_to_the_file_it_names(tmp_path: Path) -> None:
+    ws = _workspace_with_a_real_file(tmp_path)
+    (ws / "data" / "alias.txt").symlink_to("real.txt")
+    (ws / "sub").symlink_to(ws / "data", target_is_directory=True)
+
+    assert resolve_link_key("data/alias.txt", root=ws) == "data/real.txt"
+    assert resolve_link_key("sub/real.txt", root=ws) == "data/real.txt"
+
+
+def test_a_path_with_no_link_resolves_to_itself_whether_or_not_it_exists(tmp_path: Path) -> None:
+    ws = _workspace_with_a_real_file(tmp_path)
+
+    assert resolve_link_key("data/real.txt", root=ws) == "data/real.txt"
+    assert resolve_link_key("data/new.txt", root=ws) == "data/new.txt"
+
+
+def test_a_root_reached_through_a_link_resolves_relative_to_the_real_root(tmp_path: Path) -> None:
+    """The volume resolves its own root first, so a key is relative to the
+    real directory, not to the link the root was named by."""
+    ws = _workspace_with_a_real_file(tmp_path)
+    (ws / "data" / "alias.txt").symlink_to("real.txt")
+    (tmp_path / "ws-link").symlink_to(ws, target_is_directory=True)
+
+    assert resolve_link_key("data/alias.txt", root=tmp_path / "ws-link") == "data/real.txt"
+
+
+@pytest.mark.parametrize("target", ["../.coherence/hook.secret", ".."])
+def test_a_link_into_coordinator_state_or_onto_the_root_is_refused_once_resolved(
+    tmp_path: Path, target: str
+) -> None:
+    """``validate_uri`` checks the name the client sent; a link inside the
+    root can still lead into ``.coherence/`` or onto the root itself, so the
+    resolved name is checked again."""
+    ws = _workspace_with_a_real_file(tmp_path)
+    (ws / ".coherence").mkdir()
+    (ws / "data" / "c.md").symlink_to(target)
+
+    with pytest.raises(UriValidationError):
+        resolve_link_key("data/c.md", root=ws)
+
+
+@pytest.mark.parametrize(
+    "links", [{"loop.md": "loop.md"}, {"a.md": "b.md", "b.md": "a.md"}], ids=["self", "two-link-cycle"]
+)
+def test_a_link_that_loops_is_refused_with_fixed_text_on_every_python(tmp_path: Path, links: dict) -> None:
+    """``Path.resolve`` raises ``RuntimeError`` naming the absolute path on
+    some versions and returns the link on others; either would leave a tool
+    with no typed answer, so a loop is the one refusal everywhere."""
+    ws = _workspace_with_a_real_file(tmp_path)
+    for name, target in links.items():
+        (ws / "data" / name).symlink_to(target)
+    first = f"data/{next(iter(links))}"
+
+    with pytest.raises(UriValidationError) as refused:
+        resolve_link_key(validate_uri(first, root=ws), root=ws)
+
+    assert str(refused.value) == "path is a symlink loop"
+
+
+def test_a_dangling_link_resolves_to_the_name_it_points_at(tmp_path: Path) -> None:
+    """A link to a file not written yet is not a loop: it names that file."""
+    ws = _workspace_with_a_real_file(tmp_path)
+    (ws / "data" / "next.md").symlink_to("later.md")
+
+    assert resolve_link_key("data/next.md", root=ws) == "data/later.md"
+
+
 def test_new_nonexistent_file_allowed(tmp_path: Path) -> None:
     """A write target that does not exist yet validates (realpath resolves the
     existing prefix and stays within root)."""
@@ -155,3 +232,47 @@ def test_symlink_to_coherence_dir_rejected(tmp_path: Path) -> None:
     (ws / "data").symlink_to(coherence, target_is_directory=True)
     with pytest.raises(UriValidationError):
         validate_uri("data/hook.secret", root=ws)
+
+
+@pytest.mark.parametrize("state_exists", [True, False], ids=["state-present", "state-not-yet-made"])
+@pytest.mark.parametrize(
+    ("link", "target", "uri"),
+    [
+        ("data/upper.md", "../.COHERENCE/hook.secret", "data/upper.md"),
+        ("data/mixed.md", "../.Coherence/tracked.yaml", "data/mixed.md"),
+        ("state", ".COHERENCE", "state/hook.secret"),
+        ("self", ".", "self/.COHERENCE/hook.secret"),
+        ("up", "..", "up/ws/.Coherence/hook.secret"),
+        ("data/abs.md", "{ws}/.Coherence/hook.secret", "data/abs.md"),
+    ],
+    ids=["file-upper", "file-mixed", "directory", "link-to-root", "link-above-root", "absolute"],
+)
+def test_a_link_into_coordinator_state_is_refused_in_any_letter_case(
+    tmp_path: Path, state_exists: bool, link: str, target: str, uri: str
+) -> None:
+    """A key naming ``.coherence`` is refused in any letter case, because a
+    case-insensitive disk maps every spelling to the one directory; the name a
+    link resolves to is held to the same rule. Before the directory exists, a
+    write through such a link would create it."""
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    if state_exists:
+        (ws / ".coherence").mkdir()
+        (ws / ".coherence" / "hook.secret").write_text("secret")
+    (ws / link).symlink_to(target.format(ws=ws.resolve()))
+
+    with pytest.raises(UriValidationError) as refused:
+        validate_uri(uri, root=ws)
+
+    assert str(refused.value) == "path resolves into coordinator state (.coherence/**) via a symlink"
+
+
+@pytest.mark.parametrize("target", ["../.coherence-notes/plan.md", "../coherence/plan.md", "../notes/.COHERENCE.md"])
+def test_a_link_to_a_name_that_only_resembles_coordinator_state_is_allowed(tmp_path: Path, target: str) -> None:
+    """Only a first component that is ``.coherence`` in some letter case is
+    state; a neighbour with a similar name is an ordinary workspace file."""
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    (ws / "data" / "alias.md").symlink_to(target)
+
+    assert validate_uri("data/alias.md", root=ws) == "data/alias.md"

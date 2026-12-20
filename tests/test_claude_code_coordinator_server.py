@@ -48,6 +48,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 )
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
 from ccs.coordinator.service import ReleaseRequest
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     COHERENCE_LINK_KIND,
     HOLD_REASONS,
@@ -61,6 +62,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.states import MESIState
 from tests.coherence_link_helpers import TARGET_BYTES, plant_link, release_fifo, target_snapshot
+from tests.test_effect_records import _effect_row_count
 
 # Test helper: deterministic UUID4-shaped strings for short test labels.
 # Sessions now must be UUIDs (A3 validation); tests use this to keep label
@@ -861,7 +863,7 @@ def test_a_policy_entry_reads_back_as_itself_beside_the_entries_already_there(
 _UNAPPENDABLE_POLICY_FILES = [
     ("- runbook.md\n- *.md\n", "is not valid YAML, so it loads as no entries"),
     ("- runbook.md\n- 2026-13-45\n", "is not valid YAML, so it loads as no entries"),
-    ("[" * 2000 + "]" * 2000 + "\n", "is not valid YAML, so it loads as no entries"),
+    ("[" * 65 + "]" * 65 + "\n", "is not valid YAML, so it loads as no entries"),
     ("- runbook.md\n- !!bool x\n", "The parser stopped: KeyError: 'x'"),
     ("- runbook.md\n- !!timestamp x\n", "The parser stopped: AttributeError: "),
     ("- runbook.md\n- !!int\n", "The parser stopped: IndexError: "),
@@ -5596,6 +5598,55 @@ def test_adv001_repeated_prepare_for_migration_is_idempotent(
         coordinator._migration_draining = False
 
 
+def test_a_failed_store_read_in_the_migration_walk_is_logged_once_and_the_coordinator_still_stops(
+    coordinator, client: _Client,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The drain's walk over the remaining write grants runs after the
+    answer. A store read that fails partway is logged as one error entry and
+    the coordinator still stops; the answer is the one a clean drain gets.
+
+    Prevents a drain thread that dies on its first failed read and leaves the
+    coordinator serving after the operator asked it to stop for a
+    migration."""
+    from ccs.core.exceptions import CasRetryable
+
+    paths = ["docs/a.md", "docs/b.md", "docs/c.md"]
+    client.post("/policy/track", {"paths": paths})
+    for path in paths:
+        status, _ = client.post("/hooks/pre-read", {"session_id": _sid("walk-reader"), "path": path})
+        assert status == 200
+    real_state_map = coordinator.registry.get_state_map
+    reads: list[object] = []
+
+    def _fails_on_the_second(artifact_id: uuid.UUID) -> dict:
+        reads.append(artifact_id)
+        if len(reads) == 2:
+            raise CasRetryable(artifact_id, "08006")
+        return real_state_map(artifact_id)
+
+    monkeypatch.setattr(coordinator.registry, "get_state_map", _fails_on_the_second)
+    caplog.set_level(logging.INFO, logger="ccs.adapters.claude_code.coordinator_server")
+
+    status, answer = client.post(
+        "/admin/prepare-for-migration", {}, headers_override={"Coherence-Local-Operator": "true"},
+    )
+
+    assert (status, answer) == (200, {
+        "ok": True, "draining": True, "drain_timeout_ms": 5000, "shutdown_scheduled_in_ms": 5100,
+    })
+    deadline = time.monotonic() + 10.0
+    while not coordinator.shutting_down and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert coordinator.shutting_down, "the drain never reached shutdown after a failed store read"
+    assert len(reads) >= 2, "control: the walk reached the read that fails"
+    errors = [
+        r for r in caplog.records
+        if r.name == "ccs.adapters.claude_code.coordinator_server" and r.levelno >= logging.ERROR
+    ]
+    assert len(errors) == 1 and "prepare-for-migration" in errors[0].getMessage(), errors
+
+
 # ----------------------------------------------------------------------
 # P1 #5 — watchdog late-completion detector
 # ----------------------------------------------------------------------
@@ -10218,6 +10269,33 @@ def test_the_fence_call_mutates_nothing(
     assert _u4_observable(server, agent_id, artifact_id, sid) == before
 
 
+def test_a_fence_call_with_effect_record_fields_stores_no_effect_record(served_decider) -> None:
+    """Permanent: the fence is a pre-fire verdict and records nothing about the
+    effect or its outcome. A proceed request that also carries the fields an
+    effect-outcome record is keyed and checked by still answers the verdict
+    alone, and the coordinator stores no record; an outcome is recorded only
+    through the record's own verbs."""
+    server, client = served_decider
+    sid, _agent_id, artifact_id = _u3a_seed(
+        server, _U3A_WARN_PATH, recorded_hash=_hash("canonical"),
+        state=MESIState.SHARED, version=2,
+    )
+    version, generation = _u4_captured(server, artifact_id)
+    status, minted = client.post(
+        "/principal/claim", {"session_id": sid, "mint_nonce": uuid.uuid4().hex})
+    assert status == 200 and minted["ok"] is True, minted
+    body = _u4_body(
+        sid, _U3A_WARN_PATH, version=version, generation=generation,
+        content_hash=_hash("canonical"),
+    )
+    body.update(idempotency_key="charge-order-17", payload_digest=_hash("charge order 17: 12 EUR"))
+
+    status, answer = client.post(_U4_ROUTE, body, principal=minted["principal"])
+
+    assert (status, answer) == (200, {"verdict": "proceed"})
+    assert _effect_row_count(server.registry) == 0
+
+
 # ----------------------------------------------------------------------
 # U6 — the PUBLISHED contract for the verdict route
 #
@@ -10308,6 +10386,16 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
     (
         "where the comparands sit in a stale-read answer",
         "`summary.current_version` and `owner_generation`",
+    ),
+    (
+        "an HTTP client hashes the file again before the fence call and does not fire on a mismatch",
+        "Hash the file just before the call and compare that hash with the hash of the bytes you "
+        "decided from. If they differ, the file changed after your read: do not fire, read it "
+        "again and re-decide.",
+    ),
+    (
+        "the second hash does not replace the hash the decision was made from",
+        "Keep the hash of the bytes you decided from as `content_hash`, not the new one.",
     ),
     (
         "a read does not record a missing content claim",
@@ -10467,6 +10555,68 @@ def _commit_over_http(client: _Client, session_id: str, path: str, content_hash:
     assert client.post("/hooks/post-edit", {
         "session_id": session_id, "path": path, "content_hash": content_hash, "success": True,
     })[1].get("ok") is True
+
+
+def test_the_http_fence_does_not_see_a_change_made_outside_the_coordinator_after_the_capture(
+    coordinator, client: _Client,
+) -> None:
+    """Why the guide tells an HTTP client to hash the file again just before
+    the call. The route never reads the file. After a change made outside the
+    coordinator, the hash the reader decided from still matches the
+    coordinator's record and the fence answers proceed. Only the client's own
+    second hash of the file shows the change. Fails if the route starts
+    holding on the file's bytes, which would make the guide wrong the other
+    way."""
+    reader = str(uuid.uuid4())
+    plan = coordinator.coordinator_root / "plan.md"
+    plan.write_bytes(b"v1\n")
+    decided_from = hashlib.sha256(plan.read_bytes()).hexdigest()
+    status, answer = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": decided_from,
+        "want_owner_generation": True,
+    })
+    assert status == 200 and answer["status"] == "fresh", answer
+    version, generation = _captured_over_http(answer)
+
+    plan.write_bytes(b"edited outside the coordinator\n")
+
+    fence = _u4_body(reader, "plan.md", version=version, generation=generation,
+                     content_hash=decided_from)
+    assert client.post(_U4_ROUTE, fence) == (200, {"verdict": "proceed"})
+    assert hashlib.sha256(plan.read_bytes()).hexdigest() != decided_from
+
+
+def test_the_http_fence_holds_on_the_hash_decided_from_not_on_a_later_one(
+    coordinator, client: _Client,
+) -> None:
+    """Why the guide tells an HTTP client to keep the hash of the bytes it
+    decided from as content_hash. A reader that reads between a peer's commit
+    and that commit's disk write decides from the old bytes, and its capture
+    is a stale-read warning whose pair names the peer's version. The fence
+    holds on the old hash. A hash of the bytes that landed afterwards matches
+    the coordinator's record and would answer proceed for a decision made from
+    superseded bytes."""
+    reader, writer = str(uuid.uuid4()), str(uuid.uuid4())
+    assert client.post("/hooks/pre-read", {
+        "session_id": writer, "path": "plan.md", "content_hash": _hash("v1"),
+    })[0] == 200
+    _commit_over_http(client, writer, "plan.md", _hash("v2"))
+
+    status, answer = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": _hash("v1"),
+        "want_owner_generation": True,
+    })
+    assert status == 200 and answer["status"] == "stale", answer
+    assert answer["summary"]["hash_differs"] is True, answer
+    version, generation = _captured_over_http(answer)
+
+    def fence(content_hash: str) -> tuple[int, dict]:
+        return client.post(_U4_ROUTE, _u4_body(
+            reader, "plan.md", version=version, generation=generation, content_hash=content_hash,
+        ))
+
+    assert fence(_hash("v1")) == (200, {"verdict": "hold", "reason": "generation_unconfirmed"})
+    assert fence(_hash("v2")) == (200, {"verdict": "proceed"})
 
 
 def test_the_documented_capture_recovers_from_a_strict_deny_under_a_new_agent_id(
@@ -11267,9 +11417,13 @@ def _principal_refused(response: tuple[int, dict]) -> bool:
 
 #: FROZEN duplicate of the posture table (route -> class). Never derived from
 #: ``_CALLER_PRINCIPAL_POSTURE``: a derived expectation moves with the edit that
-#: breaks it. Twenty-three routes: the eighteen the plan enumerates, the mint,
-#: and the four grant-handoff verbs (#185), which are require-class: each acts
-#: as the named session on a claim or a handoff record.
+#: breaks it. Twenty-eight routes: the eighteen the plan enumerates, the mint,
+#: the four grant-handoff verbs (#185), which are require-class: each acts
+#: as the named session on a claim or a handoff record, the two basis
+#: routes: the check is accept-class (its answer does not depend on who asks
+#: and it records nothing), the commit require-class like post-edit-cas, and
+#: the three effect-record routes, which refuse an absent principal whatever
+#: identity they name (no client older than the principal sends them).
 #: ``pre-edit`` is require-class: a bound session's caller without its
 #: principal could take an EXCLUSIVE grant it can neither commit nor release.
 _EXPECTED_ROUTE_POSTURE: dict[tuple[str, str], str] = {
@@ -11296,8 +11450,13 @@ _EXPECTED_ROUTE_POSTURE: dict[tuple[str, str], str] = {
     ("POST", "/handoff/accept"): "require",
     ("POST", "/handoff/decline"): "require",
     ("POST", "/handoff/withdraw"): "require",
+    ("POST", "/basis/check"): "accept",
+    ("POST", "/basis/commit"): "require",
+    ("POST", "/hooks/effect-begin"): "require_presented",
+    ("POST", "/hooks/effect-settle"): "require_presented",
+    ("POST", "/hooks/effect-record"): "require_presented",
 }
-_EXPECTED_POSTURE_ROUTE_COUNT = 23
+_EXPECTED_POSTURE_ROUTE_COUNT = 28
 
 _NEVER_MINTED_TOKEN = "A" * 43  # in session-token shape, never issued
 
@@ -11359,6 +11518,20 @@ def _posture_body(route: tuple[str, str], sid: str) -> dict:
         "/handoff/accept": {"path": "posture.md"},
         "/handoff/decline": {"path": "posture.md"},
         "/handoff/withdraw": {"path": "posture.md"},
+        "/basis/check": {"basis": [{"path": "posture.md", "version": 1}]},
+        "/basis/commit": {
+            "basis": [{"path": "posture.md", "version": 1}],
+            "target": {"path": "posture.md", "version": 1}, "content_hash": h,
+        },
+        # A begin member must be tracked to pass the route's checks.
+        "/hooks/effect-begin": {
+            "key": "posture-key", "payload_digest": h,
+            "basis": [{"path": "plan.md", "version": 1}],
+        },
+        "/hooks/effect-settle": {
+            "key": "posture-key", "settled_as": "rejected", "evidence_digest": h,
+        },
+        "/hooks/effect-record": {"key": "posture-key"},
     }
     return {"session_id": sid, **bodies[path]}
 
@@ -11455,6 +11628,17 @@ def test_each_session_id_route_answers_its_posture_class(
             "absent": (0, 1), "foreign": (0, 1), "valid": (0, 0),
             "unbound": (1, 0), "foreign_unbound": (0, 1),
         }, "a refusal is counted as refused, the admitted unbound request as absent"
+    elif posture == "require_presented":
+        assert answers["absent"] == (400, _PRINCIPAL_ABSENT_REFUSAL)
+        assert answers["foreign"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+        assert not _principal_refused(answers["valid"]), answers["valid"]
+        assert answers["unbound"] == (400, _PRINCIPAL_ABSENT_REFUSAL), (
+            "a route no older client sends refuses an absent principal for any identity")
+        assert answers["foreign_unbound"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+        assert moved == {
+            "absent": (0, 1), "foreign": (0, 1), "valid": (0, 0),
+            "unbound": (0, 1), "foreign_unbound": (0, 1),
+        }, "every request without the bound principal is refused and counted as refused"
     elif posture == "accept":
         assert not _principal_refused(answers["absent"]), answers["absent"]
         assert answers["foreign"] == (400, _PRINCIPAL_FOREIGN_REFUSAL)
@@ -11514,17 +11698,23 @@ def test_posture_table_classifies_every_session_id_route_with_no_residual() -> N
     ``/workspace/restore/status`` and ``/workspace/restore/member`` derive a
     controller from the session id and gate on the checkpoint's receiver and
     registration claim (#191), so require-class is what binds them to a
-    bound receiver's principal; the frozen expectation pins that decision."""
+    bound receiver's principal; the frozen expectation pins that decision.
+
+    The effect routes read it in the one helper they share, so a handler
+    that hands its request to that helper reads one too."""
     import inspect
 
     from ccs.adapters.claude_code.coordinator_server import (
         _CALLER_PRINCIPAL_POSTURE,
         _ROUTES,
+        _read_effect_caller,
     )
 
+    assert 'body.get("session_id")' in inspect.getsource(_read_effect_caller)
     reads_session_id = {
         route for route, handler in _ROUTES.items()
         if 'body.get("session_id")' in inspect.getsource(handler)
+        or "_serve_effect(" in inspect.getsource(handler)
     }
     assert set(_CALLER_PRINCIPAL_POSTURE) == reads_session_id
     assert {
@@ -11533,6 +11723,67 @@ def test_posture_table_classifies_every_session_id_route_with_no_residual() -> N
     assert len(_CALLER_PRINCIPAL_POSTURE) == _EXPECTED_POSTURE_ROUTE_COUNT
     for route, entry in _CALLER_PRINCIPAL_POSTURE.items():
         assert entry.harm.strip(), f"{route} states no harm for its class"
+
+
+def _require_presented_on_pre_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give ``/hooks/pre-read`` the strictest posture, so the gate's branch for
+    it is reached through a real request."""
+    import ccs.adapters.claude_code.coordinator_server as mod
+
+    monkeypatch.setitem(
+        mod._CALLER_PRINCIPAL_POSTURE,
+        ("POST", "/hooks/pre-read"),
+        mod.RoutePrincipalPosture(mod.PrincipalPosture.REQUIRE_PRESENTED, "a route under test"),
+    )
+
+
+def test_a_require_presented_route_refuses_an_absent_principal_for_any_identity_before_a_binding_read(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strictest posture refuses a request that presents no principal
+    whether the identity it names is bound or was never claimed, with the
+    typed absent refusal, counted as refused and never as an admission
+    without a principal. Decided from the request alone: no binding is read.
+    Prevents an unclaimed identity's request passing as an older client's."""
+    _require_presented_on_pre_read(monkeypatch)
+    bound = str(uuid.uuid4())
+    _explicit_claim(client, bound)
+
+    def no_binding_read(*args: object, **kwargs: object) -> None:
+        pytest.fail("read a binding for a request that presents no principal")
+
+    monkeypatch.setattr(coordinator.service, "is_caller_principal_bound", no_binding_read)
+    monkeypatch.setattr(coordinator.service, "validate_caller_principal", no_binding_read)
+    before = _principal_counts(coordinator)
+
+    answers = [
+        client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=None)
+        for sid in (bound, str(uuid.uuid4()))
+    ]
+
+    after = _principal_counts(coordinator)
+    assert answers == [(400, _PRINCIPAL_ABSENT_REFUSAL)] * 2
+    assert (after[0] - before[0], after[1] - before[1]) == (0, 2)
+
+
+def test_a_require_presented_route_refuses_a_foreign_principal_and_admits_the_bound_one(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A presented principal is checked as on every class: the bound one is
+    admitted, another session's is foreign, and so is any principal for an
+    identity nobody claimed."""
+    _require_presented_on_pre_read(monkeypatch)
+    owner, other = str(uuid.uuid4()), str(uuid.uuid4())
+    owner_principal = _explicit_claim(client, owner)
+    foreign_principal = _explicit_claim(client, other)
+
+    def send(sid: str, principal: str) -> tuple[int, dict]:
+        return client.post("/hooks/pre-read", {"session_id": sid, "path": "posture.md"}, principal=principal)
+
+    assert send(owner, foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    assert send(str(uuid.uuid4()), foreign_principal) == (400, _PRINCIPAL_FOREIGN_REFUSAL)
+    admitted = send(owner, owner_principal)
+    assert admitted[0] == 200 and not _principal_refused(admitted), admitted
 
 
 # --- the gate under registry contention: bounded by the handler watchdog ------
@@ -11704,12 +11955,15 @@ _GATED_ROUTES = sorted(
 
 def _degrade_body(route: tuple[str, str], sid: str) -> dict:
     """:func:`_posture_body`, with a TRACKED path wherever the posture body's
-    untracked one would let the handler answer before its work body runs."""
+    untracked one would let the handler answer before its work body runs (a
+    basis route's members and target included)."""
     body = _posture_body(route, sid)
     if body.get("path") == "posture.md":
         body["path"] = "plan.md"
     if body.get("command") == "cat posture.md":
         body["command"] = "cat plan.md"
+    for member in [*body.get("basis", []), *([body["target"]] if "target" in body else [])]:
+        member["path"] = "plan.md"
     return body
 
 
@@ -12944,6 +13198,22 @@ _FENCE_INTERNAL_HOLD_ENVELOPE = {
     "held_by": "handler_error",
 }
 _FENCE_ROUTE = ("POST", "/hooks/effect-fence")
+#: FROZEN duplicates of the basis routes' answers for a raise: a hold each, the
+#: check's saying nothing ran and the commit's that its outcome is unknown,
+#: since the raise may follow a win.
+_BASIS_CHECK_INTERNAL_HOLD_ENVELOPE = {
+    "answer": "hold", "moved": [], "reason": "version_unconfirmed", "recovery": "retry",
+    "degraded": True, "held_by": "handler_error",
+}
+_BASIS_COMMIT_INTERNAL_HOLD_ENVELOPE = {
+    "answer": "hold", "moved": [], "reason": "commit_unconfirmed", "degraded": True,
+    "held_by": "handler_error",
+}
+#: The service call each basis route's work body makes.
+_BASIS_SERVICE_CALL = {
+    ("POST", "/basis/check"): "check_basis",
+    ("POST", "/basis/commit"): "commit_if_basis",
+}
 
 
 def _fail_binding_reads(coordinator, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12962,8 +13232,10 @@ def _fail_work_body(
 ) -> None:
     """Make ``route``'s WORK BODY raise the same registry error the gate's
     lookup raises in the tests below. The effect fence catches inside its own
-    body (it owns that arm), so its verdict is what raises; every other route
-    lets the exception reach the wrapper, so the watchdog call is what raises."""
+    body (it owns that arm), so its verdict is what raises; a basis route's
+    service call raises inside its work body, which lets it reach the
+    wrapper; every other route lets the exception reach the wrapper, so the
+    watchdog call is what raises."""
     import sqlite3
 
     import ccs.adapters.claude_code.coordinator_server as mod
@@ -12973,6 +13245,8 @@ def _fail_work_body(
 
     if route == _FENCE_ROUTE:
         monkeypatch.setattr(mod, "_effect_fence_verdict", raising)
+    elif route in _BASIS_SERVICE_CALL:
+        monkeypatch.setattr(coordinator.service, _BASIS_SERVICE_CALL[route], raising)
     else:
         monkeypatch.setattr(coordinator, "run_with_watchdog", raising)
 
@@ -13026,8 +13300,10 @@ def test_a_gate_whose_store_read_raises_answers_exactly_its_routes_failed_work_b
         (("POST", "/hooks/pre-edit"), None, _INTERNAL_ERROR_ENVELOPE),
         (("POST", "/hooks/pre-read"), _NEVER_MINTED_PRINCIPAL, _INTERNAL_ERROR_ENVELOPE),
         (_FENCE_ROUTE, None, _FENCE_INTERNAL_HOLD_ENVELOPE),
+        (("POST", "/basis/check"), _NEVER_MINTED_PRINCIPAL, _BASIS_CHECK_INTERNAL_HOLD_ENVELOPE),
+        (("POST", "/basis/commit"), None, _BASIS_COMMIT_INTERNAL_HOLD_ENVELOPE),
     ],
-    ids=["pre-edit", "pre-read-with-a-principal", "effect-fence"],
+    ids=["pre-edit", "pre-read-with-a-principal", "effect-fence", "basis-check", "basis-commit"],
 )
 def test_a_gate_whose_store_read_raises_answers_the_typed_envelope_and_changes_nothing(
     route: tuple[str, str], presented: str | None, envelope: dict,
@@ -13830,9 +14106,15 @@ def test_a_refused_pre_edit_costs_its_session_the_deny_and_says_so(served_decide
 
 # --- a REFUSED require-class request leaves every piece of state as it was ---
 
+#: The routes a principal refusal must leave untouched and an admission moves:
+#: every require-class route, and the two effect routes that write a record.
 _REQUIRE_CLASS_ROUTES = sorted(
-    route for route, posture in _EXPECTED_ROUTE_POSTURE.items() if posture == "require"
+    [route for route, posture in _EXPECTED_ROUTE_POSTURE.items() if posture == "require"]
+    + [("POST", "/hooks/effect-begin"), ("POST", "/hooks/effect-settle")]
 )
+#: The key the seeded peer began, and the one a refused begin names.
+_SEEDED_EFFECT_KEY = "peer-began-this-key"
+_REFUSED_BEGIN_KEY = "refused-begin-key"
 #: FROZEN duplicate of the per-route attempt counters (``_ENDPOINT_COUNTER_NAMES``)
 #: for the require class: the one counter besides the refusal counter a refused
 #: request may move — it counts attempts by contract. The workspace routes have
@@ -13847,6 +14129,9 @@ _ATTEMPT_COUNTER = {
     "/handoff/accept": "handoff_accept_total",
     "/handoff/decline": "handoff_decline_total",
     "/handoff/withdraw": "handoff_withdraw_total",
+    "/basis/commit": "basis_commit_total",
+    "/hooks/effect-begin": "effect_begin_total",
+    "/hooks/effect-settle": "effect_settle_total",
 }
 _REFUSED_SUBAGENT = "sub-refused"
 
@@ -13899,6 +14184,10 @@ def _seed_a_claimed_peer(coordinator, client: _Client) -> dict:
         preempter_agent_id=seed["peer_agent"], preempted_at_unix_ts=1234.0,
     )
     coordinator.mark_compact_pending(caller)
+    coordinator.service.effect_begin(
+        _SEEDED_EFFECT_KEY, payload_digest=_hash("peer-effect"),
+        basis_members=[EffectBasisMember("spec.md", 1)], caller=seed["peer_agent"], begun_at=1.0,
+    )
     return {
         **seed, "artifact_id": artifact_id, "other_artifact_id": other_id,
         "checkpoint_id": record.checkpoint_id,
@@ -13947,6 +14236,21 @@ def _refused_request_body(route: tuple[str, str], seed: dict, *, subagent: bool)
         "/handoff/accept": {"path": "plan.md"},
         "/handoff/decline": {"path": "plan.md"},
         "/handoff/withdraw": {"path": "plan.md"},
+        # A target the peer holds no grant on, at its version: admitted, the
+        # commit wins and moves the version.
+        "/basis/commit": {
+            "basis": [{"path": "spec.md", "version": 1}],
+            "target": {"path": "spec.md", "version": 1}, "content_hash": h,
+        },
+        # Admitted, the begin records a new key and the settle settles the
+        # key the peer began.
+        "/hooks/effect-begin": {
+            "key": _REFUSED_BEGIN_KEY, "payload_digest": h,
+            "basis": [{"path": "spec.md", "version": 1}],
+        },
+        "/hooks/effect-settle": {
+            "key": _SEEDED_EFFECT_KEY, "settled_as": "rejected", "evidence_digest": h,
+        },
     }
     body = {"session_id": seed["peer"], **bodies[path]}
     if subagent:
@@ -13991,6 +14295,9 @@ def _refusal_observable(coordinator, seed: dict) -> dict:
             for a in artifacts
         },
         "transfer_record": reg.get_transfer_record(seed["artifact_id"]),
+        "effect_records": {
+            key: reg.get_effect_record(key) for key in (_SEEDED_EFFECT_KEY, _REFUSED_BEGIN_KEY)
+        },
         "conflicts": reg.conflict_outcome_totals(),
         "agent_names": sorted((str(a), n) for a, n in coordinator.agent_names_snapshot()),
         "compact_pending": coordinator.has_compact_pending(seed["peer"]),
@@ -18177,8 +18484,9 @@ def test_status_metrics_tier_and_refused_operator_tier_never_wait_on_the_registr
 def test_status_answers_500_when_its_registry_read_raises_anything_but_a_lock_timeout(
     coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a lock wait that ran out answers the degraded body; any other
-    failure of the read keeps the dispatcher's 500 and counts no timeout."""
+    """Only a lock wait that ran out, or a store fault, answers the degraded
+    body; any other failure of the read keeps the dispatcher's 500 and counts
+    no timeout."""
     import sqlite3
 
     def _fails(**_kwargs: Any) -> Any:
@@ -18189,6 +18497,76 @@ def test_status_answers_500_when_its_registry_read_raises_anything_but_a_lock_ti
     assert client.get("/status") == (500, {"error": "internal: OperationalError"})
     _, after = client.get("/status?detail=metrics")
     assert after["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+
+
+def _postgres_binding_refusal(*_args: Any, **_kwargs: Any) -> Any:
+    # The binding's own refusal type, as a closed registry raises it. It
+    # imports without the database driver, so this runs without psycopg.
+    from ccs.coordinator.postgres._wire import PostgresBindingError
+
+    raise PostgresBindingError("the registry is closed")
+
+
+def _store_unavailable(*_args: Any, **_kwargs: Any) -> Any:
+    from ccs.core.exceptions import CasRetryable
+
+    raise CasRetryable(None, "08006")
+
+
+#: The store faults a networked store's status read raises.
+_STATUS_STORE_FAULTS = {
+    "retryable": _store_unavailable,
+    "binding_refusal": _postgres_binding_refusal,
+}
+
+
+@pytest.mark.parametrize("fault", list(_STATUS_STORE_FAULTS))
+@pytest.mark.parametrize("tier", list(_REGISTRY_TIERS))
+def test_a_store_fault_in_the_status_read_answers_the_degraded_body_without_counting_a_timeout(
+    tier: str, fault: str, coordinator, client: _Client,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A store that fails the read answers the tier's degraded body -- its two
+    registry lists null and ``degraded: true`` -- logged once, and counts no
+    watchdog timeout, since no wait ran out.
+
+    Prevents a /status that answers 500 while a networked store is briefly
+    unreachable or its registry was closed, which the status command reports
+    as an unreachable coordinator and the volume's strict check as "cannot
+    tell"."""
+    query, headers = _REGISTRY_TIERS[tier]
+    status, normal = client.get(query, headers_override=headers)
+    assert status == 200 and isinstance(normal["tracked_artifacts"], list), normal
+    _, before = client.get("/status?detail=metrics")
+    monkeypatch.setattr(coordinator.registry, "status_snapshot", _STATUS_STORE_FAULTS[fault])
+    caplog.set_level(logging.WARNING, logger="ccs.adapters.claude_code.coordinator_server")
+
+    status, degraded = client.get(query, headers_override=headers)
+
+    assert status == 200, degraded
+    assert degraded["degraded"] is True
+    assert degraded["tracked_artifacts"] is None and degraded["sessions"] is None
+    assert set(degraded) == set(normal) | {"degraded"}
+    assert degraded["policy_summary"] == normal["policy_summary"]
+    assert degraded["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+    _, after = client.get("/status?detail=metrics")
+    assert after["watchdog_timeouts_total"] == before["watchdog_timeouts_total"]
+    logged = [r for r in caplog.records if "/status" in r.getMessage()]
+    assert len(logged) == 1 and logged[0].levelno == logging.WARNING, logged
+
+
+def test_a_sqlite_coordinators_status_names_no_registry_backend_at_any_tier(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``registry_backend`` appears only on a coordinator that serves from
+    Postgres: on SQLite no tier carries it, the degraded answer included, so
+    the SQLite body keeps its bytes."""
+    for tier, body in _status_tiers(client).items():
+        assert "registry_backend" not in body, tier
+    monkeypatch.setattr(coordinator.registry, "status_snapshot", _store_unavailable)
+    status, degraded = client.get("/status")
+    assert status == 200 and degraded["degraded"] is True, degraded
+    assert "registry_backend" not in degraded
 
 
 @pytest.mark.parametrize("search_root", ["", "src"], ids=["workspace_root", "subdirectory"])
@@ -20226,7 +20604,7 @@ def test_a_server_failing_at_its_first_step_after_the_store_open_closes_the_stor
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def failing_service(registry: object) -> None:
+    def failing_service(registry: object, **options: object) -> None:
         raise RuntimeError("service failed")
 
     monkeypatch.setattr(mod, "CoordinatorService", failing_service)
@@ -20242,7 +20620,7 @@ def test_a_server_interrupted_after_the_store_open_closes_the_store(
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def interrupted_service(registry: object) -> None:
+    def interrupted_service(registry: object, **options: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(mod, "CoordinatorService", interrupted_service)
@@ -20740,8 +21118,10 @@ _NOT_A_HOOK_READ: dict[str, dict] = {
     "want_owner_generation": {"want_owner_generation": True},
     "verify_only": {"verify_only": True},
     "name_kind": {"name_kind": "file"},
+    "want_registration": {"want_registration": True},
     "want_owner_generation-false": {"want_owner_generation": False},
     "verify_only-false": {"verify_only": False},
+    "want_registration-false": {"want_registration": False},
 }
 
 
@@ -20750,13 +21130,14 @@ def test_a_pre_read_that_is_not_a_hook_read_keeps_its_deny_and_leaves_the_recove
     plan_desk: _PlanDesk, field: str,
 ) -> None:
     """#514: a pre-read carrying any of these fields is a CoherentVolume read,
-    an effect-fence check, a raw capture or the substrate, whose recovery is a
-    new identity. Every such read of the stale file is denied: its denies arm
-    nothing, so the hook Read after them is still denied; and once a hook
-    Read's deny has armed the recovery, such a read neither takes it nor uses
-    it up, so the hook Read after it is admitted. Fails if any one of the
-    three fields is dropped from the rule, and, through the false-valued
-    cases, if the rule reads a field's value rather than its presence."""
+    an effect-fence check, a raw capture, a basis recording or the substrate,
+    whose recovery is a new identity. Every such read of the stale file is
+    denied: its denies arm nothing, so the hook Read after them is still
+    denied; and once a hook Read's deny has armed the recovery, such a read
+    neither takes it nor uses it up, so the hook Read after it is admitted.
+    Fails if any one of the four fields is dropped from the rule, and, through
+    the false-valued cases, if the rule reads a field's value rather than its
+    presence."""
     marker = _NOT_A_HOOK_READ[field]
     reader, _writer = _stale_reader(plan_desk)
 

@@ -27,12 +27,27 @@ read/write/reacquire contract (Unit 2) builds on it: :meth:`CoherentVolume.read`
 registers a SHARED view, :meth:`CoherentVolume.write` acquires EXCLUSIVE (or
 fails closed on a stale-view deny), and :meth:`CoherentVolume.reacquire`
 recovers from the sticky strict deny. The ``install()`` shim (Unit 3) is next.
+
+**A compare-and-swap commit lands after it is recorded (#670, #248).** A
+compare-and-swap (``write_cas``, ``write_cas_at``, ``atomic_publish``,
+``commit_if_basis``) is confirmed at the coordinator first and renamed over the
+file afterwards. A plain :meth:`CoherentVolume.write` from another volume made
+between the two would be overwritten by that rename while both calls reported
+success, so every ``write()`` asks the coordinator to refuse it inside that
+window. The Python coordinator refuses it, on the files it holds strict, with
+:class:`~ccs.core.exceptions.CommitLanding` and nothing written, until the
+commit's bytes land, a later commit moves the version, or the commit-landing
+bound passes. The committer's own writes are never refused by its own commit.
+The Node coordinator, and Python coordinators from before the guard, admit
+such a write as before; :attr:`CoherentVolume.guards_commit_landing` says which
+kind the volume attached to.
 """
 
 from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import io
 import logging
@@ -44,14 +59,15 @@ import urllib.error
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, TypeVar
 
 from ccs.adapters.claude_code.coordinator_server import (
     parse_agent_id,
     session_to_agent_id,
+    validate_path,
     write_start_policy,
 )
 from ccs.adapters.claude_code.lifecycle import (
@@ -60,7 +76,14 @@ from ccs.adapters.claude_code.lifecycle import (
     running_coordinator_port,
 )
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
-from ccs.adapters.claude_code.state_dir import check_coherence_dir
+from ccs.adapters.claude_code.regular_file import NotRegularFile
+from ccs.adapters.claude_code.state_dir import check_coherence_dir, is_state_name
+from ccs.adapters.claude_code.workspace_files import (
+    read_workspace_file,
+    remove_workspace_file,
+    replace_workspace_file,
+    stage_workspace_file,
+)
 from ccs.cli._coherence_client import (
     NODE_BACKEND,
     PRINCIPAL_REFUSED_AGAIN,
@@ -75,8 +98,9 @@ from ccs.cli._coherence_client import (
     coordinator_backend,
     decide_principal_recovery,
     escape_nonprintable,
+    http_status_from_error,
     principal_refusal_message,
-    principal_refusal_reason,
+    principal_refusal_reason_in,
     resolve_endpoint,
 )
 from ccs.cli._coherence_client import (
@@ -85,31 +109,62 @@ from ccs.cli._coherence_client import (
 from ccs.cli._coherence_client import (
     post as _coordinator_post,
 )
+from ccs.coordinator.backend_selection import check_joined_backend
 from ccs.coordinator.fold_merge import index_key_of
+from ccs.coordinator.service import BASIS_MAX_MEMBERS
 from ccs.coordinator.sqlite_registry import StoreHeldError
+from ccs.core.basis import (
+    ANSWER_PROCEED,
+    NAME_KIND_FILE,
+    NAME_KIND_KEY,
+    BasisCheckAnswer,
+    BasisCommitAnswer,
+    BasisMember,
+    CommittedTarget,
+    EffectBasisMember,
+    TargetRefusal,
+)
 from ccs.core.disk_spelling import native_spelling
+from ccs.core.effect_wire import (
+    BeginOutcome,
+    SettleOutcome,
+    begin_outcome_from_wire,
+    record_answer_from_wire,
+    settle_outcome_from_wire,
+)
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_CLAIMED_REASON,
+    COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EFFECT_INPUT_INVALID_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     GIVER_FENCED_REASON,
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
     HANDOFF_NOT_SUCCESSOR_REASON,
     OCC_CALLER_TRANSIENT_REASON,
+    OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     SPLIT_PAIR_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    WORKSPACE_STATE_KIND,
+    BackendBindRefused,
+    BasisCheckAbsent,
     CallerPrincipalRefused,
     CasRetriesExhausted,
     CasVersionConflict,
     CoherenceDegradedWarning,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     HandoffPathsInvalid,
     InternalConcurrencyError,
@@ -122,10 +177,12 @@ from ccs.core.exceptions import (
     RemoteAuthFailed,
     StaleView,
     ViewWedged,
+    WorkspacePathRefused,
     _is_handler_failure_reason,
 )
 from ccs.core.fence import confirmed_generation
-from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile
+from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile, tidy_path
+from ccs.core.types import EffectBeginRefused, EffectRecord
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +225,15 @@ class _ReadResult(NamedTuple):
     #: also covers a coordinator holding no recorded hash to compare against;
     #: the wire does not tell the two apart.
     content_differs: bool
+    #: The answer carried a ``registration`` key. Set only on a read that asked
+    #: for one (:meth:`CoherentVolume.read_for_basis`); an admitted answer that
+    #: reports a version without the key comes from a coordinator that does not
+    #: serve the basis check.
+    registration_reported: bool = False
+    #: The registration the answer reported: the token of the row the version
+    #: was read from, or ``None`` when it reported ``null`` (the coordinator
+    #: records no content for the file) or none at all.
+    registration: str | None = None
 
     @property
     def split_pair(self) -> bool:
@@ -265,13 +331,17 @@ def _confirms_end(resp: object) -> bool:
 def _is_commit_leg(endpoint_path: str, payload: dict) -> bool:
     """Whether a request is a commit leg: write()'s ``success: true``
     post-edit (not the release it sends on the same route), the
-    compare-and-swap of ``write_cas`` and ``write_cas_at``, or
-    ``atomic_publish``'s batch commit. Whether one of these reached the
-    coordinator decides what a strict volume raises when it gets no answer
-    or an HTTP 5xx. Classified here, by route, rather than by a keyword each
-    caller passes, so every call keeps ``_post``'s two-argument shape, which
-    stand-ins for ``_post`` rely on."""
-    if endpoint_path in ("/hooks/post-edit-cas", "/session/commit_all"):
+    compare-and-swap of ``write_cas`` and ``write_cas_at``,
+    ``atomic_publish``'s batch commit, ``commit_if_basis``'s commit under a
+    basis, or an effect begin or settle. Whether one of these reached the
+    coordinator decides what a strict volume raises when it gets no answer or
+    an HTTP 5xx. Classified
+    here, by route, rather than by a keyword each caller passes, so every
+    call keeps ``_post``'s two-argument shape, which stand-ins for ``_post``
+    rely on."""
+    if endpoint_path in ("/hooks/post-edit-cas", "/session/commit_all", _BASIS_COMMIT_ROUTE):
+        return True
+    if endpoint_path in _EFFECT_WRITE_ROUTES:
         return True
     return endpoint_path == "/hooks/post-edit" and payload.get("success") is True
 
@@ -367,6 +437,46 @@ _PUBLISH_HELD_REASON = (
     "written). reacquire() and rebuild the publish from the fresh versions."
 )
 
+# The committer's own branch of every compare-and-swap commit's
+# CommitUnconfirmed (#670), the rule the MCP swg_write_cas next step gives. A
+# commit recorded at the coordinator whose bytes never reached disk refuses
+# other sessions' plain writes until the commit-landing bound passes, but
+# never the committer's own: its plain write() of the bytes heals the file.
+# The commit may instead never have reached the coordinator, which the
+# committer cannot tell, and a peer may have committed since. Landed, the
+# peer's bytes come back from the re-read, and nothing refuses a plain write
+# over them, so they go to a merge and a compare-and-swap. Still landing, the
+# peer's commit refuses the committer's write with CommitLanding on a guarding
+# coordinator, whose text then applies; a coordinator that does not guard
+# (the Node one, or a Python one from before the guard) admits that write and
+# the peer's bytes overwrite it, so there the committer waits out the bound
+# before writing. The second form is a multi-member publish's, whose members
+# are each such a commit.
+_OWN_CAS_UNLANDED_BRANCH = (
+    "If a re-read returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on, someone else committed: merge your change into "
+    "them and compare-and-swap at the version that read returned. If a re-read "
+    "is refused, or returns exactly the bytes your change was based on, and "
+    "this volume's guards_commit_landing is True, write your bytes now with a "
+    "plain write() from this volume: your own commit does not hold it back. If "
+    "that write() raises CommitLanding, another session's commit is landing: "
+    "follow its message instead. If guards_commit_landing is not True, wait "
+    "about a second between reads, for up to about a minute, before you write."
+)
+_OWN_PUBLISH_UNLANDED_BRANCH = (
+    "If a re-read of a member returns bytes that are neither the publish's nor "
+    "exactly the bytes this publish was based on for it, someone else "
+    "committed: merge the publish's change into them and compare-and-swap at "
+    "the version that read returned. If a re-read of a member is refused, or "
+    "returns exactly the bytes this publish was based on for it, and this "
+    "volume's guards_commit_landing is True, write the bytes this publish sent "
+    "for it now with a plain write() from this volume: the publish's own commit "
+    "does not hold it back. If that write() raises CommitLanding, another "
+    "session's commit is landing: follow its message instead. If "
+    "guards_commit_landing is not True, wait about a second between reads, for "
+    "up to about a minute, before you write."
+)
+
 # What a multi-member atomic_publish raises (CommitUnconfirmed) when the batch
 # commit is not confirmed, or is answered with nothing this client can
 # classify: whether it landed at the coordinator is unknown, and CAS-first
@@ -375,13 +485,13 @@ _PUBLISH_UNCONFIRMED_MESSAGE = (
     "atomic_publish commit was not confirmed (the coordinator answered that "
     "its commit is unconfirmed); whether the batch landed at the coordinator "
     "is unknown, and no file was written. Re-read every member, and retry only "
-    "if the publish is absent."
+    "if the publish is absent. " + _OWN_PUBLISH_UNLANDED_BRANCH
 )
 _PUBLISH_UNCLASSIFIABLE_MESSAGE = (
     "atomic_publish commit was answered with no outcome this client can "
     "classify (not a win, and no reason); whether the batch landed at the "
     "coordinator is unknown, and no file was written. Re-read every member, "
-    "and retry only if the publish is absent."
+    "and retry only if the publish is absent. " + _OWN_PUBLISH_UNLANDED_BRANCH
 )
 
 
@@ -402,7 +512,7 @@ def _publish_unanswered_message(status: int | None = None) -> str:
         f"atomic_publish commit could not be confirmed: the coordinator {_coordinator_answered(status)}, "
         "so whether the batch landed at the coordinator is unknown, and no file "
         "was written. Re-read every member, and retry only if the publish is "
-        "absent."
+        f"absent. {_OWN_PUBLISH_UNLANDED_BRANCH}"
     )
 
 
@@ -423,6 +533,326 @@ def _route_not_served_message(route: str) -> str:
     )
 
 
+_BASIS_CHECK_ROUTE = "/basis/check"
+_BASIS_COMMIT_ROUTE = "/basis/commit"
+#: The basis routes, which only the Python coordinator serves. Kept apart from
+#: the session and handoff routes: a 404 here raises
+#: :class:`~ccs.core.exceptions.BasisCheckAbsent`, its own type and text.
+_BASIS_ROUTES = frozenset({_BASIS_CHECK_ROUTE, _BASIS_COMMIT_ROUTE})
+
+#: Why the basis calls refuse silence: an input nobody confirmed is never
+#: taken for one that did not move.
+_ONLY_PYTHON_SERVES_BASIS = (
+    "Only the Python coordinator serves the basis check; the Node coordinator and "
+    "older Python coordinators do not."
+)
+
+
+def _basis_route_not_served_message(route: str) -> str:
+    """What a basis request raises (:class:`~ccs.core.exceptions.BasisCheckAbsent`)
+    when the coordinator answers it 404: it does not serve the route, so
+    nothing ran."""
+    return (
+        f"the coordinator does not serve {route} (HTTP 404), so it cannot answer for a "
+        f"basis: nothing ran, and a retry gets the same answer. {_ONLY_PYTHON_SERVES_BASIS}"
+    )
+
+
+_EFFECT_BEGIN_ROUTE = "/hooks/effect-begin"
+_EFFECT_SETTLE_ROUTE = "/hooks/effect-settle"
+_EFFECT_RECORD_ROUTE = "/hooks/effect-record"
+#: The routes that write an effect record: a commit leg each (see
+#: :func:`_is_commit_leg`), since an answer lost after sending may follow a
+#: record that landed.
+_EFFECT_WRITE_ROUTES = frozenset({_EFFECT_BEGIN_ROUTE, _EFFECT_SETTLE_ROUTE})
+#: The effect routes, which only the Python coordinator serves: a 404 on one
+#: raises :class:`~ccs.core.exceptions.EffectRecordUnsupported`, and its 400
+#: carries the refused input.
+_EFFECT_ROUTES = _EFFECT_WRITE_ROUTES | {_EFFECT_RECORD_ROUTE}
+_EFFECT_VERBS = {_EFFECT_BEGIN_ROUTE: "begin", _EFFECT_SETTLE_ROUTE: "settle"}
+
+
+def _effect_not_served_message(route: str) -> str:
+    """What an effect request raises
+    (:class:`~ccs.core.exceptions.EffectRecordUnsupported`) when the
+    coordinator does not serve its route or keeps no effect records."""
+    return (
+        f"the coordinator keeps no effect records for {route} (it does not serve the "
+        "route, or its registry keeps none), so nothing ran and nothing was recorded. "
+        "Only the Python coordinator serves the effect routes, on a registry that keeps "
+        "effect records."
+    )
+
+
+def _effect_not_recorded_message(route: str, detail: str) -> str:
+    """What a strict begin or settle raises
+    (:class:`~ccs.core.exceptions.CoordinatorUnreachable`) when it never left
+    this client. ``detail`` is the client's own text, never the coordinator's."""
+    return (
+        f"the effect {_EFFECT_VERBS[route]} did not land: the coordinator did not "
+        f"record it ({detail}). Nothing changed; do not run the effect on this answer."
+    )
+
+
+def _effect_unconfirmed_message(route: str) -> str:
+    """What a begin or settle raises
+    (:class:`~ccs.core.exceptions.CommitUnconfirmed`) when it may have landed:
+    no usable answer after the request may have arrived, an HTTP 5xx, the
+    coordinator's outcome-unknown answer, or an answer this client cannot
+    read. Built from constants: no coordinator text."""
+    if route == _EFFECT_BEGIN_ROUTE:
+        return (
+            "the effect begin could not be confirmed: the coordinator may have recorded "
+            "the key, so whether it is recorded is unknown. Do not run the effect on this "
+            "answer. Begin again with the same key. If the key is recorded, that begin "
+            "answers its record, effect_outcome_unknown for a record still unknown, and the "
+            "record cannot tell this begin from an earlier begin of the key that may have "
+            "run the effect: that answer never means the effect did not run."
+        )
+    return (
+        "the effect settle could not be confirmed: the coordinator may have recorded the "
+        "outcome, so whether it did is unknown. Read the key's record before settling "
+        "again: a key already settled refuses a second settle."
+    )
+
+
+#: What a record read raises when it got no answer it can read: degrade mode
+#: warned of the failure, the coordinator could not read the record in time,
+#: or the answer is one this client cannot classify.
+_EFFECT_RECORD_UNREAD_MESSAGE = (
+    "the effect record could not be read: the coordinator gave no record this client "
+    "can read, so nothing is known about the key. Nothing changed; read it again."
+)
+
+
+def _effect_input_refusal(body: dict | None) -> EffectInputInvalid | None:
+    """The :class:`~ccs.core.exceptions.EffectInputInvalid` an effect route's
+    400 carries, or ``None`` for any other 400. The coordinator's text is
+    escaped: it names the refused input's bound, never its value."""
+    if not isinstance(body, dict) or body.get("reason") != EFFECT_INPUT_INVALID_REASON:
+        return None
+    name, error = body.get("input"), body.get("error")
+    if not isinstance(name, str) or not isinstance(error, str):
+        return None
+    return EffectInputInvalid(escape_nonprintable(name), escape_nonprintable(error))
+
+
+def _effect_route_refusal(route: str, status: int, body: dict | None) -> CoherenceError | None:
+    """What an effect route's HTTP refusal raises in both ``on_error`` modes:
+    its 400's refused input, or its 404's unsupported store. Either way the
+    coordinator answered and nothing ran. ``None`` for any other answer."""
+    if route not in _EFFECT_ROUTES:
+        return None
+    if status == 404:
+        return EffectRecordUnsupported(_effect_not_served_message(route))
+    return _effect_input_refusal(body) if status == 400 else None
+
+
+def _is_effect_unsupported(resp: object) -> bool:
+    """Whether ``resp`` is the answer of a coordinator whose registry keeps no
+    effect records."""
+    return isinstance(resp, dict) and resp.get("reason") == EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+_Outcome = TypeVar("_Outcome", BeginOutcome, SettleOutcome)
+
+
+def _effect_write_answer(decode: Callable[[object], _Outcome], resp: object, route: str) -> _Outcome:
+    """The outcome a begin or settle answered. Anything else may follow a
+    record that landed: the coordinator's outcome-unknown answer, its failure
+    envelope, a reason outside the outcome's set, or a body this client
+    cannot read, so each raises ``CommitUnconfirmed``."""
+    if _is_effect_unsupported(resp):
+        raise EffectRecordUnsupported(_effect_not_served_message(route))
+    try:
+        return decode(resp)
+    except ValueError:
+        raise CommitUnconfirmed(_effect_unconfirmed_message(route)) from None
+
+
+def _stale_as_passed(outcome: BeginOutcome, passed_as: dict[str, EffectBasisMember]) -> BeginOutcome:
+    """``outcome`` with each stale member as the caller passed it, path and
+    ``name_kind`` alike, so the caller reads again the path it holds; a
+    member the request did not send is kept as answered."""
+    if not isinstance(outcome, EffectBeginRefused) or not outcome.stale_members:
+        return outcome
+    passed = tuple(passed_as.get(member.path, member) for member in outcome.stale_members)
+    return replace(outcome, stale_members=passed)
+
+
+def _is_link_loop(path: Path) -> bool:
+    """Whether following ``path`` runs into a link that loops. From Python
+    3.13 a non-strict resolve stops at such a link instead of raising, so the
+    loop shows only when the result is followed."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return False
+
+
+def _member_path_refused(index: int, why: str) -> EffectInputInvalid:
+    """A basis member path no read of the volume names, refused by its place
+    in the basis; the text never repeats the path."""
+    return EffectInputInvalid("basis", f"basis[{index}] names a path {why}, so no read of this volume reaches it")
+
+
+def _effect_record_answer(resp: object) -> EffectRecord | None:
+    """The record a read answered, ``None`` for a key with no record (never
+    begun, or its record lost), or the
+    raise for an answer that says nothing about the key. ``resp`` is ``None``
+    only after degrade mode warned of its failure."""
+    if _is_effect_unsupported(resp):
+        raise EffectRecordUnsupported(_effect_not_served_message(_EFFECT_RECORD_ROUTE))
+    if _is_failure_envelope(resp):
+        raise CoordinatorFailed(_EFFECT_RECORD_UNREAD_MESSAGE)
+    try:
+        return record_answer_from_wire(resp)
+    except ValueError:
+        raise CoherenceError(_EFFECT_RECORD_UNREAD_MESSAGE) from None
+
+
+def _basis_detached_message(verb: str) -> str:
+    """What a basis or effect call raises on a volume with no coordinator
+    attached, in both ``on_error`` modes: a degrade volume's best-effort mode
+    has no answer to give for a basis or an effect record."""
+    return (
+        f"this CoherentVolume has no coordinator attached, so it cannot {verb}: no "
+        "coordinator can confirm it, and silence is never taken for unchanged. Nothing "
+        "was sent."
+    )
+
+
+def _no_confirmed_version_message(rel: str) -> str:
+    """What :meth:`CoherentVolume.read_for_basis` raises when its read
+    confirmed no version: an untracked file, or an answer that confirmed
+    nothing (none, degraded, a failure), which degrade mode already warned of."""
+    return (
+        f"cannot record a basis member for {rel}: the coordinator confirmed no version "
+        "for it (it does not track the file, or its answer did not confirm the read), "
+        "and a member records only a confirmed version."
+    )
+
+
+def _basis_read_refused_message(rel: str) -> str:
+    """What :meth:`CoherentVolume.read_for_basis` raises
+    (:class:`~ccs.core.exceptions.StaleView`) for a read the coordinator
+    refused over bytes it does record: this volume's view is invalid."""
+    return (
+        f"cannot record a basis member for {rel}: the coordinator refused the read, so "
+        "this volume's view of the file is not current. reacquire() and read it again."
+    )
+
+
+def _registration_not_reported_message(rel: str) -> str:
+    """What :meth:`CoherentVolume.read_for_basis` raises
+    (:class:`~ccs.core.exceptions.BasisCheckAbsent`) for an admitted read
+    that reports a version but no registration."""
+    return (
+        f"cannot record a basis member for {rel}: the coordinator answered the read "
+        "without a registration, so it does not serve the basis check. Only the Python "
+        "coordinator serves it; the Node coordinator and older Python coordinators do not."
+    )
+
+
+def _no_content_recorded_message(rel: str) -> str:
+    """What :meth:`CoherentVolume.read_for_basis` raises when the coordinator
+    reports a ``null`` registration: it records no content for the file (a
+    row first seen through a shell read, or a legacy row). Retrying alone
+    never clears it, so the text names what does."""
+    return (
+        f"cannot record a basis member for {rel}: the coordinator holds no content for "
+        "the file yet, so its version vouches for no bytes and it reports no "
+        "registration to record. Reading again does not change that: a commit of the "
+        "file through the coordinator (write(), write_cas or write_cas_at) records its "
+        "content, and a read after that commit records the member."
+    )
+
+
+#: What a basis check raises when degrade mode already warned that its request
+#: got no usable answer (none, a 4xx or a 5xx).
+_BASIS_CHECK_UNANSWERED_MESSAGE = (
+    "the basis check got no answer this volume can use (on_error='degrade' warned "
+    "of the failure), so nothing is known about the inputs and the check is not "
+    "taken as unchanged. Check again once the coordinator answers."
+)
+#: What a basis check raises for an answer it cannot classify.
+_BASIS_CHECK_UNCLASSIFIABLE_MESSAGE = (
+    "the basis check was answered with nothing this client can classify (no "
+    "proceed or hold it can read), so nothing is known about the inputs and the "
+    "check is not taken as unchanged."
+)
+
+
+def _failed_basis_check_message(reason: str) -> str:
+    """What a basis check raises (:class:`~ccs.core.exceptions.CoordinatorFailed`)
+    when the coordinator answered it with its failure envelope. A check
+    commits nothing, so one retry is safe. ``reason`` is the envelope's."""
+    return (
+        f"the coordinator answered the basis check with a failure ({reason}), so "
+        "nothing was checked. Retry once after a short wait; if it fails the same "
+        "way, report that the coordinator is failing."
+    )
+
+
+def _unconfirmed_proceed_message(paths: Sequence[str]) -> str:
+    """What a basis check raises when a proceed does not confirm every member
+    at the version recorded for it."""
+    return (
+        "the basis check answered proceed without confirming every member at the "
+        f"version recorded for it ({', '.join(paths)}), so it is not taken as unchanged."
+    )
+
+
+def _unconfirmed_basis_commit_message(rel: str) -> str:
+    """What a commit under a basis raises
+    (:class:`~ccs.core.exceptions.CommitUnconfirmed`) when the coordinator
+    answered that its outcome is unknown: the work may have won."""
+    return (
+        f"commit of {rel} under its basis was not confirmed (the coordinator answered "
+        "that its outcome is unknown); whether it landed is unknown, and the write did "
+        "not touch disk. Re-read the target, and retry only if the commit is absent. "
+        f"{_OWN_CAS_UNLANDED_BRANCH}"
+    )
+
+
+def _unclassifiable_basis_commit_message(rel: str) -> str:
+    """What a commit under a basis raises
+    (:class:`~ccs.core.exceptions.CommitUnconfirmed`) for an answer it cannot
+    classify: nothing says whether it landed."""
+    return (
+        f"commit of {rel} under its basis was answered with nothing this client can "
+        "classify (no proceed or hold it can read); whether it landed is unknown, and "
+        "the write did not touch disk. Re-read the target, and retry only if the "
+        f"commit is absent. {_OWN_CAS_UNLANDED_BRANCH}"
+    )
+
+
+_DescribedMember = tuple[str, str, str | None]  # (path, door key, registration)
+
+
+def _names_one_row(one: _DescribedMember, other: _DescribedMember) -> bool:
+    """Whether two members reach one row as far as their descriptions show,
+    by the coordinator's own repeat rule: the same path, two spellings it
+    keys alike, or the same registration. One row carries one comparand."""
+    (path, key, registration), (other_path, other_key, other_registration) = one, other
+    return (
+        path == other_path
+        or key == other_key
+        or (registration is not None and registration == other_registration)
+    )
+
+
+def _basis_target_held_for_writing_message(rel: str) -> str:
+    """What a commit under a basis raises when the coordinator refused it
+    because this volume's attempt holds the target for writing."""
+    return (
+        f"the coordinator refused the commit of {rel} under its basis: this volume's "
+        f"attempt holds the file for writing ({OCC_IS_SHARED_OR_INVALID_ONLY_REASON}). "
+        "Nothing was committed, and the write did not touch disk."
+    )
+
+
 def _publish_failed_message(reason: str) -> str:
     """What a multi-member atomic_publish raises
     (:class:`~ccs.core.exceptions.CommitUnconfirmed`) when the coordinator
@@ -435,7 +865,7 @@ def _publish_failed_message(reason: str) -> str:
         "whether the batch landed at the coordinator is unknown, and no file was "
         "written. Re-read every member, and retry only if the publish is absent: "
         "judge by the content read back, not the versions, which can move to this "
-        "batch while the old bytes are still on disk."
+        f"batch while the old bytes are still on disk. {_OWN_PUBLISH_UNLANDED_BRANCH}"
     )
 
 
@@ -461,7 +891,7 @@ def _unanswered_cas_message(rel: str, status: int | None = None) -> str:
     return (
         f"OCC commit of {rel} could not be confirmed: the coordinator {_coordinator_answered(status)}, "
         "so whether it landed is unknown, and the write did not touch disk. "
-        "Re-read, and retry only if it is absent."
+        f"Re-read, and retry only if it is absent. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -488,7 +918,7 @@ def _failed_cas_message(rel: str, reason: str) -> str:
         "so whether it landed is unknown, and the write did not touch disk. "
         "Re-read, and retry only if it is absent: judge by the content read back, "
         "not the version, which can move to this commit while the old bytes are "
-        "still on disk."
+        f"still on disk. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -541,7 +971,11 @@ _POLICY_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one onc
 #: What a degrade volume adds to a refused ``.coherence`` (#498), for the same
 #: reason: the retry is a new volume.
 _STATE_DIR_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once .coherence is fixed."
+_RECONCILER_FILE_REFUSAL_DEGRADED_NOTE = (
+    "This volume stays detached: build a new one once .coherence/effect-reconciler.json is fixed or removed."
+)
 _STORE_HELD_DEGRADED_NOTE = "This volume stays detached: build a new one once that handle closes."
+_BACKEND_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once the refusal is resolved."
 
 
 def _no_principal_message(rel: str, outcome: str) -> str:
@@ -639,11 +1073,13 @@ class _FoldView(NamedTuple):
     """What an attach read of how the coordinator keys file names: the profile
     the volume keys its records by, and ``doubt``, why the volume cannot rely
     on it, which a refuse-mode attach refuses on. ``unanswered``: the read got
-    no usable answer at all."""
+    no usable answer at all. ``status``: the answer itself when it is a JSON
+    object, which the joined-backend check reads, else None."""
 
     profile: FoldProfile
     doubt: str | None = None
     unanswered: bool = False
+    status: dict | None = None
 
 
 def _fold_view_of(status: object) -> _FoldView:
@@ -664,6 +1100,15 @@ def _fold_view_of(status: object) -> _FoldView:
         )
     profile = status.get("fold_profile")
     return _FoldView(_FOLD_PROFILES.get(profile, "none") if isinstance(profile, str) else "none")
+
+
+def _guards_commit_landing_of(status: object) -> bool | None:
+    """Whether a default-tier ``/status`` answer advertises the commit-landing
+    refusal (#670): only a JSON ``true`` does. ``None`` for an answer that is
+    not a JSON object, which says nothing either way."""
+    if not isinstance(status, dict):
+        return None
+    return status.get("pre_edit_commit_landing") is True
 
 
 #: How to make a coordinator a volume starts enforce the volume's globs.
@@ -911,7 +1356,7 @@ def _unclassifiable_cas_message(rel: str) -> str:
         f"OCC commit of {rel} was answered with no outcome this client can "
         "classify (not a win, and no reason); whether it landed at the "
         "coordinator is unknown, and the write did not touch disk. Re-read, "
-        "and retry only if it is absent."
+        f"and retry only if it is absent. {_OWN_CAS_UNLANDED_BRANCH}"
     )
 
 
@@ -938,17 +1383,33 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 
 # Split-pair read refusal. Byte-stable (no path/version interpolation) so a
 # model's retry loop sees identical text each attempt (KTD-P).
+# "About a minute" is the commit-landing bound (COMMIT_LANDING_TTL_SEC, #670),
+# which a test pins: within it a peer's commit still reaching disk may yet
+# land, and past it a refusal is bytes no commit will replace. Its last
+# sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
+# since a committer re-reading after a CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
     "stale read refused: the bytes on disk are not the content the coordinator "
     "records at its current version, so no version is returned for them. A "
     "peer's commit still reaching disk clears on its own: reacquire() and read "
-    "again, retrying with backoff for a few seconds. Only a refusal that "
-    "outlasts that means the bytes on disk were never recorded (an out-of-band "
-    "edit, a commit whose disk write failed, or a write() whose commit did not "
-    "reach the coordinator), and reading again does not clear it: write() the "
-    "bytes reacquire() returned, or your merge of them, to record them, and read "
-    "again. A write made while a peer's commit is still reaching disk is "
-    "overwritten when that commit lands."
+    "again, retrying with backoff for up to about a minute. Until that commit "
+    "lands, or that minute passes, a plain write() of the file is refused with "
+    "CommitLanding; a coordinator without that guard admits it, and the commit "
+    "overwrites it when it lands. Only a refusal that outlasts the minute means "
+    "the bytes on disk were never recorded (an out-of-band edit, a commit whose "
+    "disk write failed, or a write() whose commit did not reach the "
+    "coordinator), and reading again does not clear it: write() the bytes "
+    "reacquire() returned, or your merge of them, to record them, and read "
+    "again. If your own compare-and-swap of this file raised CommitUnconfirmed, "
+    "a read that returns bytes that are neither yours nor exactly the bytes "
+    "your change was based on means someone else committed: merge your change "
+    "into them and compare-and-swap at the version that read returned. While "
+    "reads are refused, or when a read returns exactly the bytes your change "
+    "was based on, write your bytes now with a plain write() from the same "
+    "volume, but only if this volume's guards_commit_landing is True; if that "
+    "raises CommitLanding, another session's commit is landing: follow its "
+    "message instead. If guards_commit_landing is not True, wait about a "
+    "second between reads, for up to about a minute, before you write."
 )
 
 
@@ -1405,6 +1866,10 @@ class CoherentVolume:
         # What the latest operator view said about the opted-in refusal. Only
         # refuse mode reads it, right after the view that set it.
         self._advertises_if_unheld = False
+        # Whether the coordinator this volume attached to refuses a write inside
+        # another session's compare-and-swap landing window (#670), from the
+        # default /status every attach reads; None when that read failed.
+        self._guards_commit_landing: bool | None = None
         self._on_error = on_error
         self._on_stale_read = on_stale_read
         self._on_stale_write = on_stale_write
@@ -1570,6 +2035,9 @@ class CoherentVolume:
         self._read_incarnations.clear()
         self._read_handoffs.clear()
         self._endpoint = None
+        # What the parent's attach read; the child answers for itself once
+        # it re-attaches.
+        self._guards_commit_landing = None
         self._needs_reattach = True
         self._last_committed_hash.clear()
         self._last_observed_hash.clear()  # SB-23: child re-seeds its own baselines
@@ -1584,8 +2052,9 @@ class CoherentVolume:
         A no-op outside the post-fork window. Under ``on_error="strict"`` a
         failed attempt keeps that window open: every ``read``,
         ``read_with_version``, ``read_with_version_generation``, ``write``,
-        ``write_cas``, ``write_cas_at`` and ``atomic_publish`` retries until one
-        attaches.
+        ``write_cas``, ``write_cas_at``, ``atomic_publish``, ``read_for_basis``,
+        ``check_basis``, ``commit_if_basis``, ``effect_begin``,
+        ``effect_settle`` and ``get_effect_record`` retries until one attaches.
 
         The operations that send a request pass through here first, so a
         closed volume raises here, before anything is sent. :meth:`release`
@@ -1709,6 +2178,30 @@ class CoherentVolume:
         return self._endpoint is not None
 
     @property
+    def guards_commit_landing(self) -> bool | None:
+        """Whether the coordinator this volume attached to refuses a
+        :meth:`write` made while another session's compare-and-swap commit of
+        the file has not reached disk (#670), raising
+        :class:`~ccs.core.exceptions.CommitLanding`: it advertises
+        ``pre_edit_commit_landing`` on its default ``/status``.
+
+        ``True``: it does, on the files it holds strict. ``False``: it does
+        not (the Node coordinator, or a Python coordinator from before the
+        guard), so such a write is admitted and is overwritten when the
+        commit lands. ``None``: cannot tell, because this volume's attach
+        could not read that status, or it has not attached (including after a
+        fork, until the child's first request attaches it again). Read at
+        every attach, whatever the volume's managed globs; an attach never
+        fails for it. Read-only; sends nothing.
+
+        A ``remote_endpoint`` volume reports ``False`` once its attach reads
+        the status, whatever the coordinator advertises: it sends its paths
+        as keys, and the coordinator guards only writes of the files it holds,
+        so neither its plain writes nor its compare-and-swap commits are part
+        of the guard, even between two remote volumes."""
+        return self._guards_commit_landing
+
+    @property
     def principal_claim_outcome(self) -> PrincipalClaimOutcome:
         """What this session's last caller-principal claim settled — the
         ``PrincipalClaim`` vocabulary, plus :data:`PRINCIPAL_CLAIM_NOT_ATTEMPTED`
@@ -1782,6 +2275,8 @@ class CoherentVolume:
         A remote coordinator's disk is not this volume's, so its records stay
         keyed exactly and its paths are sent as keys; a local attach keys them
         by the profile the coordinator advertises."""
+        # Cannot tell until this attach reads the coordinator's status.
+        self._guards_commit_landing = None
         if self._remote_endpoint is not None:
             self._attach_remote()
         else:
@@ -1825,6 +2320,10 @@ class CoherentVolume:
             self._endpoint = None
             return
         self._endpoint = endpoint
+        # This volume names its files as keys, and the coordinator marks and
+        # checks only file-named commits, so none of its writes is guarded
+        # whatever the status advertises (#670).
+        self._guards_commit_landing = False
         self._claim_principal()
 
     # --- spawn-with-strict --------------------------------------------------
@@ -1876,6 +2375,10 @@ class CoherentVolume:
             return
         except StoreHeldError as exc:
             self._store_held_or_degrade(exc)
+            return
+        except BackendBindRefused as exc:
+            # The coordinator this volume started refused the store this environment selects.
+            self._backend_refusal_or_degrade(exc)
             return
         if port == -1:
             self._unreachable_or_degrade(
@@ -1936,16 +2439,34 @@ class CoherentVolume:
                 # receives nothing.
                 self._endpoint = None
                 raise RefuseModeUnsupported(_IF_UNHELD_NOT_ADVERTISED_MESSAGE)
-        self._adopt_fold_profile()
+        view = self._read_fold_view()
+        # Before the claim, so a coordinator this volume must not join receives nothing.
+        if self._refused_the_joined_backend(view.status):
+            return
+        self._adopt_fold_profile(view)
         self._claim_principal()
 
-    def _adopt_fold_profile(self) -> None:
+    def _refused_the_joined_backend(self, status: dict | None) -> bool:
+        """Whether this volume refused the coordinator it reached: its
+        environment selects Postgres, and ``status``, the coordinator's
+        default ``/status`` answer, does not say it serves from Postgres or
+        could not be read (None). A coordinator this volume started itself
+        names the store this environment selects, so the check needs no word
+        on who started it."""
+        try:
+            check_joined_backend(status)
+        except BackendBindRefused as exc:
+            self._backend_refusal_or_degrade(exc)
+            return True
+        return False
+
+    def _adopt_fold_profile(self, view: _FoldView) -> None:
         """Key this volume's records as the attached coordinator keys file
-        names. Refuse mode, which promises a holder its file under every
-        spelling, cannot rely on a profile it could not read or one folded by
-        another table, so it fails closed, detached, before the claim, as the
-        capability check above does."""
-        view = self._read_fold_view()
+        names, by ``view``, read from its ``/status``. Refuse mode, which
+        promises a holder its file under every spelling, cannot rely on a
+        profile it could not read or one folded by another table, so it fails
+        closed, detached, before the claim, as the capability check above
+        does."""
         self._fold_profile = view.profile
         if self._on_held != "refuse" or view.doubt is None:
             return
@@ -1957,14 +2478,19 @@ class CoherentVolume:
         """The fold fields of the default ``/status`` tier, which every
         coordinator serves; the operator tier the glob check reads is not
         served by a Node coordinator of plugin 0.6.0 or earlier. Only the
-        failure's type is named, never its text."""
+        failure's type is named, never its text. The same answer says whether
+        the coordinator guards a commit's landing window
+        (:attr:`guards_commit_landing`), which a volume with no managed globs,
+        whose attach reads no operator view, needs too, and the view carries
+        the answer for the check of the store the coordinator serves from."""
         try:
             status = _coordinator_get(self._endpoint, "/status")
         except CoordinatorUnavailable as exc:
             return _FoldView("none", f"{type(exc).__name__} reading /status", unanswered=True)
         except Exception as exc:  # any other failure to read it is "cannot tell"
             return _FoldView("none", f"{type(exc).__name__} reading /status")
-        return _fold_view_of(status)
+        self._guards_commit_landing = _guards_commit_landing_of(status)
+        return _fold_view_of(status)._replace(status=status if isinstance(status, dict) else None)
 
     def _enforcement_failure(self, enforcement: ManagedGlobEnforcement) -> str:
         """The message for an attach the per-glob check did not confirm: which
@@ -2257,11 +2783,9 @@ class CoherentVolume:
     ) -> bytes:
         self._ensure_attached()
         abs_path, rel = self._to_relative(path)
-        # Stat before registering so a missing file raises rather than seeding a
+        # Read before registering so a missing file raises rather than seeding a
         # phantom artifact in the coordinator registry.
-        if not abs_path.is_file():
-            raise FileNotFoundError(f"no such file in workspace: {rel}")
-        data = self._read_file_bytes(abs_path)  # empty file -> b"" -> sha256(b"")
+        data = self._read_existing(abs_path, rel)  # empty file -> b"" -> sha256(b"")
         content_hash = self._sha256_bytes(data)
         key = self._key_of(rel)
         # SB-23: a path this volume has no baseline for takes these bytes as its
@@ -2370,6 +2894,29 @@ class CoherentVolume:
         gives it back, or :meth:`reacquire` or another verb that starts a new
         attempt releases it.
 
+        **Inside a peer's commit-landing window (#670).** Every write, on any
+        path, asks the coordinator to refuse it while another session's
+        compare-and-swap commit of the file (``write_cas``, ``write_cas_at``,
+        ``atomic_publish``, ``commit_if_basis``) is recorded but its bytes have
+        not replaced the file yet: written now, it would be overwritten when
+        they land. The Python coordinator refuses it, on a file it holds strict,
+        with :class:`~ccs.core.exceptions.CommitLanding`, a ``StaleView``, in
+        both ``on_error`` modes; nothing is written and no grant is taken. A
+        request the coordinator could not decide in time is answered
+        ``degraded: true`` instead, which degrade mode warns about and writes
+        through, so that write is not guarded. Do
+        not mix plain and compare-and-swap writes on one file: wait about a
+        second, then :meth:`read_with_version` and :meth:`write_cas_at` at the
+        version that read returns. The refusal lifts when the commit's bytes
+        land, when a later commit moves the version, or when the commit-landing
+        bound (``COMMIT_LANDING_TTL_SEC``, about a minute) passes; past it a plain
+        write heals a commit that never reached disk. This volume's own
+        compare-and-swap commits never refuse its own writes, including after
+        :meth:`reacquire`, a ``CommitUnconfirmed`` or a
+        ``PublishMaterializationError``. The Node coordinator and Python
+        coordinators from before the guard admit the write as before;
+        :attr:`guards_commit_landing` says which this volume attached to.
+
         Also prevents the **foreign-edit clobber** (content-CAS, write surface):
         on a managed (strict) path, if the file on disk changed out-of-band since
         this instance last read/wrote it, the write is denied with
@@ -2461,7 +3008,13 @@ class CoherentVolume:
         # pre-edit: acquire EXCLUSIVE, or be denied because we are INVALID. A
         # principal refusal proves no grant was taken too — the coordinator
         # refuses before any mutation — so it withdraws the record like a deny.
-        pre_edit: dict[str, object] = {"session_id": self._session_id, "path": rel}
+        # Every write asks to be refused while another session's compare-and-
+        # swap of the file has not landed (#670), on any path: which paths are
+        # strict is the coordinator's policy, and a coordinator that does not
+        # know the key admits as before. A refusal took no grant either.
+        pre_edit: dict[str, object] = {
+            "session_id": self._session_id, "path": rel, "on_commit_landing": "refuse",
+        }
         if opts_in:
             pre_edit["if_unheld"] = True
         try:
@@ -2471,7 +3024,7 @@ class CoherentVolume:
             raise
         if isinstance(resp, dict) and resp.get("ok") is False and (
             resp.get("status") == "stale"
-            or resp.get("reason") in (GIVER_FENCED_REASON, OTHER_HOLDER_REASON)
+            or resp.get("reason") in (GIVER_FENCED_REASON, OTHER_HOLDER_REASON, COMMIT_LANDING_REASON)
         ):
             withdraw_record()
         if resp is not None:
@@ -2622,7 +3175,10 @@ class CoherentVolume:
         either mode. ``False`` for a path Python cannot resolve, a link that
         loops on Python 3.11 and 3.12, whose write raises before it sends
         anything. A path outside the root raises
-        :class:`~ccs.core.exceptions.CoherenceError`, as every operation does.
+        :class:`~ccs.core.exceptions.CoherenceError`, and one in the
+        coordinator's state directory
+        :class:`~ccs.core.exceptions.WorkspacePathRefused`, as every operation
+        does.
         Sends nothing."""
         try:
             _abs_path, rel = self._to_relative(path)
@@ -2716,6 +3272,7 @@ class CoherentVolume:
         # sends is one operation's.
         with self._single_op_guard():
             self._require_open()  # the re-mint below sends before any read would check
+            self._to_relative(path)  # a refused path ends here, before the re-mint sends
             self._remint()  # fresh identity -> no INVALID; has committed nothing
             # MANDATORY fresh read under the new identity -> SHARED@current.
             # Recovery bypasses on_stale_read='raise' (_enforce_stale=False) so a
@@ -3692,7 +4249,9 @@ class CoherentVolume:
         """
         reason = resp.get("reason")
         if reason == COMMIT_UNCONFIRMED_REASON:
-            raise CommitUnconfirmed(self._deny_reason(resp))
+            # The coordinator's own text first, verbatim, then the committer's
+            # branch (#670), which no coordinator text carries.
+            raise CommitUnconfirmed(f"{self._deny_reason(resp).rstrip('.')}. {_OWN_CAS_UNLANDED_BRANCH}")
         if not isinstance(reason, str):
             raise CommitUnconfirmed(_unclassifiable_cas_message(rel))
         if _is_failure_envelope(resp):
@@ -3738,6 +4297,528 @@ class CoherentVolume:
         confirmed release has cleared, under any incarnation."""
         key = self._key_of(rel)
         return any(key in written for written in self._grant_incarnations.values())
+
+    # --- a basis: record what was read, check it, commit only while it holds ---
+
+    def read_for_basis(self, path: str | os.PathLike[str]) -> tuple[bytes, BasisMember]:
+        """Read ``path`` and record it as a member of a basis: the bytes, and a
+        :class:`~ccs.core.basis.BasisMember` naming the path as this volume
+        resolved it, the version the coordinator confirmed and the
+        registration of the row it read, so a later :meth:`check_basis` tells
+        that row from one registered in its place. The member is plain data:
+        another process rebuilds it with ``BasisMember(**fields)``. A remote
+        volume records its members as keys (``name_kind="key"``), every other
+        volume as files.
+
+        It never returns a member that could only hold. It raises, in both
+        ``on_error`` modes, rather than record one from a read that is not
+        confirmed, checked in this order:
+
+        - no coordinator attached, no confirmed answer (none, degraded, a
+          failure envelope, which degrade mode warns of first), or no version
+          (an untracked file): :class:`~ccs.core.exceptions.CoherenceError`,
+          or the typed error a strict read raises for the failure;
+        - a strict refusal: :class:`~ccs.core.exceptions.StaleView`
+          (``reacquire()`` and read again);
+        - bytes the coordinator says are not its content at that version:
+          the split-pair ``StaleView`` (reason ``split_pair``);
+        - an answer with no registration:
+          :class:`~ccs.core.exceptions.BasisCheckAbsent`, since only the
+          Python coordinator serves the basis check;
+        - a ``null`` registration: ``CoherenceError`` saying the coordinator
+          holds no content for the file yet. Reading again does not clear it;
+          a commit of the file through the coordinator does.
+
+        The bytes become this volume's foreign-edit baseline only once every
+        check passed. :meth:`read_with_version` and
+        :meth:`read_with_version_generation` are unchanged by this method.
+        """
+        with self._single_op_guard():
+            self._ensure_attached()
+            if self._endpoint is None:
+                raise CoherenceError(_basis_detached_message("record a basis member"))
+            _abs_path, rel = self._to_relative(path)
+            degradations_before = self._degradation_count
+            result = self._read_with_version(rel, advance_baseline=False, want_registration=True)
+            confirmed = self._degradation_count == degradations_before
+            self._refuse_unconfirmed_basis_read(result, rel, confirmed=confirmed)
+            member = BasisMember(rel, result.version, result.registration, self._basis_name_kind())
+            self._last_observed_hash[self._key_of(rel)] = self._sha256_bytes(result.data)
+            return result.data, member
+
+    @staticmethod
+    def _refuse_unconfirmed_basis_read(result: _ReadResult, rel: str, *, confirmed: bool) -> None:
+        """Raise for a read :meth:`read_for_basis` cannot record a member
+        from, in its documented order. ``confirmed`` is False when degrade mode
+        warned of this read's answer, whatever the body reported."""
+        if not confirmed or result.version == 0:
+            raise CoherenceError(_no_confirmed_version_message(rel))
+        if result.split_pair:
+            raise _split_pair_refusal()
+        if result.stale_denied:
+            raise StaleView(_basis_read_refused_message(rel))
+        if result.content_differs:
+            raise _split_pair_refusal()
+        if not result.registration_reported:
+            raise BasisCheckAbsent(_registration_not_reported_message(rel))
+        if result.registration is None:
+            raise CoherenceError(_no_content_recorded_message(rel))
+
+    def check_basis(self, basis: Iterable[BasisMember]) -> BasisCheckAnswer:
+        """Ask the coordinator whether every member of ``basis`` is still the
+        version (and the registration) recorded for it, at one instant.
+
+        Returns :class:`~ccs.core.basis.BasisCheckAnswer`: ``proceed`` with
+        every member's expected and current version, or ``hold`` with every
+        member that moved, one reason each, and the recovery class
+        (``rederive``: re-read and redo the work). A check the coordinator
+        could not compare in time is a ``hold`` with ``version_unconfirmed``
+        and ``retry``. The check registers, grants and changes nothing, here
+        or at the coordinator; members built by hand without a registration
+        are not compared on one. A member naming the hash of the bytes it
+        was built from (``replace(member, content_hash=...)``) is also
+        compared on the hash the coordinator records.
+
+        Silence is never taken for unchanged. In both ``on_error`` modes a
+        detached volume raises :class:`~ccs.core.exceptions.CoherenceError`;
+        a coordinator without the route (the Node coordinator, an older
+        Python one) raises :class:`~ccs.core.exceptions.BasisCheckAbsent`; an
+        answer that confirms nothing (none, an HTTP 4xx or 5xx, the failure
+        envelope, an answer this client cannot classify, a proceed that does
+        not confirm every member) raises: strict as for any request
+        (:class:`~ccs.core.exceptions.CoordinatorUnreachable`,
+        :class:`~ccs.core.exceptions.CoordinatorFailed` or
+        ``CoherenceError``), degrade after its warning.
+
+        A basis the coordinator would refuse as malformed raises
+        :class:`ValueError` before anything is sent, with the coordinator's
+        own text: no member, more than the member cap, a path the
+        coordinator's path check refuses, one path, file or registration
+        named twice, or a member of the other kind (this volume's members
+        name keys when it is remote, files otherwise).
+        """
+        with self._single_op_guard():
+            self._ensure_attached()
+            if self._endpoint is None:
+                raise CoherenceError(_basis_detached_message("check a basis"))
+            members = self._basis_members(basis)
+            resp = self._post(
+                _BASIS_CHECK_ROUTE,
+                {"session_id": self._session_id, "basis": [member.to_wire() for member in members]},
+            )
+            return self._settle_basis_check(resp, members)
+
+    @staticmethod
+    def _settle_basis_check(resp: object, members: Sequence[BasisMember]) -> BasisCheckAnswer:
+        """The answer to a check, or the raise for one that confirms nothing.
+        ``resp`` is ``None`` only after degrade mode warned of its failure."""
+        if resp is None:
+            raise CoherenceError(_BASIS_CHECK_UNANSWERED_MESSAGE)
+        if _is_failure_envelope(resp):
+            raise CoordinatorFailed(_failed_basis_check_message(resp["reason"]))  # type: ignore[index]
+        try:
+            answer = BasisCheckAnswer.from_wire(resp)  # type: ignore[arg-type]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise CoherenceError(_BASIS_CHECK_UNCLASSIFIABLE_MESSAGE) from None
+        if answer.answer == ANSWER_PROCEED:
+            confirmed = {(entry.path, entry.expected, entry.current) for entry in answer.checked}
+            missing = [m.path for m in members if (m.path, m.version, m.version) not in confirmed]
+            if missing:
+                raise CoherenceError(_unconfirmed_proceed_message(missing))
+        return answer
+
+    def commit_if_basis(
+        self,
+        basis: Iterable[BasisMember],
+        target: str | os.PathLike[str],
+        expected_target_version: int,
+        content: bytes | bytearray,
+    ) -> CasCommitResult | BasisCommitAnswer:
+        """Compare-and-swap ``target`` to ``content`` only while every member
+        of ``basis`` is still what was recorded, in one hold at the
+        coordinator: the basis compare and the target's compare-and-swap are
+        one step, so a peer's commit of a member cannot land between them.
+        Only the target is written; no member moves.
+
+        ``target`` is a path, committed against ``expected_target_version``.
+        A target that names a member of ``basis`` is that member, and
+        ``expected_target_version`` must be its version; any other target is
+        compared by version only (list it in ``basis`` to have its
+        registration and named content hash compared too).
+
+        Returns, on a win, the :class:`CasCommitResult` that
+        :meth:`write_cas_at` returns: the committed version and what the win
+        did to a live handoff of the target, with ``content`` on disk.
+        Otherwise it returns the hold, a
+        :class:`~ccs.core.basis.BasisCommitAnswer`, and writes nothing:
+
+        - a member or the target moved: ``moved`` with a reason each, and
+          ``rederive``;
+        - the basis held and the target's own compare-and-swap was refused:
+          an empty ``moved`` and the ``target`` refusal, no recovery class;
+        - the coordinator could not take its locks in time: ``reason``
+          ``version_unconfirmed`` and ``retry``.
+
+        It raises, writing nothing, as :meth:`write_cas_at` does for the same
+        refusals: :class:`~ccs.core.exceptions.GiverFenced` for a target this
+        volume's session handed off, and
+        :class:`~ccs.core.exceptions.CoordinatorFailed` for a target refused
+        ``other_holder`` while this volume's own earlier write grant on it is
+        unreleased. An answer that may follow a landed commit (the
+        coordinator's outcome-unknown hold, its failure envelope, no answer
+        after the request may have arrived, an HTTP 5xx, an answer this
+        client cannot classify) raises
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` in both ``on_error``
+        modes: re-read the target, and retry only if the commit is absent. A
+        strict commit that never left raises
+        :class:`~ccs.core.exceptions.CoordinatorUnreachable`; a detached
+        volume raises :class:`~ccs.core.exceptions.CoherenceError`; a
+        coordinator without the route raises
+        :class:`~ccs.core.exceptions.BasisCheckAbsent`.
+
+        Like :meth:`write_cas_at` it starts a new attempt first, which also
+        releases the write grants this volume's :meth:`write` left on other
+        paths. It does not read the target first: a read would register rows
+        a commit under a basis must not. A malformed basis or target raises
+        :class:`ValueError` before anything is sent (see :meth:`check_basis`).
+        """
+        if not isinstance(content, (bytes, bytearray)):
+            raise TypeError(f"content must be bytes, got {type(content).__name__}")
+        with self._single_op_guard():
+            return self._commit_if_basis_impl(basis, target, expected_target_version, bytes(content))
+
+    def _commit_if_basis_impl(
+        self,
+        basis: Iterable[BasisMember],
+        target: str | os.PathLike[str],
+        expected_target_version: int,
+        content: bytes,
+    ) -> CasCommitResult | BasisCommitAnswer:
+        self._ensure_attached()
+        if self._endpoint is None:
+            raise CoherenceError(_basis_detached_message("commit under a basis"))
+        members = self._basis_members(basis)
+        abs_path, rel = self._to_relative(target)
+        described = self._basis_target(members, rel, expected_target_version)
+        self._remint()
+        self._seed_foreign_edit_baseline(abs_path, rel)
+        new_hash = self._sha256_bytes(content)
+        resp = self._post_basis_commit(rel, {
+            "session_id": self._session_id,
+            "basis": [member.to_wire() for member in members],
+            "target": described.to_wire(),
+            "content_hash": new_hash,
+        })
+        answer = self._settle_basis_commit(resp, rel, described)
+        if answer.answer != ANSWER_PROCEED:
+            return answer
+        self._atomic_write(abs_path, content)  # confirmed -> persist
+        self._record_own_write(rel, new_hash)
+        assert answer.committed is not None  # a settled proceed always names it
+        return CasCommitResult(path=rel, version=answer.committed.version, handoff=self._win_outcome(resp))
+
+    def _seed_foreign_edit_baseline(self, abs_path: Path, rel: str) -> None:
+        """Give a path this volume never read the baseline a later ``write()``
+        checks against, as ``write_cas_at``'s comparand read records one. A
+        path that already has a baseline keeps it, so its disk is not read."""
+        key = self._key_of(rel)
+        if key in self._last_observed_hash:
+            return
+        disk_hash = self._disk_hash(abs_path)
+        if disk_hash is not None:
+            self._last_observed_hash[key] = disk_hash
+
+    def _post_basis_commit(self, rel: str, body: dict) -> object:
+        """Send one commit under a basis and return its answer, mapped as
+        :meth:`_post_cas` maps an unanswered compare-and-swap: never sent ->
+        ``CoordinatorUnreachable``; anything else unanswered, in either mode,
+        -> ``CommitUnconfirmed``, because it may have landed. A degrade
+        volume's client passes on a body that is not an object, which the
+        caller settles."""
+        try:
+            resp = self._post(_BASIS_COMMIT_ROUTE, body)
+        except _CommitNotAnswered as no_answer:
+            if no_answer.never_sent:
+                raise CoordinatorUnreachable(
+                    _cas_not_recorded_message(rel, no_answer.detail)
+                ) from no_answer.__cause__
+            raise CommitUnconfirmed(
+                _unanswered_cas_message(rel, no_answer.status)
+            ) from no_answer.__cause__
+        if resp is None:
+            raise CommitUnconfirmed(_unanswered_cas_message(rel))
+        return resp
+
+    def _settle_basis_commit(self, resp: object, rel: str, target: BasisMember) -> BasisCommitAnswer:
+        """The answer to a commit under a basis, or the raise for one that
+        settles nothing or refuses as :meth:`write_cas_at`'s commit does. A
+        proceed must name the target at the version a win commits."""
+        if not isinstance(resp, dict) or "answer" not in resp:
+            if _is_failure_envelope(resp):
+                raise CommitUnconfirmed(_failed_cas_message(rel, resp["reason"]))  # type: ignore[index]
+            raise CommitUnconfirmed(_unclassifiable_basis_commit_message(rel))
+        if resp.get("degraded") or resp.get("reason") == COMMIT_UNCONFIRMED_REASON:
+            raise CommitUnconfirmed(_unconfirmed_basis_commit_message(rel))
+        try:
+            answer = BasisCommitAnswer.from_wire(resp)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise CommitUnconfirmed(_unclassifiable_basis_commit_message(rel)) from None
+        if answer.answer == ANSWER_PROCEED:
+            if answer.committed != CommittedTarget(target.path, target.version + 1):
+                raise CommitUnconfirmed(_unclassifiable_basis_commit_message(rel))
+            return answer
+        if answer.target is not None:
+            self._raise_for_target_refusal(answer.target, rel)
+        return answer
+
+    def _raise_for_target_refusal(self, refusal: TargetRefusal, rel: str) -> None:
+        """Raise for a target refusal :meth:`write_cas_at` raises for: the
+        giver's fence, a caller holding the target for writing, and a refusal
+        by this volume's own unreleased grant. Return for a peer's refusal,
+        which the caller gets as the hold."""
+        if refusal.reason == GIVER_FENCED_REASON:
+            raise GiverFenced(rel, refusal.successor, refusal.version_at_transfer)  # type: ignore[arg-type]
+        if refusal.reason == OCC_IS_SHARED_OR_INVALID_ONLY_REASON:
+            raise CoherenceError(_basis_target_held_for_writing_message(rel))
+        self._raise_if_refused_by_own_grant(rel, refusal.reason)
+
+    def _basis_name_kind(self) -> str:
+        """What this volume's members name: keys on a remote coordinator,
+        whose disk is not this volume's, files otherwise."""
+        return NAME_KIND_KEY if self._remote_endpoint is not None else NAME_KIND_FILE
+
+    def _basis_key(self, path: str) -> str:
+        """The key the coordinator finds a member's row by, as its request door
+        computes it: a file tidied and folded by the attached profile, a key
+        exactly as sent."""
+        if self._basis_name_kind() == NAME_KIND_KEY:
+            return path
+        return index_key_of(tidy_path(path), self._fold_profile)
+
+    def _basis_members(self, basis: Iterable[BasisMember]) -> tuple[BasisMember, ...]:
+        """``basis`` as a tuple, refused with :class:`ValueError` (the
+        coordinator's own text) where the coordinator would answer 400, so a
+        caller's mistake never reaches the wire or counts a degradation."""
+        members = tuple(basis)
+        if not members:
+            raise ValueError("basis must be a non-empty list of members")
+        if len(members) > BASIS_MAX_MEMBERS:
+            raise ValueError(f"basis names at most {BASIS_MAX_MEMBERS} members, got {len(members)}")
+        named: list[_DescribedMember] = []
+        for index, member in enumerate(members):
+            self._check_basis_member(member, f"basis[{index}]")
+            row = (member.path, self._basis_key(member.path), member.registration)
+            if any(_names_one_row(row, earlier) for earlier in named):
+                raise ValueError(f"basis[{index}]: basis names one path, file or registration twice")
+            named.append(row)
+        return members
+
+    def _check_basis_member(self, member: object, what: str) -> None:
+        """Refuse a member this volume cannot send: not a member, of the other
+        kind, with a path the coordinator's path check refuses, or naming the
+        coordinator's state directory, which no member may name."""
+        if not isinstance(member, BasisMember):
+            raise TypeError(f"{what} must be a BasisMember, got {type(member).__name__}")
+        kind = self._basis_name_kind()
+        if member.name_kind != kind:
+            raise ValueError(f"{what}: this volume's members name_kind {kind!r}, got {member.name_kind!r}")
+        refused = validate_path(member.path)
+        if refused is not None:
+            raise ValueError(f"{what}: {refused}")
+        if is_state_name(tidy_path(member.path)):
+            raise WorkspacePathRefused(WORKSPACE_STATE_KIND)
+
+    def _basis_target(
+        self, members: Sequence[BasisMember], rel: str, expected_target_version: int
+    ) -> BasisMember:
+        """The target as the commit describes it: the member ``rel`` names,
+        which must be at ``expected_target_version``, else ``rel`` at that
+        version. Refused with the coordinator's text where it answers 400."""
+        refused = validate_path(rel)
+        if refused is not None:
+            raise ValueError(f"target: {refused}")
+        try:
+            described = BasisMember(rel, expected_target_version, None, self._basis_name_kind())
+        except ValueError as exc:
+            raise ValueError(f"target: {exc}") from None
+        target_row = (rel, self._basis_key(rel), None)
+        for member in members:
+            if _names_one_row(target_row, (member.path, self._basis_key(member.path), member.registration)):
+                if member.version != described.version:
+                    raise ValueError(
+                        "target names a basis member but disagrees with its path, version, registration"
+                        " or content hash"
+                    )
+                return member
+        return described
+
+    def effect_begin(
+        self, key: str, *, payload_digest: str, basis_members: Iterable[EffectBasisMember]
+    ) -> BeginOutcome:
+        """Record ``key`` at the coordinator before running the effect it names.
+
+        ``payload_digest`` is the lowercase SHA-256 hex digest of the effect's
+        payload, which never leaves this process. ``basis_members`` are the
+        inputs the decision to run it read, each at the confirmed version
+        read. Each member is sent named as this volume's reads name its path,
+        from the volume's root and through every link, so a member built from
+        the path a read was given reaches the row that read reached; and as
+        what this volume's paths name (keys on a remote coordinator, files
+        otherwise), whatever its own ``name_kind`` says. Links are followed
+        when the begin is sent, not when the read ran: a link retargeted since
+        the read names another file, which only a member carrying the
+        registration it was read under tells apart (a member from
+        :meth:`read_for_basis` names the file its read reached). The
+        coordinator records this volume's session as the owner, whichever
+        attempt of it begins the key, and the record names each member by the
+        row its name reached: the file's recorded name, or the key.
+
+        Returns :class:`~ccs.core.types.EffectBeginAdmitted` (run the effect,
+        then settle the key) or :class:`~ccs.core.types.EffectBeginRefused`
+        (do not run it; its reason says why, and its ``stale_members`` hold
+        each stale member as passed). Nothing is retried here, and
+        ``effect_outcome_unknown`` is not a cue to begin again in a loop: the
+        key stays ``unknown`` until it is settled.
+
+        Apart from naming each member, inputs are not checked here; the
+        coordinator's check is the one check. Raises, in both ``on_error``
+        modes unless noted:
+        :class:`~ccs.core.exceptions.EffectInputInvalid` naming an input the
+        coordinator refused, nothing recorded, or naming ``basis`` for a
+        member path that leaves the volume's root, runs into a link loop or
+        holds a character no file name can (a NUL, a lone surrogate), which
+        no read names, nothing sent;
+        :class:`~ccs.core.exceptions.EffectRecordUnsupported` when the
+        coordinator keeps no effect records (the Node coordinator, an older
+        Python one, a registry without them);
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` when the begin may
+        have landed (no usable answer after it may have arrived, an HTTP 5xx,
+        the coordinator's outcome-unknown answer, an answer this client
+        cannot read): do not run the effect, and begin again with the same
+        key; strict :class:`~ccs.core.exceptions.CoordinatorUnreachable` when
+        it never left; :class:`~ccs.core.exceptions.CallerPrincipalRefused`
+        as any request; :class:`~ccs.core.exceptions.CoherenceError` on a
+        detached volume; :class:`TypeError` for a member that is not an
+        :class:`~ccs.core.basis.EffectBasisMember`.
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("begin an effect")
+            basis, passed_as = self._effect_basis_wire(basis_members)
+            body = {
+                "session_id": self._session_id, "key": key, "payload_digest": payload_digest, "basis": basis,
+            }
+            resp = self._post_effect_write(_EFFECT_BEGIN_ROUTE, body)
+            outcome = _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
+            return _stale_as_passed(outcome, passed_as)
+
+    def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:
+        """Record the outcome of the effect ``key`` names: ``settled_as`` is
+        ``confirmed`` (it happened) or ``rejected`` (it did not), and
+        ``evidence_digest`` the lowercase SHA-256 hex digest of what showed
+        it.
+
+        While the coordinator names no reconciler, only the session that
+        began the key settles it, whichever of its attempts asks; while it
+        names one, only the reconciler does, and this call is refused
+        ``effect_reconciler_only``.
+
+        Returns :class:`~ccs.core.types.EffectSettled` or
+        :class:`~ccs.core.types.EffectSettleRefused`, never retried here.
+        Raises as :meth:`effect_begin` does; a
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` here means the
+        outcome may be recorded: read the key's record
+        (:meth:`get_effect_record`) before settling again.
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("settle an effect")
+            body = {
+                "session_id": self._session_id, "key": key,
+                "settled_as": settled_as, "evidence_digest": evidence_digest,
+            }
+            resp = self._post_effect_write(_EFFECT_SETTLE_ROUTE, body)
+            return _effect_write_answer(settle_outcome_from_wire, resp, _EFFECT_SETTLE_ROUTE)
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The coordinator's record of ``key``, or ``None`` when it has none:
+        the key was never begun, or its record was lost (a ``durable=False``
+        record across a restart or crash, or a store deleted or restored from
+        an older copy), which may hide an effect that ran. Reads only: any
+        session may read any key.
+
+        Raises :class:`~ccs.core.exceptions.EffectInputInvalid` and
+        :class:`~ccs.core.exceptions.EffectRecordUnsupported` as
+        :meth:`effect_begin` does. A read that gets no answer this client can
+        use raises as any read does: strict
+        :class:`~ccs.core.exceptions.CoordinatorUnreachable` or
+        :class:`~ccs.core.exceptions.CoordinatorFailed`, and
+        :class:`~ccs.core.exceptions.CoherenceError` for an answer that says
+        nothing about the key (degrade mode's warned failure, the
+        coordinator's cut-short read, a body this client cannot read).
+        """
+        with self._single_op_guard():
+            self._require_effect_endpoint("read an effect record")
+            resp = self._post(_EFFECT_RECORD_ROUTE, {"session_id": self._session_id, "key": key})
+            return _effect_record_answer(resp)
+
+    def _require_effect_endpoint(self, verb: str) -> None:
+        """Attach if a fork dropped the endpoint; refuse a detached volume,
+        having sent nothing."""
+        self._ensure_attached()
+        if self._endpoint is None:
+            raise CoherenceError(_basis_detached_message(verb))
+
+    def _effect_basis_wire(
+        self, basis_members: Iterable[object]
+    ) -> tuple[list[dict], dict[str, EffectBasisMember]]:
+        """The members on the wire, each named as this volume's reads name its
+        path and marked what this volume's paths name, and the member each
+        name was passed as."""
+        wire: list[dict] = []
+        passed_as: dict[str, EffectBasisMember] = {}
+        for index, member in enumerate(basis_members):
+            if not isinstance(member, EffectBasisMember):
+                raise TypeError(f"basis_members must hold EffectBasisMember, got {type(member).__name__}")
+            name = self._effect_member_name(member.path, index)
+            wire.append({**member.to_wire(), "path": name, "name_kind": self._basis_name_kind()})
+            passed_as[name] = member
+        return wire, passed_as
+
+    def _effect_member_name(self, path: str, index: int) -> str:
+        """``path`` as this volume's reads name it: from the root, through every
+        link. A remote volume's reads name its own disk's files the same way
+        and send the name as a key. A path that leaves the root, runs into a
+        link loop or holds a character no file name can names no file a read
+        reaches, so it is refused before anything is sent."""
+        try:
+            abs_path, name = self._to_relative(path)
+        except WorkspacePathRefused:
+            raise _member_path_refused(index, "in the coordinator's state directory") from None
+        except CoherenceError:
+            raise _member_path_refused(index, "outside this volume's root") from None
+        except RuntimeError:  # before Python 3.13, a non-strict resolve raises on a loop
+            raise _member_path_refused(index, "through a link that loops") from None
+        except ValueError:  # a NUL or a lone surrogate, which the resolve cannot pass to the disk
+            raise _member_path_refused(index, "with a character no file name can hold") from None
+        if _is_link_loop(abs_path):
+            raise _member_path_refused(index, "through a link that loops")
+        return name
+
+    def _post_effect_write(self, route: str, body: dict) -> object:
+        """Send one begin or settle and return its answer, mapped as
+        :meth:`_post_basis_commit` maps an unanswered commit: never sent ->
+        ``CoordinatorUnreachable``; anything else unanswered, in either mode,
+        -> ``CommitUnconfirmed``, because it may have landed. Sent once."""
+        try:
+            resp = self._post(route, body)
+        except _CommitNotAnswered as no_answer:
+            if no_answer.never_sent:
+                raise CoordinatorUnreachable(
+                    _effect_not_recorded_message(route, no_answer.detail)
+                ) from no_answer.__cause__
+            raise CommitUnconfirmed(_effect_unconfirmed_message(route)) from no_answer.__cause__
+        if resp is None:
+            raise CommitUnconfirmed(_effect_unconfirmed_message(route))
+        return resp
 
     def atomic_publish(
         self,
@@ -4048,10 +5129,9 @@ class CoherentVolume:
             for abs_path, rel, expected_version, disk_bytes in entries:
                 tmp = self._stage_tmp(abs_path, disk_bytes)
                 staged.append((tmp, abs_path, rel, expected_version, disk_bytes))
-        except OSError as exc:
+        except (OSError, WorkspacePathRefused) as exc:
             for tmp, *_ in staged:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+                self._discard_tmp(tmp)
             raise PublishMaterializationError(
                 landed=(), not_landed=tuple(rels), cause=exc
             ) from exc
@@ -4061,11 +5141,10 @@ class CoherentVolume:
         for index, (tmp, abs_path, rel, expected_version, disk_bytes) in enumerate(staged):
             try:
                 self._replace_tmp(tmp, abs_path)
-            except OSError as exc:
+            except (OSError, WorkspacePathRefused) as exc:
                 not_landed = [r for (_t, _a, r, _e, _b) in staged[index:]]
                 for (_t, _a, _r, _e, _b) in staged[index + 1:]:
-                    with contextlib.suppress(OSError):
-                        os.unlink(_t)
+                    self._discard_tmp(_t)
                 raise PublishMaterializationError(
                     landed=tuple(landed), not_landed=tuple(not_landed), cause=exc
                 ) from exc
@@ -4251,6 +5330,18 @@ class CoherentVolume:
         tool does."""
         return self._last_read_denied
 
+    @property
+    def last_read_registration(self) -> str | None:
+        """The registration of the row the most recent
+        :meth:`read_with_version_generation` read its version from, when that
+        call passed ``want_registration=True`` and the coordinator reported
+        one. ``None`` otherwise: a call that did not ask, an answer with no
+        registration (only the Python coordinator reports one) or a ``null``
+        one (it records no content for the file), and a read that raised. A
+        caller that names the read in an effect basis passes it as the
+        member's ``registration``."""
+        return self._last_read_registration
+
     def _note_read_handoff(self, rel: str, resp: object) -> None:
         """Keep the ``handoff`` key a pre-read answer carried for
         :meth:`read_handoff`. The caller dropped the path's earlier one
@@ -4431,18 +5522,29 @@ class CoherentVolume:
 
     def _to_relative(self, path: str | os.PathLike[str]) -> tuple[Path, str]:
         """Resolve ``path`` to ``(absolute, workspace-relative-posix)``. Raises
-        ``CoherenceError`` if it escapes the workspace root."""
+        ``CoherenceError`` if it escapes the workspace root, and
+        :class:`~ccs.core.exceptions.WorkspacePathRefused` if it resolves into
+        the coordinator's state directory (``.coherence``, in any letter case):
+        the volume never reads, writes or names a file there."""
         abs_path = Path(path)
         if not abs_path.is_absolute():
             abs_path = self._root / abs_path
         abs_path = abs_path.resolve()
         try:
-            rel = abs_path.relative_to(self._root)
+            rel = abs_path.relative_to(self._root).as_posix()
         except ValueError as exc:
             raise CoherenceError(
                 f"path is outside the CoherentVolume root {self._root}: {abs_path}"
             ) from exc
-        return abs_path, rel.as_posix()
+        if is_state_name(rel):
+            raise WorkspacePathRefused(WORKSPACE_STATE_KIND)
+        return abs_path, rel
+
+    def _rel_of(self, abs_path: Path) -> str:
+        """The name :meth:`_to_relative` gave ``abs_path``, resolving nothing
+        again: the disk helpers open that name from the root without following
+        a link, so a link put on the path since the resolve is refused."""
+        return abs_path.relative_to(self._root).as_posix()
 
     def _key_of(self, rel: str) -> str:
         """The key this volume records ``rel`` under: the one the attached
@@ -4511,26 +5613,27 @@ class CoherentVolume:
     def _sha256_bytes(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
-    @staticmethod
-    def _read_file_bytes(abs_path: Path) -> bytes:
-        """Read a file via raw ``os.read`` (NOT ``builtins.open``), so the
-        volume's own I/O is never self-intercepted by the ``install()``
-        open()-shim (which patches ``builtins.open`` / ``io.open`` only — a
-        ``read_bytes`` here would recurse back into the shim)."""
-        fd = os.open(abs_path, os.O_RDONLY)
-        try:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            os.close(fd)
+    def _read_file_bytes(self, abs_path: Path) -> bytes:
+        """Read a resolved workspace file from the root one directory at a time,
+        following no link (see :mod:`ccs.adapters.claude_code.workspace_files`):
+        a link that appeared on the path since it was resolved, or a directory
+        that is the coordinator's state directory, raises
+        :class:`~ccs.core.exceptions.WorkspacePathRefused`, and a FIFO or device
+        raises an ``OSError`` without blocking. Never through
+        ``builtins.open``, which the ``install()`` open()-shim patches."""
+        return read_workspace_file(self._root, self._rel_of(abs_path))
 
-    @staticmethod
-    def _disk_hash(abs_path: Path) -> str | None:
+    def _read_existing(self, abs_path: Path, rel: str) -> bytes:
+        """The bytes of the regular file ``abs_path`` names, else
+        ``FileNotFoundError`` naming ``rel``: missing, a directory, a FIFO or
+        another non-file. The walk itself answers whether the file exists,
+        never a stat by path, which would follow a link the walk refuses."""
+        try:
+            return self._read_file_bytes(abs_path)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError, NotRegularFile):
+            raise FileNotFoundError(f"no such file in workspace: {rel}") from None
+
+    def _disk_hash(self, abs_path: Path) -> str | None:
         """SHA-256 of the CURRENT on-disk bytes, or ``None`` if the file is
         absent/unreadable.
 
@@ -4541,10 +5644,10 @@ class CoherentVolume:
         without a deny, so the cache still reads this instance's OWN last hash
         while disk holds the peer's bytes. The cache is therefore only a cheap
         fast-path gate; the on-disk hash is the authority for whether a write is
-        truly a no-op. Reads via :meth:`_read_file_bytes` (raw ``os.read``) so it
-        is never self-intercepted by the ``install()`` open()-shim."""
+        truly a no-op. Reads via :meth:`_read_file_bytes`, so a refused path
+        raises its refusal rather than reading as absent."""
         try:
-            return CoherentVolume._sha256_bytes(CoherentVolume._read_file_bytes(abs_path))
+            return self._sha256_bytes(self._read_file_bytes(abs_path))
         except OSError:
             return None
 
@@ -4585,40 +5688,27 @@ class CoherentVolume:
         self._last_observed_hash[key] = content_hash
 
     def _stage_tmp(self, abs_path: Path, data: bytes) -> Path:
-        """Durably write ``data`` to a unique ``.tmp`` beside ``abs_path`` (mkdir +
-        raw ``os.write`` + ``fsync``) and return the tmp path; the caller commits
-        it with :meth:`_replace_tmp`. Uses raw ``os.write`` (NOT ``builtins.open``)
-        so the volume's own I/O is never self-intercepted by the ``install()``
-        open()-shim. Cleans up the tmp and re-raises on any ``OSError`` — the tmp
-        is not left orphaned, and nothing has touched ``abs_path`` yet."""
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = abs_path.with_name(f"{abs_path.name}.{self._session_id}.tmp")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-        return tmp
+        """Durably write ``data`` to a new ``.tmp`` beside ``abs_path`` and return
+        the tmp path; the caller commits it with :meth:`_replace_tmp`. Missing
+        directories are made, and the tmp is created exclusively under a fresh
+        random name, all reached from the root without following a link (see
+        :meth:`_read_file_bytes`). On any failure the tmp is removed and nothing
+        has touched ``abs_path``."""
+        return abs_path.with_name(stage_workspace_file(self._root, self._rel_of(abs_path), data))
 
     def _replace_tmp(self, tmp: Path, abs_path: Path) -> None:
-        """Atomically move a staged tmp onto ``abs_path`` via ``os.replace``. On an
-        ``OSError`` the tmp is removed and the error re-raised (``abs_path`` keeps
-        its old bytes for THIS member — the rename is near-atomic, so this is the
-        smallest failure surface)."""
-        try:
-            os.replace(tmp, abs_path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        """Atomically move a staged tmp onto ``abs_path``, walking the path from
+        the root again. On an ``OSError`` the tmp is removed and the error
+        re-raised (``abs_path`` keeps its old bytes for THIS member — the rename
+        is near-atomic, so this is the smallest failure surface)."""
+        replace_workspace_file(self._root, self._rel_of(abs_path), tmp.name)
+
+    def _discard_tmp(self, tmp: Path) -> None:
+        """Remove a staged tmp that will not be moved, if its path still reaches
+        it. Never raises: a path refused since the staging leaves the tmp in the
+        directory it was staged in."""
+        with contextlib.suppress(OSError, WorkspacePathRefused):
+            remove_workspace_file(self._root, self._rel_of(tmp))
 
     def _atomic_write(self, abs_path: Path, data: bytes) -> None:
         """Durable, atomic single-file write: stage a tmp then ``os.replace`` it.
@@ -4765,7 +5855,13 @@ class CoherentVolume:
         failure envelope does (#433). A 404 on a snapshot-session or handoff
         route raises :class:`~ccs.core.exceptions.CoherenceError` naming the
         route, in both modes: a coordinator answers 404 only for a route it
-        does not serve, so nothing ran. Any other status follows ``on_error``.
+        does not serve, so nothing ran. A 404 on a basis route raises
+        :class:`~ccs.core.exceptions.BasisCheckAbsent` the same way, and one on
+        an effect route :class:`~ccs.core.exceptions.EffectRecordUnsupported`;
+        an effect route's 400 naming a refused input raises
+        :class:`~ccs.core.exceptions.EffectInputInvalid`, in both modes, before
+        any principal refusal is read from it. Any other status follows
+        ``on_error``.
 
         Every raise for a rejected request happens OUTSIDE the ``except``
         block, so the ``HTTPError`` never rides the raised error's chain: its
@@ -4784,7 +5880,10 @@ class CoherentVolume:
                 extra_headers=caller_principal_headers(self._principal),
             )
         except urllib.error.HTTPError as exc:
-            status, reason = exc.code, principal_refusal_reason(exc)
+            status = exc.code
+            # Read once: an effect route's 400 is checked for its refused input
+            # before the principal refusal.
+            refused_body = http_status_from_error(exc) if status == 400 else None
         except CoordinatorUnavailable as exc:
             message = f"coordinator request to {endpoint_path} failed: {exc}"
             if typed and commit_leg:
@@ -4817,12 +5916,21 @@ class CoherentVolume:
                 "secret (CCS_REMOTE_SECRET_FILE) does not match the coordinator's "
                 "hook.secret"
             )
+        effect_refusal = _effect_route_refusal(endpoint_path, status, refused_body)
+        if effect_refusal is not None:
+            raise effect_refusal
+        reason = principal_refusal_reason_in(refused_body)
         if reason is not None:
             return _Sent(None, reason)
         if status == 404 and endpoint_path in _SESSION_AND_HANDOFF_ROUTES:
             # The coordinator answered, and nothing ran: neither a degradation
             # nor an outcome left unknown, in either mode.
             raise CoherenceError(_route_not_served_message(endpoint_path))
+        if status == 404 and endpoint_path in _BASIS_ROUTES:
+            # The same, typed: a caller that needs the basis check must be
+            # told the coordinator cannot give it, never a silence it could
+            # read as unchanged.
+            raise BasisCheckAbsent(_basis_route_not_served_message(endpoint_path))
         message = f"coordinator request to {endpoint_path} failed: HTTP {status}"
         if typed and commit_leg and status >= 500:
             # A 5xx says nothing of whether the commit ran: the coordinator's
@@ -4930,8 +6038,17 @@ class CoherentVolume:
     #: epoch bump). Per-instance and overwritten each call, like its sibling.
     _last_read_stale: bool = False
 
+    #: The registration the most recent :meth:`read_with_version_generation`
+    #: reported when it asked for one; the public face is
+    #: :attr:`last_read_registration`. Cleared at the start of every such call.
+    _last_read_registration: str | None = None
+
     def read_with_version_generation(
-        self, path: str | os.PathLike[str], *, observe: bool = True
+        self,
+        path: str | os.PathLike[str],
+        *,
+        observe: bool = True,
+        want_registration: bool = False,
     ) -> tuple[bytes, int, int | None]:
         """Read current bytes + the coordinator's authoritative
         ``(version, owner_generation)`` pair.
@@ -4958,9 +6075,15 @@ class CoherentVolume:
         verification read still returns: its bytes are discarded, and the fence
         classifies it from ``_last_read_denied`` and ``_last_read_split``,
         which are set either way.
+
+        ``want_registration=True`` also asks the coordinator for the
+        registration of the row the version was read from, which
+        :attr:`last_read_registration` then reports. Off, the request is the
+        one every other read sends, unchanged.
         """
         with self._single_op_guard():
-            result = self._read_with_version(path, observe=observe)
+            self._last_read_registration = None
+            result = self._read_with_version(path, observe=observe, want_registration=want_registration)
             # A strict-mode deny is reported as a REFUSED read, not merely as a
             # missing generation: they need different answers (a plain deny
             # clears with reacquire; a coordinator that cannot report generations at
@@ -4975,10 +6098,16 @@ class CoherentVolume:
             self._last_read_stale = result.stale_status
             if observe:
                 self._refuse_split_pair(result)
+            self._last_read_registration = result.registration
             return result.data, result.version, result.owner_generation
 
     def _read_with_version(
-        self, rel: str, *, observe: bool = True, advance_baseline: bool = True
+        self,
+        rel: str,
+        *,
+        observe: bool = True,
+        advance_baseline: bool = True,
+        want_registration: bool = False,
     ) -> _ReadResult:
         """OCC helper: register a SHARED view and return
         ``(bytes, version, stale_denied, owner_generation, stale_status,
@@ -5016,12 +6145,14 @@ class CoherentVolume:
         ``owner_generation`` rides the same fail-closed discipline: ``None``
         when the coordinator did not confirm one (older coordinator, deny,
         degraded), which generation-aware callers treat as UNCONFIRMED.
+
+        ``want_registration`` asks the coordinator for the registration of the
+        row the version was read from (:meth:`read_for_basis`). Off, the
+        request is the one every other read sends, unchanged.
         """
         self._ensure_attached()
         abs_path, _rel = self._to_relative(rel)
-        if not abs_path.is_file():
-            raise FileNotFoundError(f"no such file in workspace: {_rel}")
-        data = self._read_file_bytes(abs_path)
+        data = self._read_existing(abs_path, _rel)
         content_hash = self._sha256_bytes(data)
         key = self._key_of(_rel)
         # A path's FIRST observing read records what the disk held, before the
@@ -5039,6 +6170,8 @@ class CoherentVolume:
         stale_status = False
         content_differs = False
         owner_generation: int | None = None
+        registration_reported = False
+        registration: str | None = None
         # This read's answer replaces both: its handoff key and whether it was
         # a strict deny. An unanswered or failed read leaves neither set.
         self._read_handoffs.pop(key, None)
@@ -5046,30 +6179,31 @@ class CoherentVolume:
         self._last_read_split = False
         if self._endpoint is not None:
             reader = self._incarnation  # the incarnation this request names
-            resp = self._post(
-                "/hooks/pre-read",
-                {
-                    "session_id": self._session_id,
-                    "path": _rel,
-                    "content_hash": content_hash,
-                    # Opt-in: ask for the pair-consistent (version,
-                    # owner_generation). Older coordinators ignore the flag and
-                    # answer without the key (generation stays None).
-                    "want_owner_generation": True,
-                    # A verification read (``observe=False`` -- the effect
-                    # fence re-reading only to compare comparands) must not
-                    # MUTATE coordinator grant state: re-granting SHARED here
-                    # would heal the very grant loss the fence is checking, so
-                    # the caller stays whatever it was (INVALID after a
-                    # preemption), and a bare re-check re-HOLDs instead of
-                    # admitting. The client-side ``observe`` already keeps the
-                    # foreign-edit baseline still; this carries the same
-                    # "verification is not observation" rule to the server.
-                    # Older coordinators ignore it (edge-triggered fallback,
-                    # still fail-closed on the first check).
-                    "verify_only": not observe,
-                },
-            )
+            request = {
+                "session_id": self._session_id,
+                "path": _rel,
+                "content_hash": content_hash,
+                # Opt-in: ask for the pair-consistent (version,
+                # owner_generation). Older coordinators ignore the flag and
+                # answer without the key (generation stays None).
+                "want_owner_generation": True,
+                # A verification read (``observe=False`` -- the effect
+                # fence re-reading only to compare comparands) must not
+                # MUTATE coordinator grant state: re-granting SHARED here
+                # would heal the very grant loss the fence is checking, so
+                # the caller stays whatever it was (INVALID after a
+                # preemption), and a bare re-check re-HOLDs instead of
+                # admitting. The client-side ``observe`` already keeps the
+                # foreign-edit baseline still; this carries the same
+                # "verification is not observation" rule to the server.
+                # Older coordinators ignore it (edge-triggered fallback,
+                # still fail-closed on the first check).
+                "verify_only": not observe,
+            }
+            if want_registration:
+                # Sent only when asked, so every other read's request is unchanged.
+                request["want_registration"] = True
+            resp = self._post("/hooks/pre-read", request)
             self._note_read_handoff(_rel, resp)
             if isinstance(resp, dict):
                 if resp.get("degraded"):
@@ -5103,8 +6237,12 @@ class CoherentVolume:
                 # coordinator not to register one, so it records nothing.
                 if observe and self._read_registered(resp):
                     self._read_incarnations[key] = reader
+                if want_registration and "registration" in resp:
+                    registration_reported = True
+                    registration = _wire_str(resp, "registration")
         result = _ReadResult(
-            data, version, stale_denied, owner_generation, stale_status, content_differs
+            data, version, stale_denied, owner_generation, stale_status, content_differs,
+            registration_reported=registration_reported, registration=registration,
         )
         self._last_read_split = result.split_pair
         # SB-23: the OCC read path also advances the foreign-edit baseline — but
@@ -5214,9 +6352,10 @@ class CoherentVolume:
     def _current_bytes_or_empty(self, abs_path: Path) -> bytes:
         """Degrade-path read of the on-disk bytes (b\"\" if the file is absent),
         so ``make_content`` always gets a defined current view."""
-        if not abs_path.is_file():
+        try:
+            return self._read_existing(abs_path, self._rel_of(abs_path))
+        except FileNotFoundError:
             return b""
-        return self._read_file_bytes(abs_path)
 
     # Retry-eligible OCC conflict reasons matched EXACTLY against the wire
     # ``reason``: the typed ``ConflictDetail`` reasons plus
@@ -5295,7 +6434,9 @@ class CoherentVolume:
         (``degraded: true``) with ``ok`` not false is an infra failure and routes
         through ``on_error``. ``unavailable`` is both: an opted-in request's deny,
         so it raises here. Only an opted-in request is answered it or a pre-edit
-        ``other_holder``, and refuse mode is strict-only.
+        ``other_holder``, and refuse mode is strict-only. A pre-edit
+        ``commit_landing`` raises :class:`~ccs.core.exceptions.CommitLanding`
+        in both modes.
         """
         if not isinstance(resp, dict):
             return
@@ -5318,6 +6459,12 @@ class CoherentVolume:
             # takes the CAS retry, but that classification never sees this answer.
             if resp.get("reason") == OTHER_HOLDER_REASON:
                 raise self._other_holder_refusal(resp, rel)
+            # Another session's compare-and-swap of the file has not landed
+            # (#670): typed, so a caller tells it from a stale view by value.
+            if resp.get("reason") == COMMIT_LANDING_REASON:
+                raise CommitLanding(
+                    rel, _wire_int(resp, "committed_version"), _wire_int(resp, "expires_in_sec")
+                )
             if resp.get("reason") == UNAVAILABLE_REASON:
                 raise CoordinatorFailed(_undecided_grant_message(rel))
             raise StaleView(self._deny_reason(resp))
@@ -5417,7 +6564,12 @@ class CoherentVolume:
             raise refusal
         # The volume prints this text itself, and a cloned repository chose the
         # name in it: escaped, it cannot drive the terminal or split the line.
-        self._record_degraded(f"{escape_nonprintable(str(refusal))} {_STATE_DIR_REFUSAL_DEGRADED_NOTE}")
+        note = (
+            _RECONCILER_FILE_REFUSAL_DEGRADED_NOTE
+            if refusal.kind == EFFECT_RECONCILER_INVALID_KIND
+            else _STATE_DIR_REFUSAL_DEGRADED_NOTE
+        )
+        self._record_degraded(f"{escape_nonprintable(str(refusal))} {note}")
 
     def _store_held_or_degrade(self, refusal: StoreHeldError) -> None:
         """Another read-write handle kept the workspace's store past the
@@ -5428,6 +6580,20 @@ class CoherentVolume:
         if self._on_error == "strict":
             raise refusal
         self._record_degraded(f"{escape_nonprintable(str(refusal))} {_STORE_HELD_DEGRADED_NOTE}")
+
+    def _backend_refusal_or_degrade(self, refusal: BackendBindRefused) -> None:
+        """A coordinator this volume must not use for the store its
+        environment selects: the one it started refused to start on it, or
+        the one it reached does not serve from Postgres while Postgres is
+        selected. Strict raises the typed refusal; degrade warns once and
+        stays detached, so it cannot say what the coordinator guards."""
+        self._endpoint = None
+        self._guards_commit_landing = None
+        if self._on_error == "strict":
+            raise refusal
+        # The refusal can name a path in the workspace, which can hold any
+        # character: escaped, it cannot drive the terminal or split the line.
+        self._record_degraded(f"{escape_nonprintable(str(refusal))} {_BACKEND_REFUSAL_DEGRADED_NOTE}")
 
     def _failed_read_or_degrade(self, resp: dict, rel: str) -> None:
         """A pre-read the coordinator answered with ``ok: false``, which it does
@@ -5606,6 +6772,8 @@ def _managed_rel(volume: CoherentVolume, file: object) -> str | None:
         rel = Path(os.path.realpath(raw)).relative_to(volume._root).as_posix()
     except (ValueError, OSError):
         return None
+    if is_state_name(rel):
+        return None  # the coordinator's own files: never a volume path, whatever the globs
     # The coordinator's own readings of a name, so the shim's notion of "managed"
     # is exactly the coordinator's (``**`` segment globs, and every spelling the
     # attached profile folds onto a managed file).

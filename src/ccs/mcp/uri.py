@@ -15,23 +15,30 @@ workspace-relative coordinator key BEFORE it reaches ``CoherentVolume``. It:
   file, hook secret, and policy YAMLs are an info-disclosure surface, not a user
   artifact (matched case-insensitively; the dir is always literally
   ``.coherence`` and a case-variant maps to it on a case-insensitive filesystem);
-- rejects path/symlink escapes via realpath containment.
+- rejects path/symlink escapes via realpath containment, and a symlink whose
+  resolved name falls under ``.coherence/**`` by the same case-insensitive rule.
 
-**TOCTOU residual (stated, v1):** a regular file swapped for an out-of-root
-symlink AFTER validation but BEFORE the adapter's open is an accepted same-uid
-residual — the adapter open is not ``O_NOFOLLOW`` in v1, and the trust model is
-single-uid single-host. v1.1 wires ``O_NOFOLLOW`` into the adapter open.
+These checks name the path as it stands when the tool is called. The volume
+applies the state-directory rule again to the path it resolves itself, and
+opens that resolved path from the root one directory at a time without
+following a link, so a link put on the path after the volume's resolve is
+refused rather than followed, and a directory that is the state directory is
+refused under any name. The tool answers such a refusal as ``invalid_path``
+too. A link that appears before the volume's resolve is followed by it, like
+any link the caller's path spells: one that leads into ``.coherence`` is
+refused by the name rule, and one that leads out of the root is refused as
+outside it.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 
 from ccs.adapters.claude_code.coordinator_server import validate_path
 from ccs.adapters.claude_code.policy import _normalize_relative
-
-_COHERENCE_DIR = ".coherence"
+from ccs.adapters.claude_code.state_dir import STATE_DIR_NAME, is_state_name
 
 
 class UriValidationError(ValueError):
@@ -75,9 +82,38 @@ def validate_uri(uri: object, *, root: Path) -> str:
     return key
 
 
+def resolve_link_key(key: str, *, root: Path) -> str:
+    """The key of the file ``key`` names once every link in it is followed,
+    relative to the real root: the name a ``CoherentVolume`` read asks the
+    coordinator about, since the volume resolves a path the same way first.
+
+    ``key`` is one :func:`validate_uri` returned. A link that loops is
+    refused, on every Python version alike, and the resolved key is validated
+    again, since the name a link leads to is not the name the client sent.
+    """
+    root_real = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root_real, key))
+    _refuse_link_loop(target)
+    try:
+        resolved = Path(target).relative_to(root_real)
+    except ValueError:
+        raise UriValidationError("path escapes the workspace root (traversal or symlink)") from None
+    return validate_uri(resolved.as_posix(), root=Path(root_real))
+
+
+def _refuse_link_loop(target: str) -> None:
+    """A non-strict ``realpath`` stops at a link that loops instead of raising
+    (``Path.resolve`` raises on some versions), so the loop shows only when
+    the result is followed."""
+    try:
+        os.stat(target)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UriValidationError("path is a symlink loop") from None
+
+
 def _targets_coherence_state(key: str) -> bool:
-    parts = Path(key).parts
-    return bool(parts) and parts[0].lower() == _COHERENCE_DIR
+    return is_state_name(key)
 
 
 def _reject_path_escape(root: Path, key: str) -> None:
@@ -91,8 +127,12 @@ def _reject_path_escape(root: Path, key: str) -> None:
     # root (passes containment). Re-check the RESOLVED path so coordinator state
     # (state.db, hook.secret, server.pid, *.yaml) can never be read through a
     # symlink, even by a sandboxed agent that cannot reach .coherence directly.
-    coherence_real = os.path.realpath(os.path.join(root_real, _COHERENCE_DIR))
-    if _is_within(target_real, coherence_real):
+    # The resolved name is held to the key's own rule as well: realpath keeps
+    # the letter case a link spells, and a case-insensitive disk maps every
+    # spelling of .coherence to the one directory, whether or not it exists yet.
+    coherence_real = os.path.realpath(os.path.join(root_real, STATE_DIR_NAME))
+    resolved_key = Path(target_real).relative_to(root_real).as_posix()
+    if _is_within(target_real, coherence_real) or _targets_coherence_state(resolved_key):
         raise UriValidationError(
             "path resolves into coordinator state (.coherence/**) via a symlink"
         )

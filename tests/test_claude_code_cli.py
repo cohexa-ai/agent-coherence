@@ -15,6 +15,9 @@ import http.server
 import json
 import os
 import secrets
+import socket
+import stat
+import sys
 import threading
 import time
 import uuid
@@ -24,7 +27,14 @@ from typing import Any
 import pytest
 
 from ccs.adapters.claude_code import lifecycle
-from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
+from ccs.adapters.claude_code.backend_pin import BackendPin, pin_path, read_pin, write_pin
+from ccs.adapters.claude_code.lifecycle import (
+    LifecycleConfig,
+    ensure_coordinator,
+    read_port_from_file,
+    stop_coordinator,
+)
+from ccs.adapters.claude_code.store_check import StoreCheckOutcome, check_store
 from ccs.cli import (
     coherence_coordinator,
     coherence_handoff,
@@ -44,10 +54,18 @@ from ccs.cli._coherence_client import (
     post_with_stored_principal,
     resolve_endpoint,
 )
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
 from tests.coherence_link_helpers import plant_link, target_snapshot
-from tests.pid_lock_helpers import hold_coordinator_lock, write_coordinator_pid_file
+from tests.pid_lock_helpers import (
+    hold_coordinator_lock,
+    release_coordinator_lock,
+    write_coordinator_pid_file,
+)
+from tests.test_registry_selection import _Calls, _stand_in_parser, _stub_backend
+from tests.workspace_pin_helpers import pin_for
 
 
 @pytest.fixture
@@ -346,7 +364,7 @@ def test_spawn_detached_wait_is_wall_clock_bounded(
 
     monkeypatch.setattr(lifecycle, "tcp_probe", slow_dead_probe)
     monkeypatch.setattr(
-        coherence_coordinator.subprocess, "Popen", lambda *a, **kw: None,
+        coherence_coordinator.subprocess, "Popen", lambda *a, **kw: _Worker(),
     )
 
     start = time.monotonic()
@@ -663,11 +681,12 @@ def test_prepare_for_migration_targets_routed_bind_host(
     import ccs.cli._coherence_client as client_mod
 
     monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
-    _write_coherence_files(git_workspace, 54321)
+    pid_file = _write_coherence_files(git_workspace, 54321)
     posted: dict = {}
 
     def fake_post(endpoint, path, payload, **kw):
         posted["host"] = endpoint.host
+        release_coordinator_lock(pid_file)  # the stand-in stops, as asked
         return {"ok": True, "released": 1, "errors": []}
 
     monkeypatch.setattr(client_mod, "post", fake_post)
@@ -694,11 +713,12 @@ def test_prepare_for_migration_default_stays_loopback(
     POST and poll both target the resolver's loopback endpoint."""
     import ccs.cli._coherence_client as client_mod
 
-    _write_coherence_files(git_workspace, 54321)
+    pid_file = _write_coherence_files(git_workspace, 54321)
     posted: dict = {}
 
     def fake_post(endpoint, path, payload, **kw):
         posted["host"] = endpoint.host
+        release_coordinator_lock(pid_file)  # the stand-in stops, as asked
         return {"ok": True, "released": 0, "errors": []}
 
     monkeypatch.setattr(client_mod, "post", fake_post)
@@ -1112,6 +1132,113 @@ def test_prepare_for_migration_releases_grants_and_shuts_down(
         )
     except OSError:
         pass  # expected — connection refused after shutdown
+    # A closed port is not a stopped coordinator (#510): the command says
+    # "clean" only once the workspace lock is free, so a start can follow.
+    _assert_stopped_so_a_start_can_follow(workspace)
+
+
+def test_prepare_for_migration_route_alone_frees_the_workspace_for_the_next_start(
+    live_coordinator,
+) -> None:
+    """Prevents a client that calls the route directly, with no CLI to wait
+    for it, from leaving a worker that holds the workspace lock and its port
+    line after the port has closed (#510)."""
+    workspace, _port = live_coordinator
+    answer = post(
+        resolve_endpoint(workspace), "/admin/prepare-for-migration", {},
+        extra_headers={"Coherence-Local-Operator": "true"},
+    )
+    assert answer.get("draining") is True, answer
+    deadline = time.monotonic() + 15.0
+    while check_store(workspace).outcome is StoreCheckOutcome.LIVE:
+        assert time.monotonic() < deadline, (
+            "the workspace lock is still held 15s after prepare-for-migration: "
+            "the port closed but the coordinator's owner never finished stopping it"
+        )
+        time.sleep(0.05)
+    _assert_stopped_so_a_start_can_follow(workspace)
+
+
+def test_prepare_for_migration_does_not_say_clean_while_the_workspace_lock_is_held(
+    live_coordinator, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a clean report from a closed port alone while the coordinator
+    keeps the workspace lock and no start can follow, as a coordinator
+    without the #510 fix does."""
+    workspace, _port = live_coordinator
+    coordinator = lifecycle._SPAWNED_REGISTRY[str(workspace.resolve())].coordinator
+    # Stop as such a coordinator does: close the port, keep the lock.
+    coordinator.install_shutdown_sequence(coordinator.shutdown)
+    monkeypatch.setattr(coherence_coordinator, "_LOCK_RELEASE_TIMEOUT_SEC", 0.5)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "still holds the workspace lock" in captured.err
+    assert "clean" not in captured.out
+
+
+def test_prepare_for_migration_does_not_say_clean_when_the_lock_cannot_be_checked(
+    live_coordinator, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a lock probe that fails from reading as a free lock and a
+    clean stop: here server.pid turns into a link as the port closes."""
+    workspace, _port = live_coordinator
+    coordinator = lifecycle._SPAWNED_REGISTRY[str(workspace.resolve())].coordinator
+    pid_file = workspace / ".coherence" / "server.pid"
+
+    def stop_and_hide_the_lock() -> None:
+        coordinator.shutdown()
+        moved = pid_file.with_name("server.pid.moved")
+        pid_file.rename(moved)
+        pid_file.symlink_to(moved)
+
+    coordinator.install_shutdown_sequence(stop_and_hide_the_lock)
+    monkeypatch.setattr(coherence_coordinator, "_LOCK_RELEASE_TIMEOUT_SEC", 0.5)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "could not be checked" in captured.err
+    assert "clean" not in captured.out
+
+
+def test_prepare_for_migration_waits_for_the_lock_when_the_pid_file_has_no_port(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a pid file whose port is gone while its lock is still held,
+    as a stop stuck after dropping its port leaves it, from reading as a
+    clean stop."""
+    coherence = git_workspace / ".coherence"
+    coherence.mkdir()
+    pid_file = coherence / "server.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (coherence / "hook.secret").write_text("test-token\n", encoding="utf-8")
+    hold_coordinator_lock(pid_file)
+    monkeypatch.setattr(coherence_coordinator, "_LOCK_RELEASE_TIMEOUT_SEC", 0.5)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "still holds the workspace lock" in captured.err
+    assert "treating as clean" not in captured.out
+
+
+def _assert_stopped_so_a_start_can_follow(workspace: Path) -> None:
+    """server.pid names no port, its lock is free, and a fresh start in
+    this workspace binds a coordinator that answers."""
+    assert read_port_from_file(workspace / ".coherence" / "server.pid") is None, (
+        "server.pid still names the stopped coordinator's port"
+    )
+    assert check_store(workspace).outcome is not StoreCheckOutcome.LIVE, (
+        "the workspace lock is still held"
+    )
+    port = ensure_coordinator(workspace, config=LifecycleConfig(idle_shutdown_sec=0, sweep_interval_sec=0))
+    assert port > 0
+    assert get(resolve_endpoint(workspace), "/status").get("ok") is not False
 
 
 # ----------------------------------------------------------------------
@@ -1445,6 +1572,28 @@ def test_resolve_endpoint_empty_secret(git_workspace: Path) -> None:
     with pytest.raises(CoordinatorUnavailable) as excinfo:
         resolve_endpoint(git_workspace)
     assert "empty" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"SENTINEL-\nTOKEN", b"SENTINEL-\r\nTOKEN", b"SENTINEL-\tTOKEN", b"SENTINEL-\xffTOKEN", "SENTINEL-\u20acTOKEN".encode()],
+    ids=["lf", "crlf", "tab", "not_utf8", "non_ascii"],
+)
+def test_resolve_endpoint_refuses_a_secret_that_is_not_one_printable_line(
+    git_workspace: Path, content: bytes
+) -> None:
+    """hook.secret that a header cannot carry → CoordinatorUnavailable naming
+    the file, holding no part of the secret."""
+    coh = git_workspace / ".coherence"
+    coh.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_coordinator_pid_file(coh, 50000)
+    (coh / "hook.secret").write_bytes(content)
+    with pytest.raises(CoordinatorUnavailable) as excinfo:
+        resolve_endpoint(git_workspace)
+    refusal = excinfo.value
+    assert "hook.secret is not printable ASCII" in str(refusal)
+    assert refusal.__context__ is None and refusal.__cause__ is None
+    assert "SENTINEL" not in repr(refusal.args)
 
 
 def test_render_table_marks_a_holder_with_no_known_name(
@@ -3382,10 +3531,10 @@ def _lay_store(shape: str, workspace: Path) -> None:
 @pytest.mark.parametrize(
     ("shape", "outcome", "found"),
     [
-        ("v10", "current", 10),
+        ("v10", "current", 11),
         ("absent", "fresh", None),
         ("v7", "will_migrate", 7),
-        ("v11", "newer", 11),
+        ("v12", "newer", 12),
         ("node_stamp", "foreign", None),
         ("text", "unusable", None),
         ("orphan_wal", "cannot_tell", None),
@@ -3416,7 +3565,7 @@ def test_check_store_json_prints_one_object_and_exits_with_the_outcomes_code(
         "store_check", outcome, "python",
     )
     assert rc == body["exit_code"] == _CHECK_STORE_EXIT_CODES[outcome]
-    assert body["registry_schema_version"] == 10
+    assert body["registry_schema_version"] == 11
     assert body["store_registry_schema_version"] == found
     assert body["db_path"] == str(git_workspace.resolve() / ".coherence" / "state.db")
     assert body["message"]
@@ -3710,7 +3859,7 @@ def test_spawn_detached_names_a_held_store_when_its_wait_ends(
     parent probes the store's lock itself and names a holder, instead of the
     bare 'did not become reachable'."""
     monkeypatch.setattr(coherence_coordinator, "_DETACH_PORT_WAIT_TIMEOUT_SEC", 0.3)
-    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", lambda *a, **kw: None)
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", lambda *a, **kw: _Worker())
     with SqliteArtifactRegistry(git_workspace / ".coherence" / "state.db"):
         rc = coherence_coordinator._spawn_detached(git_workspace, quiet=True)
     err = capsys.readouterr().err
@@ -3774,10 +3923,11 @@ def test_the_detached_start_waits_for_its_own_coordinator_not_an_exited_ones_por
     coherence.mkdir(mode=0o700, exist_ok=True)
     (coherence / "server.pid").write_text(f"{exited.pid}\n{stranger_port}\n")
 
-    def start_worker(*_args: object, **_kwargs: object) -> None:
+    def start_worker(*_args: object, **_kwargs: object) -> _Worker:
         threading.Timer(
             0.3, write_coordinator_pid_file, (coherence, worker_port, os.getpid())
         ).start()
+        return _Worker()
 
     monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", start_worker)
     try:
@@ -3786,3 +3936,514 @@ def test_the_detached_start_waits_for_its_own_coordinator_not_an_exited_ones_por
         stranger.close()
         worker.close()
     assert capsys.readouterr().out.strip() == f"port={worker_port}"
+
+
+# --- the registry backend a start selects -----------------------------------------
+
+_SELECTION_VARIABLES = (
+    "CCS_REGISTRY_URL",
+    "CCS_REGISTRY_SCHEMA",
+    "CCS_REGISTRY_PASSWORD_FILE",
+    "PGPASSWORD",
+    "PGSERVICE",
+)
+_STORE_URL = "postgresql://ccs_app@store.invalid:6543/ccs"
+_UNREACHABLE_LINE = "backend_bind_refused cause=store_unavailable: could not reach the store or log in to it"
+
+
+class _Worker:
+    """A stand-in for the detached worker's process: ``poll`` answers
+    ``exit_code``, None while it runs."""
+
+    def __init__(self, pid: int = 4242, exit_code: int | None = None) -> None:
+        self.pid = pid
+        self.exit_code = exit_code
+
+    def poll(self) -> int | None:
+        return self.exit_code
+
+
+@pytest.fixture
+def no_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No registry backend selected, whatever the shell running the tests sets."""
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture
+def no_driver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """psycopg made unimportable, as on an install without the extra."""
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    monkeypatch.setitem(sys.modules, "psycopg.conninfo", None)
+
+
+def _select_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CCS_REGISTRY_URL", _STORE_URL)
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", "ccs_cli_it")
+
+
+def _pin_to_postgres(workspace: Path) -> BackendPin:
+    """Pin ``workspace`` as a first Postgres start there would have."""
+    pin = pin_for(workspace)
+    write_pin(workspace, pin)
+    return pin
+
+
+def _spawn_fails_the_test(monkeypatch: pytest.MonkeyPatch) -> None:
+    def spawn(*args: object, **kwargs: object) -> None:
+        pytest.fail("spawned a detached worker")
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", spawn)
+
+
+def _spawn_as(monkeypatch: pytest.MonkeyPatch, worker: _Worker) -> None:
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", lambda *a, **kw: worker)
+
+
+def _record_refusal(workspace: Path, pid: int, message: str) -> None:
+    """A refusal record as a detached worker with ``pid`` leaves it."""
+    coherence = workspace / ".coherence"
+    coherence.mkdir(mode=0o700, exist_ok=True)
+    (coherence / "start-refusal").write_text(f"{pid} {message}\n", encoding="utf-8")
+
+
+def _no_wait_after_a_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker that binds then waits forever: fail a regression instead of hanging."""
+
+    def started(root: Path) -> None:
+        stop_coordinator(root)
+        pytest.fail("the worker started a coordinator the start should have refused")
+
+    monkeypatch.setattr("ccs.adapters.claude_code.lifecycle.wait_for_shutdown", started)
+
+
+def _one_line(text: str) -> str:
+    (line,) = text.splitlines()
+    return line
+
+
+def test_a_start_on_a_postgres_pinned_workspace_without_the_url_is_refused_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A hook starting the coordinator from a shell without the URL on a
+    workspace Postgres served: the CLI itself refuses on one stderr line
+    naming the variable, before it spawns a worker or opens ``state.db``.
+    Prevents the refusal vanishing into a detached worker's /dev/null."""
+    pin = _pin_to_postgres(git_workspace)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=backend_pinned: ")
+    assert "CCS_REGISTRY_URL" in line
+    assert not (git_workspace / ".coherence" / "state.db").exists()
+    assert read_pin(git_workspace) == pin
+
+
+def test_a_pin_in_the_earlier_format_is_refused_by_the_cli_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pin a development build wrote before pins recorded their store: the
+    CLI itself refuses it on one line naming the format change and the
+    remedy, and spawns no worker that would refuse it unseen."""
+    pin = pin_for(git_workspace)
+    earlier = {"kind": pin.kind, "tenant": pin.tenant, "root": pin.root, "host": pin.host}
+    path = pin_path(git_workspace)
+    path.parent.mkdir(mode=0o700)
+    path.write_text(json.dumps(earlier))
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=pin_unreadable: ")
+    assert "earlier pin format" in line and "after draining" in line
+    assert pin.tenant not in line and pin.host not in line
+    assert json.loads(path.read_bytes()) == earlier
+
+
+def test_a_url_without_the_driver_is_refused_by_the_cli_before_a_worker_spawns(
+    no_selection: None, no_driver: None, git_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _select_postgres(monkeypatch)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert "cause=driver_missing" in line and "coherent-row" in line
+    for value in (_STORE_URL, "store.invalid", "6543"):
+        assert value not in line and value not in repr(line)
+    assert not (git_workspace / ".coherence" / "state.db").exists()
+
+
+def test_prepare_for_migration_drains_a_pinned_workspace_from_a_shell_without_the_url(
+    no_selection: None, live_coordinator, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The start checks never run before a drain: a shell without the URL
+    can still drain and stop a pinned workspace's running coordinator. A
+    SQLite coordinator started before the pin was written stands in for it."""
+    workspace, _port = live_coordinator
+    _pin_to_postgres(workspace)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert "coordinator shutdown clean" in captured.out
+
+
+def test_a_join_on_a_pinned_workspace_prints_the_running_port_without_the_start_checks(
+    no_selection: None, live_coordinator, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The start checks run only where this invocation would start a
+    coordinator; joining one that runs starts nothing."""
+    workspace, port = live_coordinator
+    _pin_to_postgres(workspace)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(workspace)])
+
+    assert rc == 0
+    assert capsys.readouterr().out == f"port={port}\n"
+
+
+def test_no_detach_on_a_postgres_pinned_workspace_without_the_url_prints_one_line_and_exits_2(
+    no_selection: None, git_workspace: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pin_to_postgres(git_workspace)
+
+    try:
+        rc = coherence_coordinator.main(["--root", str(git_workspace), "--no-detach"])
+    finally:
+        stop_coordinator(git_workspace)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "cause=backend_pinned" in _one_line(captured.err)
+    assert not (git_workspace / ".coherence" / "state.db").exists()
+
+
+def test_no_detach_prints_a_backend_refusal_the_start_raises_after_the_cli_checked(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pin written after the CLI's own check reaches the start, which
+    refuses it. Prevents that refusal escaping as a traceback and exit 1,
+    which reads as "not in a git repository": it is printed, with exit 2."""
+    checked: list[Path] = []
+
+    def pinned_after_the_check(root: Path) -> None:
+        checked.append(root)
+        _pin_to_postgres(root)
+
+    monkeypatch.setattr(coherence_coordinator, "_precheck_start", pinned_after_the_check)
+    _no_wait_after_a_start(monkeypatch)
+
+    try:
+        rc = coherence_coordinator.main(["--root", str(git_workspace), "--no-detach"])
+    finally:
+        stop_coordinator(git_workspace)
+
+    captured = capsys.readouterr()
+    assert len(checked) == 1
+    assert rc == 2
+    assert "cause=backend_pinned" in _one_line(captured.err)
+
+
+def _plant_malformed_reconciler_file(root: Path) -> Path:
+    """A reconciler file a start cannot read as one reconciler: no identity."""
+    path = root.resolve() / ".coherence" / "effect-reconciler.json"
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_text('{"format": 1}')
+    return path
+
+
+def test_a_start_over_a_malformed_reconciler_file_is_refused_before_a_worker_spawns(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The detached worker's stderr is /dev/null, so the CLI reads the file
+    itself where it would spawn one: its refusal reaches the user on one line,
+    and nothing starts. Prevents a start that only times out."""
+    path = _plant_malformed_reconciler_file(git_workspace)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert _one_line(captured.err).startswith(
+        f"agent-coherence-coordinator: refusing {path}: it is not in the form this release reads"
+    )
+    assert sorted(os.listdir(path.parent)) == ["effect-reconciler.json"]
+
+
+@pytest.mark.parametrize("mode", ["--no-detach", "--_daemonized"])
+def test_a_start_over_a_malformed_reconciler_file_prints_its_refusal_and_exits_2(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], mode: str,
+) -> None:
+    path = _plant_malformed_reconciler_file(git_workspace)
+    _no_wait_after_a_start(monkeypatch)
+
+    try:
+        rc = coherence_coordinator.main(["--root", str(git_workspace), mode])
+    finally:
+        stop_coordinator(git_workspace)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert f"refusing {path}: it is not in the form this release reads" in _one_line(captured.err)
+    assert not (path.parent / "state.db").exists()
+
+
+def test_the_detached_worker_records_its_refusal_as_the_line_the_parent_prints(
+    no_selection: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Spawned detached, the worker's stderr is /dev/null, so it leaves its
+    refusal in ``.coherence/start-refusal``: its pid and the message, escaped,
+    on one line only its user can read. The parent that spawned it prints that
+    line once it exits refused."""
+    workspace = tmp_path / "evil\x1b[2Jname"
+    (workspace / ".git").mkdir(parents=True)
+    _pin_to_postgres(workspace)
+    _no_wait_after_a_start(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--_daemonized"])
+
+    printed = capsys.readouterr().err
+    coherence = workspace / ".coherence"
+    record = coherence / "start-refusal"
+    text = record.read_text(encoding="utf-8")
+    pid, _, message = text.partition(" ")
+    assert rc == 2
+    assert stat.S_ISREG(record.lstat().st_mode) and stat.S_IMODE(record.lstat().st_mode) == 0o600
+    assert pid == str(os.getpid())
+    assert message.startswith("backend_bind_refused cause=backend_pinned: ") and "CCS_REGISTRY_URL" in message
+    assert message.endswith("\n") and message.count("\n") == 1
+    assert "\x1b" not in text and "\\x1b[2J" in text
+    assert printed == f"agent-coherence-coordinator: {message}"
+    assert not [name for name in os.listdir(coherence) if name.endswith(".tmp")]
+
+    _spawn_as(monkeypatch, _Worker(pid=os.getpid(), exit_code=2))
+    assert coherence_coordinator._spawn_detached(workspace, quiet=False) == 2
+    assert capsys.readouterr().err == printed
+
+
+def _select_a_store_reporting(monkeypatch: pytest.MonkeyPatch, store: str) -> None:
+    """Select Postgres, with stand-ins for the URL parse and for the binding,
+    which reports ``store`` as its store's id."""
+    _stand_in_parser(monkeypatch, {"user": "ccs_app", "host": "store.invalid", "dbname": "ccs", "sslmode": "verify-full"})
+    binding = _stub_backend(_Calls(), store_incarnation=store)
+    monkeypatch.setitem(backend_selection._BACKENDS, POSTGRES_BACKEND, lambda: binding)  # noqa: SLF001
+    _select_postgres(monkeypatch)
+
+
+def test_a_start_pinned_to_another_store_spawns_and_prints_the_workers_store_refusal(
+    no_selection: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only the worker binds the store, so only it can see that the store is
+    not the one the pin records: the CLI's own check spawns it, and prints the
+    ``store_refused`` line the worker leaves. Prevents a store refusal that
+    never reaches the user who started the workspace, and a check before the
+    spawn that refuses a store it has not bound."""
+    write_pin(git_workspace, pin_for(git_workspace, store="a" * 32))
+    pinned = pin_path(git_workspace).read_bytes()
+    _select_a_store_reporting(monkeypatch, "b" * 32)
+    _no_wait_after_a_start(monkeypatch)
+    try:
+        assert coherence_coordinator.main(["--root", str(git_workspace), "--_daemonized"]) == 2
+    finally:
+        stop_coordinator(git_workspace)
+    record = (git_workspace / ".coherence" / "start-refusal").read_text(encoding="utf-8")
+    capsys.readouterr()
+    spawned: list[object] = []
+
+    def spawn(*args: object, **kwargs: object) -> _Worker:
+        spawned.append(args)
+        (git_workspace / ".coherence" / "start-refusal").write_text(record, encoding="utf-8")
+        return _Worker(pid=os.getpid(), exit_code=2)
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", spawn)
+    rc = coherence_coordinator.main(["--root", str(git_workspace)])
+
+    line = _one_line(capsys.readouterr().err)
+    assert (rc, len(spawned)) == (2, 1)
+    assert line.startswith("agent-coherence-coordinator: backend_bind_refused cause=store_refused: ")
+    assert "a" * 32 not in line and "b" * 32 not in line
+    assert pin_path(git_workspace).read_bytes() == pinned
+
+
+def test_the_detached_workers_refusal_record_carries_no_url(
+    no_selection: None, no_driver: None, git_workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _select_postgres(monkeypatch)
+    _no_wait_after_a_start(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--_daemonized"])
+
+    text = (git_workspace / ".coherence" / "start-refusal").read_text(encoding="utf-8")
+    assert rc == 2
+    assert "cause=driver_missing" in text
+    for value in (_STORE_URL, "store.invalid", "6543", "ccs_app"):
+        assert value not in text and value not in repr(text)
+
+
+def test_the_wait_ends_at_once_when_the_worker_exits_refused_with_a_record_for_its_pid(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The parent prints the record of the worker it spawned as soon as that
+    worker exits nonzero, instead of waiting out the port window past a hook's
+    timeout. The record's text is escaped as it is printed."""
+    _record_refusal(git_workspace, 4242, f"{_UNREACHABLE_LINE}\x1b[2J")
+    _spawn_as(monkeypatch, _Worker(pid=4242, exit_code=2))
+    monkeypatch.setattr(coherence_coordinator, "_DETACH_PORT_WAIT_TIMEOUT_SEC", 3.0)
+
+    started = time.monotonic()
+    rc = coherence_coordinator._spawn_detached(git_workspace, quiet=False)
+    elapsed = time.monotonic() - started
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert captured.err == f"agent-coherence-coordinator: {_UNREACHABLE_LINE}\\x1b[2J\n"
+    assert elapsed < 1.0, f"the wait ran {elapsed:.1f}s past the worker's refused exit"
+
+
+def test_a_refusal_record_another_process_left_does_not_end_the_wait(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _record_refusal(git_workspace, 4243, _UNREACHABLE_LINE)
+    _spawn_as(monkeypatch, _Worker(pid=4242, exit_code=2))
+    monkeypatch.setattr(coherence_coordinator, "_DETACH_PORT_WAIT_TIMEOUT_SEC", 0.5)
+
+    rc = coherence_coordinator._spawn_detached(git_workspace, quiet=True)
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "did not become reachable" in err
+    assert "store_unavailable" not in err
+
+
+def test_a_worker_that_exits_refused_without_a_record_leaves_the_wait_to_a_port_that_appears(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A worker that lost a start race to a sibling can exit nonzero with no
+    record while the sibling's port is about to appear: the parent keeps
+    waiting, and prints that port."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    coherence = git_workspace / ".coherence"
+    coherence.mkdir(mode=0o700)
+    sibling = threading.Timer(0.3, write_coordinator_pid_file, (coherence, port, os.getpid()))
+    _spawn_as(monkeypatch, _Worker(exit_code=2))
+
+    sibling.start()
+    try:
+        rc = coherence_coordinator._spawn_detached(git_workspace, quiet=False)
+    finally:
+        sibling.cancel()
+        listener.close()
+
+    assert rc == 0
+    assert capsys.readouterr().out == f"port={port}\n"
+
+
+def test_a_worker_that_exits_0_after_joining_has_the_port_it_joined_printed(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A worker that finds a coordinator another start runs joins it and
+    exits 0; the parent reads the port once more and prints it."""
+    _write_port_file(git_workspace, 54321)
+    answers = iter([False])  # the turn before the worker's exit finds no port yet
+
+    def probe(port: int, cfg: LifecycleConfig, *, bind_host: str = "127.0.0.1") -> bool:
+        return next(answers, True)
+
+    monkeypatch.setattr(lifecycle, "tcp_probe", probe)
+    _spawn_as(monkeypatch, _Worker(exit_code=0))
+
+    rc = coherence_coordinator._spawn_detached(git_workspace, quiet=False)
+
+    assert rc == 0
+    assert capsys.readouterr().out == "port=54321\n"
+
+
+@pytest.mark.parametrize(
+    ("answer", "wording"),
+    [
+        ((200, {"ok": True, "version": "0.0.0"}), "the running coordinator serves this workspace from SQLite"),
+        ((500, {"error": "boom"}), "cannot tell which store the running coordinator serves from"),
+    ],
+    ids=["names_no_backend", "unreadable"],
+)
+def test_a_postgres_selected_cli_refuses_to_join_a_coordinator_whose_status_does_not_name_postgres(
+    no_selection: None, stub_coordinator, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], answer: tuple[int, dict], wording: str,
+) -> None:
+    """With the URL set, the port the reuse probe found is reported only
+    once that coordinator's ``/status`` names Postgres: a workspace a
+    spawner without the URL started on SQLite is never joined, and a
+    ``/status`` that cannot be read is no match."""
+    workspace, _port = stub_coordinator
+    _StubCoordinator.answers = {"/status": answer}
+    _select_postgres(monkeypatch)
+    _spawn_fails_the_test(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    line = _one_line(captured.err)
+    assert "cause=backend_mismatch" in line and "CCS_REGISTRY_URL" in line and wording in line
+    assert _StubCoordinator.seen == ["/status"]
+
+
+@pytest.mark.parametrize("selected", [True, False], ids=["postgres_selected", "nothing_selected"])
+def test_a_cli_joins_a_coordinator_named_as_postgres_and_reads_no_status_without_a_selection(
+    no_selection: None, stub_coordinator, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], selected: bool,
+) -> None:
+    workspace, port = stub_coordinator
+    _StubCoordinator.answers = {"/status": (200, {"registry_backend": "postgres"})}
+    if selected:
+        _select_postgres(monkeypatch)
+
+    rc = coherence_coordinator.main(["--root", str(workspace)])
+
+    assert rc == 0
+    assert capsys.readouterr().out == f"port={port}\n"
+    assert _StubCoordinator.seen == (["/status"] if selected else [])
+
+
+def test_a_postgres_selected_wait_refuses_a_port_its_worker_joined_on_sqlite(
+    no_selection: None, stub_coordinator, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The worker may join a running coordinator rather than start one, so
+    the port the wait reads is checked as the reuse probe's is."""
+    workspace, _port = stub_coordinator
+    _StubCoordinator.answers = {"/status": (200, {"ok": True})}
+    _select_postgres(monkeypatch)
+    _spawn_as(monkeypatch, _Worker())
+
+    rc = coherence_coordinator._spawn_detached(workspace, quiet=False)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "cause=backend_mismatch" in _one_line(captured.err)

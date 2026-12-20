@@ -1,0 +1,437 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""A registry on a Postgres store, for one coordinator per workspace on one machine.
+
+:class:`PostgresArtifactRegistry` hosts the coordinator's registry on the
+schema :func:`ccs.coordinator.postgres.provisioning.render_provisioning_sql`
+renders. Every change is one call to one of that schema's ``SECURITY DEFINER``
+functions, sent as its own autocommit statement. Each function takes the
+anchor row of every artifact it changes before it reads that artifact, and
+re-checks everything it decides on under that lock, so writers in different
+processes or hosts are arbitrated by the store, not by a lock in any one
+process. Reads are single tenant-scoped statements.
+
+Single point of failure. One Postgres primary orders every decision of every
+coordinator on the store, so it is their single point of failure: while it
+cannot be reached, nothing is decided and each call raises as Errors below
+says. Nothing here replicates the store or fails it over, and a store that
+answers with another incarnation id after the first bind is refused.
+
+Complete. ``complete`` is ``True``: the class hosts every member of the
+registry contract. That is every base member: artifact registration and
+removal, the session, checkpoint and transfer-record members, caller
+principals, heartbeats, reclamation records, forgetting an agent, and the
+reads they depend on. It is every member of the foreign-write detection
+surface and of the SQLite-extended surface too, the preemption notices, the
+extended reads and the status snapshot among them, so the class satisfies
+all three registry protocols. It also hosts the effect-outcome record, the
+separate ``EffectRecordStore`` capability: see Effect records below.
+
+Selection. A coordinator builds this registry when ``CCS_REGISTRY_URL``
+selects Postgres (:mod:`ccs.coordinator.backend_selection`), with
+``require_app_role`` set and under the tenant the workspace pin names. A bind
+it refuses refuses the coordinator's start; nothing falls back to SQLite.
+``store_incarnation`` reports the bound store's incarnation id, which a first
+start records in the workspace pin and every later start compares before it
+serves. It is no registry member, and the pin never takes the id from
+``coordinator_epoch``. Constructed directly, it runs only the bind checks
+below.
+
+Layout. This module composes the class from one mixin per family, each in its
+own private module over the binding's leaf ``_wire``: the connection, the
+guard and the core reads (``_connection``), the conflict counts and callbacks
+(``_counters``), the commits and transitions (``_arbitration``, built on the
+counts), registration, removal and an artifact's body reads
+(``_lifecycle``), sessions, checkpoints, transfer records, caller
+principals, heartbeats, reclamation records and forgetting an agent
+(``_agents``), preemption notices (``_notices``), foreign-write detection
+(``_detection``), effect records (``_effects``), and the extended reads and
+the status snapshot (``_snapshot``). This module adds the constructor and the transfer
+decision, looked up here on every transfer.
+
+Effect records. A record is kept per tenant, and the store keeps only its
+digests, never a payload or evidence body. A begin and a settle each read
+and decide here with the shared rules, then apply in one call that checks
+again what was decided on: a begin under the anchors of the rows its basis
+names, so no commit to an input lands between its compare and its insert,
+and of two racing begins on one key exactly one is admitted; a settle fenced
+on the record still being ``unknown``. Each commits with
+``synchronous_commit`` on, and an admission's ``durable`` reports whether
+its own commit was written durably (the server's ``fsync`` at that commit),
+which covers a crash and restart of that server and nothing beyond it. The
+reconciler is the caller's per call, as on the shipped registries; the store
+keeps none, so on a tenant shared by coordinators each one's reconciler
+decides the settles it takes.
+A lost answer to a begin or a settle raises ``CasIndeterminate``: the record
+may have been written, so the caller reads it.
+
+Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
+does without retention: ``retention_meta()`` answers ``(False, None)``,
+``get_content`` answers empty bytes for a registered artifact and ``None``
+for an unknown one, and the two version reads raise
+:class:`~ccs.core.exceptions.RetentionNotDeclared`.
+
+The read-generation fence, stated exactly: An ABSENT read-generation is
+ADMITTED (version-CAS arbitrates it -- a plain OCC writer that never
+established a fence claim). A PRESENT read-generation equal to the owner
+generation WINS. Only a PRESENT and superseded read-generation is REJECTED. A
+reclaim-zombie is never absent, so admit-on-absent removes no coverage.
+
+Across hosts, each call is atomic, not each sequence of calls. The
+coordinator's own multi-call paths (write, fetch, invalidate, release, and
+the not-held refusal's generation pair) were atomic only because one process
+held its registry lock across them. ``abort_guard`` still takes this
+registry's in-process lock, with its deadline and abort semantics, but a
+writer on another host does not wait for it. The store keeps the single
+writer and refuses a stale persist; what remains is reported, not silently
+lost:
+
+- A persist can land and a later call in the same commit (the peer
+  invalidation, or the committer's promotion) then fail on a timeout or a
+  lost connection; the version has moved and the error describes only the
+  call that raised it.
+- A peer on another host can revoke or downgrade the committer's grant
+  between its persist and its promotion. The store then refuses the
+  promotion, and since the coordinator persists before it promotes, the
+  refusal raises :class:`~ccs.core.exceptions.CommitUnconfirmed`: the write
+  may have landed, so the caller re-reads.
+- A commit the store refuses after the coordinator marked the committer's
+  transient (the persist's write-grant refusal, or a refused promotion)
+  leaves that transient for the transient sweep to clear.
+- Two writers on two hosts can both pass a write's holder check; the second
+  revokes the first's fresh grant, and the first writer's later persist or
+  commit is refused.
+- A grant refused with ``OtherHolder`` leaves the path's earlier writes
+  (transients, peers moved to INVALID) for the transient sweep to clear.
+- A sweep re-reads and then reclaims in separate calls, so a grant renewed in
+  between can be reclaimed; the fence then refuses the victim's next commit.
+- A transfer record's status write relabels whatever record the path holds
+  when it runs. When another host supersedes the record between a caller's
+  read and its status write (settling a handoff, or labelling it after an
+  acquire), the new record takes the label meant for the old one and the
+  caller is told its write landed. A status write conditioned on the record
+  read is not offered yet.
+
+Registration. Registering, resolving and removing an artifact each take a
+lock on its name in the store, so two coordinators resolving one new name get
+one id, and a registration waits out a removal of its name in flight. Two
+rules go beyond the SQLite and in-memory registries, which keep neither:
+
+- A name's owner generation starts at 0 and, once the name is removed,
+  continues one above the last generation it reached, whatever id registers
+  it next, so a generation pair read before a removal never equals one read
+  after it. The shipped registries restart a re-registered name at 0.
+- A removed id is never registered again: ``register_artifact`` raises
+  ``ValueError`` for it, as for an id or a name a live artifact has, so a
+  session pin or a recorded basis naming the id keeps naming a vanished
+  artifact.
+
+A removal deletes the artifact's anchor first, so it waits out every writer
+already holding the artifact, every later writer finds the artifact missing,
+and a basis commit naming it answers ``BasisMoved`` with the artifact
+vanished. Its agent rows, commit tokens, transfer record and queued notices
+go with it; session pins and checkpoint members that name it stay. Names are
+matched exactly as given, as on a SQLite registry with no fold index: the
+fold arguments of ``resolve_or_register`` and ``lookup_artifact_id_by_name``
+are accepted and unused, and no name kind is stored.
+
+Errors. The store's answer, never its message, decides what a failed call
+raises. A connection lost after a call was sent raises
+:class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state
+and :class:`~ccs.core.exceptions.CasRetryable` for a read, and the next call
+reconnects. A server that answered with an error on a live connection rolled
+the statement back, so the outcome is known: a serialization failure, a
+deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
+landed), as does a connection that could not be opened or was lost during
+the bind check; a missing artifact raises ``KeyError``; a missing comparand,
+an artifact named twice in a batch, or a refused registration raises
+``ValueError``; a forget refused for a write grant raises
+:class:`~ccs.core.exceptions.ForgetRefused`, a ``ValueError``; any other error
+raises :class:`PostgresBindingError` naming only its SQLSTATE. No raised
+error carries the driver's message or chains the driver's exception. Declared
+divergences from the SQLite registry's errors: a registration naming a live
+id or name raises ``ValueError`` where the SQLite registry lets
+``sqlite3.IntegrityError`` out; a notice for an artifact the store does not
+hold raises ``KeyError`` where the SQLite registry raises
+``sqlite3.IntegrityError`` from its foreign key; and ``ForgetRefused`` names
+the agent but not the file, where the SQLite registry's names one file the
+grant is held on: the file is only in the store's message, which is never
+read.
+
+Transfers. ``transfer_grants`` decides every path with the decision the
+shipped registries share, from one read of the paths, and sends the result to
+one function that takes each path's anchor and writes only if the paths are
+as decided; paths that moved in between are decided again, a few times at
+most. The holder's move goes through the grant transition. A successor is
+known when the caller resolved it, when a principal is bound to it in the
+tenant, or when it holds a grant row there.
+
+Caller principals. The first principal and mint nonce claimed for an
+identity in the tenant are bound and never rebound: a claim inserts the pair
+if the identity has none and then, in a statement of its own, reads the pair
+bound, so a claim that met a concurrent first claim on another host waits for
+it and returns the winner's pair. The store's principal table is not
+readable by the calling role; a principal comes back only from the two
+functions that take its identity. This registry declares, through
+``is_principal_store_shared``, that other coordinators bind principals in its
+store, so a coordinator service keeps only bound answers in its cache and
+reads the store again for an identity it last found unbound; a principal
+bound through one coordinator is then honoured by every other.
+
+Clocks. Heartbeat, reclamation and grant ticks are the caller's, the host's
+wall clock, stored as sent and never stamped by the server, since a sweep
+compares them with its own tick. Transfer-record, checkpoint and notice
+times, and detection tick and note times, are the caller's too, stored as
+sent. ``artifacts.updated_at`` is the server's clock:
+``get_artifact_updated_at`` and ``status_snapshot`` answer it in seconds
+since the epoch, and transfer-record eviction ages a record from the later
+of its own time and that one, so it compares the caller's cutoff with the
+server's clock too.
+
+Liveness and agent records. A heartbeat keeps the highest tick an agent's
+callers sent. A reclamation record is written on the agent's row after the
+artifact's anchor, and a missing artifact or row makes it a no-op.
+``valid_holders`` lists the agents that are not INVALID, in binary order of
+their keys.
+
+Forgetting an agent reads the artifacts it has rows on once, takes their
+anchors in binary order, and then, in a statement of its own, checks every
+row of the agent for a write grant, refusing on any. A grant landing on an
+artifact the agent already has a row on is therefore waited out and refuses
+the forget, or lands after it; the forget deletes and invalidates rows only on
+the artifacts whose anchors it took, and deletes the agent's heartbeat and
+every notice queued for it.
+
+Notices. A preemption notice is queued per agent and artifact and replaced
+only by a strictly newer one; a pop returns an agent's notices newest first,
+at one time highest artifact id first in binary order, and deletes as many of
+the first as the caller can deliver. Every write of one agent's notices takes
+that agent's lock in the store, so across coordinators a notice is delivered
+at most once: of two pops of one agent, the later reads only what the earlier
+left. A notice goes with its artifact, one recorded while the artifact's
+removal is in flight included: that record waits for the removal and then
+raises ``KeyError``.
+
+Detection. Each registry mints its own detector run id when it is built,
+with no I/O, and ``close_detection_run`` replaces it without writing, so
+each coordinator on a tenant records its own runs and a tick after a close
+opens a new one. Foreign-write counts and the edge that suppresses a repeat,
+the content and outcome last counted, are kept per artifact, as the SQLite
+registry keeps them; no detection table refers to an artifact, so a removal
+leaves its records.
+
+Conflict counts. Every refused commit is counted per tenant, artifact, agent
+and reason, as both shipped registries count it, by the store function that
+refused it and in the same transaction: each ``version_mismatch``,
+``other_holder`` and ``stale_read_generation`` of ``commit_cas``, a basis
+commit's refusal through it, and each refused member of a refused
+``commit_all``. A moved basis, corruption, a win and a refused grant count
+nothing, and nor does a batch that a later member turned into corruption.
+``conflict_outcome_totals`` reads the tenant's counts, so every handle on the
+tenant reads the same totals, after a close and a reopen too, and a handle
+for another tenant reads none of them; a removal leaves an artifact's counts.
+``conflict_callbacks`` are this process's own: they fire for each refusal
+whose answer reached this process, after the call returns and the binding
+has let go of the lock it took for that call, where the SQLite registry fires
+them before it lets go of its lock, and a refused ``commit_all`` fires them
+in binary order of its members' keys, where the SQLite registry follows the
+order of the caller's mapping. A callback's ``Exception`` is logged and
+changes no answer, and a ``BaseException`` propagates with the count already
+in the store. Neither is a member of the registry protocols.
+
+Extended reads and status. An agent's holdings, the names under a prefix,
+an artifact's update time and its last writer are each one tenant-scoped
+read. A prefix matches the names under it as the SQLite registry's ``LIKE``
+matches them, ``%`` and ``_`` literally and ASCII letters in either case, and
+the name equal to it exactly. No fold index is kept, so ``fold_bucket_peers``
+answers no peers without reading the store. ``status_snapshot`` reads every
+part of its answer, each part scoped to the tenant, in one statement, where
+the SQLite registry reads its parts under one lock hold; it is not offered as
+a consistent read of several artifacts across hosts.
+
+Close. ``close`` is terminal, as the SQLite registry's is: it drops the
+connection, and a later call raises :class:`PostgresBindingError` without
+opening a new one, so a handler that outlives a coordinator's shutdown drain
+cannot write to the store.
+
+Sessions. The store keys a session by the SHA-256 of its token and lists it
+only by the SHA-256 of that key, so no token leaves this process. The sweep's
+enumeration names a session this registry captured by its token and any other
+by a :class:`SessionHandle`, which ``release_session`` accepts and every read
+ignores.
+
+Binding. The constructor refuses ``retain_versions=True`` with
+:class:`~ccs.core.exceptions.RetentionNotDeclared` before it imports the
+driver, and refuses, before connecting, an unsafe schema name and a tenant
+that is empty, holds NUL, or is the store's reserved tenant. A configured
+password reaches the driver as its own argument, never joined into the DSN,
+and the configuration's repr shows neither. The constructor then refuses,
+in one statement at bind and on every reconnect, a session that is not at
+READ COMMITTED, a schema whose ``schema_version()`` is not the one this
+module was written for, a session whose ``lock_timeout`` and
+``statement_timeout`` are not the configured ones (a pooler that drops
+startup options), a store in which any function the provisioning script
+creates does not resolve, which must be provisioned again, and, after the
+first bind, a store whose incarnation id has changed. The function list is
+the script's own, read at bind. With ``require_app_role`` set in the
+configuration, it also refuses a login with more privilege than the
+provisioning script grants the coordinator role: a superuser login, a
+session whose role differs from its login (set through the URL's options or
+the role's own defaults), or a login that, itself or through any role it may
+switch to, an un-inherited membership included, holds the create privilege
+on the schema, the insert or update privilege on any column of any of its
+tables, the delete, truncate or trigger privilege on any of them, or the
+select privilege on any column of a table the script does not let the
+coordinator role read. The schema's tables are read from the catalog, so a
+table added after provisioning is covered. A dev store whose
+function bodies differ under the same signatures, at the same schema
+version, passes the check: provision dev stores again after an upgrade. The
+timeouts are connection options, so they bound the bind check itself; a
+lock or statement timeout there raises ``CasRetryable``. Keys are
+``UUID.hex``, as the SQLite registry stores them, and states are stored by
+name.
+
+Residuals. Beyond the commit paths above, these remain across coordinators
+and are stated here rather than lost:
+
+- An id one coordinator resolved or registered can be removed through another
+  before the caller's next call, which then raises ``KeyError``.
+- ``CoordinatorService.delete`` lists an artifact's holders and then removes
+  it in separate calls, between which it holds only this process's lock. A
+  grant made through another coordinator in between gets no invalidation
+  signal, a holder released there in between is still signalled, and a
+  commit landing in between leaves the signals naming the version read
+  before it.
+- ``forget_agent`` leaves a grant on an artifact the agent had no row on when
+  the forget read its rows, if it lands while the forget runs. A MODIFIED or
+  EXCLUSIVE one either refuses the forget, when it committed before the
+  write-holder check, or is left with no heartbeat, so the sweep reclaims it;
+  a SHARED one stays, still counted as a reader.
+- Any holder of the coordinator role can recover the bound principal and
+  mint nonce of every identity it names, since a claim of a bound identity
+  returns the pair bound to it, and identities are readable in agent rows
+  across tenants. The unreadable principal table stops a table-wide read
+  only. Session rows are read only by naming a digest of a secret token;
+  principals have no such protection, and closing this needs a store-side
+  check that never returns a principal to a caller lacking it, a change to
+  the principal members.
+- Liveness across hosts is not claimed. Heartbeat ticks come from each
+  host's clock, so with clocks apart the host whose clock runs ahead pins an
+  agent's tick, and a sweep on a host ahead of the heartbeat's host reclaims
+  early. Choosing one time source for the sweep is outside this binding.
+- Notice times come from each host's clock too, so with clocks apart the
+  replacement rule and eviction compare times from different clocks.
+- Detection by more than one observer is not claimed. Every coordinator on a
+  tenant shares one edge per artifact, so a host whose tree is clean can
+  clear the edge of content another host still sees, which that host then
+  counts again; and ``detection_runs`` lists the runs of every coordinator on
+  the tenant, so a coordinator whose own detector never ran reads another's
+  runs as coverage, and an empty answer means no coordinator there ran one.
+- A refusal whose answer is lost after it landed raises ``CasIndeterminate``,
+  so it is counted and fires no callback.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from typing import Any
+from uuid import UUID
+
+from ccs.coordinator.postgres._agents import _AgentMixin
+from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
+from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
+from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
+from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
+from ccs.coordinator.postgres._effects import _EffectMixin
+from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
+from ccs.coordinator.postgres._notices import _NoticeMixin
+from ccs.coordinator.postgres._principals import _PrincipalMixin
+from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
+from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
+from ccs.coordinator.postgres._sessions import _session_key as _session_key
+from ccs.coordinator.postgres._snapshot import _SnapshotMixin
+from ccs.coordinator.postgres._transfers import _TransferMixin
+from ccs.coordinator.postgres._wire import PostgresBindingError, PostgresRegistryConfig
+from ccs.coordinator.postgres._wire import _Call as _Call
+from ccs.coordinator.postgres._wire import _classify as _classify
+from ccs.coordinator.postgres._wire import _key as _key
+from ccs.coordinator.postgres._wire import _Kind as _Kind
+from ccs.coordinator.postgres._wire import _require_int as _require_int
+from ccs.coordinator.postgres._wire import _session_options as _session_options
+from ccs.coordinator.postgres._wire import _tcp_bounds as _tcp_bounds
+from ccs.coordinator.registry_protocol import TransferDecision, TransferPathView, TransferRequest, decide_transfer_grant
+from ccs.core.exceptions import RetentionNotDeclared
+
+__all__ = [
+    "PostgresArtifactRegistry",
+    "PostgresBindingError",
+    "PostgresRegistryConfig",
+    "SessionHandle",
+]
+
+
+class PostgresArtifactRegistry(
+    _ArbitrationMixin,
+    _LifecycleMixin,
+    _SessionMixin,
+    _CheckpointMixin,
+    _TransferMixin,
+    _PrincipalMixin,
+    _AgentMixin,
+    _NoticeMixin,
+    _DetectionMixin,
+    _EffectMixin,
+    _SnapshotMixin,
+):
+    """The coordinator's registry on a shared Postgres store. See the module
+    docstring for what it hosts, what it refuses at bind, what a failed call
+    raises, and what remains across coordinators."""
+
+    complete = True
+    # Coordinators on other hosts bind principals in this store, so an
+    # identity a service found unbound can be bound without that service
+    # binding it; the service reads this once and caches bound answers only.
+    is_principal_store_shared = True
+    # The two attributes the coordinator's server reads beyond the registry
+    # protocols: this registry holds no single-writer lock, so names stay
+    # exact, and keeps no fold index. Plain class attributes, never
+    # properties: Python 3.11's protocol ``isinstance`` reads properties.
+    holds_writer_lock = False
+    fold_index_profile = None
+
+    def __init__(self, config: PostgresRegistryConfig, *, retain_versions: bool = False) -> None:
+        # The keyword the SQLite registry takes, refused before anything else:
+        # this store keeps no bodies, so it has no versions to retain.
+        if retain_versions:
+            raise RetentionNotDeclared("retain_versions")
+        try:
+            import psycopg  # noqa: PLC0415 - deferred so the module imports without the extra
+        except ImportError as exc:
+            raise ImportError(
+                "the Postgres registry needs the coherent-row extra: pip install 'agent-coherence[coherent-row]'"
+            ) from exc
+        self._pg: Any = psycopg
+        self._config = config
+        self._lock = threading.RLock()
+        # This process's observers of refused commits, as the shipped
+        # registries keep them: a plain list, never a property.
+        self.conflict_callbacks: list[Callable[[UUID, UUID, str], None]] = []
+        self._incarnation = None
+        self._conn: Any = None
+        # Reap handle to token, for the sessions this registry captured, so
+        # its enumeration names them by token as the shipped registries do.
+        self._captured: dict[str, str] = {}
+        # This registry's detector run, minted here and written only by its
+        # first tick, so a coordinator whose detector never ticks leaves no run.
+        self._detection_run_id = _new_run_id()
+        with self._lock:
+            self._conn = self._connect()
+
+    def _decide_transfer(self, request: TransferRequest, view: TransferPathView, **context: Any) -> TransferDecision:
+        """The shared transfer decision, looked up in this module each time it
+        is called, so replacing ``decide_transfer_grant`` here changes what
+        every transfer decides."""
+        return decide_transfer_grant(request, view, **context)
+

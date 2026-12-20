@@ -34,13 +34,20 @@ Two input types (plan §"Deny reason-flow"):
   returns rather than raises: mapped by exact reason through
   :data:`HANDOFF_REFUSALS`, each row not retryable and carrying a fixed
   ``next_step``; an unknown reason fails closed as ``internal_error``.
+- **Type D** — an effect tool's refused begin or settle, also a value: mapped
+  by exact reason through :data:`EFFECT_REFUSALS`, one row per effect reason,
+  each not retryable and carrying a fixed ``next_step``.
 
 Some tools map through their own function first. ``swg_write`` goes through
 :func:`write_deny_result`, whose rows differ where a write may leave a grant
-standing or its bytes on disk, or meets a refuse-mode answer; ``swg_release``
-through :func:`release_deny_result`, whose unconfirmed release is safe to
-send again; and the handoff tools through :func:`handoff_deny_result`.
-Anything else falls to :func:`deny_result`.
+standing or its bytes on disk, or meets a refuse-mode answer or another
+session's compare-and-swap still reaching disk; ``swg_write_cas`` through
+:func:`write_cas_deny_result`, whose unconfirmed commit names the committer's
+own way to put its bytes on disk; ``swg_release`` through
+:func:`release_deny_result`, whose unconfirmed release is safe to send again;
+the handoff tools through :func:`handoff_deny_result`; and the effect tools
+through :func:`effect_deny_result`. Anything else falls to
+:func:`deny_result`.
 
 The ``reason`` token is NEVER substring-matched off the message (the
 typed-signal-not-substring house rule).
@@ -57,6 +64,18 @@ from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
     CAS_EXHAUSTED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_INPUT_INVALID_REASON,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_NOT_FOUND_REASON,
+    EFFECT_NOT_OWNER_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
+    EFFECT_RECONCILER_ONLY_REASON,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -77,10 +96,13 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
@@ -88,6 +110,7 @@ from ccs.core.exceptions import (
     RedirectRefused,
     StaleView,
     ViewWedged,
+    WorkspacePathRefused,
     _generation_pair_fields,
 )
 
@@ -168,6 +191,14 @@ COHERENCE_DIR_REFUSED_NEXT_STEP = (
     "person must replace it with a real directory, or mount one at .coherence, and "
     "then restart this MCP server."
 )
+# A start that refused the workspace's reconciler file: the same stop, but
+# the fix is that file, never a link or a directory.
+RECONCILER_FILE_REFUSED_NEXT_STEP = (
+    "Stop: nothing was written. This workspace's .coherence/effect-reconciler.json, which "
+    "names who may settle effect records, is not in the one form a start reads. Do not write "
+    "the managed files by any other route. Report to your user or host that a person must fix "
+    "or remove that file, and then restart this MCP server."
+)
 
 
 # A refuse-mode write another agent holds, from a volume that opted in. Only
@@ -226,9 +257,14 @@ LINK_OUT_OF_MANAGED_NEXT_STEP = (
     "the managed files (the detail names the link and its target)."
 )
 
+# The server's answer to a path it cannot use, as its input checks give it.
+INVALID_PATH_REASON = "invalid_path"
+FIX_PATH_RECOVER = "fix_path"
+
 # Type A — matched by EXACT exception type (so a future subclass cannot silently
 # inherit a mapping). ``reason`` mirrors the constant carried on the exception
-# class itself; recover/retryable are this layer's contract.
+# class itself, save where a row says otherwise; recover/retryable are this
+# layer's contract.
 _TERMINALS: dict[type, _Terminal] = {
     StaleView: _Terminal(StaleView.reason, "reacquire", True),
     CommitPreempted: _Terminal(CommitPreempted.reason, "reacquire_and_reconcile", False),
@@ -265,7 +301,19 @@ _TERMINALS: dict[type, _Terminal] = {
         False,
         COHERENCE_DIR_REFUSED_NEXT_STEP,
     ),
+    # The volume's own refusal of a path that resolves into the coordinator's
+    # state, or that a link appeared on after the server checked it: the
+    # server's input-error answer to such a path, so an agent meets one row
+    # whichever of the two refused it. Not the class's reason, deliberately.
+    WorkspacePathRefused: _Terminal(INVALID_PATH_REASON, FIX_PATH_RECOVER, False),
 }
+
+_RECONCILER_FILE_REFUSED = _Terminal(
+    CoherenceDirRefused.reason,
+    COHERENCE_DIR_REFUSED_RECOVER,
+    False,
+    RECONCILER_FILE_REFUSED_NEXT_STEP,
+)
 
 # A handoff verb whose answer did not settle its outcome (#276). It may have
 # landed, and a transfer sent again after the path was read or written can be a
@@ -460,9 +508,12 @@ _CAS_TERMINALS: dict[str, _Terminal] = {
         VERSION_MISMATCH_REASON, "read_then_merge", False
     ),
     # The holder will release; a bounded backoff is the recovery, not a merge,
-    # and a bare retry is safe because each CAS re-derives from the version it
-    # reads. A refuse-mode pre-edit's refusal has its own row, by exception
-    # type, whose resent bytes would not re-derive.
+    # and a bare retry is safe because the retried CAS is checked against the
+    # same expected version: if the holder committed meanwhile, the retry is
+    # refused rather than landing over that commit (version_mismatch once the
+    # commit reads back). A refuse-mode pre-edit's refusal has its own row, by
+    # exception type: once the path comes free, a bare resend of its bytes
+    # can land over what the holder committed.
     "other_holder": _Terminal("other_holder", "wait_and_retry", True),
     STALE_READ_GENERATION_REASON: _Terminal(
         STALE_READ_GENERATION_REASON, "reacquire_and_reread", False
@@ -524,6 +575,14 @@ def _result(terminal: _Terminal, detail: str, extra: dict | None = None) -> Call
     return CallToolResult(isError=True, content=content, structuredContent=structured)
 
 
+def _terminal_for(exc: BaseException) -> _Terminal:
+    """``exc``'s row, by exact type; a refused reconciler file has its own
+    next step under the ``.coherence`` refusal's reason and verb."""
+    if type(exc) is CoherenceDirRefused and exc.kind == EFFECT_RECONCILER_INVALID_KIND:
+        return _RECONCILER_FILE_REFUSED
+    return _TERMINALS.get(type(exc), _UNRECOGNIZED)
+
+
 def deny_result(exc: BaseException) -> CallToolResult:
     """Map a coherence terminal (Type A) to a non-ignorable ``isError`` result,
     preserving the coordinator deny text verbatim in ``detail``."""
@@ -555,7 +614,7 @@ def deny_result(exc: BaseException) -> CallToolResult:
         if exc.settled:
             return _result(_Terminal(exc.reason, PRINCIPAL_REFUSED_RECOVER, False), str(exc))
         return _result(_Terminal(exc.reason, PRINCIPAL_UNSETTLED_RECOVER, True), str(exc))
-    terminal = _TERMINALS.get(type(exc), _UNRECOGNIZED)
+    terminal = _terminal_for(exc)
     # The giver terminal also carries who the path went to and at which version
     # as values the agent can report (the detail says both in prose). Only
     # through its own row: without one it fails closed like any unknown type.
@@ -685,6 +744,43 @@ WRITE_STALE_VIEW_NEXT_STEP = (
     "write against. " + WRITE_RELEASE_SENTENCE
 )
 
+# Another session's compare-and-swap commit of the file is recorded and its
+# bytes have not replaced the file yet (#670, #248). Only write() raises it,
+# in both modes, and the refusal took no grant, so no release sentence. A
+# resend made once the bytes land is admitted and overwrites them as an
+# ordinary last write, so the flag is false; the verb is the existing merge
+# onto the compare-and-swap path, which also brings the agent under the
+# per-session conflict bound. The words stand alone, since a text-only client
+# sees only them and the detail: the read with no reacquire (the read row's
+# reacquire is harmless here but drops every hold), the version only from a
+# read that returned content (a version named anywhere else may be the
+# unlanded one, and a compare-and-swap there races the peer's disk write),
+# every other route forbidden (nothing refuses the agent's own tools, and the
+# landing rename overwrites them), and the bound in words as the
+# coordinator's COMMIT_LANDING_TTL_SEC, a test keeps the two in step. Past it
+# a plain write heals a commit that never reached disk, the same rule the
+# read tool's description gives. No number appears: one reads as a version.
+COMMIT_LANDING_RECOVER = "read_then_merge"
+COMMIT_LANDING_NEXT_STEP = (
+    "Nothing was written and no write grant was taken: another session's compare-and-swap "
+    "commit of this file is recorded, but its bytes have not reached disk yet, and a write "
+    "made now would be overwritten when they land. Do not send this swg_write again as it "
+    "is, and do not write the file with your own file tools, a shell or another server: "
+    "nothing refuses those, and the landing commit overwrites them. Instead, wait about a "
+    "second, then call swg_read on the path again; no swg_reacquire is needed. Until the "
+    "commit lands, swg_read answers stale_view: wait about a second before each new "
+    "swg_read. Once swg_read returns content, merge your change into that content, then "
+    "call swg_write_cas with the version that same swg_read returned, never a version from "
+    "anywhere else, such as swg_status or an earlier read. swg_write_cas drops every hold "
+    "this session has, on every path, as swg_reacquire does. This refusal lasts until the "
+    "commit lands, and never longer than about a minute: if swg_read still answers "
+    "stale_view after about a minute of this, that commit never reached disk, so call "
+    "swg_reacquire on the path, merge your change into the bytes it returns, and swg_write "
+    "that once, which heals the file. The committing session can be this server's previous "
+    "run, if this server restarted within the last minute: a restarted server is a new "
+    "session, so its own earlier commit refuses it too, for at most about a minute."
+)
+
 # A write failure no row recognises (a 4xx, a degraded answer, an admit with a
 # collision warning): nothing confirms what it did, and its grant may stand. A
 # collision's detail sends a library caller to a new volume; the words forbid
@@ -720,6 +816,9 @@ _WRITE_GONE_REFUSE = _Terminal(
 _WRITE_TERMINALS: dict[type, _Terminal] = {
     CommitUnconfirmed: _Terminal(CommitUnconfirmed.reason, WRITE_AGAIN_RECOVER, False, WRITE_AGAIN_NEXT_STEP),
     StaleView: _Terminal(StaleView.reason, "reacquire", True, WRITE_STALE_VIEW_NEXT_STEP),
+    # A StaleView subclass: by exact type it needs its own row, and without
+    # one it fails closed rather than inheriting the retryable reacquire.
+    CommitLanding: _Terminal(CommitLanding.reason, COMMIT_LANDING_RECOVER, False, COMMIT_LANDING_NEXT_STEP),
 }
 _WRITE_UNRECOGNIZED = _Terminal(
     _UNRECOGNIZED.reason, _UNRECOGNIZED.recover, False, WRITE_UNRECOGNIZED_NEXT_STEP
@@ -752,6 +851,49 @@ def _write_terminal(exc: BaseException, on_held: OnHeld) -> _Terminal | None:
             return _WRITE_ANSWERED_UNUSABLE
         return _WRITE_GONE_REFUSE if on_held == "refuse" else _WRITE_GONE
     return _WRITE_TERMINALS.get(type(exc))
+
+
+# --- swg_write_cas's own row --------------------------------------------------
+#
+# A compare-and-swap whose commit was not confirmed never put its bytes on
+# disk. It may be recorded, and then every other session's plain write of the
+# file is refused commit_landing for up to the bound while this session's own
+# is admitted at once (#670); or it may never have reached the coordinator,
+# where a peer may have committed since and nothing refuses a plain write over
+# that commit. The verb and flag stay the shared row's. The words give the
+# committer's branch by what a re-read shows: a refused read, or exactly the
+# bytes the change was based on, means writing the sent bytes with swg_write
+# from this server; any other bytes are a peer's commit to merge into.
+WRITE_CAS_UNCONFIRMED_NEXT_STEP = (
+    "This compare-and-swap may have been recorded without its bytes reaching disk, or may "
+    "never have reached the coordinator, and this answer cannot tell which. Do not send the "
+    "same swg_write_cas again. Call swg_read on the path. If it returns any content other "
+    "than exactly the content your change was based on, someone else committed: merge your "
+    "change into that content and call swg_write_cas with the version that swg_read "
+    "returned. If it answers stale_view, or returns exactly the content your change was "
+    "based on, and swg_status reports guards_commit_landing true, call swg_write on the path "
+    "now with the content you sent, from this same server: your own write is not held back "
+    "by your commit, and it puts your change on disk. If that swg_write answers "
+    "commit_landing, another session's commit is the one still reaching disk: follow that "
+    "answer's next_step instead and do not come back to this one. If guards_commit_landing "
+    "is not true, wait about a second and swg_read again, for up to about a minute, before "
+    "you write. Do not write the file with your own file tools, a shell or another server: "
+    "nothing stops those writes landing over another session's commit."
+)
+_WRITE_CAS_UNCONFIRMED = _Terminal(
+    CommitUnconfirmed.reason,
+    _TERMINALS[CommitUnconfirmed].recover,
+    _TERMINALS[CommitUnconfirmed].retryable,
+    WRITE_CAS_UNCONFIRMED_NEXT_STEP,
+)
+
+
+def write_cas_deny_result(exc: BaseException) -> CallToolResult:
+    """:func:`deny_result` for ``swg_write_cas``, except that an unconfirmed
+    commit (exact type, like ``_TERMINALS``) adds the committer's next step."""
+    if type(exc) is CommitUnconfirmed:
+        return _result(_WRITE_CAS_UNCONFIRMED, str(exc))
+    return deny_result(exc)
 
 
 # --- swg_release's own rows ---------------------------------------------------
@@ -794,7 +936,7 @@ def release_deny_result(exc: BaseException) -> CallToolResult:
     and ``internal_error`` for any other type."""
     if type(exc) in _RELEASE_UNCONFIRMED_TYPES:
         return _result(_RELEASE_UNCONFIRMED, str(exc))
-    if type(exc) is CallerPrincipalRefused:
+    if type(exc) in (CallerPrincipalRefused, WorkspacePathRefused):
         return deny_result(exc)
     return _result(_UNRECOGNIZED, str(exc))
 
@@ -896,3 +1038,175 @@ def cas_exhausted_result(detail: str) -> CallToolResult:
     cooperating agents — a fresh session or one that ignores ``retryable:false``
     resets it (coordinator-side fencing → v1.1)."""
     return _result(_Terminal(CAS_EXHAUSTED_REASON, "stop", False), detail)
+
+
+# --- the effect tools' rows -----------------------------------------------------
+#
+# swg_effect_begin and swg_effect_settle get a refused begin or settle back as a
+# value, mapped here by its exact reason. Every effect reason has its own row,
+# so none reaches the agent as internal_error, the shape of a coordinator bug.
+# Two of the rows arrive as raises instead: a registry that keeps no effect
+# records, and an input outside its bounds. No refusal is retryable: the same
+# call gets the same answer. A refusal never says to begin under a new key to
+# get past it, except a key whose record says its effect did not happen.
+
+EFFECT_RECONCILE_RECOVER = "reconcile"
+EFFECT_OUTCOME_UNKNOWN_NEXT_STEP = (
+    "Do not fire the effect, do not begin this key again, and do not change the key: an "
+    "earlier begin of this key may have fired, and its outcome is unknown until the key is "
+    "settled. Find out from the outside system whether that effect happened. If this session "
+    "began the key, record what you found with swg_effect_settle: confirmed if it happened, "
+    "rejected only if it did not happen and cannot still happen (another attempt of this "
+    "session may hold the key and be firing it now), with the text that showed it. A "
+    "coordinator that names a reconciler refuses that settle with effect_reconciler_only; "
+    "then, or if you cannot tell whether it happened or may still happen, stop and report the "
+    "key to your user or host."
+)
+EFFECT_DONE_RECOVER = "effect_done"
+EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
+    "Do not fire the effect: the effect this key names already happened, and its record says "
+    "so (state confirmed). Treat that step as done."
+)
+EFFECT_NEW_KEY_RECOVER = "new_key"
+EFFECT_KEY_REJECTED_NEXT_STEP = (
+    "Do not fire the effect under this key: its record says that effect did not happen (state "
+    "rejected), and the key stays spent. If the step should still happen, begin it under a new "
+    "key."
+)
+EFFECT_CHECK_KEY_RECOVER = "check_key"
+EFFECT_PAYLOAD_MISMATCH_NEXT_STEP = (
+    "Do not fire the effect: this key already holds the effect of another payload, whose state "
+    "this answer carries. If what you were about to fire repeats that step, it must not fire "
+    "under any key: with state confirmed that step is done, and with state rejected stop and "
+    "report it to your user or host. Only an effect that is not a repeat of that step takes a "
+    "new key."
+)
+EFFECT_REREAD_RECOVER = "reread_and_decide"
+EFFECT_BASIS_STALE_NEXT_STEP = (
+    "Do not fire the effect: an input your decision read has moved since that read, and "
+    "nothing was recorded. swg_read each path stale_members lists, decide again from what it "
+    "returns, and begin again with what that read returned; the key is still unused."
+)
+# Settle is the only effect call that answers effect_not_found, and an agent
+# settles after it fired: a record lost since its begin (a durable=false record
+# across a restart or crash, a store deleted or restored from an older copy)
+# answers not-found for an effect that may have run, so the row never reads as
+# a mistyped key alone.
+EFFECT_NOT_FOUND_NEXT_STEP = (
+    "Nothing changed: this coordinator has no record under this key. If it is not the exact "
+    "key your swg_effect_begin of this effect admitted, settle again with that key. If it is, "
+    "the record was lost (a begin that answered durable=false may not survive a restart or "
+    "crash of the coordinator or of its store, and a store deleted or restored from an older "
+    "copy has forgotten its keys), and "
+    "the effect may already have fired: do not fire it again, do not begin this key again and "
+    "do not begin it under a new key. Report the key, and what you know of its outcome, to "
+    "your user or host."
+)
+EFFECT_NOT_OWNER_NEXT_STEP = (
+    "Nothing changed: only the session that began this key settles it, and this is another "
+    "session. Do not settle it from here; report the key to your user or host."
+)
+EFFECT_RECONCILER_ONLY_NEXT_STEP = (
+    "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
+    "keys, the ones this session began included. Do not fire the effect again and do not begin "
+    "the key again; report the key, and what you know of its outcome, to your user or host so "
+    "that the reconciler settles it."
+)
+EFFECT_CHECK_STATE_RECOVER = "check_state"
+EFFECT_ALREADY_SETTLED_NEXT_STEP = (
+    "Nothing changed: this key is already settled, with the state this answer carries, and a "
+    "key is settled once. If that state is the outcome you meant to record, it is recorded. If "
+    "it is not, do not settle again: report the key to your user or host."
+)
+EFFECT_FIX_INPUT_RECOVER = "fix_input"
+EFFECT_INPUT_INVALID_NEXT_STEP = (
+    "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
+    "and send the call again, and fire nothing until a begin answers state unknown."
+)
+EFFECT_RECORD_UNSUPPORTED_NEXT_STEP = (
+    "Nothing was recorded: this coordinator keeps no effect records, so it cannot record a key. "
+    "Do not fire an effect you meant to record; report to your user or host that the "
+    "coordinator does not serve the effect record."
+)
+
+#: One row per effect reason, keyed by it.
+EFFECT_REFUSALS: dict[str, _Terminal] = {
+    reason: _Terminal(reason, recover, False, next_step)
+    for reason, recover, next_step in (
+        (EFFECT_OUTCOME_UNKNOWN_REASON, EFFECT_RECONCILE_RECOVER, EFFECT_OUTCOME_UNKNOWN_NEXT_STEP),
+        (EFFECT_ALREADY_CONFIRMED_REASON, EFFECT_DONE_RECOVER, EFFECT_ALREADY_CONFIRMED_NEXT_STEP),
+        (EFFECT_KEY_REJECTED_REASON, EFFECT_NEW_KEY_RECOVER, EFFECT_KEY_REJECTED_NEXT_STEP),
+        (EFFECT_PAYLOAD_MISMATCH_REASON, EFFECT_CHECK_KEY_RECOVER, EFFECT_PAYLOAD_MISMATCH_NEXT_STEP),
+        (EFFECT_BASIS_STALE_REASON, EFFECT_REREAD_RECOVER, EFFECT_BASIS_STALE_NEXT_STEP),
+        (EFFECT_NOT_FOUND_REASON, EFFECT_CHECK_KEY_RECOVER, EFFECT_NOT_FOUND_NEXT_STEP),
+        (EFFECT_NOT_OWNER_REASON, GIVER_FENCED_RECOVER, EFFECT_NOT_OWNER_NEXT_STEP),
+        (EFFECT_RECONCILER_ONLY_REASON, GIVER_FENCED_RECOVER, EFFECT_RECONCILER_ONLY_NEXT_STEP),
+        (EFFECT_ALREADY_SETTLED_REASON, EFFECT_CHECK_STATE_RECOVER, EFFECT_ALREADY_SETTLED_NEXT_STEP),
+        (EFFECT_INPUT_INVALID_REASON, EFFECT_FIX_INPUT_RECOVER, EFFECT_INPUT_INVALID_NEXT_STEP),
+        (EFFECT_RECORD_UNSUPPORTED_REASON, GIVER_FENCED_RECOVER, EFFECT_RECORD_UNSUPPORTED_NEXT_STEP),
+    )
+}
+
+# A begin or settle whose answer was lost may have landed. Sending the same
+# call again is safe (a recorded key answers by its record, and a settled key
+# refuses a second settle), so the row is retryable, and its verb sends the
+# agent to a begin of the same key, whose answer is the key's record. That
+# record is the key's, not this attempt's: an effect_outcome_unknown answer
+# cannot tell this begin from an earlier one that fired, so the begin step
+# hands the agent to that refusal's own row and never reads it as proof. After
+# a lost settle the effect already fired, so a probe begin that is admitted (or
+# refused stale, which only a key with no record can be) means the record was
+# lost, and the settle step says not to fire again. A second lost answer stops,
+# as a coordinator fault does, rather than looping.
+EFFECT_BEGIN_AGAIN_RECOVER = "begin_again"
+EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
+    "begin": (
+        "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
+        "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
+        "basis. If that begin is admitted (an answer with durable and no reason), this "
+        "coordinator held no record of the key: follow that answer as any begin's. If it is "
+        "refused, follow that refusal's own next step, effect_outcome_unknown included: a "
+        "refusal that carries the key's state answers from the key's record, which cannot tell "
+        "this begin from an earlier begin of the same key that may have fired the effect. If "
+        "that begin answers commit_unconfirmed again, do not fire and do not call it again: "
+        "report the key to your user or host."
+    ),
+    "settle": (
+        "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
+        "answer cannot tell. Call swg_effect_begin with the same key and payload. If the key is "
+        "still recorded, that begin answers its record: effect_already_confirmed or "
+        "effect_key_rejected if a settle landed, or effect_outcome_unknown if none did, and then "
+        "settle the key again. If that begin is admitted instead, or refused "
+        "effect_basis_stale, the key's record was lost after your effect fired: do not fire it "
+        "again, and do not begin the key again or under a new key. Settle an admitted key with "
+        "the outcome you already know, and report the key to your user or host. If that begin "
+        "answers commit_unconfirmed again, do not fire and do not call it again: report the key."
+    ),
+}
+
+
+def effect_refusal_result(reason: object, detail: str, extra: dict) -> CallToolResult:
+    """A refused begin or settle: ``reason`` mapped through
+    :data:`EFFECT_REFUSALS` by exact membership, and anything else failing
+    closed as ``internal_error``. ``extra`` carries the refusal's own fields
+    (the key, the record's state, the stale members); a ``reason`` in it is
+    dropped, so an unvetted string cannot reach the top level."""
+    terminal = EFFECT_REFUSALS.get(reason, _UNRECOGNIZED) if isinstance(reason, str) else _UNRECOGNIZED
+    return _result(terminal, detail, {k: v for k, v in extra.items() if k != "reason"})
+
+
+def effect_deny_result(exc: BaseException, verb: str) -> CallToolResult:
+    """:func:`deny_result` for the two effect tools, except their own raises
+    (exact type, like ``_TERMINALS``): an unconfirmed ``verb`` answers
+    ``begin_again`` with that verb's next step, and a registry that keeps no
+    effect records or an input outside its bounds answers its effect row."""
+    if type(exc) is CommitUnconfirmed:
+        terminal = _Terminal(
+            CommitUnconfirmed.reason, EFFECT_BEGIN_AGAIN_RECOVER, True, EFFECT_UNCONFIRMED_NEXT_STEPS[verb]
+        )
+        return _result(terminal, str(exc))
+    if type(exc) is EffectInputInvalid:
+        return _result(EFFECT_REFUSALS[EffectInputInvalid.reason], str(exc), {"input": exc.input_name})
+    if type(exc) is EffectRecordUnsupported:
+        return _result(EFFECT_REFUSALS[EffectRecordUnsupported.reason], str(exc))
+    return deny_result(exc)

@@ -33,23 +33,31 @@ from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
+    EFFECT_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
+    WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitLanding,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
     OtherHolder,
     RedirectRefused,
     ViewWedged,
+    WorkspacePathRefused,
 )
 from ccs.mcp.deny import (
     cas_exhausted_result,
     coordinator_unavailable_result,
     deny_result,
+    effect_deny_result,
+    effect_refusal_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
@@ -61,10 +69,12 @@ from ccs.mcp.server import (
     _STATUS_DESC,
     _WRITE_DESC,
     INSTRUCTIONS,
+    _do_gate,
     _do_reacquire,
     _do_read,
     _do_write,
     _do_write_cas,
+    build_server,
 )
 from ccs.mcp.session import OnHeld, SessionConfig
 
@@ -188,6 +198,31 @@ def test_read_invalid_path_is_non_deny_error(tmp_path: Path, fast_cfg: Lifecycle
         stop_coordinator(tmp_path)
 
 
+def test_a_link_to_coordinator_state_in_another_letter_case_is_neither_read_nor_written(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """On a case-insensitive disk ``.COHERENCE`` is the coordinator's own
+    directory; read and write through a link spelled that way answer
+    ``invalid_path`` and touch nothing there, on any disk."""
+    _seed(tmp_path)
+    config = _config(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        secret = tmp_path / ".coherence" / "hook.secret"
+        before = secret.read_bytes()
+        (tmp_path / "data" / "upper.md").symlink_to("../.COHERENCE/hook.secret")
+
+        read = _do_read(vol, config, "data/upper.md")
+        wrote = _do_write(vol, config, "data/upper.md", "overwritten")
+
+        assert (read.structuredContent["reason"], wrote.structuredContent["reason"]) == ("invalid_path", "invalid_path")
+        assert "content" not in read.structuredContent
+        assert before.decode().strip() not in str(read.structuredContent)
+        assert secret.read_bytes() == before
+    finally:
+        stop_coordinator(tmp_path)
+
+
 def test_read_missing_file_is_not_stale_view(tmp_path: Path, fast_cfg: LifecycleConfig) -> None:
     _seed(tmp_path, content=b"v1")  # creates data/ but not nope.txt
     config = _config(tmp_path)
@@ -235,6 +270,29 @@ def test_tool_descriptions_state_the_scope() -> None:
     assert "heterogeneous_scope_detectable=false" in _STATUS_DESC
 
 
+def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_second_firing() -> None:
+    """The model reads the descriptions before any deny: the settle
+    description's ``effect_not_found`` clause says a lost record may hide a
+    fired effect, and the begin description's lost-answer clause sends the
+    agent to the retried begin's own next step."""
+    descriptions = _registered_descriptions()
+    settle, begin = descriptions["swg_effect_settle"], descriptions["swg_effect_begin"]
+
+    assert "the effect may have fired, so do not fire it again or begin it under any key" in settle
+    assert "follow that answer's own next step (recover=begin_again)" in begin
+    assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
+
+
+def test_the_instructions_gloss_check_key_and_begin_again_without_a_path_to_a_second_firing() -> None:
+    """The verb glosses in the server instructions are read before any deny:
+    ``check_key`` must not read as a mistyped key alone, and ``begin_again``
+    must not present the probe begin as a plain read."""
+    instructions = " ".join(INSTRUCTIONS.split())
+
+    assert "a key your begin admitted may have lost its record after the effect fired" in instructions
+    assert "after a lost settle, an admitted begin means the record was lost: do not fire again" in instructions
+
+
 #: FROZEN duplicates of what the registered ``swg_status`` description must
 #: name (never imported from the code under test): the session's
 #: ``principal_claim`` with its five values, and the two coordinator counters.
@@ -279,6 +337,26 @@ def test_the_registered_status_description_names_the_registry_schema_version() -
     assert _SCHEMA_FIELD in description
     clause = description.split(_SCHEMA_FIELD, 1)[1].split(")", 1)[0]
     assert "null" in clause, clause
+
+
+#: FROZEN duplicate of the field ``swg_status`` reports the commit-landing
+#: refusal's presence in.
+_GUARD_FIELD = "guards_commit_landing"
+
+
+def test_the_registered_status_description_names_guards_commit_landing_and_what_null_means() -> None:
+    """The registered ``swg_status`` description names
+    ``guards_commit_landing`` and, in the same clause, its three values: true
+    when a swg_write is refused ``commit_landing``, false when the coordinator
+    lets it through, and null as cannot tell. Prevents a model reading null
+    as false, or never learning that its coordinator lets such a write land
+    under a peer's commit."""
+    description = _registered_descriptions()["swg_status"]
+
+    assert _GUARD_FIELD in description
+    clause = description.split(_GUARD_FIELD, 1)[1].split(")", 1)[0]
+    for word in ("true", "false", "null", "commit_landing", "cannot tell"):
+        assert word in clause, (word, clause)
 
 
 #: FROZEN duplicate of the four handoff tools' registered names (#185).
@@ -405,10 +483,13 @@ def test_instructions_state_forbidden_and_trust_boundary() -> None:
 
 # --- what the server tells an agent up front matches what it answers ----------
 
-#: FROZEN: the tools a client lists, eleven, ``swg_release`` among them.
+#: FROZEN: the tools a client lists, thirteen, ``swg_release`` and the two
+#: effect tools among them. Both effect tools are listed whether or not the
+#: coordinator names a reconciler.
 _TOOL_NAMES = (
     "swg_read", "swg_write", "swg_reacquire", "swg_release", "swg_status", "swg_gate",
     "swg_write_cas", "swg_transfer", "swg_accept", "swg_decline", "swg_withdraw",
+    "swg_effect_begin", "swg_effect_settle",
 )
 #: FROZEN: the refusal types the shared table answers that a swg_write never
 #: meets: a compare-and-set's own three, a start's refusal of ``.coherence``
@@ -416,15 +497,18 @@ _TOOL_NAMES = (
 #: server's lock rules out.
 _NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
 #: The tools whose refusals map through the shared table alone.
-_SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire", "swg_write_cas")
+_SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire")
 #: Constructor arguments for the refusal types that take more than a message.
 _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
+    CommitLanding: ("data/x.md", 3, 42),
+    EffectInputInvalid: ("key", "detail"),
     GiverFenced: ("data/x.md", "6b0f3c1e-4a5d-5b7e-9c2f-1d3e5a7b9c0d", 3),
     OtherHolder: ("data/x.md", "5d0f3c9a8b7e4d21a6c3b2e1f0d9c8b7"),
     LinkOutOfManaged: ("data/l/x.md", "data/l", "other/x.md"),
     CasRetriesExhausted: ("data/x.md", 8, 3),
     CoherenceDirRefused: ("coherence_link", "/ws/.coherence", "detail"),
     RedirectRefused: ("http://elsewhere/", 307),
+    WorkspacePathRefused: (WORKSPACE_LINK_KIND,),
 }
 
 
@@ -476,6 +560,17 @@ def _handoff_answers(every: list[BaseException]) -> dict[str, list[CallToolResul
     return answers
 
 
+def _effect_answers(every: list[BaseException]) -> dict[str, list[CallToolResult]]:
+    """The two effect tools' refusals: their mapper over ``every`` and their
+    own two raises, and every effect reason they return as a value."""
+    own = [*_instances(EffectInputInvalid), *_instances(EffectRecordUnsupported)]
+    refused = [effect_refusal_result(reason, "d", {}) for reason in sorted(EFFECT_REASONS)]
+    return {
+        f"swg_effect_{verb}": [*(effect_deny_result(exc, verb) for exc in [*every, *own]), *refused]
+        for verb in ("begin", "settle")
+    }
+
+
 def _answers() -> dict[str, list[dict]]:
     """Each tool's possible refusals, from the mapper its code calls, over
     every refusal type the deny tables answer (more than each tool's volume
@@ -488,7 +583,9 @@ def _answers() -> dict[str, list[dict]]:
         "swg_write": [write_deny_result(exc, mode) for exc in writes for mode in get_args(OnHeld)],
         "swg_release": [release_deny_result(exc) for exc in every],
         **{tool: [deny_result(exc) for exc in every] for tool in _SHARED_TABLE_TOOLS},
+        "swg_write_cas": [deny.write_cas_deny_result(exc) for exc in every],
         **_handoff_answers(every),
+        **_effect_answers(every),
     }
     results["swg_write_cas"].append(cas_exhausted_result("detail"))
     unattached = coordinator_unavailable_result("detail")
@@ -520,9 +617,38 @@ def test_the_write_description_names_every_reason_swg_write_can_answer() -> None
     reasons |= {reason for reason, _ in _client_errors("_do_write")}
     description = _registered_descriptions()["swg_write"]
 
-    assert {"other_holder", "link_out_of_managed", "invalid_path"} <= reasons  # the derivation reached them
+    assert {"other_holder", "link_out_of_managed", "invalid_path", "commit_landing"} <= reasons  # reached them
     assert [reason for reason in sorted(reasons) if not _names(description, reason)] == []
     assert _names(description, "opted_in")
+
+
+def test_the_write_description_says_where_commit_landing_is_answered() -> None:
+    """``commit_landing`` is answered in both modes, and only by this
+    package's coordinator; its clause names the recovery verb and its steps.
+    Prevents a displace-mode agent believing only refuse mode meets it, and
+    an agent on the Claude Code plugin's coordinator, which lets the write
+    through to be overwritten, reading the refusal's absence as safety."""
+    description = _flat(_registered_descriptions()["swg_write"])
+
+    clause = description.split("commit_landing", 1)[1].split(";", 1)[0]
+
+    for words in ("in both modes", "on this package's coordinator only", "nothing was written",
+                  "recover=read_then_merge", "swg_read", "swg_write_cas"):
+        assert words in clause, (words, clause)
+
+
+def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() -> None:
+    """An agent that follows only the ``read_then_merge`` verb, not the
+    refusal's next step, learns there that after ``commit_landing`` its
+    swg_read answers ``stale_view`` until the peer's commit lands, and to
+    wait and read again. Prevents a verb-only agent taking that read's
+    refusal for a reason to stop."""
+    text = _flat(INSTRUCTIONS)
+
+    clause = text.split("read_then_merge:", 1)[1].split("reacquire_and_reread:", 1)[0]
+
+    for words in ("commit_landing", "stale_view", "wait about a second", "swg_read again"):
+        assert words in clause, (words, clause)
 
 
 def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_answers_it() -> None:
@@ -541,7 +667,11 @@ def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_an
     )
     unexplained += sorted({("input error", verb) for _, verb in _client_errors() if not _names(INSTRUCTIONS, verb)})
 
-    assert {("swg_write", "write_again"), ("swg_release", "release_again")} <= verbs  # the derivation reached them
+    reached = {
+        ("swg_write", "write_again"), ("swg_release", "release_again"),
+        ("swg_effect_begin", "reconcile"), ("swg_effect_settle", "begin_again"),
+    }
+    assert reached <= verbs  # the derivation reached them
     assert unexplained == []
 
 
@@ -628,10 +758,10 @@ async def _listed_over_stdio(workspace: Path, errlog: Path) -> list[str]:
     return [tool.name for tool in listed.tools]
 
 
-def test_a_stdio_client_lists_eleven_tools_with_swg_release_among_them(tmp_path: Path) -> None:
-    """``tools/list`` over a real stdio session lists the eleven tools,
-    ``swg_release`` among them. Prevents a tool the in-process listing has but
-    the transport a host uses does not serve."""
+def test_a_stdio_client_lists_thirteen_tools_with_the_effect_tools_among_them(tmp_path: Path) -> None:
+    """``tools/list`` over a real stdio session lists the thirteen tools,
+    ``swg_release`` and the two effect tools among them. Prevents a tool the
+    in-process listing has but the transport a host uses does not serve."""
     workspace = tmp_path / "ws"
     _seed(workspace)
     errlog = tmp_path / "server.stderr"
@@ -639,7 +769,16 @@ def test_a_stdio_client_lists_eleven_tools_with_swg_release_among_them(tmp_path:
     names = asyncio.run(_listed_over_stdio(workspace, errlog))
 
     assert sorted(names) == sorted(_TOOL_NAMES), errlog.read_text()
-    assert len(names) == 11 and "swg_release" in names
+    assert len(names) == 13 and {"swg_release", "swg_effect_begin", "swg_effect_settle"} <= set(names)
+
+
+def test_registered_tool_names_are_exactly() -> None:
+    """The built server registers exactly the thirteen tools, whatever the
+    coordinator it will attach to names as its reconciler. Prevents a tool
+    added, dropped or hidden without this list changing with it."""
+    tools = asyncio.run(build_server().list_tools())
+
+    assert sorted(tool.name for tool in tools) == sorted(_TOOL_NAMES)
 
 
 # --- fail-closed: unattached read/reacquire + IO errors ----------------------
@@ -756,3 +895,41 @@ def test_write_cas_refusal_carries_no_pair_keys(tmp_path: Path, fast_cfg: Lifecy
         assert not set(_PAIR_KEYS) & set(sc)
     finally:
         stop_coordinator(tmp_path)
+
+
+# --- swg_gate answers a pre-fire verdict and nothing else ---------------------
+
+_RECORD_KEYS = ("state", "record", "idempotency_key", "payload_digest")
+
+
+def test_gate_proceed_carries_the_verdict_and_no_outcome_record_field(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """Permanent: swg_gate is a pre-fire verdict and records nothing about the
+    effect or its outcome. Its proceed answer is exactly the decision and the
+    comparands it checked; an outcome is recorded only through the
+    effect-outcome record's own verbs, never answered here."""
+    _seed(tmp_path)
+    config = _config(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        read = _do_read(vol, config, "data/shared.txt").structuredContent
+        result = _do_gate(vol, config, "data/shared.txt", read["version"], read["owner_generation"])
+
+        assert result.isError is False
+        body = result.structuredContent
+        assert set(body) == {"decision", "path", "version", "owner_generation"}
+        assert body["decision"] == "proceed"
+        assert not set(_RECORD_KEYS) & set(body)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_gate_takes_no_effect_record_input() -> None:
+    """Permanent: swg_gate takes the path and the comparands only, so no
+    caller can hand it a key or digest to record an outcome under."""
+    tools = {tool.name: tool for tool in asyncio.run(build_server().list_tools())}
+
+    assert set(tools["swg_gate"].inputSchema["properties"]) == {
+        "path", "expected_version", "expected_generation",
+    }

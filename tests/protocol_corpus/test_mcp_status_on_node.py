@@ -159,7 +159,7 @@ def test_status_names_this_attempt_an_earlier_one_and_another_agent_on_node(
     assert status["on_held"] == "refuse"
     assert status["held"] == [_MINE, _STRANDED]
     assert status_text(status).splitlines()[1:] == [
-        'on_held=refuse held=["data/mine.md", "data/stranded.md"]',
+        'on_held=refuse held=["data/mine.md", "data/stranded.md"] guards_commit_landing=false',
         f'path="data/stranded.md" held_by=earlier_attempt holder_agent_id={_hex(earlier)}',
         f'path="data/theirs.md" held_by=another_agent holder_agent_id={refused.value.holder_agent_id}',
     ]
@@ -185,3 +185,20 @@ def test_a_release_of_an_earlier_attempts_path_clears_its_grant_on_node(
     status = build_status(volume, SessionConfig(root=node_root, managed=_MANAGED, on_held="refuse"))
     assert sorted(status["per_path"][_STRANDED]) == ["status", "version"], "no holder keys"
     assert status["held"] == []
+
+
+def test_status_reports_that_node_does_not_guard_a_commits_landing(
+    open_volume: VolumeFactory, node_root: Path
+) -> None:
+    """Node does not refuse a plain write made while another session's
+    compare-and-swap commit has not reached disk, so ``swg_status`` reports
+    ``guards_commit_landing`` false there, never null and never true.
+
+    Prevents an agent on the plugin's coordinator believing a swg_write that
+    succeeds inside that window is safe from the landing commit (#670)."""
+    volume = open_volume()
+    volume.write(_MINE, b"mine")
+
+    status = build_status(volume, SessionConfig(root=node_root, managed=_MANAGED))
+
+    assert status["guards_commit_landing"] is False

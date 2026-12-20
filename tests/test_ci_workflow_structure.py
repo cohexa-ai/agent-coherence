@@ -17,6 +17,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -52,9 +53,11 @@ FOLDING_SUITES = frozenset(
         "tests/test_claude_code_cli.py",
         "tests/adapters/test_coherent_volume_other_holder.py",
         "tests/adapters/test_coherent_volume_release.py",
+        "tests/adapters/test_coherent_volume_state_rule.py",
+        "tests/test_claude_code_workspace_files.py",
     }
 )
-FOLDING_SUITE_COUNT = 13
+FOLDING_SUITE_COUNT = 15
 # Everything the folding step's command holds besides the suites. A list of
 # what is allowed, not of what is not: `-kfold`, `-vk fold` and
 # `--deselect=<id>` each narrow a run without a bare `-k` or `--deselect`.
@@ -521,7 +524,7 @@ def test_the_lanes_run_as_tests_conftest_expects() -> None:
 
 MAKEFILE = REPO_ROOT / "Makefile"
 TLA_BINS = ("tla-check-1", "tla-check-2", "tla-check-3")
-# The nine (spec, config) pairs `make tla-check` has always run. Frozen on
+# The ten (spec, config) pairs `make tla-check` runs. Frozen on
 # purpose: a bin that dropped one would check less with every job green.
 # Every config is the spec's _CI one except MESI_Standalone, which has none;
 # AtomicPublish stays out (its state space does not converge in CI).
@@ -536,9 +539,10 @@ TLA_SPEC_CONFIGS = frozenset(
         ("Retention.tla", "Retention_CI.cfg"),
         ("Snapshot.tla", "Snapshot_CI.cfg"),
         ("WorkspaceVersion.tla", "WorkspaceVersion_CI.cfg"),
+        ("BasisGate.tla", "BasisGate_CI.cfg"),
     }
 )
-TLA_SPEC_CONFIG_COUNT = 9
+TLA_SPEC_CONFIG_COUNT = 10
 TLC_RUN = re.compile(r"\$\(TLC\) -config formal/tla/(\S+) formal/tla/(\S+)")
 
 
@@ -562,7 +566,7 @@ def _tlc_pairs(recipe: list[str]) -> list[tuple[str, str]]:
     return [(spec, config) for config, spec in (TLC_RUN.search(line).groups() for line in recipe if "$(TLC)" in line)]
 
 
-def test_the_tla_bins_cover_exactly_the_nine_specs_with_their_configs() -> None:
+def test_the_tla_bins_cover_exactly_the_swept_specs_with_their_configs() -> None:
     """Splitting the sweep must not drop, repeat or re-configure a spec; a
     lower bound in a config silently checks less."""
     assert len(TLA_SPEC_CONFIGS) == TLA_SPEC_CONFIG_COUNT
@@ -891,3 +895,240 @@ def test_the_weekly_run_rides_out_a_failing_run_listing(tmp_path: Path) -> None:
     """A transient API error while looking for the run is retried until the deadline."""
     proc, _, _ = _run_weekly_step(tmp_path, FAKE_RUN_APPEARS="1", FAKE_CONCLUSION="success", FAKE_LIST_FAILS="2")
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# The job that runs the gated real-substrate tests against a real Postgres.
+# It is advisory: not a required check, and nothing needs it.
+REAL_PG_JOB = "real-postgres"
+REAL_PG_NAME = "Real Postgres"
+REAL_PG_TIMEOUT_MINUTES = 15
+REAL_PG_PYTEST_TIMEOUT_MINUTES = 10
+# A tag can be moved to another build; a digest cannot. Dependabot does not
+# bump a service image, so a new Postgres is a deliberate edit here and in ci.yml.
+REAL_PG_IMAGE = "postgres:17.12-trixie@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf"
+DIGEST_PINNED_POSTGRES = re.compile(r"^postgres:[^@\s]+@sha256:[0-9a-f]{64}$")
+# Over TCP: a bare pg_isready can pass against the image's socket-only init
+# server before the server the tests connect to is up.
+REAL_PG_HEALTH_CMD = '--health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres"'
+REAL_PG_INSTALL = 'python -m pip install -e ".[dev,coherent-row]"'
+REAL_PG_DSN = "postgresql://postgres@127.0.0.1:5432/postgres"
+REAL_PG_RUN_STEP = "Run the gated tests against Postgres"
+REAL_PG_GUARD_STEP = "Check that the gated tests ran"
+REAL_PG_UPLOAD_STEP = "Upload the test report"
+REAL_PG_REPORT = "real-postgres/junit.xml"
+# Frozen on purpose, like FOLDING_SUITES: tests/test_real_postgres_guard.py runs
+# the same files to check the guard's tables, and a file added here without its
+# tests classified there turns the job red as "unclassified".
+REAL_PG_FILES = frozenset(
+    {
+        "tests/adapters/test_coherent_row.py",
+        "tests/conformance/test_cross_process_coordinator.py",
+        "tests/conformance/test_tier_honesty.py",
+        "tests/coordinator/test_postgres_provisioning.py",
+        "tests/coordinator/test_postgres_registry.py",
+        "tests/coordinator/test_registry_parity.py",
+        "tests/test_registry_selection.py",
+    }
+)
+REAL_PG_PYTEST_ARGS = (
+    "pytest", "-v", "-rs", "--tb=short", "-m", "real_substrate", "-n", "0", f"--junitxml={REAL_PG_REPORT}",
+)
+# Each would turn an expected skip into a failure: the job has no limited role,
+# no real bucket and no server that asks for SCRAM passwords.
+REAL_PG_UNSET_VARIABLES = ("CCS_TEST_PG_LIMITED_DSN", "CCS_REAL_S3_BUCKET", "CCS_TEST_PG_SCRAM_DSN")
+# The dump tests need the server's own major version of each tool, and fail
+# without it. The service container has them; a wrapper on PATH runs each
+# there, given the container's id through the environment.
+REAL_PG_CLIENT_STEP = "Put the server's own client tools on PATH"
+REAL_PG_CLIENT_TOOLS = ("pg_dump", "pg_restore", "psql")
+REAL_PG_SERVICE_ID = "${{ job.services.postgres.id }}"
+
+
+def _real_pg_steps() -> list[dict[str, Any]]:
+    return _jobs()[REAL_PG_JOB]["steps"]
+
+
+def _real_pg_step(name: str) -> dict[str, Any]:
+    steps = _real_pg_steps()
+    return steps[_index_of(steps, lambda step: step.get("name") == name)]
+
+
+def test_the_real_postgres_job_is_advisory_and_needs_nothing() -> None:
+    """Not a required check, so a red run never blocks a merge by itself; and
+    with no ``needs`` either way, it neither waits on nor holds up another job."""
+    jobs = _jobs()
+    job = jobs[REAL_PG_JOB]
+    assert job["name"] == REAL_PG_NAME
+    assert REAL_PG_NAME not in REQUIRED_CHECKS
+    assert len(REQUIRED_CHECKS) == REQUIRED_CHECK_COUNT
+    assert "needs" not in job
+    assert all(REAL_PG_JOB not in _needs(other) for other in jobs.values())
+    assert job["timeout-minutes"] == REAL_PG_TIMEOUT_MINUTES
+    assert _real_pg_step(REAL_PG_RUN_STEP)["timeout-minutes"] == REAL_PG_PYTEST_TIMEOUT_MINUTES
+
+
+def test_the_real_postgres_service_is_pinned_by_digest_and_waits_for_tcp() -> None:
+    """One Postgres service, its image pinned by digest, trusted local auth so no
+    password or secret exists, and a health check over TCP."""
+    assert DIGEST_PINNED_POSTGRES.match(REAL_PG_IMAGE)
+    job = _jobs()[REAL_PG_JOB]
+    assert list(job["services"]) == ["postgres"]
+    service = job["services"]["postgres"]
+    assert service["image"] == REAL_PG_IMAGE
+    assert service["env"] == {"POSTGRES_HOST_AUTH_METHOD": "trust"}
+    assert service["ports"] == ["5432:5432"]
+    assert REAL_PG_HEALTH_CMD in service["options"]
+    assert not any("secrets." in text for text in _strings(job))
+
+
+def test_the_real_postgres_job_runs_the_gated_files_and_nothing_narrows_it() -> None:
+    """The install brings psycopg; the pytest step runs the frozen files with
+    the fixed options only, and its environment holds exactly the DSN. Nothing
+    in the job names a variable that would make an expected skip run."""
+    assert REAL_PG_INSTALL in _real_pg_step("Install library + Postgres driver")["run"].splitlines()
+    step = _real_pg_step(REAL_PG_RUN_STEP)
+    tokens = step["run"].split()
+    paths = [token for token in tokens if token.startswith("tests/")]
+    assert sorted(paths) == sorted(REAL_PG_FILES)
+    assert [token for token in tokens if not token.startswith("tests/")] == list(REAL_PG_PYTEST_ARGS)
+    for path in paths:
+        assert (REPO_ROOT / path).is_file(), path
+    assert step["env"] == {"CCS_TEST_PG_DSN": REAL_PG_DSN}
+    job = _jobs()[REAL_PG_JOB]
+    assert "env" not in job
+    assert [s.get("name") for s in job["steps"] if "env" in s] == [REAL_PG_CLIENT_STEP, REAL_PG_RUN_STEP]
+    for variable in REAL_PG_UNSET_VARIABLES:
+        assert not any(variable in text for text in _strings(job)), variable
+
+
+def test_the_real_postgres_job_puts_the_servers_own_client_tools_on_path_before_the_tests() -> None:
+    """Before the tests run, one step writes a wrapper for each tool that runs
+    it inside the service container, and puts them first on ``PATH``. The
+    container's id reaches the script through the environment alone: no
+    ``${{ }}`` is pasted into it."""
+    step = _real_pg_step(REAL_PG_CLIENT_STEP)
+    assert step["env"] == {"SERVICE_ID": REAL_PG_SERVICE_ID}
+    script = step["run"]
+    assert "${{" not in script
+    assert "for tool in " + " ".join(REAL_PG_CLIENT_TOOLS) + "; do" in script.splitlines()[2]
+    assert 'exec docker exec -i %s %s "$@"' in script and '"$SERVICE_ID" "$tool"' in script
+    assert script.splitlines()[-1] == 'echo "$tools" >> "$GITHUB_PATH"'
+    names = [step.get("name") for step in _real_pg_steps()]
+    assert names.index(REAL_PG_CLIENT_STEP) < names.index(REAL_PG_RUN_STEP)
+
+
+def test_the_real_postgres_guard_judges_every_run_and_nothing_swallows_a_failure() -> None:
+    """A pytest exit of 0 with every test skipped would pass, so the guard reads
+    the report after pytest, even a failed pytest; ``continue-on-error`` or a
+    job ``if:`` would turn a red run green or skip it. The report's artifact
+    name stays outside the shard gate's download pattern."""
+    job = _jobs()[REAL_PG_JOB]
+    assert "continue-on-error" not in job and "if" not in job
+    steps = _real_pg_steps()
+    for step in steps:
+        assert "continue-on-error" not in step, f"{step.get('name')!r} can swallow a failure"
+    conditions = {step.get("name"): step["if"] for step in steps if "if" in step}
+    assert conditions == {REAL_PG_GUARD_STEP: "${{ !cancelled() }}", REAL_PG_UPLOAD_STEP: "${{ always() }}"}
+    guard = _real_pg_step(REAL_PG_GUARD_STEP)
+    assert guard["run"] == f"python3 tools/real_postgres_guard.py --junit-xml {REAL_PG_REPORT}"
+    names = [step.get("name") for step in steps]
+    assert names.index(REAL_PG_RUN_STEP) < names.index(REAL_PG_GUARD_STEP) < names.index(REAL_PG_UPLOAD_STEP)
+    upload = _real_pg_step(REAL_PG_UPLOAD_STEP)["with"]
+    assert upload["path"] == REAL_PG_REPORT
+    assert not upload["name"].startswith("test-results-")
+
+
+SUPPORT_LINE_JOB = "architecture"
+SUPPORT_LINE_STEP = "Check the support line keeps its stored formats"
+
+
+def _support_line_step() -> dict[str, Any]:
+    steps = [step for step in _jobs()[SUPPORT_LINE_JOB]["steps"] if step.get("name") == SUPPORT_LINE_STEP]
+    assert len(steps) == 1, f"{SUPPORT_LINE_JOB} has {len(steps)} {SUPPORT_LINE_STEP!r} steps"
+    return steps[0]
+
+
+def test_pull_requests_into_a_support_line_run_ci() -> None:
+    triggers = _triggers(_workflow())
+    assert "release/**" in triggers["pull_request"]["branches"]
+
+
+def test_the_stored_format_check_runs_only_for_a_support_line() -> None:
+    """``base_ref`` is empty on a push, so the step runs on pull requests into
+    ``release/**`` and nowhere else; it reaches the script through the
+    environment, as the other ref inputs do."""
+    step = _support_line_step()
+    assert step["if"] == "startsWith(github.base_ref, 'release/')"
+    assert step["env"] == {"BASE_REF": "${{ github.base_ref }}"}
+    assert 'python tools/check_release_tag.py --support-line "$BASE_REF"' in step["run"]
+
+
+def _git_in(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull},
+    )
+
+
+def _formats(root: Path, sqlite: int) -> None:
+    sqlite_file = root / "src" / "ccs" / "coordinator" / "sqlite_registry.py"
+    sqlite_file.parent.mkdir(parents=True, exist_ok=True)
+    # The check also reads the tables each store's source creates.
+    sqlite_file.write_text(f'SCHEMA_USER_VERSION = {sqlite}\nDDL = "CREATE TABLE artifacts (id TEXT)"\n')
+    vocab = root / "src" / "ccs" / "coordinator" / "postgres" / "_vocab.py"
+    vocab.parent.mkdir(parents=True, exist_ok=True)
+    vocab.write_text('SCHEMA_VERSION = 1\nDDL = "CREATE TABLE {sch}.artifacts (id text)"\n')
+
+
+@pytest.mark.parametrize(("sqlite_on_line", "expected"), [(11, 0), (12, 1)])
+def test_the_stored_format_step_reads_the_base_tag_from_a_shallow_checkout(
+    tmp_path: Path, sqlite_on_line: int, expected: int
+) -> None:
+    """Run the step as CI does: in a depth-1 clone with no tags, it must fetch
+    the base release's tag and compare against it."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git_in(origin, "init", "-q", "-b", "main")
+    (origin / "tools").mkdir()
+    (origin / "tools" / "check_release_tag.py").write_text(
+        (REPO_ROOT / "tools" / "check_release_tag.py").read_text()
+    )
+    _formats(origin, 11)
+    _git_in(origin, "add", "-A")
+    _git_in(origin, "commit", "-q", "-m", "0.17.0")
+    _git_in(origin, "tag", "-a", "v0.17.0", "-m", "v0.17.0")
+    _git_in(origin, "checkout", "-q", "-b", "release/0.17.x")
+    (origin / "notes.txt").write_text("a fix\n")
+    _git_in(origin, "add", "-A")
+    _git_in(origin, "commit", "-q", "-m", "fix")
+
+    work = tmp_path / "work"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth=1", "--no-tags", "--branch", "release/0.17.x",
+         origin.as_uri(), str(work)],
+        check=True, capture_output=True, text=True,
+    )
+    _formats(work, sqlite_on_line)
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "python").write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    (stub_bin / "python").chmod(0o755)
+    proc = subprocess.run(
+        ["bash", "-e", "-c", _support_line_step()["run"]],
+        cwd=work,
+        env={
+            **os.environ,
+            "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+            "BASE_REF": "release/0.17.x",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == expected, proc.stdout + proc.stderr
+    assert "v0.17.0" in proc.stdout + proc.stderr

@@ -222,10 +222,11 @@ class CoherenceSession:
     mutation is swallowed. ``CoherenceAdapterCore.write`` grants the writer EXCLUSIVE
     and *then* commits as two coordinator steps; if the commit step fails (e.g. a
     concurrent writer reclaimed the grant), the writer can be left holding a stable
-    EXCLUSIVE grant with peers already invalidated. That stranded grant is only
-    reclaimed by the crash-recovery sweep, which is disabled by default. For
-    concurrent-writer workloads on the same session under degrade, enable
-    ``CrashRecoveryConfig`` so stranded grants self-heal.
+    EXCLUSIVE grant with peers already invalidated. The crash-recovery
+    sweep reclaims that stranded grant; it is on by default and runs from the
+    adapter's reads and writes. For concurrent-writer workloads on the same
+    session under degrade, keep it on (do not pass
+    ``CrashRecoveryConfig(enabled=False)``) so stranded grants self-heal.
     """
 
     def __init__(

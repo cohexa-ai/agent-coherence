@@ -271,7 +271,10 @@ class CapabilityDescriptor:
 # a violation regardless of size — a one-byte body is still a body.
 _CONTENT_FIELD_NAMES = frozenset({"content", "body", "compressed_body", "diff", "sample"})
 # The one fingerprint the coordinator may hold: a fixed-width sha-256 hex digest.
-_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+# Public because the effect-outcome record's digests (ccs.core.types) take the
+# same shape; the underscore name stays for existing importers.
+SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_SHA256_HEX_RE = SHA256_HEX_RE
 # Opaque tokens and identifiers are short. Longer text is treated as a
 # content-proportional shadow: the floor fails closed rather than trusting a
 # field name.

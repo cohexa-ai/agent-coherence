@@ -762,6 +762,7 @@ class _StubVolume:
     is_attached = True
     is_degraded = False
     principal_claim_outcome = "bound"
+    guards_commit_landing = None
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id

@@ -164,7 +164,9 @@ def test_no_proving_test_is_unconditionally_skipped(rung: str, node_id: str) -> 
     """A proving test behind an unconditional skip proves nothing."""
     file_part, test_name = node_id.split("::", 1)
     source = (_REPO_ROOT / file_part).read_text()
-    bare_name = test_name.rsplit("::", 1)[-1]
+    # A rung may pin one parametrization ("test_x[sqlite]"); the skip marks
+    # live on the function, so look it up without the bracketed id.
+    bare_name = test_name.rsplit("::", 1)[-1].split("[", 1)[0]
     _assert_not_unconditionally_skipped(source, bare_name, rung, file_part)
 
 

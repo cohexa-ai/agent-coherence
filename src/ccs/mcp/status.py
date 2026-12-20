@@ -55,6 +55,15 @@ a later Node coordinator, whose answer carries no such field: that
 coordinator's own ``schema_version`` counts a different ledger and is never
 read in its place.
 
+``guards_commit_landing`` is the volume's own three-state answer
+(:attr:`~ccs.adapters.coherent_volume.CoherentVolume.guards_commit_landing`),
+read when it attached: ``True`` when, on the paths it enforces, the
+coordinator refuses a plain write made while another session's
+compare-and-swap commit of the file has not reached disk (#670), so
+``swg_write`` answers ``commit_landing``; ``False``
+when it lets that write through, as the Node coordinator does; ``None`` when
+the volume could not tell, never ``False``.
+
 ``session_agent_id`` is this session's session-level agent id: the value
 another session names as the successor when it hands this session a path
 (#185). It is derived from the volume's session id through the coordinator
@@ -102,6 +111,9 @@ HELD_UNAVAILABLE_TEXT = (
     "path; retry shortly and do not treat this as no path being held"
 )
 
+# How the text channel spells the volume's three-state guards_commit_landing.
+_GUARDS_COMMIT_LANDING_TEXT = {True: "true", False: "false", None: "unknown"}
+
 _Holders = dict[str, dict[str, str]]
 _WRITE_STATES = ("EXCLUSIVE", "MODIFIED")
 _HELD_BY = {"current": "this_attempt", "earlier": "earlier_attempt", None: "another_agent"}
@@ -134,6 +146,7 @@ def build_status(volume: CoherentVolume, config: SessionConfig) -> dict:
         "caller_principal_absent_total": _counter(status_doc, "caller_principal_absent_total"),
         "caller_principal_refused_total": _counter(status_doc, "caller_principal_refused_total"),
         "registry_schema_version": _counter(status_doc, "registry_schema_version"),
+        "guards_commit_landing": volume.guards_commit_landing,
         "managed": list(config.managed),
         "on_held": config.on_held,
         "held": _held(per_path, holders),
@@ -152,7 +165,8 @@ def status_text(status: Mapping[str, Any]) -> str:
 
     Line one is the coordinator state, followed by
     :data:`PER_PATH_UNAVAILABLE_TEXT` when ``per_path`` is ``None``. Line two
-    is the mode and the ``held`` list, or :data:`HELD_UNAVAILABLE_TEXT`. Then
+    is the mode, the ``held`` list or :data:`HELD_UNAVAILABLE_TEXT`, and
+    ``guards_commit_landing`` as ``true``, ``false`` or ``unknown``. Then
     one line per path another agent or an earlier attempt of this session
     holds, sorted, with its ``held_by`` and ``holder_agent_id``: what a refused
     write waits out, and what this session must release. Names are written as
@@ -164,7 +178,11 @@ def status_text(status: Mapping[str, Any]) -> str:
         first = f"{first} {PER_PATH_UNAVAILABLE_TEXT}"
     held = status["held"]
     listed = HELD_UNAVAILABLE_TEXT if held is None else f"held={json.dumps(held)}"
-    return "\n".join([first, f"on_held={status['on_held']} {listed}", *_holder_lines(status["per_path"])])
+    # An unconfirmed swg_write_cas tells the agent to branch on this flag, so
+    # a client that shows only text must be able to read it too.
+    guards = _GUARDS_COMMIT_LANDING_TEXT[status["guards_commit_landing"]]
+    second = f"on_held={status['on_held']} {listed} guards_commit_landing={guards}"
+    return "\n".join([first, second, *_holder_lines(status["per_path"])])
 
 
 def _holder_lines(per_path: Mapping[str, Mapping[str, Any]] | None) -> list[str]:

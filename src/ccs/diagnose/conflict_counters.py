@@ -16,6 +16,11 @@ invent one. A database that predates the instrumentation simply has no
 reportable result, not an error. Any other read failure (a locked database,
 a store SQLite cannot open read-only, disk I/O) is never mapped to zero — it propagates
 so the report cannot mistake a broken read for a quiet 30 days.
+
+It reads a SQLite ``state.db`` only. A coordinator that keeps its state in
+Postgres keeps these counts in its store, which this reader does not read; a
+``state.db`` left in the workspace holds only the counts from before the store
+was switched.
 """
 
 from __future__ import annotations

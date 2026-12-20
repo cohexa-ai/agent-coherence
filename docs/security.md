@@ -11,24 +11,30 @@ and how to verify the cryptographic provenance of a published wheel.
 
 The core `agent-coherence` package and its `[diagnose]` extra make **zero
 outbound network requests** in v0 — no telemetry, no submission code, no phoning
-home. Exactly two capabilities make deliberate, opt-in, **user-configured**
-outbound connections, and nothing else does: cross-host coordinator mode and the
-bring-your-own-substrate bindings (both below). Each connects only to an endpoint
-you configure — never the internet at large, never an agent-coherence-controlled
-host.
+home. Exactly three capabilities make deliberate, opt-in, **user-configured**
+outbound connections, and nothing else does: remote coordinator mode, the
+bring-your-own-substrate bindings, and a coordinator that keeps its state in
+Postgres (all three below). Each connects only to an endpoint you configure —
+never the internet at large, never an agent-coherence-controlled host.
 
-If you find outbound traffic from this package that is neither of those two
+If you find outbound traffic from this package that is none of those three
 opt-in paths, please [open a security advisory](https://github.com/Cohexa-ai/agent-coherence/security/advisories)
 — it would be a bug.
 
-**Cross-host mode (default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
+**Remote coordinator mode (experimental, default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
 a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT` /
 `CCS_REMOTE_SECRET_FILE`) makes the client open connections to that
 **user-configured, private-range coordinator endpoint** — never the internet, and
 no telemetry. This host-leaving traffic is opt-in, and the coordinator only binds
-beyond loopback to an RFC-1918/4193 address (see the cross-host demo,
+beyond loopback to an RFC-1918/4193 address (see the remote coordinator demo,
 `examples/cross_host/`). With the flag unset the zero-outbound posture above is
-unchanged.
+unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
+(a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
+one line of printable ASCII text; otherwise no bearer is sent, and a warning
+gives the reason without the file's content. The same text rule holds for a
+secret passed in code to `resolve_remote_endpoint`, for `.coherence/hook.secret`,
+and for any endpoint's bearer when a request is made: any other bearer raises
+`CoordinatorUnavailable` before anything is sent, and the error never holds it.
 
 **BYO substrate bindings (default OFF).** The optional `[coherent-row]` (Postgres)
 and `[coherent-object]` (S3) extras connect to the substrate you declare in a
@@ -49,6 +55,24 @@ rely on egress control. The coordinator itself still receives metadata only (a
 content hash, never your bytes); the bytes live in your substrate, which is the
 whole point.
 
+**Coordinator state in Postgres (experimental, default OFF).** A coordinator started with
+`CCS_REGISTRY_URL` set and not empty keeps its state in a Postgres store you
+provision, and connects to the server that URL names — your own database, never
+an agent-coherence-controlled host. It needs the `[coherent-row]` extra. The
+coordinator runs inside the process that starts it: the detached worker
+`agent-coherence-coordinator` launches, or a `CoherentVolume`, the MCP server or
+a `SubstrateCoordinatorSession` that starts one. That process opens the
+connection. With `CCS_REGISTRY_URL` unset or empty, the coordinator loads no
+database driver and opens no such connection. A store reached over the
+network, rather than through a Unix socket, `localhost` or a loopback
+address, is refused unless libpq verifies its certificate (`sslmode`
+`verify-full` or `verify-ca`), or `CCS_REGISTRY_INSECURE` says the link is
+secured another way. [Keeping coordinator state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
+lists what the URL may carry and how to verify the server.
+It is experimental: run one coordinator per workspace and per tenant, on a
+workspace disk that folds no file names; the one Postgres primary is a single
+point of failure that nothing here replicates or fails over.
+
 **Client TLS (verified https).** The client can speak `https://` to a
 TLS-terminating front with **enforced certificate verification**. Set
 `CCS_REMOTE_TLS=1` to select https; the client verifies the server certificate
@@ -56,10 +80,12 @@ and, if verification fails, **fails closed — the bearer token is never sent** 
 an unverifiable connection. There is no way to turn certificate verification off:
 an insecure-https mode simply does not exist in the client's configuration. To
 trust a private certificate authority instead of the system trust store, point
-`CCS_REMOTE_CA_FILE` at a CA-bundle file; it is loaded fail-closed — a symlinked
-bundle is refused, and a group- or world-writable bundle is refused (a trust
-anchor an attacker can rewrite is not a trust anchor). That bundle is re-read on
-every request, so replacing it takes effect on the next one. Without it, the
+`CCS_REMOTE_CA_FILE` at a CA-bundle file; it is loaded fail-closed — it must be
+a regular file holding at least one certificate, so a symlink, FIFO or pipe
+(including process substitution), socket, device or directory is refused at
+once, as is an empty bundle, and a group- or world-writable bundle is refused (a
+trust anchor an attacker can rewrite is not a trust anchor). That bundle is re-read
+on every request, so replacing it takes effect on the next one. Without it, the
 client loads the system trust store once per process, on its first https
 request. Until the process restarts, a certificate removed from that store stays
 trusted, and if the store was missing at that moment, every https request fails
@@ -100,7 +126,7 @@ TLS-terminating proxy must present:
   CA is what lets you mint an IP-SAN, RFC 5280-strict server certificate the
   client will actually verify.
 
-**Plaintext-bearer guard (fail-closed, cross-host mode).** When the client is
+**Plaintext-bearer guard (fail-closed, remote coordinator mode).** When the client is
 *not* using verified https, the remote transport is plaintext HTTP — the
 coordinator terminates no TLS itself, so encryption is the operator's out-of-band
 responsibility (a WireGuard tunnel or a TLS-terminating proxy). To stop a bearer
@@ -138,8 +164,8 @@ posture in its log. They acknowledge; they do not themselves encrypt or verify.
 Loopback binds read neither variable and are unchanged. As with the client ack,
 set these **narrowly** (per-invocation / per-compose-service), never as a
 persistent global — a forgotten global assertion would blanket every future routed
-bind. Production TLS/mTLS termination is a separate hardening step; the cross-host
-mode as a whole remains experimental and default-off.
+bind. Production TLS/mTLS termination is a separate hardening step; the remote
+coordinator mode as a whole remains experimental and default-off.
 
 ### MCP server network posture
 
@@ -149,9 +175,12 @@ The `stale-write-guard-fs` MCP server (installed via the `[mcp]` extra —
 calls: a host such as Claude Desktop or Cursor spawns it as a subprocess and
 talks to it over stdin/stdout, and the server coordinates writes through an
 in-process `CoherentVolume` on the local filesystem. There is nothing to firewall
-and no endpoint to configure on this path. See the MCP sections of the
-[README](../README.md#mcp-server-stale-write-guard-fs) and the
-[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the eleven `swg_*`
+and no endpoint to configure on this path. The one exception is a coordinator
+that keeps its state in Postgres: when the server's environment sets
+`CCS_REGISTRY_URL` and its volume starts the coordinator, the coordinator runs
+in the server's process and connects to that store (above). See the MCP
+sections of the [README](../README.md#mcp-server-stale-write-guard-fs) and the
+[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the thirteen `swg_*`
 tools.
 
 ## Who the coordinator can tell apart
@@ -179,7 +208,10 @@ What follows from that:
   behaves as before: any holder of the secret can act as it.
 - The principal separates writers that follow the protocol, and nothing more.
   Every principal is stored in `.coherence/state.db`, which any process running
-  as your OS user can read. `CoherentVolume`, the MCP server and the substrate
+  as your OS user can read, or, when the coordinator keeps its state in
+  Postgres, in the Postgres store instead
+  ([details](guide.md#keeping-coordinator-state-in-postgres)).
+  `CoherentVolume`, the MCP server and the substrate
   session present only the principal issued for their own session, so a request
   from them naming another session is refused. The Claude Code hook client finds
   its principal by the session id in each hook event, so on that surface a wrong
@@ -238,8 +270,9 @@ What follows from that:
   has one; its successor is whoever the giver named; and a completion or an
   overtake is attributed to the session the writing request named, which the
   snapshot-session routes do not check when no principal is presented. The
-  record is kept in `.coherence/state.db` and holds agent ids, versions,
-  statuses and timestamps — no file content and no session id. Treat all of
+  record is kept in `.coherence/state.db`, or in the Postgres store when the
+  coordinator keeps its state there, and holds agent ids, versions, statuses
+  and timestamps — no file content and no session id. Treat all of
   these as a record of cooperating writers, useful for debugging and display,
   not as proof of who wrote.
 - The snapshot-session routes (`/session/read`, `/session/commit`,
@@ -247,6 +280,24 @@ What follows from that:
   `/session/begin` returns, and attribute a commit to the session that token was
   issued for. That stops one snapshot session committing through another's
   token; it does not verify the `session_id` named at `/session/begin`.
+- The [effect-outcome record](guide.md#the-record-over-http)'s routes
+  (`/hooks/effect-begin`, `/hooks/effect-settle` and `/hooks/effect-record`)
+  refuse a request that names a session without that session's principal,
+  whether or not the session has claimed one (`caller_principal_absent`), and
+  one that presents another session's. A record's owner and settler are the
+  session-level identity that principal verifies. While
+  `.coherence/effect-reconciler.json` names a reconciler, only a request
+  presenting the reconciler session's principal settles a key. The
+  `agent-coherence-effect-settle` and `-record` commands act as the session
+  their required `--session` names, never the one `CLAUDE_CODE_SESSION_ID`
+  names, and claim and store that session's principal as the handoff
+  commands do. This too separates writers that follow the protocol and
+  nothing more: any process running as your OS user can read the
+  reconciler's principal files, and can remove or rewrite the reconciler
+  file, which a coordinator reads again at its next start, including the
+  restart after an idle stop. `/status` carries `effect_reconciler_named`,
+  never the identity, so a reconciler can check before each pass that one is
+  still named (see [Naming a reconciler](guide.md#naming-a-reconciler)).
 
 **A process on the coordinator's port.** A client finds the coordinator
 through the port in `.coherence/server.pid` and sends the secret with every
@@ -440,12 +491,16 @@ A planted entry under the probe prefix, a `.coherence` on another device than
 the workspace, or a probe step that fails at worst makes the start
 cannot-tell, and the coordinator logs why:
 a disk the start probe cannot classify folds nothing, as before this change.
+A start that keeps its state in Postgres is refused instead, on such a disk
+and on any disk that folds names
+([the disk rule](guide.md#the-disk-rule)).
 `/status` names the result as `fold_profile`, beside `fold_table_unicode`, in
 every view, the `metrics` view included: it says how the workspace disk folds
 names, and nothing about any file.
 
 Names that are not files stay exact. A request that marks its name a key
-(`"name_kind": "key"`), as `CoherentRow` and `CoherentObject` do, is never
+(`"name_kind": "key"`), as the substrate session does for `CoherentRow` and
+`CoherentObject` keys, is never
 tidied, folded or merged, so a row or object key is never taken for a workspace
 file. A client that marks a real file as a key gains nothing the model above
 does not already grant: any process running as your OS user can skip the
@@ -483,6 +538,61 @@ Not covered:
 - A disk the coordinator cannot classify, or a coordinator running without
   its lock: there another spelling of a strict file is still a different file,
   except for `./` and `//`.
+
+## Coordinator state through a `CoherentVolume`
+
+The workspace's `.coherence` directory holds the coordinator's own files: its
+store, its port file, the hook secret and the policy files. A
+`CoherentVolume` never reads, hashes, writes or replaces a file there, never
+makes a directory there, and never names a path there to the coordinator,
+whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
+`src/ccs/adapters/claude_code/workspace_files.py`):
+
+- every method that takes a path resolves it through its links, then raises
+  `WorkspacePathRefused` (`kind` `coordinator_state`) when the resolved name's
+  first component is `.coherence` in any letter case, before it sends
+  anything. A basis member that names `.coherence` is refused the same way;
+- every read, hash, staging write and replace then opens the resolved name
+  from the workspace root one directory at a time, each relative to the one
+  before and with `O_NOFOLLOW`. The resolve followed every link the path
+  spelled, so a link met on the way, one put there since or one that loops,
+  is refused (`kind` `link_on_path`). A directory that is the state
+  directory, compared by device and inode with `.coherence` as it stands, is
+  refused (`kind` `coordinator_state`) under any name. Nothing is read or
+  written through either; like a disk error, such a refusal can come after
+  the operation sent a request;
+- a write stages its bytes in a new file beside the target, created with
+  `O_CREAT | O_EXCL | O_NOFOLLOW` under a fresh random name, and walks the
+  path again before it renames that file onto the target;
+- a read opens the file with `O_NONBLOCK` and reads only a regular file, so
+  it never blocks on a FIFO or device.
+
+The `stale-write-guard-fs` server checks each tool's path against the same
+rule first, and the volume applies it again to the path it resolves itself.
+Every path tool answers the volume's refusal as `invalid_path` with
+`recover: fix_path`, as it answers its own, except `swg_effect_begin`, which
+answers a basis member the volume refuses as `effect_input_invalid` with
+`input: basis`. The refusal's text is fixed for each kind and names neither
+the path nor the workspace root.
+
+Links your own path spells keep working: a link to a file or a directory
+inside the workspace is followed once, by the resolve, and a write through a
+link that does not resolve yet makes the missing directories at its target.
+The walk needs `O_NOFOLLOW`, `O_DIRECTORY` and directory descriptors, which
+macOS and Linux have; elsewhere the volume raises `NotImplementedError`
+rather than open a file by its path. Opening each directory reads it, so the
+volume needs read permission on the workspace root and on every directory on
+a file's path; a directory that may be searched but not listed answers
+`EACCES`.
+
+Not covered:
+
+- A hard link to a file under `.coherence` made elsewhere in the workspace.
+  It is a second name for that file, and the walk sees a regular file.
+- `install()`'s open() shim hands a path under `.coherence` to the real
+  `open`, as it does an unmanaged path; it refuses nothing there itself.
+- A process running as your OS user that opens `.coherence` itself, which the
+  model above already trusts.
 
 ## Env-var kill switches
 
@@ -548,13 +658,15 @@ The Claude Code hook client runs one process per hook event, so it keeps each
 session's [caller principal](guide.md#caller-principal) on disk beside
 `hook.secret`, keyed by the session's agent id — the one-way hash of the session
 id that `/status` shows, never the raw session id. The
-[handoff commands](guide.md#handoff-commands) read and write the same two
-files for the session they act as. `CoherentVolume`, the MCP server and the
+[handoff commands](guide.md#handoff-commands) and the effect reconciler's
+`agent-coherence-effect-settle` and `-record` (see
+[Naming a reconciler](guide.md#naming-a-reconciler)) read and write the same
+two files for the session they act as. `CoherentVolume`, the MCP server and the
 substrate session hold theirs in memory and write neither file.
 
 | File | Path | Mode | Created when |
 |---|---|---|---|
-| Mint nonce | `<workspace>/.coherence/caller-principal-<agent-id>.nonce` | `0600` | The session's first hook event with no stored principal, or the first handoff command (`agent-coherence-transfer`, `-accept`, `-decline`, `-withdraw`) naming a session with none, unless `server.pid` names the plugin's Node backend — *before* the claim is sent, so an older Python coordinator that then answers `404` leaves the file behind too. Created exclusively (`O_CREAT` with `O_EXCL`) and never rewritten; two hook processes racing on a new session share the winner's nonce |
+| Mint nonce | `<workspace>/.coherence/caller-principal-<agent-id>.nonce` | `0600` | The session's first hook event with no stored principal, or the first handoff command (`agent-coherence-transfer`, `-accept`, `-decline`, `-withdraw`) or effect command (`agent-coherence-effect-settle`, `-record`) naming a session with none, unless `server.pid` names the plugin's Node backend — *before* the claim is sent, so an older Python coordinator that then answers `404` leaves the file behind too. Created exclusively (`O_CREAT` with `O_EXCL`) and never rewritten; two hook processes racing on a new session share the winner's nonce |
 | Caller principal | `<workspace>/.coherence/caller-principal-<agent-id>.principal` | `0600` | When the claim binds. Written to a private temporary file (`O_CREAT` with `O_EXCL`, `0600`) and renamed over the stored file, and replaced the same way when a refused request is recovered by claiming again |
 
 The nonce is what lets the session re-obtain its principal after a lost claim
@@ -581,9 +693,10 @@ directory.
 | Store copy | `<temp>/ccs-store-check-<random>/state.db`, with a copy of `state.db-wal` or `state.db-journal` when the store's is not empty, and the files SQLite makes beside the copy while the check opens it. `<temp>` is the system temporary directory: `$TMPDIR` when it is set, usually `/tmp` otherwise | directory `0700`, files `0600` | Each check that finds a store to copy. Removed when the check returns |
 
 The copy holds everything `state.db` holds: the caller principal and mint
-nonce of each session that claimed one, and, with
-[retention](#durable-version-retention-opt-in) on, version bodies. Treat it
-like `state.db`. A check that ends without returning, because it was killed
+nonce of each session that claimed one, any
+[effect-outcome records](#effect-outcome-records) with their evidence digests
+and settler ids, and, with [retention](#durable-version-retention-opt-in) on,
+version bodies. Treat it like `state.db`. A check that ends without returning, because it was killed
 (`kill`, which sends `SIGTERM`, or `SIGKILL`, for example from a host's
 timeout), leaves the directory behind; one stopped with Ctrl-C does not. When
 you purge a store's content, also remove any `ccs-store-check-*` directory left
@@ -607,6 +720,82 @@ A lock file that already exists is made `0600` when it is opened. Deleting the
 file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
+
+### Workspace backend pin
+
+The first Postgres start that passes every check pins the workspace to
+Postgres ([The workspace pin](guide.md#the-workspace-pin)).
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Backend pin | `<workspace>/.coherence/registry-backend.json` | `0600` | The pin's format, `postgres`, the workspace's tenant, the workspace root as the disk spells it, a host stamp (the SHA-256 of the machine id and the hostname, never either one) and the bound store's id. Never the URL, the user or the password |
+
+A start writes it through a private temporary file renamed into place, syncing
+both, so a reader finds no pin or the whole pin. It is never rewritten, and
+nothing in the library removes it. A start reads it without following a
+link, and refuses one that is a link, not a regular file, or not exactly a
+pin it would write (`pin_unreadable`). The store's id is the one every
+coordinator reads from the store at bind; it names the store and grants
+nothing.
+
+### Effect-outcome records
+
+Registry schema 11 adds an `effect_records` table to every SQLite store. A
+record is written when a caller begins or settles a key: in process through
+`CoordinatorService`, or through the Python coordinator's
+`/hooks/effect-begin` and `/hooks/effect-settle` routes, which
+`CoherentVolume`, the MCP server's `swg_effect_begin` and `swg_effect_settle`
+tools and the `agent-coherence-effect-settle` command call (see
+[Effect-outcome record](guide.md#effect-outcome-record)). The MCP tools
+hash the payload and evidence text they are given in their own process and
+send only the digests; they never store, send or log the text.
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Effect records | the SQLite store the registry opens, such as `<workspace>/.coherence/state.db` (`effect_records` table) | `0600` | Per key: the key and its SHA-256, the payload's SHA-256 digest (never the payload), the owner id, the basis (each input's path and version, with its registration and owner generation when given), the state, the begin and settle times, the id of the identity that settled the key, and the evidence digest it passed (never the evidence) |
+| Effect reconciler | `<workspace>/.coherence/effect-reconciler.json` | as you write it | `{"format": 1, "reconciler": "<identity>"}`: the session-level identity of the one session that settles every key. Never the session id or a principal. You write it; no command of this package writes or removes it. A start reads it without following a link, and refuses one that is a link, larger than 256 bytes or not exactly that form |
+
+The library's Postgres binding keeps the same fields per tenant in an
+`effect_records` table in its schema. A coordinator that
+[keeps its state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
+writes and reads them there through the same routes, and a
+`CoordinatorService` you build in your own process on the binding does the
+same directly. The coordinator's role cannot read that table: a
+record comes back only from a function that takes its key, and no function
+lists keys. Any role holding
+EXECUTE on those functions reads the record of every key it names, in any
+tenant.
+
+What this means for sensitive content:
+
+- **No raw evidence and no secret.** A settle passes only `evidence_digest`,
+  the SHA-256 the settler computed over its own proof of the outcome; the
+  store keeps that digest and the settler's id, never the proof. No caller
+  principal's mint nonce or other secret is stored with a record, so a refusal
+  carries the stored record whole.
+- **Keys, owner and settler ids and basis paths are stored as given.** A key
+  or a basis path that names a person or holds a secret puts it in the store,
+  so choose keys that do neither. The key's SHA-256, stored beside it, names
+  the key without hiding it.
+- **Who may settle.** A coordinator that names a reconciler, in
+  `.coherence/effect-reconciler.json` or in process with
+  `CoordinatorService(..., effect_reconciler=...)`, lets only that identity
+  settle, for every key; every other settle, the owner's included, is refused
+  `effect_reconciler_only`. With none named, only the identity that began a
+  key may settle it. Either way the identities are UUIDs compared in constant
+  time, and a settle is only as trustworthy as the way the caller's identity
+  was established: over HTTP, the caller principal and the same-user limit
+  [above](#who-the-coordinator-can-tell-apart).
+- **No retention and no purge.** This release keeps every record for as long
+  as the store exists: there is no retention bound, no expiry and no way to
+  delete one record. To remove records, remove the store together with its
+  `-wal` and `-shm` sidecars, and any [store-check copy](#store-check-copy) a
+  killed check left behind.
+- **Deleting or restoring the store forgets keys.** Deleting `state.db`, or
+  putting back an older copy of it, loses every record begun since, and a
+  later begin of a forgotten key is admitted, so its effect can fire again.
+  Before restoring a copy, reconcile every effect begun after the copy was
+  taken.
 
 ### Durable version retention (opt-in)
 
@@ -845,9 +1034,97 @@ the version-scoped expectation above.
 
 ## CycloneDX SBOM
 
-Each GitHub Release attaches a CycloneDX SBOM (`sbom.cyclonedx.json`) listing
-the full transitive dependency surface at build time. Diff across releases to
-see dependency-graph changes. Generated in CI via `cyclonedx-py environment`.
+Each GitHub Release attaches a CycloneDX 1.6 SBOM (`sbom.cyclonedx.json`)
+that lists what installing the release's wheel installs: `agent-coherence` and
+every dependency of `pip install agent-coherence`, with no extras. The release
+workflow builds the wheel, installs it into a new virtual environment that has
+nothing else in it (no pip, no build tools, no SBOM tool), and runs
+`cyclonedx-py environment --spec-version 1.6 --output-reproducible` against
+that environment's interpreter. Diff the SBOMs of two releases to see how the
+install closure changed. Optional extras such as `[diagnose]` are not in it;
+for a reproducible `[diagnose]` install, use the hash-pinned
+`requirements-diagnose.txt` above.
+
+The SBOM tool is pinned. It runs from an environment of its own, installed
+with `pip install --require-hashes` from `.github/requirements/sbom.txt`,
+which fixes `cyclonedx-bom` 9.0.2, `cyclonedx-python-lib` 11.14.0 and every
+package they need, so the SBOM's format and the fields it fills do not change
+with whatever version of the tool is newest on release day. The SBOM leaves
+out the timestamp and serial number, so generating it again for the same
+wheel gives the same bytes. The `agent-coherence` entry carries its licence
+(`Apache-2.0`) and the SHA-256 of the released wheel. It has no package URL
+(purl), because the wheel is installed from a file; each dependency has one.
+
+Releases up to and including 0.16.1 attached an SBOM generated from the
+release job's own environment with an unpinned SBOM tool, which also listed
+the build and SBOM tools and the `[diagnose]` extra's dependencies.
+
+## License files
+
+The wheel carries the Apache-2.0 licence as
+`agent_coherence-X.Y.Z.dist-info/licenses/LICENSE`, and its metadata declares
+`License-Expression: Apache-2.0`. The Unicode License that covers the case
+folding table ships beside the table, at `ccs/core/fold_data/LICENSE-UNICODE`.
+Wheels up to and including 0.16.1 declared the licence in their metadata but
+did not carry the `LICENSE` file.
+
+## Release lines
+
+A release line is a public branch named `release/X.Y.x`, cut at release
+`vX.Y.0`, that takes fixes for that release. None has been cut yet; when one
+is, `SECURITY.md` lists the maintained lines. What holds for every line:
+
+- **Every release from a line is a public release.** It is tagged on the
+  public branch and built, attested and published to PyPI by the same release
+  workflow as any other release, so a fix on a line is public when it ships.
+  Before it builds anything, that workflow refuses a tag whose commit is on
+  neither `main` nor the tag's own `release/X.Y.x` line, as GitHub reports
+  it; when GitHub cannot answer, the release stops and says it could not
+  tell.
+- **Fixes arrive by pull request.** Pull requests into `release/**` run the
+  same CI as pull requests into `dev`. Before every release, the pre-release
+  readiness check reads the rules GitHub applies to each `release/X.Y.x`
+  branch and fails unless they require a pull request and the
+  `Architecture Checks` status check, the CI job that runs the stored-format
+  check below. Branches with other names, such as the `release/vX.Y.Z`
+  branches earlier releases were prepared on, are not lines and are not
+  checked. Only branch rulesets count: classic branch protection is not
+  visible to the check, so a line protected only that way fails, and the
+  check says to use a ruleset. The check cannot see who may bypass a
+  ruleset. While no line exists the check passes and says so; when it
+  cannot read the branch list or a line's rules, it fails and says it could
+  not tell.
+- **No store migration.** A line keeps the stored formats of `vX.Y.0`: the
+  SQLite store's `user_version`, the Postgres schema's `schema_version()`,
+  and the schema objects the SQL in each store's source code creates, drops
+  or changes: tables and their columns, indexes, triggers, views, types,
+  sequences, and functions with their parameters and result, plus any
+  statement that drops or renames one of them, or drops, renames or alters
+  a column. CI fails a pull request into the line that changes any of them.
+  The release workflow holds every patch release to the same rule against
+  `vX.Y.0`, wherever it was tagged, so a store change ships in a minor
+  release. A patch release is any release above `vX.Y.0` on its line:
+  `vX.Y.Z` with Z of 1 or more, and also a fourth release number or a
+  post release on `vX.Y.0` itself, such as `v0.17.0.1` or
+  `v0.17.0.post1`. Only `vX.Y.0` and its pre-releases have nothing to
+  compare. Under this rule 0.9.1, 0.9.2, 0.9.3 and 0.14.1, which changed
+  the SQLite store's schema, would each have shipped as a minor release.
+  The comparison reads the source, not a store, and goes by name: a
+  definition changed under the same name, such as a column's type, a
+  constraint, an index's columns, a view's query or a function's body, is
+  not compared, and where the source fills a name in when it runs, such as
+  a function name kept in a constant, the placeholder is compared rather
+  than the name.
+- **The newest line stays Latest.** A release from an older line goes to PyPI
+  with its attestation, and its GitHub release carries its SBOM, like any
+  other release. But that GitHub release is not marked Latest, and the
+  release is not published to the MCP Registry, which keeps the newest
+  line's version. Only a final release at or above every final `vX.Y.Z` tag
+  of the repository is marked Latest, decided just before the GitHub release
+  is created. The tags include a newer line that is tagged but not yet
+  released, so an older-line fix tagged at the same time still stays off
+  Latest. When the tags cannot be read, the new release is not marked, and
+  the release run shows a warning.
 
 ## Supply-chain threat model
 
@@ -858,10 +1135,11 @@ controls in place to mitigate similar attacks:
 | Threat | Control |
 |---|---|
 | Stolen/leaked maintainer PyPI token | PyPI Trusted Publishers via OIDC — no static token exists to steal |
-| Hijacked maintainer GitHub account | Required PR review on `.github/workflows/release.yml`; ruleset protecting `refs/tags/v*` (admin-only bypass) |
+| Hijacked maintainer GitHub account | A release runs the `release.yml` of the tagged commit, which need not be on `main`, so the one approving review that the `protect-main` ruleset requires for changes to `main` does not cover the workflow a tag runs, and the release-time checks run inside that same file. The gate before PyPI is a maintainer's approval in the `pypi` environment, which deploys only from `v*` tags; that maintainer may approve a run they started. A ruleset stops `refs/tags/v*` tags being moved or deleted, with no one on its bypass list, admins included, but does not stop a new `v*` tag being pushed. A repository admin, so also a hijacked admin account, can bypass `protect-main` and the `pypi` approval, and can change or turn off the rulesets and the environment |
 | Typosquat package install | Reserved typo variants (`agent-coherance`, `agentcoherence`, `agent_coherence`, `ccs-diagnose`, `ccsdiagnose`) under the same publisher |
 | Dependency-confusion attack via `--extra-index-url` | Canonical install command documented (below); no private mirror references |
 | Unverified release tampering | PEP 740 attestations + SBOM (see sections above) |
+| A compromised package among the release workflow's own tools | The release tag check's one dependency, `packaging`, is installed as a wheel only with `pip install --require-hashes` from `.github/requirements/release-tag.txt`, and the SBOM tool from `.github/requirements/sbom.txt`. The release workflow restores no pip cache, so a cached wheel from another run cannot stand in for a pinned one. The job that creates the GitHub release holds `contents: write` and runs only actions pinned by commit; the pre-release and Latest marks it applies are decided in a job that can only read the repository. The build job still installs `pip`, `build` and `twine` at whatever version PyPI serves |
 | Malicious local package shadows `langgraph` | `_detect_stack()` reads `importlib.metadata.version("langgraph")`; a shadowing package could spoof version. Low risk for the calibration-only v0 surface (no live submission), hardening note for v1 |
 | Runtime exfiltration | No import-time side effects (audit-hook test); `--no-network` / kill switches; consent-gated calibration write to local file only |
 

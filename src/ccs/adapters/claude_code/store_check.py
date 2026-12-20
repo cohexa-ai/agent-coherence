@@ -80,6 +80,7 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO
 
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.regular_file import open_regular
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 
@@ -263,7 +264,9 @@ def check_store(coordinator_root: Path) -> StoreCheck:
        read-write handle that is not a running coordinator has the store open
        (``cannot_tell(store_held)``, #453). A writer open that lands inside
        that probe retries for a tenth of a second before it reads the probe
-       as a holder.
+       as a holder. Then read the reconciler file as a start does: one it
+       cannot read as one reconciler is ``coherence_dir_refused``
+       (``effect_reconciler_invalid``).
     3. Resolve ``state.db``'s path (the root's own ancestors may be links)
        and name every file read below from it; a link made at ``state.db``
        after the check resolves to its target, beside which SQLite keeps the
@@ -290,6 +293,9 @@ def check_store(coordinator_root: Path) -> StoreCheck:
             return _live(db_path, pid_file)
         if _store_held(db_path):
             return _held(db_path)
+        # A start reads it before it opens the store, and refuses one it
+        # cannot read as one reconciler; joining a running one reads nothing.
+        read_effect_reconciler(coordinator_root)
         uncopied = _answer_from_stat(db_path)
         if uncopied is not None:
             return uncopied
@@ -331,6 +337,22 @@ def store_is_held(coordinator_root: Path) -> bool:
         return _store_held(Path(coordinator_root) / ".coherence" / "state.db")
     except _CheckStopped:
         return False
+
+
+def workspace_lock_held(coordinator_root: Path) -> bool | None:
+    """Whether a coordinator holds the workspace lock on
+    ``coordinator_root``'s ``.coherence/server.pid``, as the check's own probe
+    reads it: True, False, or None when the probe itself fails (the file is a
+    link, not a regular file, or unreadable), which says nothing either way. A
+    coordinator can stop serving and still hold the lock, and no start can
+    follow until it lets go (#510). Creates nothing; with no ``fcntl`` no lock
+    can be held, so False."""
+    if not _FCNTL_AVAILABLE:
+        return False
+    try:
+        return _coordinator_holds_lock(Path(coordinator_root) / ".coherence" / "server.pid")
+    except _CheckStopped:
+        return None
 
 
 def _store_held(db_path: Path) -> bool:
@@ -569,7 +591,8 @@ def _opened(db_path: Path, found: int) -> StoreCheck:
             StoreCheckOutcome.CURRENT, db_path, found, None,
             f"{db_path} is at registry schema {found}; a start opens it unchanged",
         )
-    # The writer open admits only 0..SCHEMA_USER_VERSION, so this is 1..9.
+    # The writer open admits only 0..SCHEMA_USER_VERSION, so this is
+    # 1..SCHEMA_USER_VERSION - 1.
     return _result(
         StoreCheckOutcome.WILL_MIGRATE, db_path, found, None,
         f"{db_path} is at registry schema {found}; a start migrates it to "

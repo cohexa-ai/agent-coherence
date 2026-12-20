@@ -91,7 +91,7 @@ _EXPECTED_HOLD_REASONS: frozenset[str] = frozenset({
     "generation_unconfirmed",
 })
 _EXPECTED_HOLD_REASON_COUNT = 9
-_EXPECTED_FIXTURE_COUNT = 14
+_EXPECTED_FIXTURE_COUNT = 15
 
 # The complete verdict/error envelope. Every key any fixture may assert.
 # ``degraded``/``held_by`` belong to the two degraded arms, which a fixture

@@ -7,18 +7,39 @@ from __future__ import annotations
 
 import hmac
 import logging
+import math
 import secrets
 import string
 import threading
 import time
 import warnings
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Literal, Mapping, Optional, Sequence
+from typing import Callable, Iterable, Iterator, Literal, Mapping, Optional, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
+from ccs.core import commit_landing
+from ccs.core.basis import (  # BASIS_MAX_MEMBERS is re-exported: callers import it from here
+    ANSWER_HOLD,
+    ANSWER_PROCEED,
+    BASIS_MAX_MEMBERS,
+    RECOVERY_REDERIVE,
+    BasisCheckAnswer,
+    BasisCommitAnswer,
+    BasisMember,
+    CheckedMember,
+    CommittedTarget,
+    EffectBasisMember,
+    MovedMember,
+    ResolvedRow,
+    TargetRefusal,
+    classify_member,
+)
+from ccs.core.commit_landing import FileProbe, ProbeFailed
 from ccs.core.exceptions import (
+    BASIS_MEMBER_CONTENT_DIFFERS,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_CLAIMED_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
@@ -31,8 +52,10 @@ from ccs.core.exceptions import (
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
     HANDOFF_NOT_SUCCESSOR_REASON,
+    HOLD_CONTENT_CLAIM_ABSENT,
     NOT_RETAINED_REASON,
     OCC_CALLER_TRANSIENT_REASON,
+    OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     PIN_STATES,
     RESTORE_MEMBER_OUTCOMES,
     RESTORE_STATUSES,
@@ -50,18 +73,22 @@ from ccs.core.exceptions import (
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
+    CommitLanding,
     CommitNotAllowed,
+    EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
     OtherHolder,
+    RegistryLockTimeout,
     SessionInvalidated,
     StaleReadGeneration,
 )
+from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.hashing import compute_content_hash
 from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.states import MESIState, TransientState
-from ccs.core.substrate import RestoreTier
+from ccs.core.substrate import SHA256_HEX_RE, RestoreTier, sha256_hex
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_DECLINED,
@@ -73,8 +100,13 @@ from ccs.core.types import (
     CommitAllEntry,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
     EffectFired,
     EffectHeld,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     FetchRequest,
     FetchResponse,
     InvalidationSignal,
@@ -94,13 +126,17 @@ from ccs.core.types import (
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
 from .registry_protocol import (
     RELEASE_TRIGGER,
+    BasisMoved,
+    BasisRow,
     CheckpointMember,
     CheckpointRecord,
+    EffectRecordStore,
     RegistryBase,
     SqliteExtended,
     TransferRecord,
     TransferRequest,
 )
+from .sqlite_registry import row_registration
 
 # The write-claim states, as one membership set (mirrors the registries' _M_OR_E_STATES).
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
@@ -396,6 +432,129 @@ class ReleaseRequest:
     issued_at_tick: int
 
 
+#: A lookup-only resolver for the basis check and commit, run once per member
+#: (and once for a commit's target) inside their hold: the id of the row the
+#: member's path reaches, or ``None``, and whether the path is tracked. See
+#: :meth:`CoordinatorService.check_basis`.
+BasisResolve = Callable[[BasisMember], tuple[UUID | None, bool]]
+
+
+@dataclass(frozen=True)
+class BasisMemberRead:
+    """What :meth:`CoordinatorService.basis_member` read at one instant.
+
+    ``member`` is what a caller records. ``content_hash`` is the row's recorded
+    hash. ``content`` is the stored body only when the row records no hash or
+    the body's hash is the recorded one, else ``None``: a hash-only commit
+    leaves the in-memory registry's previous body in place, and SQLite stores
+    no body. A caller acts only on these bytes, or on bytes whose hash matches.
+    """
+
+    member: BasisMember
+    content_hash: str | None
+    content: str | bytes | None
+
+
+@dataclass(frozen=True)
+class BasisCommitResult:
+    """A commit under a basis: the answer and, on a win, the target as the
+    commit left it with the invalidation signals the caller publishes."""
+
+    answer: BasisCommitAnswer
+    artifact: Artifact | None = None
+    signals: tuple[InvalidationSignal, ...] = ()
+
+
+@dataclass(frozen=True)
+class _ResolvedMember:
+    """One compared member as the hold found it: the row (or none) and the
+    hold reason (``None`` when unchanged)."""
+
+    member: BasisMember
+    artifact_id: UUID | None
+    row: ResolvedRow | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class _BasisWrite:
+    """The write a commit under a basis lands on its target when it holds."""
+
+    target: BasisMember
+    agent_id: UUID
+    caller: UUID | None
+    content: bytes | str | None
+    content_hash: str
+    size_tokens: int | None
+    issued_at_tick: int
+    landing_claim: LandingClaim | None = None
+
+
+@dataclass(frozen=True)
+class _CasAdmission:
+    """What a compare-and-swap's preconditions admitted, read inside its hold:
+    the target before the write, the committer and its session-level identity,
+    the handoff record live at admission, and the holders a win invalidates."""
+
+    before: Artifact
+    agent_id: UUID
+    identity: UUID
+    admitted: TransferRecord | None
+    victim_states: dict[UUID, MESIState]
+
+
+@dataclass(frozen=True)
+class LandingClaim:
+    """A compare-and-swap committer's word that it writes the committed bytes
+    to the file after its win (#670).
+
+    ``committer`` is the caller's session-level identity, the one a plain
+    write's ``caller`` is compared with; ``probe`` is the committer's probe of
+    the file taken before it committed, or :class:`ProbeFailed` when that
+    probe raised. A win that carries one marks the artifact (see
+    :meth:`CoordinatorService.write`). Only the coordinator's routes pass one,
+    for requests that name a file: an in-process caller's bytes are already on
+    disk, or no client writes them later."""
+
+    committer: UUID
+    probe: FileProbe | ProbeFailed
+
+
+@dataclass(frozen=True)
+class _LandingMark:
+    """A win whose bytes may not have replaced the file yet: its committer,
+    the version it recorded, the committer's probe from before the commit (or
+    :class:`ProbeFailed`) and the :func:`time.monotonic` instant the mark was
+    set."""
+
+    committer: UUID
+    version: int
+    committer_probe: FileProbe | ProbeFailed
+    set_at: float
+
+
+@dataclass(frozen=True)
+class _LandingCheck:
+    """What a commit-landing check that refused nothing found: the rows whose
+    marks an admit drops, and whether one of them would have refused the
+    writer had the bound not lifted it."""
+
+    lifted: tuple[UUID, ...] = ()
+    expired: bool = False
+
+
+class WriteSignals(list[InvalidationSignal]):
+    """What :meth:`CoordinatorService.write` returns: the invalidation
+    signals, plus whether this admit passed a commit-landing mark that only
+    the bound had lifted (``commit_landing_expired_admit``)."""
+
+    def __init__(
+        self, signals: Iterable[InvalidationSignal] = (), *, commit_landing_expired_admit: bool = False
+    ) -> None:
+        super().__init__(signals)
+        self.commit_landing_expired_admit = commit_landing_expired_admit
+
+
 class CallerPrincipalUncached(Exception):
     """A ``cached_only`` caller-principal lookup that the service's in-process
     cache cannot answer.
@@ -471,8 +630,16 @@ class CoordinatorService:
         registry: RegistryBase,
         *,
         session_caps: SessionCapsConfig | None = None,
+        effect_reconciler: UUID | None = None,
     ):
         self.registry = registry
+        # The one identity that settles effect-outcome records, or ``None``.
+        # While one is named, only it may settle any key, from any process that
+        # builds its service with it, and every other settler, the key's owner
+        # included, is refused; with none named, a key's owner settles it.
+        # Passed to the registry on every settle rather than stored there, so
+        # the registry keeps no settle authority of its own.
+        self.effect_reconciler = effect_reconciler
         # Snapshot session resource bounds (SB-17 / TX-1, Unit 7 / R14). Defaults
         # to the security-calibrated :class:`SessionCapsConfig` (max_sessions,
         # max_read_set_cardinality, absolute_age_ticks); a deployment or test may
@@ -554,13 +721,18 @@ class CoordinatorService:
         # for one the durable store answered UNBOUND — the negative tier, which
         # is what lets a client that never claims (an older one, KTD15) be
         # admitted by the require-class routes without a registry read on every
-        # request. Both are safe to keep because a binding is never rebound and
-        # this service is the only writer of bindings in a coordinator process
-        # (it binds only in :meth:`claim_caller_principal`): a bound entry never
-        # goes stale, and an UNBOUND one goes stale only when this service binds
-        # the identity — which replaces it (see :meth:`_record_bind_attempt`).
-        # A second writer of bindings into the same store would not be seen
-        # here; a second read-write open of a SQLite store is refused (#453).
+        # request. A bound entry is safe to keep everywhere, because a binding
+        # is never rebound. An UNBOUND one is safe only where this service is
+        # the only writer of bindings in the store (it binds only in
+        # :meth:`claim_caller_principal`): it goes stale only when this service
+        # binds the identity — which replaces it (see
+        # :meth:`_record_bind_attempt`); a second read-write open of a SQLite
+        # store is refused (#453). A registry whose store other coordinators
+        # bind into declares it (``is_principal_store_shared``), read once
+        # here: there an UNBOUND answer is never cached, since a peer's bind
+        # would not be seen, so the cache is positive-only and a lookup of an
+        # unbound identity reads the store each time.
+        self._is_principal_store_shared = bool(getattr(registry, "is_principal_store_shared", False))
         # ``_caller_principal_binds`` counts finished bind
         # attempts, so a lookup whose durable read raced one never caches the
         # UNBOUND answer it read before that bind. Deliberately separate from
@@ -571,6 +743,15 @@ class CoordinatorService:
         self._caller_principal_lock = threading.Lock()
         self._caller_principals: dict[UUID, str | None] = {}
         self._caller_principal_binds = 0
+        # Commit-landing marks (#670), ``{artifact_id: _LandingMark}``: a
+        # compare-and-swap win recorded before its bytes replace the file.
+        # Read and written only inside a ``registry.abort_guard`` hold, the
+        # one registry lock every compare-and-swap commit and the plain-write
+        # acquire take, so a mark and a check are totally ordered without a
+        # lock of their own, and never peeked at outside it (correctness
+        # never rides the GIL). In memory only: a restart loses every mark,
+        # and no store or protocol changes.
+        self._commit_landing_marks: dict[UUID, _LandingMark] = {}
 
     def register_artifact(
         self,
@@ -1554,21 +1735,25 @@ class CoordinatorService:
         The fact the require-class routes branch on when a request presents NO
         principal (caller-principal plan, U6 / R16): an identity nobody has
         claimed belongs to a caller that predates the principal and is admitted
-        as before, while a bound one is refused as absent. A False answer from
-        the store is cached (the negative tier), and this service's own claim of
-        the identity replaces it, so an identity bound after a False answer
-        reads True at once. ``cached_only`` raises
-        :class:`CallerPrincipalUncached` where the store would be read. The
-        principal itself never leaves the service through here."""
+        as before, while a bound one is refused as absent. On a store only this
+        service binds into, a False answer from the store is cached (the
+        negative tier), and this service's own claim of the identity replaces
+        it, so an identity bound after a False answer reads True at once; on a
+        store other coordinators bind into, a False answer is read from the
+        store each time, so a peer's claim reads True at once too.
+        ``cached_only`` raises :class:`CallerPrincipalUncached` where the store
+        would be read. The principal itself never leaves the service through
+        here."""
         return self._bound_caller_principal(identity, cached_only=cached_only) is not None
 
     def _bound_caller_principal(
         self, identity: UUID, *, cached_only: bool = False
     ) -> str | None:
         """The principal bound to ``identity``, or ``None`` when it is unbound:
-        the cache, else the durable store, whose answer is cached either way —
-        a bound one because bindings are never rebound, an UNBOUND one until
-        this service binds the identity (:meth:`_record_bind_attempt`)."""
+        the cache, else the durable store. A bound answer is cached because
+        bindings are never rebound; an UNBOUND one only on a store this
+        service alone binds into, until it binds the identity
+        (:meth:`_record_bind_attempt`)."""
         with self._caller_principal_lock:
             if identity in self._caller_principals:
                 return self._caller_principals[identity]
@@ -1581,7 +1766,7 @@ class CoordinatorService:
         with self._caller_principal_lock:
             if durable is not None:
                 self._caller_principals[identity] = durable
-            elif self._caller_principal_binds == binds_before:
+            elif self._caller_principal_binds == binds_before and not self._is_principal_store_shared:
                 # setdefault, not assignment: a lookup that read the store after
                 # a bind may already have cached the bound principal, and this
                 # older UNBOUND answer must not replace it.
@@ -1664,18 +1849,20 @@ class CoordinatorService:
           mode when the effect is an artifact write and you need the window
           closed; use ESCAPING for genuine side effects, accepting the bound.
 
-        **Fail-closed (in-process typed path).** This gate is a pure in-process
-        coordinator method — it composes the typed session results directly and
-        is NOT the HTTP/CoherentVolume path, so there is no 200-body deny/degrade
-        to translate. A dead session at ANY step (``session_read`` /
-        ``session_commit`` returning ``session_invalidated``/``session_not_found``,
-        or the cut vanishing at re-validate) RAISES :class:`SessionInvalidated`
-        and NEVER fires. (If this gate were ever rebuilt over the
-        ``coherent_volume`` HTTP surface, BOTH the ``ok:false`` deny body and the
-        ``degraded:true`` 200 body would map to a raise — never proceed
-        best-effort on a degrade, learnings #3 ``coordinator-invalidation-not-
-        mutex``. The in-process typed path enforces the same fail-closed shape by
-        construction.)
+        **Fail-closed on reads and commits (in-process typed path).** This gate
+        is a pure in-process coordinator method — it composes the typed session
+        results directly and is NOT the HTTP/CoherentVolume path, so there is no
+        200-body deny/degrade to translate. A ``decide`` read through the view,
+        or (ATOMIC mode) the ``session_commit``, that finds the session dead
+        (``session_invalidated``/``session_not_found``) RAISES
+        :class:`SessionInvalidated`, and the commit writes nothing. The
+        re-validate step compares versions only and does NOT check that the
+        session is still live: in ESCAPING mode a session that ends after
+        ``decide``'s last read (for example, reaped by the liveness sweep) does
+        not stop the effect, and with no member moved the callable fires (#463).
+        (If this gate were ever rebuilt over the ``coherent_volume`` HTTP
+        surface, BOTH the ``ok:false`` deny body and the ``degraded:true`` 200
+        body would map to a raise — never proceed best-effort on a degrade.)
 
         Reason classification uses ``reason == CONSTANT`` against the wire-stable
         session reason sets, never a substring of a human message (the
@@ -1705,7 +1892,10 @@ class CoordinatorService:
 
         Raises:
             ValueError: neither or both of ``effect`` / ``commit`` supplied.
-            SessionInvalidated: the session died mid-gate (fail-closed; no fire).
+            SessionInvalidated: the session had ended when ``decide`` read
+                through the view, or (ATOMIC mode) when the commit ran, which
+                then wrote nothing. ESCAPING mode does not detect a session that
+                ends after ``decide``'s last read (#463).
         """
         if (effect is None) == (commit is None):
             raise ValueError(
@@ -1889,6 +2079,246 @@ class CoordinatorService:
                 coordinator_epoch=session.coordinator_epoch,
                 commit=outcome,
             )
+
+    # ------------------------------------------------------------------
+    # Basis check and commit: is every input still what the caller read?
+    # ------------------------------------------------------------------
+
+    def basis_member(self, artifact_id: UUID) -> BasisMemberRead:
+        """Record ``artifact_id`` as a basis member: its name, version and
+        registration, with the row's content hash and the body that hash
+        describes, when the registry holds it.
+
+        Read in one registry hold, so the version, hash and bytes describe one
+        instant, and nothing is granted: :meth:`fetch` grants a lone reader
+        EXCLUSIVE, which would then refuse the caller's own commit under the
+        basis. Raises ``CoherenceError`` for an unknown id."""
+        with self.registry.abort_guard():
+            artifact = self._require_artifact(artifact_id)
+            (row,) = [
+                found
+                for found in self.registry.basis_rows((), (artifact.name,))
+                if found.artifact_id == artifact_id
+            ]
+            # SQLite stores no body (its get_content answers b"" for any row).
+            stored = None if isinstance(self.registry, SqliteExtended) else (
+                self.registry.get_content(artifact_id)
+            )
+        described = stored is not None and (
+            artifact.content_hash is None or _body_hash(stored) == artifact.content_hash
+        )
+        member = BasisMember(artifact.name, artifact.version, row.registration)
+        return BasisMemberRead(member, artifact.content_hash, stored if described else None)
+
+    def check_basis(
+        self,
+        basis: Iterable[BasisMember],
+        *,
+        resolve: BasisResolve | None = None,
+        deadline: float | None = None,
+    ) -> BasisCheckAnswer:
+        """Whether every member of ``basis`` is still the version (and the
+        registration) the caller read, at one instant.
+
+        ``proceed`` carries every member's expected and current version;
+        ``hold`` carries every moved member in request order, one reason each,
+        and ``rederive``. The members are resolved and their rows read in one
+        registry statement under one hold of the service session lock and then
+        the registry lock, the order :meth:`begin_session` takes them. Read-only
+        and lookup-only: nothing is registered, granted or captured, and no
+        grant is consulted.
+
+        In process (no ``resolve``) every member carries the registration it
+        was read under (:meth:`basis_member` supplies it) and is found by it;
+        its path is the record's name, used only to tell a replaced member
+        (another record carries the name, or the record read carries another)
+        from a vanished one.
+
+        ``resolve(member) -> (artifact_id | None, is_tracked)`` is the
+        coordinator's request door. It runs inside the hold, once per member in
+        request order (and once for a commit's target), and finds the row the
+        member's path reaches by lookup only (never registering one), with
+        whether the path is tracked. Build it from ``find_requested`` and
+        ``is_tracked_request`` with each member's request name computed before
+        the call. The rows are then read through their registration, which on
+        the durable registry the door reads is the row id. Members it resolves
+        may omit the registration and are then compared by version only.
+
+        ``deadline`` is a :func:`time.monotonic` instant bounding the wait for
+        each lock: past it :class:`RegistryLockTimeout` is raised, naming the
+        lock that timed out, and nothing was read.
+
+        Raises ``ValueError`` for an empty basis, more than
+        :data:`BASIS_MAX_MEMBERS` members, a path or registration named twice,
+        or (in process) a member without its registration."""
+        members = _validated_basis(basis, registration_required=resolve is None)
+        with self._basis_hold(abort=None, deadline=deadline):
+            resolved = self._resolve_basis(members, resolve)
+        moved = _moved_members(resolved)
+        if moved:
+            return BasisCheckAnswer(answer=ANSWER_HOLD, moved=moved, recovery=RECOVERY_REDERIVE)
+        checked = tuple(
+            CheckedMember(r.member.path, r.member.version, r.row.version)
+            for r in resolved
+            if r.row is not None
+        )
+        return BasisCheckAnswer(answer=ANSWER_PROCEED, checked=checked)
+
+    def commit_if_basis(
+        self,
+        basis: Iterable[BasisMember],
+        target: BasisMember,
+        expected_target_version: int,
+        content: bytes | str | None = None,
+        *,
+        agent_id: UUID,
+        caller: UUID | None = None,
+        content_hash: str | None = None,
+        size_tokens: int | None = None,
+        issued_at_tick: int = 0,
+        resolve: BasisResolve | None = None,
+        abort: threading.Event | None = None,
+        deadline: float | None = None,
+        landing_claim: LandingClaim | None = None,
+    ) -> BasisCommitResult:
+        """Compare-and-swap ``target`` only while every member of ``basis``
+        is still what the caller read.
+
+        One hold of the service session lock and the registry lock covers it
+        all, in this order: classify the members and the target (exactly as
+        :meth:`check_basis`, whose ``resolve`` and ``deadline`` this takes);
+        run the compare-and-swap preconditions; then
+        ``registry.commit_cas_if_basis``, which compares the basis again inside
+        the target's own transaction and writes only the target.
+
+        ``target`` is described like a member, at ``expected_target_version``
+        (its ``version`` must be that), whether or not it is one of the
+        members; one that names a member must be that member exactly. The
+        committer is ``agent_id``, with ``caller`` its session-level identity
+        as :meth:`commit_cas` takes it. ``content`` or ``content_hash`` is
+        required; a missing hash is computed from the content.
+
+        The answer keeps basis moves and target refusals apart:
+
+        - a moved member or target: ``hold`` with every one and ``rederive``,
+          nothing written. A classification hold is decided before any
+          precondition runs;
+        - the basis held but the target's compare-and-swap was refused: ``hold``
+          with an empty ``moved`` and the refusal as ``target``. The existing
+          preconditions still raise: :class:`OccCallerTransientError`, the
+          ``CoherenceError`` for a caller holding the target EXCLUSIVE or
+          MODIFIED, and :class:`GiverFenced`;
+        - a win: ``proceed`` with ``committed``, plus the updated artifact and
+          its invalidation signals, with the handoff labelled as a commit does.
+
+        ``abort`` is the handler watchdog's: set before the registry lock is
+        won, nothing runs (``WatchdogAbandoned``).
+
+        ``landing_claim`` marks a win for the commit-landing check, inside the
+        same hold, as :meth:`commit_cas` does."""
+        registration_required = resolve is None
+        members = _validated_basis(basis, registration_required=registration_required)
+        compared = _with_target(
+            members, target, expected_target_version, registration_required=registration_required
+        )
+        write = _BasisWrite(
+            target=target,
+            agent_id=agent_id,
+            caller=caller,
+            content=content,
+            content_hash=_commit_hash(content, content_hash),
+            size_tokens=size_tokens,
+            issued_at_tick=issued_at_tick,
+            landing_claim=landing_claim,
+        )
+        with self._basis_hold(abort=abort, deadline=deadline):
+            resolved = self._resolve_basis(compared, resolve)
+            moved = _moved_members(resolved)
+            if moved:
+                return BasisCommitResult(_rederive(moved))
+            return self._commit_on_held_basis(resolved, write)
+
+    def _commit_on_held_basis(
+        self, resolved: tuple[_ResolvedMember, ...], write: _BasisWrite
+    ) -> BasisCommitResult:
+        """The commit half of :meth:`commit_if_basis`, once every compared
+        member resolved unchanged. Caller holds the basis hold. Modeled in
+        ``formal/tla/BasisGate.tla``: a change here re-runs its recipes 20-25."""
+        (target,) = [r for r in resolved if r.member == write.target]
+        target_id = target.artifact_id
+        assert target_id is not None  # an unresolved target is a classification hold
+        admission = self._admit_cas(target_id, write.agent_id, write.caller)
+        result = self.registry.commit_cas_if_basis(
+            {r.artifact_id: r.member.version for r in resolved if r.artifact_id is not None},
+            target_id,
+            write.agent_id,
+            expected_version=write.target.version,
+            content_hash=write.content_hash,
+            size_tokens=write.size_tokens,
+            content=write.content,
+            tick=write.issued_at_tick,
+        )
+        if isinstance(result, BasisMoved):
+            return BasisCommitResult(_rederive(_moved_in_transaction(resolved, result.moved)))
+        if isinstance(result, CasCorruption):
+            raise _cas_corruption(write.agent_id, target_id, write.target.version, result)
+        if isinstance(result, ConflictDetail):
+            refusal = _target_refusal(write.target.path, result)
+            return BasisCommitResult(BasisCommitAnswer(answer=ANSWER_HOLD, target=refusal))
+        updated, signals = self._settle_cas_win(admission, result, write.issued_at_tick)
+        self._mark_commit_landing(target_id, updated.version, write.landing_claim)
+        won = BasisCommitAnswer(
+            answer=ANSWER_PROCEED, committed=CommittedTarget(write.target.path, updated.version)
+        )
+        return BasisCommitResult(won, artifact=updated, signals=tuple(signals))
+
+    @contextmanager
+    def _basis_hold(
+        self, *, abort: threading.Event | None, deadline: float | None
+    ) -> Iterator[None]:
+        """The session lock, then the registry guard, as :meth:`begin_session`
+        and the atomic effect gate take them, each wait bounded by
+        ``deadline``. The session lock is released whatever the guard raises,
+        so a stalled registry or a set ``abort`` leaves no lock held."""
+        wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+        if not self._session_lock.acquire(timeout=wait):
+            raise RegistryLockTimeout(
+                "another thread held the coordinator's session lock past the "
+                "caller's deadline; nothing was read or written."
+            )
+        try:
+            with self.registry.abort_guard(abort, deadline=deadline):
+                yield
+        finally:
+            self._session_lock.release()
+
+    def _resolve_basis(
+        self, members: tuple[BasisMember, ...], resolve: BasisResolve | None
+    ) -> tuple[_ResolvedMember, ...]:
+        """Find and classify every member by lookup only, reading their rows
+        in one registry statement. Caller holds the basis hold."""
+        if resolve is None:
+            rows = self.registry.basis_rows(
+                [m.registration for m in members if m.registration is not None],
+                [m.path for m in members],
+            )
+            by_registration = {row.registration: row for row in rows}
+            return tuple(
+                _by_registration(m, by_registration.get(m.registration or ""), rows)
+                for m in members
+            )
+        looked_up = [resolve(member) for member in members]
+        found_ids = {artifact_id for artifact_id, _ in looked_up if artifact_id is not None}
+        rows = self.registry.basis_rows([row_registration(i) for i in found_ids], ())
+        by_id = {row.artifact_id: row for row in rows}
+        return tuple(
+            _classified(
+                member,
+                None if artifact_id is None else by_id.get(artifact_id),
+                is_tracked=is_tracked,
+            )
+            for member, (artifact_id, is_tracked) in zip(members, looked_up)
+        )
 
     # ------------------------------------------------------------------
     # Session pin lifetime — heartbeat lease + liveness sweep (Unit 5 / R4)
@@ -2187,7 +2617,8 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         caller: UUID | None = None,
         if_unheld: bool = False,
-    ) -> list[InvalidationSignal]:
+        editor_probe: FileProbe | ProbeFailed | None = None,
+    ) -> WriteSignals:
         """Request write ownership by invalidating peers and granting EXCLUSIVE.
 
         Wrapped in :meth:`registry.abort_guard` (finding A6): if the handler
@@ -2206,7 +2637,31 @@ class CoordinatorService:
         with :class:`OtherHolder`, and nothing changes. The check runs inside
         the same hold as the grant, so two such writers never both win, among
         the writers of this one service: a second read-write registry on the
-        same store is outside that hold."""
+        same store is outside that hold.
+
+        ``editor_probe`` is the writer's probe of its file, taken outside the
+        hold, or :class:`ProbeFailed`; ``None`` (the default) skips the
+        commit-landing check (#670), as for an in-process writer. With one,
+        the write is refused with :class:`CommitLanding`, before the
+        other-holder check and before anything changes, while a commit-landing
+        mark on the artifact or another row of its fold bucket is in force and
+        ``caller`` (or ``agent_id``) is not the mark's committer. The
+        committer's own write is never refused. A mark is in force until the
+        first of: the artifact's version moves; a probe taken after the mark
+        was set shows a different file than the committer's probe did (a
+        failed probe shows nothing, and a mark whose committer's probe failed
+        is lifted by no probe); ``COMMIT_LANDING_TTL_SEC`` passes since it was
+        set. The refusal's ``expires_in_sec`` is the whole-second ceiling of
+        the time left.
+
+        Returns the invalidation signals as a :class:`WriteSignals`, a list.
+        Its ``commit_landing_expired_admit`` is True when this admit passed a
+        mark that would have refused it and that only the bound lifted: the
+        one sign that a commit never landed, or landed after the bound and
+        overwrote this write. An admit drops the lifted marks it passed, so
+        each is reported once; a refused write drops none, and the
+        committer's own admit leaves a mark only the bound lifted for the
+        next writer it would have refused."""
         with self.registry.abort_guard(abort):
             return self._write_impl(
                 agent_id=agent_id,
@@ -2214,6 +2669,7 @@ class CoordinatorService:
                 issued_at_tick=issued_at_tick,
                 caller=caller,
                 if_unheld=if_unheld,
+                editor_probe=editor_probe,
             )
 
     def _write_impl(
@@ -2224,18 +2680,30 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         caller: UUID | None = None,
         if_unheld: bool = False,
-    ) -> list[InvalidationSignal]:
+        editor_probe: FileProbe | ProbeFailed | None = None,
+    ) -> WriteSignals:
         artifact = self._require_artifact(artifact_id)
         identity = caller if caller is not None else agent_id
         # Before the acquire: a giver's re-acquire must never invalidate
         # the successor's read and then meet it as another holder. Every row
         # of the fold bucket, since the acquire demotes the writers of all.
         self._refuse_bucket_giver(artifact_id, identity)
+        # Before the first state write too, so a refusal changes nothing.
+        landing = (
+            _LandingCheck()
+            if editor_probe is None
+            else self._refuse_commit_landing(artifact, identity, editor_probe)
+        )
         admitted = self._live_transfer_record(artifact_id)
         if if_unheld:
             # Before the first state write, so a refusal changes nothing,
             # transfer labels included.
             self._refuse_other_holder(artifact_id, agent_id)
+        # Every refusal has passed. Only an admit drops the lifted marks, so
+        # one the bound lifted is still there for the next admit to count if
+        # this write was refused.
+        for row_id in landing.lifted:
+            del self._commit_landing_marks[row_id]
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2274,7 +2742,7 @@ class CoordinatorService:
         self.registry.clear_agent_transient(artifact_id, agent_id)
         self._validate_single_writer(artifact_id)
         self._label_live_transfer(admitted, identity)
-        return signals
+        return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
 
     def upgrade(
         self,
@@ -2299,6 +2767,10 @@ class CoordinatorService:
         caller: UUID | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]]:
         """Commit modified content under the A6 abort guard (see _commit_impl).
+
+        The commit records ``content_hash`` as given, or the hash of
+        ``content`` when none is given, so a caller that passes a stand-in
+        body must pass the hash of the bytes it committed.
 
         ``caller`` is the caller's session-level identity; ``None``
         compares ``agent_id`` itself."""
@@ -2369,6 +2841,7 @@ class CoordinatorService:
                 **pair,
             )
 
+        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2381,7 +2854,7 @@ class CoordinatorService:
             id=artifact.id,
             name=artifact.name,
             version=next_version,
-            content_hash=content_hash if content_hash is not None else artifact.content_hash,
+            content_hash=commit_hash,
             size_tokens=size_tokens if size_tokens is not None else artifact.size_tokens,
             depends_on=artifact.depends_on,
         )
@@ -2430,7 +2903,6 @@ class CoordinatorService:
                     victim_state=state,
                 )
             )
-        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
         self.registry.set_agent_state(
             artifact_id, agent_id, MESIState.MODIFIED,
             trigger="commit", tick=issued_at_tick, content_hash=commit_hash,
@@ -2451,11 +2923,17 @@ class CoordinatorService:
         content: bytes | str | None = None,
         abort: threading.Event | None = None,
         caller: UUID | None = None,
+        landing_claim: LandingClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit under the A6 abort guard (see _commit_cas_impl).
 
         ``caller`` is the caller's session-level identity; ``None``
-        compares ``agent_id`` itself, so a library agent is unchanged."""
+        compares ``agent_id`` itself, so a library agent is unchanged.
+
+        ``landing_claim`` marks a win, inside the same hold, so that until
+        its bytes reach the file another session's plain write that brings a
+        probe is refused (see :meth:`write`). A newer win on the artifact
+        replaces the mark. Without a claim nothing is marked."""
         with self.registry.abort_guard(abort):
             return self._commit_cas_impl(
                 agent_id=agent_id,
@@ -2466,6 +2944,7 @@ class CoordinatorService:
                 size_tokens=size_tokens,
                 content=content,
                 caller=caller,
+                landing_claim=landing_claim,
             )
 
     def _commit_cas_impl(
@@ -2479,6 +2958,7 @@ class CoordinatorService:
         size_tokens: int | None = None,
         content: bytes | str | None = None,
         caller: UUID | None = None,
+        landing_claim: LandingClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit via an atomic version-checked CAS.
 
@@ -2542,6 +3022,35 @@ class CoordinatorService:
             CoherenceError: artifact missing, caller in M/E (use ``commit``), or
                 the registry reported corruption (all non-retryable).
         """
+        admission = self._admit_cas(artifact_id, agent_id, caller)
+        result = self.registry.commit_cas(
+            artifact_id,
+            agent_id,
+            expected_version=expected_version,
+            content_hash=content_hash,
+            size_tokens=size_tokens,
+            content=content,
+            tick=issued_at_tick,
+        )
+
+        if isinstance(result, CasCorruption):
+            raise _cas_corruption(agent_id, artifact_id, expected_version, result)
+        if isinstance(result, ConflictDetail):
+            # Typed retry-eligible conflict: no mutation happened in the
+            # registry, so emit no invalidation signals and surface it as-is.
+            return result
+        updated, signals = self._settle_cas_win(admission, result, issued_at_tick)
+        self._mark_commit_landing(artifact_id, updated.version, landing_claim)
+        return updated, signals
+
+    def _admit_cas(
+        self, artifact_id: UUID, agent_id: UUID, caller: UUID | None
+    ) -> _CasAdmission:
+        """The compare-and-swap preconditions the registry leaves to the
+        service (see :meth:`_commit_cas_impl`), and what a win is settled
+        against. Raises :class:`OccCallerTransientError`, ``CoherenceError``
+        or :class:`GiverFenced` as that method documents. Caller holds the
+        abort guard."""
         artifact = self._require_artifact(artifact_id)
 
         if self.registry.get_agent_transient(artifact_id, agent_id) is not None:
@@ -2554,10 +3063,10 @@ class CoordinatorService:
             )
 
         agent_state = self.registry.get_agent_state(artifact_id, agent_id)
-        if agent_state in {MESIState.EXCLUSIVE, MESIState.MODIFIED}:
+        if agent_state in _M_OR_E_STATES:
             raise CoherenceError(
                 f"commit_cas_not_allowed agent={agent_id} artifact={artifact_id} "
-                f"state={agent_state} reason=occ_is_shared_or_invalid_only "
+                f"state={agent_state} reason={OCC_IS_SHARED_OR_INVALID_ONLY_REASON} "
                 f"(use commit() for an EXCLUSIVE/MODIFIED holder)"
             )
 
@@ -2570,50 +3079,40 @@ class CoordinatorService:
         # The abort guard keeps this snapshot consistent with the result for
         # registry writes made through this process.
         victim_states = self.registry.get_state_map(artifact_id)
-        result = self.registry.commit_cas(
-            artifact_id,
-            agent_id,
-            expected_version=expected_version,
-            content_hash=content_hash,
-            size_tokens=size_tokens,
-            content=content,
-            tick=issued_at_tick,
-        )
+        return _CasAdmission(artifact, agent_id, identity, admitted, victim_states)
 
-        if isinstance(result, CasCorruption):
-            raise CoherenceError(
-                f"commit_cas_corruption agent={agent_id} artifact={artifact_id} "
-                f"expected_version={expected_version} "
-                f"current_version={result.current_version} "
-                f"(expected > current — corruption or multi-coordinator violation)"
-            )
-        if isinstance(result, ConflictDetail):
-            # Typed retry-eligible conflict: no mutation happened in the
-            # registry, so emit no invalidation signals and surface it as-is.
-            return result
-
-        updated, invalidated_ids = result
+    def _settle_cas_win(
+        self,
+        admission: _CasAdmission,
+        win: tuple[Artifact, list[UUID]],
+        issued_at_tick: int,
+    ) -> tuple[Artifact, list[InvalidationSignal]]:
+        """A compare-and-swap win's signals, single-writer check and handoff
+        label, as every compare-and-swap commit settles one. Caller holds the
+        abort guard."""
+        updated, invalidated_ids = win
+        artifact_id = admission.before.id
         # Defense-in-depth: the CAS computed N+1 atomically; assert it did not
         # regress (NOT the concurrency guard — that was the version check).
-        check_monotonic_version(artifact.version, updated.version)
+        check_monotonic_version(admission.before.version, updated.version)
         signals = [
             InvalidationSignal(
                 artifact_id=artifact_id,
                 new_version=updated.version,
                 issued_at_tick=issued_at_tick,
-                issuer_agent_id=agent_id,
+                issuer_agent_id=admission.agent_id,
                 victim_agent_id=invalidated_id,
                 # A second registry writer (only where no single-writer lock
                 # holds, #453) may add a peer after the snapshot and before the
                 # commit result is returned.  The commit has
                 # still landed; preserve that success and report the state as
                 # unknown instead of turning it into a KeyError.
-                victim_state=victim_states.get(invalidated_id),
+                victim_state=admission.victim_states.get(invalidated_id),
             )
             for invalidated_id in invalidated_ids
         ]
         self._validate_single_writer(artifact_id)
-        self._label_live_transfer(admitted, identity)
+        self._label_live_transfer(admission.admitted, admission.identity)
         return updated, signals
 
     def commit_all(
@@ -2624,6 +3123,7 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
         caller: UUID | None = None,
+        landing_claims: Mapping[UUID, LandingClaim] | None = None,
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         """Atomic multi-artifact publish (SB-18) under the A6 abort guard.
 
@@ -2638,10 +3138,18 @@ class CoordinatorService:
         compares ``agent_id`` itself. A member the caller handed off under a live
         record refuses the whole batch with :class:`GiverFenced`; a WIN labels
         each member's live record completed or overtaken.
+
+        ``landing_claims`` maps a member's artifact id to its claim: a WIN
+        marks each claimed member inside the same hold, as :meth:`commit_cas`
+        marks its artifact. A member without a claim is not marked.
         """
         with self.registry.abort_guard(abort):
             return self._commit_all_impl(
-                agent_id=agent_id, writes=writes, issued_at_tick=issued_at_tick, caller=caller
+                agent_id=agent_id,
+                writes=writes,
+                issued_at_tick=issued_at_tick,
+                caller=caller,
+                landing_claims=landing_claims or {},
             )
 
     def _commit_all_impl(
@@ -2651,6 +3159,7 @@ class CoordinatorService:
         writes: Mapping[UUID, CommitAllEntry],
         issued_at_tick: int = 0,
         caller: UUID | None = None,
+        landing_claims: Mapping[UUID, LandingClaim],
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         if not writes:
             raise CoherenceError("commit_all requires a non-empty write-set")
@@ -2711,6 +3220,7 @@ class CoordinatorService:
                     )
                 )
             self._validate_single_writer(art_id)
+            self._mark_commit_landing(art_id, new_version, landing_claims.get(art_id))
         for record in admitted.values():
             self._label_live_transfer(record, identity)
         return result, signals
@@ -2723,6 +3233,7 @@ class CoordinatorService:
         caller: UUID,
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
+        landing_claims: Mapping[UUID, LandingClaim] | None = None,
     ) -> (
         tuple[MultiCommitResult, list[InvalidationSignal]]
         | MultiCommitConflict
@@ -2744,6 +3255,9 @@ class CoordinatorService:
         ``artifact_not_in_cut`` (the whole batch is rejected). Outcome maps
         ``commit_all`` verbatim (WIN → ``(result, signals)``; HELD →
         ``MultiCommitConflict``; corruption RAISES).
+
+        ``landing_claims`` passes to :meth:`commit_all` unchanged: a claim
+        names the caller as committer, never the token-derived committer id.
         """
         if not writes:
             raise CoherenceError("session_commit_all requires a non-empty write-set")
@@ -2782,6 +3296,7 @@ class CoordinatorService:
             issued_at_tick=issued_at_tick,
             abort=abort,
             caller=caller,
+            landing_claims=landing_claims,
         )
 
     def create_workspace_checkpoint(
@@ -3534,6 +4049,53 @@ class CoordinatorService:
                 if peer_id != agent_id and state in _M_OR_E_STATES:
                     raise OtherHolder(artifact_id, peer_id)
 
+    def _mark_commit_landing(
+        self, artifact_id: UUID, version: int, claim: LandingClaim | None
+    ) -> None:
+        """Mark a compare-and-swap win that carries a landing claim, replacing
+        any earlier mark on the artifact. Caller holds the win's own abort
+        guard, so no plain write's check runs between the win and its mark."""
+        if claim is not None:
+            self._commit_landing_marks[artifact_id] = _LandingMark(
+                claim.committer, version, claim.probe, time.monotonic()
+            )
+
+    def _refuse_commit_landing(
+        self, artifact: Artifact, identity: UUID, probe: FileProbe | ProbeFailed
+    ) -> _LandingCheck:
+        """Raise :class:`CommitLanding` when a mark on ``artifact``, or on
+        another row of its fold bucket, is in force and ``identity`` is not
+        its committer. Otherwise answer the lifted marks the write drops once
+        admitted, and whether one that would have refused ``identity`` was
+        lifted by the bound alone. Changes nothing. Caller holds the abort
+        guard."""
+        # Most writes meet no mark at all: skip the fold-bucket query then.
+        if not self._commit_landing_marks:
+            return _LandingCheck()
+        now = time.monotonic()
+        # Read at check time, so the bound has one home.
+        bound = commit_landing.COMMIT_LANDING_TTL_SEC
+        lifted: list[UUID] = []
+        expired = False
+        for row_id in (artifact.id, *self._fold_bucket_peers(artifact.id)):
+            mark = self._commit_landing_marks.get(row_id)
+            if mark is None:
+                continue
+            if _landing_shown(mark, self.registry.get_artifact(row_id), probe):
+                lifted.append(row_id)
+            elif mark.committer == identity:
+                # Never refused by its own mark, so its admit past the bound
+                # is no sign the commit failed to land: the mark stays for
+                # the next writer it would have refused to count.
+                continue
+            elif now - mark.set_at >= bound:
+                lifted.append(row_id)
+                expired = True
+            else:
+                expires_in_sec = math.ceil(bound - (now - mark.set_at))
+                raise CommitLanding(artifact.name, mark.version, expires_in_sec)
+        return _LandingCheck(tuple(lifted), expired)
+
     def _fold_bucket_peers(self, artifact_id: UUID) -> list[UUID]:
         """The artifact's fold-bucket siblings; none on a registry that keeps
         names exact (the in-memory one keeps no index)."""
@@ -3630,6 +4192,122 @@ class CoordinatorService:
                 return _verb_answer(record)
             self.registry.set_transfer_status(artifact_id, status)
             return _verb_answer(replace(record, status=status, counterparty=None))
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records: a caller-owned key names one external effect
+    # (a payment, a deploy, a message). A begin records it before the effect
+    # runs, a settle records the outcome the caller reconciled after it, and
+    # a read returns the record. The registry decides every answer; these
+    # verbs add no decision of their own.
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        caller: UUID,
+        begun_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``, before it runs.
+
+        ``caller`` is the caller principal's session-level identity, as the
+        transfer verbs take it. It becomes the record's owner, the identity
+        that may settle the key while no reconciler is named (see
+        :meth:`effect_settle`). ``begun_at`` is wall-clock epoch seconds. The
+        answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        Branch on its type, never on ``record.state``.
+
+        ``abort`` is the handler watchdog's: set before the registry lock is
+        won, nothing is written (``WatchdogAbandoned``) and the key stays
+        fresh.
+
+        Raises:
+            EffectRecordUnsupported: the registry keeps no effect records.
+                Nothing reached it, and no record is kept here instead.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_begin(
+                key,
+                payload_digest=payload_digest,
+                basis_members=basis_members,
+                owner=caller,
+                begun_at=begun_at,
+            )
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        caller: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        abort: threading.Event | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome ``caller`` reconciled for ``key``, after the
+        effect: ``settled_as`` (``confirmed`` or ``rejected``) at
+        ``settled_at`` (wall-clock epoch seconds), with ``evidence_digest``,
+        the lowercase SHA-256 hex digest ``caller`` computed over its own
+        proof that the effect was applied or, for ``rejected``, was not. The
+        proof itself never reaches the library.
+
+        ``caller`` is the settler, stored on the record. While
+        :attr:`effect_reconciler` is named, only it may settle
+        (``effect_reconciler_only`` otherwise); with none named, only the
+        identity that began the key may (``effect_not_owner`` otherwise). The
+        answer is the registry's, as it built it: see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        ``abort`` as for :meth:`effect_begin`: set before the lock is won,
+        the record is left as it was.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.effect_settle(
+                key,
+                settler=caller,
+                settled_as=settled_as,
+                evidence_digest=evidence_digest,
+                settled_at=settled_at,
+                reconciler=self.effect_reconciler,
+            )
+
+    def get_effect_record(
+        self, key: str, *, abort: threading.Event | None = None
+    ) -> EffectRecord | None:
+        """The record for ``key``, or ``None`` for a key never begun, as the
+        registry returned it. Read-only. ``abort`` as for
+        :meth:`effect_begin`.
+
+        Raises:
+            EffectRecordUnsupported: as for :meth:`effect_begin`.
+            EffectInputInvalid: a key outside the effect key bound; the
+                error never repeats the key.
+        """
+        store = self._effect_store()
+        with self.registry.abort_guard(abort):
+            return store.get_effect_record(key)
+
+    def _effect_store(self) -> EffectRecordStore:
+        """The registry as an effect-record store, or
+        :class:`EffectRecordUnsupported` before any call reaches it. Never a
+        record kept in this process instead: one lost with the process would
+        admit the same key again."""
+        registry = self.registry
+        if not isinstance(registry, EffectRecordStore):
+            raise EffectRecordUnsupported(
+                f"the registry in use ({type(registry).__name__}) keeps no effect records"
+            )
+        return registry
 
     def invalidate(
         self,
@@ -3822,10 +4500,17 @@ class CoordinatorService:
         Returns [] when the artifact is absent (silent no-op for the caller).
 
         The existence check, the holder enumeration and the removal run under
-        one :meth:`registry.abort_guard` hold (U5), so the emitted signals
-        match the holders that actually existed at the instant of removal — a
-        grant established between the enumeration and the remove can neither
-        be missed nor phantom-signalled.
+        one :meth:`registry.abort_guard` hold. On a registry only this process
+        writes, that hold makes the emitted signals match the holders that
+        existed at the instant of removal — a grant established between the
+        enumeration and the remove can neither be missed nor phantom-signalled.
+        On a store another process also writes, which this release does not
+        support (a second coordinator on one networked store, or a second SQLite
+        writer where ``flock`` does not exist), the hold serializes this process
+        only: a grant made by that process between the enumeration and the
+        removal gets no signal, a holder released there in between is
+        still signalled, and a commit landing in between leaves the signals
+        naming the version read before it.
         """
         with self.registry.abort_guard():
             if not self.registry.has_artifact(artifact_id):
@@ -4064,6 +4749,28 @@ def _verb_answer(record: TransferRecord, *, reason: str | None = None) -> Transf
     )
 
 
+def _landing_shown(
+    mark: _LandingMark, row: Artifact | None, probe: FileProbe | ProbeFailed
+) -> bool:
+    """Whether a rule other than the bound lifts ``mark``: its row's version
+    moved (or the row is gone), or ``probe`` was taken after the mark was set
+    and shows a different file than the committer's probe did. Every volume
+    compare-and-swap renames a fresh file over the target, so a landing always
+    changes the file's identity. A probe taken before the mark cannot show
+    that commit landing, and a failed probe shows nothing. When the
+    committer's own probe failed there is nothing to compare with, so no probe
+    lifts the mark. A content hash never lifts a mark: bytes identical to the
+    file's would match before the rename."""
+    if row is None or row.version != mark.version:
+        return True
+    return (
+        isinstance(probe, FileProbe)
+        and isinstance(mark.committer_probe, FileProbe)
+        and probe.taken_at > mark.set_at
+        and probe != mark.committer_probe
+    )
+
+
 def _invalidation_transient_for_state(state: MESIState) -> TransientState | None:
     if state == MESIState.SHARED:
         return TransientState.SIA
@@ -4072,3 +4779,194 @@ def _invalidation_transient_for_state(state: MESIState) -> TransientState | None
     if state == MESIState.MODIFIED:
         return TransientState.MSA
     return None
+
+
+def _cas_corruption(
+    agent_id: UUID, artifact_id: UUID, expected_version: int, result: CasCorruption
+) -> CoherenceError:
+    """The non-retryable error a compare-and-swap that saw corruption raises."""
+    return CoherenceError(
+        f"commit_cas_corruption agent={agent_id} artifact={artifact_id} "
+        f"expected_version={expected_version} "
+        f"current_version={result.current_version} "
+        f"(expected > current — corruption or multi-coordinator violation)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Basis check and commit: validation, classification and answers
+# ---------------------------------------------------------------------------
+
+
+def _validated_basis(
+    basis: Iterable[BasisMember], *, registration_required: bool
+) -> tuple[BasisMember, ...]:
+    """The basis as a tuple, or ``ValueError`` for one no answer could
+    describe: empty, past :data:`BASIS_MAX_MEMBERS`, a member without the
+    registration it is found by, or a path or registration named twice (one
+    row would then carry two comparands)."""
+    members = tuple(basis)
+    if not members:
+        raise ValueError("a basis names at least one member")
+    if len(members) > BASIS_MAX_MEMBERS:
+        raise ValueError(f"a basis names at most {BASIS_MAX_MEMBERS} members, got {len(members)}")
+    if registration_required and any(member.registration is None for member in members):
+        raise ValueError(
+            "every member needs the registration it was read under: in process "
+            "a member is found by it"
+        )
+    paths = [member.path for member in members]
+    registrations = [m.registration for m in members if m.registration is not None]
+    if len(set(paths)) != len(paths) or len(set(registrations)) != len(registrations):
+        raise ValueError("a basis names each path and each registration once")
+    return members
+
+
+def _with_target(
+    members: tuple[BasisMember, ...],
+    target: BasisMember,
+    expected_target_version: int,
+    *,
+    registration_required: bool,
+) -> tuple[BasisMember, ...]:
+    """Every member a commit compares: the basis, plus the target when it is
+    not one of the members. A target compares at ``expected_target_version``
+    whether or not it is a member; one that names a member (its path or its
+    registration) must be that member exactly, so one row never carries two
+    comparands."""
+    if target.version != expected_target_version:
+        raise ValueError(
+            f"the target is described at version {target.version} but expected "
+            f"at version {expected_target_version}"
+        )
+    if registration_required and target.registration is None:
+        raise ValueError("the target needs the registration it was read under")
+    named = [
+        member
+        for member in members
+        if member.path == target.path
+        or (target.registration is not None and member.registration == target.registration)
+    ]
+    if not named:
+        return (*members, target)
+    if named != [target]:
+        raise ValueError(
+            "the target names a member but disagrees with its path, version, "
+            "registration or content hash"
+        )
+    return members
+
+
+def _commit_hash(content: bytes | str | None, content_hash: str | None) -> str:
+    """The hash a commit records: the given one, or the content's. Neither,
+    two that disagree, or a given one no member could name (not 64
+    lowercase hex) is a malformed call."""
+    if content is None:
+        if content_hash is None:
+            raise ValueError("a commit under a basis needs content or content_hash")
+        if not (isinstance(content_hash, str) and SHA256_HEX_RE.match(content_hash)):
+            raise ValueError(f"content_hash must be 64 lowercase hex characters, got {content_hash!r}")
+        return content_hash
+    computed = _body_hash(content)
+    if content_hash is not None and content_hash != computed:
+        raise ValueError("content_hash is not the hash of content")
+    return computed
+
+
+def _body_hash(body: bytes | str) -> str:
+    """:func:`compute_content_hash` of a body, ``bytes`` included (the same
+    digest as the text those bytes encode)."""
+    if isinstance(body, str):
+        return compute_content_hash(body)
+    return sha256_hex(body)
+
+
+def _classified(
+    member: BasisMember,
+    row: BasisRow | None,
+    *,
+    is_tracked: bool,
+    name_held_by_other_record: bool = False,
+) -> _ResolvedMember:
+    resolved = None if row is None else ResolvedRow(row.version, row.registration)
+    reason = classify_member(
+        recorded_version=member.version,
+        recorded_registration=member.registration,
+        is_tracked=is_tracked,
+        row=resolved,
+        name_held_by_other_record=name_held_by_other_record,
+    )
+    if reason is None and row is not None:
+        reason = _content_reason(member.content_hash, row.content_hash)
+    return _ResolvedMember(member, None if row is None else row.artifact_id, resolved, reason)
+
+
+def _content_reason(named: str | None, recorded: str | None) -> str | None:
+    if named is None:
+        return None
+    if not coordinator_holds_content_claim(recorded):
+        return HOLD_CONTENT_CLAIM_ABSENT
+    return None if recorded == named else BASIS_MEMBER_CONTENT_DIFFERS
+
+
+def _by_registration(
+    member: BasisMember, found: BasisRow | None, rows: list[BasisRow]
+) -> _ResolvedMember:
+    """Classify a member found by its registration. In process nothing is out
+    of policy, so every member is tracked."""
+    if found is not None and found.name == member.path:
+        return _classified(member, found, is_tracked=True)
+    # The path no longer names the record that was read: that record is gone,
+    # or carries another name. Another record carrying the path, or the record
+    # read carrying another name, makes it a replacement rather than a vanish.
+    replaced = found is not None or any(row.name == member.path for row in rows)
+    return _classified(member, None, is_tracked=True, name_held_by_other_record=replaced)
+
+
+def _moved_members(resolved: tuple[_ResolvedMember, ...]) -> tuple[MovedMember, ...]:
+    """Every member that moved, in request order, never only the first."""
+    return tuple(
+        MovedMember(
+            r.member.path, r.member.version, None if r.row is None else r.row.version, r.reason
+        )
+        for r in resolved
+        if r.reason is not None
+    )
+
+
+def _moved_in_transaction(
+    resolved: tuple[_ResolvedMember, ...], moved: Mapping[UUID, int | None]
+) -> tuple[MovedMember, ...]:
+    """The members a commit's own transaction found moved (a writer outside
+    the service's hold), each labelled by the classifier from the version the
+    transaction saw. The row is the one the hold resolved, so its registration
+    is unchanged; only its version moved, or it is gone."""
+    relabelled = []
+    for r in resolved:
+        if r.artifact_id not in moved or r.row is None:
+            continue
+        current = moved[r.artifact_id]
+        reason = classify_member(
+            recorded_version=r.member.version,
+            recorded_registration=r.member.registration,
+            is_tracked=True,
+            row=None if current is None else replace(r.row, version=current),
+        )
+        relabelled.append(MovedMember(r.member.path, r.member.version, current, reason))
+    return tuple(relabelled)
+
+
+def _rederive(moved: tuple[MovedMember, ...]) -> BasisCommitAnswer:
+    return BasisCommitAnswer(answer=ANSWER_HOLD, moved=moved, recovery=RECOVERY_REDERIVE)
+
+
+def _target_refusal(path: str, detail: ConflictDetail) -> TargetRefusal:
+    """A refused target compare-and-swap as the commit answer carries it,
+    apart from the basis members."""
+    return TargetRefusal(
+        path=path,
+        reason=detail.reason,
+        current_version=detail.current_version,
+        captured_generation=detail.captured_generation,
+        owner_generation=detail.owner_generation,
+    )

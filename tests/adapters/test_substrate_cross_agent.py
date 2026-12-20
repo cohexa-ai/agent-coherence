@@ -18,6 +18,7 @@ token-identity logic both real bindings use.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import hashlib
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -37,6 +39,7 @@ import ccs.adapters.substrate as substrate_module
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
+from ccs.adapters.coherent_row import CoherentRow
 from ccs.adapters.substrate import (
     CasConflict,
     CasUnknown,
@@ -49,10 +52,13 @@ from ccs.adapters.substrate import (
     ReconcileVerdict,
     SubstrateCoordinatorSession,
 )
+from ccs.cli._coherence_client import CoordinatorUnavailable
 from ccs.cli._coherence_client import get as coordinator_get
 from ccs.core.exceptions import (
+    BIND_CAUSE_BACKEND_MISMATCH,
     COMMIT_UNCONFIRMED_REASON,
     VERSION_MISMATCH_REASON,
+    BackendBindRefused,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
@@ -64,6 +70,8 @@ from ccs.core.exceptions import (
     ViewWedged,
 )
 from ccs.core.substrate import CapabilityDescriptor, Tier
+from ccs.testing.substrate_conformance import ConformanceSubstrate, InMemoryBinding
+from tests.adapters.test_coherent_row import _FakeConnection
 from tests.coherence_link_helpers import plant_link
 from tests.coordinator_helpers import serve_in_process
 from tests.loopback_helpers import refused_endpoint, refusing_port
@@ -224,6 +232,120 @@ def _agent(
 
 def _session(tmp_path: Path, fast_cfg: LifecycleConfig) -> SubstrateCoordinatorSession:
     return SubstrateCoordinatorSession(tmp_path, managed=("**",), config=fast_cfg)
+
+
+# --- the store a joined coordinator serves from --------------------------------
+
+_POSTGRES_URL = "postgresql://app:hunter2@db.invalid/ccs"
+
+
+@contextlib.contextmanager
+def _a_sqlite_coordinator(root: Path, cfg: LifecycleConfig) -> Iterator[None]:
+    """A coordinator serving ``root`` from SQLite, started by a session whose
+    environment selects nothing. Its ``/status`` names no ``registry_backend``."""
+    starter = _session(root, cfg)
+    try:
+        assert "registry_backend" not in coordinator_get(starter._endpoint, "/status")
+        yield
+    finally:
+        stop_coordinator(root)
+
+
+def _status_answers(monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]) -> None:
+    """The default ``/status`` tier answers ``answer(the real answer)``; every
+    other GET is untouched."""
+    real_get = substrate_module._coordinator_get
+
+    def get(endpoint, path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        doc = real_get(endpoint, path, **kwargs)
+        return answer(doc) if path == "/status" else doc
+
+    monkeypatch.setattr(substrate_module, "_coordinator_get", get)
+
+
+def _recorded_claims(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """One session id per principal claim a session sends from now on."""
+    claims: list[str] = []
+    real_claim = substrate_module.claim_caller_principal
+
+    def claim(endpoint, session_id, mint_nonce):  # noqa: ANN001, ANN202
+        claims.append(session_id)
+        return real_claim(endpoint, session_id, mint_nonce)
+
+    monkeypatch.setattr(substrate_module, "claim_caller_principal", claim)
+    return claims
+
+
+def _assert_shows_no_url(err: BackendBindRefused) -> None:
+    for text in (str(err), repr(err)):
+        assert "hunter2" not in text and "db.invalid" not in text, text
+
+
+def test_a_postgres_selected_session_refuses_to_join_a_coordinator_serving_from_sqlite(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``CCS_REGISTRY_URL`` set, and the coordinator already running for the
+    workspace serves from SQLite: the session raises the refusal with cause
+    ``backend_mismatch`` before it claims a principal, and shows no part of the
+    URL. Prevents a Postgres-selected session writing through a SQLite store."""
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        claims = _recorded_claims(monkeypatch)
+        with pytest.raises(BackendBindRefused) as raised:
+            _session(tmp_path, fast_cfg)
+        assert claims == []
+    assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "serves this workspace from SQLite" in str(raised.value)
+    _assert_shows_no_url(raised.value)
+
+
+def test_a_postgres_selected_session_joins_a_coordinator_whose_status_names_postgres(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the same join goes through once ``/status`` names Postgres."""
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _status_answers(monkeypatch, lambda doc: {**doc, "registry_backend": "postgres"})
+        claims = _recorded_claims(monkeypatch)
+        session = _session(tmp_path, fast_cfg)
+        assert claims == [session.session_id]
+
+
+def _status_lost(doc: dict) -> object:
+    raise CoordinatorUnavailable("scripted: no answer")
+
+
+@pytest.mark.parametrize("answer", [_status_lost, lambda doc: [doc]], ids=["no_answer", "not_a_json_object"])
+def test_a_postgres_selected_session_that_cannot_read_status_refuses_as_cannot_tell(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]
+) -> None:
+    """A ``/status`` the session cannot read says nothing about the store, so a
+    Postgres-selected session refuses, saying it cannot tell. Prevents an
+    unreadable answer counting as a match."""
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _status_answers(monkeypatch, answer)
+        with pytest.raises(BackendBindRefused) as raised:
+            _session(tmp_path, fast_cfg)
+    assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "cannot tell which store the running coordinator serves from" in str(raised.value)
+    _assert_shows_no_url(raised.value)
+
+
+def test_a_session_with_no_url_reads_no_status_when_it_joins(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing selected the join is as before: the session reads no
+    ``/status`` at all."""
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator(tmp_path, fast_cfg):
+        reads: list[str] = []
+        _status_answers(monkeypatch, lambda doc: reads.append("status") or doc)
+        _session(tmp_path, fast_cfg)
+    assert reads == []
 
 
 @pytest.mark.parametrize("name", ["tracked.yaml", "strict_mode.yaml"])
@@ -2640,4 +2762,83 @@ def test_a_2xx_that_is_not_an_object_is_unreachable_on_a_read_and_unconfirmed_on
     finally:
         httpd.shutdown()
         httpd.server_close()
+        stop_coordinator(tmp_path)
+
+
+# --- the refusal result: what a lost compare-and-set reports ------------------
+
+
+def test_a_refusal_reports_no_token_unless_the_binding_read_one() -> None:
+    assert CasConflict().current_token is None
+
+
+def test_a_refusal_takes_its_token_by_keyword_only() -> None:
+    """A positional token reads like the comparand the caller lost with, so the
+    field refuses one."""
+    with pytest.raises(TypeError):
+        CasConflict("5")  # type: ignore[misc]
+
+
+def test_a_refusal_with_a_token_is_not_equal_to_a_bare_refusal() -> None:
+    """Callers that compared a result with ``CasConflict()`` must use isinstance
+    once a binding reports the token; both stay hashable."""
+    reported = CasConflict(current_token="6")
+    assert reported != CasConflict()
+    assert reported == CasConflict(current_token="6")
+    assert len({reported, CasConflict()}) == 2
+
+
+def _kit_producer() -> tuple[ConformanceSubstrate, Callable[[bytes], None], Callable[[], str]]:
+    binding = InMemoryBinding("row")
+    binding.seed(REF, b"seed")
+    return binding.make_view(), lambda data: binding.foreign_write(REF, data), lambda: binding.make_view().read(REF)[1]
+
+
+def _row_producer() -> tuple[CoherentRow, Callable[[bytes], None], Callable[[], str]]:
+    conn = _FakeConnection({REF: (b"seed", 1)})
+    row = CoherentRow(table="workspace_rows", connection=conn)
+
+    def write_outside(data: bytes) -> None:  # an UPDATE that skips the binding; the trigger bumps the version
+        conn.rows[REF] = (data, conn.rows[REF][1] + 1)
+
+    return row, write_outside, lambda: row.read(REF)[1]
+
+
+@pytest.mark.parametrize("outside_writes", [1, 2])
+@pytest.mark.parametrize("make_producer", [_kit_producer, _row_producer], ids=["kit-substrate", "coherent-row"])
+def test_an_outside_write_reaches_the_agents_refused_cas_by_value(
+    make_producer: Callable[[], tuple[object, Callable[[bytes], None], Callable[[], str]]], outside_writes: int
+) -> None:
+    """A writer outside the binding moves the artifact past the agent's token;
+    the agent's compare-and-set at that token is refused and reports the token a
+    read returns afterwards, through a shipped binding."""
+    view, write_outside, read_back = make_producer()
+    _bytes, stale = view.read(REF)  # type: ignore[attr-defined]
+    for n in range(outside_writes):
+        write_outside(f"outside-{n}".encode())
+    moved = read_back()
+    outcome = view.cas_write(REF, expected_token=stale, new_bytes=b"mine")  # type: ignore[attr-defined]
+    assert isinstance(outcome, CasConflict)
+    assert outcome.current_token == moved != stale
+
+
+def test_the_coordinated_commit_keeps_the_token_out_of_its_conflict(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A commit through the session raises a conflict in the coordinator's version
+    space; the substrate token, a row version or an ETag, never takes its place."""
+    binding = InMemoryBinding("row")
+    binding.seed(REF, b"v1")
+    session = _session(tmp_path, fast_cfg)
+    try:
+        agent = CoordinatedSubstrate(binding.make_view(), session)
+        _bytes, tok = agent.read(REF)
+        binding.foreign_write(REF, b"outside")
+        moved = binding.make_view().read(REF)[1]
+        with pytest.raises(CasVersionConflict) as raised:
+            agent.commit(REF, expected_token=tok, new_bytes=b"mine")
+        assert raised.value.current_version == raised.value.expected_version
+        bare = binding.make_view().cas_write(REF, expected_token=tok, new_bytes=b"mine")
+        assert isinstance(bare, CasConflict) and bare.current_token == moved
+    finally:
         stop_coordinator(tmp_path)

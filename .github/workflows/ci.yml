@@ -8,8 +8,10 @@ on:
     branches: [main, dev]
     tags:
       - "v*"
+  # release/** are the support-line branches (release/X.Y.x); a fix reaches
+  # one only through a pull request, so it gets the same checks.
   pull_request:
-    branches: [main, dev]
+    branches: [main, dev, "release/**"]
   workflow_dispatch:
     inputs:
       run_tag:
@@ -74,6 +76,17 @@ jobs:
 
       - name: Run architecture boundary checks
         run: python tools/check_architecture.py
+
+      # A support line keeps the stored formats of the release it was cut at
+      # (tools/check_release_tag.py says which). The checkout is shallow and
+      # carries no tags, so the release tags are fetched first.
+      - name: Check the support line keeps its stored formats
+        if: startsWith(github.base_ref, 'release/')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin '+refs/tags/v*:refs/tags/v*'
+          python tools/check_release_tag.py --support-line "$BASE_REF"
 
   # Decides what the rest of the run checks. It never fails: every output
   # is written on every run, and an empty one means "run" (tools/ci_plan.py).
@@ -364,7 +377,7 @@ jobs:
         run: python tools/benchmark_drift_check.py
 
   # TLA+ runs as three bins in parallel (Makefile tla-check-1..3, which
-  # together are `make tla-check`'s nine specs with the same configs). Only a
+  # together are `make tla-check`'s ten specs with the same configs). Only a
   # pull request that leaves every TLA+ input alone skips them: the condition
   # needs both the pull_request event and the plan's exact `false`, so an
   # empty or missing output runs them (tools/ci_plan.py).
@@ -548,8 +561,10 @@ jobs:
 
       # Each suite here takes another branch, or stops skipping, on a disk
       # that folds names: the new fold suites, the hook client's link and
-      # root tests, the CLI's root-spelling test and the volume's
-      # other-spelling tests. Whole files, so no selection can go stale.
+      # root tests, the CLI's root-spelling test, the volume's
+      # other-spelling tests and its state-directory rule, whose link
+      # refusals macOS reports with another errno than Linux. Whole files,
+      # so no selection can go stale.
       - name: Run the folding tests on the runner's disk
         run: >-
           pytest -v -rs --tb=short
@@ -566,6 +581,8 @@ jobs:
           tests/test_claude_code_cli.py
           tests/adapters/test_coherent_volume_other_holder.py
           tests/adapters/test_coherent_volume_release.py
+          tests/adapters/test_coherent_volume_state_rule.py
+          tests/test_claude_code_workspace_files.py
 
       # Runs after a folding failure too, so one run shows both.
       - name: Run protocol corpus
@@ -573,6 +590,98 @@ jobs:
         env:
           AGENT_COHERENCE_PLUGIN_DIST_PATH: ${{ github.workspace }}/_plugin_checkout/dist/coordinator.js
         run: pytest -m protocol_corpus -v --tb=short
+
+  # Every real-substrate test skips itself without its credentials, so the
+  # other jobs never run the Postgres binding against a real server. This one
+  # does. A pytest exit of 0 would also pass with every test skipped, so the
+  # guard then fails the job unless each test it names as must-pass passed
+  # and only the three it allows skipped, for their stated reasons
+  # (tools/real_postgres_guard.py). Not a required check; like the corpus
+  # job it needs nothing.
+  real-postgres:
+    name: Real Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        # Pinned by digest, since a tag can move to another build.
+        image: postgres:17.12-trixie@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
+        env:
+          # No password, so no secret: the server lives only as long as the job.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        # Over TCP: a bare pg_isready can pass against the image's
+        # socket-only init server, before the real one accepts connections.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install library + Postgres driver
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev,coherent-row]"
+
+      # The dump tests need pg_dump, pg_restore and psql of the server's own
+      # major version, and the runner's are of another. Each wrapper runs the
+      # service container's own tool, where 127.0.0.1:5432 is the server too.
+      # The container's id reaches the script through the environment alone.
+      - name: Put the server's own client tools on PATH
+        env:
+          SERVICE_ID: ${{ job.services.postgres.id }}
+        run: |
+          tools="$RUNNER_TEMP/pg-client-tools"
+          mkdir -p "$tools"
+          for tool in pg_dump pg_restore psql; do
+            printf '#!/bin/sh\nexec docker exec -i %s %s "$@"\n' "$SERVICE_ID" "$tool" > "$tools/$tool"
+            chmod +x "$tools/$tool"
+          done
+          echo "$tools" >> "$GITHUB_PATH"
+
+      # Only the owner DSN is set: the limited-role test, the real S3 arm and
+      # the SCRAM login test need a role, a bucket and a password-checking
+      # server this job does not have, and skip. The
+      # provisioning tests create and drop their own NOLOGIN roles, which this
+      # superuser DSN allows on a server that lives only as long as the job.
+      - name: Run the gated tests against Postgres
+        timeout-minutes: 10
+        env:
+          CCS_TEST_PG_DSN: postgresql://postgres@127.0.0.1:5432/postgres
+        run: >-
+          pytest -v -rs --tb=short -m real_substrate -n 0
+          --junitxml=real-postgres/junit.xml
+          tests/adapters/test_coherent_row.py
+          tests/conformance/test_cross_process_coordinator.py
+          tests/conformance/test_tier_honesty.py
+          tests/coordinator/test_postgres_provisioning.py
+          tests/coordinator/test_postgres_registry.py
+          tests/coordinator/test_registry_parity.py
+          tests/test_registry_selection.py
+
+      # Runs after a pytest failure too, so the log names every test that
+      # did not do what the guard requires.
+      - name: Check that the gated tests ran
+        if: ${{ !cancelled() }}
+        run: python3 tools/real_postgres_guard.py --junit-xml real-postgres/junit.xml
+
+      - name: Upload the test report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: real-postgres-junit
+          path: real-postgres/junit.xml
+          retention-days: 14
 
   build:
     name: Build Package

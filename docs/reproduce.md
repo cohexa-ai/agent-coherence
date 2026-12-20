@@ -38,7 +38,7 @@ bash scripts/reproduce.sh
 
 ## Temporal-cost sweep (TC-1)
 
-A separate, pre-registered benchmark for the **temporal / source-drift** dimension — how many re-fetches coherence-gating avoids as a *single* agent's source changes between turns, versus an always-re-fetch baseline. Distinct from the spatial workloads above (more agents sharing one artifact); do not splice the two.
+A separate, pre-registered benchmark for the **temporal / source-drift** dimension — how many re-fetches coherence-gating avoids as the source changes between turns, versus an always-re-fetch baseline. The sweep runs four agents that write at 5% of their actions and varies how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. Distinct from the spatial workloads above (more agents sharing one artifact); do not splice the two.
 
 ```bash
 python tools/run_cost_sweep.py \
@@ -49,7 +49,7 @@ python tools/plot_cost_sweep.py    # → benchmarks/results/cost_sweep_savings_c
 python tools/cost_to_tokens.py     # token/$ translation, under stated assumptions
 ```
 
-The seeded sweep reproduces the committed `benchmarks/results/cost_sweep_published.json` byte-for-byte. The pre-registered verdict (PASS at n=50; savings ≥ 30% across all `r ≤ 0.30`; crossover `r ≈ 0.31`) and the distinguisher triage live in [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). The metric is **re-fetches-avoided** — a proxy / regime map, **not** a token-dollar invoice; `cost_to_tokens.py`'s dollar figures are explicitly assumption-parameterized. Shipped in `v0.9.3` (#116).
+The sweep is seeded, so two runs on the same code write identical files. The code of the commit that added `benchmarks/results/cost_sweep_published.json` still reproduces it byte for byte. Later changes to how invalidations are applied, which now drop an invalidation that is already obsolete, moved the gated re-fetch counts slightly. A run on the code of 2026-12-06 therefore does not match the file byte for byte: every savings figure moved by less than 0.1 percentage points, and the verdict was unchanged. The pre-registered verdict (PASS at n=50; savings ≥ 30% across all `r ≤ 0.30`; crossover `r ≈ 0.32`, interpolated between the `r = 0.30` and `r = 0.35` samples) and the distinguisher triage live in [`../benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). The metric is **re-fetches-avoided** — a proxy / regime map, **not** a token-dollar invoice; `cost_to_tokens.py`'s dollar figures are explicitly assumption-parameterized. Shipped in `v0.9.3` (#116).
 
 ## Simulation scope
 

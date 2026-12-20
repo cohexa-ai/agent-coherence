@@ -1,29 +1,29 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Local HTTP coordinator for the Claude Code coherence plugin (Unit 4).
+"""Local HTTP coordinator for the Claude Code coherence plugin.
 
-stdlib HTTP server (KTD-4) that wraps :class:`CoordinatorService` driven
-by :class:`SqliteArtifactRegistry`. Exposes seven endpoints behind
-shared-secret Bearer auth + Host-header check (KTD-12):
+A stdlib HTTP server that wraps :class:`CoordinatorService` driven by
+:class:`SqliteArtifactRegistry`. Every route sits behind shared-secret Bearer
+auth and a Host-header check. The routes include:
 
-- ``POST /hooks/pre-read``      — stale-read check; KTD-9 first-observation
-- ``POST /hooks/pre-edit``      — acquire EXCLUSIVE; KTD-1 single-writer
+- ``POST /hooks/pre-read``      — stale-read check, with a first-observation arm
+- ``POST /hooks/pre-edit``      — acquire EXCLUSIVE; one writer at a time
 - ``POST /hooks/post-edit``     — commit on success, release on failure
-- ``POST /hooks/post-edit-cas`` — OCC commit (Unit 6); version-checked CAS,
+- ``POST /hooks/post-edit-cas`` — OCC commit; version-checked CAS,
   NO pre-edit acquire (the OCC writer stays S/I); fail-closed degrade
-- ``POST /hooks/session-stop``  — KTD-11 release on end-of-turn
-- ``POST /hooks/session-start`` — SB-10 post-compaction re-grounding payload
-- ``POST /policy/track``        — Unit 6 CLI hot-add to tracked.yaml
-- ``POST /policy/untrack``      — Unit 6 CLI hot-add to ignored.yaml
-- ``GET  /status``              — Unit 6 status CLI
-- ``POST /principal/claim``     — caller-principal mint (plan U4; Python-only)
+- ``POST /hooks/session-stop``  — release on end-of-turn
+- ``POST /hooks/session-start`` — post-compaction re-grounding payload
+- ``POST /policy/track``        — CLI hot-add to tracked.yaml
+- ``POST /policy/untrack``      — CLI hot-add to ignored.yaml
+- ``GET  /status``              — status CLI
+- ``POST /principal/claim``     — caller-principal mint (Python-only)
 - ``POST /handoff/transfer``    — hand claims to a named successor (#185;
   Python-only, like ``/handoff/accept``, ``/handoff/decline`` and
   ``/handoff/withdraw``)
 
 Every route that names an acting identity (``session_id``) has a caller-
-principal posture in :data:`_CALLER_PRINCIPAL_POSTURE` (plan U6): require-class
+principal posture in :data:`_CALLER_PRINCIPAL_POSTURE`: require-class
 routes refuse a request naming a CLAIMED identity without the principal minted
 for it, accept-class routes admit and count one, every class refuses a foreign
 principal, the mint is neither.
@@ -45,8 +45,8 @@ Every handler:
   want hooks to proceed gracefully on protocol violations, not block)
 - Logs request/response at DEBUG, errors at WARNING
 
-Lifecycle (spawn, port-file, idle-shutdown, sweep) lives in :mod:`lifecycle`
-(Unit 5) and consumes ``CoordinatorHTTPServer.from_root(...)``.
+Lifecycle (spawn, port-file, idle-shutdown, sweep) lives in :mod:`lifecycle`,
+which constructs ``CoordinatorHTTPServer(coordinator_root, ...)``.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -99,6 +99,7 @@ from ccs.adapters.claude_code.auth import (
     verify_bearer,
     verify_host,
 )
+from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, settle_store, write_pin
 from ccs.adapters.claude_code.bash_path_detector import detect_tracked_paths
 from ccs.adapters.claude_code.bash_write_detector import detect_tracked_writes
 from ccs.adapters.claude_code.disk_content import hash_regular_file
@@ -114,11 +115,13 @@ from ccs.adapters.claude_code.door import (
     resolve_requested,
     stored_file_policy,
 )
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
     TrackedArtifactPolicy,
+    load_policy_yaml,
     policy_file_name,
 )
 from ccs.adapters.claude_code.regular_file import (
@@ -129,6 +132,15 @@ from ccs.adapters.claude_code.regular_file import (
     read_regular_file,
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, lock_link_refusal, policy_link_refusal
+from ccs.coordinator.backend_selection import (
+    POSTGRES_BACKEND,
+    SQLITE_BACKEND,
+    RegistryArguments,
+    open_selected_registry,
+    read_backend_selection,
+    store_faults,
+    store_schema_version,
+)
 from ccs.coordinator.fold_merge import (
     FoldGroup,
     FoldRow,
@@ -145,18 +157,45 @@ from ccs.coordinator.registry_protocol import (
     WatchdogAbort,
 )
 from ccs.coordinator.service import (
+    BASIS_MAX_MEMBERS,
+    BasisResolve,
     CallerPrincipalUncached,
     CoordinatorService,
+    LandingClaim,
     ReleaseRequest,
     mint_nonce_problem,
 )
-from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, SqliteArtifactRegistry
+from ccs.coordinator.sqlite_registry import (
+    SqliteArtifactRegistry,
+    row_registration,
+)
+from ccs.core.basis import (
+    ANSWER_HOLD,
+    ANSWER_PROCEED,
+    RECOVERY_RETRY,
+    BasisCheckAnswer,
+    BasisCommitAnswer,
+    BasisMember,
+    EffectBasisMember,
+    TargetRefusal,
+)
 from ccs.core.clock import monotonic_seconds
+from ccs.core.commit_landing import FileProbe, ProbeFailed, probe_file
 from ccs.core.disk_spelling import native_spelling
+from ccs.core.effect_wire import (
+    BeginOutcome,
+    begin_outcome_to_wire,
+    record_answer_to_wire,
+    settle_outcome_to_wire,
+)
 from ccs.core.exceptions import (
+    BIND_CAUSE_FOLD_PROFILE,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
     CHECKPOINT_UNKNOWN_REASON,
+    COMMIT_LANDING_REASON,
+    COMMIT_UNCONFIRMED_REASON,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     GIVER_FENCED_REASON,
     HANDLER_FAILURE_REASON_PREFIX,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
@@ -171,6 +210,7 @@ from ccs.core.exceptions import (
     HOLD_REASONS,
     HOLD_VERSION_UNCONFIRMED,
     OCC_CALLER_TRANSIENT_REASON,
+    OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     POLICY_FILE_UNLOADABLE_KIND,
     POLICY_LOCK_NOT_REGULAR_KIND,
@@ -180,11 +220,18 @@ from ccs.core.exceptions import (
     SESSION_INVALIDATED_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    BackendBindRefused,
     CallerPrincipalRefused,
+    CasIndeterminate,
+    CasRetryable,
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
+    CommitLanding,
     CommitNotAllowed,
+    CommitUnconfirmed,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -203,13 +250,14 @@ from ccs.core.fence import (
 )
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile
 from ccs.core.states import MESIState
-from ccs.core.substrate import ArbitrationTier, RestoreTier
+from ccs.core.substrate import SHA256_HEX_RE, ArbitrationTier, RestoreTier
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_OVERTAKEN,
     Artifact,
     ConflictDetail,
     DataPlaneDeferredRead,
+    EffectBeginRefused,
     FenceComparands,
     InvalidationSignal,
     MultiCommitConflict,
@@ -221,6 +269,10 @@ from ccs.core.types import (
     VersionedContent,
     VersionedReadRejection,
     WorkspaceRestoreWrite,
+    check_effect_key,
+    check_evidence_digest,
+    check_payload_digest,
+    check_settled_as,
 )
 
 logger = logging.getLogger(__name__)
@@ -559,6 +611,11 @@ class PrincipalPosture(Enum):
     #: One request is refused without a principal whatever identity it names:
     #: a pre-edit that opts in with ``if_unheld: true``.
     REQUIRE = "require"
+    #: Refuse an absent principal whatever identity the request names, decided
+    #: from the request alone before any binding is read, and refuse a foreign
+    #: one. For routes no client older than the principal sends, where what a
+    #: request may do rests on proving the identity it names.
+    REQUIRE_PRESENTED = "require_presented"
     #: Admit an absent principal, bound identity or not, and count it (a local
     #: diagnostic, not a flip trigger — KTD4); refuse a foreign one, so a
     #: presented principal is always CHECKED, never ignored.
@@ -577,6 +634,7 @@ class RoutePrincipalPosture:
 
 
 _REQUIRE = PrincipalPosture.REQUIRE
+_REQUIRE_PRESENTED = PrincipalPosture.REQUIRE_PRESENTED
 _ACCEPT = PrincipalPosture.ACCEPT
 
 _CALLER_PRINCIPAL_POSTURE: dict[tuple[str, str], RoutePrincipalPosture] = {
@@ -723,22 +781,54 @@ _CALLER_PRINCIPAL_POSTURE: dict[tuple[str, str], RoutePrincipalPosture] = {
         "without the giver's principal could withdraw the handoff, so the "
         "giver's late write would land where its successor was told to "
         "write")),
+    # -- the basis check and the commit under a basis -------------------------
+    ("POST", "/basis/check"): RoutePrincipalPosture(_ACCEPT, (
+        "a read: compares the versions and registrations a caller recorded "
+        "with the coordinator's rows and answers proceed or hold. The answer "
+        "does not depend on who asks, and the check registers, grants, drains "
+        "and records nothing for the named identity. Accepted behaviour for an "
+        "absent principal: a caller naming a bound peer learns only what any "
+        "caller asking about the same paths learns")),
+    ("POST", "/basis/commit"): RoutePrincipalPosture(_REQUIRE, (
+        "the optimistic commit under a recorded basis: bumps the target's "
+        "version and records last_writer_id under the named identity, and "
+        "completes or overtakes a handoff of the target as that identity")),
+    # -- the effect-outcome record --------------------------------------------
+    # No client older than the principal calls these, so none admits an absent
+    # principal for an identity nobody claimed.
+    ("POST", "/hooks/effect-begin"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "records an effect key with the named identity as its owner, the one "
+        "identity that may settle it while no reconciler is named. Without a "
+        "principal any bearer holder could begin a key as another session, "
+        "own its settle, and park it unknown")),
+    ("POST", "/hooks/effect-settle"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "records an effect's outcome as the named identity. While a reconciler "
+        "is named only the reconciler may settle, and while none is only the "
+        "identity that began the key; without a principal any bearer holder "
+        "could settle as either, and mark an effect that ran as rejected")),
+    ("POST", "/hooks/effect-record"): RoutePrincipalPosture(_REQUIRE_PRESENTED, (
+        "reads an effect record, which names its owner and its settler. It "
+        "writes nothing, and is served on the posture of the two routes that "
+        "write one, so every effect route proves the identity it names")),
 }
 """Route -> caller-principal posture, over EVERY route that reads a
 ``session_id`` and no other. The require-class harm is what an absent
 principal admits for an identity a client has CLAIMED; a request naming an
 identity nobody claimed (a client predating the principal) is admitted and
-counted on every class, as it was before, except a pre-edit that opts in with
-``if_unheld: true``, which is refused without a principal whatever identity it
-names. An accept-class entry states what an absent principal is nonetheless
+counted on the require and accept classes (the mint reads no principal), as it
+was before, with two exceptions that refuse an absent principal whatever
+identity the request names: a pre-edit that opts in
+with ``if_unheld: true``, and every route of the require-presented class (the
+effect begin, settle and record routes). An accept-class entry states what an absent principal is nonetheless
 ALLOWED to do there — the accepted behaviour, not only the harm it rules out.
 The lookup in :func:`_admit_caller` has no
 default: a route missing here fails loudly (500) rather than falling to a
 residual class, and a test pins the key set to the routes that read one."""
 
-# Sent for a session that IS bound, and for an opted-in pre-edit whatever
-# session it names; any other request from a session nobody claimed is
-# admitted without a principal.
+# Sent on a require-class route for a session that IS bound, and, whatever
+# session it names, for an opted-in pre-edit and for any request to a
+# require-presented route; an accept-class request, or a require-class one from
+# a session nobody claimed, is admitted without a principal.
 _CALLER_PRINCIPAL_ABSENT_ERROR = (
     f"missing {CALLER_PRINCIPAL_HEADER} header: this route requires the caller "
     f"principal that POST /principal/claim bound to the session_id it names "
@@ -778,10 +868,11 @@ def _admit_caller(
     :meth:`PresentedCaller.attributed_agent_id`, which owns the rule: a
     presented principal must be the bound one; none may be presented only for
     an identity nobody has claimed. An accept-class request presenting none is
-    admitted under the unverified derivation. Every admission without a
-    principal — accept-class, or require-class on an unbound identity — is
-    counted (a local diagnostic, KTD4); every refusal is counted separately and
-    logged, by :func:`_refuse_caller`.
+    admitted under the unverified derivation; a require-presented one is
+    refused, from the request alone, whatever identity it names. Every
+    admission without a principal — accept-class, or require-class on an
+    unbound identity — is counted (a local diagnostic); every refusal is
+    counted separately and logged, by :func:`_refuse_caller`.
 
     The gate runs BEFORE any handler mutation — the display-name registration,
     the heartbeat, the re-grounding flag, a notice drain, a grant — so a
@@ -800,6 +891,9 @@ def _admit_caller(
     if posture is PrincipalPosture.ACCEPT and presented.principal is None:
         coordinator.increment_caller_principal_absent()
         return unverified
+    if posture is PrincipalPosture.REQUIRE_PRESENTED and presented.principal is None:
+        _refuse_caller(req, coordinator, CALLER_PRINCIPAL_ABSENT_REASON)
+        return None
     try:
         agent_id = _attributed_within_deadline(req, coordinator, presented)
     except CallerPrincipalRefused as exc:
@@ -824,7 +918,9 @@ def _attributed_within_deadline(
     The service's binding cache answers on this thread, touching no registry:
     a bound identity, and — after one read of the store — an unbound one
     (the negative tier, so a client that never claims stops costing a registry
-    read per request). Only a cache miss reads the durable store, and that read
+    read per request). On a store other coordinators bind into, the service
+    caches no unbound answer, so there a request naming an unbound identity
+    is always a miss. Only a cache miss reads the durable store, and that read
     waits on the registry lock, so it runs in the watchdog pool and STARTS this
     request's watchdog deadline: the work body later gets only what the lookup
     left of it (:func:`_watchdog_deadline`), and gate plus body stay inside one
@@ -1164,6 +1260,25 @@ def _merge_one_group(
     )
 
 
+def _refuse_a_disk_postgres_cannot_key(backend: str, fold_profile: _fs_profile.FoldProfileResult) -> None:
+    """Refuse a Postgres start unless the probe classified the workspace disk
+    as folding no names. A Postgres store keeps no fold index and keys each
+    file by the name as sent, so on a disk that folds, two spellings of one
+    file would be two records with separate write grants."""
+    if backend != POSTGRES_BACKEND:
+        return
+    if fold_profile.status == "classified" and fold_profile.profile == "none":
+        return
+    if fold_profile.status == "classified":
+        found = f"folds names (fold profile {fold_profile.profile})"
+    else:
+        found = f"could not be classified ({fold_profile.reason})"
+    raise BackendBindRefused(
+        BIND_CAUSE_FOLD_PROFILE,
+        f"the workspace disk {found}, and a Postgres-backed coordinator needs a disk that folds no names",
+    )
+
+
 def prepare_fold_index(
     registry: SqliteArtifactRegistry, root: Path, fold_profile: _fs_profile.FoldProfileResult
 ) -> None:
@@ -1203,7 +1318,10 @@ class CoordinatorHTTPServer:
     calls :meth:`serve_in_thread` to start a daemon-thread serving loop. The
     ``port`` attribute is populated once the OS picks one (port=0 binding).
     ``fold_profile`` is the workspace disk's fold profile, found once at
-    construction (:mod:`ccs.adapters.claude_code.fs_profile`)."""
+    construction (:mod:`ccs.adapters.claude_code.fs_profile`).
+    ``holds_workspace_lock`` says the caller holds the workspace lock for the
+    coordinator's life, as the lifecycle does: a Postgres store has no writer
+    lock of its own, so without it the disk probe runs unlocked."""
 
     def __init__(
         self,
@@ -1215,8 +1333,10 @@ class CoordinatorHTTPServer:
         state_log: Callable[[dict[str, Any]], None] | None = None,
         instance_id: str | None = None,
         on_migrated: Callable[[int], None] | None = None,
+        holds_workspace_lock: bool = False,
     ) -> None:
         self.coordinator_root = Path(coordinator_root).resolve()
+        self._holds_workspace_lock = holds_workspace_lock
         # #498: before the store open, the policy load and the secret read
         # below, any of which would follow a link in .coherence. Lifecycle
         # checks first; this catches a link made since, and a direct build.
@@ -1241,6 +1361,7 @@ class CoordinatorHTTPServer:
         self._started_at = time.monotonic()
         self._last_request_at = self._started_at
         self._shutting_down = False
+        self._shutdown_sequence: Callable[[], object] | None = None
         # ADV-001 (fix): "migration draining" is a halfway state between
         # serving and shutting_down. While true, new pre-edit requests are
         # rejected (would mint an EXCLUSIVE that the agent can never
@@ -1383,6 +1504,13 @@ class CoordinatorHTTPServer:
             "handoff_accept_total": 0,
             "handoff_decline_total": 0,
             "handoff_withdraw_total": 0,
+            # The basis check and the commit under a basis, on the same rule.
+            "basis_check_total": 0,
+            "basis_commit_total": 0,
+            # The three effect-record routes, on the same rule.
+            "effect_begin_total": 0,
+            "effect_settle_total": 0,
+            "effect_record_total": 0,
         }
         self._endpoint_counters_lock = threading.Lock()
 
@@ -1486,6 +1614,15 @@ class CoordinatorHTTPServer:
         # neither a stale-view deny nor a principal refusal, and it writes no
         # conflict row, so nothing else in /status would show it.
         self._pre_edit_other_holder_denials_total: int = 0
+        # pre_edit_commit_landing_refusals_total (#670): guarded pre-edits
+        # refused because another session's compare-and-swap commit of the
+        # file had not landed. Its own counter for the reason the
+        # other-holder one has: nothing else in /status would show it.
+        self._pre_edit_commit_landing_refusals_total: int = 0
+        # commit_landing_expired_admits_total (#670): guarded pre-edits
+        # admitted past a mark that only the bound lifted. The one sign that
+        # a commit never landed, or landed after the bound over this write.
+        self._commit_landing_expired_admits_total: int = 0
         # Per-(session, path) "recent strict-deny" memory for route-around
         # detection. Bounded by the registry's own (session, artifact)
         # cardinality at worst — same upper bound as _stale_warned_pairs.
@@ -1528,31 +1665,65 @@ class CoordinatorHTTPServer:
         self._compact_pending: set[str] = set()
         self._compact_pending_lock = threading.Lock()
 
-        # Wire storage + coordinator service.
+        # Wire storage + coordinator service. The backend comes from this
+        # process's environment; once Postgres has served here, the workspace
+        # pin fixes it, the tenant and the store. Every start check but the
+        # store's runs before any store is opened, and nothing falls back to
+        # another backend.
         db_path = self.coordinator_root / ".coherence" / "state.db"
-        self.registry = SqliteArtifactRegistry(
-            db_path,
-            state_log=state_log,
-            agent_names=self._agent_names,
-            instance_id=instance_id,
-            on_migrated=on_migrated,
-        )
+        selection = read_backend_selection()
+        start = check_start(self.coordinator_root, selection.kind, state_log is not None)
+        # Read at every start, before any store is opened: a file that names
+        # no single reconciler refuses the start rather than naming none.
+        self.effect_reconciler: UUID | None = read_effect_reconciler(self.coordinator_root)
+        # Kept for /status: the backend this coordinator serves from.
+        self.registry_backend: str = selection.kind
+        # SQLite keeps every argument it always had. Postgres takes none of
+        # them; a state-log sink with it was refused above.
+        if selection.kind == SQLITE_BACKEND:
+            arguments = RegistryArguments(
+                db_path,
+                state_log=state_log,
+                agent_names=self._agent_names,
+                instance_id=instance_id,
+                on_migrated=on_migrated,
+            )
+        else:
+            arguments = RegistryArguments(db_path)
+        self.registry = open_selected_registry(selection, arguments, start.tenant)
         # A later step that raises leaves the caller no server to shutdown(), and
         # a kept exception's traceback would hold the store open (#426). The
         # watchdog pool has no thread until the first request, so only the store
-        # needs closing.
+        # needs closing here; the pin write closes the port it follows.
         try:
+            pin = settle_store(self.coordinator_root, start, getattr(self.registry, "store_incarnation", None))
             self._finish_construction(port)
+            self._pin_first_postgres_start(pin)
         except BaseException:
             self.registry.close()
             raise
 
+    def _pin_first_postgres_start(self, pin: BackendPin | None) -> None:
+        """Write the pin a first Postgres start minted, once every check has
+        passed. The port is already bound, so a write that fails closes it."""
+        if pin is None:
+            return
+        try:
+            write_pin(self.coordinator_root, pin)
+        except BaseException:
+            self._server.server_close()
+            raise
+
     def _finish_construction(self, port: int) -> None:
         """The steps of the constructor past the store open."""
-        # After the store open, whose writer lock lets the probe sweep what a
-        # crashed start left, and before the port exists, so every request is
-        # answered with the profile known.
+        # After the store open, whose writer lock (for Postgres, the caller's
+        # workspace lock) lets the probe sweep what a crashed start left, and
+        # before the port exists, so every request is answered with the
+        # profile known.
         self.fold_profile = self._probe_fold_profile()
+        # Before the index, the service, the port and the pin: nothing is
+        # served from, or pinned to, a store on a disk it cannot key.
+        _refuse_a_disk_postgres_cannot_key(self.registry_backend, self.fold_profile)
         # The root as the disk spells it, which a request's disk spelling is
         # relative to: ``coordinator_root`` follows links but keeps the case it
         # was given in.
@@ -1564,7 +1735,7 @@ class CoordinatorHTTPServer:
         # reads the profile before the untracked fast path, which must not
         # wait on the registry lock a long registry call may hold.
         self.fold_index_profile: FoldProfile | None = self.registry.fold_index_profile
-        self.service = CoordinatorService(self.registry)
+        self.service = CoordinatorService(self.registry, effect_reconciler=self.effect_reconciler)
         self.policy = TrackedArtifactPolicy.load(self.coordinator_root)
 
         # Shared secret (auth) — generated on first spawn, persisted across restarts.
@@ -1599,13 +1770,24 @@ class CoordinatorHTTPServer:
             _fs_profile.FoldProbeInput(
                 root=self.coordinator_root,
                 coherence_dir=self.coordinator_root / ".coherence",
-                lock_state="held" if self.registry.holds_writer_lock else "unlocked",
+                lock_state=self._probe_lock_state(),
                 log=lambda line: logger.warning("fold probe: %s", line),
             )
         )
         log = logger.info if result.status == "classified" else logger.warning
         log("%s", _fs_profile.fold_profile_log_line(result))
         return result
+
+    def _probe_lock_state(self) -> _fs_profile.LockState:
+        """The lock that keeps a concurrent start from sweeping the probe's
+        files: a SQLite store's own writer lock, the only one SQLite uses,
+        or for Postgres, whose store has none, the workspace lock the caller
+        holds."""
+        if self.registry.holds_writer_lock:
+            return "held"
+        if self.registry_backend == POSTGRES_BACKEND and self._holds_workspace_lock:
+            return "held"
+        return "unlocked"
 
     def serve_in_thread(self) -> None:
         """Start the serving loop in a daemon thread."""
@@ -1632,6 +1814,26 @@ class CoordinatorHTTPServer:
                 return
             self._serve_loop_committed = True
         self._server.serve_forever(poll_interval=SERVE_POLL_INTERVAL_SEC)
+
+    def install_shutdown_sequence(self, sequence: Callable[[], object]) -> None:
+        """Have :meth:`request_shutdown` run ``sequence``, the owner's own
+        stop, rather than :meth:`shutdown` alone.
+
+        A coordinator the lifecycle spawned is stopped by the lifecycle's
+        sequence, which also takes the port out of ``server.pid``, frees the
+        workspace lock and lets a detached worker exit. :meth:`shutdown` alone
+        closes the port and leaves all three, so the worker outlives it holding
+        the lock and no new coordinator can start (#510)."""
+        self._shutdown_sequence = sequence
+
+    def request_shutdown(self) -> None:
+        """Stop this coordinator the way its owner stops it: the installed
+        sequence when there is one, else :meth:`shutdown`."""
+        sequence = self._shutdown_sequence
+        if sequence is None:
+            self.shutdown()
+        else:
+            sequence()
 
     def shutdown(self) -> None:
         """Stop the server, drain in-flight handlers, close storage.
@@ -2046,6 +2248,21 @@ class CoordinatorHTTPServer:
         :meth:`increment_strict_mode_denial`."""
         self._pre_edit_other_holder_denials_total += 1
 
+    def increment_pre_edit_commit_landing_refusal(self) -> None:
+        """Bumped once per ``commit_landing`` refusal of a guarded
+        ``/hooks/pre-edit`` when that refusal is the answer sent: one the
+        watchdog abandoned is not counted. Counts this process's HTTP route
+        only. Same GIL-atomicity contract as
+        :meth:`increment_strict_mode_denial`."""
+        self._pre_edit_commit_landing_refusals_total += 1
+
+    def increment_commit_landing_expired_admit(self) -> None:
+        """Bumped once per guarded ``/hooks/pre-edit`` admitted past a
+        commit-landing mark that only the bound lifted, when that admit is
+        the answer sent. Same GIL-atomicity contract as
+        :meth:`increment_strict_mode_denial`."""
+        self._commit_landing_expired_admits_total += 1
+
     def record_strict_deny(self, session_id: str, path: str) -> None:
         """v0.2 Unit 4 route-around tracker — store the (session, path)
         pair with monotonic timestamp so a subsequent pre-bash deny on
@@ -2164,6 +2381,8 @@ class CoordinatorHTTPServer:
             "shared_foreign_lag_suppressed_total": self._shared_foreign_lag_suppressed_total,
             "handoff_giver_denials_total": self._handoff_giver_denials_total,
             "pre_edit_other_holder_denials_total": self._pre_edit_other_holder_denials_total,
+            "pre_edit_commit_landing_refusals_total": self._pre_edit_commit_landing_refusals_total,
+            "commit_landing_expired_admits_total": self._commit_landing_expired_admits_total,
             "effect_fence_holds_total": self._effect_fence_holds_total,
             "sweep_reclaims_total": sweep_reclaims_total,
             "sweep_reclaims_by_trigger": sweep_reclaims_by_trigger,
@@ -2634,12 +2853,13 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
             # transfer encoding is not supported by http.server in any
             # case, so a missing/zero Content-Length already short-circuits
             # above.
-            if n > MAX_REQUEST_BODY_BYTES:
+            cap = _REQUEST_BODY_CAPS.get(self._route_key, MAX_REQUEST_BODY_BYTES)
+            if n > cap:
                 self._json(
                     413,
                     {
                         "error": (
-                            f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes "
+                            f"request body exceeds {cap} bytes "
                             f"(Content-Length={n})"
                         )
                     },
@@ -2732,6 +2952,12 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # ``(version, owner_generation)``. Absent (every shipped client), the
     # response shapes below are byte-unchanged.
     want_generation = bool(body.get("want_owner_generation"))
+    # Basis opt-in: a truthy ``want_registration`` asks every admitted reply
+    # that reports a version to carry the registration of the row that version
+    # was read from (``null`` where it has none to report). Absent or false,
+    # every reply is byte-unchanged; replies that report no version never
+    # carry it.
+    want_registration = bool(body.get("want_registration"))
     # Effect-gate verification read: the fence re-reads only to COMPARE
     # comparands and discards the body. Such a read must not mutate coordinator
     # state -- above all it must not re-grant SHARED to a preempted holder,
@@ -2820,6 +3046,12 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 # overtake.
                 if want_generation and seeded_pair is not None:
                     first["owner_generation"] = seeded_pair[1]
+                # From the same snapshot; ``null`` when the row was gone before
+                # it, since the seeded version then has no row behind it.
+                if want_registration:
+                    first["registration"] = _reported_registration(
+                        seeded_pair[0] if seeded_pair is not None else None
+                    )
                 return first
 
         # KTD-J (Unit 8): if a prior pre-read on this exact (agent,
@@ -2971,6 +3203,8 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 coordinator.take_stale_read_recovery(agent_id, artifact_id)
             if want_generation and decision.owner_generation is not None:
                 fresh["owner_generation"] = decision.owner_generation
+            if want_registration:
+                fresh["registration"] = _reported_registration(artifact)
             return fresh
 
         # Stale: either first time this session sees the artifact OR they
@@ -3073,6 +3307,8 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                     coordinator, artifact_id, agent_id,
                     classified_version=decision.version, tick=now, content_hash=content_hash,
                 )
+                # No registration here: a request asking for one is not a hook
+                # read, so it never reaches this admit.
                 return {"status": "fresh", "version": decision.version}
             return _emit_pre_read_strict_deny(
                 coordinator,
@@ -3117,6 +3353,10 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             # the verdict classified from, which is what produced
             # summary.current_version, so the pair cannot disagree.
             resp["owner_generation"] = decision.owner_generation
+        if want_registration:
+            # Top-level beside the generation, from the snapshot that produced
+            # summary.current_version.
+            resp["registration"] = _reported_registration(artifact)
         if not verify_only:
             # KTD-J (Unit 8): bump the stale-warning emission counter +
             # mark the pair so a follow-up pre-read counts as a re-read. A
@@ -3650,6 +3890,797 @@ def _handle_effect_fence(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     )
 
 
+# ----------------------------------------------------------------------
+# POST /basis/check and POST /basis/commit
+# ----------------------------------------------------------------------
+#
+# A caller that read several files records, for each, the version (and the
+# registration) it read. /basis/check answers whether every one is still what
+# it read, at one instant; /basis/commit compare-and-swaps one target only
+# while they all are. The service's check_basis and commit_if_basis do the
+# work under one hold of its session lock and the registry lock; these routes
+# add the strict schema, the request door (each member is found by lookup
+# only, under the name every path-taking route computes), and an answer for
+# every state the coordinator cannot confirm in time. Python coordinator only:
+# the Node backend answers 404.
+
+_BASIS_CHECK_ROUTE: tuple[str, str] = ("POST", "/basis/check")
+_BASIS_COMMIT_ROUTE: tuple[str, str] = ("POST", "/basis/commit")
+
+_BASIS_CHECK_FIELDS: frozenset[str] = frozenset({"session_id", "agent_id", "basis"})
+_BASIS_COMMIT_FIELDS: frozenset[str] = _BASIS_CHECK_FIELDS | {"target", "content_hash"}
+_BASIS_MEMBER_FIELDS: frozenset[str] = frozenset(
+    {"path", "version", "registration", "name_kind", "content_hash"})
+"""The strict schema of the two routes and of a member (the target is
+described like one). A member's ``content_hash`` is the hash of the bytes it
+read; the commit's top-level ``content_hash`` is the hash of those it writes.
+Any other field is a 400, ``agentId`` and ``subagent_id`` included: the hook
+routes' fallback spelling of the subagent id is not read here, so a request
+has one reading."""
+
+_BASIS_LOCK_RESERVE_SEC = 0.5
+"""How long before the handler watchdog's deadline the basis routes stop
+waiting for the service and registry locks. A lock won by then leaves the
+evaluation (milliseconds, even at the member cap) time to answer before the
+deadline, so contention gets the route's own definite answer that nothing ran
+rather than the watchdog's."""
+
+
+def _unconfirmed_check(held_by: str) -> dict:
+    """The check's hold when it compared nothing: nothing is known to have
+    moved, so the same request may succeed later (``retry``)."""
+    answer = BasisCheckAnswer(
+        answer=ANSWER_HOLD, reason=HOLD_VERSION_UNCONFIRMED, recovery=RECOVERY_RETRY,
+    )
+    return {**answer.to_wire(), "degraded": True, "held_by": held_by}
+
+
+def _unknown_commit(held_by: str) -> dict:
+    """The commit's hold when it may have landed. It carries no recovery
+    class: retrying is wrong if it landed, and re-deriving is wrong if it did
+    not, so the caller re-reads the target first."""
+    return BasisCommitAnswer(
+        answer=ANSWER_HOLD, reason=COMMIT_UNCONFIRMED_REASON, degraded=True, held_by=held_by,
+    ).to_wire()
+
+
+_BASIS_CHECK_DEGRADED_RESPONSE: dict = _unconfirmed_check("watchdog_timeout")
+"""``/basis/check`` answered by the watchdog, or by its own work when the locks
+were not won in time: one body for both, since neither compared anything. A
+proceed shape here would be a claim about state nothing looked at."""
+
+_BASIS_CHECK_INTERNAL_HOLD_RESPONSE: dict = _unconfirmed_check("handler_error")
+"""``/basis/check`` when its work or its caller-principal gate raised."""
+
+_BASIS_COMMIT_DEGRADED_RESPONSE: dict = _unknown_commit("watchdog_timeout")
+"""``/basis/commit`` answered by the watchdog: its work may have won the
+registry guard and may still land, so it never says nothing landed."""
+
+_BASIS_COMMIT_INTERNAL_HOLD_RESPONSE: dict = _unknown_commit("handler_error")
+"""``/basis/commit`` when its work or its gate raised, possibly after a win."""
+
+_BASIS_COMMIT_NOTHING_RAN_RESPONSE: dict = BasisCommitAnswer(
+    answer=ANSWER_HOLD, reason=HOLD_VERSION_UNCONFIRMED, recovery=RECOVERY_RETRY,
+).to_wire()
+"""``/basis/commit`` when its own work could not take the locks by its
+deadline: nothing was read or written, so the same request may succeed later."""
+
+
+@dataclass(frozen=True)
+class _BasisRequest:
+    """A validated basis request, as the service takes it: the members, a
+    commit's target and content hash, and every request name the resolver
+    looks up, computed before the hold."""
+
+    subagent_id: str | None
+    members: tuple[BasisMember, ...]
+    names: Mapping[str, RequestName]
+    target: BasisMember | None = None
+    content_hash: str | None = None
+
+
+_ReadMember = tuple[BasisMember, RequestName]
+
+
+def _unknown_fields(body: dict, allowed: frozenset[str]) -> str | None:
+    """The 400 text naming every field of ``body`` outside ``allowed``."""
+    extra = sorted(set(body) - allowed)
+    return f"unknown field {', '.join(map(repr, extra))}" if extra else None
+
+
+def _read_basis_member(raw: object, coordinator: CoordinatorHTTPServer, what: str) -> _ReadMember | str:
+    """One member (or the target) and its request name, or the 400 text
+    prefixed with ``what``. The path and ``name_kind`` pass the gate every
+    path-taking route runs before any lookup; the version, registration and
+    content hash are held to the rules :class:`BasisMember` enforces in
+    process (``null`` names none)."""
+    if not isinstance(raw, dict):
+        return f"{what} must be an object of path, version, registration, name_kind and content_hash"
+    unknown = _unknown_fields(raw, _BASIS_MEMBER_FIELDS)
+    if unknown is not None:
+        return f"{what}: {unknown}"
+    name = _read_request_name(raw, coordinator)
+    if isinstance(name, str):
+        return f"{what}: {name}"
+    try:
+        member = BasisMember(
+            name.requested, raw.get("version"), raw.get("registration"), name.kind,
+            content_hash=raw.get("content_hash"),
+        )
+    except ValueError as exc:
+        return f"{what}: {exc}"
+    return member, name
+
+
+def _names_one_row(one: _ReadMember, other: _ReadMember) -> bool:
+    """Whether two described members reach one row as far as the request
+    shows: the same path, two spellings the door keys alike, or the same
+    registration. One row may carry only one comparand."""
+    (member, name), (other_member, other_name) = one, other
+    return (
+        member.path == other_member.path
+        or (name.kind, name.key) == (other_name.kind, other_name.key)
+        or (member.registration is not None and member.registration == other_member.registration)
+    )
+
+
+def _read_basis_members(raw: object, coordinator: CoordinatorHTTPServer) -> list[_ReadMember] | str:
+    """The basis, or the 400 text: a non-empty list of at most
+    :data:`BASIS_MAX_MEMBERS` well-formed members, no two reaching one row."""
+    if not isinstance(raw, list) or not raw:
+        return "basis must be a non-empty list of members"
+    if len(raw) > BASIS_MAX_MEMBERS:
+        return f"basis names at most {BASIS_MAX_MEMBERS} members, got {len(raw)}"
+    read: list[_ReadMember] = []
+    for index, item in enumerate(raw):
+        member = _read_basis_member(item, coordinator, f"basis[{index}]")
+        if isinstance(member, str):
+            return member
+        if any(_names_one_row(member, earlier) for earlier in read):
+            return f"basis[{index}]: basis names one path, file or registration twice"
+        read.append(member)
+    return read
+
+
+def _read_basis_target(
+    raw: object, read: list[_ReadMember], coordinator: CoordinatorHTTPServer
+) -> _ReadMember | str:
+    """The commit's target, or the 400 text. A target that names a member
+    must be that member: the same file, version, registration and content
+    hash, so one row never carries two comparands. An agreeing target is answered as the
+    member itself, whatever spelling it used, so the service sees the very
+    member it compares."""
+    target = _read_basis_member(raw, coordinator, "target")
+    if isinstance(target, str):
+        return target
+    named = [member for member in read if _names_one_row(target, member)]
+    if not named:
+        return target
+    (member, name), (described, described_name) = named[0], target
+    if len(named) > 1 or (
+        name.kind, name.key, member.version, member.registration, member.content_hash
+    ) != (
+        described_name.kind, described_name.key, described.version, described.registration,
+        described.content_hash,
+    ):
+        return "target names a basis member but disagrees with its path, version, registration or content hash"
+    return named[0]
+
+
+def _commit_hash_error(content_hash: object) -> str | None:
+    """The 400 text for a commit's ``content_hash``, or ``None``: required,
+    named when missing, and 64 lowercase hex like a member's, so every hash
+    a commit records is one a member can name."""
+    if content_hash is None:
+        return "missing content_hash"
+    if isinstance(content_hash, str) and SHA256_HEX_RE.match(content_hash):
+        return None
+    return "content_hash must be 64 lowercase hex characters (sha-256)"
+
+
+def _read_basis_request(
+    body: dict, coordinator: CoordinatorHTTPServer, *, commit: bool
+) -> _BasisRequest | str:
+    """A request whose session id is already valid, checked against the
+    strict schema, or the 400 text: the fields, the basis, a commit's target
+    and content hash, then the subagent id, which is refused when malformed
+    rather than read as the parent, as the effect fence refuses it."""
+    error = _unknown_fields(body, _BASIS_COMMIT_FIELDS if commit else _BASIS_CHECK_FIELDS)
+    if error is not None:
+        return error
+    read = _read_basis_members(body.get("basis"), coordinator)
+    if isinstance(read, str):
+        return read
+    target = _read_basis_target(body.get("target"), read, coordinator) if commit else None
+    if isinstance(target, str):
+        return target
+    content_hash = body.get("content_hash")
+    if commit:
+        error = _commit_hash_error(content_hash)
+        if error is not None:
+            return error
+    if has_malformed_subagent_id(body):
+        return _MALFORMED_SUBAGENT_ERROR
+    described = [*read, *([target] if target is not None else [])]
+    return _BasisRequest(
+        subagent_id=read_subagent_id(body),
+        members=tuple(member for member, _ in read),
+        names={member.path: name for member, name in described},
+        target=None if target is None else target[0],
+        content_hash=content_hash if commit else None,
+    )
+
+
+def _basis_resolver(coordinator: CoordinatorHTTPServer, names: Mapping[str, RequestName]) -> BasisResolve:
+    """The service's resolver over the request door, run inside its hold:
+    the row a member's name reaches, by lookup only (never registering one,
+    so an unknown member holds and no row is minted), and whether the path is
+    tracked."""
+
+    def resolve(member: BasisMember) -> tuple[UUID | None, bool]:
+        name = names[member.path]
+        return find_requested(coordinator, name), is_tracked_request(coordinator, name)
+
+    return resolve
+
+
+def _basis_lock_deadline(req: _RequestProtocol) -> float:
+    """When a basis route stops waiting for the locks:
+    :data:`_BASIS_LOCK_RESERVE_SEC` before the request's watchdog deadline,
+    started now unless the caller-principal gate already started it."""
+    return _start_watchdog_deadline(req) - _BASIS_LOCK_RESERVE_SEC
+
+
+def _basis_lock_timed_out(
+    coordinator: CoordinatorHTTPServer, effects: _AnswerEffects, answer: dict
+) -> dict:
+    """``answer`` for work that could not take the locks by its deadline,
+    counted as a watchdog timeout when it is the answer sent. A body the
+    watchdog already answered records nothing (``defer`` raises), so one
+    request is never counted twice."""
+
+    def record() -> None:
+        coordinator.increment_watchdog_timeout()
+        logger.warning("a basis request could not take the coordinator's locks in time; holding")
+
+    effects.defer(record)
+    return dict(answer)
+
+
+def _handle_basis_check(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /basis/check — is every recorded input still what was read?
+
+    Request::
+
+        {"session_id": "<uuid>", "agent_id": "<subagent id>",   # agent_id optional
+         "basis": [{"path": "<relative path>", "version": <int >= 1>,
+                    "registration": "<uuid>", "name_kind": "file"|"key",
+                    "content_hash": "<64 lowercase hex>"}, ...]}
+
+    ``registration``, ``name_kind`` and ``content_hash`` are optional. A
+    member naming the hash of the bytes it read is also compared on the hash
+    its row records; a member without a registration is not compared on one.
+    Answers, HTTP 200::
+
+        {"answer": "proceed", "checked": {path: {"expected", "current"}}}
+        {"answer": "hold", "moved": [{"path", "expected", "current", "reason"}],
+         "recovery": "rederive"}
+
+    and, when nothing could be compared in time or the work raised, the hold
+    with ``reason: version_unconfirmed``, ``recovery: retry``, ``degraded`` and
+    ``held_by``. A malformed request is a 400, never a hold.
+
+    Accept-class: the answer does not depend on who asks, and the check
+    registers, grants, drains and records nothing. Its work threads no abort
+    into the service: having written nothing, a late one is a late completion,
+    never the alarm about grants a late write may have left. Stays out of
+    ``_MIGRATION_REJECTED_ROUTES``: it initiates no write."""
+    body = req._read_json()
+    if body is None:
+        return
+    session_id = body.get("session_id")
+    sid_err = validate_session_id(session_id)
+    if sid_err:
+        req._json(400, {"error": sid_err[1]})
+        return
+    request = _read_basis_request(body, coordinator, commit=False)
+    if isinstance(request, str):
+        req._json(400, {"error": request})
+        return
+    if _admit_caller(req, coordinator, _presented_caller(req, session_id, request.subagent_id)) is None:
+        return
+    resolve = _basis_resolver(coordinator, request.names)
+    deadline = _basis_lock_deadline(req)
+    effects = _AnswerEffects()
+
+    def work() -> dict:
+        try:
+            answer = coordinator.service.check_basis(
+                request.members, resolve=resolve, deadline=deadline)
+        except RegistryLockTimeout:
+            return _basis_lock_timed_out(coordinator, effects, _BASIS_CHECK_DEGRADED_RESPONSE)
+        return answer.to_wire()
+
+    _run_or_degrade(
+        req, coordinator, work, degraded_response=_BASIS_CHECK_DEGRADED_RESPONSE, effects=effects,
+    )
+
+
+def _refuses_an_exclusive_holder(exc: CoherenceError) -> bool:
+    """Whether ``exc`` is the compare-and-swap's refusal of a caller that
+    already holds the target EXCLUSIVE or MODIFIED. The service raises that
+    precondition as a plain ``CoherenceError`` whose message carries the
+    reason token, so the token identifies it; any other ``CoherenceError`` is
+    no target refusal."""
+    return f"reason={OCC_IS_SHARED_OR_INVALID_ONLY_REASON}" in str(exc)
+
+
+def _target_precondition_hold(
+    coordinator: CoordinatorHTTPServer, request: _BasisRequest, exc: CoherenceError
+) -> dict:
+    """The hold for a target whose compare-and-swap precondition refused the
+    caller: the basis held and nothing was written, so ``moved`` is empty and
+    the target block carries the stable token, with the target's current
+    version read afterwards and, for a fenced giver, the successor and the
+    version at transfer."""
+    target = request.target
+    assert target is not None  # a commit request always carries one
+    artifact_id = find_requested(coordinator, request.names[target.path])
+    current = None if artifact_id is None else coordinator.registry.get_artifact(artifact_id)
+    version = None if current is None else current.version
+    if isinstance(exc, GiverFenced):
+        refusal = TargetRefusal(
+            target.path, GIVER_FENCED_REASON, version,
+            successor=str(exc.successor), version_at_transfer=exc.version_at_transfer,
+        )
+    elif isinstance(exc, OccCallerTransientError):
+        refusal = TargetRefusal(target.path, OCC_CALLER_TRANSIENT_REASON, version)
+    else:
+        refusal = TargetRefusal(target.path, OCC_IS_SHARED_OR_INVALID_ONLY_REASON, version)
+    return BasisCommitAnswer(answer=ANSWER_HOLD, target=refusal).to_wire()
+
+
+def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /basis/commit — compare-and-swap the target only while every
+    recorded input is still what was read.
+
+    Request: ``/basis/check``'s, plus ``"target"`` (described like a member;
+    its ``version`` is the expected target version) and ``"content_hash"``
+    (64 lowercase hex, the hash of the bytes written). A target that names a member
+    must be that member, its content hash included; any other target is
+    compared on the hash it names. Answers, HTTP 200:
+
+    - won: ``{"answer": "proceed", "committed": {"path", "version"}}``, plus
+      the ``handoff`` key the compare-and-swap route attaches;
+    - a member or the target moved: the check's hold, nothing written;
+    - the basis held and the target's compare-and-swap was refused: ``hold``
+      with an empty ``moved`` and ``target: {path, reason, current_version}``
+      (plus the generation pair, or a fenced giver's ``successor`` and
+      ``version_at_transfer``), no recovery class;
+    - the locks not won in time: ``hold``, ``version_unconfirmed``, ``retry``;
+    - answered by the watchdog, or the work raised: ``hold`` with
+      ``reason: commit_unconfirmed``, ``degraded`` and ``held_by``, never a
+      claim that nothing landed.
+
+    Require-class, like ``/hooks/post-edit-cas``: the commit is attributed to
+    the agent the caller-principal gate admits, and it has no untracked fast
+    path (an untracked target holds). Refused during a migration drain."""
+    body = req._read_json()
+    if body is None:
+        return
+    session_id = body.get("session_id")
+    sid_err = validate_session_id(session_id)
+    if sid_err:
+        req._json(400, {"error": sid_err[1]})
+        return
+    request = _read_basis_request(body, coordinator, commit=True)
+    if isinstance(request, str):
+        req._json(400, {"error": request})
+        return
+    agent_id = _admit_caller(req, coordinator, _presented_caller(req, session_id, request.subagent_id))
+    if agent_id is None:
+        return
+    # The display name for /status; the attributed id is agent_id above.
+    coordinator.register_session(session_id, request.subagent_id)
+    # The session-level identity the giver fence keys on, as the
+    # compare-and-swap route threads it.
+    caller = caller_principal_identity(session_id)
+    target = request.target
+    assert target is not None  # a commit request always carries one
+    resolve = _basis_resolver(coordinator, request.names)
+    deadline = _basis_lock_deadline(req)
+    now = monotonic_seconds()
+    effects = _AnswerEffects()
+
+    def work() -> dict:
+        # #670: the client writes the target's bytes after the win, so the win
+        # marks the target, as the compare-and-swap route's does.
+        landing_claim = _landing_claim(coordinator, request.names[target.path], caller)
+        try:
+            result = coordinator.service.commit_if_basis(
+                request.members, target, target.version,
+                agent_id=agent_id, caller=caller, content_hash=request.content_hash,
+                issued_at_tick=now, resolve=resolve, abort=effects.abort, deadline=deadline,
+                landing_claim=landing_claim,
+            )
+        except RegistryLockTimeout:
+            return _basis_lock_timed_out(coordinator, effects, _BASIS_COMMIT_NOTHING_RAN_RESPONSE)
+        except (GiverFenced, OccCallerTransientError) as exc:
+            return _target_precondition_hold(coordinator, request, exc)
+        except CoherenceError as exc:
+            if not _refuses_an_exclusive_holder(exc):
+                raise
+            return _target_precondition_hold(coordinator, request, exc)
+        answer = result.answer.to_wire()
+        if not _commit_won(answer):
+            return answer
+        return _attach_handoff_key(
+            coordinator, answer, path=target.path, caller=caller, won_at=target.version)
+
+    # The watchdog's abort is the service's: work that reaches the registry
+    # guard after the watchdog answered aborts there, and work that won it
+    # first is reported as a late completion that may have landed.
+    _run_or_degrade(
+        req, coordinator, work, degraded_response=_BASIS_COMMIT_DEGRADED_RESPONSE, effects=effects,
+    )
+
+
+# ----------------------------------------------------------------------
+# POST /hooks/effect-begin, /hooks/effect-settle and /hooks/effect-record
+# ----------------------------------------------------------------------
+#
+# The effect-outcome record over HTTP. A caller begins a key before an
+# irreversible effect runs, settles it with the outcome it reconciled after,
+# and reads it back. The service and the registry decide every answer; these
+# routes add the strict schema, the request door for the basis paths, a
+# principal posture that requires a presented principal, and an answer for
+# every state the coordinator cannot confirm in time. A begin or settle that
+# may have landed never answers ``ok: true``. Python coordinator only: the
+# Node backend answers 404.
+
+_EFFECT_BEGIN_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-begin")
+_EFFECT_SETTLE_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-settle")
+_EFFECT_RECORD_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-record")
+_EFFECT_ROUTES: frozenset[tuple[str, str]] = frozenset(
+    {_EFFECT_BEGIN_ROUTE, _EFFECT_SETTLE_ROUTE, _EFFECT_RECORD_ROUTE}
+)
+
+_EFFECT_RECORD_FIELDS: frozenset[str] = frozenset({"session_id", "agent_id", "key"})
+_EFFECT_BEGIN_FIELDS: frozenset[str] = _EFFECT_RECORD_FIELDS | {"payload_digest", "basis"}
+_EFFECT_SETTLE_FIELDS: frozenset[str] = _EFFECT_RECORD_FIELDS | {"settled_as", "evidence_digest"}
+_EFFECT_MEMBER_FIELDS: frozenset[str] = frozenset(
+    {"path", "version", "owner_generation", "registration", "name_kind"}
+)
+"""The strict schema of the three routes and of a basis member. Any other field
+is a 400 naming it, ``agentId``, ``subagent_id`` and a member's
+``content_hash`` included."""
+
+EFFECT_BEGIN_MAX_BODY_BYTES = 1024 * 1024
+"""The body cap of ``/hooks/effect-begin``; every other route keeps
+:data:`MAX_REQUEST_BODY_BYTES`. The largest basis the service admits is 64
+members whose paths are each at :data:`MAX_PATH_LEN` characters, and a
+character JSON escapes as a surrogate pair takes 12 bytes: about 786 KB, plus
+a key of at most 255 bytes and the envelope. A smaller cap would refuse with
+413 a begin the service admits in process."""
+
+_REQUEST_BODY_CAPS: dict[tuple[str, str], int] = {_EFFECT_BEGIN_ROUTE: EFFECT_BEGIN_MAX_BODY_BYTES}
+"""The routes whose body cap is not :data:`MAX_REQUEST_BODY_BYTES`."""
+
+_EFFECT_MEMBER_RULE = (
+    "must be an object of path, version and, optionally, owner_generation, "
+    "registration and name_kind: a path, a version of at least 1, a "
+    "generation of at least 0 or null, a registration UUID or null, and "
+    "file or key"
+)
+
+_EFFECT_WIRE_INPUTS: dict[str, str] = {"basis_members": "basis"}
+"""The request field an input the service names is sent as, where the two
+differ."""
+
+
+def _effect_unconfirmed(held_by: str) -> dict:
+    """A begin's or settle's answer when it may have landed: never ``ok:
+    true``, which a client reads as admitted, and no reason a client reads
+    as nothing written."""
+    return {"ok": False, "degraded": True, "reason": COMMIT_UNCONFIRMED_REASON, "held_by": held_by}
+
+
+_EFFECT_WRITE_DEGRADED_RESPONSE: dict = _effect_unconfirmed("watchdog_timeout")
+"""``/hooks/effect-begin`` and ``/hooks/effect-settle`` answered by the
+watchdog: the work may have won the registry lock and may still land."""
+
+_EFFECT_WRITE_INTERNAL_RESPONSE: dict = _effect_unconfirmed("handler_error")
+"""The same two routes when their work or their gate raised, possibly after
+the write landed (a Postgres store's ``CasRetryable`` or ``CasIndeterminate``
+included)."""
+
+_EFFECT_RECORD_DEGRADED_RESPONSE: dict = {"ok": False, "degraded": True}
+"""``/hooks/effect-record`` cut short or raising: no record and no reason, so
+a client reads it as no answer, never as a key never begun."""
+
+_EFFECT_UNSUPPORTED_ANSWER: dict = {"ok": False, "reason": EFFECT_RECORD_UNSUPPORTED_REASON}
+"""Any effect route on a registry that keeps no effect records: nothing
+reached it."""
+
+
+@dataclass(frozen=True)
+class _EffectCaller:
+    """What every effect request carries: who acts, and the key."""
+
+    session_id: str
+    subagent_id: str | None
+    key: str
+
+
+@dataclass(frozen=True)
+class _EffectBeginRequest:
+    caller: _EffectCaller
+    payload_digest: str
+    basis: tuple[tuple[EffectBasisMember, RequestName], ...]
+
+
+@dataclass(frozen=True)
+class _EffectSettleRequest:
+    caller: _EffectCaller
+    settled_as: str
+    evidence_digest: str
+
+
+@dataclass(frozen=True)
+class _EffectRecordRequest:
+    caller: _EffectCaller
+
+
+_EffectRequest = _EffectBeginRequest | _EffectSettleRequest | _EffectRecordRequest
+
+
+@dataclass(frozen=True)
+class _EffectCall:
+    """The caller's session-level identity, which the service records as the
+    owner or settler, and the watchdog's abort."""
+
+    identity: UUID
+    abort: WatchdogAbort
+
+
+@dataclass(frozen=True)
+class _EffectRoute:
+    """One effect route: how it reads a request, what its work does, and what
+    the watchdog answers in its place."""
+
+    read: Callable[[dict, CoordinatorHTTPServer], _EffectRequest]
+    act: Callable[[CoordinatorHTTPServer, Any, _EffectCall], dict]
+    degraded: dict
+
+
+def _effect_input_body(exc: EffectInputInvalid) -> dict:
+    """The 400 for a refused effect input: its fixed text, the reason and the
+    field, never the value."""
+    field = _EFFECT_WIRE_INPUTS.get(exc.input_name, exc.input_name)
+    return {"error": str(exc), "reason": exc.reason, "input": field}
+
+
+def _present(body: dict, name: str) -> object:
+    """``body[name]``, or the refusal naming it as missing."""
+    if name not in body:
+        raise EffectInputInvalid(name, f"missing {name}")
+    return body[name]
+
+
+def _read_effect_caller(body: dict, fields: frozenset[str]) -> _EffectCaller:
+    """The session, the key and the subagent id, checked in that order after
+    the schema; raises :class:`EffectInputInvalid` naming the first refused
+    field. A malformed subagent id is refused, never read as the parent."""
+    refused = validate_session_id(body.get("session_id"))
+    if refused:
+        raise EffectInputInvalid("session_id", refused[1])
+    unknown = sorted(set(body) - fields)
+    if unknown:
+        raise EffectInputInvalid(unknown[0], f"unknown field: this route reads only {', '.join(sorted(fields))}")
+    key = check_effect_key(_present(body, "key"))
+    if has_malformed_subagent_id(body):
+        raise EffectInputInvalid("agent_id", _MALFORMED_SUBAGENT_ERROR)
+    return _EffectCaller(body["session_id"], read_subagent_id(body), key)
+
+
+def _effect_member(raw: dict, name: RequestName) -> EffectBasisMember | None:
+    """The member ``raw`` describes under ``name``, or ``None`` when one of
+    its values is out of bounds. The constructor's own message repeats the
+    value, so it is dropped here."""
+    try:
+        return EffectBasisMember(
+            name.requested, raw["version"],
+            owner_generation=raw.get("owner_generation"),
+            registration=raw.get("registration"), name_kind=name.kind,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_effect_member(
+    raw: object, coordinator: CoordinatorHTTPServer, index: int
+) -> tuple[EffectBasisMember, RequestName]:
+    """One basis member and its request name, through the door every
+    path-taking route uses; a lookup only, made later. A member the
+    coordinator does not track is refused: the begin's stale check treats
+    every member as tracked, so a refusal for it would never clear."""
+    refused = EffectInputInvalid("basis", f"basis[{index}] {_EFFECT_MEMBER_RULE}")
+    if not isinstance(raw, dict) or not set(raw) <= _EFFECT_MEMBER_FIELDS or "version" not in raw:
+        raise refused
+    if raw.get("name_kind", "file") not in ("file", "key"):
+        raise refused
+    name = _read_request_name(raw, coordinator)
+    if isinstance(name, str):
+        raise EffectInputInvalid("basis", f"basis[{index}].path: {name}")
+    member = _effect_member(raw, name)
+    if member is None:
+        raise refused
+    if not is_tracked_request(coordinator, name):
+        raise EffectInputInvalid("basis", f"basis[{index}] names a path this coordinator does not track")
+    return member, name
+
+
+def _read_effect_basis(
+    raw: object, coordinator: CoordinatorHTTPServer
+) -> tuple[tuple[EffectBasisMember, RequestName], ...]:
+    """The basis: 1 to :data:`BASIS_MAX_MEMBERS` members, no two reaching one
+    row as far as the request shows."""
+    if not isinstance(raw, list) or not 1 <= len(raw) <= BASIS_MAX_MEMBERS:
+        raise EffectInputInvalid("basis", f"basis must be a list of 1 to {BASIS_MAX_MEMBERS} members")
+    read: list[tuple[EffectBasisMember, RequestName]] = []
+    for index, item in enumerate(raw):
+        entry = _read_effect_member(item, coordinator, index)
+        if any(_names_one_row(entry, earlier) for earlier in read):
+            raise EffectInputInvalid(
+                "basis", f"basis[{index}] names a path, file or registration an earlier member names"
+            )
+        read.append(entry)
+    return tuple(read)
+
+
+def _read_effect_begin(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectBeginRequest:
+    caller = _read_effect_caller(body, _EFFECT_BEGIN_FIELDS)
+    payload_digest = check_payload_digest(_present(body, "payload_digest"))
+    basis = _read_effect_basis(_present(body, "basis"), coordinator)
+    return _EffectBeginRequest(caller, payload_digest, basis)
+
+
+def _read_effect_settle(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectSettleRequest:
+    caller = _read_effect_caller(body, _EFFECT_SETTLE_FIELDS)
+    settled_as = check_settled_as(_present(body, "settled_as"))
+    evidence_digest = check_evidence_digest(_present(body, "evidence_digest"))
+    return _EffectSettleRequest(caller, settled_as, evidence_digest)
+
+
+def _read_effect_record(body: dict, coordinator: CoordinatorHTTPServer) -> _EffectRecordRequest:
+    return _EffectRecordRequest(_read_effect_caller(body, _EFFECT_RECORD_FIELDS))
+
+
+def _stored_member(
+    coordinator: CoordinatorHTTPServer, member: EffectBasisMember, name: RequestName
+) -> EffectBasisMember:
+    """``member`` under the name of the row its request name reaches, so the
+    store finds the row the caller read whatever spelling it sent. A name
+    that reaches no row keeps its tidied form and reads as stale. The
+    registration stays as sent."""
+    artifact_id = find_requested(coordinator, name)
+    artifact = None if artifact_id is None else coordinator.registry.get_artifact(artifact_id)
+    return replace(member, path=name.name if artifact is None else artifact.name)
+
+
+def _begin_answer(outcome: BeginOutcome, sent: Mapping[EffectBasisMember, EffectBasisMember]) -> dict:
+    """The begin's wire answer, each stale member as the caller sent it."""
+    if isinstance(outcome, EffectBeginRefused) and outcome.stale_members:
+        stale = tuple(sent.get(member, member) for member in outcome.stale_members)
+        outcome = replace(outcome, stale_members=stale)
+    return begin_outcome_to_wire(outcome)
+
+
+def _act_effect_begin(
+    coordinator: CoordinatorHTTPServer, request: _EffectBeginRequest, call: _EffectCall
+) -> dict:
+    """Resolve the basis, then begin: the lookups run in the watched work, so
+    they share the route's deadline and its degraded answer."""
+    sent = {_stored_member(coordinator, member, name): member for member, name in request.basis}
+    outcome = coordinator.service.effect_begin(
+        request.caller.key, payload_digest=request.payload_digest, basis_members=list(sent),
+        caller=call.identity, begun_at=_payloads.now_unix(), abort=call.abort,
+    )
+    return _begin_answer(outcome, sent)
+
+
+def _act_effect_settle(
+    coordinator: CoordinatorHTTPServer, request: _EffectSettleRequest, call: _EffectCall
+) -> dict:
+    outcome = coordinator.service.effect_settle(
+        request.caller.key, caller=call.identity, settled_as=request.settled_as,
+        evidence_digest=request.evidence_digest, settled_at=_payloads.now_unix(), abort=call.abort,
+    )
+    return settle_outcome_to_wire(outcome)
+
+
+def _act_effect_record(
+    coordinator: CoordinatorHTTPServer, request: _EffectRecordRequest, call: _EffectCall
+) -> dict:
+    return record_answer_to_wire(coordinator.service.get_effect_record(request.caller.key, abort=call.abort))
+
+
+_EFFECT_BEGIN = _EffectRoute(_read_effect_begin, _act_effect_begin, _EFFECT_WRITE_DEGRADED_RESPONSE)
+_EFFECT_SETTLE = _EffectRoute(_read_effect_settle, _act_effect_settle, _EFFECT_WRITE_DEGRADED_RESPONSE)
+_EFFECT_RECORD = _EffectRoute(_read_effect_record, _act_effect_record, _EFFECT_RECORD_DEGRADED_RESPONSE)
+
+
+def _serve_effect(req: _RequestProtocol, coordinator: CoordinatorHTTPServer, route: _EffectRoute) -> None:
+    """Read and check the request, admit its caller, then run the route's work
+    under the watchdog with its abort. A refused input answers 400 before the
+    caller is admitted; the gate refuses an absent principal from the request
+    alone; nothing reads the registry before both."""
+    body = req._read_json()
+    if body is None:
+        return
+    try:
+        request = route.read(body, coordinator)
+    except EffectInputInvalid as exc:
+        req._json(400, _effect_input_body(exc))
+        return
+    caller = request.caller
+    if _admit_caller(req, coordinator, _presented_caller(req, caller.session_id, caller.subagent_id)) is None:
+        return
+    call = _EffectCall(caller_principal_identity(caller.session_id), WatchdogAbort())
+
+    def work() -> dict:
+        try:
+            return route.act(coordinator, request, call)
+        except EffectRecordUnsupported:
+            return dict(_EFFECT_UNSUPPORTED_ANSWER)
+
+    _run_or_degrade(req, coordinator, work, degraded_response=route.degraded, abort=call.abort)
+
+
+def _handle_effect_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-begin — record an effect's key before it runs.
+
+    Request::
+
+        {"session_id": "<uuid>", "agent_id": "<subagent id>",   # agent_id optional
+         "key": "<1-255 UTF-8 bytes>", "payload_digest": "<64 hex>",
+         "basis": [{"path": "<tracked path>", "version": <int >= 1>,
+                    "owner_generation": <int >= 0 | null>,
+                    "registration": "<uuid>" | null, "name_kind": "file"|"key"}, ...]}
+
+    Answers, HTTP 200: ``{"ok": true, "record", "durable"}`` for an admitted
+    begin, and ``{"ok": false, "reason", "record", "stale_members"}`` for a
+    refused one, each stale member as the caller sent it. The owner is the
+    caller's session-level identity: a subagent id is checked, never folded
+    in. A refused input is HTTP 400 ``{"error", "reason":
+    "effect_input_invalid", "input"}``. An answer that may have landed is
+    ``{"ok": false, "degraded": true, "reason": "commit_unconfirmed",
+    "held_by"}``. Registers no session. Refused during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_BEGIN)
+
+
+def _handle_effect_settle(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-settle — record the outcome reconciled for a key.
+
+    Request: ``{session_id, agent_id?, key, settled_as, evidence_digest}``,
+    ``settled_as`` being ``confirmed`` or ``rejected``. Answers, HTTP 200:
+    ``{"ok": true, "record"}`` or ``{"ok": false, "reason", "record"}``.
+    While a reconciler is named only it settles; while none is, only the
+    identity that began the key. 400 and the degraded answer as for
+    :func:`_handle_effect_begin`. Refused during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_SETTLE)
+
+
+def _handle_effect_record(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
+    """POST /hooks/effect-record — read a key's record.
+
+    Request: ``{session_id, agent_id?, key}``. Answers, HTTP 200: ``{"ok":
+    true, "record"}``, or ``{"ok": false, "reason": "effect_not_found",
+    "record": null}`` for a key never begun; cut short, ``{"ok": false,
+    "degraded": true}``. Writes nothing and serves during a migration drain."""
+    _serve_effect(req, coordinator, _EFFECT_RECORD)
+
+
 def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /hooks/pre-edit — acquire EXCLUSIVE (KTD-1) + KTD-9 collision surfacing."""
     body = req._read_json()
@@ -3668,6 +4699,9 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # Read once, so the timeout answer, at the gate or in the work body, and
     # the write's holder check all follow the same opt-in.
     opted_in = _opted_in_acquire_or_fail(body)
+    # #670: read once too. A request that does not send it passes no probe
+    # to the write, which then skips the check, so its answers are today's.
+    guards_landing = _guards_commit_landing(body)
     degraded_answer = _pre_edit_degraded_answer(opted_in)
     req._degraded_response = degraded_answer
     # An opted-in request with a present but malformed subagent id is
@@ -3709,9 +4743,13 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # holds, when no commit explains it -- set by an admitted acquire, read by
     # the wrapper that attaches the notice.
     out_of_band_version: int | None = None
+    # #670: whether the acquire passed a commit-landing mark only the bound
+    # had lifted -- set by an admitted acquire, counted by the wrapper once
+    # the answer's last registry read is done.
+    commit_landing_expired_admit = False
 
     def work() -> dict:
-        nonlocal observed_before_acquire, out_of_band_version
+        nonlocal observed_before_acquire, out_of_band_version, commit_landing_expired_admit
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         # Seed the artifact row if this is the first Edit on a fresh path.
         artifact_id = find_requested(coordinator, name)
@@ -3750,7 +4788,8 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         #
         # This is the Edit/Write surface of KTD-Q (the hooks.json matcher
         # routes both tools through /hooks/pre-edit).
-        if is_strict_request(coordinator, name):
+        strict = is_strict_request(coordinator, name)
+        if strict:
             artifact = coordinator.registry.get_artifact(artifact_id)
             editor_state = coordinator.registry.get_agent_state(artifact_id, agent_id)
             # Reverted to INVALID-only 2026-05-24 per the launch-gate
@@ -3839,6 +4878,11 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             exclude_agent=agent_id,
         )
 
+        # #670: a guarded request on a strict path looks at its file here,
+        # after the denials above and outside the registry hold, as late as it
+        # can: the write compares the look with a peer's unlanded commit.
+        editor_probe = _editor_probe(coordinator, path) if guards_landing and strict else None
+
         # Acquire EXCLUSIVE — this invalidates peers (KTD-1 single-writer).
         # ``caller`` is the session-level identity the giver fence keys on
         # (#185): the giver of a live handoff is refused whichever subagent or
@@ -3846,7 +4890,7 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         try:
             invalidation_signals = coordinator.service.write(
                 agent_id=agent_id, artifact_id=artifact_id, issued_at_tick=now,
-                abort=abort, caller=caller, if_unheld=opted_in,
+                abort=abort, caller=caller, if_unheld=opted_in, editor_probe=editor_probe,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would answer the refusal as prose.
@@ -3870,8 +4914,23 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             }, path=path, caller=caller)
             effects.defer(coordinator.increment_pre_edit_other_holder_denial)
             return refusal
+        except CommitLanding as exc:
+            # #670, ahead of the generic arm as well: another session's
+            # compare-and-swap commit of the file has not landed. Nothing was
+            # granted or changed; as for other_holder, the key is attached
+            # here and the count queued last. The expiry is whole seconds,
+            # which a client reading integers accepts.
+            refusal = _attach_handoff_key(coordinator, {
+                "ok": False,
+                "reason": COMMIT_LANDING_REASON,
+                "committed_version": exc.committed_version,
+                "expires_in_sec": int(exc.expires_in_sec),
+            }, path=path, caller=caller)
+            effects.defer(coordinator.increment_pre_edit_commit_landing_refusal)
+            return refusal
         except CoherenceError as exc:
             return {"ok": False, "reason": str(exc)}
+        commit_landing_expired_admit = invalidation_signals.commit_landing_expired_admit
         # #514: an admitted edit uses up a recovery left armed -- by an
         # identity whose rows an ended stop forgot -- so it cannot skip the
         # deny of a later stale copy.
@@ -3959,8 +5018,9 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # additionalContext, so the re-grounding block always lands last.
         # The abort token rides along so a timed-out request never
         # consumes the compact-pending flag. #185: while a record exists the
-        # handoff key rides every arm but a deny and an other_holder refusal
-        # (the giver's deny and the refusal carry their own), and an admit
+        # handoff key rides every arm but a deny and the other_holder and
+        # commit_landing refusals (the giver's deny and those refusals carry
+        # their own), and an admit
         # gets the handoff prose before the re-grounding block. work() runs
         # first, on its own line: it is what sets
         # ``observed_before_acquire``, which the attach then reads.
@@ -3981,9 +5041,14 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 ),
                 "disk_differs": True,
             }
-        return _deliver_pending_reground(
+        answer = _deliver_pending_reground(
             coordinator, session_id, body, result, abort=abort
         )
+        if commit_landing_expired_admit:
+            # #670: queued after the answer's last registry read, so it counts
+            # only an admit that is the answer sent.
+            _defer_unless_abandoned(effects, coordinator.increment_commit_landing_expired_admit)
+        return answer
 
     # On watchdog timeout this route answers degraded_answer: an ordinary
     # request is ADMITTED with the could-not-verify advisory
@@ -4001,6 +5066,17 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         req, coordinator, work_with_reground,
         degraded_response=degraded_answer, effects=effects,
     )
+
+
+_OUTCOME_UNKNOWN_STORE_FAULTS: tuple[type[CoherenceError], ...] = (CommitUnconfirmed, CasRetryable)
+"""The store faults a commit route re-raises to its failure envelope instead of
+answering them in its generic ``CoherenceError`` arm. ``CommitUnconfirmed``
+(an indeterminate store call, or a promotion refused after the version moved)
+may follow a commit that landed. ``CasRetryable`` speaks only for the call that
+raised it, and an earlier call of the same commit may have landed. Neither
+settles the commit, and every client reads the envelope as outcome unknown,
+where the generic arm's ``{ok: false, reason}`` reads as a refusal that landed
+nothing."""
 
 
 def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
@@ -4104,6 +5180,11 @@ def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer)
             if current_artifact is not None:
                 body["current_version"] = current_artifact.version
             return {**body, **_generation_pair_fields(exc)}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Ahead of the generic arm, whose notice pop would answer a commit
+            # the store may have recorded as a definite preemption, and
+            # consume the notice it read into that answer.
+            raise
         except CoherenceError as exc:
             # A1 + F4: if this commit failed because the grant was preempted
             # silently, enrich the reason with the preemption context so
@@ -4269,7 +5350,11 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         # M/E caller (D4) by raising CoherenceError. ``caller`` is the
         # session-level identity the giver fence keys on (#185): a giver's
         # re-minted incarnation is refused, and a successor's completes the
-        # record, not overtakes it.
+        # record, not overtakes it. #670: the client writes the bytes after
+        # its win, so the win marks the file, which is looked at first; until
+        # the bytes replace it, another session's guarded plain write is
+        # refused.
+        landing_claim = _landing_claim(coordinator, name, caller)
         try:
             result = coordinator.service.commit_cas(
                 agent_id=agent_id,
@@ -4279,6 +5364,7 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
                 issued_at_tick=now,
                 abort=abort,
                 caller=caller,
+                landing_claim=landing_claim,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would answer the refusal as prose.
@@ -4295,6 +5381,9 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
             if current_artifact is not None:
                 body["current_version"] = current_artifact.version
             return body
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (expected > current) or a non-retryable precondition
             # (caller in M/E) — the client raises on the {ok: false, reason}
@@ -4327,7 +5416,7 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         # return it, so it is read back: the win moved the version, so
         # the record it labelled is never relabelled and the read is stable.
         result = work()
-        won = result.get("ok") is True and "version" in result
+        won = _commit_won(result)
         return _attach_handoff_key(
             coordinator, result, path=path, caller=caller,
             won_at=expected_version if won else None,
@@ -4792,11 +5881,15 @@ def _clear_acknowledged_marker(registry: RegistryBase, artifact_id: UUID, agent_
         registry.clear_agent_transient(artifact_id, agent_id)
 
 
-_NOT_A_HOOK_READ_FIELDS = ("want_owner_generation", "verify_only", "name_kind")
+_NOT_A_HOOK_READ_FIELDS = (
+    "want_owner_generation", "verify_only", "name_kind", "want_registration",
+)
 """Fields only a pre-read caller other than a Claude Code hook client sends:
 CoherentVolume and the documented raw capture send the generation opt-in, the
-effect fence sends ``verify_only``, the substrate sends ``name_kind``. The hook
-clients send ``{session_id, path, content_hash, agent_id}`` and nothing else."""
+effect fence sends ``verify_only``, the substrate sends ``name_kind``, and a
+caller recording a basis sends the registration opt-in, which a raw client may
+send alone. The hook clients send ``{session_id, path, content_hash,
+agent_id}`` and nothing else."""
 
 
 def _is_hook_read(body: dict) -> bool:
@@ -4808,6 +5901,22 @@ def _is_hook_read(body: dict) -> bool:
     by the field being present, whatever its value, so an explicit ``false``
     still marks a caller that is not a hook client."""
     return not any(field in body for field in _NOT_A_HOOK_READ_FIELDS)
+
+
+def _reported_registration(snapshot: Artifact | None) -> str | None:
+    """The registration an opted-in pre-read reports beside its version: the
+    registration of the row the version was read from, so a basis recorded from
+    this read can later tell that row from one registered in its place.
+
+    The coordinator runs on the SQLite registry, where a row's registration is
+    its id: every row it registers gets a fresh one, so a path deleted and
+    registered again reports a new registration. ``None`` when no row snapshot
+    backs the version, or when the row records no content claim: the version
+    then vouches for no bytes, and only a commit of the file records some, so a
+    caller is told so rather than handed a token it would record."""
+    if snapshot is None or not coordinator_holds_content_claim(snapshot.content_hash):
+        return None
+    return row_registration(snapshot.id)
 
 
 def _reads_the_recorded_bytes(artifact: Artifact, content_hash: str | None) -> bool:
@@ -5889,6 +6998,9 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
                 session_token=session_token, reason=exc.reason,
             )
             return {"ok": False, "reason": exc.reason}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (expected_version > current) — non-retryable. The
             # client raises on this {ok: false, reason} body.
@@ -6016,19 +7128,26 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         # the WHOLE batch is refused (all-or-nothing) — mirror session_commit's
         # not-in-cut signal rather than seeding a row a commit can't source.
         path_by_id: dict[UUID, str] = {}
+        name_by_id: dict[UUID, RequestName] = {}
         writes_map: dict[UUID, tuple[str, int | None]] = {}
         for name, content in zip(names, contents):
             artifact_id = find_requested(coordinator, name)
             if artifact_id is None:
                 return {"ok": False, "reason": "artifact_not_in_cut"}
             path_by_id[artifact_id] = name.requested
+            name_by_id[artifact_id] = name
             writes_map[artifact_id] = (content, None)
         # Pinned bases read BEFORE the commit for the content-free WIN audit.
         cut = coordinator.registry.get_session_cut(session_token)
+        # #670: the client writes every member's bytes after the win, so the
+        # win marks each member, looked at first, as the compare-and-swap
+        # route marks its file. The committer is the caller, never the
+        # token-derived last writer.
+        landing_claims = _landing_claims(coordinator, name_by_id, caller)
         try:
             result = coordinator.service.session_commit_all(
                 session_token, writes_map, caller=caller, issued_at_tick=now,
-                abort=abort,
+                abort=abort, landing_claims=landing_claims,
             )
         except GiverFenced as exc:
             # One handed-off member refuses the whole batch (#185); the
@@ -6040,6 +7159,9 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
                 session_token=session_token, reason=exc.reason,
             )
             return {"ok": False, "reason": exc.reason}
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's corruption answer.
+            raise
         except CoherenceError as exc:
             # Corruption (a member's expected_version > current) — non-retryable.
             return {"ok": False, "reason": str(exc)}
@@ -6452,6 +7574,15 @@ def _win_outcome(record: TransferRecord, *, caller: UUID, won_at: int) -> str | 
     return None
 
 
+def _commit_won(result: dict) -> bool:
+    """Whether a commit route's answer is a compare-and-swap win, in either
+    shape: ``ok`` with the new ``version``, or a basis commit's ``proceed``.
+    Only a win passes its expected version to :func:`_attach_handoff_key`."""
+    if result.get("answer") == ANSWER_PROCEED:
+        return True
+    return result.get("ok") is True and "version" in result
+
+
 def _attach_handoff_key(
     coordinator: CoordinatorHTTPServer,
     result: dict,
@@ -6510,6 +7641,11 @@ def _is_deny(result: dict) -> bool:
     return hso is not None and hso.get("permissionDecision") == "deny"
 
 
+#: Pre-edit refusals that attach the ``handoff`` key themselves, before they
+#: queue their count, so :func:`_attach_hook_handoff` must not read again.
+_REFUSALS_THAT_ATTACH_THEIR_OWN_HANDOFF = frozenset({OTHER_HOLDER_REASON, COMMIT_LANDING_REASON})
+
+
 def _attach_hook_handoff(
     coordinator: CoordinatorHTTPServer,
     result: dict,
@@ -6524,15 +7660,16 @@ def _attach_hook_handoff(
     so a failed read answers ``result`` with neither the key nor the prose.
 
     A deny is returned untouched: a strict deny keeps the corpus's bytes, and
-    the giver's deny carries its own key. So is an opted-in pre-edit's
-    ``other_holder`` refusal, which attaches its own key before it queues its
-    count, so no read follows that count. Every other arm gets the
+    the giver's deny carries its own key. So are an opted-in pre-edit's
+    ``other_holder`` refusal and a guarded one's ``commit_landing`` refusal
+    (#670), each of which attaches its own key before it queues its count,
+    so no read follows that count. Every other arm gets the
     ``handoff`` key while the path has a record, and an admit also gets the
     role's prose through the context-only envelope -- never the allow
     emitter, which would widen a permission decision. ``acquired`` marks the
     pre-edit's acquire, where ``observed`` (this agent's last observed
     version before it) decides the successor's read-first warning."""
-    if _is_deny(result) or result.get("reason") == OTHER_HOLDER_REASON:
+    if _is_deny(result) or result.get("reason") in _REFUSALS_THAT_ATTACH_THEIR_OWN_HANDOFF:
         return result
     result = _attach_handoff_key(coordinator, result, path=path, caller=caller)
     projection = result.get("handoff")
@@ -7570,6 +8707,9 @@ def _handle_workspace_restore_register(
             # ahead of the generic arm, which would answer it as prose.
             fenced = coordinator.registry.get_artifact(exc.artifact_id)
             return _giver_fenced_body(exc, path=fenced.name if fenced else None)
+        except _OUTCOME_UNKNOWN_STORE_FAULTS:
+            # Outcome unknown, never the generic arm's refusal.
+            raise
         except CoherenceError as exc:
             return {"ok": False, "reason": str(exc)}
         body = {
@@ -7696,16 +8836,21 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     ``"degraded": true`` added, and counts the timeout in
     ``watchdog_timeouts_total``, which that same body shows. Nothing is left
     running behind it. ``degraded`` never appears in a normal body, and a null
-    list means "cannot tell", never "nothing tracked". Any other failure of
-    the read keeps the dispatcher's 500. Pre-grep bounds its registry lookup
-    the same way (:func:`_handle_pre_grep`).
+    list means "cannot tell", never "nothing tracked". A store that fails the
+    read -- ``CasRetryable``, or the Postgres binding's refusal, which a
+    closed registry or a reconnect its bind check refuses raises -- gets the
+    same degraded answer, logged once, and counts no timeout, since no wait
+    ran out. Any other failure of the read keeps the dispatcher's 500.
+    Pre-grep bounds its registry lookup the same way (:func:`_handle_pre_grep`).
 
     AC-07 — metrics-tier stability contract (operator-facing):
 
       Fields PRESENT in the metrics tier are stable within a major
       version. ``coordinator_uptime_seconds``, ``coordinator_backend``,
       ``coordinator_version``, ``registry_schema_version`` (#294),
-      ``pre_edit_if_unheld``, ``watchdog_timeouts_total``,
+      ``pre_edit_if_unheld``, ``pre_edit_commit_landing`` (#670),
+      ``pre_edit_commit_landing_refusals_total``,
+      ``commit_landing_expired_admits_total``, ``watchdog_timeouts_total``,
       ``watchdog_queue_overflows_total``,
       ``handler_concurrency_overflows_total``,
       ``in_flight_drain_timed_out``, ``cold_start_duration_ms``,
@@ -7722,14 +8867,21 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
       are facts about this start, so every tier and the degraded answer
       carry them.
 
-      ``registry_schema_version`` is an int, the registry's
-      ``SCHEMA_USER_VERSION``: the store format this coordinator writes. Its
-      VALUE moves with each schema step, which is the point of the field --
-      an older release refuses a store at a newer version -- while the KEY
-      is stable like the rest. It numbers the Python registry's own steps, and
-      only this coordinator sends it: the Node coordinator's body carries
-      neither it nor ``coordinator_backend``, and its ``schema_version``
-      counts a different ledger.
+      ``registry_schema_version`` is an int: the store format this
+      coordinator writes, numbered on the ledger of the backend it serves
+      from -- the SQLite registry's ``SCHEMA_USER_VERSION``, or the Postgres
+      binding's schema version. Its VALUE moves with each schema step, which
+      is the point of the field -- an older release refuses a store at a newer
+      version -- while the KEY is stable like the rest. Only this coordinator
+      sends it: the Node coordinator's body carries neither it nor
+      ``coordinator_backend``, and its ``schema_version`` counts a different
+      ledger.
+
+      ``registry_backend`` is ``"postgres"`` on a coordinator that serves from
+      a Postgres store, at every tier and in the degraded answer, and absent
+      otherwise: its absence means SQLite, so a SQLite body keeps its bytes.
+      Read ``registry_schema_version`` against it: one number on the two
+      backends names two different schemas.
 
       ``pre_edit_if_unheld`` is JSON ``true``: this build refuses a pre-edit
       that sends ``if_unheld: true`` while another agent holds the path. An
@@ -7737,6 +8889,16 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
       and the version does not tell the two apart. The Node coordinator
       sends the key at every tier from plugin releases after 0.6.0; plugin
       0.6.0 and earlier ignore the flag and send no key.
+
+      ``pre_edit_commit_landing`` is JSON ``true``: this build refuses a
+      pre-edit that sends ``on_commit_landing: "refuse"`` on a strict path
+      while another session's compare-and-swap commit of the file is
+      recorded and its bytes have not replaced the file (#670). An older
+      build, and the Node coordinator, send no such key and ignore the
+      request key. ``pre_edit_commit_landing_refusals_total`` counts those
+      refusals; ``commit_landing_expired_admits_total`` counts such
+      pre-edits admitted only because the commit's bound passed, the one
+      sign that a commit never landed or landed after the bound.
 
       Fields may be ADDED in minor versions (additive change is
       non-breaking for dashboards using selective key access).
@@ -7802,17 +8964,20 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
             )
     except RegistryLockTimeout:
         # #238: counted BEFORE the counters are read, so the answer reports
-        # its own timeout, and logged as a degraded hook is. The body is built
-        # only now, from what needs no registry, with the two registry lists
-        # null -- never empty, which a reader takes for "nothing tracked".
+        # its own timeout, and logged as a degraded hook is.
         coordinator.increment_watchdog_timeout()
         logger.warning(
             "/status could not take the registry lock within its budget; "
             "answering without the registry"
         )
-        degraded = _status_body(coordinator, detail, _status_counters(coordinator))
-        degraded["degraded"] = True
-        req._json(200, degraded)
+        req._json(200, _degraded_status_body(coordinator, detail))
+        return
+    except store_faults() as exc:
+        # The store failed the read: the same "cannot tell" answer, but no
+        # wait ran out, so no watchdog timeout is counted. The fault's text
+        # names no URL, user or driver message.
+        logger.warning("/status could not read the store (%s); answering without the registry", exc)
+        req._json(200, _degraded_status_body(coordinator, detail))
         return
     artifact_by_id, state_by_artifact, transfer_by_artifact = snapshot[:3]
     reclamation_by_artifact = snapshot[3] if operator_tier else {}
@@ -7980,6 +9145,16 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     req._json(200, body)
 
 
+def _degraded_status_body(coordinator: CoordinatorHTTPServer, detail: str) -> dict[str, Any]:
+    """#238: the tier's body built only from what needs no registry, its two
+    registry lists null -- never empty, which a reader takes for "nothing
+    tracked" -- and marked ``degraded``. The counters are read now, so the
+    body reports a timeout counted just before it."""
+    degraded = _status_body(coordinator, detail, _status_counters(coordinator))
+    degraded["degraded"] = True
+    return degraded
+
+
 def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
     """The ``/status`` counter block, at every tier.
 
@@ -8001,26 +9176,46 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         "coordinator_uptime_s": _uptime,  # AC-02: deprecated alias, removed in v0.2
         "coordinator_backend": "python",
         "coordinator_version": _COORDINATOR_VERSION,
-        # #294: the store format this coordinator writes. Its registry is
-        # always the SQLite one, and opening a store either migrates it to this
+        # #294: the store format this coordinator writes, for the backend it
+        # serves from. Opening a store either brings it to that backend's
         # version or refuses it, so the constant names the served store without
         # a registry read -- the metrics tier and the degraded answer make none.
         # Never the bare ``schema_version``: the Node coordinator sends that
         # from its own migration ledger, whose numbers mean different schemas.
-        "registry_schema_version": SCHEMA_USER_VERSION,
+        "registry_schema_version": store_schema_version(coordinator.registry_backend),
+        # Only a Postgres-backed coordinator names its backend, so a SQLite
+        # body keeps its bytes and a reader takes the key's absence for SQLite.
+        **_registry_backend_field(coordinator.registry_backend),
         # A pre-edit that sends ``if_unheld: true`` is refused while another
         # agent holds the path. A coordinator without this key ignores the flag
         # and displaces the holder, so a client that relies on the refusal reads
         # this first. A fact about this build: it makes no registry read, so the
         # metrics tier and the degraded answer carry it too.
         "pre_edit_if_unheld": True,
+        # #670: a pre-edit that sends ``on_commit_landing: "refuse"`` on a
+        # strict path is refused while another session's compare-and-swap
+        # commit of the file has not landed. A coordinator without this key
+        # ignores the key and admits the write. A fact about this build, like
+        # the key above.
+        "pre_edit_commit_landing": True,
         # How this coordinator keys file names, so a client keys its own
         # records alike: facts about this start, not registry reads, so the
         # metrics tier and the degraded answer carry them too.
         "fold_profile": _advertised_fold_profile(coordinator.fold_profile),
         "fold_table_unicode": FOLD_TABLE_UNICODE_VERSION,
+        # Whether the workspace's reconciler file named a reconciler at this
+        # start, so only it may settle an effect record. Never the identity:
+        # a reconciler checks this before each pass, and the file can change
+        # under a coordinator that runs on.
+        "effect_reconciler_named": coordinator.effect_reconciler is not None,
         **coordinator.counters_snapshot(),
     }
+
+
+def _registry_backend_field(backend: str) -> dict[str, str]:
+    """``/status``'s ``registry_backend``: present only when the coordinator
+    serves from Postgres, so its absence means SQLite."""
+    return {"registry_backend": backend} if backend == POSTGRES_BACKEND else {}
 
 
 def _advertised_fold_profile(result: _fs_profile.FoldProfileResult) -> str:
@@ -8145,9 +9340,13 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
     3. After drain, snapshot every (agent, artifact) pair still in
        MODIFIED or EXCLUSIVE state — these are orphaned grants from
        sessions that pre-edited but never post-edited (already broken).
-       Invalidate each so the new backend doesn't inherit them.
-    4. Schedule ``coordinator.shutdown()`` ~100ms later (kernel send
-       buffer flush window for the response).
+       Invalidate each so the new backend doesn't inherit them. A store
+       read that fails ends this walk, logged as one error, and step 4
+       still runs.
+    4. ~100ms later (kernel send buffer flush window for the response),
+       stop the coordinator the way its owner does
+       (:meth:`CoordinatorHTTPServer.request_shutdown`), so a spawned
+       coordinator also frees the workspace lock and its worker exits.
 
     Returns immediately with ``{ok:true, draining:true,
     drain_timeout_ms}``. The CLI polls /status until the coordinator
@@ -8210,33 +9409,43 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
                     break
             time.sleep(0.020)
 
-        # Step 2: invalidate any remaining M/E grants (orphans).
+        # Step 2: invalidate any remaining M/E grants (orphans). A store read
+        # that fails ends the walk as one logged error, and shutdown still
+        # follows: the operator asked this coordinator to stop, and a drain
+        # thread that died here would leave it serving. The catch is broad for
+        # that reason, as the fold merge's is. The answer went out already.
         now = monotonic_seconds()
         released = 0
         errors: list[dict[str, str]] = []
-        for artifact_id in list(coordinator.registry.artifact_ids()):
-            state_map = coordinator.registry.get_state_map(artifact_id)
-            for agent_id, state in list(state_map.items()):
-                if state not in (MESIState.MODIFIED, MESIState.EXCLUSIVE):
-                    continue
-                artifact = coordinator.registry.get_artifact(artifact_id)
-                if artifact is None:
-                    continue
-                try:
-                    coordinator.service.invalidate(
-                        agent_id=agent_id,
-                        artifact_id=artifact_id,
-                        new_version=artifact.version,
-                        issuer_agent_id=agent_id,
-                        issued_at_tick=now,
-                    )
-                    released += 1
-                except CoherenceError as exc:
-                    errors.append({
-                        "artifact_id": str(artifact_id),
-                        "agent_id": str(agent_id),
-                        "reason": str(exc),
-                    })
+        try:
+            for artifact_id in list(coordinator.registry.artifact_ids()):
+                state_map = coordinator.registry.get_state_map(artifact_id)
+                for agent_id, state in list(state_map.items()):
+                    if state not in (MESIState.MODIFIED, MESIState.EXCLUSIVE):
+                        continue
+                    artifact = coordinator.registry.get_artifact(artifact_id)
+                    if artifact is None:
+                        continue
+                    try:
+                        coordinator.service.invalidate(
+                            agent_id=agent_id,
+                            artifact_id=artifact_id,
+                            new_version=artifact.version,
+                            issuer_agent_id=agent_id,
+                            issued_at_tick=now,
+                        )
+                        released += 1
+                    except CoherenceError as exc:
+                        errors.append({
+                            "artifact_id": str(artifact_id),
+                            "agent_id": str(agent_id),
+                            "reason": str(exc),
+                        })
+        except Exception as exc:  # noqa: BLE001 — shutdown must follow whatever the walk raised
+            logger.error(
+                "prepare-for-migration stopped releasing grants (%s: %s); "
+                "shutting down with the rest unreleased", type(exc).__name__, exc,
+            )
         logger.info(
             "prepare-for-migration drained: released=%d errors=%d",
             released, len(errors),
@@ -8250,7 +9459,9 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
         # becomes unreachable.
         time.sleep(SHUTDOWN_DELAY_MS / 1000.0)
         try:
-            coordinator.shutdown()
+            # The owner's stop, not shutdown() alone (#510): it also frees
+            # the workspace lock and lets a detached worker exit.
+            coordinator.request_shutdown()
         except Exception:  # pragma: no cover — best-effort cleanup
             logger.exception("scheduled shutdown after prepare-for-migration failed")
 
@@ -8321,6 +9532,19 @@ _ROUTES: dict[tuple[str, str], Callable] = {
     ("POST", "/handoff/accept"): _handle_handoff_accept,
     ("POST", "/handoff/decline"): _handle_handoff_decline,
     ("POST", "/handoff/withdraw"): _handle_handoff_withdraw,
+    # The basis check and the commit under a basis. Registered HERE so they
+    # ride the one dispatcher seam. The check initiates no write and serves
+    # during a migration drain; the commit is a version-bumping write and is
+    # refused then. Python-only: the Node backend answers them 404.
+    _BASIS_CHECK_ROUTE: _handle_basis_check,
+    _BASIS_COMMIT_ROUTE: _handle_basis_commit,
+    # The effect-outcome record: begin, settle and read a key. Registered HERE
+    # so they ride the one dispatcher seam. Begin and settle write and are
+    # refused during a migration drain; the read serves. Python-only: the
+    # Node backend answers them 404.
+    _EFFECT_BEGIN_ROUTE: _handle_effect_begin,
+    _EFFECT_SETTLE_ROUTE: _handle_effect_settle,
+    _EFFECT_RECORD_ROUTE: _handle_effect_record,
     # WV plan Unit 3 — workspace-checkpoint endpoints. Registered HERE so they
     # ride the central verify_bearer + verify_host seam like every route. The
     # POST threads a watchdog abort Event into the service's abort_guard (the
@@ -8362,6 +9586,14 @@ _MIGRATION_REJECTED_ROUTES: set[tuple[str, str]] = {
     # session.commit_all is the batch OCC write — same strand hazard as
     # /session/commit, multiplied across the write-set. Reject it draining.
     ("POST", "/session/commit_all"),
+    # The commit under a basis bumps the target's version: the same strand
+    # hazard as /hooks/post-edit-cas. /basis/check writes nothing and serves.
+    _BASIS_COMMIT_ROUTE,
+    # An effect begin records a key and a settle its outcome: letting either
+    # land mid-migration writes a record the imminent shutdown may strand on
+    # the old store. The read of a record writes nothing and serves.
+    _EFFECT_BEGIN_ROUTE,
+    _EFFECT_SETTLE_ROUTE,
     # WV Unit 5: the restore registration is a version-bumping write
     # initiation (its commit_all rides the same strand hazard). The restore
     # PROGRESS routes (/workspace/restore/status, /workspace/restore/member)
@@ -8393,6 +9625,11 @@ _ENDPOINT_COUNTER_NAMES: dict[tuple[str, str], str] = {
     ("POST", "/handoff/accept"): "handoff_accept_total",
     ("POST", "/handoff/decline"): "handoff_decline_total",
     ("POST", "/handoff/withdraw"): "handoff_withdraw_total",
+    _BASIS_CHECK_ROUTE: "basis_check_total",
+    _BASIS_COMMIT_ROUTE: "basis_commit_total",
+    _EFFECT_BEGIN_ROUTE: "effect_begin_total",
+    _EFFECT_SETTLE_ROUTE: "effect_settle_total",
+    _EFFECT_RECORD_ROUTE: "effect_record_total",
     # /admin/prepare-for-migration intentionally not counted — it
     # initiates shutdown, so counting it would never be observable via
     # subsequent /status calls (coordinator is already down).
@@ -8566,6 +9803,11 @@ _CALLER_GATE_DEGRADED_RESPONSE: dict[tuple[str, str], dict] = {
     ("POST", "/handoff/accept"): _HANDOFF_ACCEPT_DEGRADED_RESPONSE,
     ("POST", "/handoff/decline"): _HANDOFF_DECLINE_DEGRADED_RESPONSE,
     ("POST", "/handoff/withdraw"): _HANDOFF_WITHDRAW_DEGRADED_RESPONSE,
+    _BASIS_CHECK_ROUTE: _BASIS_CHECK_DEGRADED_RESPONSE,
+    _BASIS_COMMIT_ROUTE: _BASIS_COMMIT_DEGRADED_RESPONSE,
+    _EFFECT_BEGIN_ROUTE: _EFFECT_WRITE_DEGRADED_RESPONSE,
+    _EFFECT_SETTLE_ROUTE: _EFFECT_WRITE_DEGRADED_RESPONSE,
+    _EFFECT_RECORD_ROUTE: _EFFECT_RECORD_DEGRADED_RESPONSE,
 }
 """What a route answers when its caller-principal gate cannot decide within the
 handler watchdog: exactly what its handler passes ``_run_or_degrade`` for a
@@ -8594,6 +9836,16 @@ def _opted_in_acquire_or_fail(body: dict) -> bool:
     none -- is an ordinary request and keeps its ordinary answers, so a client
     that sent ``"false"`` meaning no is never refused for it."""
     return body.get("if_unheld") is True
+
+
+def _guards_commit_landing(body: dict) -> bool:
+    """Whether a pre-edit ``body`` asks to be refused while another
+    session's compare-and-swap commit of the file has not landed (#670).
+    Only the exact string ``"refuse"`` opts in: any other
+    ``on_commit_landing`` -- ``"warn"``, another spelling, ``true``,
+    ``null``, or none -- is an ordinary request and keeps its ordinary
+    answers."""
+    return body.get("on_commit_landing") == "refuse"
 
 
 def _pre_edit_degraded_answer(opted_in: bool) -> dict:
@@ -8692,6 +9944,18 @@ class _AnswerEffects:
                 logger.exception("recording a hook answer's bookkeeping failed; answering anyway")
 
 
+def _defer_unless_abandoned(effects: _AnswerEffects, record: Callable[[], None]) -> None:
+    """Queue an admit's ``record`` like :meth:`_AnswerEffects.defer`, without
+    its raise when the watchdog already answered. An admit has landed its
+    grant, so the late body must end as the late completion it is: raised
+    out, it would count as a late abort, which says nothing landed. Its
+    queue is never applied either way, so nothing is recorded."""
+    try:
+        effects.defer(record)
+    except WatchdogAbandoned:
+        return
+
+
 def _run_or_degrade(
     req: _RequestProtocol,
     coordinator: CoordinatorHTTPServer,
@@ -8765,8 +10029,23 @@ def _run_or_degrade(
 
 
 _EFFECT_FENCE_ROUTE: tuple[str, str] = ("POST", "/hooks/effect-fence")
-"""The one route whose work body owns its own exception arm (a hold, see
-:data:`_EFFECT_FENCE_INTERNAL_HOLD_RESPONSE`), keyed as ``_ROUTES`` keys it."""
+"""The effect fence's route, keyed as ``_ROUTES`` keys it: its work body owns
+its own exception arm (a hold, see :data:`_EFFECT_FENCE_INTERNAL_HOLD_RESPONSE`)
+and counts it as a hold, so its gate does too."""
+
+_INTERNAL_ERROR_RESPONSE: dict[tuple[str, str], dict] = {
+    _EFFECT_FENCE_ROUTE: _EFFECT_FENCE_INTERNAL_HOLD_RESPONSE,
+    _BASIS_CHECK_ROUTE: _BASIS_CHECK_INTERNAL_HOLD_RESPONSE,
+    _BASIS_COMMIT_ROUTE: _BASIS_COMMIT_INTERNAL_HOLD_RESPONSE,
+    _EFFECT_BEGIN_ROUTE: _EFFECT_WRITE_INTERNAL_RESPONSE,
+    _EFFECT_SETTLE_ROUTE: _EFFECT_WRITE_INTERNAL_RESPONSE,
+    _EFFECT_RECORD_ROUTE: _EFFECT_RECORD_DEGRADED_RESPONSE,
+}
+"""The routes whose answer to a raise is a hold rather than the
+``{"ok": false, "reason": "internal: <Type>"}`` envelope: a client branching
+on ``verdict`` or ``answer`` must read an answer, and on these routes only a
+hold is safe. The commit's is the outcome-unknown hold, since the raise may
+follow a win."""
 
 
 def _answer_handler_error(
@@ -8787,20 +10066,30 @@ def _answer_handler_error(
     available" and degrades, so a raise the gate let reach the dispatcher's
     500 would have a degrade-mode ``CoherentVolume`` write with no grant and
     no peer invalidation, while the same raise inside the work body answered
-    the typed 200 it raises ``StaleView`` on. The effect fence is the one
-    route whose body catches inside itself and answers a HOLD rather than
-    this shape (a client branching on ``verdict`` must read an answer), so on
-    that route the gate answers, and counts, the same hold the body would.
-    Nothing else is counted: a raise is not a watchdog timeout, and a gate
-    that decided nothing is neither an admission nor a refusal.
+    the typed 200 it raises ``StaleView`` on. The routes in
+    :data:`_INTERNAL_ERROR_RESPONSE` answer their own HOLD rather than this
+    shape (a client branching on ``verdict`` or ``answer`` must read an
+    answer), from the gate and the work body alike; the effect fence's body
+    catches inside itself and counts its hold, so on that route the gate
+    counts it too. Nothing else is counted: a raise is not a watchdog
+    timeout, and a gate that decided nothing is neither an admission nor a
+    refusal.
 
     ``failed`` names what raised, for the log. Only the exception's own text
     reaches the log and only its TYPE reaches the body; the lookup's operands
     (a presented principal) are in neither."""
+    if isinstance(exc, EffectInputInvalid) and req._route_key in _EFFECT_ROUTES:
+        # A refusal the service typed, raised inside the work after the
+        # route's own checks (two spellings the door resolved to one row):
+        # nothing was stored, so it is the route's 400, never a failure.
+        req._json(400, _effect_input_body(exc))
+        return
     logger.exception("%s failed: %s", failed, exc)
-    if req._route_key == _EFFECT_FENCE_ROUTE:
-        coordinator.increment_effect_fence_hold()
-        req._json(200, dict(_EFFECT_FENCE_INTERNAL_HOLD_RESPONSE))
+    internal = _INTERNAL_ERROR_RESPONSE.get(req._route_key)
+    if internal is not None:
+        if req._route_key == _EFFECT_FENCE_ROUTE:
+            coordinator.increment_effect_fence_hold()
+        req._json(200, dict(internal))
         return
     req._json(200, {"ok": False, "reason": f"{HANDLER_FAILURE_REASON_PREFIX}{type(exc).__name__}"})
 
@@ -8967,11 +10256,21 @@ def _consume_for_answer(
     which the watchdog must still count as a late completion.
 
     A deadline that passes after the pop, while the body still renders its
-    answer, still loses what it popped."""
+    answer, still loses what it popped.
+
+    A store fault on the pop (:class:`CasRetryable`, :class:`CasIndeterminate`)
+    returns None too: a notice only enriches the answer, so its failed pop
+    sends the answer unenriched rather than the failure envelope. A retryable
+    pop deleted nothing; an indeterminate one may have, and loses what it
+    popped as a late deadline does. Any other raise still reaches the
+    envelope."""
     try:
         with _abort_guard_without_mark(coordinator.registry, abort):
             return consume()
     except WatchdogAbandoned:
+        return None
+    except (CasRetryable, CasIndeterminate) as exc:
+        logger.warning("preemption notice pop failed; answering without notices: %s", exc)
         return None
 
 
@@ -9610,6 +10909,55 @@ def _recorded_content_missing_from_disk(
     return artifact.version
 
 
+def _landing_claim(
+    coordinator: CoordinatorHTTPServer, name: RequestName, committer: UUID
+) -> LandingClaim | None:
+    """What a compare-and-swap commit of ``name`` passes so that a win marks
+    the file until the committed bytes replace it (#670): the committer and
+    the file as it is now, before the commit, at the path #278's disk check
+    reads. Taken by the route whose client writes the bytes after its win.
+
+    ``None`` for a key, which names no workspace file. A file that cannot be
+    looked at is still marked, with :class:`ProbeFailed`: its clients may
+    still write it, so leaving it unmarked would reopen the lost write. With
+    nothing to compare a later look against, only a moved version or the
+    bound lifts that mark."""
+    if name.kind != "file":
+        return None
+    try:
+        probe: FileProbe | ProbeFailed = probe_file(
+            Path(coordinator.coordinator_root) / name.requested
+        )
+    except OSError as exc:
+        logger.warning(
+            "commit-landing probe of %r failed (%s); guarded writes of it are refused "
+            "until its version moves or the commit-landing bound passes",
+            name.requested, exc.strerror or type(exc).__name__,
+        )
+        probe = ProbeFailed()
+    return LandingClaim(committer, probe)
+
+
+def _landing_claims(
+    coordinator: CoordinatorHTTPServer, names: Mapping[UUID, RequestName], committer: UUID
+) -> dict[UUID, LandingClaim]:
+    """:func:`_landing_claim` for each member of a multi-member commit, keyed
+    by its artifact id; a member named by a key has no claim, is left out,
+    and is not marked."""
+    claims = {aid: _landing_claim(coordinator, name, committer) for aid, name in names.items()}
+    return {aid: claim for aid, claim in claims.items() if claim is not None}
+
+
+def _editor_probe(coordinator: CoordinatorHTTPServer, path: str) -> FileProbe | ProbeFailed:
+    """A guarded pre-edit's look at its file (#670), at the path #278's disk
+    check reads. A look that fails cannot show that a commit landed, so it is
+    :class:`ProbeFailed`, which keeps a mark in force."""
+    try:
+        return probe_file(Path(coordinator.coordinator_root) / path)
+    except OSError:
+        return ProbeFailed()
+
+
 # ----------------------------------------------------------------------
 # The tracked-artifact pre-read decision, as a value
 # ----------------------------------------------------------------------
@@ -9839,7 +11187,7 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
     Node coordinator's ``readPolicyEntries``, and the refusal text matches
     its own except for the parser's words."""
     try:
-        raw = yaml.safe_load(text)
+        raw = load_policy_yaml(text)
     except POLICY_LOAD_ERRORS as exc:
         raise ValueError(_invalid_policy_yaml_message(name, exc)) from None
     if raw is None:

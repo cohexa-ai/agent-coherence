@@ -50,9 +50,13 @@ The follow-up-read stub (:class:`_FollowUpReadRegistry`) gives the two
 refusal-pair races their teeth. It decides every refusal on the right snapshot,
 then re-reads the owner leg alone, or both legs, after a 0.5 ms window at one
 entry point. The sequential scenarios cannot see that; the race for its entry
-point MUST FAIL it as a snapshot violation. A starving stub
-(:class:`_StarvedMutatorRegistry`) keeps a race's mutator from running beside
-its actor, and the race MUST FAIL it as starved, not as a snapshot violation.
+point MUST FAIL it as a snapshot violation. The per-artifact capture stub
+(:class:`_PerArtifactCaptureRegistry`) gives the cut race its teeth: it builds
+each cut from one read per artifact, yielding between them, and the race MUST
+FAIL it as a mixed cut while the sequential session scenario still passes it.
+A starving stub (:class:`_StarvedMutatorRegistry`) keeps a race's mutator from
+running beside its actor, and the race MUST FAIL it as starved, not as a
+violation.
 
 The forget stub (:class:`_ForgetDroppingRegistry`) gives the forget scenario
 its teeth, once per obligation: it forgets past a held write grant, deletes
@@ -61,6 +65,14 @@ it refuses, refuses with a plain ``ValueError``, keeps the heartbeat, keeps a
 transient state, miscounts the rows it removed, deletes a peer's row, or
 refuses on a peer's write grant. The scenario MUST FAIL each, naming the
 obligation dropped.
+
+The compare-outside-the-transaction stub (:class:`_CompareOutsideTxnRegistry`)
+gives the basis window scenario its teeth. It is a real SQLite registry whose
+commit under a basis runs the same named compare step and the same
+compare-and-swap, but the compare in its own read and the commit in a later
+transaction. A writer on a second handle lands in between, and the scenario
+MUST FAIL it; the sequential basis scenarios still pass it, so the failure is
+the window's, not a broken stub's.
 """
 
 from __future__ import annotations
@@ -74,12 +86,20 @@ from uuid import UUID
 import pytest
 
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import CLAIM_CAPTURE_TRIGGERS, CasResult, forget_refusal
+from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    BasisCasResult,
+    BasisMoved,
+    CasResult,
+    basis_comparands,
+    forget_refusal,
+)
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import STALE_READ_GENERATION_REASON, ForgetRefused, StaleReadGeneration
 from ccs.core.states import MESIState
 from ccs.core.types import CasCorruption, ConflictDetail, MultiCommitConflict
-from tests.backend_conformance import kit
-from tests.backend_conformance.kit import RegistryFactory
+from ccs.testing.backend_conformance import kit
+from ccs.testing.backend_conformance.kit import RegistryFactory
 
 _M_OR_E = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
 
@@ -648,10 +668,13 @@ class _FollowUpReadRegistry:
             ) from None
 
 
+_CUT = "capture"
+
 _RACES = {
     _CAS: kit.assert_commit_refusal_pairs_come_from_the_decision_snapshot,
     _BATCH: kit.assert_commit_refusal_pairs_come_from_the_decision_snapshot,
     _FENCE: kit.assert_fenced_persist_raise_pair_comes_from_the_decision_snapshot,
+    _CUT: kit.assert_capture_never_mixes_a_batch,
 }
 _ENTRY_IN_MESSAGE = {
     _CAS: "commit_cas's",
@@ -690,17 +713,12 @@ def test_follow_up_read_stub_passes_the_sequential_pair_scenarios() -> None:
             scenario(_OneStoreFactory(partial(_FollowUpReadRegistry, entry, legs)))  # type: ignore[arg-type]
 
 
-# The thread each race's actor runs in, by the name of its mutator's thread.
-_ACTOR_OF_MUTATOR = {
-    kit.COMMIT_RACE_MUTATOR_THREAD: kit.COMMIT_RACE_COMMITTER_THREAD,
-    kit.FENCE_RACE_MUTATOR_THREAD: kit.FENCE_RACE_ZOMBIE_THREAD,
-}
-
-
-class _StarvedMutatorRegistry:
-    """A correct backend on a runner that never schedules a race's mutator
-    while the actor runs: the mutator's first move waits for the actor's
-    thread to finish, so every refusal lands on the race's starting state."""
+class _PerArtifactCaptureRegistry:
+    """A degraded backend whose session capture reads each artifact's version
+    in its own step, yielding between them, as a binding would that built the
+    cut from single-artifact reads. It records the pins and owner through the
+    real in-memory registry, so every sequential session check passes it:
+    only a race can see the cut it returns mix two batches."""
 
     def __init__(self) -> None:
         self._inner = ArtifactRegistry(retain_versions=True)
@@ -708,15 +726,69 @@ class _StarvedMutatorRegistry:
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
-    def set_agent_state(self, *args: object, **kwargs: object) -> None:
+    def capture_version_vector(self, read_set: object, session_token: str, **kwargs: object) -> object:
+        cut: dict[UUID, int] = {}
+        for artifact_id in read_set:  # type: ignore[attr-defined]
+            artifact = self._inner.get_artifact(artifact_id)
+            if artifact is None:
+                return self._inner.capture_version_vector([artifact_id], session_token, **kwargs)  # type: ignore[arg-type]
+            cut[artifact_id] = artifact.version
+            time.sleep(_FOLLOW_UP_WINDOW_SECONDS)
+        self._inner.capture_version_vector(cut, session_token, **kwargs)  # type: ignore[arg-type]
+        return cut
+
+
+def test_per_artifact_capture_stub_fails_the_cut_race() -> None:
+    """THE TEETH for the cut rule: a capture read one artifact at a time MUST
+    FAIL the cut race as a mixed cut, never as a starved run."""
+    with pytest.raises(AssertionError) as excinfo:
+        kit.assert_capture_never_mixes_a_batch(_OneStoreFactory(_PerArtifactCaptureRegistry))
+    message = str(excinfo.value)
+    assert kit.CUT_VIOLATION in message, message
+    assert kit.STARVED_RACE not in message
+
+
+def test_per_artifact_capture_stub_passes_the_sequential_session_scenario() -> None:
+    """The per-artifact read is invisible without concurrency, so the race is
+    what catches it."""
+    kit.assert_session_fail_closed_on_foreign_and_reaped(_OneStoreFactory(_PerArtifactCaptureRegistry))
+
+
+# The thread each race's actor runs in, by the name of its mutator's thread.
+_ACTOR_OF_MUTATOR = {
+    kit.COMMIT_RACE_MUTATOR_THREAD: kit.COMMIT_RACE_COMMITTER_THREAD,
+    kit.FENCE_RACE_MUTATOR_THREAD: kit.FENCE_RACE_ZOMBIE_THREAD,
+    kit.CUT_RACE_MUTATOR_THREAD: kit.CUT_RACE_CAPTURER_THREAD,
+}
+
+
+class _StarvedMutatorRegistry:
+    """A correct backend on a runner that never schedules a race's mutator
+    while the actor runs: the mutator's first move waits for the actor's
+    thread to finish, so every attempt lands on the race's starting state."""
+
+    def __init__(self) -> None:
+        self._inner = ArtifactRegistry(retain_versions=True)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+    def _wait_for_the_actor(self) -> None:
         actor = _ACTOR_OF_MUTATOR.get(threading.current_thread().name)
         for thread in threading.enumerate():
             if thread.name == actor:
                 thread.join()
+
+    def set_agent_state(self, *args: object, **kwargs: object) -> None:
+        self._wait_for_the_actor()
         self._inner.set_agent_state(*args, **kwargs)  # type: ignore[arg-type]
 
+    def commit_all(self, *args: object, **kwargs: object) -> object:
+        self._wait_for_the_actor()
+        return self._inner.commit_all(*args, **kwargs)  # type: ignore[arg-type]
 
-@pytest.mark.parametrize("race", [_CAS, _FENCE], ids=["commit_race", "fence_race"])
+
+@pytest.mark.parametrize("race", [_CAS, _FENCE, _CUT], ids=["commit_race", "fence_race", "cut_race"])
 def test_starved_race_fails_as_starved_not_as_a_snapshot_violation(race: str) -> None:
     """A run whose mutator never ran beside the actor proves nothing, so it
     must FAIL rather than pass, and with its own message: a correct backend
@@ -727,6 +799,7 @@ def test_starved_race_fails_as_starved_not_as_a_snapshot_violation(race: str) ->
     message = str(excinfo.value)
     assert kit.STARVED_RACE in message, message
     assert kit.SNAPSHOT_VIOLATION not in message
+    assert kit.CUT_VIOLATION not in message
 
 
 # Every per-identity map an in-memory record keeps: one row's worth of state.
@@ -950,3 +1023,87 @@ def test_degraded_stub_fence_reject_leg_still_holds() -> None:
     Documents the exact blast radius of the injected bug (one leg, not the fence).
     """
     kit.assert_fence_rejects_superseded_read_generation(_DegradedFactory())
+
+
+class _CompareOutsideTxnRegistry(SqliteArtifactRegistry):
+    """A degraded SQLite backend: the basis is compared in its own read and the
+    target committed in a later transaction. Same compare step, same
+    compare-and-swap, but two steps where the contract demands one. The handle's
+    lock is held throughout, so only a writer on a SECOND handle can land in
+    between, which is the writer the kit's window scenario starts."""
+
+    def commit_cas_if_basis(  # type: ignore[override]
+        self,
+        basis: dict[UUID, int],
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        **cas: object,
+    ) -> BasisCasResult:
+        comparands = basis_comparands(basis, artifact_id, expected_version)
+        with self._lock:
+            # THE DEGRADATION: no BEGIN IMMEDIATE around the compare.
+            moved = self._compare_basis(comparands)
+            if moved:
+                return BasisMoved(moved=moved)
+            return self.commit_cas(
+                artifact_id, agent_id, expected_version=expected_version, **cas  # type: ignore[arg-type]
+            )
+
+
+class _CompareOutsideTxnFactory:
+    """Mints :class:`_CompareOutsideTxnRegistry` handles over one store, as the
+    kit's SQLite factory does, and closes them all."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self._path = tmp_path / "compare-outside-txn.db"
+        self._handles: list[_CompareOutsideTxnRegistry] = []
+
+    def __call__(self) -> _CompareOutsideTxnRegistry:
+        reg = _CompareOutsideTxnRegistry(self._path)
+        self._handles.append(reg)
+        return reg
+
+    def close_all(self) -> None:
+        for reg in self._handles:
+            reg.close()
+        self._handles.clear()
+
+    @property
+    def db_path(self) -> Path | None:
+        return self._path
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_compare_outside_txn_stub_fails_the_basis_window_scenario(tmp_path: Path) -> None:
+    """THE TEETH for the basis window: a commit whose compare runs outside its
+    own transaction lets a second handle's writer land between the compare and
+    the compare-and-swap, and the kit MUST FAIL it, naming that window."""
+    factory = _CompareOutsideTxnFactory(tmp_path)
+    try:
+        with pytest.raises(AssertionError) as excinfo:
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+    finally:
+        factory.close_all()
+    assert "landed between the basis compare and the commit" in str(excinfo.value)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_compare_outside_txn_stub_still_passes_the_sequential_basis_scenarios(
+    tmp_path: Path,
+) -> None:
+    """With no writer in the window, the stub answers as a correct backend does,
+    so the window scenario fails it for the window alone. One store per
+    scenario, as the kit's fixture gives each."""
+    for scenario in (
+        kit.assert_basis_rows_find_rows_by_registration_and_name,
+        kit.assert_moved_basis_reports_every_move_and_writes_nothing,
+    ):
+        store_dir = tmp_path / scenario.__name__
+        store_dir.mkdir()
+        factory = _CompareOutsideTxnFactory(store_dir)
+        try:
+            scenario(factory)
+        finally:
+            factory.close_all()

@@ -10,15 +10,19 @@ store *you already run* — a Postgres row, an S3 object — instead of a store 
 library ships. The coordinator holds only coherence metadata (a monotonic
 version, per-agent MESI state, a fixed-width `content_hash`, and an opaque
 substrate token); it **never holds your bytes**. The bytes stay in your
-substrate. The coherence layer drops *under* it.
+substrate. The coherence layer drops *under* it. Where the coordinator keeps
+that metadata, a SQLite file by default or a Postgres store you provision, is
+a separate choice, covered in
+[the guide](../guide.md#keeping-coordinator-state-in-postgres).
 
 **What it buys you over the substrate's own conditional write.** A native
 `UPDATE … WHERE version = ?` or an S3 `If-Match` already rejects a single lost
-update — but only *at the moment you write*. The binding adds the cross-agent
-layer on top: a peer's commit marks your cached read **stale**, so your next
-read or write is denied *before* you act on state that already moved — the thing
-a bare conditional write can never surface — and every substrate speaks the
-**same** typed conflict and the same `reacquire()` recovery.
+update — but only *at the moment you write*, and so does a bare binding's
+`cas_write`. Wrapped in `CoordinatedSubstrate`, the binding adds the
+cross-agent layer on top: a peer's commit marks your cached read **stale**, so
+your next commit is denied *before* it writes over state that already moved —
+the thing a bare conditional write can never surface — and every substrate
+speaks the **same** typed conflict and the same `reacquire()` recovery.
 
 ---
 
@@ -46,6 +50,13 @@ Install the driver (an optional extra):
 ```bash
 pip install "agent-coherence[coherent-row]"     # psycopg v3
 ```
+
+The table needs an id column, a `bytea` value column and an integer version
+column (by default `id`, `value` and `version`; rename them with the
+constructor's `id_column`, `value_column` and `version_column`). `read()` raises
+`CoherenceError` naming the table, column and type when the value column hands
+back anything other than bytes. A `text`, `jsonb` or integer value column is
+refused rather than read as content, and the error never includes the value.
 
 ### 2a. Provision the table once (least privilege)
 
@@ -79,8 +90,11 @@ Apply the script as the table owner. The agents then connect as the limited role
 
 ```python
 from ccs.adapters.coherent_row import CoherentRow
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-row = CoherentRow(dsn="postgresql://coherence_writer@db.internal/app", table="workspaces")
+binding = CoherentRow(dsn="postgresql://coherence_writer@db.internal/app", table="workspaces")
+session = SubstrateCoordinatorSession("/srv/agent-workspace", managed=("ws-*",))
+row = CoordinatedSubstrate(binding, session)
 
 data, token = row.read("ws-42")                 # (bytes, token) from ONE read
 revised = transform(data)
@@ -88,6 +102,19 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 # If a peer committed since your read, this raises StaleView — reacquire and retry:
 #   data, token = row.reacquire("ws-42"); revised = transform(data); row.commit(...)
 ```
+
+Each agent builds its own `SubstrateCoordinatorSession` over the same workspace
+root. When no coordinator is running there, the session writes its `managed`
+globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and
+then starts one, which loads those files as it starts. A session that attaches
+to a running coordinator writes no globs, so its `managed` adds nothing. A key
+that matches none of the coordinator's globs gets no deny before the write: a
+stale commit of it is refused only at write time, by the row's compare-and-set,
+as `CasVersionConflict`. The bare `CoherentRow` has no `commit()` or
+`reacquire()`: its `cas_write` returns `CasConflict` and its `write` raises
+`CasVersionConflict` when the version has moved. Neither goes through the
+coordinator, so a bare write that lands on a row whose key the coordinator's
+globs match wedges that row for every agent (`ViewWedged`, section 5).
 
 A self-owned connection (constructed from a `dsn`) carries a `connect_timeout`
 and a per-statement `statement_timeout` by default, so a hung database surfaces a
@@ -103,20 +130,26 @@ are yours to manage.
 pip install "agent-coherence[coherent-object]"  # boto3
 ```
 
-The surface is identical; the token is the object **ETag**, captured from the
-`put_object` response (never computed client-side):
+`CoherentObject` wraps the same way; the token is the object **ETag**, captured
+from the `put_object` response (never computed client-side), and the artifact id
+is the object key. The coordinator keeps one record per id under a workspace
+root, so this example uses a root of its own: a row and an object both named
+`ws-42` under one root would share that record, and reads through one of them
+would raise `ViewWedged`.
 
 ```python
 from ccs.adapters.coherent_object import CoherentObject
+from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
 
-obj = CoherentObject(bucket="briefs", key_prefix="ws/")
+session = SubstrateCoordinatorSession("/srv/brief-workspace", managed=("ws-*",))
+obj = CoordinatedSubstrate(CoherentObject(bucket="briefs"), session)
 data, token = obj.read("ws-42")
 obj.commit("ws-42", expected_token=token, new_bytes=revise(data))
 ```
 
 ### Provision the bucket down to what the binding needs
 
-`CoherentObject` emits (never applies) two verified policy shapes:
+Two functions in `ccs.adapters.coherent_object` emit (never apply) verified policy shapes:
 
 - `least_privilege_iam_policy(...)` — a role policy scoped to the exact
   key/prefix ARN with `s3:GetObject` + `s3:PutObject` only, and explicit denies
@@ -228,3 +261,65 @@ export CCS_TEST_PG_DSN="postgresql://…"
 export CCS_REAL_S3_BUCKET="…"
 pytest -m real_substrate
 ```
+
+With no path, that also selects the other real-substrate test files, the S3
+binding's tests among them.
+
+**What CI runs.** The **Real Postgres** job runs on every pull request. It
+starts a Postgres 17 server pinned by image digest, sets only
+`CCS_TEST_PG_DSN`, and runs:
+
+```bash
+pytest -m real_substrate -n 0 \
+  tests/adapters/test_coherent_row.py \
+  tests/conformance/test_cross_process_coordinator.py \
+  tests/conformance/test_tier_honesty.py \
+  tests/coordinator/test_postgres_provisioning.py \
+  tests/coordinator/test_postgres_registry.py \
+  tests/coordinator/test_registry_parity.py \
+  tests/test_registry_selection.py
+```
+
+Before the tests, the job puts wrappers on `PATH` that run the server's own
+`pg_dump`, `pg_restore` and `psql` inside its container: the dump tests need
+tools of the server's major version, and fail rather than skip without them.
+
+Every real-substrate test skips itself when its variable is unset, so a green
+pytest run could mean nothing ran. A guard (`tools/real_postgres_guard.py`)
+reads the run's JUnit report and fails the job unless:
+
+- **every test the guard lists as must-pass passed:** five `CoherentRow` tests
+  that need only the owner DSN (two agents that read the same version, where the
+  first write lands and the second is refused; the trigger, not the client,
+  setting the version; a write from outside the binding refusing the agent's
+  compare-and-set at the version it read, with the refusal naming the version
+  that overtook it; a write whose outcome was unknown, reconciled by its token;
+  and a check that `xmin` changes on an update, which records why the binding
+  keeps its own version column rather than `xmin` but does not reproduce `xmin`
+  wraparound), the native compare-and-set conformance run against Postgres,
+  the checks of the provisioning script and of the registry binding that calls
+  it, including the shared registry contract run against that binding, the
+  selection tests (a coordinator started with its state in Postgres, its
+  workspace pin and its start refusals, among them a pinned start on another
+  database, another schema or the same schema provisioned again, and a store
+  restored from a plain and a custom-format dump; see
+  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
+  cross-process coordinator cases run with the coordinator's state in Postgres;
+- **three tests skipped, each for its own reason:** the limited-role trigger
+  test, which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and
+  also lacks the table fixture it would need to pass with one:
+  [#660](https://github.com/Cohexa-ai/agent-coherence/issues/660)); the real S3
+  arm, which needs a bucket in `CCS_REAL_S3_BUCKET`; and the password-file login
+  test, which needs a server that asks for SCRAM passwords in
+  `CCS_TEST_PG_SCRAM_DSN`. The job sets none of the three.
+
+Any other outcome fails the job and names the test: a failure or an error, a
+skip for another reason, a test the guard does not list, or a listed test that
+did not run. The job is not a required check.
+
+The outside-write test does not prove that the outside write is seen before the
+agent writes, only that the agent's write is refused and the refusal names the
+version that overtook it. Its outside writer is a separate database session in
+the same process, not another process or host. It covers the binding on its
+own: not a commit through `CoordinatedSubstrate`, not a write to a different
+row, and not a Postgres-backed registry.

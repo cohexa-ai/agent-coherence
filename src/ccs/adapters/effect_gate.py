@@ -132,10 +132,11 @@ def gate(
             a commit whose disk write failed, or a write whose commit did not
             reach the coordinator). The effect did not run.
             Recover via ``volume.reacquire(path)`` then re-decide. A refusal
-            from a peer's commit clears within seconds, so retry that for a
-            few seconds; if it outlasts that, re-reading will not clear it:
-            ``write()`` the bytes ``volume.reacquire(path)`` returned (or a
-            merge of them) to record them, then re-decide.
+            from a peer's commit clears once that commit lands, so retry that
+            for up to about a minute, the commit-landing bound; if it outlasts
+            that, re-reading will not clear it: ``write()`` the bytes
+            ``volume.reacquire(path)`` returned (or a merge of them) to record
+            them, then re-decide.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
@@ -248,12 +249,14 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
 #: details above.
 _HOLD_RECOVERIES: dict[str, str] = {
     # The wait comes first, as on the read refusal for the same answer: a
-    # write() made while a peer's commit is still to land preempts it.
+    # write() made while a peer's commit is still to land preempts it, or is
+    # overwritten when it lands. "About a minute" is the commit-landing bound
+    # (#670), the longest a compare-and-swap commit's bytes may take to land.
     HOLD_SPLIT_PAIR: (
-        "a peer's write still landing clears by itself, so re-gate after a few "
-        "seconds; only a hold that outlasts that is a change the coordinator has "
-        "not recorded: then reacquire() and write() the bytes it returns, or your "
-        "merge of them, to record them, then read and re-decide"
+        "a peer's write still landing clears by itself, so re-gate for up to "
+        "about a minute; only a hold that outlasts that is a change the "
+        "coordinator has not recorded: then reacquire() and write() the bytes it "
+        "returns, or your merge of them, to record them, then read and re-decide"
     ),
 }
 _REACQUIRE_AND_RE_DECIDE = "reacquire and re-decide"

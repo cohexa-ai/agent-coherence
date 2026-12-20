@@ -161,13 +161,16 @@ def test_read_with_version_refuses_a_split_pair_in_the_commit_window(
             reader.read_with_version(_PATH)
     finally:
         peer.finish()
-    # The refusal tells the caller to wait out a peer's commit BEFORE concluding
-    # the file changed outside the coordinator and writing: a write made inside
-    # the window is overwritten when the peer's bytes land.
+    # The refusal tells the caller to wait out a peer's commit, for up to the
+    # commit-landing bound, BEFORE concluding the file changed outside the
+    # coordinator and writing: a plain write inside the window is refused
+    # (CommitLanding), or on a coordinator without that guard overwritten when
+    # the peer's bytes land.
     guidance = str(exc.value)
     assert "reacquire()" in guidance
-    assert guidance.index("few seconds") < guidance.index("write()")
-    assert "overwritten" in guidance
+    assert guidance.index("about a minute") < guidance.index("write() the bytes")
+    assert "CommitLanding" in guidance
+    assert "overwrites" in guidance
     # Typed, so a caller tells the split from every other stale view by value
     # (#264); the class keeps the reason the MCP mapper answers.
     assert exc.value.reason == _SPLIT_PAIR
@@ -360,9 +363,10 @@ def _read_following_the_deny_guidance(
     vol: CoherentVolume, patience_sec: float = 3.0
 ) -> tuple[bytes, int] | bytes:
     """Recover from a refused read the way the deny text says to: reacquire and
-    read again with backoff for a few seconds. Returns the pair once a read
-    answers, or the reacquired bytes if the refusal outlasts the patience (the
-    case the text says to write from)."""
+    read again with backoff (the text allows up to the commit-landing bound;
+    this caller's patience is shorter). Returns the pair once a read answers,
+    or the reacquired bytes if the refusal outlasts the patience (the case the
+    text says to write from)."""
     deadline = time.monotonic() + patience_sec
     wait = 0.01
     while True:
@@ -379,8 +383,9 @@ def _read_following_the_deny_guidance(
 def test_following_the_deny_guidance_through_a_slow_peer_commit_loses_nothing(
     volumes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The deny text tells a refused caller to retry for a few seconds before
-    concluding the file changed outside the coordinator. That rests on the
+    """The deny text tells a refused caller to retry, for up to the
+    commit-landing bound, before concluding the file changed outside the
+    coordinator. That rests on the
     refusal clearing by itself once the peer's disk write lands, even after
     reacquire() calls inside the window. A caller that instead wrote after one
     refused retry landed its write inside the window, and the peer's disk write
@@ -612,9 +617,9 @@ def test_a_split_pair_hold_inside_a_peers_write_names_the_wait_first(
     """A peer's write() puts its bytes on disk before its commit moves the
     version, so a re-gate in that window is refused at an unchanged version:
     a ``split_pair`` hold. Its text gives the step that clears this case,
-    re-gating after a few seconds, before the write() that records a change
-    made outside the coordinator; once the peer's commit lands, the same gate
-    holds as ``version_moved``.
+    re-gating for up to about a minute, the commit-landing bound, before the
+    write() that records a change made outside the coordinator; once the
+    peer's commit lands, the same gate holds as ``version_moved``.
 
     Prevents the hold sending a gated agent straight to write() a file a peer
     is still writing: that write preempts the peer's commit."""
@@ -650,7 +655,8 @@ def test_a_split_pair_hold_inside_a_peers_write_names_the_wait_first(
             assert held.value.hold_cause == _SPLIT_PAIR
             text = str(held.value)
             assert "a peer's write still landing" in text, text
-            assert text.index("after a few seconds") < text.index("write() the bytes"), text
+            assert text.index("about a minute") < text.index("write() the bytes"), text
+            assert "few seconds" not in text, text
         finally:
             go.set()
             thread.join(_WAIT_SEC)

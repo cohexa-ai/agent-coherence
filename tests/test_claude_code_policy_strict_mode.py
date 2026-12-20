@@ -321,8 +321,8 @@ def test_the_overlap_search_keeps_single_stars_within_a_segment(root: Path) -> N
 
 
 def test_a_root_level_path_is_covered_by_a_leading_double_star(root: Path) -> None:
-    """``**/`` matches zero directories: the matcher swallows the slash after
-    ``**``, so a strict ``**/plan.md`` holds the root-level ``plan.md``."""
+    """A ``**/`` that starts a segment matches zero or more whole
+    directories, so a strict ``**/plan.md`` holds the root-level ``plan.md``."""
     (root / ".coherence" / "strict_mode.yaml").write_text("- '**/plan.md'\n")
     policy = TrackedArtifactPolicy.load(root)
     assert policy.is_strict_mode("plan.md")
@@ -331,14 +331,17 @@ def test_a_root_level_path_is_covered_by_a_leading_double_star(root: Path) -> No
 
 
 # Every glob shape the matcher handles: ``**`` patterns (a run, a segment run,
-# a segment character, the slash swallowed after ``**``) and fnmatch patterns
-# (``*`` and ``?`` crossing '/', classes, negation, an unterminated '[').
+# a segment character, whole directories after a segment-leading ``**/``, the
+# slash swallowed after any other ``**``) and fnmatch patterns (``*`` and
+# ``?`` crossing '/', classes, negation, an unterminated '[').
 _GRAMMAR_CORPUS = (
     "a", "a.x", "x", "*", "?", "**", "**/a", "a/**", "a/**/b", "**/*", "**/a?",
     "**/*.x", "a?", "a*b", "*.x", "a/*", "*/b", "?/?", "[ab]", "[!a]", "a[", "[a-b]/x",
     # A '*' meeting a segment boundary inside a ** pattern, a leading '/',
     # and a negated class whose only witness is '/'.
     "**/a*b", "*x/**", "/x/a", "a*/**", "a[!x]b",
+    # A **/ that ends the pattern, and one inside a segment.
+    "a/**/", "a**/b",
 )
 _GRAMMAR_PATHS = tuple(
     "".join(chars)
@@ -387,6 +390,38 @@ def test_a_single_star_in_a_double_star_pattern_stays_within_a_segment(
     search read the same tokens, so comparing the two cannot catch a ``*``
     or ``?`` that starts crossing ``/``, which would widen every ``**``
     pattern a user tracks, ignores or holds strict."""
+    assert matches_any(path, [pattern]) is expected
+
+
+@pytest.mark.parametrize(
+    ("path", "pattern", "expected"),
+    [
+        ("plan.md", "**/plan.md", True),
+        ("a/plan.md", "**/plan.md", True),
+        ("a/b/plan.md", "**/plan.md", True),
+        ("myplan.md", "**/plan.md", False),
+        ("implementation_plan.md", "**/plan.md", False),
+        ("a/myplan.md", "**/plan.md", False),
+        ("docs/plan.md", "docs/**/plan.md", True),
+        ("docs/x/plan.md", "docs/**/plan.md", True),
+        ("docs/myplan.md", "docs/**/plan.md", False),
+        # A **/ that ends the pattern still reaches every file below.
+        ("docs/plan.md", "docs/**/", True),
+        ("docs/a/b.md", "docs/**/", True),
+        # Inside a segment, ** stays a run of any characters.
+        ("axb", "a**/b", True),
+        ("a/x/b", "a**/b", True),
+        # Over the regex run limit, matched by stepping the tokens.
+        ("x/plan.md", "**/**/**/plan.md", True),
+        ("xplan.md", "**/**/**/plan.md", False),
+    ],
+)
+def test_a_segment_leading_double_star_matches_whole_directories(
+    path: str, pattern: str, expected: bool
+) -> None:
+    """A ``**/`` that starts a segment and has more pattern after it matches
+    zero or more whole directories, so ``**/plan.md`` is a file named
+    ``plan.md`` at any depth and never ``myplan.md``."""
     assert matches_any(path, [pattern]) is expected
 
 
@@ -799,16 +834,17 @@ _BACKTRACKING = "**" * 12 + "Z"
 _DOUBLE_STAR_IGNORE_STEP_BOUND = 100
 
 
+@pytest.mark.parametrize("entry", [_BACKTRACKING, "**/" * 12 + "Z"])
 def test_a_double_star_heavy_ignore_entry_does_not_stall_the_matcher(
-    root: Path, automaton_steps: _StepCount
+    root: Path, automaton_steps: _StepCount, entry: str
 ) -> None:
     """The ``**`` matcher's regex backtracks into every run: with an accepted
     ``'**' * 12 + 'Z'`` in ignored.yaml, every ``is_tracked`` call, on every
-    hook, took several seconds. A pattern of that many runs is matched in
-    time linear in the path.
+    hook, took several seconds. A pattern of that many runs, whole-directory
+    runs included, is matched in time linear in the path.
 
     The match is counted in automaton steps, not timed."""
-    (root / ".coherence" / "ignored.yaml").write_text(_quoted_yaml([_BACKTRACKING]))
+    (root / ".coherence" / "ignored.yaml").write_text(_quoted_yaml([entry]))
 
     policy = TrackedArtifactPolicy.load(root)
     assert policy.is_tracked("docs/plans/feature-y.md")

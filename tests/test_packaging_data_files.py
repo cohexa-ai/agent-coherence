@@ -271,6 +271,20 @@ def test_the_fold_table_and_its_license_notice_are_declared() -> None:
         assert SRC_ROOT / relative in declared, f"{relative} is not declared package data"
 
 
+def test_the_license_ships_as_a_license_file() -> None:
+    """The Apache-2.0 text rides in the wheel's ``.dist-info/licenses/``.
+
+    The build backend copies only what ``license-files`` names; an empty list
+    kept the licence out of every wheel. ``tests/test_built_wheel.py`` builds a
+    wheel and finds it there."""
+    project = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))["project"]
+    assert project["license"] == "Apache-2.0"
+    assert "LICENSE" in project["license-files"]
+    assert (REPO_ROOT / "LICENSE").is_file()
+    setuptools_table = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))["tool"]["setuptools"]
+    assert "license-files" not in setuptools_table, "setuptools refuses both license-files keys together"
+
+
 def test_replayed_data_files_match_setuptools(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the replay above to what the real build backend resolves.
 

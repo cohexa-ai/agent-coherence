@@ -3,37 +3,36 @@
 
 """The generalized backend atomic-boundary contract — importable vocabulary.
 
-This module formalizes what a networked registry backend must provide to
-re-home the coordinator's atomic write-arbitration boundary out of a single
-process, so N stateless coordinators can front one managed HA backend. It is
-**pure vocabulary**: enums, frozen dataclasses, and string constants with rich
-docstrings — **zero networked code, zero I/O, zero behavior change** to anything
-shipped. Nothing here connects to, reads from, or writes to any store.
+This module formalizes what a registry backend must provide to host the
+coordinator's atomic write-arbitration boundary. It is **pure vocabulary**:
+enums, frozen dataclasses, and string constants with rich docstrings —
+**zero networked code, zero I/O, zero behavior change** to anything shipped.
+Nothing here connects to, reads from, or writes to any store.
 
 It follows the :mod:`ccs.coordinator.registry_protocol` precedent (a module that
 owns Protocols + shared types the two registries re-export). Where that module
-names the registry SURFACE (the 68-member ``RegistryBase`` + ``SqliteExtended``
-Protocols; the 9 detection members sit on their own ``ForeignWriteDetection``),
+names the registry SURFACE (the 70-member ``RegistryBase`` + ``SqliteExtended``
+Protocols; the 9 detection members sit on their own ``ForeignWriteDetection``,
+and the effect-outcome record's verbs on their own ``EffectRecordStore``),
 this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
-single-writer atomic step (:data:`MEMBER_CLASSIFICATION`), what that atomic step
+single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
+classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
 IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
 R14, R15).
 
-**Non-goal (R2 trip-wire — never own the durable store).** The competitive
-niche survives only if we never own the durable store or log. A conforming
-backend is **operated infrastructure we depend on, NEVER a store we ship**. This
-contract names the atomic primitive a backend must expose; it does not, and must
-not, grow into a store the project builds and operates. That trip-wire binds the
-contract itself, not just its consumers.
+**Non-goal.** A conforming backend is operated infrastructure the coordinator
+depends on, never a store we ship: this contract does not, and must not, grow
+into a store the project builds and operates.
 
-**Build gating.** This module is the BUILDABLE, gate-independent contract layer.
-Writing it does NOT move Gate B. Any networked backend *implementation*, any
-routed production deployment, and the HA topology itself remain Gate-B-gated.
-R14/R15 appear here as documented OBLIGATION records with typed placeholders,
-never implementations — their code is backend-connect logic (Gate-B).
+**Scope.** This contract names the atomic primitive a registry backend must
+expose. The coordinator builds its registry only on the registries this package
+ships, so this contract is not a public extension point; this module adds no
+backend implementation, no networked code and no deployment topology. R14/R15
+appear here as documented OBLIGATION records with typed placeholders, never
+implementations.
 
 Layer discipline: this lives in ``ccs.coordinator`` (the application layer). It
 imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
@@ -42,11 +41,9 @@ imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
 / ``validation`` / ``diagnose`` / ``replay`` / ``mcp``). ``tools/check_architecture.py``
 enforces this.
 
-Requirement trace (see
-``docs/brainstorms/2026-07-06-tls-posture-and-networked-backend-contract-requirements.md``):
-R2 (non-goal, above), R8 (member mapping), R9 (atomic boundary), R10 (tiers),
-R11 (statelessness inventory), R12 (epoch monotonicity), R13 (content posture),
-R14/R15 (documented obligations), R18 (liveness source).
+Requirement labels: R2 (non-goal, above), R8 (member mapping), R9 (atomic
+boundary), R10 (tiers), R11 (state inventory), R12 (epoch monotonicity), R13
+(content posture), R14/R15 (documented obligations), R18 (liveness source).
 """
 
 from __future__ import annotations
@@ -106,11 +103,11 @@ class MemberContract:
 
     name: str
     member_class: MemberClass
-    surface: str  # "base" | "sqlite_extended" | "detection"
+    surface: str  # "base" | "sqlite_extended" | "detection" | "effect"
     rationale: str
 
 
-# The 77 members of RegistryBase (53 methods + 1 property), SqliteExtended
+# The 79 members of RegistryBase (55 methods + 1 property), SqliteExtended
 # (+14 methods) and ForeignWriteDetection (+9 methods), classified against the CoordinatorService call sites. The
 # ATOMIC_CLASS members are the ones the service touches INSIDE its atomic
 # mutation paths (``write`` / ``commit`` / ``commit_cas`` under ``abort_guard``;
@@ -143,6 +140,24 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "the kit fails one that reads the pair in a second step after deciding, "
         "by checking every refusal against the states a concurrent reclaim, "
         "peer commit and re-capture pass through.",
+    ),
+    MemberContract(
+        "commit_cas_if_basis",
+        MemberClass.ATOMIC_CLASS,
+        "base",
+        "commit_cas gated on a caller-recorded basis, in the same serialized "
+        "step: every basis id's version, and the target's expected version "
+        "whether or not the target is listed, is compared FIRST, inside the "
+        "target's own BEGIN IMMEDIATE (in-memory: the same _lock hold), and "
+        "only an unchanged basis reaches the version-CAS, grant and fence "
+        "legs, which are commit_cas's own. Any moved or vanished id returns "
+        "BasisMoved naming every one and writes nothing: no version bump, no "
+        "state change, no conflict count, no conflict callback. Comparing "
+        "outside that step is the gap it closes: a writer on a second store "
+        "handle could commit between a separate compare and the commit. The "
+        "conformance kit starts such a writer from the compare step and fails "
+        "a backend that lets it land first. Refuses more ids than one "
+        "statement may bind (BASIS_MAX_BOUND_IDS).",
     ),
     MemberContract(
         "commit_all",
@@ -286,15 +301,31 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "base",
         "Seeds a new artifact + initial content (register_artifact). A durable "
-        "insert, individually atomic, but not part of a single-writer RMW — an "
-        "artifact has no competing writer at first observation.",
+        "insert, individually atomic, but not part of a single-writer RMW — on "
+        "the shipped registries an artifact has no competing writer at first "
+        "observation, since one process's registry lock orders every "
+        "registration. On a store several coordinators share, two of them can "
+        "first observe one name at once, so the shared Postgres registry "
+        "serializes each name instead: registering, resolving and removing take "
+        "a per-name lock in the store, so one name gets one live id and a "
+        "registration waits out a removal of that name in flight.",
     ),
     MemberContract(
         "remove_artifact",
         MemberClass.INDEPENDENT,
         "base",
         "Deletes an artifact (delete). Individually durable; not part of the "
-        "version-CAS/grant boundary (delete does not arbitrate a writer).",
+        "version-CAS/grant boundary (delete does not arbitrate a writer): on the "
+        "shipped registries one process's registry lock orders it against "
+        "every writer. A store several coordinators share has no such lock, so "
+        "the shared Postgres registry removes anchor-first: it deletes the "
+        "artifact's anchor row before anything else, which serializes the "
+        "removal with every writer of that artifact as a commit's own anchor "
+        "does — a writer already holding the anchor finishes first, and every "
+        "later one finds the artifact missing. It still arbitrates no writer: "
+        "the removal deletes the artifact whoever holds it. The holder signals "
+        "service.delete sends are read in an earlier call, so on a shared store "
+        "they can miss a grant made through another coordinator in between.",
     ),
     MemberContract(
         "record_heartbeat",
@@ -580,6 +611,19 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "Non-mutating.",
     ),
     MemberContract(
+        "basis_rows",
+        MemberClass.READ_ONLY,
+        "base",
+        "Resolves a basis by lookup only: the id, exact name, current version "
+        "and registration of every row whose registration or exact name is "
+        "asked, in ONE statement (sqlite, no BEGIN) or one _lock hold "
+        "(in-memory), so every member is read at one instant. Mints no row, "
+        "grants nothing, captures no read_generation, counts nothing. The "
+        "registration is a UUID that changes whenever a path is registered "
+        "again: the row id on sqlite, a token minted per registration "
+        "in-memory. Refuses more ids than one statement may bind.",
+    ),
+    MemberContract(
         "valid_holders",
         MemberClass.READ_ONLY,
         "base",
@@ -711,7 +755,11 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
-        "networked backend's equivalent is disconnect, outside the boundary.",
+        "networked backend's equivalent is disconnect, outside the boundary. "
+        "The SQLite registry's close is terminal. The Postgres registry's "
+        "drops its connection and its next call reconnects, so a call made "
+        "after close, such as one from a handler that outlived a shutdown "
+        "drain, still reaches the store.",
     ),
     MemberContract(
         "peek_preemption_notice",
@@ -858,10 +906,81 @@ MEMBER_CLASSIFICATION: dict[str, MemberContract] = {
     contract.name: contract for contract in _MEMBER_CONTRACTS
 }
 """Every ``RegistryBase`` + ``SqliteExtended`` member → its :class:`MemberContract`
-(R8). Keyed by member name. The key set must equal the 77-member Protocol surface
+(R8). Keyed by member name. The key set must equal the 79-member Protocol surface
 exactly — :mod:`tests.test_backend_contract` fails if ``registry_protocol.py``
 gains or loses a member without a matching update here (bidirectional drift
-guard). Includes the ``coordinator_epoch`` property (property-omission teeth)."""
+guard). Includes the ``coordinator_epoch`` property (property-omission teeth).
+The effect-outcome record's verbs are not here: see
+:data:`EFFECT_CLASSIFICATION`.
+
+The coordinator's bind gate
+(:func:`ccs.coordinator.backend_selection.open_selected_registry`) reads this
+map's names. Before it builds a backend, the backend's class hierarchy must
+declare every name here plus ``holds_writer_lock`` and ``fold_index_profile``,
+``complete = True``, and ``is_principal_store_shared`` as a bool. The two
+declarations must be plain class attributes: a property or a value set only on
+an instance is no declaration. The effect verbs are not required."""
+
+
+# The effect-outcome record's verbs, on their own ``EffectRecordStore`` Protocol
+# and so in their own map. Kept out of MEMBER_CLASSIFICATION on purpose: a
+# binding that derives the surface it hosts from that map would otherwise have
+# to host these verbs before it could bind at all, though nothing in the
+# coordination surface depends on them.
+_EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
+    MemberContract(
+        "effect_begin",
+        MemberClass.INDEPENDENT,
+        "effect",
+        "Records the intent to run one external effect under a caller-owned "
+        "key, before it runs: an insert-if-absent of an unknown record, with a "
+        "recorded key refused as decide_effect_begin decides from the stored "
+        "record, whatever the basis. A backend must make the insert and the "
+        "conflict check one atomic step, so that of two racing begins on a key "
+        "exactly one is admitted, and must make it durable before it answers, "
+        "because the caller runs the effect on that answer. Inside that same "
+        "atomic step, before the insert, a begin on a key with no record "
+        "re-checks every basis member against the backend's current rows "
+        "(version, registration, and the owner generation where the member "
+        "carries one; stale_effect_basis_members decides) and refuses "
+        "effect_basis_stale, storing nothing, when any is stale. Not part of "
+        "the single-writer step: it arbitrates no writer, reads no grant state "
+        "(only each basis row's owner-generation counter, read-only) and "
+        "moves no version. It commits before the effect runs, so its critical "
+        "section never spans the external call.",
+    ),
+    MemberContract(
+        "effect_settle",
+        MemberClass.INDEPENDENT,
+        "effect",
+        "Records the outcome reconciled for a key, after the effect: moves "
+        "the record from unknown to confirmed or rejected and keeps the "
+        "settler and the evidence digest, never the evidence, with refusals "
+        "decided by decide_effect_settle in order (not found, reconciler "
+        "only or not owner, already settled). A backend must make the read "
+        "and the write one atomic step fenced on the record still being "
+        "unknown, so two settles never both "
+        "land and a settled record never changes again. The only member that "
+        "produces confirmed or rejected; no other member writes an effect "
+        "record. Outside the single-writer step, and never held across the "
+        "external call.",
+    ),
+    MemberContract(
+        "get_effect_record",
+        MemberClass.READ_ONLY,
+        "effect",
+        "Reads one effect record by key, evidence digest included, or "
+        "nothing for a key never begun. Non-mutating.",
+    ),
+)
+
+EFFECT_CLASSIFICATION: dict[str, MemberContract] = {
+    contract.name: contract for contract in _EFFECT_CONTRACTS
+}
+"""Every ``EffectRecordStore`` member → its :class:`MemberContract`, on the
+``effect`` surface. Its key set equals the Protocol's members exactly:
+:mod:`tests.test_effect_capability_guard` pins the two to each other and to the
+parity test's frozen name set, and fails if any of the three drops a member."""
 
 
 # ---------------------------------------------------------------------------
@@ -1164,10 +1283,23 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "service_with_durable_fallback",
         "The first-claim-wins binding a request's caller principal is checked "
         "against (sqlite schema v8, its own table). The SERVICE-level map is a "
-        "positive-only cache in front of the durable table. If not re-homed, a "
+        "cache in front of the durable table. On a store other coordinators "
+        "bind into, which the registry declares (is_principal_store_shared), "
+        "it is a positive-only cache: a bound answer is kept, since a binding "
+        "is never rebound, and an unbound one is read from the store each "
+        "time, so a principal bound through one coordinator is honored by "
+        "every coordinator whatever it looked up first. On a single-writer "
+        "store it also keeps an unbound answer until the service binds that "
+        "identity itself, since no other writer binds there. If not re-homed, a "
         "failover forgets which identities are bound, so the next claimant of a "
         "bound identity would be issued a fresh principal and first-claim-wins "
-        "would silently become last-failover-wins.",
+        "would silently become last-failover-wins. Declared residual on the "
+        "shared Postgres store: any holder of the coordinator role can recover "
+        "the bound principal and mint nonce of every identity it names, and "
+        "identities are readable in agent rows across tenants. Its principal "
+        "table is unreadable by that role, which stops a table-wide read only; "
+        "this is weaker than the session rows, which come back only to a caller "
+        "naming a digest of the session's secret token.",
     ),
     StateItem(
         "transfer records (one per artifact: giver, holder, successor, version "
@@ -1178,6 +1310,23 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "operand of the giver's fence. If not re-homed, a failover forgets every "
         "live handoff, so a giver that handed a path off writes it again as "
         "though it never had -- the lost update the handoff exists to prevent.",
+    ),
+    StateItem(
+        "effect records",
+        Disposition.MUST_REHOME,
+        "durable_registry",
+        "The record of every external effect begun under a caller-owned key "
+        "and how it settled, the operand of the begin refusal. If not "
+        "re-homed, a failover forgets which keys are begun, so a retry after "
+        "an ambiguous timeout is admitted again and fires the effect a second "
+        "time -- the blind second fire the record exists to stop. The "
+        "record's critical section never spans the external effect: begin "
+        "commits before the effect runs, and settle is fenced on the record "
+        "still being unknown after it, so a re-homed backend holds no lock or "
+        "transaction across the external call. On the shared Postgres store "
+        "the records are per tenant, in a table the coordinator role cannot "
+        "read, and the store keeps no reconciler: each coordinator's own, "
+        "passed on every settle, decides the settles that coordinator takes.",
     ),
     StateItem(
         "reaped-session tombstone (attribution only)",
@@ -1334,7 +1483,8 @@ R14_CREDENTIAL = BackendConnectObligation(
         "FILE — never inline env or config literal."
     ),
     discipline=(
-        "Mirror the CCS_REMOTE_SECRET_FILE reader's O_NOFOLLOW open + mode-check + "
+        "Mirror the CCS_REMOTE_SECRET_FILE reader's regular-file-only open "
+        "(O_NOFOLLOW | O_NONBLOCK, then an fstat type check) + mode-check + "
         "single-read discipline (a trust anchor is the same attack class as the "
         "bearer file: a symlink swap between check and read must not be possible)."
     ),

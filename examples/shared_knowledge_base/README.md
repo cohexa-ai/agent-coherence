@@ -48,7 +48,7 @@ Gating reads on version also cuts redundant re-fetches: a write publishes a
 ~12-token invalidation instead of rebroadcasting the full record, so a reader
 holding a still-valid view doesn't re-pay for context that didn't change. A
 pre-registered, reproducible sweep puts the re-fetch savings at **≥30% sustained
-for change-rates r ≤ 0.30** (crossover r≈0.31, PASS at n=50). That is a regime
+for change-rates r ≤ 0.30** (crossover r≈0.32 by interpolation, PASS at n=50). That is a regime
 map on synthetic sources, not a measured invoice — but it reproduces from
 committed code: [`benchmarks/cost_preregistration.md`](../../benchmarks/cost_preregistration.md)
 + `tools/run_cost_sweep.py`.

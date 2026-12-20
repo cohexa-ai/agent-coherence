@@ -36,6 +36,7 @@ import pytest
 
 import ccs.adapters.claude_code.coordinator_server as coordinator_server_module
 import ccs.adapters.coherent_volume as coherent_volume_module
+from ccs.adapters.claude_code.backend_pin import write_pin
 from ccs.adapters.claude_code.coordinator_server import (
     merge_policy_globs,
     read_subagent_id,
@@ -58,8 +59,15 @@ from ccs.adapters.coherent_volume import (
     uninstall,
 )
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, escape_nonprintable
+from ccs.coordinator import backend_selection
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry, StoreHeldError
+from ccs.core.basis import BasisMember
 from ccs.core.exceptions import (
+    BIND_CAUSE_BACKEND_MISMATCH,
+    BIND_CAUSE_BACKEND_PINNED,
+    BIND_CAUSE_STORE_REFUSED,
+    BackendBindRefused,
     CasRetriesExhausted,
     CasVersionConflict,
     CoherenceDegradedWarning,
@@ -75,6 +83,8 @@ from ccs.core.exceptions import (
 from tests.coherence_link_helpers import TARGET_BYTES, plant_link, target_snapshot
 from tests.coordinator_helpers import ANSWERED_TEXT, answer_with_status, serve_in_process, write_holders
 from tests.loopback_helpers import refused_endpoint, refusing_port
+from tests.test_registry_selection import _Calls, _stand_in_parser, _stub_backend
+from tests.workspace_pin_helpers import pin_for
 
 
 @pytest.fixture
@@ -1484,6 +1494,191 @@ def test_a_volume_over_a_store_another_writer_holds_refuses_or_detaches(
         stop_coordinator(tmp_path)
 
 
+#: A Postgres selection. A joiner reads only that it is set, so the password in
+#: it shows whether any refusal or warning echoes the URL.
+_POSTGRES_URL = "postgresql://app:hunter2@db.invalid/ccs"
+
+
+def _degrade_warnings(caught: list[warnings.WarningMessage]) -> list[Warning]:
+    return [w.message for w in caught if w.category is CoherenceDegradedWarning]
+
+
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_volume_whose_own_start_refuses_the_backend_raises_or_stays_detached(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, on_error: str
+) -> None:
+    """A workspace pinned to Postgres, and no ``CCS_REGISTRY_URL`` here: the
+    coordinator this volume starts refuses before it serves. A strict volume
+    raises the typed refusal; a degrade volume warns once, counts it and stays
+    detached. The refusal names the pin's path, which a cloned repository
+    chose, so the warning prints it escaped. Prevents a degrade volume raising
+    a start refusal, and a strict one raising it untyped."""
+    root = tmp_path / "ws\n\x1b]0;PWNED\x07"
+    _seed(root)
+    write_pin(root, pin_for(root))
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    try:
+        if on_error == "strict":
+            with pytest.raises(BackendBindRefused) as raised:
+                CoherentVolume(root, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert raised.value.cause == BIND_CAUSE_BACKEND_PINNED
+            return
+        with pytest.warns(CoherenceDegradedWarning) as caught:
+            vol = CoherentVolume(root, managed=("data/**",), on_error="degrade", config=fast_cfg)
+        assert (vol.is_attached, vol.degradation_count) == (False, 1)
+        [warned] = _degrade_warnings(caught)
+        assert "cause=backend_pinned" in str(warned) and "CCS_REGISTRY_URL" in str(warned), warned
+        assert str(warned).isprintable(), repr(warned)
+    finally:
+        stop_coordinator(root)
+
+
+def _select_a_postgres_stand_in(monkeypatch: pytest.MonkeyPatch, store: str) -> None:
+    """Select Postgres here, with stand-ins for the URL parse and the binding,
+    which reports ``store`` as its store's id."""
+    for name in ("CCS_REGISTRY_URL", "CCS_REGISTRY_SCHEMA", "CCS_REGISTRY_PASSWORD_FILE", "PGPASSWORD", "PGSERVICE"):
+        monkeypatch.delenv(name, raising=False)
+    _stand_in_parser(monkeypatch, {"user": "app", "host": "db.invalid", "dbname": "ccs", "sslmode": "verify-full"})
+    stub = _stub_backend(_Calls(), store_incarnation=store)
+    monkeypatch.setitem(backend_selection._BACKENDS, POSTGRES_BACKEND, lambda: stub)
+    monkeypatch.setenv("CCS_REGISTRY_URL", "postgresql://app@db.invalid/ccs")
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", "ccs_vol_it")
+
+
+def test_a_strict_volume_on_a_workspace_pinned_to_another_store_raises_the_store_refusal(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The coordinator this volume starts binds a store that is not the one
+    the workspace's pin records, and refuses before it serves: a strict
+    volume raises the typed refusal. Prevents a volume serving the pinned
+    tenant, empty, from another store."""
+    root = tmp_path / "ws"
+    _seed(root)
+    write_pin(root, pin_for(root, store="a" * 32))
+    _select_a_postgres_stand_in(monkeypatch, "b" * 32)
+    try:
+        with pytest.raises(BackendBindRefused) as raised:
+            CoherentVolume(root, managed=("data/**",), on_error="strict", config=fast_cfg)
+    finally:
+        stop_coordinator(root)
+    assert raised.value.cause == BIND_CAUSE_STORE_REFUSED
+    assert "provisioned again" in str(raised.value)
+
+
+@contextlib.contextmanager
+def _a_sqlite_coordinator_another_volume_started(root: Path, cfg: LifecycleConfig) -> Iterator[None]:
+    """A coordinator serving ``root`` from SQLite, started by a volume whose
+    environment selects nothing, and enforcing the globs the joiners declare.
+    Its ``/status`` names no ``registry_backend``."""
+    starter = CoherentVolume(root, managed=("data/**",), on_error="strict", config=cfg)
+    try:
+        assert "registry_backend" not in coherent_volume_module._coordinator_get(starter._endpoint, "/status")
+        yield
+    finally:
+        starter.close()
+        stop_coordinator(root)
+
+
+def _recorded_claims(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """One entry per principal claim a volume sends from now on. The claim's
+    arguments are not kept: the endpoint carries the bearer."""
+    claims: list[str] = []
+    real_claim = coherent_volume_module.claim_caller_principal
+
+    def recording_claim(*args: object, **kwargs: object) -> object:
+        claims.append("claim")
+        return real_claim(*args, **kwargs)
+
+    monkeypatch.setattr(coherent_volume_module, "claim_caller_principal", recording_claim)
+    return claims
+
+
+def _default_status_answers(monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]) -> None:
+    """The default ``/status`` tier answers ``answer(the real answer)``; every
+    other GET is untouched."""
+    real_get = coherent_volume_module._coordinator_get
+
+    def get(endpoint, path, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        doc = real_get(endpoint, path, **kwargs)
+        return answer(doc) if path == "/status" else doc
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_get", get)
+
+
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_postgres_selected_volume_refuses_to_join_a_coordinator_whose_status_names_no_backend(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, on_error: str
+) -> None:
+    """``CCS_REGISTRY_URL`` set, and the coordinator already running for the
+    workspace serves from SQLite. A strict volume raises the refusal with cause
+    ``backend_mismatch``; a degrade volume warns once, counts it and stays
+    detached. Either way the coordinator receives no principal claim, and no
+    text shows the URL. Prevents a Postgres-selected volume writing through a
+    SQLite store."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        claims = _recorded_claims(monkeypatch)
+        if on_error == "strict":
+            with pytest.raises(BackendBindRefused) as raised:
+                CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+            shown = (str(raised.value), repr(raised.value))
+        else:
+            with pytest.warns(CoherenceDegradedWarning) as caught:
+                vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+            assert (vol.is_attached, vol.degradation_count, vol.guards_commit_landing) == (False, 1, None)
+            [warned] = _degrade_warnings(caught)
+            shown = (str(warned), repr(warned))
+        assert claims == []
+    assert "CCS_REGISTRY_URL" in shown[0] and "serves this workspace from SQLite" in shown[0], shown
+    for text in shown:
+        assert "hunter2" not in text and "db.invalid" not in text, text
+
+
+def test_a_postgres_selected_volume_joins_a_coordinator_whose_status_names_postgres(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the same join attaches once ``/status`` names Postgres."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _default_status_answers(monkeypatch, lambda doc: {**doc, "registry_backend": "postgres"})
+        vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+        try:
+            assert vol.is_attached and not vol.is_degraded
+        finally:
+            vol.close()
+
+
+def _status_lost(doc: dict) -> object:
+    raise CoordinatorUnavailable("scripted: no answer")
+
+
+@pytest.mark.parametrize(
+    "answer", [_status_lost, lambda doc: [doc]], ids=["no_answer", "not_a_json_object"]
+)
+def test_a_postgres_selected_volume_that_cannot_read_status_refuses_as_cannot_tell(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, answer: Callable[[dict], object]
+) -> None:
+    """A ``/status`` the attach cannot read says nothing about the store, so
+    a Postgres-selected volume refuses, saying it cannot tell. Prevents an
+    unreadable answer counting as a match."""
+    _seed(tmp_path)
+    monkeypatch.delenv("CCS_REGISTRY_URL", raising=False)
+    with _a_sqlite_coordinator_another_volume_started(tmp_path, fast_cfg):
+        monkeypatch.setenv("CCS_REGISTRY_URL", _POSTGRES_URL)
+        _default_status_answers(monkeypatch, answer)
+        with pytest.raises(BackendBindRefused) as raised:
+            CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+    assert raised.value.cause == BIND_CAUSE_BACKEND_MISMATCH
+    assert "cannot tell which store the running coordinator serves from" in str(raised.value)
+    for text in (str(raised.value), repr(raised.value)):
+        assert "hunter2" not in text and "db.invalid" not in text, text
+
+
 def _strict_refusal(root: Path, cfg: LifecycleConfig) -> CoherenceDirRefused:
     """What a strict volume over ``root`` raises; a volume that attaches instead
     stops the coordinator it started before the test fails."""
@@ -1558,6 +1753,40 @@ def test_a_degrade_volume_warns_naming_the_link_and_stays_detached(
     assert vol.degradation_count == 1
     assert sorted(os.listdir(coherence_dir)) == ["hook.secret"]
     assert target.read_bytes() == TARGET_BYTES
+
+
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_volume_over_a_malformed_reconciler_file_refuses_or_detaches_naming_the_file(
+    tmp_path: Path, fast_cfg: LifecycleConfig, on_error: str
+) -> None:
+    """The coordinator a volume starts reads ``.coherence/effect-reconciler.json``
+    and refuses one it cannot read as one reconciler. A strict volume raises
+    that refusal; a degrade volume warns once, naming the file and the retry,
+    and stays detached. Prevents a volume attached to no coordinator, or one
+    whose note sends the user to replace a link that is not there."""
+    _seed(tmp_path)
+    reconciler_file = tmp_path.resolve() / ".coherence" / "effect-reconciler.json"
+    reconciler_file.parent.mkdir(mode=0o700)
+    reconciler_file.write_text('{"format": 1}')
+
+    try:
+        if on_error == "strict":
+            with pytest.raises(CoherenceDirRefused) as caught:
+                CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert (caught.value.kind, caught.value.path) == ("effect_reconciler_invalid", str(reconciler_file))
+            return
+        with pytest.warns(CoherenceDegradedWarning) as warned:
+            vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+    finally:
+        stop_coordinator(tmp_path)
+
+    messages = [str(w.message) for w in warned if issubclass(w.category, CoherenceDegradedWarning)]
+    assert len(messages) == 1, messages
+    assert f"refusing {reconciler_file}: it is not in the form this release reads" in messages[0]
+    assert messages[0].endswith(
+        "This volume stays detached: build a new one once .coherence/effect-reconciler.json is fixed or removed."
+    ), messages[0]
+    assert not vol.is_attached
 
 
 @pytest.mark.parametrize("on_error", ["degrade", "strict"])
@@ -2127,9 +2356,9 @@ def test_identical_rewrite_skips_filesystem_write(
         calls = {"n": 0}
         real_replace = cv_mod.os.replace
 
-        def counting_replace(src: object, dst: object) -> None:
+        def counting_replace(src: object, dst: object, **dir_fds: object) -> None:
             calls["n"] += 1
-            real_replace(src, dst)
+            real_replace(src, dst, **dir_fds)
 
         monkeypatch.setattr(cv_mod.os, "replace", counting_replace)
         vol.write("data/x.txt", b"committed")  # identical bytes -> no-op skip
@@ -2205,9 +2434,9 @@ def test_no_op_skip_not_taken_when_disk_file_missing(
         calls = {"n": 0}
         real_replace = cv_mod.os.replace
 
-        def counting_replace(src: object, dst: object) -> None:
+        def counting_replace(src: object, dst: object, **dir_fds: object) -> None:
             calls["n"] += 1
-            real_replace(src, dst)
+            real_replace(src, dst, **dir_fds)
 
         monkeypatch.setattr(cv_mod.os, "replace", counting_replace)
         vol.write("data/x.txt", b"committed")  # same bytes, but the file is GONE
@@ -2701,9 +2930,7 @@ def test_write_cas_recovers_from_sticky_strict_deny_and_converges(
 
         # Confirm B really is in the sticky-deny state BEFORE write_cas: a bare
         # version-aware read reports stale_denied=True (INVALID, not re-granted).
-        _bytes, _ver, stale_denied, _gen, _stale, _differs = vol_b._read_with_version(
-            "data/shared.txt"
-        )
+        stale_denied = vol_b._read_with_version("data/shared.txt").stale_denied
         assert stale_denied is True, "precondition: B must be a sticky strict-deny"
 
         seen: list[bytes] = []
@@ -3634,6 +3861,44 @@ def test_on_stale_write_allow_proceeds_and_clobbers(
         stop_coordinator(tmp_path)
 
 
+def test_foreign_write_with_the_hash_guard_off_is_reported_not_refused(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """With ``on_stale_write="allow"`` the volume's own disk-content check is off,
+    so this shows what the coordinator alone does when a foreign write modifies a
+    managed file on disk between the agent's read and its write-back.
+
+    The tracked version stays N: nothing records the foreign write. A
+    compare-and-set at N is refused by the coordinator, which denies the
+    hash-checked read it needs (``ViewWedged``) whatever ``on_stale_write`` says.
+    The plain ``write()`` is admitted and lands over the foreign bytes; the
+    coordinator only reports them as it admits it (``disk_differs``), and the
+    version moves to N+1. Only the volume's default hash guard (``"raise"``, see
+    ``test_write_denies_foreign_edit_by_default``) refuses that write-back. This
+    holds on a managed path and for a modification: after a foreign delete,
+    ``write()`` is neither refused nor reported (see
+    ``test_write_after_foreign_delete_proceeds``)."""
+    target = _seed_file(tmp_path, content=b"v1")  # on disk only: no commit of our own
+    vol = CoherentVolume(tmp_path, managed=("data/**",), on_stale_write="allow", config=fast_cfg)
+    try:
+        vol.read("data/x.txt")
+        version = _tracked_version(vol, "data/x.txt")
+        target.write_bytes(b"foreign")  # a foreign write: not through the coordinator
+        assert _tracked_version(vol, "data/x.txt") == version
+
+        with pytest.raises(ViewWedged):
+            vol.write_cas_at("data/x.txt", version, b"mine-cas")
+        assert _tracked_version(vol, "data/x.txt") == version
+        assert target.read_bytes() == b"foreign"
+
+        result = vol.write("data/x.txt", b"mine")  # no read() since the foreign write
+        assert result.disk_differs is True
+        assert target.read_bytes() == b"mine"
+        assert _tracked_version(vol, "data/x.txt") == version + 1
+    finally:
+        stop_coordinator(tmp_path)
+
+
 def test_write_after_foreign_delete_proceeds(
     tmp_path: Path, fast_cfg: LifecycleConfig
 ) -> None:
@@ -3644,7 +3909,8 @@ def test_write_after_foreign_delete_proceeds(
     try:
         vol.read("data/x.txt")
         target.unlink()                          # FOREIGN delete
-        vol.write("data/x.txt", b"recreated")    # None disk hash -> no deny
+        result = vol.write("data/x.txt", b"recreated")    # None disk hash -> no deny
+        assert result.disk_differs is False      # and nothing reports the delete
         assert target.read_bytes() == b"recreated"
     finally:
         stop_coordinator(tmp_path)
@@ -8131,12 +8397,21 @@ def test_a_write_whose_commit_is_refused_for_its_principal_and_whose_re_claim_ge
         stop_coordinator(tmp_path)
 
 
+def _commit_under_a_basis(vol: CoherentVolume, rel: str, version: int, content: bytes) -> object:
+    """``commit_if_basis`` of ``rel`` under a basis of ``rel`` alone, at the
+    version read just before (a hand-built member, compared by version)."""
+    return vol.commit_if_basis([BasisMember(rel, version)], rel, version, content)
+
+
 #: The commit legs that never write to disk before a confirmed win, each run
 #: once with an expected version read just before.
 _CAS_COMMIT_SURFACES = {
     **_CAS_ONCE,
     "atomic_publish": lambda vol, rel, version: vol.atomic_publish([(rel, version, b"mine")]),
+    "commit_if_basis": lambda vol, rel, version: _commit_under_a_basis(vol, rel, version, b"mine"),
 }
+#: The route each of those surfaces commits on, when not the compare-and-swap's.
+_CAS_COMMIT_ROUTES = {"commit_if_basis": "/basis/commit"}
 
 
 @pytest.mark.parametrize("commit", ["refused", "unanswered"])
@@ -8150,22 +8425,24 @@ def test_a_cas_with_no_answer_is_unreachable_when_never_sent_and_unconfirmed_whe
     left and cannot have landed: ``CoordinatorUnreachable``. Delivered to a
     listener that never answers, it may have landed: ``CommitUnconfirmed``,
     saying the outcome is unknown and to re-read. Either way the CAS is sent
-    once and no byte touches disk. Covers write_cas, write_cas_at, and a
-    single-member atomic_publish, which takes write_cas_at's path. Before,
-    both raised a bare ``CoherenceError``. Raising ``CoordinatorUnreachable``
-    for the delivered case would tell a caller "nothing happened" of a commit
-    that may have landed."""
+    once and no byte touches disk. Covers write_cas, write_cas_at, a
+    single-member atomic_publish, which takes write_cas_at's path, and
+    commit_if_basis, on its own route. Before, both raised a bare
+    ``CoherenceError``. Raising ``CoordinatorUnreachable`` for the delivered
+    case would tell a caller "nothing happened" of a commit that may have
+    landed."""
     from ccs.core.exceptions import CommitUnconfirmed
 
     rel = "data/shared.txt"
     target = _seed(tmp_path, content=b"v1")
+    route = _CAS_COMMIT_ROUTES.get(surface, "/hooks/post-edit-cas")
     silent = _SilentListener()
     vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
     try:
         _data, version = vol.read_with_version(rel)
         calls: list[tuple[str, dict, dict]] = []
         moved = refused_endpoint if commit == "refused" else (lambda e: replace(e, port=silent.port))
-        _route_one_commit(monkeypatch, lambda path, _b: path == "/hooks/post-edit-cas", moved, calls)
+        _route_one_commit(monkeypatch, lambda path, _b: path == route, moved, calls)
 
         with pytest.raises(CoherenceError) as raised:
             _CAS_COMMIT_SURFACES[surface](vol, rel, version)
@@ -8177,9 +8454,9 @@ def test_a_cas_with_no_answer_is_unreachable_when_never_sent_and_unconfirmed_whe
         else:
             assert type(raised.value) is CommitUnconfirmed, repr(raised.value)
             assert "whether it landed is unknown" in message and "Re-read" in message, message
-            assert silent.seen == ["/hooks/post-edit-cas"], "control: the CAS was delivered"
+            assert silent.seen == [route], "control: the CAS was delivered"
         assert isinstance(raised.value.__cause__, CoordinatorUnavailable), repr(raised.value.__cause__)
-        assert [path for path, _b, _k in calls].count("/hooks/post-edit-cas") == 1, "sent once"
+        assert [path for path, _b, _k in calls].count(route) == 1, "sent once"
         assert target.read_bytes() == b"v1", "an unconfirmed CAS touched disk"
     finally:
         silent.close()
@@ -8372,11 +8649,21 @@ def test_a_strict_cas_answered_with_a_5xx_after_it_landed_is_unconfirmed(
         server.shutdown()
 
 
-#: FROZEN duplicate of what a strict OCC commit raises for a 5xx answer.
+#: FROZEN duplicate of what a strict OCC commit raises for a 5xx answer,
+#: ending with the committer's own branch (#670).
 _UNCONFIRMED_CAS = (
     "OCC commit of {rel} could not be confirmed: the coordinator answered with "
     "HTTP {status}, so whether it landed is unknown, and the write did not "
-    "touch disk. Re-read, and retry only if it is absent."
+    "touch disk. Re-read, and retry only if it is absent. If a re-read returns "
+    "bytes that are neither yours nor exactly the bytes your change was based "
+    "on, someone else committed: merge your change into them and "
+    "compare-and-swap at the version that read returned. If a re-read is "
+    "refused, or returns exactly the bytes your change was based on, and this "
+    "volume's guards_commit_landing is True, write your bytes now with a plain "
+    "write() from this volume: your own commit does not hold it back. If that "
+    "write() raises CommitLanding, another session's commit is landing: follow "
+    "its message instead. If guards_commit_landing is not True, wait about a "
+    "second between reads, for up to about a minute, before you write."
 )
 
 
@@ -8528,12 +8815,15 @@ _COMMIT_LEGS: dict[str, tuple[str, Callable[[str, dict], bool]]] = {
     "write_cas_at": ("/hooks/post-edit-cas", _is_cas_commit),
     "write_cas": ("/hooks/post-edit-cas", _is_cas_commit),
     "write": ("/hooks/post-edit", _is_write_commit),
+    "commit_if_basis": ("/basis/commit", lambda path, _payload: path == "/basis/commit"),
 }
 
 
 def _run_commit_leg(vol: CoherentVolume, leg: str, rel: str, version: int) -> None:
     if leg == "write":
         vol.write(rel, b"v2")
+    elif leg == "commit_if_basis":
+        _commit_under_a_basis(vol, rel, version, b"v2")
     else:
         _CAS_ONCE[leg](vol, rel, version)
 

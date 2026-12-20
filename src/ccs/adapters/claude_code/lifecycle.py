@@ -517,9 +517,9 @@ def ensure_coordinator_handle(
             # joiner (see _classify_join).
             bound_marker = (resolved_key, port)
             _BOUND_IN_THIS_PROCESS.add(bound_marker)
-            _write_pidfile(fd, os.getpid(), port)
-            coordinator.serve_in_thread()
-            entry = _SpawnedEntry(
+            # Not ``entry`` until it is registered: the handler below reads a
+            # set ``entry`` as a registered start (#429).
+            unregistered = _SpawnedEntry(
                 coordinator=coordinator,
                 lock_fd=fd,
                 coherence_dir=coherence_dir,
@@ -527,6 +527,14 @@ def ensure_coordinator_handle(
                 shutdown_done=threading.Event(),
                 bound_marker=bound_marker,
             )
+            # A stop the coordinator starts itself (prepare-for-migration)
+            # runs this same sequence, so it frees the lock too (#510).
+            # Installed before the port is published: a request that arrives
+            # the moment it is must not stop through shutdown() alone.
+            coordinator.install_shutdown_sequence(partial(_shutdown_sequence, unregistered))
+            _write_pidfile(fd, os.getpid(), port)
+            coordinator.serve_in_thread()
+            entry = unregistered
             _SPAWNED_REGISTRY[resolved_key] = entry
             _start_background_threads(entry, cfg)
             # G2 fix: self-probe with generous spawn-side budget before
@@ -581,6 +589,10 @@ def _build_waiting_out_a_store_holder(
     The workspace lock can come free before the store does: a stop that meets
     a shutdown already draining returns at once. A holder still there after
     the wait is not closing, and its ``StoreHeldError`` propagates.
+
+    The caller holds the workspace lock for the coordinator's life, and the
+    coordinator is told so: a store with no writer lock of its own relies on
+    it to probe the workspace disk.
     """
     build = partial(
         CoordinatorHTTPServer,
@@ -588,6 +600,7 @@ def _build_waiting_out_a_store_holder(
         port=0,
         bind_host=bind_host,
         on_migrated=partial(_log_store_migration, coordinator_root),
+        holds_workspace_lock=True,
     )
     return open_waiting_out_a_holder(
         build, cfg.store_holder_wait_sec, cfg.port_file_retry_interval_sec

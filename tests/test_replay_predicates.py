@@ -23,16 +23,21 @@ Unit 4:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
+from ccs.adapters.base import CoherenceAdapterCore
+from ccs.core.types import CommitAllEntry
 from ccs.replay import (
     Finding,
     LoadedTrace,
     SummaryFinding,
     load,
+    record_callbacks,
     run_predicates,
 )
 
@@ -736,3 +741,155 @@ def test_summary_finding_is_frozen() -> None:
     )
     with pytest.raises(Exception):
         s.opted_out = False  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Optimistic commits, from a captured session
+# ---------------------------------------------------------------------------
+
+#: FROZEN: the triggers the registries log for an optimistic win. Every
+#: compare-and-swap kind (``write_cas``, ``write_cas_at``, ``commit_if_basis``,
+#: a snapshot session's commit) logs ``commit_cas``; a multi-artifact publish
+#: logs ``commit_all``.
+_OPTIMISTIC_TRIGGERS = frozenset({"commit_cas", "commit_all"})
+
+_Commit = Callable[[CoherenceAdapterCore, dict, str, str, int], None]
+
+
+def _commit_with_cas(
+    core: CoherenceAdapterCore, agent_ids: dict, name: str, content: str, tick: int
+) -> None:
+    core.write_cas(
+        agent_name=name,
+        artifact_id=core.registry.artifact_ids()[0],
+        make_content=lambda _entry: (content, None),
+        now_tick=tick,
+    )
+
+
+def _commit_with_batch(
+    core: CoherenceAdapterCore, agent_ids: dict, name: str, content: str, tick: int
+) -> None:
+    artifact_id = core.registry.artifact_ids()[0]
+    current = core.registry.get_artifact(artifact_id).version
+    outcome = core.coordinator.commit_all(
+        agent_id=agent_ids[name],
+        writes={
+            artifact_id: CommitAllEntry(
+                expected_version=current,
+                content_hash=hashlib.sha256(content.encode()).hexdigest(),
+                content=content,
+            )
+        },
+        issued_at_tick=tick,
+    )
+    assert isinstance(outcome, tuple), f"control: the batch commit won: {outcome!r}"
+
+
+def _capture(session_dir: Path, commit: _Commit) -> None:
+    """Two agents read one artifact and each commits it once (versions 2 and
+    3), then a third agent reads it: the trace the optimistic-commit tests
+    edit."""
+    with record_callbacks(session_dir, accept_unverified=True) as (state_cb, audit_cb):
+        core = CoherenceAdapterCore(
+            state_log=state_cb, content_audit_log=audit_cb, audit_seq=[0], instance_id="instance-A"
+        )
+        artifact = core.register_artifact(name="plan.md", content="v1")
+        agent_ids = {name: core.register_agent(name) for name in ("a", "b", "c")}
+        for name in ("a", "b"):
+            core.read(agent_name=name, artifact_id=artifact.id, now_tick=1)
+        commit(core, agent_ids, "a", "a-v2", 2)
+        commit(core, agent_ids, "b", "b-v3", 3)
+        core.read(agent_name="c", artifact_id=artifact.id, now_tick=4)
+
+
+def _rows(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _rewrite_last(path: Path, matches: Callable[[dict], bool], version: int) -> None:
+    rows = _rows(path)
+    index = max(i for i, row in enumerate(rows) if matches(row))
+    rows[index] = {**rows[index], "version": version}
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _confirmed(findings: list[Finding]) -> list[str]:
+    return [f.invariant for f in findings if f.severity == "CONFIRMED"]
+
+
+def _is_optimistic_committer_row(row: dict) -> bool:
+    return row.get("trigger") in _OPTIMISTIC_TRIGGERS and row.get("to_state") != "INVALID"
+
+
+_COMMIT_KINDS = pytest.mark.parametrize(
+    "commit", [_commit_with_cas, _commit_with_batch], ids=["commit_cas", "commit_all"]
+)
+
+
+class TestOptimisticCommits:
+    """A version produced by an optimistic win (``commit_cas``,
+    ``commit_all``) advances the committed-version fold and is checked for
+    strict increase, as a plain ``commit`` is."""
+
+    @_COMMIT_KINDS
+    def test_a_clean_optimistic_capture_replays_clean(self, tmp_path: Path, commit: _Commit) -> None:
+        session = tmp_path / "session"
+        _capture(session, commit)
+
+        committers = [row for row in _rows(session / "state_log.jsonl") if _is_optimistic_committer_row(row)]
+        assert [row["version"] for row in committers] == [2, 3], "control: two optimistic wins"
+        assert {row["to_state"] for row in committers} == {"SHARED"}, "control: the winner ends SHARED"
+
+        findings, _ = run_predicates(load(session))
+        # write_cas reads its comparand at the tick it commits, so its read
+        # of the version before its own commit may show as AMBIGUOUS: the
+        # trace does not order entries within a tick.
+        assert _confirmed(findings) == []
+
+    @_COMMIT_KINDS
+    def test_a_version_regression_in_an_optimistic_commit_is_confirmed(
+        self, tmp_path: Path, commit: _Commit
+    ) -> None:
+        session = tmp_path / "session"
+        _capture(session, commit)
+        _rewrite_last(session / "state_log.jsonl", _is_optimistic_committer_row, version=2)
+
+        findings, _ = run_predicates(load(session), invariants=["monotonic-version"])
+
+        assert _confirmed(findings) == ["monotonic-version"]
+
+    @_COMMIT_KINDS
+    def test_a_stale_read_of_an_optimistic_commit_is_confirmed(
+        self, tmp_path: Path, commit: _Commit
+    ) -> None:
+        session = tmp_path / "session"
+        _capture(session, commit)
+        _rewrite_last(session / "content_audit_log.jsonl", lambda row: row.get("source") == "fetch", version=2)
+
+        findings, _ = run_predicates(load(session), invariants=["stale-read"])
+
+        assert _confirmed(findings) == ["stale-read"]
+
+    @pytest.mark.parametrize("to_state", [None, "UNKNOWN"], ids=["missing", "unknown"])
+    def test_an_optimistic_row_without_a_known_to_state_is_not_a_commit(
+        self, tmp_path: Path, to_state: str | None
+    ) -> None:
+        """A partner-shaped row whose end state is missing or not a MESI
+        state shows no committed version, so it is neither checked nor
+        folded, and a later read of the earlier version stays clean."""
+        entries = [
+            _state_log_line(
+                tick=1, sequence_number=1, from_state="SHARED", to_state="SHARED",
+                trigger="commit_cas", version=5,
+            ),
+            {**_state_log_line(tick=2, sequence_number=2, trigger="commit_cas", version=7), "to_state": to_state},
+        ]
+        audit = [_audit_line(tick=3, sequence_number=1, version=5)]
+        loaded = _make_session(
+            tmp_path, streams=["state_log", "content_audit_log"], state_entries=entries, audit_entries=audit
+        )
+
+        findings, _ = run_predicates(loaded, invariants=["monotonic-version", "stale-read"])
+
+        assert findings == []

@@ -8,6 +8,8 @@ from __future__ import annotations
 from typing import Protocol, TypeGuard
 from uuid import UUID
 
+from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
+
 # Wire-stable reason string for the retry-eligible OCC precondition where a peer
 # invalidated the caller in the window BETWEEN its fresh read and its CAS. Defined
 # ONCE here so the coordinator server's response mapping
@@ -15,6 +17,13 @@ from uuid import UUID
 # (``_classify_cas_response``) reference the SAME literal and cannot drift — a
 # reword on one side would otherwise silently break the other's retry routing.
 OCC_CALLER_TRANSIENT_REASON = "caller_in_transient_state"
+
+# The caller itself already holds the artifact EXCLUSIVE or MODIFIED, so the
+# compare-and-swap refuses it: that commit form is for a shared or invalid
+# holder, and an exclusive holder commits with the pessimistic verb. The
+# service has always put this token inside a refusal's prose message; it is a
+# constant so the basis commit's target block carries it as a typed value.
+OCC_IS_SHARED_OR_INVALID_ONLY_REASON = "occ_is_shared_or_invalid_only"
 
 # Read-generation fence (Piece #2): the reason a commit is rejected because the
 # committer's read_generation is older than the artifact's current
@@ -93,6 +102,37 @@ HOLD_REASONS: frozenset[str] = frozenset(
         HOLD_GENERATION_UNCONFIRMED,
     }
 )
+
+# Basis-check hold reasons. A basis check holds for the seven reasons below; the
+# fence's four are reused by value (one string, one meaning). Two of the basis
+# check's own say the member's path no longer names the thing that was read:
+# ``basis_member_unmanaged`` (the path is now outside the managed set) and
+# ``basis_member_replaced`` (the record was deleted and registered again, so a
+# version number alone no longer identifies what was read). The third,
+# ``basis_member_content_differs``, says a member named the hash of the bytes it
+# read and the coordinator records another hash at that version. Kept apart from
+# HOLD_REASONS because the fence's closed set is a wire contract of its own.
+BASIS_MEMBER_UNMANAGED = "basis_member_unmanaged"
+BASIS_MEMBER_REPLACED = "basis_member_replaced"
+BASIS_MEMBER_CONTENT_DIFFERS = "basis_member_content_differs"
+
+BASIS_HOLD_REASONS: frozenset[str] = frozenset(
+    {
+        HOLD_VERSION_MOVED,
+        HOLD_INPUT_VANISHED,
+        HOLD_VERSION_UNCONFIRMED,
+        HOLD_CONTENT_CLAIM_ABSENT,
+        BASIS_MEMBER_UNMANAGED,
+        BASIS_MEMBER_REPLACED,
+        BASIS_MEMBER_CONTENT_DIFFERS,
+    }
+)
+"""The closed set a basis check answers with. ``input_vanished`` here excludes a
+path that is untracked by policy: the fence folds that case into it, a basis
+check reports it as ``basis_member_unmanaged`` because the caller's remedy
+differs (the path left the managed set, it did not disappear).
+``content_claim_absent`` keeps the fence's meaning: a member named a content
+hash, and the coordinator records none for that path to compare it with."""
 
 # ---------------------------------------------------------------------------
 # read-at-version rejection vocabulary (plan item N v1, Unit 4 / R5)
@@ -598,6 +638,118 @@ HANDOFF_REASONS: frozenset[str] = (
 protocol corpus's coverage check, matches against."""
 
 # ---------------------------------------------------------------------------
+# effect-outcome record vocabulary
+# ---------------------------------------------------------------------------
+#
+# A caller that drives an external side effect (a payment, a deploy, a message)
+# records it under a key it owns before the effect runs, and settles it after it
+# reconciles the outcome. A begin on a key that is already recorded is refused,
+# never admitted again: that refusal is what stops a blind second fire. A begin
+# on a fresh key whose inputs moved since the caller read them is refused too,
+# and stores nothing.
+# Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` or by membership,
+# never by a substring of a message; add, never rename. The library never
+# receives settle evidence, only a digest the caller computed over its own
+# proof, so a refusal carries the stored record whole.
+EFFECT_OUTCOME_UNKNOWN_REASON = "effect_outcome_unknown"
+"""A begin on a key whose record is still ``unknown``, whatever the payload
+digest: the first attempt may already have fired. The refusal carries the
+record, so the caller sees the stored digest. Reconcile the effect with its
+provider and settle the key; never retry under a new key to get past it."""
+
+EFFECT_ALREADY_CONFIRMED_REASON = "effect_already_confirmed"
+"""A begin with the recorded payload digest on a key settled ``confirmed``:
+the effect happened. The refusal carries the record."""
+
+EFFECT_KEY_REJECTED_REASON = "effect_key_rejected"
+"""A begin with the recorded payload digest on a key settled ``rejected``: the
+effect did not happen, and the key stays spent. A new attempt takes a new key."""
+
+EFFECT_PAYLOAD_MISMATCH_REASON = "effect_payload_mismatch"
+"""A begin with a different payload digest on a key settled ``confirmed`` or
+``rejected``: the key names another effect. The refusal carries the record with
+the stored digest. An ``unknown`` record answers
+:data:`EFFECT_OUTCOME_UNKNOWN_REASON` instead, whatever the digest."""
+
+EFFECT_BASIS_STALE_REASON = "effect_basis_stale"
+"""A begin on a key with no record whose basis the store no longer backs: a
+member's version or registration moved; its path has no record or, for a
+member without a registration, more than one record carries its path (pass
+the member's registration); or, when the member carries an owner generation,
+the generation moved with the version unchanged. Compared in the begin's
+atomic step, before the insert. Nothing was stored and the key stays fresh.
+The refusal carries no record and every stale member as the caller passed it,
+in request order, never only the first. Do not fire: re-read every input that
+moved, decide again, and begin again. A key that is already recorded answers
+by its record instead, whatever the basis.
+
+A member without a registration is found by its path alone, so it cannot see
+its input deleted and registered again at the same path and version: the
+begin is admitted unless the version, or an owner generation the member
+carries, also moved. Pass the registration the input was read under."""
+
+EFFECT_NOT_FOUND_REASON = "effect_not_found"
+"""A settle of a key that has no record. Checked first; nothing was written."""
+
+EFFECT_NOT_OWNER_REASON = "effect_not_owner"
+"""A settle, while the coordinator names no reconciler, by an identity other
+than the one that began the key. Checked after :data:`EFFECT_NOT_FOUND_REASON`;
+the refusal carries the record, and nothing was written."""
+
+EFFECT_RECONCILER_ONLY_REASON = "effect_reconciler_only"
+"""A settle by an identity other than the reconciler the coordinator names,
+while it names one. Only that reconciler may then settle any key, from any
+process, so the identity that began the key is refused too. Checked after
+:data:`EFFECT_NOT_FOUND_REASON`, in place of :data:`EFFECT_NOT_OWNER_REASON`;
+the refusal carries the record, and nothing was written."""
+
+EFFECT_ALREADY_SETTLED_REASON = "effect_already_settled"
+"""A settle of a key that is already ``confirmed`` or ``rejected``. Checked
+last; the refusal carries the stored record, with its state, settler and
+evidence digest, and nothing was written."""
+
+EFFECT_INPUT_INVALID_REASON = "effect_input_invalid"
+"""The class reason of :class:`EffectInputInvalid`: a key, payload digest,
+identity, settled state or evidence digest outside its bounds, refused before
+anything is stored."""
+
+EFFECT_RECORD_UNSUPPORTED_REASON = "effect_record_unsupported"
+"""The class reason of :class:`EffectRecordUnsupported`: the registry in use
+keeps no effect records."""
+
+EFFECT_BEGIN_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_OUTCOME_UNKNOWN_REASON,
+        EFFECT_ALREADY_CONFIRMED_REASON,
+        EFFECT_KEY_REJECTED_REASON,
+        EFFECT_PAYLOAD_MISMATCH_REASON,
+        EFFECT_BASIS_STALE_REASON,
+    }
+)
+"""The reasons a refused begin carries. None of them is an admission: every
+one but :data:`EFFECT_BASIS_STALE_REASON` says the key is already recorded,
+and that one says the basis moved and nothing was stored."""
+
+EFFECT_SETTLE_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_NOT_FOUND_REASON,
+        EFFECT_NOT_OWNER_REASON,
+        EFFECT_RECONCILER_ONLY_REASON,
+        EFFECT_ALREADY_SETTLED_REASON,
+    }
+)
+"""The reasons a refused settle carries, checked in this order: not found; then
+the settle authority, reconciler only while a reconciler is named and not owner
+while none is; then already settled. A refused settle changed nothing."""
+
+EFFECT_REASONS: frozenset[str] = (
+    EFFECT_BEGIN_REFUSAL_REASONS
+    | EFFECT_SETTLE_REFUSAL_REASONS
+    | frozenset({EFFECT_INPUT_INVALID_REASON, EFFECT_RECORD_UNSUPPORTED_REASON})
+)
+"""Every wire reason the effect-outcome record adds."""
+
+# ---------------------------------------------------------------------------
 # MCP-C deny vocabulary (stale-write-guard-fs, 2026-06-18 plan, Unit 1)
 # ---------------------------------------------------------------------------
 #
@@ -619,9 +771,56 @@ STALE_VIEW_REASON = "stale_view"
 #: effect fence's hold for the same answer carries it as well, beside
 #: ``hold_cause`` :data:`HOLD_SPLIT_PAIR`.
 SPLIT_PAIR_REASON = "split_pair"
+#: The instance reason of :class:`CommitLanding`: a plain write refused because
+#: another session's compare-and-swap commit of the file has not reached disk
+#: yet (#670). The MCP mapper keys it by its class like any other stale view.
+COMMIT_LANDING_REASON = "commit_landing"
 COMMIT_PREEMPTED_REASON = "commit_preempted"
 VIEW_WEDGED_REASON = "view_wedged"
 COMMIT_UNCONFIRMED_REASON = "commit_unconfirmed"
+#: The class reason of :class:`CasRetryable`: the store refused one registry
+#: call in a way that proves the call changed nothing, so re-reading and
+#: retrying it is safe.
+CAS_RETRYABLE_REASON = "cas_retryable"
+#: The class reason of :class:`RetentionNotDeclared`: a registry that declares
+#: no version retention was asked to keep or read a version's body.
+RETENTION_NOT_DECLARED_REASON = "retention_not_declared"
+#: The class reason of :class:`BackendBindRefused`: the coordinator refused to
+#: start on the registry backend its environment selects. It never falls back
+#: to another store.
+BACKEND_BIND_REFUSED_REASON = "backend_bind_refused"
+#: The class reason of :class:`BackendIncomplete`: the selected backend lacks a
+#: member or a declaration the coordinator requires, so it was refused before
+#: any connection.
+BACKEND_INCOMPLETE_REASON = "backend_incomplete"
+#: The causes a :class:`BackendBindRefused` carries. A closed set: a caller
+#: branches on ``cause``, never on the message.
+BIND_CAUSE_CONFIG = "config"
+BIND_CAUSE_DRIVER_MISSING = "driver_missing"
+BIND_CAUSE_STATE_LOG = "state_log"
+BIND_CAUSE_BACKEND_PINNED = "backend_pinned"
+BIND_CAUSE_WORKSPACE_MOVED = "workspace_moved"
+BIND_CAUSE_PIN_UNREADABLE = "pin_unreadable"
+BIND_CAUSE_OTHER_RUNTIME = "other_runtime"
+BIND_CAUSE_STORE_UNAVAILABLE = "store_unavailable"
+BIND_CAUSE_STORE_REFUSED = "store_refused"
+BIND_CAUSE_FOLD_PROFILE = "fold_profile"
+BIND_CAUSE_BACKEND_MISMATCH = "backend_mismatch"
+BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
+    {
+        BIND_CAUSE_CONFIG,
+        BIND_CAUSE_DRIVER_MISSING,
+        BIND_CAUSE_STATE_LOG,
+        BIND_CAUSE_BACKEND_PINNED,
+        BIND_CAUSE_WORKSPACE_MOVED,
+        BIND_CAUSE_PIN_UNREADABLE,
+        BIND_CAUSE_OTHER_RUNTIME,
+        BIND_CAUSE_STORE_UNAVAILABLE,
+        BIND_CAUSE_STORE_REFUSED,
+        BIND_CAUSE_FOLD_PROFILE,
+        BIND_CAUSE_BACKEND_MISMATCH,
+    }
+)
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -748,6 +947,8 @@ class StaleReadGeneration(_CarriesGenerationPair, CoherenceError):
     and never enter the message, which stays whatever the raise site wrote;
     both are ``None`` (the class default) when no valid pair was passed."""
 
+    reason = STALE_READ_GENERATION_REASON
+
 
 class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
     """The coordinator refused a pessimistic commit because the committer does
@@ -756,7 +957,10 @@ class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
 
     Raised by ``CoordinatorService.commit``. The message is the refusal's
     prose, ``commit_not_allowed ...`` (naming the reclaim trigger and tick
-    when a sweep reclaimed the grant).
+    when a sweep reclaimed the grant). A registry whose writers run in
+    several processes raises it too, from the persist, when another process
+    preempted the committer after the service's own check; the pair then
+    comes from the store's deciding read.
 
     :attr:`captured_generation` is the read_generation the coordinator
     recorded at the committer's last claim; :attr:`owner_generation` is the
@@ -866,11 +1070,18 @@ COHERENCE_SPECIAL_ENTRY_KIND = "coherence_special_entry"
 """An entry directly inside ``.coherence`` is a FIFO, socket or device, which no
 coordinator creates and whose open can block a start."""
 
+EFFECT_RECONCILER_INVALID_KIND = "effect_reconciler_invalid"
+"""``.coherence/effect-reconciler.json`` is there and a start cannot read it as
+exactly one reconciler: not a regular file, too large, unreadable, or not in
+its one form. A start never reads such a file as naming no reconciler, which
+would let each key's owner settle it."""
+
 COHERENCE_DIR_REFUSAL_KINDS: frozenset[str] = frozenset(
     {
         COHERENCE_LINK_KIND,
         COHERENCE_NOT_A_DIRECTORY_KIND,
         COHERENCE_SPECIAL_ENTRY_KIND,
+        EFFECT_RECONCILER_INVALID_KIND,
     }
 )
 
@@ -878,11 +1089,13 @@ COHERENCE_DIR_REFUSAL_KINDS: frozenset[str] = frozenset(
 class CoherenceDirRefused(CoherenceError):
     """A coordinator start refused this workspace's ``.coherence`` (#498): it is
     a symlink or not a directory, or it holds a symlink, FIFO, socket or device
-    directly inside it. Nothing was written, joined or probed.
+    directly inside it, or an effect-reconciler file the start cannot read as
+    one reconciler. Nothing was written, joined or probed.
 
     Not a :class:`CoordinatorUnreachable`: no retry, and no coordinator started
-    later, clears it. A person replaces the link or mounts a directory at
-    ``.coherence``, then builds a new volume or session. Carries
+    later, clears it. A person replaces the link, mounts a directory at
+    ``.coherence`` or rewrites the reconciler file, then builds a new volume or
+    session. Carries
     :data:`COHERENCE_DIR_REFUSED_REASON` on the class; ``kind`` (one of
     :data:`COHERENCE_DIR_REFUSAL_KINDS`) says which rule refused it, and
     ``path`` is the refused path, raw: a CLI escapes it before printing. It
@@ -901,6 +1114,61 @@ class CoherenceDirRefused(CoherenceError):
         self,
     ) -> tuple[type[CoherenceDirRefused], tuple[str, str, str], dict[str, object]]:
         return type(self), (self.kind, self.path, str(self)), {**self.__dict__, "args": self.args}
+
+
+# A volume's refusal of a path that names, or comes to reach, the workspace's
+# coordinator state directory. One class-level reason; ``kind`` says which rule
+# refused it. Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` /
+# ``kind in KINDS``, never by a substring of the message.
+WORKSPACE_PATH_REFUSED_REASON = "workspace_path_refused"
+WORKSPACE_STATE_KIND = "coordinator_state"
+"""The path, with its links followed, is in the workspace's coordinator state
+directory (``.coherence``), which holds the coordinator's own files and is
+never a workspace file."""
+
+WORKSPACE_LINK_KIND = "link_on_path"
+"""A directory or file on the path was a link when the volume opened it: one
+put there after the path was resolved through its links, or one that loops,
+which the resolve leaves in place. The volume follows neither."""
+
+WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND})
+
+_WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
+    WORKSPACE_STATE_KIND: (
+        "the path leads into the coordinator's state directory (.coherence), which holds "
+        "no workspace file, so nothing in it was read or written"
+    ),
+    WORKSPACE_LINK_KIND: (
+        "a directory or file on the path is a link the volume does not follow (one put "
+        "there after the path was resolved, or one that loops), so nothing was read or "
+        "written through it; name the file by a path that does not change"
+    ),
+}
+
+
+class WorkspacePathRefused(CoherenceError):
+    """A :class:`~ccs.adapters.coherent_volume.CoherentVolume` refused a path:
+    with its links followed it is in the coordinator's state directory, or a
+    link the volume does not follow was on it when the volume opened the file.
+    Nothing in the state directory, and nothing through the link, was read,
+    hashed, written or replaced.
+
+    The message is fixed per ``kind`` (one of
+    :data:`WORKSPACE_PATH_REFUSAL_KINDS`) and never contains the path, the
+    workspace root or any file content. Neither a ``ValueError`` nor an
+    ``OSError``, so no handler for a bad value or a disk error takes it for
+    one. Carries :data:`WORKSPACE_PATH_REFUSED_REASON` on the class and
+    rebuilds from its kind, so it pickles whole across a process boundary.
+    """
+
+    reason = WORKSPACE_PATH_REFUSED_REASON
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(_WORKSPACE_PATH_REFUSED_MESSAGES[kind])
+        self.kind = kind
+
+    def __reduce__(self) -> tuple[type[WorkspacePathRefused], tuple[str], dict[str, object]]:
+        return type(self), (self.kind,), {**self.__dict__, "args": self.args}
 
 
 # A start's refusal of this workspace's policy file or its lock (#499). One
@@ -1016,6 +1284,10 @@ class OtherHolder(CoherenceError):
     artifact comes free. The holder lets go when it releases the artifact, hands
     it on, or is reclaimed: by the Python coordinator's sweep, or, on the Node
     coordinator, by an opted-in request once the grant is 30 minutes old.
+
+    A registry whose writers run in several processes also raises it when a
+    grant into EXCLUSIVE or MODIFIED meets another agent's grant that a
+    different process recorded first; nothing changed hands then either.
 
     Carries :data:`OTHER_HOLDER_REASON` on the class, so a consumer classifies
     it by type or ``.reason``, never by the message, plus ``holder_agent_id``,
@@ -1268,6 +1540,40 @@ class StaleView(CoherenceError):
     current_generation: int | None = None
 
 
+class CommitLanding(StaleView):
+    """A plain write was refused, and nothing was written, because another
+    session's compare-and-swap commit of the file is recorded but its bytes have
+    not replaced the file yet: writing now would be overwritten by that commit.
+
+    Carries :data:`COMMIT_LANDING_REASON` on the class; consumers classify by
+    type or ``.reason``, never by the message. ``path`` names the file,
+    ``committed_version`` the version the commit recorded and ``expires_in_sec``
+    how long the refusal can last. The constructor never parses its arguments.
+    The message leaves out the version (it is relayed verbatim to a model, where
+    a version reads as a value to compare-and-swap at) and tells the caller to
+    wait a moment, so an ``except StaleView`` retry loop does not spin through
+    the window.
+    """
+
+    reason = COMMIT_LANDING_REASON
+
+    def __init__(self, path: object, committed_version: object, expires_in_sec: object) -> None:
+        super().__init__(
+            f"{COMMIT_LANDING_REASON}: nothing was written. Another session's compare-and-swap commit "
+            "of this file has not reached disk yet. Do not mix plain write() with compare-and-swap "
+            "writes (write_cas, write_cas_at, atomic_publish, commit_if_basis) on one file. "
+            "Wait about a second, then read_with_version() and write_cas_at() at the version that read "
+            f"returns. If reads still refuse after {COMMIT_LANDING_TTL_SEC:g} seconds, the commit never "
+            "reached disk and a plain write() heals it."
+        )
+        self.path = path
+        self.committed_version = committed_version
+        self.expires_in_sec = expires_in_sec
+
+    def __reduce__(self) -> tuple[type[CommitLanding], tuple[object, object, object]]:
+        return (type(self), (self.path, self.committed_version, self.expires_in_sec))
+
+
 class CommitPreempted(_CarriesGenerationPair, CoherenceError):
     """Post-edit deny (MCP-C Unit 1): the EXCLUSIVE grant was preempted /
     sweep-reclaimed AFTER the atomic disk write but BEFORE the commit landed, so
@@ -1356,18 +1662,22 @@ class TlsVerificationFailed(CoherenceError):
 
 
 class TlsConfigError(CoherenceError):
-    """The TLS client configuration is unusable (Unit-1 factory guard).
+    """The TLS client configuration is unusable (the SSL-context factory's guard).
 
     Raised at SSL-context build time for an operator misconfiguration of the
     CA-trust anchor: ``CCS_REMOTE_CA_FILE`` names a path that is missing,
-    unreadable, a symlink (refused via ``O_NOFOLLOW`` — a swapped trust anchor is
-    the same attack class as a swapped bearer file), group/world-*writable*, or
-    not valid PEM. Fails CLOSED with an actionable message naming the path rather
-    than surfacing a raw :class:`ssl.SSLError` / :class:`OSError`. Also raised if
+    unreadable, a symlink (refused without being followed — a swapped trust anchor
+    is the same attack class as a swapped bearer file), not a regular file (a FIFO,
+    socket, device or directory, refused without being read), group/world-*writable*,
+    empty of certificate text, or not ASCII PEM. Fails CLOSED with an actionable
+    message naming the path rather than surfacing a raw :class:`ssl.SSLError` /
+    :class:`OSError`. Also raised if
     the built context ever fails its own hardening invariant
     (``check_hostname`` + ``CERT_REQUIRED``) — that guards against a future edit
     silently weakening verification. Carries the CA ``path`` (when applicable)
-    and a human ``reason``."""
+    and ``reason``. Unlike the snake_case ``reason`` token other classes in
+    this module carry, this ``reason`` is the human message, the same text as
+    ``str(exc)``: match this error by its type, never by ``reason``."""
 
     def __init__(self, reason: str, *, path: str | None = None) -> None:
         super().__init__(reason)
@@ -1420,6 +1730,134 @@ class CommitUnconfirmed(CoherenceError):
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON
+
+
+class CasRetryable(CoherenceError):
+    """The store refused one registry call in a way that proves the call
+    changed nothing: a serialization failure, a deadlock, a lock or statement
+    timeout, a connection that could not be opened, or a lost connection
+    during a read. Re-read, then retry now, as a version conflict asks.
+
+    It speaks for the call that raised it only. A caller that composes several
+    registry calls must not read it as "the whole operation landed nothing":
+    an earlier call in the same operation may have landed.
+
+    ``artifact_id`` names what the call was about (one id, several, or
+    ``None``); ``cause`` is a short token such as an SQLSTATE, never the
+    driver's message. Rebuilds from those two fields, so it pickles whole.
+    """
+
+    reason = CAS_RETRYABLE_REASON
+
+    def __init__(self, artifact_id: object, cause: str) -> None:
+        super().__init__(
+            f"{CAS_RETRYABLE_REASON} artifact={artifact_id} cause={cause} (nothing landed; re-read and retry)"
+        )
+        self.artifact_id = artifact_id
+        self.cause = cause
+
+    def __reduce__(self) -> tuple[type[CasRetryable], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.cause))
+
+
+class CasIndeterminate(CommitUnconfirmed):
+    """A registry call that changes state lost its answer after it reached the
+    store, so it may or may not have landed. It is not retry-eligible on its
+    own: re-read what the call would have changed first. For a commit that is
+    the artifact's commit token; for a grant or transient change, the agent's
+    row; for a session capture, the session's pins.
+
+    An unconfirmed commit, so it carries :data:`COMMIT_UNCONFIRMED_REASON`.
+    ``artifact_id`` and ``cause`` are as on :class:`CasRetryable`; the message
+    never carries the driver's text. Rebuilds from its two fields, so it
+    pickles whole.
+    """
+
+    def __init__(self, artifact_id: object, cause: str) -> None:
+        super().__init__(
+            f"{COMMIT_UNCONFIRMED_REASON} artifact={artifact_id} cause={cause} "
+            "(outcome unknown; re-read before retrying)"
+        )
+        self.artifact_id = artifact_id
+        self.cause = cause
+
+    def __reduce__(self) -> tuple[type[CasIndeterminate], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.cause))
+
+
+class RetentionNotDeclared(CoherenceError):
+    """A registry that keeps content hashes, not bodies, was asked to keep or
+    read a version's body: constructed with ``retain_versions=True``, or asked
+    for a historical body by version. Its ``retention_meta()`` declares no
+    retention, so it refuses rather than answer as if a retained body had
+    been collected.
+
+    ``operation`` names what was refused: the constructor keyword or the
+    member. Rebuilds from that one field, so it pickles whole. Branch on the
+    type or on ``reason``, never on the message.
+    """
+
+    reason = RETENTION_NOT_DECLARED_REASON
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(
+            f"{RETENTION_NOT_DECLARED_REASON} operation={operation} "
+            "(this registry declares no version retention, so it keeps no bodies)"
+        )
+        self.operation = operation
+
+    def __reduce__(self) -> tuple[type[RetentionNotDeclared], tuple[str]]:
+        return (type(self), (self.operation,))
+
+
+class BackendBindRefused(CoherenceError):
+    """The coordinator refused to start on the registry backend its
+    environment selects. It never falls back to another store, so nothing was
+    served.
+
+    ``cause`` is one of :data:`BIND_REFUSAL_CAUSES`; constructing one with any
+    other value raises ``ValueError``. ``detail`` is the line an operator
+    reads. Whoever raises it builds that line from fields only: it carries no
+    URL, host, port, user, password, file contents or driver text. Branch on
+    the type, ``reason`` or ``cause``, never on the message. Rebuilds from its
+    two fields, so it pickles whole.
+    """
+
+    reason = BACKEND_BIND_REFUSED_REASON
+
+    def __init__(self, cause: str, detail: str) -> None:
+        if cause not in BIND_REFUSAL_CAUSES:
+            raise ValueError(f"unknown bind refusal cause: {cause!r}")
+        super().__init__(f"{self.reason} cause={cause}: {detail}")
+        self.cause = cause
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[BackendBindRefused], tuple[str, str]]:
+        return (type(self), (self.cause, self.detail))
+
+
+class BackendIncomplete(BackendBindRefused):
+    """The selected backend was refused before any connection: it lacks a
+    member or an attribute the coordinator reads, or a declaration the gate
+    requires. Every backend must declare ``complete = True`` and
+    ``is_principal_store_shared``.
+
+    ``missing`` names each name that is absent or misdeclared. Its cause is
+    :data:`BIND_CAUSE_CONFIG`: the selected backend cannot be served, whatever
+    the store holds. Rebuilds from ``missing``, so it pickles whole.
+    """
+
+    reason = BACKEND_INCOMPLETE_REASON
+
+    def __init__(self, missing: tuple[str, ...]) -> None:
+        self.missing = tuple(missing)
+        super().__init__(
+            BIND_CAUSE_CONFIG,
+            f"the selected registry backend lacks or does not declare: {', '.join(self.missing)}",
+        )
+
+    def __reduce__(self) -> tuple[type[BackendIncomplete], tuple[tuple[str, ...]]]:
+        return (type(self), (self.missing,))
 
 
 class CoordinatorUnreachable(CoherenceError):
@@ -1526,6 +1964,50 @@ class RefuseModeUnsupported(CoherenceError):
     :class:`CoherenceError`, so every handler of that still catches it; a
     ``/status`` read that got no answer raises :class:`CoordinatorUnreachable`
     instead. Message only, so it pickles whole across a process boundary."""
+
+
+class BasisCheckAbsent(CoherenceError):
+    """The coordinator in use does not serve the basis routes: the Node
+    coordinator, or a Python coordinator older than the routes. A basis check
+    or a commit under a basis cannot be answered, and silence is never taken for
+    unchanged, so the caller must run a Python coordinator that serves them.
+    Message only, so it pickles whole across a process boundary."""
+
+
+class EffectRecordUnsupported(CoherenceError):
+    """The registry in use keeps no effect records, so an effect verb cannot be
+    answered. The service never falls back to a record kept in its own process:
+    a record lost with that process would admit the same key again. Carries
+    :data:`EFFECT_RECORD_UNSUPPORTED_REASON`. Message only, so it pickles whole
+    across a process boundary."""
+
+    reason = EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+class EffectInputInvalid(CoherenceError, ValueError):
+    """An effect verb's input is outside its bounds: the key, the payload
+    digest, the basis members, an identity, the settled state, the evidence
+    digest or a timestamp. Raised before anything is stored, so nothing
+    changed.
+
+    ``input_name`` names the refused input. The message describes the bound and
+    never echoes the value, so a value passed in the wrong argument cannot
+    reach a log through it. A ``ValueError`` as well, as other refused inputs
+    are.
+    Carries :data:`EFFECT_INPUT_INVALID_REASON` and rebuilds from its two
+    fields, so it pickles whole across a process boundary.
+    """
+
+    reason = EFFECT_INPUT_INVALID_REASON
+
+    def __init__(self, input_name: str, message: str) -> None:
+        super().__init__(message)
+        self.input_name = input_name
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[EffectInputInvalid], tuple[str, str], dict[str, object]]:
+        return type(self), (self.input_name, str(self)), {**self.__dict__, "args": self.args}
 
 
 class PublishMaterializationError(CoherenceError):

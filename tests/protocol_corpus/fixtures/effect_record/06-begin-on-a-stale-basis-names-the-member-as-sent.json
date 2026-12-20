@@ -1,0 +1,74 @@
+{
+  "name": "effect-record-begin-on-a-stale-basis-names-the-member-as-sent",
+  "description": "REFUSED, basis stale. plan.md is at version 1 and the begin names it at version 2, spelled ./plan.md. The refusal carries no record and lists the stale member as the caller spelled it, with its defaults filled in; nothing is stored (see the read-back row).",
+  "setup": {
+    "tracked": [
+      "plan.md"
+    ],
+    "files": {
+      "plan.md": "# Plan\n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/principal/claim",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "mint_nonce": "corpus-mint-nonce-a"
+        },
+        "capture": {
+          "principal_a": "principal"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "path": "plan.md"
+        },
+        "headers": {
+          "Coherence-Caller-Principal": "${principal_a}"
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-begin",
+    "body": {
+      "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "key": "corpus-effect-key",
+      "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+      "basis": [
+        {
+          "path": "./plan.md",
+          "version": 2
+        }
+      ]
+    },
+    "headers": {
+      "Coherence-Caller-Principal": "${principal_a}"
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": false,
+      "reason": "effect_basis_stale",
+      "record": null,
+      "stale_members": [
+        {
+          "path": "./plan.md",
+          "version": 2,
+          "owner_generation": null,
+          "registration": null,
+          "name_kind": "file"
+        }
+      ]
+    }
+  },
+  "backends": [
+    "python"
+  ]
+}

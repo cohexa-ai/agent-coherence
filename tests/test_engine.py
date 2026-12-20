@@ -310,6 +310,7 @@ def test_engine_flag_on_diverges_from_explicit_false_via_reclaim() -> None:
 
 from uuid import UUID  # noqa: E402
 
+from ccs.core.hashing import compute_content_hash  # noqa: E402
 from ccs.core.states import MESIState  # noqa: E402
 from ccs.core.types import FetchRequest  # noqa: E402
 
@@ -816,6 +817,26 @@ def test_source_mutation_state_log_uses_source_mutation_trigger() -> None:
     triggers = [entry["trigger"] for entry in log]
     assert "source_mutation" in triggers
     assert "invalidate" not in triggers
+
+
+def test_source_mutation_records_the_hash_of_the_new_body() -> None:
+    """An agent's write records the hash of what it wrote; a later source
+    mutation records the hash of the new body, not the agent's."""
+    scenario = _mutation_scenario(enabled=True, volatility=1.0, num_agents=2, duration=5)
+    engine = SimulationEngine(scenario, strategy_name="lazy", seed=5)
+    artifact_id = engine._artifact_ids[0]
+    engine._runtime_by_agent[engine._agent_ids[0]].write(
+        artifact_id, content="agent body", now_tick=0
+    )
+    assert engine._registry.get_artifact(artifact_id).content_hash == compute_content_hash(
+        "agent body"
+    )
+
+    engine._apply_source_mutations_for_tick(1)
+
+    body = engine._registry.get_content(artifact_id)
+    assert body != "agent body"
+    assert engine._registry.get_artifact(artifact_id).content_hash == compute_content_hash(body)
 
 
 def test_source_mutation_zero_volatility_never_mutates() -> None:

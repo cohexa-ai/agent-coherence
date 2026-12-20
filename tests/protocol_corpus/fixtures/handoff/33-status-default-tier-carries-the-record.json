@@ -80,8 +80,14 @@
       "coordinator_version": "<IGNORED>",
       "detail": "minimal",
       "effect_fence_holds_total": 0,
+      "effect_reconciler_named": false,
       "endpoint_counters": {
+        "basis_check_total": 0,
+        "basis_commit_total": 0,
         "effect_fence_total": 0,
+        "effect_begin_total": 0,
+        "effect_settle_total": 0,
+        "effect_record_total": 0,
         "handoff_accept_total": 0,
         "handoff_decline_total": 0,
         "handoff_transfer_total": 1,
@@ -107,9 +113,12 @@
       "in_flight_drain_timed_out": false,
       "intra_task_acquire_release_total": 0,
       "policy_summary": "<IGNORED>",
+      "pre_edit_commit_landing": true,
       "pre_edit_if_unheld": true,
       "pre_edit_other_holder_denials_total": 0,
-      "registry_schema_version": 10,
+      "pre_edit_commit_landing_refusals_total": 0,
+      "commit_landing_expired_admits_total": 0,
+      "registry_schema_version": 11,
       "sessions": [
         {
           "agent_id": "09f031b6-cb23-50a2-b7a8-b405ed3810f4",

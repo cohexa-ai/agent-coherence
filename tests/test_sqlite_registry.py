@@ -863,9 +863,11 @@ def test_fresh_db_has_fence_schema(db_path: Path) -> None:
         assert "caller_principals" in tables
         # The v9 transfer-record table (the grant handoff, keyed per artifact).
         assert "transfer_records" in tables
+        # The v11 effect-record table (keyed per effect key, store-wide).
+        assert "effect_records" in tables
         # A fresh db is created directly at the current head.
         assert reg._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_USER_VERSION
-        assert SCHEMA_USER_VERSION == 10
+        assert SCHEMA_USER_VERSION == 11
 
 
 def test_pre_fence_db_upgrades_in_place_additively(db_path: Path) -> None:
@@ -3256,12 +3258,19 @@ def _execute_statements(db_path: Path, *statements: str) -> Path:
     return db_path
 
 
-def _v11_store(db_path: Path) -> Path:
-    return _set_user_version(_current_store(db_path), 11)
+def _v12_store(db_path: Path) -> Path:
+    return _set_user_version(_current_store(db_path), 12)
 
 
 def _negative_store(db_path: Path) -> Path:
     return _set_user_version(_current_store(db_path), -1)
+
+
+def _v10_store(db_path: Path) -> Path:
+    from tests.coordinator.test_effect_records_schema import _revert_to_v10_shape
+
+    _revert_to_v10_shape(_current_store(db_path))
+    return db_path
 
 
 def _v9_store(db_path: Path) -> Path:
@@ -3339,6 +3348,7 @@ _STORES_BY_ORIGIN = {
     7: _v7_store,
     8: _v8_store,
     9: _v9_store,
+    10: _v10_store,
 }
 
 
@@ -3369,14 +3379,14 @@ class TestSchemaVersionErrorTyped:
         """A writer open of a store stamped past this build names it newer,
         with the store's version and this build's. Prevents a host telling a
         user to "migrate" a store only a newer build can open."""
-        _v11_store(db_path)
+        _v12_store(db_path)
 
         exc = _schema_error(db_path)
 
         assert exc.reason == _FROZEN_SCHEMA_NEWER
-        assert exc.found_version == 11
+        assert exc.found_version == 12
         assert exc.expected_version == SCHEMA_USER_VERSION
-        assert "unexpected schema version 11" in str(exc)  # message unchanged
+        assert "unexpected schema version 12" in str(exc)  # message unchanged
 
     @pytest.mark.parametrize("read_only", [False, True], ids=["writer", "read-only"])
     def test_a_negative_user_version_is_unrecognized_and_advises_a_backup_restore(
@@ -3405,10 +3415,10 @@ class TestSchemaVersionErrorTyped:
         ("build", "reason", "found"),
         [
             (_v9_store, _FROZEN_SCHEMA_OLDER, 9),
-            (_v11_store, _FROZEN_SCHEMA_NEWER, 11),
+            (_v12_store, _FROZEN_SCHEMA_NEWER, 12),
             (_zero_byte_store, _FROZEN_SCHEMA_OLDER, 0),
         ],
-        ids=["v9", "v11", "zero-byte"],
+        ids=["v9", "v12", "zero-byte"],
     )
     def test_read_only_open_reports_older_or_newer_with_the_found_version(
         self, db_path: Path, build, reason: str, found: int
@@ -3466,7 +3476,7 @@ class TestSchemaVersionErrorTyped:
         self, db_path: Path
     ) -> None:
         """A v7 store with no ``coordinator_epoch`` is migrated to 8 and then
-        refused as incomplete mid-ladder, with no found version: 10 would be
+        refused as incomplete mid-ladder, with no found version: 11 would be
         wrong (the store is at 8), and so would 7. Prevents the error
         reporting a version the store is not at."""
         _delete_meta_key(_v7_store(db_path), "coordinator_epoch")
@@ -3513,7 +3523,7 @@ class TestSchemaVersionErrorTyped:
         fields a host branches on."""
         import pickle
 
-        raised = _schema_error(_v11_store(db_path))
+        raised = _schema_error(_v12_store(db_path))
         cases = [
             SchemaVersionError(
                 "m", reason=_FROZEN_SCHEMA_OLDER, found_version=3, expected_version=7
@@ -3634,14 +3644,14 @@ class TestSchemaVersionErrorTyped:
             raise sqlite3.OperationalError("database or disk is full")
 
         with monkeypatch.context() as last_step_patch:
-            last_step_patch.setattr(SqliteArtifactRegistry, "_migrate_v9_to_v10", failing_last_step)
+            last_step_patch.setattr(SqliteArtifactRegistry, "_migrate_v10_to_v11", failing_last_step)
             with pytest.raises(sqlite3.OperationalError, match="disk is full"):
                 SqliteArtifactRegistry(db_path, on_migrated=heard.append)
 
         assert heard == []
-        assert _user_version(db_path) == 9
+        assert _user_version(db_path) == 10
         SqliteArtifactRegistry(db_path, on_migrated=heard.append).close()
-        assert heard == [9]
+        assert heard == [10]
 
     def test_a_raising_on_migrated_does_not_fail_the_open(self, db_path: Path) -> None:
         """An observer's raise leaves the open as it was, as it does for

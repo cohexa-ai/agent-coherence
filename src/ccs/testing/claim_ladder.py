@@ -52,8 +52,10 @@ CLAIM_LADDER: tuple[ClaimRung, ...] = (
         rung="sequential-single-host",
         guarantee=(
             "Single host, cooperative writers, one coordinator: a sequentially "
-            "stale read-then-write is denied fail-closed (the writer must "
-            "re-read); multi-artifact reads serve from a pinned consistent cut "
+            "stale read-then-write is denied fail-closed on managed paths by "
+            "CoherentVolume and the MCP swg_write tool (the writer must "
+            "re-read), and by the Claude Code hooks only in strict mode; "
+            "multi-artifact reads serve from a pinned consistent cut "
             "(no read-skew inside a session); a dead owner's grant is "
             "reclaimed by the heartbeat/TTL sweep so the fleet never blocks "
             "forever."
@@ -65,6 +67,7 @@ CLAIM_LADDER: tuple[ClaimRung, ...] = (
         ),
         proving_tests=(
             "tests/test_coherent_volume_demo.py::test_fixed_denies_stale_write_then_recovers",
+            "tests/integration/test_strict_mode.py::test_pre_edit_strict_tracked_stale_denies",
             "tests/test_snapshot_cut_capture.py::TestConsistentCut::"
             "test_peer_commit_between_reads_does_not_taint_cut",
             "tests/test_crash_recovery.py::test_heartbeat_stale_exclusive_is_reclaimed",
@@ -137,6 +140,60 @@ CLAIM_LADDER: tuple[ClaimRung, ...] = (
             "test_zombie_fence_version_unmoved_stale_read_generation",
             "tests/conformance/test_durability_regime.py::"
             "test_sqlite_acknowledged_commit_survives_sigkill",
+        ),
+    ),
+    ClaimRung(
+        rung="basis-gate-single-host",
+        guarantee=(
+            "Single host, cooperative writers, the Python coordinator on its "
+            "in-memory and SQLite registries: a commit under a basis "
+            "(commit_if_basis, POST /basis/commit) writes its one target only "
+            "while every compared input and the target are at the version, "
+            "and the registration when one was recorded, that the caller "
+            "read. Every input is classified once under the coordinator's "
+            "session and registry locks, and every resolved input's version "
+            "is compared again inside the registry's own transaction for the "
+            "target, so a move that lands between the two is never written "
+            "over, and one the registry's compare sees is a hold naming it, "
+            "never a version_mismatch refusal; a hold names every moved "
+            "input and writes nothing; a "
+            "commit the watchdog answered is never reported as having run "
+            "nothing; a win writes the target alone; a check's proceed is "
+            "true at its one instant only."
+        ),
+        readme_pins=("Stale-basis commit",),
+        proving_tests=(
+            "tests/test_basis_gate_service.py::"
+            "test_a_move_inside_the_commit_transaction_is_labelled_by_the_classifier",
+            "tests/test_basis_gate_service.py::"
+            "test_a_target_changed_inside_the_commit_transaction_holds_as_a_basis_move",
+            "tests/test_basis_gate_service.py::"
+            "test_a_member_registered_again_inside_the_commit_transaction_reads_as_vanished",
+            "tests/test_basis_registry.py::test_a_changed_target_is_a_basis_move",
+            "tests/test_basis_registry.py::"
+            "test_a_moved_basis_writes_nothing_and_counts_no_conflict",
+            "tests/test_basis_registry.py::"
+            "test_sqlite_compares_the_basis_and_commits_in_one_transaction",
+            "tests/backend_conformance/test_shipped_backends.py::"
+            "test_peer_cannot_land_between_basis_compare_and_commit[sqlite]",
+            "tests/backend_conformance/test_shipped_backends.py::"
+            "test_moved_basis_reports_every_move_and_writes_nothing",
+            "tests/test_basis_gate_service.py::"
+            "test_the_basis_compare_and_the_commit_share_one_outermost_hold",
+            "tests/test_basis_gate_service.py::"
+            "test_a_peer_forced_between_classification_and_commit_lands_after_it[memory]",
+            "tests/test_basis_gate_service.py::"
+            "test_a_peer_commit_forced_into_the_check_lands_after_it",
+            "tests/test_basis_gate_service.py::"
+            "test_two_moved_members_are_both_named_in_request_order",
+            "tests/test_basis_gate_service.py::"
+            "test_a_resolve_hook_answers_unmanaged_vanished_and_replaced",
+            "tests/test_basis_gate_service.py::"
+            "test_a_member_registered_again_before_a_resolved_commit_holds_replaced",
+            "tests/test_basis_gate_service.py::"
+            "test_a_win_moves_only_the_target_and_invalidates_peers_only_on_it",
+            "tests/test_basis_gate_http.py::"
+            "test_a_commit_abandoned_inside_its_hold_answers_outcome_unknown",
         ),
     ),
 )

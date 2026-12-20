@@ -22,6 +22,8 @@ import pytest
 
 from ccs.adapters.coherent_object import ConditionalPutRetriesExhausted
 from ccs.core.exceptions import (
+    BASIS_MEMBER_REPLACED,
+    BASIS_MEMBER_UNMANAGED,
     CALLER_PRINCIPAL_REASONS,
     CAS_EXHAUSTED_REASON,
     COHERENCE_DIR_REFUSAL_KINDS,
@@ -33,6 +35,7 @@ from ccs.core.exceptions import (
     COMMIT_UNCONFIRMED_REASON,
     COORDINATOR_FAILED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
     GIVER_FENCED_REASON,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
     HANDOFF_DECLINE_UNCONFIRMED_REASON,
@@ -55,6 +58,7 @@ from ccs.core.exceptions import (
     HOLD_REASONS,
     INTERNAL_CONCURRENCY_REASON,
     OCC_CALLER_TRANSIENT_REASON,
+    OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     POLICY_FILE_REFUSAL_KINDS,
     POLICY_FILE_REFUSED_REASON,
@@ -181,6 +185,9 @@ def test_handoff_reasons_collide_with_no_existing_reason_or_status() -> None:
             UNAVAILABLE_REASON,
             COHERENCE_DIR_REFUSED_REASON,
             POLICY_FILE_REFUSED_REASON,
+            BASIS_MEMBER_UNMANAGED,
+            BASIS_MEMBER_REPLACED,
+            OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
         }
     )
     assert HANDOFF_REASONS.isdisjoint(existing)
@@ -285,10 +292,11 @@ def test_coherence_dir_refused_carries_its_reason_kind_and_path_and_crosses_a_pr
         (COHERENCE_LINK_KIND, "coherence_link"),
         (COHERENCE_NOT_A_DIRECTORY_KIND, "coherence_not_a_directory"),
         (COHERENCE_SPECIAL_ENTRY_KIND, "coherence_special_entry"),
+        (EFFECT_RECONCILER_INVALID_KIND, "effect_reconciler_invalid"),
     ]:
         assert constant == literal
     assert COHERENCE_DIR_REFUSAL_KINDS == {
-        "coherence_link", "coherence_not_a_directory", "coherence_special_entry",
+        "coherence_link", "coherence_not_a_directory", "coherence_special_entry", "effect_reconciler_invalid",
     }
     assert COHERENCE_DIR_REFUSED_REASON not in COHERENCE_DIR_REFUSAL_KINDS
 

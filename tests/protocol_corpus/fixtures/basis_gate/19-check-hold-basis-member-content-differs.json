@@ -1,0 +1,79 @@
+{
+  "name": "basis-check-hold-basis-member-content-differs",
+  "description": "HOLD `basis_member_content_differs`. A session read docs/plan.md at version 1 and recorded the hash of the bytes it read; a peer then committed other bytes through the compare-and-swap, which moved the file to version 2. A member that refreshed only its version to 2 but still names the hash of the bytes it read holds: the version matches, the recorded hash does not. Both versions are 2 and the class is `rederive`.",
+  "setup": {
+    "tracked": [
+      "docs/**"
+    ],
+    "files": {
+      "docs/plan.md": "# coherence corpus fixture  \n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "11111111-1111-4111-8111-111111111111",
+          "path": "docs/plan.md",
+          "content_hash": "f9b414ed170aade26e96b08b64710e279b57971274301dc1c4c22fb63de6eec6",
+          "want_registration": true
+        },
+        "capture": {
+          "registration": "registration"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "22222222-2222-4222-8222-222222222222",
+          "path": "docs/plan.md",
+          "content_hash": "f9b414ed170aade26e96b08b64710e279b57971274301dc1c4c22fb63de6eec6"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/post-edit-cas",
+        "body": {
+          "session_id": "22222222-2222-4222-8222-222222222222",
+          "path": "docs/plan.md",
+          "content_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "expected_version": 1
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/basis/check",
+    "body": {
+      "session_id": "11111111-1111-4111-8111-111111111111",
+      "basis": [
+        {
+          "path": "docs/plan.md",
+          "version": 2,
+          "registration": "${registration}",
+          "content_hash": "f9b414ed170aade26e96b08b64710e279b57971274301dc1c4c22fb63de6eec6"
+        }
+      ]
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "answer": "hold",
+      "moved": [
+        {
+          "path": "docs/plan.md",
+          "expected": 2,
+          "current": 2,
+          "reason": "basis_member_content_differs"
+        }
+      ],
+      "recovery": "rederive"
+    }
+  },
+  "backends": [
+    "python"
+  ]
+}

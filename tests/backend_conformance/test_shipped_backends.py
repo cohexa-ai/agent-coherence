@@ -14,7 +14,7 @@ never as a bug.
 The MUST-MATCH vs BACKEND-DEFINED split is expressed in the test parametrization,
 mirroring the kit API: the must-match tests take only the ``factory`` fixture and
 run the SAME assertion on both arms; the backend-defined test takes the arm's
-declared :class:`~tests.backend_conformance.kit.RestartDeclaration` too, and the
+declared :class:`~ccs.testing.backend_conformance.kit.RestartDeclaration` too, and the
 SAME kit function verifies each arm against ITS OWN declaration (sqlite SURVIVES,
 in-memory LOST) — never against each other.
 
@@ -30,8 +30,8 @@ from typing import Iterator
 
 import pytest
 
-from tests.backend_conformance import kit
-from tests.backend_conformance.kit import (
+from ccs.testing.backend_conformance import kit
+from ccs.testing.backend_conformance.kit import (
     InMemoryFactory,
     RegistryFactory,
     RestartDeclaration,
@@ -48,16 +48,11 @@ _ARMS = {
 
 
 @pytest.fixture(params=sorted(_ARMS))
-def factory(
-    request: pytest.FixtureRequest, tmp_path: Path, two_writer_store: None
-) -> Iterator[RegistryFactory]:
+def factory(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[RegistryFactory]:
     """A registry factory for one arm. The sqlite arm mints handles over an
     isolated ``tmp_path`` db and closes them all at teardown; the in-memory arm
     holds no OS resource. Every scenario runs against BOTH arms via this fixture's
-    parametrization — that is where the MUST-MATCH universality lives. The
-    sqlite arm's handles share one store, which the single-writer lock would
-    refuse, so they run without it: what they prove is what the store's own
-    transactions arbitrate."""
+    parametrization — that is where the MUST-MATCH universality lives."""
     arm: str = request.param
     fac: RegistryFactory = InMemoryFactory() if arm == "in_memory" else SqliteFactory(tmp_path)
     try:
@@ -143,6 +138,22 @@ def test_session_fail_closed_on_foreign_and_reaped(factory: RegistryFactory) -> 
 
 def test_forget_agent_forgets_only_an_ended_identity(factory: RegistryFactory) -> None:
     kit.assert_forget_agent_forgets_only_an_ended_identity(factory)
+
+
+def test_basis_rows_find_rows_by_registration_and_name(factory: RegistryFactory) -> None:
+    kit.assert_basis_rows_find_rows_by_registration_and_name(factory)
+
+
+def test_moved_basis_reports_every_move_and_writes_nothing(factory: RegistryFactory) -> None:
+    kit.assert_moved_basis_reports_every_move_and_writes_nothing(factory)
+
+
+def test_peer_cannot_land_between_basis_compare_and_commit(factory: RegistryFactory) -> None:
+    kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+
+
+def test_capture_never_mixes_a_batch(factory: RegistryFactory) -> None:
+    kit.assert_capture_never_mixes_a_batch(factory)
 
 
 # ---------------------------------------------------------------------------

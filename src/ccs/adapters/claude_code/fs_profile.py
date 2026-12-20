@@ -11,7 +11,8 @@ both spellings reach the same ``(st_dev, st_ino)``. The answers either match
 one of the known profiles exactly, or the disk is cannot-tell and folds
 nothing: guessing a fold could merge two real files, or split one.
 
-The probe runs only while this process holds the store's single-writer lock,
+The probe runs only while this process holds the store's single-writer lock
+(for a Postgres store, which has none, the workspace lock its caller holds),
 so it can sweep the probe directories a crashed start left without unlinking
 the files of a start that is probing right now. Nothing about the profile is
 written to the store: it is kept in memory and found again at every start.

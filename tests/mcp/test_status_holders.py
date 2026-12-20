@@ -212,7 +212,7 @@ def test_the_text_names_the_mode_the_held_paths_and_every_hold_to_wait_on(
 
     assert text.splitlines() == [
         "coordinator=on",
-        'on_held=refuse held=["data/mine.md", "data/stranded.md"]',
+        'on_held=refuse held=["data/mine.md", "data/stranded.md"] guards_commit_landing=true',
         f'path="data/stranded.md" held_by=earlier_attempt holder_agent_id={_hex(earlier)}',
         f'path="data/theirs.md" held_by=another_agent holder_agent_id={_hex(peer.agent_id)}',
     ]
@@ -226,7 +226,7 @@ def test_on_held_is_the_servers_mode(open_volume: VolumeFactory, workspace: Path
     status = build_status(volume, _config(workspace, on_held))
 
     assert status["on_held"] == on_held
-    assert status_text(status).splitlines()[1] == f"on_held={on_held} held=[]"
+    assert status_text(status).splitlines()[1] == f"on_held={on_held} held=[] guards_commit_landing=true"
 
 
 # --- which entries count as managed -----------------------------------------

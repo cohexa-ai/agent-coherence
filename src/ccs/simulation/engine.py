@@ -18,6 +18,7 @@ from ccs.coordinator.service import (
     validate_crash_recovery_config,
 )
 from ccs.core.clock import LogicalClock
+from ccs.core.hashing import compute_content_hash
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact, InvalidationSignal
 from ccs.strategies.base import SyncStrategy
@@ -352,12 +353,10 @@ class SimulationEngine:
 
             previous = self._registry.get_artifact(artifact_id)
             assert previous is not None
-            mutated = replace(previous, version=previous.version + 1)
-            self._registry.set_artifact_and_content(
-                artifact_id,
-                mutated,
-                f"{mutated.name}-v{mutated.version}-source",
-            )
+            version = previous.version + 1
+            body = f"{previous.name}-v{version}-source"
+            mutated = replace(previous, version=version, content_hash=compute_content_hash(body))
+            self._registry.set_artifact_and_content(artifact_id, mutated, body)
 
             for holder_id in self._registry.valid_holders(artifact_id):
                 self._registry.set_agent_state(

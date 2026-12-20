@@ -36,6 +36,17 @@ Current members:
   ``LocalWorkspaceBinding`` reference arm, the torn-cut-blind teeth stub).
   The in-repo runner under ``tests/conformance/`` imports FROM here through a
   thin shim; the corpus never imports from the test tree.
+- :mod:`ccs.testing.backend_conformance` — the backend conformance kit: the
+  MUST-MATCH and declared-behaviour scenarios a registry backend must pass,
+  over a factory the backend supplies, plus the factories for the two shipped
+  registries. The in-repo runners under ``tests/backend_conformance/`` import
+  it; it never imports from the test tree.
+- :mod:`ccs.testing.public_api` — computes the public-API manifest from the
+  installed package: every public module's public names, and the registry
+  members that can change stored state. A tool that checks code built on this
+  package runs it (``python -m ccs.testing.public_api``) or calls
+  ``build_manifest()``. It reads the source files and imports nothing else
+  from ``ccs``. Stdlib only.
 - :mod:`ccs.testing.silent_listener` — loopback listeners that take a
   coordinator request and never answer it: one that holds every connection
   silent, and one that relays the first N requests to a real coordinator and

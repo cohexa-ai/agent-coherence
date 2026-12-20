@@ -35,17 +35,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_SERIAL_MODULES = frozenset(
     {
         "tests/conformance/test_cross_process_coordinator.py",
+        "tests/coordinator/test_effect_records_durability.py",
         "tests/conformance/test_durability_regime.py",
         "tests/conformance/test_process_harness.py",
         "tests/test_claude_code_hook_client.py",
         "tests/test_claude_code_lifecycle.py",
         "tests/test_claude_code_policy_strict_mode.py",
+        "tests/test_built_wheel.py",
         "tests/test_claude_code_store_check.py",
         "tests/test_run_local_tests.py",
         "tests/test_sqlite_registry.py",
+        "tests/test_supply_chain_artifacts.py",
     }
 )
-EXPECTED_SERIAL_MODULE_COUNT = 9
+EXPECTED_SERIAL_MODULE_COUNT = 12
 
 SERIAL_ONLY_FILE = "tests/conformance/test_process_harness.py"
 MIXED_FILE = "tests/test_claude_code_hook_client.py"  # one serial test among parallel ones

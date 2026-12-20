@@ -22,6 +22,7 @@ from typing import (
 )
 from uuid import UUID, uuid4
 
+from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNKNOWN_ARTIFACT_REASON,
@@ -30,14 +31,25 @@ from ccs.core.exceptions import (
 )
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import (
+    EFFECT_STATE_UNKNOWN,
     Artifact,
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+    EffectSettled,
+    EffectSettleRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_key,
+    check_effect_timestamp,
+    check_evidence_digest,
+    check_payload_digest,
+    check_settled_as,
 )
 
 # The registry contract return types (ReclamationSlot / CasResult / CaptureResult)
@@ -50,6 +62,9 @@ from .registry_protocol import (
     HANDOFF_TRIGGER,
     RECLAIM_TRIGGERS,  # noqa: F401 — re-exported; see the parity test
     SWEEP_RECLAIM_TRIGGERS,
+    BasisCasResult,
+    BasisMoved,
+    BasisRow,
     CaptureResult,
     CasResult,
     CheckpointMember,
@@ -62,11 +77,20 @@ from .registry_protocol import (
     TransferRequest,
     UncoverableRun,
     acquire_by_deadline,
+    basis_comparands,
+    check_effect_basis_members,
+    check_effect_identity,
+    decide_effect_begin,
+    decide_effect_settle,
     decide_transfer_grant,
+    effect_basis_lookup,
     forget_refusal,
+    moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
+    require_basis_bindable,
     require_storable_transfer_status,
+    stale_effect_basis_members,
     transfer_record_live,
 )
 from .retention import RetentionPolicy, collectible_versions
@@ -131,6 +155,12 @@ class ArtifactRecord:
     # never liveness: liveness is read against ``artifact.version``
     # (``ArtifactRegistry._transfer_read``).
     transfer: TransferRecord | None = None
+    # The registration a basis records: a fresh token for every record, so
+    # every ``register_artifact`` mints one, including one that replaces a live
+    # record under the same id. CCSStore re-registers a deleted key under its
+    # deterministic id, so the id alone cannot tell the record a caller read
+    # from the one registered in its place; the token can.
+    registration: str = field(default_factory=lambda: str(uuid4()))
 
 
 def _forget_on_record(record: ArtifactRecord, agent_id: UUID) -> int:
@@ -286,6 +316,13 @@ class ArtifactRegistry:
         # cannot see it. PROCESS-SCOPED like everything here (a fresh instance
         # has no bindings — the declared restart loss). Guarded by ``_lock``.
         self._caller_principals: dict[UUID, tuple[str, str]] = {}
+        # Effect-outcome records: ``{key: record}``, one per caller-owned effect
+        # key. The in-memory mirror of the sqlite ``effect_records`` table, its
+        # own store so no other member can reach it. PROCESS-SCOPED like
+        # everything here: a fresh instance has no records and admits the same
+        # key again, which is why every admission here reports
+        # ``durable=False``. Guarded by ``_lock``.
+        self._effect_records: dict[str, EffectRecord] = {}
         # Conflict-outcome instrumentation (guarantee-ladder U5 / R-4): counts
         # keyed by (artifact_id, agent_id, reason) for the three typed deny
         # reasons, incremented at the SAME branch that constructs the returned
@@ -389,7 +426,10 @@ class ArtifactRegistry:
         (Unit 2): a concurrent ``capture_version_vector`` reads N artifact
         versions + inserts the pin set under that same lock, so registering /
         moving a version cannot interleave a multi-artifact capture and tear its
-        cut (read skew)."""
+        cut (read skew).
+
+        Every call builds a new record, so the record carries a new
+        registration even when it replaces a live one under the same id."""
         with self._lock:
             record = ArtifactRecord(artifact=artifact, content=content)
             if self._retain_versions:
@@ -405,6 +445,29 @@ class ArtifactRegistry:
         """Return all known artifact ids."""
         with self._lock:
             return list(self._records.keys())
+
+    def basis_rows(
+        self, registrations: Iterable[str | UUID], names: Iterable[str]
+    ) -> list[BasisRow]:
+        """See :meth:`RegistryBase.basis_rows`: one scan of the records under
+        one hold of the lock, matching each record's registration token or its
+        exact name."""
+        wanted_registrations = {canonical_registration(r) for r in registrations}
+        wanted_names = set(names)
+        require_basis_bindable(len(wanted_registrations) + len(wanted_names))
+        with self._lock:
+            return [
+                BasisRow(
+                    artifact_id=artifact_id,
+                    name=record.artifact.name,
+                    version=record.artifact.version,
+                    registration=record.registration,
+                    content_hash=record.artifact.content_hash,
+                )
+                for artifact_id, record in self._records.items()
+                if record.registration in wanted_registrations
+                or record.artifact.name in wanted_names
+            ]
 
     def get_artifact(self, artifact_id: UUID) -> Optional[Artifact]:
         """Return artifact metadata if present."""
@@ -1087,6 +1150,52 @@ class ArtifactRegistry:
 
             return updated, invalidated
 
+    def commit_cas_if_basis(
+        self,
+        basis: Mapping[UUID, int],
+        artifact_id: UUID,
+        agent_id: UUID,
+        *,
+        expected_version: int,
+        content_hash: str,
+        size_tokens: int | None = None,
+        content: bytes | str | None = None,
+        tick: int = 0,
+        trigger: str = "commit_cas",
+    ) -> BasisCasResult:
+        """See :meth:`RegistryBase.commit_cas_if_basis`. The compare and the
+        call into :meth:`commit_cas` share one hold of the lock (the RLock
+        re-enters), so no writer on this registry lands between them; a moved
+        basis returns before ``commit_cas`` runs, so nothing is written or
+        counted for it."""
+        comparands = basis_comparands(basis, artifact_id, expected_version)
+        with self._lock:
+            moved = self._compare_basis(comparands)
+            if moved:
+                return BasisMoved(moved=moved)
+            return self.commit_cas(
+                artifact_id,
+                agent_id,
+                expected_version=expected_version,
+                content_hash=content_hash,
+                size_tokens=size_tokens,
+                content=content,
+                tick=tick,
+                trigger=trigger,
+            )
+
+    def _compare_basis(self, comparands: Mapping[UUID, int]) -> dict[UUID, int | None]:
+        """The basis compare step: every comparand whose current version is
+        not the expected one, ``None`` for one with no record. The caller
+        holds the lock. Modeled in ``formal/tla/BasisGate.tla``: a change here
+        re-runs its recipes 20-25."""
+        current = {
+            artifact_id: self._records[artifact_id].artifact.version
+            for artifact_id in comparands
+            if artifact_id in self._records
+        }
+        return moved_basis_ids(comparands, current)
+
     def commit_all(
         self,
         agent_id: UUID,
@@ -1439,6 +1548,106 @@ class ArtifactRegistry:
         with self._lock:
             bound = self._caller_principals.get(identity)
         return bound[0] if bound is not None else None
+
+    # ------------------------------------------------------------------
+    # Effect-outcome records
+    # ------------------------------------------------------------------
+
+    def effect_begin(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Record the intent to run the effect named by ``key``; see
+        :meth:`EffectRecordStore.effect_begin
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
+        The basis is compared with the records, and the ``unknown`` record
+        inserted, in the hold that found no record, so of two racing begins
+        exactly one is admitted and no writer lands between the compare and
+        the admission. An admission reports ``durable=False``: the record
+        lives as long as this instance, and a fresh one admits the same key
+        again."""
+        with self._lock:
+            check_effect_key(key)
+            check_payload_digest(payload_digest)
+            basis = check_effect_basis_members(basis_members)
+            check_effect_identity(owner, "owner")
+            check_effect_timestamp(begun_at, "begun_at")
+            stored = self._effect_records.get(key)
+            stale = () if stored is not None else self._stale_effect_basis(basis)
+            refused = decide_effect_begin(stored, payload_digest, stale_members=stale)
+            # Library #623 will append this begin's decision-record entry
+            # here, in this hold, whichever way it was decided; nothing is
+            # appended today.
+            if refused is not None:
+                return refused
+            record = EffectRecord(
+                key=key,
+                payload_digest=payload_digest,
+                state=EFFECT_STATE_UNKNOWN,
+                owner=owner,
+                basis=basis,
+                begun_at=begun_at,
+            )
+            self._effect_records[key] = record
+            return EffectBeginAdmitted(record, durable=False)
+
+    def _stale_effect_basis(
+        self, basis: tuple[EffectBasisMember, ...]
+    ) -> tuple[EffectBasisMember, ...]:
+        """The members of ``basis`` the records no longer back. The caller
+        holds ``_lock``, which ``basis_rows`` re-enters, so the rows are read
+        in the hold that applies the answer."""
+        rows = self.basis_rows(*effect_basis_lookup(basis))
+        generations = {row.artifact_id: self._records[row.artifact_id].owner_generation for row in rows}
+        return stale_effect_basis_members(basis, rows, generations)
+
+    def effect_settle(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """Record the outcome reconciled for ``key``; see
+        :meth:`EffectRecordStore.effect_settle
+        <ccs.coordinator.registry_protocol.EffectRecordStore.effect_settle>`.
+        The record is read and replaced in one hold, so two settles never both
+        land. A refusal writes nothing."""
+        with self._lock:
+            check_effect_key(key)
+            check_effect_identity(settler, "settler")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
+            check_settled_as(settled_as)
+            check_evidence_digest(evidence_digest)
+            check_effect_timestamp(settled_at, "settled_at")
+            answer = decide_effect_settle(
+                self._effect_records.get(key),
+                settler=settler,
+                reconciler=reconciler,
+                settled_as=settled_as,
+                evidence_digest=evidence_digest,
+                settled_at=settled_at,
+            )
+            if isinstance(answer, EffectSettled):
+                self._effect_records[key] = answer.record
+            return answer
+
+    def get_effect_record(self, key: str) -> EffectRecord | None:
+        """The record for ``key``, or ``None`` for a key never begun here. A
+        key no begin could record raises :class:`EffectInputInvalid`, as on
+        SQLite."""
+        with self._lock:
+            check_effect_key(key)
+            return self._effect_records.get(key)
 
     # ------------------------------------------------------------------
     # Transfer records (targeted grant handoff #185)

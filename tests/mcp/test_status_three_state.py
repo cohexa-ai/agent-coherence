@@ -30,6 +30,9 @@ from tests.coordinator_helpers import serve_in_process
 
 
 class _StubVolume:
+    #: The volume's commit-landing answer; a test that reads it sets it.
+    guards_commit_landing: bool | None = None
+
     def __init__(
         self,
         attached: bool,
@@ -405,3 +408,23 @@ def test_build_status_live_forwards_the_stores_schema_version(tmp_path: Path, fa
         assert status["registry_schema_version"] == on_disk
     finally:
         stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("guards", "token"),
+    [(True, "guards_commit_landing=true"), (False, "guards_commit_landing=false"), (None, "guards_commit_landing=unknown")],
+    ids=["guards", "does-not-guard", "cannot-tell"],
+)
+def test_status_text_names_whether_the_coordinator_guards_commit_landing(guards, token) -> None:
+    """An unconfirmed ``swg_write_cas`` tells the agent to branch on
+    ``guards_commit_landing``, so the text channel carries it too, and a
+    volume that cannot tell never reads as one that does not guard."""
+    config = SessionConfig(root=Path("/x"), managed=("data/**",))
+    volume = _StubVolume(True, doc={**_doc(1), "tracked_artifacts": []})
+    volume.guards_commit_landing = guards
+
+    result = _do_status(volume, config)
+
+    assert result.structuredContent["guards_commit_landing"] is guards
+    [text] = _texts(result)
+    assert text.splitlines()[1].endswith(f" {token}")
