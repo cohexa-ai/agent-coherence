@@ -543,6 +543,22 @@ def _target_shares_a_registration(body: dict) -> None:
 
 
 _REGISTRATION = str(uuid.UUID(int=7))
+_V1_HASH = _bytes_hash(b"v1\n")  # the hash of the bytes plan.md starts with
+#: Each content hash a member, a target or a commit refuses: only 64 lowercase
+#: hex characters name the bytes a row records.
+_BAD_HASHES: dict[str, object] = {
+    "uppercase": "A" * 64, "a trailing newline": _V1_HASH + "\n", "63 characters": _V1_HASH[:63],
+    "empty": "", "an int": 5, "a bool": True, "a list": [_V1_HASH],
+}
+_DISAGREES = "target names a basis member but disagrees with its path, version, registration or content hash"
+
+
+def _naming(member_hash: str | None, target_hash: str | None) -> Callable[[dict], None]:
+    """A member on plan.md and a target naming it, each naming its hash or none."""
+    def edit(body: dict) -> None:
+        body["basis"] = [_member(_PATH, 1, **({"content_hash": member_hash} if member_hash else {}))]
+        body["target"] = _member(_PATH, 1, **({"content_hash": target_hash} if target_hash else {}))
+    return edit
 
 # Each malformed shape, on both routes, with a word the 400 must name, so the
 # refusal is shown to come from the check this case is about.
@@ -578,6 +594,11 @@ _MALFORMED_ON_BOTH: dict[str, tuple[Callable[[dict], None], str]] = {
     "missing path": (_with_member({"version": 1}), "path"),
     "unknown name_kind": (_with_member(_member(_PATH, 1, name_kind="dir")), "path"),
     "malformed agent_id": (_set("agent_id", "not ok!"), "agent_id"),
+    **{
+        f"member content_hash {name}": (
+            _with_member(_member(_PATH, 1, content_hash=bad)), "basis[0]: content_hash")
+        for name, bad in _BAD_HASHES.items()
+    },
 }
 
 _MALFORMED_COMMIT_ONLY: dict[str, tuple[Callable[[dict], None], str]] = {
@@ -597,6 +618,14 @@ _MALFORMED_COMMIT_ONLY: dict[str, tuple[Callable[[dict], None], str]] = {
     "target unknown name_kind": (_with_target(_member("spec.md", 1, name_kind="dir")), "path"),
     "missing content_hash": (_drop("content_hash"), "content_hash"),
     "malformed content_hash": (_set("content_hash", "abc"), "content_hash"),
+    **{
+        f"target content_hash {name}": (
+            _with_target(_member(_PATH, 1, content_hash=bad)), "target: content_hash")
+        for name, bad in _BAD_HASHES.items()
+    },
+    "target names a hash its member does not": (_naming(None, _V1_HASH), _DISAGREES),
+    "member names a hash its target does not": (_naming(_V1_HASH, None), _DISAGREES),
+    "target and member name different hashes": (_naming(_V1_HASH, "a" * 64), _DISAGREES),
 }
 
 _MALFORMED_CASES = [
@@ -662,7 +691,8 @@ def test_the_body_a_coherent_volume_sends_passes_both_schemas(tmp_path: Path) ->
     try:
         _, version = volume.read_with_version(_VOLUME_PATH)
         (row,) = server.registry.basis_rows([], [_VOLUME_PATH])
-        member = BasisMember(_VOLUME_PATH, version, row.registration).to_wire()
+        member = BasisMember(
+            _VOLUME_PATH, version, row.registration, content_hash=_bytes_hash(b"v1")).to_wire()
         session = {"session_id": volume._session_id}
 
         checked = volume._post(_CHECK, {**session, "basis": [member]})
@@ -774,6 +804,43 @@ def test_a_key_member_resolves_to_the_key_row(desk: _PlanDesk) -> None:
     assert _check(desk, who, [member]) == _rederive(_moved(_KEY, 1, 2, "version_moved"))
 
 
+@pytest.mark.parametrize("named", [_V1_HASH, None], ids=["recorded-hash", "null"])
+def test_a_member_naming_the_recorded_hash_or_null_proceeds_and_commits(
+    desk: _PlanDesk, named: str | None,
+) -> None:
+    """A member naming the hash its row records, or ``null`` (no hash), is
+    compared as before; a target repeating its member's hash agrees with it."""
+    who = _claimed(desk.client)
+    plan = {**_recorded(desk, who, _PATH), "content_hash": named}
+
+    assert _check(desk, who, [plan]) == {
+        "answer": "proceed", "checked": {_PATH: {"expected": 1, "current": 1}},
+    }
+    assert _commit(desk, who, [plan], plan) == {
+        "answer": "proceed", "committed": {"path": _PATH, "version": 2},
+    }
+
+
+def test_a_member_naming_another_hash_at_the_current_version_holds(desk: _PlanDesk) -> None:
+    who = _claimed(desk.client)
+    plan = {**_recorded(desk, who, _PATH), "content_hash": _bytes_hash(b"v0\n")}
+
+    assert _check(desk, who, [plan]) == _rederive(
+        _moved(_PATH, 1, 1, "basis_member_content_differs"))
+
+
+def test_a_hashed_member_of_a_row_recording_no_hash_holds_claim_absent(desk: _PlanDesk) -> None:
+    """A first read that sent no hash leaves the row recording none: a member
+    naming a hash cannot be compared and holds, one naming none proceeds."""
+    who = _claimed(desk.client)
+    status, read = _post(desk, "/hooks/pre-read", who, path=_PATH)
+    assert status == 200 and read["version"] == 1, read
+
+    assert _check(desk, who, [_member(_PATH, 1, content_hash=_V1_HASH)]) == _rederive(
+        _moved(_PATH, 1, 1, "content_claim_absent"))
+    assert _check(desk, who, [_member(_PATH, 1)])["answer"] == "proceed"
+
+
 def _check_observable(desk: _PlanDesk, who: _Session, artifact_id: uuid.UUID) -> dict:
     """Everything a pre-read moves around the same rows, read without
     consuming anything, minus the check's own attempt counter."""
@@ -814,9 +881,10 @@ def test_a_check_changes_nothing_observable(desk: _PlanDesk) -> None:
     answers = [
         _check(desk, who, [member]),
         _check(desk, who, [_member(_PATH, 7), _member(_NEVER_READ, 1), _member(_UNTRACKED, 1)]),
+        _check(desk, who, [{**member, "content_hash": _bytes_hash(b"other\n")}]),
     ]
 
-    assert [a["answer"] for a in answers] == ["proceed", "hold"], answers
+    assert [a["answer"] for a in answers] == ["proceed", "hold", "hold"], answers
     assert _check_observable(desk, who, artifact_id) == before
 
 
@@ -895,6 +963,40 @@ def test_a_target_outside_the_basis_that_moved_holds_in_moved(desk: _PlanDesk) -
 
     assert answer == _rederive(_moved(_PATH, 1, 2, "version_moved"))
     assert _version(desk, _PATH) == 2
+
+
+def test_a_target_naming_the_hash_of_a_copy_a_peer_replaced_holds(desk: _PlanDesk) -> None:
+    """The lost update: a peer's compare-and-swap moved ``plan.md`` to v2, and
+    the caller refreshed only the version of the copy it built from. Naming
+    that copy's hash, the commit holds and writes nothing."""
+    who, peer = _claimed(desk.client), _claimed(desk.client)
+    plan = {**_recorded(desk, who, _PATH), "content_hash": _V1_HASH}
+    assert _post(
+        desk, "/hooks/post-edit-cas", peer, path=_PATH, expected_version=1,
+        content_hash=_bytes_hash(b"peer\n"),
+    ) == (200, {"ok": True, "version": 2})
+    stale = {**plan, "version": 2}
+
+    assert _commit(desk, who, [stale], stale) == _rederive(
+        _moved(_PATH, 2, 2, "basis_member_content_differs"))
+    (row,) = desk.coordinator.registry.basis_rows([], [_PATH])
+    assert (row.version, row.content_hash) == (2, _bytes_hash(b"peer\n"))
+
+
+def test_an_unlisted_target_naming_a_hash_its_row_does_not_record_holds(desk: _PlanDesk) -> None:
+    """A target outside the basis is compared on the hash it names. Naming the
+    hash of the bytes being written, not of those read, holds on the target;
+    the same request naming the recorded hash lands."""
+    who = _claimed(desk.client)
+    spec = _recorded(desk, who, "spec.md", b"s1\n")
+    _read_file(desk, who, _PATH)
+
+    held = _commit(desk, who, [spec], _member(_PATH, 1, content_hash=_bytes_hash(b"v2\n")))
+    assert held == _rederive(_moved(_PATH, 1, 1, "basis_member_content_differs"))
+    assert _version(desk, _PATH) == 1
+    assert _commit(desk, who, [spec], _member(_PATH, 1, content_hash=_V1_HASH)) == {
+        "answer": "proceed", "committed": {"path": _PATH, "version": 2},
+    }
 
 
 @pytest.mark.parametrize(
