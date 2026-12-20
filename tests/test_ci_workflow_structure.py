@@ -53,9 +53,11 @@ FOLDING_SUITES = frozenset(
         "tests/test_claude_code_cli.py",
         "tests/adapters/test_coherent_volume_other_holder.py",
         "tests/adapters/test_coherent_volume_release.py",
+        "tests/adapters/test_coherent_volume_state_rule.py",
+        "tests/test_claude_code_workspace_files.py",
     }
 )
-FOLDING_SUITE_COUNT = 13
+FOLDING_SUITE_COUNT = 15
 # Everything the folding step's command holds besides the suites. A list of
 # what is allowed, not of what is not: `-kfold`, `-vk fold` and
 # `--deselect=<id>` each narrow a run without a bare `-k` or `--deselect`.

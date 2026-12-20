@@ -47,7 +47,9 @@ from ccs.core.exceptions import (
     OtherHolder,
     StaleView,
     ViewWedged,
+    WorkspacePathRefused,
 )
+from ccs.core.exceptions import WORKSPACE_PATH_REFUSAL_KINDS as _WORKSPACE_KINDS
 from ccs.mcp.deny import (
     coordinator_unavailable_result,
     deny_result,
@@ -157,7 +159,25 @@ _TERMINALS = [
         "none",
         False,
     ),
+    *((WorkspacePathRefused(kind), "invalid_path", "fix_path", False) for kind in sorted(_WORKSPACE_KINDS)),
 ]
+
+
+@pytest.mark.parametrize("kind", sorted(_WORKSPACE_KINDS))
+def test_a_workspace_path_refusal_is_invalid_path_from_every_path_tool_mapper(kind: str) -> None:
+    exc = WorkspacePathRefused(kind)
+    results = [
+        deny_result(exc),
+        deny.release_deny_result(exc),
+        deny.write_cas_deny_result(exc),
+        deny.handoff_deny_result(exc, "transfer"),
+        write_deny_result(exc, "refuse"),
+    ]
+
+    for result in results:
+        body = result.structuredContent
+        assert (body["reason"], body["recover"], body["retryable"]) == ("invalid_path", "fix_path", False)
+        assert body["detail"] == str(exc)
 
 
 @pytest.mark.parametrize("exc, reason, recover, retryable", _TERMINALS)

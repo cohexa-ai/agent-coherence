@@ -35,6 +35,7 @@ from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
     EFFECT_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
+    WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
     CasVersionConflict,
@@ -49,6 +50,7 @@ from ccs.core.exceptions import (
     OtherHolder,
     RedirectRefused,
     ViewWedged,
+    WorkspacePathRefused,
 )
 from ccs.mcp.deny import (
     cas_exhausted_result,
@@ -506,6 +508,7 @@ _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     CasRetriesExhausted: ("data/x.md", 8, 3),
     CoherenceDirRefused: ("coherence_link", "/ws/.coherence", "detail"),
     RedirectRefused: ("http://elsewhere/", 307),
+    WorkspacePathRefused: (WORKSPACE_LINK_KIND,),
 }
 
 
