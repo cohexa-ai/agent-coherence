@@ -23,7 +23,10 @@ from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.cli import coherence_effect
 from ccs.cli._coherence_client import post_with_stored_principal, resolve_endpoint
+from ccs.core.basis import EffectBasisMember
+from ccs.core.effect_wire import record_to_wire
 from ccs.core.exceptions import CoherenceDirRefused
+from ccs.core.types import EffectRecord
 from tests.pid_lock_helpers import write_coordinator_pid_file
 
 #: The verbs' exit codes, pinned by number; 3 is the status self-test's.
@@ -392,3 +395,92 @@ def test_an_answer_that_is_not_ok_true_is_never_reported_settled(
     assert rc == _EXIT_FAILED
     assert "settled " not in captured.out
     assert f"{_KEY}: not settled (?, state confirmed)" in captured.err
+
+
+#: What each verb's line says of an ``ok`` answer that does not answer it.
+_UNANSWERED = {
+    "settle": (
+        "the coordinator's answer holds no settle of this key, in the outcome and with the evidence "
+        "sent, that this tool can read; the settle may have landed: read the key with "
+        "agent-coherence-effect-record before settling again"
+    ),
+    "record": "the coordinator's answer holds no record of this key that this tool can read (a coordinator of another build?)",
+}
+
+
+def _settled_wire(**changes: Any) -> dict:
+    """A well-formed record of :data:`_KEY` settled ``confirmed`` with
+    :data:`_EVIDENCE`, the settle :func:`_settle` sends, with ``changes``."""
+    wire = record_to_wire(EffectRecord(
+        key=_KEY, payload_digest=_PAYLOAD, state="confirmed", owner=uuid.UUID(int=1),
+        basis=(EffectBasisMember("plan.md", 1),), begun_at=1.0,
+        settled_at=2.0, settled_by=uuid.UUID(int=2), evidence_digest=_EVIDENCE,
+    ))
+    return {**wire, **changes}
+
+
+_UNANSWERING = {
+    "no-record": {"ok": True},
+    "null-record": {"ok": True, "record": None},
+    "partial-record": {"ok": True, "record": {"state": "confirmed"}},
+    "invalid-owner": {"ok": True, "record": _settled_wire(owner="not-a-uuid")},
+    "another-key": {"ok": True, "record": _settled_wire(key="another-key")},
+}
+
+
+def _run_verb(verb: str, workspace: Path) -> int:
+    if verb == "settle":
+        return _settle(workspace)
+    return coherence_effect.record_main(["--root", str(workspace), "--session", str(uuid.uuid4()), _KEY])
+
+
+def _printed_nothing_but_the_session(out: str) -> bool:
+    return [line for line in out.splitlines() if ": acting as session agent " not in line] == []
+
+
+@pytest.mark.parametrize("verb", ["settle", "record"])
+@pytest.mark.parametrize("answer", _UNANSWERING.values(), ids=_UNANSWERING.keys())
+def test_an_ok_answer_that_is_not_the_keys_record_exits_2_and_is_never_reported_done(
+    stand_in: Path, capsys: pytest.CaptureFixture[str], verb: str, answer: dict
+) -> None:
+    """A script takes exit 0 as done: an answer that says ``ok`` but holds no
+    record of the key this tool can read is not one."""
+    _StandIn.answers = {f"/hooks/effect-{verb}": (200, answer)}
+
+    rc = _run_verb(verb, stand_in)
+
+    captured = capsys.readouterr()
+    assert rc == _EXIT_FAILED
+    assert _printed_nothing_but_the_session(captured.out)
+    assert f"agent-coherence-effect-{verb}: {_KEY}: {_UNANSWERED[verb]}" in captured.err
+
+
+@pytest.mark.parametrize(
+    "record",
+    [_settled_wire(state="rejected"), _settled_wire(evidence_digest="f" * 64)],
+    ids=["other-outcome", "other-evidence"],
+)
+def test_a_settle_answered_with_another_outcome_or_evidence_is_never_reported_settled(
+    stand_in: Path, capsys: pytest.CaptureFixture[str], record: dict
+) -> None:
+    _StandIn.answers = {_SETTLE_ROUTE: (200, {"ok": True, "record": record})}
+
+    rc = _settle(stand_in)
+
+    captured = capsys.readouterr()
+    assert rc == _EXIT_FAILED
+    assert _printed_nothing_but_the_session(captured.out)
+    assert f"agent-coherence-effect-settle: {_KEY}: {_UNANSWERED['settle']}" in captured.err
+
+
+@pytest.mark.parametrize("verb", ["settle", "record"])
+def test_an_ok_answer_with_the_keys_record_is_reported_done(
+    stand_in: Path, capsys: pytest.CaptureFixture[str], verb: str
+) -> None:
+    """The check refuses only what the coordinator could not have answered."""
+    _StandIn.answers = {f"/hooks/effect-{verb}": (200, {"ok": True, "record": _settled_wire()})}
+
+    rc = _run_verb(verb, stand_in)
+
+    assert rc == _EXIT_DONE
+    assert capsys.readouterr().err == ""

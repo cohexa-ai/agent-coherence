@@ -5506,8 +5506,9 @@ after an idle stop, start one with `agent-coherence-coordinator` first.
 `--evidence-digest` is
 the SHA-256 of your proof of the outcome (see [Evidence](#evidence)). Exit
 codes: `0` done; `1` a usage error, with nothing sent; `2` refused,
-unreachable, or an answer the coordinator could not confirm, after which you
-read the key before you settle it again; `4` a coordinator that does not
+unreachable, an answer the coordinator could not confirm, or an `ok` answer
+the command cannot read as the key's (for a settle, in the outcome and with
+the evidence sent), after which you read the key before you settle it again; `4` a coordinator that does not
 serve the routes. A reconciler in another language posts to
 [the routes](#the-record-over-http) as that session, presenting its
 principal.

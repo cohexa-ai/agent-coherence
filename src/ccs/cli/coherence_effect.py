@@ -33,8 +33,9 @@ Exit codes:
   evidence digest outside its form, or not in a git repository. Nothing is
   sent.
 - 2: refused (a typed reason, a key with no record among them), the
-  coordinator unreachable, TLS failed, any other HTTP error, or an answer the
-  coordinator could not confirm.
+  coordinator unreachable, TLS failed, any other HTTP error, an answer the
+  coordinator could not confirm, or an ``ok`` answer this tool cannot read as
+  the key's (for a settle, in the outcome and with the evidence sent).
 - 4: this coordinator does not serve the verb.
 
 3 is not used: it is the status self-test's.
@@ -69,6 +70,7 @@ from ccs.cli._coherence_client import (
     redirect_refused_line,
     resolve_endpoint,
 )
+from ccs.core.effect_wire import record_answer_from_wire, settle_outcome_from_wire
 from ccs.core.exceptions import (
     CallerPrincipalRefused,
     EffectInputInvalid,
@@ -79,6 +81,8 @@ from ccs.core.exceptions import (
 from ccs.core.types import (
     EFFECT_STATE_CONFIRMED,
     EFFECT_STATE_REJECTED,
+    EffectRecord,
+    EffectSettled,
     check_effect_key,
     check_evidence_digest,
 )
@@ -90,7 +94,7 @@ EXIT_NOT_SERVED = 4
 
 _EPILOG = (
     "exit codes: 0 done; 1 usage (nothing sent); 2 refused, coordinator unreachable, "
-    "HTTP error or unconfirmed; 4 this coordinator does not serve the verb"
+    "HTTP error, unconfirmed or unreadable; 4 this coordinator does not serve the verb"
 )
 
 _PYTHON_ONLY = "the effect-record routes are served by the Python coordinator only"
@@ -111,14 +115,19 @@ _NOT_THE_SESSION_FORM = (
 @dataclass(frozen=True)
 class _Verb:
     """One verb that posts as a session: its name, what its request adds to
-    ``session_id`` and ``key``, the word its refusal line uses, and how a
-    taken answer is reported."""
+    ``session_id`` and ``key``, the word its refusal line uses, how a taken
+    answer is reported, the decoder that reads the record out of the
+    coordinator's own taken answer (raising ``ValueError`` for any other),
+    and what its line says of a taken answer that does not answer the
+    request."""
 
     name: str
     description: str
     request: Callable[[argparse.Namespace], dict[str, Any]]
     refused: str
     done: Callable[[_Verb, str, dict[str, Any]], None]
+    decode: Callable[[object], EffectRecord | None]
+    unanswered: str
 
     @property
     def prog(self) -> str:
@@ -194,7 +203,7 @@ def _run(verb: _Verb, parser: _UsageParser, argv: Sequence[str] | None) -> int:
     verb.say(f"acting as session agent {caller_principal_identity(args.session)}")
     payload = {"session_id": args.session, "key": args.key, **verb.request(args)}
     answer = _send(verb, Path(root), payload)
-    return answer if isinstance(answer, int) else _report(verb, args.key, answer)
+    return answer if isinstance(answer, int) else _report(verb, payload, answer)
 
 
 def _send(verb: _Verb, root: Path, payload: dict[str, Any]) -> dict[str, Any] | int:
@@ -236,10 +245,11 @@ def _field(fields: object, key: str) -> str:
     return "?" if value is None else escape_nonprintable(value)
 
 
-def _report(verb: _Verb, key: str, answer: dict[str, Any]) -> int:
-    """A taken answer's lines and exit 0; a refused or unconfirmed one's line
-    and exit 2. Only ``ok: true`` is taken."""
-    shown = escape_nonprintable(key)
+def _report(verb: _Verb, request: dict[str, Any], answer: dict[str, Any]) -> int:
+    """A taken answer's lines and exit 0; a refused, unconfirmed or
+    unanswering one's line and exit 2. Only ``ok: true`` with a record that
+    answers ``request`` is taken."""
+    shown = escape_nonprintable(request["key"])
     if answer.get("degraded") is True:
         verb.complain(
             f"{shown}: the coordinator could not confirm the {verb.name} ({_field(answer, 'reason')}); "
@@ -251,8 +261,37 @@ def _report(verb: _Verb, key: str, answer: dict[str, Any]) -> int:
         state = f", state {_field(record, 'state')}" if isinstance(record, dict) else ""
         verb.complain(f"{shown}: {verb.refused} ({_field(answer, 'reason')}{state})")
         return EXIT_FAILED
+    if not _answers(verb, request, answer):
+        verb.complain(f"{shown}: {verb.unanswered}")
+        return EXIT_FAILED
     verb.done(verb, shown, answer.get("record"))
     return EXIT_DONE
+
+
+def _answers(verb: _Verb, request: dict[str, Any], answer: dict[str, Any]) -> bool:
+    """Whether a taken answer is one the coordinator's own answer to
+    ``request`` could be: a record this build reads, of the key asked about,
+    and for a settle in the outcome and with the evidence digest sent."""
+    try:
+        record = verb.decode(answer)
+    except ValueError:
+        return False
+    asked = {
+        "key": request["key"],
+        "state": request.get("settled_as"),
+        "evidence_digest": request.get("evidence_digest"),
+    }
+    return record is not None and all(
+        value is None or getattr(record, name) == value for name, value in asked.items()
+    )
+
+
+def _settled_record(wire: object) -> EffectRecord:
+    """The record of a taken settle answer, or ``ValueError``."""
+    outcome = settle_outcome_from_wire(wire)
+    if not isinstance(outcome, EffectSettled):
+        raise ValueError("a settle answer that is not taken")
+    return outcome.record
 
 
 def _settled(verb: _Verb, shown: str, record: object) -> None:
@@ -294,6 +333,10 @@ _SETTLE = _Verb(
     _settle_request,
     "not settled",
     _settled,
+    _settled_record,
+    "the coordinator's answer holds no settle of this key, in the outcome and with the evidence "
+    "sent, that this tool can read; the settle may have landed: read the key with "
+    "agent-coherence-effect-record before settling again",
 )
 _RECORD = _Verb(
     "record",
@@ -301,6 +344,9 @@ _RECORD = _Verb(
     _no_more,
     "no record",
     _record_read,
+    record_answer_from_wire,
+    "the coordinator's answer holds no record of this key that this tool can read "
+    "(a coordinator of another build?)",
 )
 
 
