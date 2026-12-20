@@ -7718,7 +7718,8 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
 blindly. The server validates every file URI — path traversal and any access to
-the coordinator's own state directory are rejected — and fails closed on IO
+the coordinator's own state directory, named in any letter case or reached
+through a symbolic link, are rejected with `invalid_path` — and fails closed on IO
 errors. Strict-mode, managed-path scoped.
 
 **`swg_gate` is a verdict, not a record.** It answers whether the action may go

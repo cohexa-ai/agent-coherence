@@ -734,6 +734,15 @@ Alpha — APIs may change before `v1.0`.
   commit now holds with `basis_member_content_differs`, and one naming the hash
   of the committed bytes proceeds. A simulated source mutation records the hash
   of its new body.
+- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
+  coordinator's state directory spelled in another letter case.** A path is
+  already refused when its first component is `.coherence` in any letter case,
+  because a case-insensitive disk such as the macOS default maps every
+  spelling to the one directory. The name a symbolic link resolves to is now
+  held to the same rule. Before, a link inside the workspace whose target
+  spelled the directory in another case was accepted, so on such a disk a read
+  or write through it reached the coordinator's own state. Every path tool now
+  answers `invalid_path` for it, whether or not the directory exists yet.
 - **A bearer that is not printable ASCII text on one line is refused before any
   request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
   secret with a line break, tab, other control character or non-ASCII character,
