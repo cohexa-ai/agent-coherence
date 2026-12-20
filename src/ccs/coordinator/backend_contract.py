@@ -3,12 +3,11 @@
 
 """The generalized backend atomic-boundary contract — importable vocabulary.
 
-This module formalizes what a networked registry backend must provide to
-re-home the coordinator's atomic write-arbitration boundary out of a single
-process, so N stateless coordinators can front one managed HA backend. It is
-**pure vocabulary**: enums, frozen dataclasses, and string constants with rich
-docstrings — **zero networked code, zero I/O, zero behavior change** to anything
-shipped. Nothing here connects to, reads from, or writes to any store.
+This module formalizes what a registry backend must provide to host the
+coordinator's atomic write-arbitration boundary. It is **pure vocabulary**:
+enums, frozen dataclasses, and string constants with rich docstrings —
+**zero networked code, zero I/O, zero behavior change** to anything shipped.
+Nothing here connects to, reads from, or writes to any store.
 
 It follows the :mod:`ccs.coordinator.registry_protocol` precedent (a module that
 owns Protocols + shared types the two registries re-export). Where that module
@@ -24,18 +23,16 @@ statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
 R14, R15).
 
-**Non-goal (R2 trip-wire — never own the durable store).** The competitive
-niche survives only if we never own the durable store or log. A conforming
-backend is **operated infrastructure we depend on, NEVER a store we ship**. This
-contract names the atomic primitive a backend must expose; it does not, and must
-not, grow into a store the project builds and operates. That trip-wire binds the
-contract itself, not just its consumers.
+**Non-goal.** A conforming backend is operated infrastructure the coordinator
+depends on, never a store we ship: this contract does not, and must not, grow
+into a store the project builds and operates.
 
-**Build gating.** This module is the BUILDABLE, gate-independent contract layer.
-Writing it does NOT move Gate B. Any networked backend *implementation*, any
-routed production deployment, and the HA topology itself remain Gate-B-gated.
-R14/R15 appear here as documented OBLIGATION records with typed placeholders,
-never implementations — their code is backend-connect logic (Gate-B).
+**Scope.** This contract names the atomic primitive a registry backend must
+expose. The coordinator builds its registry only on the registries this package
+ships, so this contract is not a public extension point; this module adds no
+backend implementation, no networked code and no deployment topology. R14/R15
+appear here as documented OBLIGATION records with typed placeholders, never
+implementations.
 
 Layer discipline: this lives in ``ccs.coordinator`` (the application layer). It
 imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
@@ -44,11 +41,9 @@ imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
 / ``validation`` / ``diagnose`` / ``replay`` / ``mcp``). ``tools/check_architecture.py``
 enforces this.
 
-Requirement trace (see
-``docs/brainstorms/2026-07-06-tls-posture-and-networked-backend-contract-requirements.md``):
-R2 (non-goal, above), R8 (member mapping), R9 (atomic boundary), R10 (tiers),
-R11 (statelessness inventory), R12 (epoch monotonicity), R13 (content posture),
-R14/R15 (documented obligations), R18 (liveness source).
+Requirement labels: R2 (non-goal, above), R8 (member mapping), R9 (atomic
+boundary), R10 (tiers), R11 (state inventory), R12 (epoch monotonicity), R13
+(content posture), R14/R15 (documented obligations), R18 (liveness source).
 """
 
 from __future__ import annotations

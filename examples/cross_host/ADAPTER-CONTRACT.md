@@ -58,7 +58,7 @@ is exercised by the LangGraph integration tests.
 
 ### Why this matters for cross-host
 
-Adapter-substrate independence is **half the cross-host story** (the other half
+Adapter-substrate independence is one part of the remote demo (the other part
 is the networked coordinator itself — a single centralized coordinator). A
 file-on-volume project and a KV-store project coordinate concurrent writes
 through the *same* version-CAS protocol; the substrate adapter abstracts the
