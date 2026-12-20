@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import errno
 import hashlib
 import io
 import logging
@@ -59,7 +60,7 @@ import uuid
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, NamedTuple, TypeVar
 
@@ -172,7 +173,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.fence import confirmed_generation
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile, tidy_path
-from ccs.core.types import EffectRecord
+from ccs.core.types import EffectBeginRefused, EffectRecord
 
 logger = logging.getLogger(__name__)
 
@@ -658,6 +659,33 @@ def _effect_write_answer(decode: Callable[[object], _Outcome], resp: object, rou
         return decode(resp)
     except ValueError:
         raise CommitUnconfirmed(_effect_unconfirmed_message(route)) from None
+
+
+def _stale_as_passed(outcome: BeginOutcome, passed_as: dict[str, EffectBasisMember]) -> BeginOutcome:
+    """``outcome`` with each stale member as the caller passed it, path and
+    ``name_kind`` alike, so the caller reads again the path it holds; a
+    member the request did not send is kept as answered."""
+    if not isinstance(outcome, EffectBeginRefused) or not outcome.stale_members:
+        return outcome
+    passed = tuple(passed_as.get(member.path, member) for member in outcome.stale_members)
+    return replace(outcome, stale_members=passed)
+
+
+def _is_link_loop(path: Path) -> bool:
+    """Whether following ``path`` runs into a link that loops. From Python
+    3.13 a non-strict resolve stops at such a link instead of raising, so the
+    loop shows only when the result is followed."""
+    try:
+        os.stat(path)
+    except OSError as exc:
+        return exc.errno == errno.ELOOP
+    return False
+
+
+def _member_path_refused(index: int, why: str) -> EffectInputInvalid:
+    """A basis member path no read of the volume names, refused by its place
+    in the basis; the text never repeats the path."""
+    return EffectInputInvalid("basis", f"basis[{index}] names a path {why}, so no read of this volume reaches it")
 
 
 def _effect_record_answer(resp: object) -> EffectRecord | None:
@@ -4615,21 +4643,34 @@ class CoherentVolume:
         ``payload_digest`` is the lowercase SHA-256 hex digest of the effect's
         payload, which never leaves this process. ``basis_members`` are the
         inputs the decision to run it read, each at the confirmed version
-        read. Each member is sent naming what this volume's paths name (keys
-        on a remote coordinator, files otherwise), whatever its own
-        ``name_kind`` says. The coordinator records this volume's session as
-        the owner, whichever attempt of it begins the key.
+        read. Each member is sent named as this volume's reads name its path,
+        from the volume's root and through every link, so a member built from
+        the path a read was given reaches the row that read reached; and as
+        what this volume's paths name (keys on a remote coordinator, files
+        otherwise), whatever its own ``name_kind`` says. Links are followed
+        when the begin is sent, not when the read ran: a link retargeted since
+        the read names another file, which only a member carrying the
+        registration it was read under tells apart (a member from
+        :meth:`read_for_basis` names the file its read reached). The
+        coordinator records this volume's session as the owner, whichever
+        attempt of it begins the key, and the record names each member by the
+        row its name reached: the file's recorded name, or the key.
 
         Returns :class:`~ccs.core.types.EffectBeginAdmitted` (run the effect,
         then settle the key) or :class:`~ccs.core.types.EffectBeginRefused`
-        (do not run it; its reason says why). Nothing is retried here, and
+        (do not run it; its reason says why, and its ``stale_members`` hold
+        each stale member as passed). Nothing is retried here, and
         ``effect_outcome_unknown`` is not a cue to begin again in a loop: the
         key stays ``unknown`` until it is settled.
 
-        Inputs are not checked here; the coordinator's check is the one
-        check. Raises, in both ``on_error`` modes unless noted:
+        Apart from naming each member, inputs are not checked here; the
+        coordinator's check is the one check. Raises, in both ``on_error``
+        modes unless noted:
         :class:`~ccs.core.exceptions.EffectInputInvalid` naming an input the
-        coordinator refused, nothing recorded;
+        coordinator refused, nothing recorded, or naming ``basis`` for a
+        member path that leaves the volume's root, runs into a link loop or
+        holds a character no file name can (a NUL, a lone surrogate), which
+        no read names, nothing sent;
         :class:`~ccs.core.exceptions.EffectRecordUnsupported` when the
         coordinator keeps no effect records (the Node coordinator, an older
         Python one, a registry without them);
@@ -4645,12 +4686,13 @@ class CoherentVolume:
         """
         with self._single_op_guard():
             self._require_effect_endpoint("begin an effect")
+            basis, passed_as = self._effect_basis_wire(basis_members)
             body = {
-                "session_id": self._session_id, "key": key, "payload_digest": payload_digest,
-                "basis": [self._effect_member_wire(member) for member in basis_members],
+                "session_id": self._session_id, "key": key, "payload_digest": payload_digest, "basis": basis,
             }
             resp = self._post_effect_write(_EFFECT_BEGIN_ROUTE, body)
-            return _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
+            outcome = _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
+            return _stale_as_passed(outcome, passed_as)
 
     def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:
         """Record the outcome of the effect ``key`` names: ``settled_as`` is
@@ -4708,11 +4750,39 @@ class CoherentVolume:
         if self._endpoint is None:
             raise CoherenceError(_basis_detached_message(verb))
 
-    def _effect_member_wire(self, member: object) -> dict:
-        """``member`` on the wire, naming what this volume's paths name."""
-        if not isinstance(member, EffectBasisMember):
-            raise TypeError(f"basis_members must hold EffectBasisMember, got {type(member).__name__}")
-        return {**member.to_wire(), "name_kind": self._basis_name_kind()}
+    def _effect_basis_wire(
+        self, basis_members: Iterable[object]
+    ) -> tuple[list[dict], dict[str, EffectBasisMember]]:
+        """The members on the wire, each named as this volume's reads name its
+        path and marked what this volume's paths name, and the member each
+        name was passed as."""
+        wire: list[dict] = []
+        passed_as: dict[str, EffectBasisMember] = {}
+        for index, member in enumerate(basis_members):
+            if not isinstance(member, EffectBasisMember):
+                raise TypeError(f"basis_members must hold EffectBasisMember, got {type(member).__name__}")
+            name = self._effect_member_name(member.path, index)
+            wire.append({**member.to_wire(), "path": name, "name_kind": self._basis_name_kind()})
+            passed_as[name] = member
+        return wire, passed_as
+
+    def _effect_member_name(self, path: str, index: int) -> str:
+        """``path`` as this volume's reads name it: from the root, through every
+        link. A remote volume's reads name its own disk's files the same way
+        and send the name as a key. A path that leaves the root, runs into a
+        link loop or holds a character no file name can names no file a read
+        reaches, so it is refused before anything is sent."""
+        try:
+            abs_path, name = self._to_relative(path)
+        except CoherenceError:
+            raise _member_path_refused(index, "outside this volume's root") from None
+        except RuntimeError:  # before Python 3.13, a non-strict resolve raises on a loop
+            raise _member_path_refused(index, "through a link that loops") from None
+        except ValueError:  # a NUL or a lone surrogate, which the resolve cannot pass to the disk
+            raise _member_path_refused(index, "with a character no file name can hold") from None
+        if _is_link_loop(abs_path):
+            raise _member_path_refused(index, "through a link that loops")
+        return name
 
     def _post_effect_write(self, route: str, body: dict) -> object:
         """Send one begin or settle and return its answer, mapped as

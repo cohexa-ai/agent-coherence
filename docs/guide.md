@@ -5414,7 +5414,17 @@ owner generation as well, read with
 and build
 `EffectBasisMember(path, version, owner_generation=generation, registration=volume.last_read_registration)`;
 `last_read_registration` is `None` when the coordinator reported no
-registration for that read, and the member then names none. The owner is
+registration for that read, and the member then names none. The volume names
+each member's path as its reads name it, from its root and through any link,
+so a member built from the path you read reaches the row that read reached,
+and the record names the file. Links are followed when the begin is sent, not
+when the read ran: a link retargeted since the read names another file, which
+only a member carrying its registration tells apart, so pass the registration,
+or build the member with `read_for_basis`, whose member names the file its
+read reached. A refusal's `stale_members` hold each member as you passed it.
+A member path that leaves the volume's root, runs into a link that loops, or
+holds a character no file name can (a NUL, a lone surrogate) is refused with
+`EffectInputInvalid` naming `basis` before anything is sent. The owner is
 the volume's session, whichever attempt of it begins the key, so a
 `reacquire()` or a lost `write_cas`, each of which starts a new attempt, does
 not stop the volume settling its keys. The volume never retries a begin or a

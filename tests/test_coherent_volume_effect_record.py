@@ -23,6 +23,7 @@ import os
 import urllib.error
 import warnings
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -402,6 +403,221 @@ def test_a_remote_volume_sends_its_members_as_keys(
         vol.close()
 
 
+# -- each member is named as the volume's reads name its path -------------------
+
+#: Each way a read can name ``data/plan.md`` other than by that path, given the
+#: links :func:`_link_spellings` makes.
+_SPELLINGS: dict[str, Callable[[Path], str]] = {
+    "a link beside the file": lambda _root: "data/link.md",
+    "a linked directory": lambda _root: "alias/plan.md",
+    "the file's absolute path": lambda root: str(root / _PLAN),
+    "the link's absolute path": lambda root: str(root / "data/link.md"),
+    "a path that climbs back into the root": lambda _root: "data/../data/plan.md",
+}
+
+
+def _link_spellings(root: Path) -> None:
+    (root / "data/link.md").symlink_to("plan.md")
+    (root / "alias").symlink_to("data", target_is_directory=True)
+
+
+@pytest.mark.parametrize("spelling", list(_SPELLINGS))
+def test_a_member_named_as_its_read_was_reaches_the_row_that_read_reached(
+    tmp_path: Path, volumes: VolumeFactory, monkeypatch: pytest.MonkeyPatch, spelling: str,
+) -> None:
+    """The owner-generation recipe builds a member from the path it read. The
+    volume names that member as the read named the path, through every link
+    and from the root, so the begin finds the row the read reached and is
+    admitted; the record names the file."""
+    _link_spellings(tmp_path)
+    vol = volumes()
+    path = _SPELLINGS[spelling](tmp_path)
+    _data, version, generation = vol.read_with_version_generation(path, want_registration=True)
+    member = EffectBasisMember(path, version, owner_generation=generation, registration=vol.last_read_registration)
+    sent = _wire(monkeypatch)
+
+    outcome = vol.effect_begin(_KEY, payload_digest=_PAYLOAD, basis_members=[member])
+
+    assert type(outcome) is EffectBeginAdmitted, outcome
+    assert [sent_member["path"] for sent_member in sent[-1][1]["basis"]] == [_PLAN]
+    assert outcome.record.basis == (replace(member, path=_PLAN),)
+
+
+def test_stale_members_named_through_links_come_back_as_passed_in_request_order(
+    tmp_path: Path, volumes: VolumeFactory,
+) -> None:
+    """A refused begin names each stale member as the caller passed it, link
+    and all, in request order, so the caller reads again the path it holds."""
+    _link_spellings(tmp_path)
+    _seed(tmp_path, "data/notes.md", b"# Notes\n")
+    vol = volumes()
+    linked = EffectBasisMember("data/link.md", vol.read_with_version("data/link.md")[1])
+    direct = EffectBasisMember("data/notes.md", vol.read_with_version("data/notes.md")[1])
+    vol.write(_PLAN, b"# Plan, revised\n")
+    vol.write("data/notes.md", b"# Notes, revised\n")
+
+    outcome = vol.effect_begin(_KEY, payload_digest=_PAYLOAD, basis_members=[linked, direct])
+
+    assert outcome == EffectBeginRefused("effect_basis_stale", None, (linked, direct))
+
+
+def _linked(root: Path, rel: str, target: Path | str) -> str:
+    (root / rel).symlink_to(target)
+    return rel
+
+
+#: Member paths no read of the volume can name, each made under the root and a
+#: directory outside it.
+_UNNAMEABLE: dict[str, Callable[[Path, Path], str]] = {
+    "a link that leaves the root": lambda root, outside: _linked(root, "data/out.md", outside / "x.md"),
+    "an absolute path outside the root": lambda _root, outside: str(outside / "x.md"),
+    "a path that climbs out of the root": lambda _root, _outside: "../x.md",
+    "a link that loops": lambda root, _outside: _linked(root, "data/loop.md", "loop.md"),
+    "a path holding a NUL": lambda _root, _outside: "data/a\x00b.md",
+    "a path holding a lone surrogate": lambda _root, _outside: "data/\ud800.md",
+}
+
+
+@_MODES
+@pytest.mark.parametrize("case", list(_UNNAMEABLE))
+def test_a_member_path_no_read_could_name_is_refused_before_sending(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, volumes: VolumeFactory,
+    monkeypatch: pytest.MonkeyPatch, case: str, mode: str,
+) -> None:
+    """A member whose path leaves the volume's root or loops names no file a
+    read of the volume reaches. It is refused naming the basis and the
+    member's place, in both modes, its text never repeating the path, and
+    nothing is sent."""
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "x.md").write_bytes(b"x\n")
+    path = _UNNAMEABLE[case](tmp_path, outside)
+    vol = volumes(on_error=mode)
+    sent = _wire(monkeypatch)
+
+    with pytest.raises(EffectInputInvalid) as raised:
+        vol.effect_begin(
+            _KEY, payload_digest=_PAYLOAD, basis_members=[EffectBasisMember(_PLAN, 1), EffectBasisMember(path, 1)],
+        )
+
+    assert raised.value.input_name == "basis"
+    assert "basis[1]" in str(raised.value)
+    assert path not in str(raised.value) and str(outside) not in str(raised.value)
+    assert _routes(sent) == []
+    assert not vol.is_degraded
+
+
+@pytest.mark.parametrize("report", ["resolve raises on the loop", "resolve stops at the loop"])
+def test_a_link_loop_is_refused_however_this_python_reports_it(
+    tmp_path: Path, volumes: VolumeFactory, monkeypatch: pytest.MonkeyPatch, report: str,
+) -> None:
+    """Python 3.11 and 3.12 raise when a resolve meets a link loop; from 3.13 a
+    resolve stops at the loop. A test run covers only its own Python's way,
+    so each way is driven here on every Python, and either is refused before
+    sending."""
+    loop = _linked(tmp_path, "data/loop.md", "loop.md")
+    vol = volumes()
+    real = vol._to_relative
+
+    def resolve(path: str) -> tuple[Path, str]:
+        if path != loop:
+            return real(path)
+        if report == "resolve raises on the loop":
+            raise RuntimeError(f"Symlink loop from {path!r}")
+        return tmp_path / loop, loop
+
+    monkeypatch.setattr(vol, "_to_relative", resolve)
+    sent = _wire(monkeypatch)
+
+    with pytest.raises(EffectInputInvalid) as raised:
+        vol.effect_begin(
+            _KEY, payload_digest=_PAYLOAD, basis_members=[EffectBasisMember(_PLAN, 1), EffectBasisMember(loop, 1)],
+        )
+
+    assert raised.value.input_name == "basis"
+    assert "basis[1]" in str(raised.value) and loop not in str(raised.value)
+    assert _routes(sent) == []
+
+
+def test_a_link_retargeted_since_the_read_is_told_apart_by_the_registration_read(
+    tmp_path: Path, volumes: VolumeFactory,
+) -> None:
+    """Links are followed when the begin is sent. A link retargeted since the
+    read names another file at the same version, which only the
+    registration the read reported tells apart: the begin is refused, naming
+    the member as passed."""
+    _seed(tmp_path, "data/notes.md", b"# Notes\n")
+    link = _linked(tmp_path, "data/current.md", "plan.md")
+    vol = volumes()
+    _data, version, _generation = vol.read_with_version_generation(link, want_registration=True)
+    member = EffectBasisMember(link, version, registration=vol.last_read_registration)
+    assert vol.read_with_version("data/notes.md")[1] == version
+    (tmp_path / "data/next.md").symlink_to("notes.md")
+    os.replace(tmp_path / "data/next.md", tmp_path / link)
+
+    outcome = vol.effect_begin(_KEY, payload_digest=_PAYLOAD, basis_members=[member])
+
+    assert outcome == EffectBeginRefused("effect_basis_stale", None, (member,))
+
+
+def _remote_volume(tmp_path: Path, fast_cfg: LifecycleConfig, name: str) -> CoherentVolume:
+    """A volume on ``tmp_path / name`` attached to the served coordinator as a
+    remote one, whose disk is not the coordinator's."""
+    endpoint = resolve_endpoint(tmp_path)
+    return CoherentVolume(
+        tmp_path / name, config=fast_cfg,
+        remote_endpoint=resolve_remote_endpoint("127.0.0.1", endpoint.port, endpoint.bearer),
+    )
+
+
+def test_a_remote_volumes_stale_member_comes_back_as_passed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, server: CoordinatorHTTPServer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remote volume sends each member as a key; a stale one comes back as
+    the caller passed it, its link and its file kind kept."""
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    key = "data/k.txt"
+    _seed(tmp_path / "remote-c", key, b"k1")
+    linked = _linked(tmp_path / "remote-c", "data/k-link.txt", "k.txt")
+    vol = _remote_volume(tmp_path, fast_cfg, "remote-c")
+    try:
+        member = EffectBasisMember(linked, vol.read_with_version(linked)[1])
+        vol.write(key, b"k2")
+
+        outcome = vol.effect_begin(_KEY, payload_digest=_PAYLOAD, basis_members=[member])
+
+        assert outcome == EffectBeginRefused("effect_basis_stale", None, (member,))
+    finally:
+        vol.close()
+
+
+def test_a_remote_volume_names_a_linked_member_by_the_key_its_read_named(
+    tmp_path: Path, fast_cfg: LifecycleConfig, server: CoordinatorHTTPServer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A remote volume reads its own disk, naming a path through its links, and
+    sends the coordinator that name as a key; a member built from the linked
+    path is sent as the same key, so the begin is admitted."""
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    key = "data/k.txt"
+    _seed(tmp_path / "remote-b", key, b"k1")
+    linked = _linked(tmp_path / "remote-b", "data/k-link.txt", "k.txt")
+    vol = _remote_volume(tmp_path, fast_cfg, "remote-b")
+    try:
+        _data, version, generation = vol.read_with_version_generation(linked, want_registration=True)
+        member = EffectBasisMember(
+            linked, version, owner_generation=generation, registration=vol.last_read_registration,
+        )
+        sent = _wire(monkeypatch)
+
+        outcome = vol.effect_begin(_KEY, payload_digest=_PAYLOAD, basis_members=[member])
+
+        assert type(outcome) is EffectBeginAdmitted, outcome
+        assert [(sent_member["path"], sent_member["name_kind"]) for sent_member in sent[-1][1]["basis"]] == [
+            (key, "key"),
+        ]
+    finally:
+        vol.close()
+
+
 # -- answers that may follow a landed record ------------------------------------
 
 #: A well-formed record on the wire, so an answer carrying it is refused for
@@ -562,8 +778,9 @@ _REFUSED_INPUTS: dict[str, tuple[Callable[[CoherentVolume], object], str, str]] 
 def test_an_input_the_coordinator_refuses_raises_effect_input_invalid_naming_it(
     volumes: VolumeFactory, monkeypatch: pytest.MonkeyPatch, case: str, mode: str,
 ) -> None:
-    """Nothing is checked locally: the coordinator's 400 names the refused
-    input, in both modes, and its text never repeats a refused value."""
+    """The coordinator's check is the one check of these inputs: its 400
+    names the refused input, in both modes, and its text never repeats a
+    refused value."""
     call, name, value = _REFUSED_INPUTS[case]
     vol = volumes(on_error=mode)
     sent = _wire(monkeypatch)
