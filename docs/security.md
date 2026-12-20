@@ -21,12 +21,12 @@ If you find outbound traffic from this package that is none of those three
 opt-in paths, please [open a security advisory](https://github.com/Cohexa-ai/agent-coherence/security/advisories)
 — it would be a bug.
 
-**Remote mode (default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
+**Remote coordinator mode (experimental, default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
 a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT` /
 `CCS_REMOTE_SECRET_FILE`) makes the client open connections to that
 **user-configured, private-range coordinator endpoint** — never the internet, and
 no telemetry. This host-leaving traffic is opt-in, and the coordinator only binds
-beyond loopback to an RFC-1918/4193 address (see the cross-host demo,
+beyond loopback to an RFC-1918/4193 address (see the remote coordinator demo,
 `examples/cross_host/`). With the flag unset the zero-outbound posture above is
 unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
 (a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
@@ -69,6 +69,9 @@ address, is refused unless libpq verifies its certificate (`sslmode`
 `verify-full` or `verify-ca`), or `CCS_REGISTRY_INSECURE` says the link is
 secured another way. [Keeping coordinator state in Postgres](guide.md#keeping-coordinator-state-in-postgres)
 lists what the URL may carry and how to verify the server.
+It is experimental: run one coordinator per workspace and per tenant, on a
+workspace disk that folds no file names; the one Postgres primary is a single
+point of failure that nothing here replicates or fails over.
 
 **Client TLS (verified https).** The client can speak `https://` to a
 TLS-terminating front with **enforced certificate verification**. Set
@@ -123,7 +126,7 @@ TLS-terminating proxy must present:
   CA is what lets you mint an IP-SAN, RFC 5280-strict server certificate the
   client will actually verify.
 
-**Plaintext-bearer guard (fail-closed, cross-host mode).** When the client is
+**Plaintext-bearer guard (fail-closed, remote coordinator mode).** When the client is
 *not* using verified https, the remote transport is plaintext HTTP — the
 coordinator terminates no TLS itself, so encryption is the operator's out-of-band
 responsibility (a WireGuard tunnel or a TLS-terminating proxy). To stop a bearer
@@ -161,8 +164,8 @@ posture in its log. They acknowledge; they do not themselves encrypt or verify.
 Loopback binds read neither variable and are unchanged. As with the client ack,
 set these **narrowly** (per-invocation / per-compose-service), never as a
 persistent global — a forgotten global assertion would blanket every future routed
-bind. Production TLS/mTLS termination is a separate hardening step; the cross-host
-mode as a whole remains experimental and default-off.
+bind. Production TLS/mTLS termination is a separate hardening step; the remote
+coordinator mode as a whole remains experimental and default-off.
 
 ### MCP server network posture
 

@@ -1849,18 +1849,20 @@ class CoordinatorService:
           mode when the effect is an artifact write and you need the window
           closed; use ESCAPING for genuine side effects, accepting the bound.
 
-        **Fail-closed (in-process typed path).** This gate is a pure in-process
-        coordinator method — it composes the typed session results directly and
-        is NOT the HTTP/CoherentVolume path, so there is no 200-body deny/degrade
-        to translate. A dead session at ANY step (``session_read`` /
-        ``session_commit`` returning ``session_invalidated``/``session_not_found``,
-        or the cut vanishing at re-validate) RAISES :class:`SessionInvalidated`
-        and NEVER fires. (If this gate were ever rebuilt over the
-        ``coherent_volume`` HTTP surface, BOTH the ``ok:false`` deny body and the
-        ``degraded:true`` 200 body would map to a raise — never proceed
-        best-effort on a degrade, learnings #3 ``coordinator-invalidation-not-
-        mutex``. The in-process typed path enforces the same fail-closed shape by
-        construction.)
+        **Fail-closed on reads and commits (in-process typed path).** This gate
+        is a pure in-process coordinator method — it composes the typed session
+        results directly and is NOT the HTTP/CoherentVolume path, so there is no
+        200-body deny/degrade to translate. A ``decide`` read through the view,
+        or (ATOMIC mode) the ``session_commit``, that finds the session dead
+        (``session_invalidated``/``session_not_found``) RAISES
+        :class:`SessionInvalidated`, and the commit writes nothing. The
+        re-validate step compares versions only and does NOT check that the
+        session is still live: in ESCAPING mode a session that ends after
+        ``decide``'s last read (for example, reaped by the liveness sweep) does
+        not stop the effect, and with no member moved the callable fires (#463).
+        (If this gate were ever rebuilt over the ``coherent_volume`` HTTP
+        surface, BOTH the ``ok:false`` deny body and the ``degraded:true`` 200
+        body would map to a raise — never proceed best-effort on a degrade.)
 
         Reason classification uses ``reason == CONSTANT`` against the wire-stable
         session reason sets, never a substring of a human message (the
@@ -1890,7 +1892,10 @@ class CoordinatorService:
 
         Raises:
             ValueError: neither or both of ``effect`` / ``commit`` supplied.
-            SessionInvalidated: the session died mid-gate (fail-closed; no fire).
+            SessionInvalidated: the session had ended when ``decide`` read
+                through the view, or (ATOMIC mode) when the commit ran, which
+                then wrote nothing. ESCAPING mode does not detect a session that
+                ends after ``decide``'s last read (#463).
         """
         if (effect is None) == (commit is None):
             raise ValueError(
@@ -4499,9 +4504,11 @@ class CoordinatorService:
         writes, that hold makes the emitted signals match the holders that
         existed at the instant of removal — a grant established between the
         enumeration and the remove can neither be missed nor phantom-signalled.
-        On a store other processes also write, the hold serializes this
-        process only: a grant made by another process between the enumeration
-        and the removal gets no signal, a holder released there in between is
+        On a store another process also writes, which this release does not
+        support (a second coordinator on one networked store, or a second SQLite
+        writer where ``flock`` does not exist), the hold serializes this process
+        only: a grant made by that process between the enumeration and the
+        removal gets no signal, a holder released there in between is
         still signalled, and a commit landing in between leaves the signals
         naming the version read before it.
         """

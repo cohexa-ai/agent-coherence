@@ -13,7 +13,9 @@ none of them.
 
 ``CoordinatorService.effect_gate`` is a PURE IN-PROCESS coordinator method (not the
 CoherentVolume HTTP path), so fail-closed is enforced by the typed session results
-directly — a dead session at any step RAISES ``SessionInvalidated``, never fires.
+directly — a dead session at a ``decide`` read or at the ATOMIC commit RAISES
+``SessionInvalidated``; ESCAPING mode does not detect a session that ends after
+``decide``'s last read (#463).
 
 The two modes under test:
 

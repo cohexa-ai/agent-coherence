@@ -3464,11 +3464,11 @@ file is refused until it calls `reacquire()` (see
 `write_cas` / `atomic_publish` CAS paths hold no lock at all — a loser just re-reads
 and retries.
 
-### Cross-host mode (experimental, default off)
+### Remote coordinator mode (experimental, demo-grade, default off)
 
 Everything above is single-host. An experimental, demo-grade remote mode — gated
 entirely by `CCS_REMOTE_COORDINATOR=1` (default off, loopback path byte-unchanged)
-— lets a volume connect to a coordinator on another host: `CCS_REMOTE_HOST` /
+— lets a volume reach one coordinator over the network: `CCS_REMOTE_HOST` /
 `CCS_REMOTE_PORT` name the endpoint, and the bearer secret arrives via
 `CCS_REMOTE_SECRET_FILE` (a mounted regular file holding one line of printable
 ASCII text — never an inline env var; a symlink, FIFO or pipe, socket, device or
@@ -3857,15 +3857,24 @@ answers the degraded body without counting a watchdog timeout.
   coordinator's failure envelope, which every library client raises as
   `CommitUnconfirmed` (the write may have landed, so re-read first), and
   `/status` answers degraded.
-- **A lost store answer on a grant fails closed and can leave a file held.**
-  When the answer to a store call is lost, the call may or may not have
-  landed. The commit routes answer that as the failure envelope
-  (`CommitUnconfirmed`), but a `pre-edit` answers it as a refusal, and the
-  release after a failed post-edit and the session-stop release report the
-  grant as still held. Nothing is written twice, but a write grant that did
-  land stays until the heartbeat sweep reclaims it, about 10 minutes later,
-  and a peer that asks not to take a held file (`on_held="refuse"`,
-  `SWG_ON_HELD=refuse` or `.coherence/hook_on_held`) is refused it until then
+- **A lost store answer on a grant can leave a file held.** When the answer to
+  a store call is lost, the call may or may not have landed. The commit routes
+  answer that as outcome unknown, which every library client raises as
+  `CommitUnconfirmed`. A `pre-edit` answers it as a refusal, which a
+  `CoherentVolume` raises as `StaleView`. In a Claude Code session that refusal
+  carries no `permissionDecision`, so Claude Code decides the edit as it
+  otherwise would, unless `.coherence/hook_on_held` holds `refuse` and the file
+  is strict; an edit that goes ahead with no grant behind it is refused at
+  `post-edit` and not recorded. The release after a failed `post-edit` and the
+  `session-stop` release report the grant as still held, whether or not the
+  release landed. Nothing is written twice. A grant left held this way stays
+  held until its holder releases it again, or until the sweep reclaims it, by
+  default from a holder quiet for 10 minutes or one that has held the path for
+  30. A Claude Code session releases it at its next `session-stop`, sent when a
+  turn ends; a `CoherentVolume` when it calls `release()` on the file,
+  `reacquire()` or `close()`. Until then, a peer that asks not to take a held
+  file (`on_held="refuse"`, `SWG_ON_HELD=refuse`, or `.coherence/hook_on_held`
+  holding `refuse`) is refused it
   ([#778](https://github.com/Cohexa-ai/agent-coherence/issues/778)).
 - **Stop the coordinator before you provision its store again.** Each
   provisioning mints an id for the store. A coordinator reads it each time it
@@ -4549,8 +4558,7 @@ fired/held result types, not in the vocabulary above.
 With `effect=`, a session that ends after `decide`'s last read, for example
 one the liveness sweep reaps, does not stop the effect: the re-validate step
 compares the members' versions, not whether the session is still live, so with
-no member moved the effect fires, though the method's docstring says a dead
-session never fires. A read through the session after it ended raises
+no member moved the effect fires. A read through the session after it ended raises
 `SessionInvalidated`, and the commit form refuses at its commit and writes
 nothing ([#463](https://github.com/Cohexa-ai/agent-coherence/issues/463)).
 
@@ -5691,10 +5699,10 @@ coordinator that keeps its state there. On that binding:
   server's `fsync` setting at that commit. It covers a crash and restart of
   that server and nothing beyond it. A bind logs a warning when the server
   runs with `fsync` off.
-- **The store keeps no reconciler.** Each coordinator passes its own on every
-  settle, and a settle is decided by the reconciler of the coordinator that
-  takes it: one that names none lets each key's owner settle its key in that
-  tenant.
+- **The store keeps no reconciler.** The coordinator passes the reconciler it
+  was started with on every settle, so a settle is decided by the reconciler of
+  the coordinator serving the tenant at that moment. One started with none lets
+  each key's owner settle its key in that tenant.
 - **A store provisioned at schema version 1 is refused at bind** until the
   script `render_upgrade_sql` in `ccs.coordinator.postgres.provisioning`
   renders has moved it to version 2. The upgrade keeps every row and runs in
@@ -8638,7 +8646,7 @@ Correctness demos lead; the token-savings / hit-rate demos follow.
 | Workspace versioning & restore | `python -m examples.workspace_versioning.main` | Checkpoint a mixed file + S3 workspace, then restore it with per-member honesty (`restored` / `conflict` / delete leg / forward-only skip); `--baseline` shows the unrecoverable loss first (offline, no keys) |
 | Session handoff | `python -m examples.session_handoff.main` | Two sessions, each a real OS process, share a scratch file and hand off through a checkpoint: plain file I/O loses the second session's line with nothing raised; `CoherentVolume` denies the stale write and both lines survive; a rewind lands cleanly when the handing-off session stopped and concludes `conflict` when it is still writing (offline, no keys) |
 | Conversations stale-read | `python -m examples.conversations_stale_read.main` | Two agents share one conversation; client-cache invalidation (offline, no keys) |
-| Cross-host (experimental) | `python examples/cross_host/main.py` | Stale-write deny + effect ordering across a host boundary (local smoke; Docker runner in `examples/cross_host/`) |
+| Remote coordinator (experimental, demo-grade) | `python examples/cross_host/main.py` | Stale-write deny + effect ordering for volumes that reach one coordinator over the network (local smoke; Docker runner in `examples/cross_host/`) |
 | LangGraph planner | `python -m examples.langgraph_planner.main` | 4-agent, 1 artifact, 75% hit rate |
 | Code review pipeline | `python -m examples.code_review.main` | 3-agent, SHARED state transitions |
 | Research pipeline | `python -m examples.research_pipeline.main` | 4-agent, 3 artifacts, 60% hit rate |

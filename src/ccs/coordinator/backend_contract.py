@@ -28,10 +28,11 @@ depends on, never a store we ship: this contract does not, and must not, grow
 into a store the project builds and operates.
 
 **Scope.** This contract names the atomic primitive a registry backend must
-expose. The coordinator builds only the stores this package ships, and this
-module adds no backend implementation, no networked code and no deployment
-topology. R14/R15 appear here as documented OBLIGATION records with typed
-placeholders, never implementations.
+expose. The coordinator builds its registry only on the registries this package
+ships, so this contract is not a public extension point; this module adds no
+backend implementation, no networked code and no deployment topology. R14/R15
+appear here as documented OBLIGATION records with typed placeholders, never
+implementations.
 
 Layer discipline: this lives in ``ccs.coordinator`` (the application layer). It
 imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
@@ -40,11 +41,9 @@ imports ONLY from ``ccs.core`` and the sibling ``registry_protocol`` /
 / ``validation`` / ``diagnose`` / ``replay`` / ``mcp``). ``tools/check_architecture.py``
 enforces this.
 
-Requirement trace (see
-``docs/brainstorms/2026-07-06-tls-posture-and-networked-backend-contract-requirements.md``):
-R2 (non-goal, above), R8 (member mapping), R9 (atomic boundary), R10 (tiers),
-R11 (statelessness inventory), R12 (epoch monotonicity), R13 (content posture),
-R14/R15 (documented obligations), R18 (liveness source).
+Requirement labels: R2 (non-goal, above), R8 (member mapping), R9 (atomic
+boundary), R10 (tiers), R11 (state inventory), R12 (epoch monotonicity), R13
+(content posture), R14/R15 (documented obligations), R18 (liveness source).
 """
 
 from __future__ import annotations
