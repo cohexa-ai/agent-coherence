@@ -7,7 +7,7 @@ A plain write made while another session's compare-and-swap commit of the
 file is still reaching disk is refused for at most a bound, and the docs tell
 a caller how long to wait before a plain write heals a commit that never
 landed. A reader acts on that number, so every place the README, the guide
-and the unreleased CHANGELOG entry state it is checked against
+and the newest CHANGELOG section that names the refusal state it is checked against
 ``COMMIT_LANDING_TTL_SEC``: a bound changed in the code fails here until the
 docs say the new one. The guide's section must also name the wire vocabulary a
 client branches on, and the split-pair retry texts must give the bound, not
@@ -53,11 +53,6 @@ def _mentions_the_refusal(unit: str) -> bool:
     return "CommitLanding" in unit or COMMIT_LANDING_REASON in unit
 
 
-def _unreleased(changelog: str) -> str:
-    assert "\n## [Unreleased]\n" in changelog, "the CHANGELOG has no [Unreleased] section"
-    return changelog.split("\n## [Unreleased]\n", 1)[1].split("\n## [", 1)[0]
-
-
 def _section(guide: str) -> str:
     assert f"\n{_SECTION_HEADING}\n" in guide, f"the guide has no {_SECTION_HEADING!r} section"
     return guide.split(f"\n{_SECTION_HEADING}\n", 1)[1].split("\n### ", 1)[0].split("\n## ", 1)[0]
@@ -88,8 +83,15 @@ def _guide_units() -> list[str]:
 
 
 def _changelog_units() -> list[str]:
-    unreleased = _unreleased(_CHANGELOG.read_text(encoding="utf-8"))
-    return [unit for unit in _units(unreleased) if _mentions_the_refusal(unit)]
+    """The units that name the refusal in the newest CHANGELOG section that
+    has any: [Unreleased] while it carries them, otherwise the release that
+    shipped them. Older sections stay as released and are not checked."""
+    sections = _CHANGELOG.read_text(encoding="utf-8").split("\n## [")[1:]
+    for section in sections:
+        units = [unit for unit in _units(section) if _mentions_the_refusal(unit)]
+        if units:
+            return units
+    return []
 
 
 @pytest.mark.parametrize(
@@ -97,7 +99,7 @@ def _changelog_units() -> list[str]:
     [
         pytest.param(_readme_units, id="README"),
         pytest.param(_guide_units, id="guide"),
-        pytest.param(_changelog_units, id="CHANGELOG-unreleased"),
+        pytest.param(_changelog_units, id="CHANGELOG-newest"),
     ],
 )
 def test_every_stated_bound_is_the_code_bound(units) -> None:
