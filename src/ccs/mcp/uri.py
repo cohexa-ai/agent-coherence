@@ -15,7 +15,8 @@ workspace-relative coordinator key BEFORE it reaches ``CoherentVolume``. It:
   file, hook secret, and policy YAMLs are an info-disclosure surface, not a user
   artifact (matched case-insensitively; the dir is always literally
   ``.coherence`` and a case-variant maps to it on a case-insensitive filesystem);
-- rejects path/symlink escapes via realpath containment.
+- rejects path/symlink escapes via realpath containment, and a symlink whose
+  resolved name falls under ``.coherence/**`` by the same case-insensitive rule.
 
 **TOCTOU residual (stated, v1):** a regular file swapped for an out-of-root
 symlink AFTER validation but BEFORE the adapter's open is an accepted same-uid
@@ -122,8 +123,12 @@ def _reject_path_escape(root: Path, key: str) -> None:
     # root (passes containment). Re-check the RESOLVED path so coordinator state
     # (state.db, hook.secret, server.pid, *.yaml) can never be read through a
     # symlink, even by a sandboxed agent that cannot reach .coherence directly.
+    # The resolved name is held to the key's own rule as well: realpath keeps
+    # the letter case a link spells, and a case-insensitive disk maps every
+    # spelling of .coherence to the one directory, whether or not it exists yet.
     coherence_real = os.path.realpath(os.path.join(root_real, _COHERENCE_DIR))
-    if _is_within(target_real, coherence_real):
+    resolved_key = Path(target_real).relative_to(root_real).as_posix()
+    if _is_within(target_real, coherence_real) or _targets_coherence_state(resolved_key):
         raise UriValidationError(
             "path resolves into coordinator state (.coherence/**) via a symlink"
         )

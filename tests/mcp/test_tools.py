@@ -196,6 +196,31 @@ def test_read_invalid_path_is_non_deny_error(tmp_path: Path, fast_cfg: Lifecycle
         stop_coordinator(tmp_path)
 
 
+def test_a_link_to_coordinator_state_in_another_letter_case_is_neither_read_nor_written(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """On a case-insensitive disk ``.COHERENCE`` is the coordinator's own
+    directory; read and write through a link spelled that way answer
+    ``invalid_path`` and touch nothing there, on any disk."""
+    _seed(tmp_path)
+    config = _config(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        secret = tmp_path / ".coherence" / "hook.secret"
+        before = secret.read_bytes()
+        (tmp_path / "data" / "upper.md").symlink_to("../.COHERENCE/hook.secret")
+
+        read = _do_read(vol, config, "data/upper.md")
+        wrote = _do_write(vol, config, "data/upper.md", "overwritten")
+
+        assert (read.structuredContent["reason"], wrote.structuredContent["reason"]) == ("invalid_path", "invalid_path")
+        assert "content" not in read.structuredContent
+        assert before.decode().strip() not in str(read.structuredContent)
+        assert secret.read_bytes() == before
+    finally:
+        stop_coordinator(tmp_path)
+
+
 def test_read_missing_file_is_not_stale_view(tmp_path: Path, fast_cfg: LifecycleConfig) -> None:
     _seed(tmp_path, content=b"v1")  # creates data/ but not nope.txt
     config = _config(tmp_path)

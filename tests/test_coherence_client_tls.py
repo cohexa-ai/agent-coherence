@@ -47,6 +47,7 @@ from pathlib import Path
 
 import pytest
 
+from ccs.adapters.claude_code.regular_file import LinkRefused, NotRegularFile
 from ccs.cli import _coherence_client as cc
 from ccs.cli._coherence_client import (
     CoordinatorEndpoint,
@@ -60,6 +61,7 @@ from ccs.core.exceptions import (
     TlsConfigError,
     TlsVerificationFailed,
 )
+from tests.coherence_link_helpers import call_beside_fifo
 
 _OPENSSL = shutil.which("openssl")
 requires_openssl = pytest.mark.skipif(
@@ -190,6 +192,66 @@ class TestTlsContextFactory:
         os.chmod(real_ca, 0o644)
         ctx = build_tls_context(ca_file=str(real_ca))
         assert ctx.verify_mode == ssl.CERT_REQUIRED
+
+    @pytest.mark.parametrize("linked", [False, True], ids=["fifo", "link_to_fifo"])
+    def test_fifo_ca_file_is_refused_at_once(self, tmp_path: Path, linked: bool) -> None:
+        fifo = tmp_path / "fifo-ca.pem"
+        os.mkfifo(fifo, 0o644)
+        ca = fifo
+        if linked:
+            ca = tmp_path / "link-ca.pem"
+            ca.symlink_to(fifo)
+        refusal = call_beside_fifo(lambda: build_tls_context(ca_file=str(ca)), fifo)
+        assert isinstance(refusal, TlsConfigError)
+        message = str(refusal)
+        assert message.startswith(f"CCS_REMOTE_CA_FILE {str(ca)!r} ")
+        assert message.count(str(ca)) == 1
+        assert ("symlink" if linked else "not a regular file") in message
+        assert isinstance(refusal.__cause__, LinkRefused if linked else NotRegularFile)
+
+    @pytest.mark.parametrize("kind", ["device", "directory"])
+    def test_non_regular_ca_file_is_refused(self, tmp_path: Path, kind: str) -> None:
+        target = Path(os.devnull) if kind == "device" else tmp_path / "ca-dir"
+        if kind == "directory":
+            target.mkdir()
+        elif not target.exists():
+            pytest.skip(f"no {os.devnull} on this platform")
+        with pytest.raises(TlsConfigError) as exc:
+            build_tls_context(ca_file=str(target))
+        assert "not a regular file" in str(exc.value)
+        assert str(exc.value).count(str(target)) == 1
+        assert isinstance(exc.value.__cause__, NotRegularFile)
+
+    @pytest.mark.parametrize("text", ["", " \n\t\n"], ids=["empty", "whitespace"])
+    def test_ca_file_with_no_certificate_is_refused(self, tmp_path: Path, text: str) -> None:
+        ca = tmp_path / "empty-ca.pem"
+        ca.write_text(text, encoding="utf-8")
+        os.chmod(ca, 0o644)
+        with pytest.raises(TlsConfigError) as exc:
+            build_tls_context(ca_file=str(ca))
+        assert str(exc.value).startswith(f"CCS_REMOTE_CA_FILE {str(ca)!r} ")
+        assert exc.value.path == str(ca)
+
+    def test_ca_file_with_a_byte_order_mark_is_refused(self, tmp_path: Path) -> None:
+        real_ca = _make_ca_pem(tmp_path)
+        if real_ca is None:
+            pytest.skip("openssl not available to mint a valid PEM")
+        ca = tmp_path / "bom-ca.pem"
+        ca.write_text("\ufeff" + real_ca.read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(ca, 0o644)
+        with pytest.raises(TlsConfigError) as exc:
+            build_tls_context(ca_file=str(ca))
+        assert str(exc.value).startswith(f"CCS_REMOTE_CA_FILE {str(ca)!r} ")
+
+    @pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+    def test_ca_file_line_endings_all_load(self, tmp_path: Path, newline: str) -> None:
+        real_ca = _make_ca_pem(tmp_path)
+        if real_ca is None:
+            pytest.skip("openssl not available to mint a valid PEM")
+        ca = tmp_path / "eol-ca.pem"
+        ca.write_bytes(real_ca.read_text(encoding="utf-8").replace("\n", newline).encode("ascii"))
+        os.chmod(ca, 0o644)
+        assert build_tls_context(ca_file=str(ca)).verify_mode == ssl.CERT_REQUIRED
 
 
 class TestFromEnvTlsPlumbing:

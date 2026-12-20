@@ -82,7 +82,7 @@ agent-coherence-track shared.txt
 export CCS_REMOTE_COORDINATOR=1
 export CCS_REMOTE_HOST=10.0.0.1
 export CCS_REMOTE_PORT=<port from host 1>
-export CCS_REMOTE_SECRET_FILE=/path/to/mounted/hook.secret   # provisioned out-of-band; never inline
+export CCS_REMOTE_SECRET_FILE=/path/to/mounted/hook.secret   # a regular file, one line of printable ASCII; provisioned out-of-band; never inline
 export CCS_REMOTE_INSECURE=1   # acknowledge the plaintext-HTTP bearer over your encrypted link (see Security boundary)
 python examples/cross_host/main.py
 ```
@@ -101,7 +101,7 @@ front of the coordinator, point the client at it with verified https instead:
 
 ```
 export CCS_REMOTE_TLS=1                                       # https with enforced certificate verification
-export CCS_REMOTE_CA_FILE=/path/to/private-ca.pem            # trust your private CA (fail-closed: no symlink, not group/world-writable)
+export CCS_REMOTE_CA_FILE=/path/to/private-ca.pem            # trust your private CA (fail-closed: a regular file with a certificate; no symlink or pipe; not group/world-writable)
 # CCS_REMOTE_INSECURE is NOT needed — a verified-https link satisfies the guard
 ```
 

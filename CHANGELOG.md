@@ -466,6 +466,17 @@ Alpha — APIs may change before `v1.0`.
 
 ### Changed
 
+- **The remote secret and CA files must be regular files
+  ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
+  `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` are refused at once when they
+  name a symlink, FIFO or pipe, socket, device or directory. On macOS this now
+  includes process substitution (`<(...)`), which yields a pipe; write the content
+  to a file instead. A CA bundle with no certificate text (empty or whitespace only)
+  raises `TlsConfigError` naming the path. The secret must be one line of printable
+  ASCII text once outer whitespace is stripped; any other secret leaves the client
+  with no bearer. A refused secret logs a warning with the reason, naming the path
+  when something exists at it and never the file's content. The separate warning
+  for a group- or world-accessible file is unchanged and still comes first.
 - **`BasisRow` carries the recorded `content_hash`
   ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
   The shipped registries fill it from `basis_rows`. A third-party backend that leaves it
@@ -764,6 +775,31 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
+  coordinator's state directory spelled in another letter case.** A path is
+  already refused when its first component is `.coherence` in any letter case,
+  because a case-insensitive disk such as the macOS default maps every
+  spelling to the one directory. The name a symbolic link resolves to is now
+  held to the same rule. Before, a link inside the workspace whose target
+  spelled the directory in another case was accepted, so on such a disk a read
+  or write through it reached the coordinator's own state. Every path tool now
+  answers `invalid_path` for it, whether or not the directory exists yet.
+- **A bearer that is not printable ASCII text on one line is refused before any
+  request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
+  secret with a line break, tab, other control character or non-ASCII character,
+  as it already did for an empty one. A `.coherence/hook.secret` like that, or one
+  that is not UTF-8, makes `resolve_endpoint` raise `CoordinatorUnavailable`
+  naming the file. An endpoint built any other way with such a bearer is refused
+  when a request is made: `CoordinatorUnavailable` with `never_sent` set, and
+  nothing is sent.
+- **A FIFO at `CCS_REMOTE_SECRET_FILE` or `CCS_REMOTE_CA_FILE` no longer hangs
+  the client ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
+  A FIFO with no writer at the secret path blocked reading the remote-mode config,
+  and so constructing a `CoherentVolume`; at the CA path it blocked every https
+  request. A directory at the CA path left one descriptor open per request. Both
+  are now refused at once. A secret file that is not UTF-8 now leaves no bearer
+  and logs a warning, and a CA bundle that is not ASCII text raises
+  `TlsConfigError`.
 - **`--prepare-for-migration` stops the coordinator even when releasing grants
   fails partway.** After it answers, the drain releases every write grant
   still held and then stops the coordinator. A store read that raised during

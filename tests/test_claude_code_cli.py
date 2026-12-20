@@ -1574,6 +1574,28 @@ def test_resolve_endpoint_empty_secret(git_workspace: Path) -> None:
     assert "empty" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"SENTINEL-\nTOKEN", b"SENTINEL-\r\nTOKEN", b"SENTINEL-\tTOKEN", b"SENTINEL-\xffTOKEN", "SENTINEL-\u20acTOKEN".encode()],
+    ids=["lf", "crlf", "tab", "not_utf8", "non_ascii"],
+)
+def test_resolve_endpoint_refuses_a_secret_that_is_not_one_printable_line(
+    git_workspace: Path, content: bytes
+) -> None:
+    """hook.secret that a header cannot carry → CoordinatorUnavailable naming
+    the file, holding no part of the secret."""
+    coh = git_workspace / ".coherence"
+    coh.mkdir(parents=True, exist_ok=True, mode=0o700)
+    write_coordinator_pid_file(coh, 50000)
+    (coh / "hook.secret").write_bytes(content)
+    with pytest.raises(CoordinatorUnavailable) as excinfo:
+        resolve_endpoint(git_workspace)
+    refusal = excinfo.value
+    assert "hook.secret is not printable ASCII" in str(refusal)
+    assert refusal.__context__ is None and refusal.__cause__ is None
+    assert "SENTINEL" not in repr(refusal.args)
+
+
 def test_render_table_marks_a_holder_with_no_known_name(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

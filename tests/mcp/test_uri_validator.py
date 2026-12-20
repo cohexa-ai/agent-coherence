@@ -232,3 +232,47 @@ def test_symlink_to_coherence_dir_rejected(tmp_path: Path) -> None:
     (ws / "data").symlink_to(coherence, target_is_directory=True)
     with pytest.raises(UriValidationError):
         validate_uri("data/hook.secret", root=ws)
+
+
+@pytest.mark.parametrize("state_exists", [True, False], ids=["state-present", "state-not-yet-made"])
+@pytest.mark.parametrize(
+    ("link", "target", "uri"),
+    [
+        ("data/upper.md", "../.COHERENCE/hook.secret", "data/upper.md"),
+        ("data/mixed.md", "../.Coherence/tracked.yaml", "data/mixed.md"),
+        ("state", ".COHERENCE", "state/hook.secret"),
+        ("self", ".", "self/.COHERENCE/hook.secret"),
+        ("up", "..", "up/ws/.Coherence/hook.secret"),
+        ("data/abs.md", "{ws}/.Coherence/hook.secret", "data/abs.md"),
+    ],
+    ids=["file-upper", "file-mixed", "directory", "link-to-root", "link-above-root", "absolute"],
+)
+def test_a_link_into_coordinator_state_is_refused_in_any_letter_case(
+    tmp_path: Path, state_exists: bool, link: str, target: str, uri: str
+) -> None:
+    """A key naming ``.coherence`` is refused in any letter case, because a
+    case-insensitive disk maps every spelling to the one directory; the name a
+    link resolves to is held to the same rule. Before the directory exists, a
+    write through such a link would create it."""
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    if state_exists:
+        (ws / ".coherence").mkdir()
+        (ws / ".coherence" / "hook.secret").write_text("secret")
+    (ws / link).symlink_to(target.format(ws=ws.resolve()))
+
+    with pytest.raises(UriValidationError) as refused:
+        validate_uri(uri, root=ws)
+
+    assert str(refused.value) == "path resolves into coordinator state (.coherence/**) via a symlink"
+
+
+@pytest.mark.parametrize("target", ["../.coherence-notes/plan.md", "../coherence/plan.md", "../notes/.COHERENCE.md"])
+def test_a_link_to_a_name_that_only_resembles_coordinator_state_is_allowed(tmp_path: Path, target: str) -> None:
+    """Only a first component that is ``.coherence`` in some letter case is
+    state; a neighbour with a similar name is an ordinary workspace file."""
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    (ws / "data" / "alias.md").symlink_to(target)
+
+    assert validate_uri("data/alias.md", root=ws) == "data/alias.md"
