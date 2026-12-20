@@ -143,7 +143,7 @@ jobs:
       # this, _has_tsc() in tests/test_refactor_demo.py is False and all real
       # tsc end-to-end tests silently skip, leaving the demo's central
       # correctness claim unverified in CI.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "20"
 
@@ -211,7 +211,7 @@ jobs:
       # this, _has_tsc() in tests/test_refactor_demo.py is False and all real
       # tsc end-to-end tests silently skip, leaving the demo's central
       # correctness claim unverified in CI.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "20"
 
@@ -477,7 +477,7 @@ jobs:
       # After the plugin checkout, so its lockfile exists to key the npm
       # cache on. Node 22 because the plugin's `engines` require it (on 20,
       # `npm ci` warns EBADENGINE).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
           cache: npm
@@ -547,7 +547,7 @@ jobs:
           ref: ${{ steps.plugin_ref.outputs.ref }}
           path: _plugin_checkout
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: "22"
           cache: npm
