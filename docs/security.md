@@ -31,7 +31,10 @@ beyond loopback to an RFC-1918/4193 address (see the cross-host demo,
 unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
 (a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
 one line of printable ASCII text; otherwise no bearer is sent, and a warning
-gives the reason without the file's content.
+gives the reason without the file's content. The same text rule holds for a
+secret passed in code to `resolve_remote_endpoint`, for `.coherence/hook.secret`,
+and for any endpoint's bearer when a request is made: any other bearer raises
+`CoordinatorUnavailable` before anything is sent, and the error never holds it.
 
 **BYO substrate bindings (default OFF).** The optional `[coherent-row]` (Postgres)
 and `[coherent-object]` (S3) extras connect to the substrate you declare in a

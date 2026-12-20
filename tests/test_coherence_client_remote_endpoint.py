@@ -91,6 +91,70 @@ def test_resolve_remote_endpoint_rejects_empty(host, secret):
         resolve_remote_endpoint(host, 8080, secret)
 
 
+# --- a bearer that is not printable ASCII text on one line ------------------
+
+_SENTINEL = "SENTINEL0123456789abcdef"
+_UNSENDABLE = {
+    "cr": f"{_SENTINEL}\rX",
+    "lf": f"{_SENTINEL}\nX",
+    "crlf": f"{_SENTINEL}\r\nX: y",
+    "tab": f"{_SENTINEL}\tX",
+    "nul": f"{_SENTINEL}\x00X",
+    "delete": f"{_SENTINEL}\x7fX",
+    "latin1": f"{_SENTINEL}\u00e9",
+    "non_latin1": f"{_SENTINEL}\u20ac",
+}
+_unsendable = pytest.mark.parametrize("secret", list(_UNSENDABLE.values()), ids=list(_UNSENDABLE))
+
+
+def _send(endpoint, method):
+    if method == "get":
+        return cc.get(endpoint, "/status")
+    return cc.post(endpoint, "/hooks/pre-read", {"path": "x"})
+
+
+def _assert_bearer_kept_out(refusal, caplog):
+    assert type(refusal) is CoordinatorUnavailable
+    assert refusal.__context__ is None and refusal.__cause__ is None
+    for text in (str(refusal), repr(refusal.args), repr(vars(refusal))):
+        assert _SENTINEL not in text
+    for record in caplog.records:
+        assert _SENTINEL not in record.getMessage()
+
+
+@_unsendable
+def test_resolve_remote_endpoint_refuses_a_bearer_that_is_not_one_printable_line(caplog, secret):
+    with caplog.at_level(logging.DEBUG), pytest.raises(CoordinatorUnavailable) as refused:
+        resolve_remote_endpoint("127.0.0.1", 8080, secret, env={})
+    assert "printable ASCII" in str(refused.value)
+    _assert_bearer_kept_out(refused.value, caplog)
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+@_unsendable
+def test_request_refuses_a_bearer_that_is_not_one_printable_line(monkeypatch, caplog, method, secret):
+    sent = []
+    monkeypatch.setattr(cc, "_execute", sent.append)
+    with caplog.at_level(logging.DEBUG), pytest.raises(CoordinatorUnavailable) as refused:
+        _send(CoordinatorEndpoint(port=8080, bearer=secret), method)
+    assert sent == []
+    assert refused.value.never_sent is True
+    _assert_bearer_kept_out(refused.value, caplog)
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_request_carries_a_printable_bearer_unchanged(monkeypatch, method):
+    sent = []
+    monkeypatch.setattr(cc, "_execute", lambda req: sent.append(req) or {"ok": True})
+    bearer = "Az09 -._~+/=!" * 4
+    _send(CoordinatorEndpoint(port=8080, bearer=bearer), method)
+    [req] = sent
+    expected = {"Authorization": f"Bearer {bearer}", "Host": "127.0.0.1"}
+    if method == "post":
+        expected["Content-type"] = "application/json"
+    assert req.headers == expected
+
+
 # --- RemoteCoordinatorConfig: default OFF ----------------------------------
 
 def test_flag_off_by_default():
