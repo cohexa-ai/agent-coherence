@@ -224,6 +224,7 @@ def test_unusable_secret_is_refused_without_logging_it(tmp_path, caplog, content
     assert reason in warning
     assert str(path) in warning
     for record in caplog.records:
+        assert all(isinstance(arg, str) for arg in record.args)
         assert _TOKEN[:16] not in record.getMessage()
         assert _TOKEN[16:] not in record.getMessage()
 
@@ -247,17 +248,25 @@ def test_secret_pasted_in_place_of_a_path_is_never_logged(tmp_path, caplog, monk
     monkeypatch.chdir(tmp_path)
     assert _secret_from(_TOKEN, caplog) is None
     [warning] = _warnings(caplog)
-    assert "names no existing file" in warning
+    assert "could not be read" in warning
     for record in caplog.records:
         assert _TOKEN not in record.getMessage()
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads a 0o000 file")
-def test_unreadable_secret_file_is_named(tmp_path, caplog):
-    path = _secret_file(tmp_path, _TOKEN.encode(), 0o000)
-    assert _secret_from(path, caplog) is None
+@pytest.mark.parametrize("locked", ["file", "directory"])
+def test_unreadable_secret_file_gives_the_reason(tmp_path, caplog, locked):
+    home = tmp_path / "home"
+    home.mkdir()
+    path = _secret_file(home, _TOKEN.encode(), 0o000 if locked == "file" else 0o600)
+    os.chmod(home, 0o000 if locked == "directory" else 0o700)
+    try:
+        assert _secret_from(path, caplog) is None
+    finally:
+        os.chmod(home, 0o700)
     [warning] = _warnings(caplog)
-    assert "could not be read" in warning and str(path) in warning
+    assert "could not be read" in warning
+    assert (str(path) in warning) == (locked == "file")
 
 
 @pytest.mark.parametrize("env", [{}, {"CCS_REMOTE_SECRET_FILE": "  "}], ids=["unset", "blank"])

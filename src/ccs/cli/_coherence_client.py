@@ -411,7 +411,6 @@ def _read_ca_bundle(ca_file: str) -> str:
     try:
         fd = open_regular(Path(ca_file))
     except LinkRefused as exc:
-        # The typed errors already carry the path, so their text is not repeated.
         raise TlsConfigError(
             f"CCS_REMOTE_CA_FILE {ca_file!r} is a symlink, and symlinks are refused; "
             "point it at a regular, readable PEM file",
@@ -780,16 +779,16 @@ class RemoteCoordinatorConfig:
         try:
             return _read_remote_secret(secret_path)
         except _SecretRefused as refusal:
-            if os.path.lexists(secret_path):
-                logger.warning(
-                    "CCS_REMOTE_SECRET_FILE %s was not read (%s); no bearer will be sent",
-                    secret_path,
-                    refusal,
-                )
-            else:
-                # The value may be the secret itself pasted in place of a path.
-                logger.warning("CCS_REMOTE_SECRET_FILE names no existing file; no bearer will be sent")
-            return None
+            # Only the reason's text is logged, so no record keeps the exception alive.
+            reason = str(refusal)
+        if os.path.lexists(secret_path):
+            logger.warning(
+                "CCS_REMOTE_SECRET_FILE %s was not read (%s); no bearer will be sent", secret_path, reason
+            )
+        else:
+            # The value may be the secret itself pasted in place of a path.
+            logger.warning("CCS_REMOTE_SECRET_FILE was not read (%s); no bearer will be sent", reason)
+        return None
 
 
 class _SecretRefused(Exception):
@@ -819,7 +818,7 @@ def _read_remote_secret(secret_path: str) -> str:
                 )
             secret = handle.read().strip()
     except UnicodeDecodeError:
-        # The decode error's repr carries the bytes read, so it is never chained.
+        # No part of the file may reach the refusal or a traceback of it.
         raise _SecretRefused("it is not UTF-8 text") from None
     except OSError as exc:
         raise _SecretRefused(f"it could not be read: {exc.strerror or type(exc).__name__}") from exc

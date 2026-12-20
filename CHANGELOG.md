@@ -731,8 +731,8 @@ Alpha — APIs may change before `v1.0`.
   and so constructing a `CoherentVolume`; at the CA path it blocked every https
   request. A directory at the CA path left one descriptor open per request. Both
   are now refused at once. A secret file that is not UTF-8 now leaves no bearer
-  instead of raising `UnicodeDecodeError`, and a CA bundle that is not ASCII text
-  raises `TlsConfigError` instead of `TypeError`.
+  and logs a warning, and a CA bundle that is not ASCII text raises
+  `TlsConfigError`.
 - **`--prepare-for-migration` stops the coordinator even when releasing grants
   fails partway.** After it answers, the drain releases every write grant
   still held and then stops the coordinator. A store read that raised during
