@@ -12,7 +12,7 @@ and how to verify the cryptographic provenance of a published wheel.
 The core `agent-coherence` package and its `[diagnose]` extra make **zero
 outbound network requests** in v0 — no telemetry, no submission code, no phoning
 home. Exactly three capabilities make deliberate, opt-in, **user-configured**
-outbound connections, and nothing else does: cross-host coordinator mode, the
+outbound connections, and nothing else does: remote coordinator mode, the
 bring-your-own-substrate bindings, and a coordinator that keeps its state in
 Postgres (all three below). Each connects only to an endpoint you configure —
 never the internet at large, never an agent-coherence-controlled host.
@@ -21,7 +21,7 @@ If you find outbound traffic from this package that is none of those three
 opt-in paths, please [open a security advisory](https://github.com/Cohexa-ai/agent-coherence/security/advisories)
 — it would be a bug.
 
-**Cross-host mode (default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
+**Remote mode (default OFF).** Setting `CCS_REMOTE_COORDINATOR=1` and pointing
 a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT` /
 `CCS_REMOTE_SECRET_FILE`) makes the client open connections to that
 **user-configured, private-range coordinator endpoint** — never the internet, and
@@ -55,7 +55,7 @@ rely on egress control. The coordinator itself still receives metadata only (a
 content hash, never your bytes); the bytes live in your substrate, which is the
 whole point.
 
-**Coordinator state in Postgres (default OFF).** A coordinator started with
+**Coordinator state in Postgres (experimental, default OFF).** A coordinator started with
 `CCS_REGISTRY_URL` set and not empty keeps its state in a Postgres store you
 provision, and connects to the server that URL names — your own database, never
 an agent-coherence-controlled host. It needs the `[coherent-row]` extra. The

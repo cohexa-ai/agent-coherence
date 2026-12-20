@@ -4499,9 +4499,9 @@ class CoordinatorService:
         writes, that hold makes the emitted signals match the holders that
         existed at the instant of removal — a grant established between the
         enumeration and the remove can neither be missed nor phantom-signalled.
-        On a store coordinators on other hosts share, the hold serializes this
-        process only: a grant made on another host between the enumeration and
-        the removal gets no signal, a holder released there in between is
+        On a store other processes also write, the hold serializes this
+        process only: a grant made by another process between the enumeration
+        and the removal gets no signal, a holder released there in between is
         still signalled, and a commit landing in between leaves the signals
         naming the version read before it.
         """
