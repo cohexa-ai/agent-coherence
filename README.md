@@ -1,5 +1,7 @@
 # agent-coherence
 
+Website: [agent-coherence.dev](https://agent-coherence.dev/?utm_source=github&utm_medium=readme&utm_campaign=agent-coherence-repo)
+
 **`agent-coherence` stops one agent from silently clobbering another's work on a shared `plan.md`, store key, or `memory.json` — a vendor-neutral MESI + optimistic-concurrency coordinator for agent state on a single host, with the safety invariants machine-checked in TLA+.**
 
 Two agents share an artifact — a `plan.md`, a store key, a `memory.json`. One reads it and works; meanwhile a peer commits a newer version; the first writes back anyway. Last write wins, the peer's work is silently gone, nothing errors, and every downstream decision builds on the wrong version.
