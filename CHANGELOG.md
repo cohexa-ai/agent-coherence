@@ -715,6 +715,16 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **The effect fence's verification read no longer registers a row or grants
+  SHARED for a path the coordinator has no record of
+  ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).**
+  A `pre-read` with `verify_only` on a tracked path with no row took the
+  first-observation branch, registered the path at version 1 and granted the
+  caller SHARED, so the fence compared its captured pair against a row its own
+  check had just made and could proceed for an input the coordinator had never
+  seen. It now answers `fresh` with no version and leaves the registry alone.
+  The fence reads that as version 0 and holds `version_unconfirmed`. A plain
+  `pre-read` still seeds version 1 as before.
 - **`--prepare-for-migration` stops the coordinator even when releasing grants
   fails partway.** After it answers, the drain releases every write grant
   still held and then stops the coordinator. A store read that raised during

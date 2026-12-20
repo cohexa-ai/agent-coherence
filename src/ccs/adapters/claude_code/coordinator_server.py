@@ -2953,6 +2953,13 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         artifact_id = find_requested(coordinator, name)
 
+        if artifact_id is None and verify_only:
+            # #792: a fence verification read must not register a row or grant
+            # SHARED. Answering with no version reads as version 0, so the
+            # fence holds version_unconfirmed instead of comparing against a
+            # row its own check just made.
+            return {"status": "fresh"}
+
         if artifact_id is None:
             # First observation per KTD-9 — seed v1 with the on-disk hash if
             # the caller supplied one, else use a sentinel.
