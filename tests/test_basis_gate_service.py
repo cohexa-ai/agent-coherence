@@ -31,6 +31,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.adapters.base import CoherenceAdapterCore
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.service import (
     BASIS_MAX_MEMBERS,
@@ -1154,23 +1155,87 @@ def test_a_member_built_from_bytes_no_longer_recorded_holds_and_writes_nothing(s
     assert landed.answer.committed == CommittedTarget("plan.md", 3)
 
 
-def test_a_commit_naming_no_hash_leaves_the_older_hash_recorded(service) -> None:
-    """The limit the guide states: a commit() that passes no hash keeps the
-    previous one, so the current bytes' hash holds and the older bytes' hash
-    proceeds and lands."""
+def test_a_commit_naming_no_hash_records_the_hash_of_its_body(service) -> None:
+    """A commit() that passes no hash records the hash of the body it commits,
+    never the previous commit's hash: a member naming the older bytes' hash
+    holds and writes nothing, and one naming the committed bytes' hash lands."""
     plan = _artifact(service, "plan.md", "old")
     out = _artifact(service, "out.md")
     peer = uuid4()
     service.fetch(FetchRequest(artifact_id=plan, requesting_agent_id=peer, requested_at_tick=1))
     service.write(agent_id=peer, artifact_id=plan)
-    service.commit(agent_id=peer, artifact_id=plan, content="old + peer line")
+    committed, _ = service.commit(agent_id=peer, artifact_id=plan, content="old + peer line")
     current, target = _record(service, plan, out)
+    moved = (MovedMember("plan.md", 2, 2, BASIS_MEMBER_CONTENT_DIFFERS),)
 
-    assert service.check_basis([_hashed(current, "old + peer line")]).moved == (
+    recorded = compute_content_hash("old + peer line")
+    assert committed.content_hash == service.basis_member(plan).content_hash == recorded
+    stale = [_hashed(current, "old")]
+    assert service.check_basis(stale).moved == moved
+    held = _commit(service, stale, target, body="built from old")
+    assert (held.answer.answer, held.answer.moved, held.answer.target) == (ANSWER_HOLD, moved, None)
+    assert held.artifact is None and _version(service, out) == 1
+    landed = _commit(service, [_hashed(current, "old + peer line")], target, body="built from new")
+    assert landed.answer.committed == CommittedTarget("out.md", 2)
+
+
+def _holding_writer(service: CoordinatorService, artifact_id: UUID) -> UUID:
+    writer = uuid4()
+    service.fetch(
+        FetchRequest(artifact_id=artifact_id, requesting_agent_id=writer, requested_at_tick=1)
+    )
+    service.write(agent_id=writer, artifact_id=artifact_id)
+    return writer
+
+
+def test_a_commit_given_a_hash_records_that_hash_not_its_body(service) -> None:
+    """A caller that commits a stand-in body passes the hash of the bytes it
+    wrote, and that hash is the one recorded."""
+    plan = _artifact(service, "plan.md", "old")
+    writer = _holding_writer(service, plan)
+    written = compute_content_hash("the bytes on disk")
+
+    committed, _ = service.commit(
+        agent_id=writer, artifact_id=plan, content="", content_hash=written
+    )
+
+    assert committed.content_hash == service.basis_member(plan).content_hash == written
+
+
+def test_a_body_that_cannot_be_hashed_leaves_the_commit_undone(service) -> None:
+    """The hash is taken before the commit changes any state, so a body that
+    cannot be hashed leaves the version, the grant and the transient as they were."""
+    plan = _artifact(service, "plan.md", "old")
+    writer = _holding_writer(service, plan)
+    held = service.registry.get_agent_state(plan, writer)
+    assert held in {MESIState.EXCLUSIVE, MESIState.MODIFIED}
+
+    with pytest.raises(UnicodeEncodeError):
+        service.commit(agent_id=writer, artifact_id=plan, content="bad \ud800")
+
+    assert _version(service, plan) == 1
+    assert service.registry.get_agent_transient(plan, writer) is None
+    assert service.registry.get_agent_state(plan, writer) == held
+
+
+def test_an_adapter_write_records_the_hash_of_what_it_wrote() -> None:
+    """The framework adapters commit without a hash. After an adapter write, a
+    member naming the hash of the bytes from before it holds, and one naming
+    the hash of the bytes it wrote proceeds."""
+    core = CoherenceAdapterCore()
+    core.register_agent("writer")
+    plan = core.coordinator.register_artifact(
+        name="plan.md", content="old", content_hash=compute_content_hash("old")
+    ).id
+    written = core.write(agent_name="writer", artifact_id=plan, content="new", now_tick=1)
+    (current,) = _record(core.coordinator, plan)
+
+    recorded = core.coordinator.basis_member(plan).content_hash
+    assert written.content_hash == recorded == compute_content_hash("new")
+    assert core.coordinator.check_basis([_hashed(current, "old")]).moved == (
         MovedMember("plan.md", 2, 2, BASIS_MEMBER_CONTENT_DIFFERS),
     )
-    landed = _commit(service, [_hashed(current, "old")], target, body="built from old")
-    assert landed.answer.committed == CommittedTarget("out.md", 2)
+    assert core.coordinator.check_basis([_hashed(current, "new")]).answer == ANSWER_PROCEED
 
 
 @pytest.mark.parametrize("recorded", [None, "", "f" * 64], ids=["none", "empty", "sentinel"])
