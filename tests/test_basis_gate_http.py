@@ -667,15 +667,56 @@ def test_the_valid_body_the_malformed_cases_start_from_is_answered(
     assert status == 200 and answer["answer"] == "hold", answer
 
 
-def test_a_hook_route_still_accepts_an_uppercase_content_hash(desk: _PlanDesk) -> None:
-    """Only a basis commit holds the hash it records to lowercase: the hook
-    routes keep their own validator, which accepts uppercase hex."""
-    who = _claimed(desk.client)
-    _read_file(desk, who, _PATH)
+def _first_read_records(desk: _PlanDesk, who: _Session, sent: str) -> None:
+    status, answer = _post(desk, "/hooks/pre-read", who, path=_PATH, content_hash=sent)
+    assert status == 200 and answer["status"] == "fresh", answer
 
+
+def _edit_records(desk: _PlanDesk, who: _Session, sent: str) -> None:
+    _read_file(desk, who, _PATH)
+    status, edit = _post(desk, "/hooks/pre-edit", who, path=_PATH)
+    assert status == 200 and edit.get("ok") is True, edit
+    status, done = _post(desk, "/hooks/post-edit", who, path=_PATH, success=True, content_hash=sent)
+    assert status == 200 and done.get("ok") is True, done
+
+
+def _cas_edit_records(desk: _PlanDesk, who: _Session, sent: str) -> None:
+    _read_file(desk, who, _PATH)
     assert _post(
-        desk, "/hooks/post-edit-cas", who, path=_PATH, expected_version=1, content_hash="A" * 64,
+        desk, "/hooks/post-edit-cas", who, path=_PATH, expected_version=1, content_hash=sent,
     ) == (200, {"ok": True, "version": 2})
+
+
+def _restore_records(desk: _PlanDesk, who: _Session, sent: str) -> None:
+    write = {"member_path": _PATH, "fingerprint": sent}
+    status, checkpoint = _post(
+        desk, "/workspace/checkpoint", who, name="before", window_min=1.0, window_max=1.0,
+        members=[{**write, "native_token": "v1", "captured_at": 1.0}])
+    assert status == 200 and checkpoint["ok"] is True, checkpoint
+    status, answer = _post(
+        desk, "/workspace/restore/register", who, checkpoint_id=checkpoint["checkpoint_id"],
+        writes=[write])
+    assert status == 200 and answer["ok"] is True, answer
+
+
+@pytest.mark.parametrize("sent", [_V1_HASH.upper(), _V1_HASH + "\n"], ids=["uppercase", "newline"])
+@pytest.mark.parametrize("records", [
+    _first_read_records, _edit_records, _cas_edit_records, _restore_records,
+], ids=["first-pre-read", "post-edit", "post-edit-cas", "restore-register"])
+def test_a_hash_a_hook_route_records_as_sent_holds_a_member_naming_the_same_bytes(
+    desk: _PlanDesk, records: Callable[[_PlanDesk, _Session, str], None], sent: str,
+) -> None:
+    """Only a basis commit holds the hash it records to lowercase: the hook
+    routes keep their own validator, which accepts uppercase hex and a
+    trailing newline and records the hash as sent. A member naming the
+    lowercase hash of the same bytes then holds."""
+    who = _claimed(desk.client)
+    records(desk, who, sent)
+
+    (row,) = desk.coordinator.registry.basis_rows([], [_PATH])
+    assert row.content_hash == sent
+    assert _check(desk, who, [_member(_PATH, row.version, content_hash=_V1_HASH)]) == _rederive(
+        _moved(_PATH, row.version, row.version, "basis_member_content_differs"))
 
 
 # -- a body a CoherentVolume sends -------------------------------------------
