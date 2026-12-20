@@ -623,6 +623,10 @@ _MALFORMED_COMMIT_ONLY: dict[str, tuple[Callable[[dict], None], str]] = {
             _with_target(_member(_PATH, 1, content_hash=bad)), "target: content_hash")
         for name, bad in _BAD_HASHES.items()
     },
+    **{
+        f"content_hash {name}": (_set("content_hash", bad), "content_hash")
+        for name, bad in _BAD_HASHES.items()
+    },
     "target names a hash its member does not": (_naming(None, _V1_HASH), _DISAGREES),
     "member names a hash its target does not": (_naming(_V1_HASH, None), _DISAGREES),
     "target and member name different hashes": (_naming(_V1_HASH, "a" * 64), _DISAGREES),
@@ -663,6 +667,17 @@ def test_the_valid_body_the_malformed_cases_start_from_is_answered(
     status, answer = desk.client.post(route, _valid_body(route))
 
     assert status == 200 and answer["answer"] == "hold", answer
+
+
+def test_a_hook_route_still_accepts_an_uppercase_content_hash(desk: _PlanDesk) -> None:
+    """Only a basis commit holds the hash it records to lowercase: the hook
+    routes keep their own validator, which accepts uppercase hex."""
+    who = _claimed(desk.client)
+    _read_file(desk, who, _PATH)
+
+    assert _post(
+        desk, "/hooks/post-edit-cas", who, path=_PATH, expected_version=1, content_hash="A" * 64,
+    ) == (200, {"ok": True, "version": 2})
 
 
 # -- a body a CoherentVolume sends -------------------------------------------

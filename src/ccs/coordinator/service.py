@@ -88,7 +88,7 @@ from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.hashing import compute_content_hash
 from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.states import MESIState, TransientState
-from ccs.core.substrate import RestoreTier, sha256_hex
+from ccs.core.substrate import SHA256_HEX_RE, RestoreTier, sha256_hex
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_DECLINED,
@@ -4852,10 +4852,13 @@ def _with_target(
 
 def _commit_hash(content: bytes | str | None, content_hash: str | None) -> str:
     """The hash a commit records: the given one, or the content's. Neither,
-    or two that disagree, is a malformed call."""
+    two that disagree, or a given one no member could name (not 64
+    lowercase hex) is a malformed call."""
     if content is None:
         if content_hash is None:
             raise ValueError("a commit under a basis needs content or content_hash")
+        if not (isinstance(content_hash, str) and SHA256_HEX_RE.match(content_hash)):
+            raise ValueError(f"content_hash must be 64 lowercase hex characters, got {content_hash!r}")
         return content_hash
     computed = _body_hash(content)
     if content_hash is not None and content_hash != computed:

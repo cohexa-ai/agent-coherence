@@ -617,6 +617,12 @@ def test_a_handed_off_giver_is_fenced_and_the_successors_win_labels_the_handoff(
 
 
 _TARGET_DISAGREES = "the target names a member but disagrees"
+#: Written hashes a commit given no body refuses: none is a hash a member can name.
+_BAD_WRITTEN_HASHES = {
+    "written hash in uppercase": "A" * 64,
+    "written hash with a trailing newline": "a" * 64 + "\n",
+    "written hash not hex": "not-a-hash",
+}
 
 
 @pytest.mark.parametrize(
@@ -630,6 +636,7 @@ _TARGET_DISAGREES = "the target names a member but disagrees"
         ("expected version is not the target's", "but expected at version 2"),
         ("neither content nor hash", "needs content or content_hash"),
         ("content and hash disagree", "content_hash is not the hash of content"),
+        *((case, "64 lowercase hex") for case in _BAD_WRITTEN_HASHES),
     ],
 )
 def test_a_malformed_commit_raises(service, case: str, message: str) -> None:
@@ -656,6 +663,8 @@ def test_a_malformed_commit_raises(service, case: str, message: str) -> None:
         content = None
     elif case == "content and hash disagree":
         content_hash = compute_content_hash("another body")
+    elif case in _BAD_WRITTEN_HASHES:
+        content, content_hash = None, _BAD_WRITTEN_HASHES[case]
 
     with pytest.raises(ValueError, match=message):
         service.commit_if_basis(
@@ -1077,10 +1086,10 @@ def test_a_resolve_hook_target_without_registration_is_compared_by_version(
     target = BasisMember("approvals.json", 1)
 
     won = service.commit_if_basis(
-        basis, target, 1, agent_id=uuid4(), content_hash="h3", resolve=_hook(registry)
+        basis, target, 1, agent_id=uuid4(), content_hash="3" * 64, resolve=_hook(registry)
     )
     again = service.commit_if_basis(
-        basis, target, 1, agent_id=uuid4(), content_hash="h4", resolve=_hook(registry)
+        basis, target, 1, agent_id=uuid4(), content_hash="4" * 64, resolve=_hook(registry)
     )
 
     assert won.answer.committed == CommittedTarget("approvals.json", 2)
@@ -1101,7 +1110,7 @@ def test_a_member_registered_again_before_a_resolved_commit_holds_replaced(sqlit
     registry.resolve_or_register("brief.md", "h2")
 
     result = service.commit_if_basis(
-        basis, target, 1, agent_id=uuid4(), content_hash="h3", resolve=_hook(registry)
+        basis, target, 1, agent_id=uuid4(), content_hash="3" * 64, resolve=_hook(registry)
     )
 
     assert result.answer.answer == ANSWER_HOLD

@@ -250,7 +250,7 @@ from ccs.core.fence import (
 )
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile
 from ccs.core.states import MESIState
-from ccs.core.substrate import ArbitrationTier, RestoreTier
+from ccs.core.substrate import SHA256_HEX_RE, ArbitrationTier, RestoreTier
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_OVERTAKEN,
@@ -4067,11 +4067,14 @@ def _read_basis_target(
 
 
 def _commit_hash_error(content_hash: object) -> str | None:
-    """The 400 text for a commit's ``content_hash``, required as on
-    ``/hooks/post-edit-cas`` and named when missing, or ``None``."""
+    """The 400 text for a commit's ``content_hash``, or ``None``: required,
+    named when missing, and 64 lowercase hex like a member's, so every hash
+    a commit records is one a member can name."""
     if content_hash is None:
         return "missing content_hash"
-    return validate_content_hash(content_hash, required=True)
+    if isinstance(content_hash, str) and SHA256_HEX_RE.match(content_hash):
+        return None
+    return "content_hash must be 64 lowercase hex characters (sha-256)"
 
 
 def _read_basis_request(
@@ -4242,7 +4245,7 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Request: ``/basis/check``'s, plus ``"target"`` (described like a member;
     its ``version`` is the expected target version) and ``"content_hash"``
-    (64 hex, the hash of the bytes written). A target that names a member
+    (64 lowercase hex, the hash of the bytes written). A target that names a member
     must be that member, its content hash included; any other target is
     compared on the hash it names. Answers, HTTP 200:
 
