@@ -228,6 +228,9 @@ Alpha — APIs may change before `v1.0`.
   unbound. The SQLite registry
   declares no shared store and the in-memory registry declares nothing, so
   their caching is unchanged. The Real Postgres job runs the binding's tests.
+  Experimental and off by default: one coordinator per workspace and per
+  tenant; the one Postgres primary is a single point of failure that nothing
+  here replicates or fails over.
 - **An effect-outcome record: a caller that drives a side effect outside the
   library (a payment, a deploy, a message) records it under a key it owns
   before the effect runs, so a retry after a timeout or a crash learns that the
