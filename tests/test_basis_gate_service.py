@@ -1179,6 +1179,45 @@ def test_a_commit_naming_no_hash_records_the_hash_of_its_body(service) -> None:
     assert landed.answer.committed == CommittedTarget("out.md", 2)
 
 
+def _holding_writer(service: CoordinatorService, artifact_id: UUID) -> UUID:
+    writer = uuid4()
+    service.fetch(
+        FetchRequest(artifact_id=artifact_id, requesting_agent_id=writer, requested_at_tick=1)
+    )
+    service.write(agent_id=writer, artifact_id=artifact_id)
+    return writer
+
+
+def test_a_commit_given_a_hash_records_that_hash_not_its_body(service) -> None:
+    """A caller that commits a stand-in body passes the hash of the bytes it
+    wrote, and that hash is the one recorded."""
+    plan = _artifact(service, "plan.md", "old")
+    writer = _holding_writer(service, plan)
+    written = compute_content_hash("the bytes on disk")
+
+    committed, _ = service.commit(
+        agent_id=writer, artifact_id=plan, content="", content_hash=written
+    )
+
+    assert committed.content_hash == service.basis_member(plan).content_hash == written
+
+
+def test_a_body_that_cannot_be_hashed_leaves_the_commit_undone(service) -> None:
+    """The hash is taken before the commit changes any state, so a body that
+    cannot be hashed leaves the version, the grant and the transient as they were."""
+    plan = _artifact(service, "plan.md", "old")
+    writer = _holding_writer(service, plan)
+    held = service.registry.get_agent_state(plan, writer)
+    assert held in {MESIState.EXCLUSIVE, MESIState.MODIFIED}
+
+    with pytest.raises(UnicodeEncodeError):
+        service.commit(agent_id=writer, artifact_id=plan, content="bad \ud800")
+
+    assert _version(service, plan) == 1
+    assert service.registry.get_agent_transient(plan, writer) is None
+    assert service.registry.get_agent_state(plan, writer) == held
+
+
 def test_an_adapter_write_records_the_hash_of_what_it_wrote() -> None:
     """The framework adapters commit without a hash. After an adapter write, a
     member naming the hash of the bytes from before it holds, and one naming
@@ -1188,9 +1227,11 @@ def test_an_adapter_write_records_the_hash_of_what_it_wrote() -> None:
     plan = core.coordinator.register_artifact(
         name="plan.md", content="old", content_hash=compute_content_hash("old")
     ).id
-    core.write(agent_name="writer", artifact_id=plan, content="new", now_tick=1)
+    written = core.write(agent_name="writer", artifact_id=plan, content="new", now_tick=1)
     (current,) = _record(core.coordinator, plan)
 
+    recorded = core.coordinator.basis_member(plan).content_hash
+    assert written.content_hash == recorded == compute_content_hash("new")
     assert core.coordinator.check_basis([_hashed(current, "old")]).moved == (
         MovedMember("plan.md", 2, 2, BASIS_MEMBER_CONTENT_DIFFERS),
     )
