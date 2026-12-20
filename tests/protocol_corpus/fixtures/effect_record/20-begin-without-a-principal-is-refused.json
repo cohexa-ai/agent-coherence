@@ -1,0 +1,37 @@
+{
+  "name": "effect-record-begin-without-a-principal-is-refused",
+  "description": "REFUSED, principal absent. A begin for a session nobody claimed, sent with no principal header. The effect routes refuse an absent principal for any identity, claimed or not, before the registry is read.",
+  "setup": {
+    "tracked": [
+      "plan.md"
+    ],
+    "files": {
+      "plan.md": "# Plan\n"
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-begin",
+    "body": {
+      "session_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "key": "corpus-effect-key",
+      "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+      "basis": [
+        {
+          "path": "plan.md",
+          "version": 1
+        }
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": "missing Coherence-Caller-Principal header: this route requires the caller principal that POST /principal/claim bound to the session_id it names (caller_principal_absent)",
+      "reason": "caller_principal_absent"
+    }
+  },
+  "backends": [
+    "python"
+  ]
+}
