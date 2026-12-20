@@ -1488,7 +1488,8 @@ R14_CREDENTIAL = BackendConnectObligation(
         "FILE — never inline env or config literal."
     ),
     discipline=(
-        "Mirror the CCS_REMOTE_SECRET_FILE reader's O_NOFOLLOW open + mode-check + "
+        "Mirror the CCS_REMOTE_SECRET_FILE reader's regular-file-only open "
+        "(O_NOFOLLOW | O_NONBLOCK, then an fstat type check) + mode-check + "
         "single-read discipline (a trust anchor is the same attack class as the "
         "bearer file: a symlink swap between check and read must not be possible)."
     ),

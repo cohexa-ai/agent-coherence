@@ -417,6 +417,16 @@ Alpha — APIs may change before `v1.0`.
 
 ### Changed
 
+- **The remote secret and CA files must be regular files
+  ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
+  `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` are refused at once when they
+  name a symlink, FIFO or pipe, socket, device or directory. On macOS this now
+  includes process substitution (`<(...)`), which yields a pipe; write the content
+  to a file instead. A CA bundle with no certificate text (empty or whitespace only)
+  raises `TlsConfigError` naming the path. The secret must be one line of printable
+  ASCII text once outer whitespace is stripped; any other secret leaves the client
+  with no bearer. Each refused secret logs one warning with the reason, naming the
+  path when something exists at it and never the file's content.
 - **`BasisRow` carries the recorded `content_hash`
   ([#795](https://github.com/Cohexa-ai/agent-coherence/issues/795)).**
   The shipped registries fill it from `basis_rows`. A third-party backend that leaves it
@@ -715,6 +725,14 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **A FIFO at `CCS_REMOTE_SECRET_FILE` or `CCS_REMOTE_CA_FILE` no longer hangs
+  the client ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).**
+  A FIFO with no writer at the secret path blocked reading the remote-mode config,
+  and so constructing a `CoherentVolume`; at the CA path it blocked every https
+  request. A directory at the CA path left one descriptor open per request. Both
+  are now refused at once. A secret file that is not UTF-8 now leaves no bearer
+  instead of raising `UnicodeDecodeError`, and a CA bundle that is not ASCII text
+  raises `TlsConfigError` instead of `TypeError`.
 - **`--prepare-for-migration` stops the coordinator even when releasing grants
   fails partway.** After it answers, the drain releases every write grant
   still held and then stops the coordinator. A store read that raised during
