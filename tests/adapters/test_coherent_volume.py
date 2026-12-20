@@ -2356,9 +2356,9 @@ def test_identical_rewrite_skips_filesystem_write(
         calls = {"n": 0}
         real_replace = cv_mod.os.replace
 
-        def counting_replace(src: object, dst: object) -> None:
+        def counting_replace(src: object, dst: object, **dir_fds: object) -> None:
             calls["n"] += 1
-            real_replace(src, dst)
+            real_replace(src, dst, **dir_fds)
 
         monkeypatch.setattr(cv_mod.os, "replace", counting_replace)
         vol.write("data/x.txt", b"committed")  # identical bytes -> no-op skip
@@ -2434,9 +2434,9 @@ def test_no_op_skip_not_taken_when_disk_file_missing(
         calls = {"n": 0}
         real_replace = cv_mod.os.replace
 
-        def counting_replace(src: object, dst: object) -> None:
+        def counting_replace(src: object, dst: object, **dir_fds: object) -> None:
             calls["n"] += 1
-            real_replace(src, dst)
+            real_replace(src, dst, **dir_fds)
 
         monkeypatch.setattr(cv_mod.os, "replace", counting_replace)
         vol.write("data/x.txt", b"committed")  # same bytes, but the file is GONE

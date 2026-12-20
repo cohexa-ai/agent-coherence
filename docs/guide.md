@@ -1845,6 +1845,28 @@ It sends nothing and never raises.
 `vol.root` is the workspace root as the volume resolved it at construction
 (absolute, symlinks followed); it never changes.
 
+**The coordinator's state directory is never a workspace file.** Every
+`CoherentVolume` method that takes a path raises `WorkspacePathRefused` (from
+`ccs.core.exceptions`, a `CoherenceError` with `reason`
+`"workspace_path_refused"`) for a path that resolves into `.coherence`, in any
+letter case, before it sends anything, and so do `check_basis` and
+`commit_if_basis` for a basis member that names one. The volume also opens
+every file from the root one directory at a time without following a link,
+so a link on the path that its resolve did not follow (one put there since,
+or one that loops) is refused (`kind` `"link_on_path"`), as is the state
+directory reached under another name (`kind` `"coordinator_state"`); nothing
+is read or written through either. Like a disk error, such a refusal can come
+after the operation sent a request: a `write()` gives its write grant back,
+a multi-file `atomic_publish` raises `PublishMaterializationError` with the
+refusal as its cause, and a single-file `atomic_publish` raises the refusal
+itself, after the coordinator recorded the commit. Links your own path spells
+are followed once, as before. A write's staging file has a random name beside
+the target (`<name>.<16 hex digits>.tmp`), and a FIFO or device reads as a
+missing file rather than blocking. Opening each directory reads it, so the
+volume needs read permission on the root and on every directory on a file's
+path: one you may search but not list answers `PermissionError`. See
+[Coordinator state through a `CoherentVolume`](security.md#coordinator-state-through-a-coherentvolume).
+
 `write()` returns a `WriteResult` (from `ccs.adapters.coherent_volume`). Its
 `disk_differs` is `True` when the coordinator reported, as it admitted the
 write's grant request, that the file held bytes it had not recorded, and the
@@ -7964,7 +7986,14 @@ Denials are machine-readable: an agent parses the typed payload (for example
 blindly. The server validates every file URI — path traversal and any access to
 the coordinator's own state directory, named in any letter case or reached
 through a symbolic link, are rejected with `invalid_path` — and fails closed on IO
-errors. Strict-mode, managed-path scoped.
+errors. The volume then applies the same `.coherence` rule to the path it
+resolves itself and opens that path without following a link. Every path tool
+but `swg_effect_begin` answers the volume's refusal as `invalid_path` too, with
+a detail that names neither the path nor the workspace root;
+`swg_effect_begin` answers a basis member the volume refuses as
+`effect_input_invalid` with `input: basis` (see
+[Coordinator state through a `CoherentVolume`](security.md#coordinator-state-through-a-coherentvolume)).
+Strict-mode, managed-path scoped.
 
 **`swg_gate` is a verdict, not a record.** It answers whether the action may go
 ahead and records nothing about the action or its outcome: a `proceed` carries

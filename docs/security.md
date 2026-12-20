@@ -536,6 +536,61 @@ Not covered:
   its lock: there another spelling of a strict file is still a different file,
   except for `./` and `//`.
 
+## Coordinator state through a `CoherentVolume`
+
+The workspace's `.coherence` directory holds the coordinator's own files: its
+store, its port file, the hook secret and the policy files. A
+`CoherentVolume` never reads, hashes, writes or replaces a file there, never
+makes a directory there, and never names a path there to the coordinator,
+whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
+`src/ccs/adapters/claude_code/workspace_files.py`):
+
+- every method that takes a path resolves it through its links, then raises
+  `WorkspacePathRefused` (`kind` `coordinator_state`) when the resolved name's
+  first component is `.coherence` in any letter case, before it sends
+  anything. A basis member that names `.coherence` is refused the same way;
+- every read, hash, staging write and replace then opens the resolved name
+  from the workspace root one directory at a time, each relative to the one
+  before and with `O_NOFOLLOW`. The resolve followed every link the path
+  spelled, so a link met on the way, one put there since or one that loops,
+  is refused (`kind` `link_on_path`). A directory that is the state
+  directory, compared by device and inode with `.coherence` as it stands, is
+  refused (`kind` `coordinator_state`) under any name. Nothing is read or
+  written through either; like a disk error, such a refusal can come after
+  the operation sent a request;
+- a write stages its bytes in a new file beside the target, created with
+  `O_CREAT | O_EXCL | O_NOFOLLOW` under a fresh random name, and walks the
+  path again before it renames that file onto the target;
+- a read opens the file with `O_NONBLOCK` and reads only a regular file, so
+  it never blocks on a FIFO or device.
+
+The `stale-write-guard-fs` server checks each tool's path against the same
+rule first, and the volume applies it again to the path it resolves itself.
+Every path tool answers the volume's refusal as `invalid_path` with
+`recover: fix_path`, as it answers its own, except `swg_effect_begin`, which
+answers a basis member the volume refuses as `effect_input_invalid` with
+`input: basis`. The refusal's text is fixed for each kind and names neither
+the path nor the workspace root.
+
+Links your own path spells keep working: a link to a file or a directory
+inside the workspace is followed once, by the resolve, and a write through a
+link that does not resolve yet makes the missing directories at its target.
+The walk needs `O_NOFOLLOW`, `O_DIRECTORY` and directory descriptors, which
+macOS and Linux have; elsewhere the volume raises `NotImplementedError`
+rather than open a file by its path. Opening each directory reads it, so the
+volume needs read permission on the workspace root and on every directory on
+a file's path; a directory that may be searched but not listed answers
+`EACCES`.
+
+Not covered:
+
+- A hard link to a file under `.coherence` made elsewhere in the workspace.
+  It is a second name for that file, and the walk sees a regular file.
+- `install()`'s open() shim hands a path under `.coherence` to the real
+  `open`, as it does an unmanaged path; it refuses nothing there itself.
+- A process running as your OS user that opens `.coherence` itself, which the
+  model above already trusts.
+
 ## Env-var kill switches
 
 Set any of these to a truthy value (`1`, `true`, `yes`) to disable

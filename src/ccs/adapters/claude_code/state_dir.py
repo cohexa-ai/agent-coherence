@@ -37,6 +37,19 @@ from ccs.core.exceptions import (
     CoherenceDirRefused,
 )
 
+STATE_DIR_NAME = ".coherence"
+"""The coordinator's state directory, directly under the workspace root."""
+
+
+def is_state_name(rel: str) -> bool:
+    """Whether ``rel``, a path relative to the workspace root in ``/`` form,
+    is in the state directory or is it. Letter case is ignored: a disk that
+    folds case maps every spelling to the one directory, whether or not it
+    exists yet. ASCII lowering is enough, since no other character folds to a
+    letter of the name."""
+    return rel.split("/", 1)[0].lower() == STATE_DIR_NAME
+
+
 _STORE_NAME_PREFIXES = ("state.db", "workspace.db")
 _STORE_NOTE = " (move state.db together with its -wal and -shm)"
 

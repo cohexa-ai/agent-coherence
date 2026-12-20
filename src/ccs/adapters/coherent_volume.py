@@ -76,7 +76,14 @@ from ccs.adapters.claude_code.lifecycle import (
     running_coordinator_port,
 )
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
-from ccs.adapters.claude_code.state_dir import check_coherence_dir
+from ccs.adapters.claude_code.regular_file import NotRegularFile
+from ccs.adapters.claude_code.state_dir import check_coherence_dir, is_state_name
+from ccs.adapters.claude_code.workspace_files import (
+    read_workspace_file,
+    remove_workspace_file,
+    replace_workspace_file,
+    stage_workspace_file,
+)
 from ccs.cli._coherence_client import (
     NODE_BACKEND,
     PRINCIPAL_REFUSED_AGAIN,
@@ -142,6 +149,7 @@ from ccs.core.exceptions import (
     SPLIT_PAIR_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    WORKSPACE_STATE_KIND,
     BackendBindRefused,
     BasisCheckAbsent,
     CallerPrincipalRefused,
@@ -169,6 +177,7 @@ from ccs.core.exceptions import (
     RemoteAuthFailed,
     StaleView,
     ViewWedged,
+    WorkspacePathRefused,
     _is_handler_failure_reason,
 )
 from ccs.core.fence import confirmed_generation
@@ -2774,11 +2783,9 @@ class CoherentVolume:
     ) -> bytes:
         self._ensure_attached()
         abs_path, rel = self._to_relative(path)
-        # Stat before registering so a missing file raises rather than seeding a
+        # Read before registering so a missing file raises rather than seeding a
         # phantom artifact in the coordinator registry.
-        if not abs_path.is_file():
-            raise FileNotFoundError(f"no such file in workspace: {rel}")
-        data = self._read_file_bytes(abs_path)  # empty file -> b"" -> sha256(b"")
+        data = self._read_existing(abs_path, rel)  # empty file -> b"" -> sha256(b"")
         content_hash = self._sha256_bytes(data)
         key = self._key_of(rel)
         # SB-23: a path this volume has no baseline for takes these bytes as its
@@ -3168,7 +3175,10 @@ class CoherentVolume:
         either mode. ``False`` for a path Python cannot resolve, a link that
         loops on Python 3.11 and 3.12, whose write raises before it sends
         anything. A path outside the root raises
-        :class:`~ccs.core.exceptions.CoherenceError`, as every operation does.
+        :class:`~ccs.core.exceptions.CoherenceError`, and one in the
+        coordinator's state directory
+        :class:`~ccs.core.exceptions.WorkspacePathRefused`, as every operation
+        does.
         Sends nothing."""
         try:
             _abs_path, rel = self._to_relative(path)
@@ -3262,6 +3272,7 @@ class CoherentVolume:
         # sends is one operation's.
         with self._single_op_guard():
             self._require_open()  # the re-mint below sends before any read would check
+            self._to_relative(path)  # a refused path ends here, before the re-mint sends
             self._remint()  # fresh identity -> no INVALID; has committed nothing
             # MANDATORY fresh read under the new identity -> SHARED@current.
             # Recovery bypasses on_stale_read='raise' (_enforce_stale=False) so a
@@ -4604,7 +4615,8 @@ class CoherentVolume:
 
     def _check_basis_member(self, member: object, what: str) -> None:
         """Refuse a member this volume cannot send: not a member, of the other
-        kind, or with a path the coordinator's path check refuses."""
+        kind, with a path the coordinator's path check refuses, or naming the
+        coordinator's state directory, which no member may name."""
         if not isinstance(member, BasisMember):
             raise TypeError(f"{what} must be a BasisMember, got {type(member).__name__}")
         kind = self._basis_name_kind()
@@ -4613,6 +4625,8 @@ class CoherentVolume:
         refused = validate_path(member.path)
         if refused is not None:
             raise ValueError(f"{what}: {refused}")
+        if is_state_name(tidy_path(member.path)):
+            raise WorkspacePathRefused(WORKSPACE_STATE_KIND)
 
     def _basis_target(
         self, members: Sequence[BasisMember], rel: str, expected_target_version: int
@@ -4777,6 +4791,8 @@ class CoherentVolume:
         reaches, so it is refused before anything is sent."""
         try:
             abs_path, name = self._to_relative(path)
+        except WorkspacePathRefused:
+            raise _member_path_refused(index, "in the coordinator's state directory") from None
         except CoherenceError:
             raise _member_path_refused(index, "outside this volume's root") from None
         except RuntimeError:  # before Python 3.13, a non-strict resolve raises on a loop
@@ -5113,10 +5129,9 @@ class CoherentVolume:
             for abs_path, rel, expected_version, disk_bytes in entries:
                 tmp = self._stage_tmp(abs_path, disk_bytes)
                 staged.append((tmp, abs_path, rel, expected_version, disk_bytes))
-        except OSError as exc:
+        except (OSError, WorkspacePathRefused) as exc:
             for tmp, *_ in staged:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+                self._discard_tmp(tmp)
             raise PublishMaterializationError(
                 landed=(), not_landed=tuple(rels), cause=exc
             ) from exc
@@ -5126,11 +5141,10 @@ class CoherentVolume:
         for index, (tmp, abs_path, rel, expected_version, disk_bytes) in enumerate(staged):
             try:
                 self._replace_tmp(tmp, abs_path)
-            except OSError as exc:
+            except (OSError, WorkspacePathRefused) as exc:
                 not_landed = [r for (_t, _a, r, _e, _b) in staged[index:]]
                 for (_t, _a, _r, _e, _b) in staged[index + 1:]:
-                    with contextlib.suppress(OSError):
-                        os.unlink(_t)
+                    self._discard_tmp(_t)
                 raise PublishMaterializationError(
                     landed=tuple(landed), not_landed=tuple(not_landed), cause=exc
                 ) from exc
@@ -5508,18 +5522,29 @@ class CoherentVolume:
 
     def _to_relative(self, path: str | os.PathLike[str]) -> tuple[Path, str]:
         """Resolve ``path`` to ``(absolute, workspace-relative-posix)``. Raises
-        ``CoherenceError`` if it escapes the workspace root."""
+        ``CoherenceError`` if it escapes the workspace root, and
+        :class:`~ccs.core.exceptions.WorkspacePathRefused` if it resolves into
+        the coordinator's state directory (``.coherence``, in any letter case):
+        the volume never reads, writes or names a file there."""
         abs_path = Path(path)
         if not abs_path.is_absolute():
             abs_path = self._root / abs_path
         abs_path = abs_path.resolve()
         try:
-            rel = abs_path.relative_to(self._root)
+            rel = abs_path.relative_to(self._root).as_posix()
         except ValueError as exc:
             raise CoherenceError(
                 f"path is outside the CoherentVolume root {self._root}: {abs_path}"
             ) from exc
-        return abs_path, rel.as_posix()
+        if is_state_name(rel):
+            raise WorkspacePathRefused(WORKSPACE_STATE_KIND)
+        return abs_path, rel
+
+    def _rel_of(self, abs_path: Path) -> str:
+        """The name :meth:`_to_relative` gave ``abs_path``, resolving nothing
+        again: the disk helpers open that name from the root without following
+        a link, so a link put on the path since the resolve is refused."""
+        return abs_path.relative_to(self._root).as_posix()
 
     def _key_of(self, rel: str) -> str:
         """The key this volume records ``rel`` under: the one the attached
@@ -5588,26 +5613,27 @@ class CoherentVolume:
     def _sha256_bytes(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
 
-    @staticmethod
-    def _read_file_bytes(abs_path: Path) -> bytes:
-        """Read a file via raw ``os.read`` (NOT ``builtins.open``), so the
-        volume's own I/O is never self-intercepted by the ``install()``
-        open()-shim (which patches ``builtins.open`` / ``io.open`` only — a
-        ``read_bytes`` here would recurse back into the shim)."""
-        fd = os.open(abs_path, os.O_RDONLY)
-        try:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            os.close(fd)
+    def _read_file_bytes(self, abs_path: Path) -> bytes:
+        """Read a resolved workspace file from the root one directory at a time,
+        following no link (see :mod:`ccs.adapters.claude_code.workspace_files`):
+        a link that appeared on the path since it was resolved, or a directory
+        that is the coordinator's state directory, raises
+        :class:`~ccs.core.exceptions.WorkspacePathRefused`, and a FIFO or device
+        raises an ``OSError`` without blocking. Never through
+        ``builtins.open``, which the ``install()`` open()-shim patches."""
+        return read_workspace_file(self._root, self._rel_of(abs_path))
 
-    @staticmethod
-    def _disk_hash(abs_path: Path) -> str | None:
+    def _read_existing(self, abs_path: Path, rel: str) -> bytes:
+        """The bytes of the regular file ``abs_path`` names, else
+        ``FileNotFoundError`` naming ``rel``: missing, a directory, a FIFO or
+        another non-file. The walk itself answers whether the file exists,
+        never a stat by path, which would follow a link the walk refuses."""
+        try:
+            return self._read_file_bytes(abs_path)
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError, NotRegularFile):
+            raise FileNotFoundError(f"no such file in workspace: {rel}") from None
+
+    def _disk_hash(self, abs_path: Path) -> str | None:
         """SHA-256 of the CURRENT on-disk bytes, or ``None`` if the file is
         absent/unreadable.
 
@@ -5618,10 +5644,10 @@ class CoherentVolume:
         without a deny, so the cache still reads this instance's OWN last hash
         while disk holds the peer's bytes. The cache is therefore only a cheap
         fast-path gate; the on-disk hash is the authority for whether a write is
-        truly a no-op. Reads via :meth:`_read_file_bytes` (raw ``os.read``) so it
-        is never self-intercepted by the ``install()`` open()-shim."""
+        truly a no-op. Reads via :meth:`_read_file_bytes`, so a refused path
+        raises its refusal rather than reading as absent."""
         try:
-            return CoherentVolume._sha256_bytes(CoherentVolume._read_file_bytes(abs_path))
+            return self._sha256_bytes(self._read_file_bytes(abs_path))
         except OSError:
             return None
 
@@ -5662,40 +5688,27 @@ class CoherentVolume:
         self._last_observed_hash[key] = content_hash
 
     def _stage_tmp(self, abs_path: Path, data: bytes) -> Path:
-        """Durably write ``data`` to a unique ``.tmp`` beside ``abs_path`` (mkdir +
-        raw ``os.write`` + ``fsync``) and return the tmp path; the caller commits
-        it with :meth:`_replace_tmp`. Uses raw ``os.write`` (NOT ``builtins.open``)
-        so the volume's own I/O is never self-intercepted by the ``install()``
-        open()-shim. Cleans up the tmp and re-raises on any ``OSError`` — the tmp
-        is not left orphaned, and nothing has touched ``abs_path`` yet."""
-        abs_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = abs_path.with_name(f"{abs_path.name}.{self._session_id}.tmp")
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(fd, view):]
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
-        return tmp
+        """Durably write ``data`` to a new ``.tmp`` beside ``abs_path`` and return
+        the tmp path; the caller commits it with :meth:`_replace_tmp`. Missing
+        directories are made, and the tmp is created exclusively under a fresh
+        random name, all reached from the root without following a link (see
+        :meth:`_read_file_bytes`). On any failure the tmp is removed and nothing
+        has touched ``abs_path``."""
+        return abs_path.with_name(stage_workspace_file(self._root, self._rel_of(abs_path), data))
 
     def _replace_tmp(self, tmp: Path, abs_path: Path) -> None:
-        """Atomically move a staged tmp onto ``abs_path`` via ``os.replace``. On an
-        ``OSError`` the tmp is removed and the error re-raised (``abs_path`` keeps
-        its old bytes for THIS member — the rename is near-atomic, so this is the
-        smallest failure surface)."""
-        try:
-            os.replace(tmp, abs_path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
-            raise
+        """Atomically move a staged tmp onto ``abs_path``, walking the path from
+        the root again. On an ``OSError`` the tmp is removed and the error
+        re-raised (``abs_path`` keeps its old bytes for THIS member — the rename
+        is near-atomic, so this is the smallest failure surface)."""
+        replace_workspace_file(self._root, self._rel_of(abs_path), tmp.name)
+
+    def _discard_tmp(self, tmp: Path) -> None:
+        """Remove a staged tmp that will not be moved, if its path still reaches
+        it. Never raises: a path refused since the staging leaves the tmp in the
+        directory it was staged in."""
+        with contextlib.suppress(OSError, WorkspacePathRefused):
+            remove_workspace_file(self._root, self._rel_of(tmp))
 
     def _atomic_write(self, abs_path: Path, data: bytes) -> None:
         """Durable, atomic single-file write: stage a tmp then ``os.replace`` it.
@@ -6139,9 +6152,7 @@ class CoherentVolume:
         """
         self._ensure_attached()
         abs_path, _rel = self._to_relative(rel)
-        if not abs_path.is_file():
-            raise FileNotFoundError(f"no such file in workspace: {_rel}")
-        data = self._read_file_bytes(abs_path)
+        data = self._read_existing(abs_path, _rel)
         content_hash = self._sha256_bytes(data)
         key = self._key_of(_rel)
         # A path's FIRST observing read records what the disk held, before the
@@ -6341,9 +6352,10 @@ class CoherentVolume:
     def _current_bytes_or_empty(self, abs_path: Path) -> bytes:
         """Degrade-path read of the on-disk bytes (b\"\" if the file is absent),
         so ``make_content`` always gets a defined current view."""
-        if not abs_path.is_file():
+        try:
+            return self._read_existing(abs_path, self._rel_of(abs_path))
+        except FileNotFoundError:
             return b""
-        return self._read_file_bytes(abs_path)
 
     # Retry-eligible OCC conflict reasons matched EXACTLY against the wire
     # ``reason``: the typed ``ConflictDetail`` reasons plus
@@ -6760,6 +6772,8 @@ def _managed_rel(volume: CoherentVolume, file: object) -> str | None:
         rel = Path(os.path.realpath(raw)).relative_to(volume._root).as_posix()
     except (ValueError, OSError):
         return None
+    if is_state_name(rel):
+        return None  # the coordinator's own files: never a volume path, whatever the globs
     # The coordinator's own readings of a name, so the shim's notion of "managed"
     # is exactly the coordinator's (``**`` segment globs, and every spelling the
     # attached profile folds onto a managed file).

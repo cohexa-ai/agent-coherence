@@ -52,6 +52,7 @@ from ccs.core.exceptions import (
     HandoffPathsInvalid,
     PolicyFileRefused,
     RefuseModeUnsupported,
+    WorkspacePathRefused,
 )
 from ccs.core.types import EffectBeginRefused, EffectSettleRefused
 from ccs.mcp.deny import (
@@ -649,7 +650,10 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     # coordinator was not asked. An admitted read's key is best-effort on the
     # coordinator too, so its absence there is not proof of no record either;
     # the tool text says so.
-    handoff = volume.read_handoff(key)
+    try:
+        handoff = volume.read_handoff(key)
+    except WorkspacePathRefused as exc:  # the path changed into one the volume refuses since the read
+        return deny_result(exc)
     if handoff is None and volume.last_read_denied:
         known, handoff = handoff_from_status(volume, key)
         if not known:

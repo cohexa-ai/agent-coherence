@@ -1116,6 +1116,61 @@ class CoherenceDirRefused(CoherenceError):
         return type(self), (self.kind, self.path, str(self)), {**self.__dict__, "args": self.args}
 
 
+# A volume's refusal of a path that names, or comes to reach, the workspace's
+# coordinator state directory. One class-level reason; ``kind`` says which rule
+# refused it. Wire-stable and ADDITIVE, matched by ``reason == CONSTANT`` /
+# ``kind in KINDS``, never by a substring of the message.
+WORKSPACE_PATH_REFUSED_REASON = "workspace_path_refused"
+WORKSPACE_STATE_KIND = "coordinator_state"
+"""The path, with its links followed, is in the workspace's coordinator state
+directory (``.coherence``), which holds the coordinator's own files and is
+never a workspace file."""
+
+WORKSPACE_LINK_KIND = "link_on_path"
+"""A directory or file on the path was a link when the volume opened it: one
+put there after the path was resolved through its links, or one that loops,
+which the resolve leaves in place. The volume follows neither."""
+
+WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND})
+
+_WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
+    WORKSPACE_STATE_KIND: (
+        "the path leads into the coordinator's state directory (.coherence), which holds "
+        "no workspace file, so nothing in it was read or written"
+    ),
+    WORKSPACE_LINK_KIND: (
+        "a directory or file on the path is a link the volume does not follow (one put "
+        "there after the path was resolved, or one that loops), so nothing was read or "
+        "written through it; name the file by a path that does not change"
+    ),
+}
+
+
+class WorkspacePathRefused(CoherenceError):
+    """A :class:`~ccs.adapters.coherent_volume.CoherentVolume` refused a path:
+    with its links followed it is in the coordinator's state directory, or a
+    link the volume does not follow was on it when the volume opened the file.
+    Nothing in the state directory, and nothing through the link, was read,
+    hashed, written or replaced.
+
+    The message is fixed per ``kind`` (one of
+    :data:`WORKSPACE_PATH_REFUSAL_KINDS`) and never contains the path, the
+    workspace root or any file content. Neither a ``ValueError`` nor an
+    ``OSError``, so no handler for a bad value or a disk error takes it for
+    one. Carries :data:`WORKSPACE_PATH_REFUSED_REASON` on the class and
+    rebuilds from its kind, so it pickles whole across a process boundary.
+    """
+
+    reason = WORKSPACE_PATH_REFUSED_REASON
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(_WORKSPACE_PATH_REFUSED_MESSAGES[kind])
+        self.kind = kind
+
+    def __reduce__(self) -> tuple[type[WorkspacePathRefused], tuple[str], dict[str, object]]:
+        return type(self), (self.kind,), {**self.__dict__, "args": self.args}
+
+
 # A start's refusal of this workspace's policy file or its lock (#499). One
 # class-level reason, so every surface answers one token; ``kind`` says which
 # step refused it. Wire-stable and ADDITIVE, matched by

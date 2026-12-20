@@ -905,6 +905,34 @@ Alpha — APIs may change before `v1.0`.
   `server.pid` with no port. If the lock is still held, or cannot be checked,
   15 seconds after the port closed, it exits `2`.
 
+### Security
+
+- **A `CoherentVolume` never reads, writes or names a file in the
+  coordinator's state directory, and holds to that at the file it opens.**
+  Every method that takes a path raises the new `WorkspacePathRefused` (a
+  `CoherenceError`, `reason` `workspace_path_refused`, `kind`
+  `coordinator_state`) for a path that resolves into `.coherence` in any
+  letter case, before it sends anything, and so do `check_basis` and
+  `commit_if_basis` for a basis member that names one. Every read, hash,
+  staging write and replace opens the resolved path from the root one
+  directory at a time with `O_NOFOLLOW`, so a link on the path that the
+  resolve did not follow is refused (`kind` `link_on_path`), and the state
+  directory is refused under any name. A write stages its bytes in a file
+  created exclusively under a fresh random name, never through a link, and
+  walks the path again before the rename; a read never blocks on a FIFO or
+  device. The `stale-write-guard-fs` path tools answer the refusal as
+  `invalid_path` with `recover: fix_path` and a text that names neither the
+  path nor the root (`swg_effect_begin` answers a refused basis member as
+  `effect_input_invalid`), and `install()`'s open() shim hands a `.coherence`
+  path to the real `open`. Links your path spells are followed once, as
+  before. Upgrading: a write's staging file is `<name>.<16 hex digits>.tmp`;
+  the volume needs read permission on every directory on a file's path, so
+  a directory that may be searched but not listed now answers `EACCES`; a
+  single-file `atomic_publish` refused at the file raises the refusal itself,
+  a multi-file one `PublishMaterializationError`; and code that catches
+  `CoherenceError` from a volume method now also catches this refusal. See
+  [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+
 ### Known limitations
 
 - The commit-landing refusal (under **Changed**) sees a commit land only by

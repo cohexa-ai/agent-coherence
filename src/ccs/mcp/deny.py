@@ -110,6 +110,7 @@ from ccs.core.exceptions import (
     RedirectRefused,
     StaleView,
     ViewWedged,
+    WorkspacePathRefused,
     _generation_pair_fields,
 )
 
@@ -256,9 +257,14 @@ LINK_OUT_OF_MANAGED_NEXT_STEP = (
     "the managed files (the detail names the link and its target)."
 )
 
+# The server's answer to a path it cannot use, as its input checks give it.
+INVALID_PATH_REASON = "invalid_path"
+FIX_PATH_RECOVER = "fix_path"
+
 # Type A — matched by EXACT exception type (so a future subclass cannot silently
 # inherit a mapping). ``reason`` mirrors the constant carried on the exception
-# class itself; recover/retryable are this layer's contract.
+# class itself, save where a row says otherwise; recover/retryable are this
+# layer's contract.
 _TERMINALS: dict[type, _Terminal] = {
     StaleView: _Terminal(StaleView.reason, "reacquire", True),
     CommitPreempted: _Terminal(CommitPreempted.reason, "reacquire_and_reconcile", False),
@@ -295,6 +301,11 @@ _TERMINALS: dict[type, _Terminal] = {
         False,
         COHERENCE_DIR_REFUSED_NEXT_STEP,
     ),
+    # The volume's own refusal of a path that resolves into the coordinator's
+    # state, or that a link appeared on after the server checked it: the
+    # server's input-error answer to such a path, so an agent meets one row
+    # whichever of the two refused it. Not the class's reason, deliberately.
+    WorkspacePathRefused: _Terminal(INVALID_PATH_REASON, FIX_PATH_RECOVER, False),
 }
 
 _RECONCILER_FILE_REFUSED = _Terminal(
@@ -925,7 +936,7 @@ def release_deny_result(exc: BaseException) -> CallToolResult:
     and ``internal_error`` for any other type."""
     if type(exc) in _RELEASE_UNCONFIRMED_TYPES:
         return _result(_RELEASE_UNCONFIRMED, str(exc))
-    if type(exc) is CallerPrincipalRefused:
+    if type(exc) in (CallerPrincipalRefused, WorkspacePathRefused):
         return deny_result(exc)
     return _result(_UNRECOGNIZED, str(exc))
 
