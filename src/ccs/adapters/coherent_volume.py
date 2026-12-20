@@ -5237,6 +5237,18 @@ class CoherentVolume:
         tool does."""
         return self._last_read_denied
 
+    @property
+    def last_read_registration(self) -> str | None:
+        """The registration of the row the most recent
+        :meth:`read_with_version_generation` read its version from, when that
+        call passed ``want_registration=True`` and the coordinator reported
+        one. ``None`` otherwise: a call that did not ask, an answer with no
+        registration (only the Python coordinator reports one) or a ``null``
+        one (it records no content for the file), and a read that raised. A
+        caller that names the read in an effect basis passes it as the
+        member's ``registration``."""
+        return self._last_read_registration
+
     def _note_read_handoff(self, rel: str, resp: object) -> None:
         """Keep the ``handoff`` key a pre-read answer carried for
         :meth:`read_handoff`. The caller dropped the path's earlier one
@@ -5934,8 +5946,17 @@ class CoherentVolume:
     #: epoch bump). Per-instance and overwritten each call, like its sibling.
     _last_read_stale: bool = False
 
+    #: The registration the most recent :meth:`read_with_version_generation`
+    #: reported when it asked for one; the public face is
+    #: :attr:`last_read_registration`. Cleared at the start of every such call.
+    _last_read_registration: str | None = None
+
     def read_with_version_generation(
-        self, path: str | os.PathLike[str], *, observe: bool = True
+        self,
+        path: str | os.PathLike[str],
+        *,
+        observe: bool = True,
+        want_registration: bool = False,
     ) -> tuple[bytes, int, int | None]:
         """Read current bytes + the coordinator's authoritative
         ``(version, owner_generation)`` pair.
@@ -5962,9 +5983,15 @@ class CoherentVolume:
         verification read still returns: its bytes are discarded, and the fence
         classifies it from ``_last_read_denied`` and ``_last_read_split``,
         which are set either way.
+
+        ``want_registration=True`` also asks the coordinator for the
+        registration of the row the version was read from, which
+        :attr:`last_read_registration` then reports. Off, the request is the
+        one every other read sends, unchanged.
         """
         with self._single_op_guard():
-            result = self._read_with_version(path, observe=observe)
+            self._last_read_registration = None
+            result = self._read_with_version(path, observe=observe, want_registration=want_registration)
             # A strict-mode deny is reported as a REFUSED read, not merely as a
             # missing generation: they need different answers (a plain deny
             # clears with reacquire; a coordinator that cannot report generations at
@@ -5979,6 +6006,7 @@ class CoherentVolume:
             self._last_read_stale = result.stale_status
             if observe:
                 self._refuse_split_pair(result)
+            self._last_read_registration = result.registration
             return result.data, result.version, result.owner_generation
 
     def _read_with_version(

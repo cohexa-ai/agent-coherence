@@ -1,0 +1,434 @@
+"""The MCP effect tools against a real loopback coordinator.
+
+An MCP agent records an irreversible external effect with ``swg_effect_begin``
+before it fires it, naming the text it will send and each input its decision
+read, and records the outcome with ``swg_effect_settle``. The server hashes
+both texts as UTF-8 and passes on only the digests. Every refusal is a typed
+deny whose reason is an effect reason, never ``internal_error``, and none tells
+the agent to fire.
+
+Tests drive the sync ``_do_*`` helpers with real ``CoherentVolume`` instances,
+as the other tool modules do. A test scripts a coordinator answer only to reach
+one it gives under a fault (an HTTP 500), and says so.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import io
+import json
+import logging
+import urllib.error
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+import ccs.adapters.coherent_volume as coherent_volume_module
+from ccs.adapters.claude_code.coordinator_server import caller_principal_identity
+from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
+from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.mcp.server import (
+    EffectBasisInput,
+    EffectBeginCall,
+    EffectSettleCall,
+    _do_effect_begin,
+    _do_effect_settle,
+    _do_read,
+    _do_write,
+    _do_write_cas,
+    build_server,
+)
+from ccs.mcp.session import SessionConfig
+
+PLAN = "data/plan.md"
+KEY = "post-weekly-summary"
+#: FROZEN: the SHA-256 of the UTF-8 bytes of "abc" (FIPS 180-2, appendix B.1).
+_ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#: FROZEN: "café" as UTF-8 bytes, written out so the test never encodes with
+#: the code's own call.
+_CAFE_UTF8 = b"caf\xc3\xa9"
+#: FROZEN duplicates of the recover verbs the tools answer, never read off the
+#: code under test.
+_RECONCILE = "reconcile"
+_BEGIN_AGAIN = "begin_again"
+_STOP = "stop_and_report"
+_REREAD = "reread_and_decide"
+_CHECK_KEY = "check_key"
+_FIX_INPUT = "fix_input"
+#: The reconciler session the coordinator is started naming, and its identity
+#: as the coordinator derives it.
+_RECONCILER = str(caller_principal_identity("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+
+
+@pytest.fixture
+def fast_cfg() -> LifecycleConfig:
+    return LifecycleConfig(
+        idle_shutdown_sec=0,
+        sweep_interval_sec=0.1,
+        notice_evict_max_age_sec=1.0,
+        port_file_retry_attempts=20,
+        port_file_retry_interval_sec=0.05,
+        connect_retry_attempts=10,
+        connect_retry_interval_sec=0.05,
+    )
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Iterator[Path]:
+    """A workspace holding :data:`PLAN`, whose coordinator is stopped after the test."""
+    target = tmp_path / PLAN
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"plan v1")
+    yield tmp_path
+    stop_coordinator(tmp_path)
+
+
+def _vol(root: Path, cfg: LifecycleConfig) -> CoherentVolume:
+    return CoherentVolume(root, managed=("data/**",), on_error="strict", config=cfg)
+
+
+def _config(root: Path) -> SessionConfig:
+    return SessionConfig(root=root.resolve(), managed=("data/**",))
+
+
+def _basis_from_read(vol: CoherentVolume, root: Path) -> list[EffectBasisInput]:
+    """The basis an agent builds from its own ``swg_read`` of :data:`PLAN`."""
+    read = _do_read(vol, _config(root), PLAN).structuredContent
+    return [EffectBasisInput(
+        PLAN, read["version"], owner_generation=read["owner_generation"], registration=read.get("registration")
+    )]
+
+
+def _begin(vol: CoherentVolume, root: Path, payload: str = "abc", key: str = KEY):
+    return _do_effect_begin(vol, _config(root), EffectBeginCall(key, payload, _basis_from_read(vol, root)))
+
+
+def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42"):
+    return _do_effect_settle(vol, EffectSettleCall(KEY, settled_as, evidence))
+
+
+def _http_500(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """Answer every request to ``route`` with an HTTP 500, as a coordinator
+    failing mid-request does; every other request goes to the coordinator."""
+    real_post = coherent_volume_module._coordinator_post
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        if path != route:
+            return real_post(endpoint, path, copy.deepcopy(payload), **kwargs)
+        raise urllib.error.HTTPError(route, 500, "scripted", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+
+# --- what an agent sees listed ---------------------------------------------
+
+
+def test_the_two_effect_tools_take_exactly_these_inputs() -> None:
+    """``swg_effect_begin`` takes the key, the payload as text and the basis,
+    each member exactly the four keys a read returns; ``swg_effect_settle``
+    the key, the outcome and the evidence as text. Prevents a digest input an
+    agent without a shell cannot compute, and a member key dropped unseen."""
+    tools = {tool.name: tool for tool in asyncio.run(build_server().list_tools())}
+    begin = tools["swg_effect_begin"].inputSchema
+    settle = tools["swg_effect_settle"].inputSchema
+    member = begin["$defs"][begin["properties"]["basis"]["items"]["$ref"].rsplit("/", 1)[1]]
+
+    assert set(begin["properties"]) == set(begin["required"]) == {"key", "payload", "basis"}
+    assert set(member["properties"]) == {"path", "version", "owner_generation", "registration"}
+    assert set(member["required"]) == {"path", "version"}
+    assert member["additionalProperties"] is False
+    assert set(settle["properties"]) == set(settle["required"]) == {"key", "settled_as", "evidence"}
+
+
+# --- the texts are hashed as UTF-8 and go nowhere else ----------------------
+
+
+def test_begin_records_the_utf8_digest_of_the_payload_and_answers_key_state_durable(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """An admitted begin answers exactly ``key``, ``state`` and ``durable``,
+    never a success value, and the record holds the SHA-256 of the payload
+    text's UTF-8 bytes. Prevents a digest an agent's other tools cannot
+    reproduce (another encoding) and an answer an agent reads as "done"."""
+    vol = _vol(workspace, fast_cfg)
+
+    ascii_begun = _begin(vol, workspace, "abc")
+    accented_begun = _begin(vol, workspace, "café", key="post-cafe-note")
+
+    assert ascii_begun.isError is False
+    body = ascii_begun.structuredContent
+    assert set(body) == {"key", "state", "durable"}
+    assert body["key"] == KEY and body["state"] == "unknown" and isinstance(body["durable"], bool)
+    assert vol.get_effect_record(KEY).payload_digest == _ABC_SHA256
+    assert accented_begun.isError is False
+    assert vol.get_effect_record("post-cafe-note").payload_digest == hashlib.sha256(_CAFE_UTF8).hexdigest()
+
+
+def test_settle_records_the_utf8_digest_of_the_evidence_and_answers_key_and_state(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The owner's settle answers ``key`` and the settled state, and the
+    record holds the SHA-256 of the evidence text's UTF-8 bytes."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+
+    settled = _settle(vol, "confirmed", "café")
+
+    assert settled.isError is False
+    assert settled.structuredContent == {"key": KEY, "state": "confirmed"}
+    assert vol.get_effect_record(KEY).evidence_digest == hashlib.sha256(_CAFE_UTF8).hexdigest()
+
+
+def test_neither_the_payload_nor_the_evidence_text_reaches_a_log_record(
+    workspace: Path, fast_cfg: LifecycleConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A begin, a refused second begin and a settle, every logger at DEBUG:
+    no record's message or arguments hold either text. Prevents the payload or
+    the evidence, which may be a message body or a receipt, landing in a log."""
+    payload, evidence = "PAYLOAD-MARKER-7f3a", "EVIDENCE-MARKER-91c2"
+    caplog.set_level(logging.DEBUG)
+    vol = _vol(workspace, fast_cfg)
+
+    _begin(vol, workspace, payload)
+    _begin(vol, workspace, payload)
+    _settle(vol, "confirmed", evidence)
+
+    logged = [f"{record.getMessage()} {record.args!r}" for record in caplog.records]
+    assert logged, "the run logged nothing, so this test would see nothing"
+    assert [line for line in logged if payload in line or evidence in line] == []
+
+
+# --- refusals are typed, and none says to fire ------------------------------
+
+
+def test_a_second_begin_of_an_unsettled_key_answers_the_reconcile_deny(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The key is recorded and unsettled: a second begin is refused
+    ``effect_outcome_unknown`` with ``recover=reconcile``, the record's state,
+    and words that say not to fire, not to begin again and not to change the
+    key. Prevents a second firing of an effect the first begin may have fired."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+
+    again = _begin(vol, workspace)
+
+    body = again.structuredContent
+    assert again.isError is True
+    assert (body["reason"], body["recover"], body["retryable"]) == ("effect_outcome_unknown", _RECONCILE, False)
+    assert (body["key"], body["state"]) == (KEY, "unknown")
+    for words in ("Do not fire the effect", "do not begin this key again", "do not change the key"):
+        assert words in body["next_step"], words
+
+
+def test_a_payload_mismatch_carries_the_state_and_says_no_key_may_repeat_that_step(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A key settled ``confirmed`` begun again with another payload is refused
+    ``effect_payload_mismatch``; the answer carries the state in its fields and
+    its text, and says a repeat of that step must not fire under any key
+    before it says a different effect takes a new key. Prevents an agent that
+    changed a payload from re-firing the same step under a fresh key."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace, "abc").isError is False
+    assert _settle(vol).isError is False
+
+    mismatch = _begin(vol, workspace, "abd")
+
+    body = mismatch.structuredContent
+    assert (body["reason"], body["recover"], body["state"]) == ("effect_payload_mismatch", _CHECK_KEY, "confirmed")
+    assert "The key's record is confirmed." in body["detail"]
+    step = body["next_step"]
+    assert step.index("must not fire under any key") < step.index("takes a new key")
+
+
+def test_a_stale_basis_is_refused_with_each_stale_member_as_the_agent_passed_it(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The agent reads the plan, a write moves it, and the begin names the
+    old read: ``effect_basis_stale`` with ``recover=reread_and_decide``, the
+    member as passed, no state, and no record kept."""
+    vol = _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    basis = _basis_from_read(vol, workspace)
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+
+    stale = _do_effect_begin(vol, config, EffectBeginCall(KEY, "abc", basis))
+
+    body = stale.structuredContent
+    assert (body["reason"], body["recover"], body["retryable"]) == ("effect_basis_stale", _REREAD, False)
+    member = basis[0]
+    assert body["stale_members"] == [{
+        "path": PLAN, "version": member.version,
+        "owner_generation": member.owner_generation, "registration": member.registration,
+    }]
+    assert "state" not in body
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_only_deny(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The coordinator starts naming a reconciler. The agent's begin is
+    admitted, and its own settle is refused ``effect_reconciler_only``, a stop
+    with the record's state: the tool stays listed and refuses, never settles."""
+    coherence = workspace / ".coherence"
+    coherence.mkdir(mode=0o700)
+    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+
+    refused = _settle(vol)
+
+    body = refused.structuredContent
+    assert refused.isError is True
+    assert (body["reason"], body["recover"], body["retryable"]) == ("effect_reconciler_only", _STOP, False)
+    assert body["state"] == "unknown"
+    assert vol.get_effect_record(KEY).state == "unknown"
+
+
+@pytest.mark.parametrize("tool", ["begin", "settle"])
+def test_a_lost_begin_or_settle_answer_says_do_not_fire_and_begin_the_same_key_again(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """The coordinator fails mid-request (an HTTP 500, scripted): the tool
+    answers ``commit_unconfirmed`` with ``recover=begin_again``, and its next
+    step says not to fire and to begin the same key again, whose answer is the
+    key's record. Prevents the shared read-then-retry words, which name no
+    effect, and a fire on an answer that may have landed."""
+    vol = _vol(workspace, fast_cfg)
+    if tool == "settle":
+        assert _begin(vol, workspace).isError is False
+    _http_500(monkeypatch, f"/hooks/effect-{tool}")
+
+    lost = _begin(vol, workspace) if tool == "begin" else _settle(vol)
+
+    body = lost.structuredContent
+    assert (body["reason"], body["recover"]) == ("commit_unconfirmed", _BEGIN_AGAIN)
+    assert body["next_step"].startswith("Do not fire the effect")
+    assert "Call swg_effect_begin" in body["next_step"] and "same key" in body["next_step"]
+
+
+# --- inputs ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("call", "input_name"),
+    [
+        (EffectBeginCall(KEY, "abc", [EffectBasisInput(PLAN, 0)]), "basis"),
+        (EffectBeginCall(KEY, "a\ud800b", [EffectBasisInput(PLAN, 1)]), "payload"),
+        (EffectSettleCall(KEY, "confirmed", "x\udfffy"), "evidence"),
+        (EffectSettleCall(KEY, "done", "receipt"), "settled_as"),
+    ],
+    ids=["version-zero", "payload-lone-surrogate", "evidence-lone-surrogate", "unknown-outcome"],
+)
+def test_an_input_outside_its_bounds_answers_the_typed_fix_input_deny_naming_it(
+    workspace: Path, fast_cfg: LifecycleConfig, call: EffectBeginCall | EffectSettleCall, input_name: str
+) -> None:
+    """Each input the server or the coordinator refuses answers
+    ``effect_input_invalid`` with ``recover=fix_input`` and the input's name,
+    nothing recorded. Prevents a raw validation error, or a lone surrogate
+    hashed in some form no other tool reproduces."""
+    vol = _vol(workspace, fast_cfg)
+    if isinstance(call, EffectSettleCall):
+        assert _begin(vol, workspace).isError is False
+
+    if isinstance(call, EffectBeginCall):
+        refused = _do_effect_begin(vol, _config(workspace), call)
+    else:
+        refused = _do_effect_settle(vol, call)
+
+    body = refused.structuredContent
+    assert (body["reason"], body["recover"], body["input"]) == ("effect_input_invalid", _FIX_INPUT, input_name)
+    expected_state = "unknown" if isinstance(call, EffectSettleCall) else None
+    record = vol.get_effect_record(KEY)
+    assert (record.state if record else None) == expected_state
+
+
+def test_a_basis_path_outside_the_workspace_is_the_invalid_path_answer_every_tool_gives(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    vol = _vol(workspace, fast_cfg)
+
+    refused = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", [EffectBasisInput("../x.md", 1)]))
+
+    assert (refused.structuredContent["reason"], refused.structuredContent["recover"]) == ("invalid_path", "fix_path")
+    assert vol.get_effect_record(KEY) is None
+
+
+# --- swg_read gives what a basis needs ---------------------------------------
+
+
+def test_swg_read_reports_the_registration_a_basis_read_of_the_file_records(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The read carries the registration of the row its version was read
+    from, the one another session's basis read of the file records, before
+    and after a write. Prevents a basis an agent can only build without
+    registrations, which cannot see its input deleted and registered again."""
+    vol = _vol(workspace, fast_cfg)
+    config = _config(workspace)
+
+    before = _do_read(vol, config, PLAN).structuredContent
+    assert before["registration"] == _vol(workspace, fast_cfg).read_for_basis(PLAN)[1].registration
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+    after = _do_read(vol, config, PLAN).structuredContent
+
+    assert after["registration"] == _vol(workspace, fast_cfg).read_for_basis(PLAN)[1].registration
+
+
+@pytest.mark.parametrize("reported", ["absent", "null"])
+def test_swg_read_has_no_registration_key_when_the_coordinator_reports_none(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, reported: str
+) -> None:
+    """A read answer with no registration (scripted: as the Claude Code
+    plugin's coordinator answers) or a null one, after a read that reported
+    one: the read has no ``registration`` key, neither a null an agent would
+    pass on in a basis nor the earlier read's value."""
+    vol = _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    assert "registration" in _do_read(vol, config, PLAN).structuredContent, "control: the first read reports one"
+    real_post = coherent_volume_module._coordinator_post
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, payload, **kwargs)
+        if path == "/hooks/pre-read" and isinstance(answer, dict):
+            answer.pop("registration", None)
+            if reported == "null":
+                answer["registration"] = None
+        return answer
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+    read = _do_read(vol, config, PLAN)
+
+    assert read.isError is False
+    assert "registration" not in read.structuredContent
+
+
+# --- end to end ----------------------------------------------------------------
+
+
+def test_a_begin_then_a_cas_conflict_that_remints_the_attempt_then_the_owners_settle_is_settled(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """Begin with a basis from swg_read, lose a compare-and-set (which starts
+    a new attempt of this session), then settle: the settle is the owner's and
+    is taken. Prevents an owner keyed on the attempt, which would refuse the
+    session's own settle after any re-mint."""
+    vol = _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+    begun = _begin(vol, workspace)
+    attempt = vol.incarnation
+
+    conflict = _do_write_cas(vol, config, {}, PLAN, 1, "plan from a stale read")
+    settled = _settle(vol, "rejected", "the provider has no such message")
+
+    assert begun.structuredContent["state"] == "unknown"
+    assert conflict.isError is True and conflict.structuredContent["reason"] == "version_mismatch"
+    assert vol.incarnation != attempt
+    assert settled.structuredContent == {"key": KEY, "state": "rejected"}

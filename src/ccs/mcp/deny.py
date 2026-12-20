@@ -34,6 +34,9 @@ Two input types (plan §"Deny reason-flow"):
   returns rather than raises: mapped by exact reason through
   :data:`HANDOFF_REFUSALS`, each row not retryable and carrying a fixed
   ``next_step``; an unknown reason fails closed as ``internal_error``.
+- **Type D** — an effect tool's refused begin or settle, also a value: mapped
+  by exact reason through :data:`EFFECT_REFUSALS`, one row per effect reason,
+  each not retryable and carrying a fixed ``next_step``.
 
 Some tools map through their own function first. ``swg_write`` goes through
 :func:`write_deny_result`, whose rows differ where a write may leave a grant
@@ -42,8 +45,9 @@ session's compare-and-swap still reaching disk; ``swg_write_cas`` through
 :func:`write_cas_deny_result`, whose unconfirmed commit names the committer's
 own way to put its bytes on disk; ``swg_release`` through
 :func:`release_deny_result`, whose unconfirmed release is safe to send again;
-and the handoff tools through :func:`handoff_deny_result`. Anything else
-falls to :func:`deny_result`.
+the handoff tools through :func:`handoff_deny_result`; and the effect tools
+through :func:`effect_deny_result`. Anything else falls to
+:func:`deny_result`.
 
 The ``reason`` token is NEVER substring-matched off the message (the
 typed-signal-not-substring house rule).
@@ -60,7 +64,18 @@ from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
     CAS_EXHAUSTED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_INPUT_INVALID_REASON,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_NOT_FOUND_REASON,
+    EFFECT_NOT_OWNER_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
     EFFECT_RECONCILER_INVALID_KIND,
+    EFFECT_RECONCILER_ONLY_REASON,
+    EFFECT_RECORD_UNSUPPORTED_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -86,6 +101,8 @@ from ccs.core.exceptions import (
     CommitUnconfirmed,
     CoordinatorFailed,
     CoordinatorUnreachable,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
@@ -1010,3 +1027,145 @@ def cas_exhausted_result(detail: str) -> CallToolResult:
     cooperating agents — a fresh session or one that ignores ``retryable:false``
     resets it (coordinator-side fencing → v1.1)."""
     return _result(_Terminal(CAS_EXHAUSTED_REASON, "stop", False), detail)
+
+
+# --- the effect tools' rows -----------------------------------------------------
+#
+# swg_effect_begin and swg_effect_settle get a refused begin or settle back as a
+# value, mapped here by its exact reason. Every effect reason has its own row,
+# so none reaches the agent as internal_error, the shape of a coordinator bug.
+# Two of the rows arrive as raises instead: a registry that keeps no effect
+# records, and an input outside its bounds. No refusal is retryable: the same
+# call gets the same answer. A refusal never says to begin under a new key to
+# get past it, except a key whose record says its effect did not happen.
+
+EFFECT_RECONCILE_RECOVER = "reconcile"
+EFFECT_OUTCOME_UNKNOWN_NEXT_STEP = (
+    "Do not fire the effect, do not begin this key again, and do not change the key: an "
+    "earlier begin of this key may have fired, and its outcome is unknown until the key is "
+    "settled. Find out from the outside system whether that effect happened. If this session "
+    "began the key, record what you found with swg_effect_settle: confirmed if it happened, "
+    "rejected if it did not, with the text that showed it. A coordinator that names a "
+    "reconciler refuses that settle with effect_reconciler_only; then, or if you cannot tell "
+    "whether it happened, stop and report the key to your user or host."
+)
+EFFECT_DONE_RECOVER = "effect_done"
+EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
+    "Do not fire the effect: the effect this key names already happened, and its record says "
+    "so (state confirmed). Treat that step as done."
+)
+EFFECT_NEW_KEY_RECOVER = "new_key"
+EFFECT_KEY_REJECTED_NEXT_STEP = (
+    "Do not fire the effect under this key: its record says that effect did not happen (state "
+    "rejected), and the key stays spent. If the step should still happen, begin it under a new "
+    "key."
+)
+EFFECT_CHECK_KEY_RECOVER = "check_key"
+EFFECT_PAYLOAD_MISMATCH_NEXT_STEP = (
+    "Do not fire the effect: this key already holds the effect of another payload, whose state "
+    "this answer carries. If what you were about to fire repeats that step, it must not fire "
+    "under any key: with state confirmed that step is done, and with state rejected stop and "
+    "report it to your user or host. Only an effect that is not a repeat of that step takes a "
+    "new key."
+)
+EFFECT_REREAD_RECOVER = "reread_and_decide"
+EFFECT_BASIS_STALE_NEXT_STEP = (
+    "Do not fire the effect: an input your decision read has moved since that read, and "
+    "nothing was recorded. swg_read each path stale_members lists, decide again from what it "
+    "returns, and begin again with what that read returned; the key is still unused."
+)
+EFFECT_NOT_FOUND_NEXT_STEP = (
+    "Nothing changed: no effect is recorded under this key. Check that it is the key a "
+    "swg_effect_begin of this effect admitted; a key never begun has no outcome to record."
+)
+EFFECT_NOT_OWNER_NEXT_STEP = (
+    "Nothing changed: only the session that began this key settles it, and this is another "
+    "session. Do not settle it from here; report the key to your user or host."
+)
+EFFECT_RECONCILER_ONLY_NEXT_STEP = (
+    "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
+    "keys, the ones this session began included. Do not fire the effect again and do not begin "
+    "the key again; report the key, and what you know of its outcome, to your user or host so "
+    "that the reconciler settles it."
+)
+EFFECT_CHECK_STATE_RECOVER = "check_state"
+EFFECT_ALREADY_SETTLED_NEXT_STEP = (
+    "Nothing changed: this key is already settled, with the state this answer carries, and a "
+    "key is settled once. If that state is the outcome you meant to record, it is recorded. If "
+    "it is not, do not settle again: report the key to your user or host."
+)
+EFFECT_FIX_INPUT_RECOVER = "fix_input"
+EFFECT_INPUT_INVALID_NEXT_STEP = (
+    "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
+    "and send the call again, and fire nothing until a begin answers state unknown."
+)
+EFFECT_RECORD_UNSUPPORTED_NEXT_STEP = (
+    "Nothing was recorded: this coordinator keeps no effect records, so it cannot record a key. "
+    "Do not fire an effect you meant to record; report to your user or host that the "
+    "coordinator does not serve the effect record."
+)
+
+#: One row per effect reason, keyed by it.
+EFFECT_REFUSALS: dict[str, _Terminal] = {
+    reason: _Terminal(reason, recover, False, next_step)
+    for reason, recover, next_step in (
+        (EFFECT_OUTCOME_UNKNOWN_REASON, EFFECT_RECONCILE_RECOVER, EFFECT_OUTCOME_UNKNOWN_NEXT_STEP),
+        (EFFECT_ALREADY_CONFIRMED_REASON, EFFECT_DONE_RECOVER, EFFECT_ALREADY_CONFIRMED_NEXT_STEP),
+        (EFFECT_KEY_REJECTED_REASON, EFFECT_NEW_KEY_RECOVER, EFFECT_KEY_REJECTED_NEXT_STEP),
+        (EFFECT_PAYLOAD_MISMATCH_REASON, EFFECT_CHECK_KEY_RECOVER, EFFECT_PAYLOAD_MISMATCH_NEXT_STEP),
+        (EFFECT_BASIS_STALE_REASON, EFFECT_REREAD_RECOVER, EFFECT_BASIS_STALE_NEXT_STEP),
+        (EFFECT_NOT_FOUND_REASON, EFFECT_CHECK_KEY_RECOVER, EFFECT_NOT_FOUND_NEXT_STEP),
+        (EFFECT_NOT_OWNER_REASON, GIVER_FENCED_RECOVER, EFFECT_NOT_OWNER_NEXT_STEP),
+        (EFFECT_RECONCILER_ONLY_REASON, GIVER_FENCED_RECOVER, EFFECT_RECONCILER_ONLY_NEXT_STEP),
+        (EFFECT_ALREADY_SETTLED_REASON, EFFECT_CHECK_STATE_RECOVER, EFFECT_ALREADY_SETTLED_NEXT_STEP),
+        (EFFECT_INPUT_INVALID_REASON, EFFECT_FIX_INPUT_RECOVER, EFFECT_INPUT_INVALID_NEXT_STEP),
+        (EFFECT_RECORD_UNSUPPORTED_REASON, GIVER_FENCED_RECOVER, EFFECT_RECORD_UNSUPPORTED_NEXT_STEP),
+    )
+}
+
+# A begin or settle whose answer was lost may have landed. Sending the same
+# call again is safe (a recorded key answers by its record, and a settled key
+# refuses a second settle), so the row is retryable, and its verb sends the
+# agent to a begin of the same key, whose answer is the key's record.
+EFFECT_BEGIN_AGAIN_RECOVER = "begin_again"
+EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
+    "begin": (
+        "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
+        "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
+        "basis, and follow what it answers: state unknown if this begin did not land, "
+        "effect_outcome_unknown if it did, and then you know the effect did not fire."
+    ),
+    "settle": (
+        "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
+        "answer cannot tell. Call swg_effect_begin with the same key and payload: it answers the "
+        "key's record, effect_already_confirmed or effect_key_rejected if a settle landed, or "
+        "effect_outcome_unknown if none did, and then settle the key again."
+    ),
+}
+
+
+def effect_refusal_result(reason: object, detail: str, extra: dict) -> CallToolResult:
+    """A refused begin or settle: ``reason`` mapped through
+    :data:`EFFECT_REFUSALS` by exact membership, and anything else failing
+    closed as ``internal_error``. ``extra`` carries the refusal's own fields
+    (the key, the record's state, the stale members); a ``reason`` in it is
+    dropped, so an unvetted string cannot reach the top level."""
+    terminal = EFFECT_REFUSALS.get(reason, _UNRECOGNIZED) if isinstance(reason, str) else _UNRECOGNIZED
+    return _result(terminal, detail, {k: v for k, v in extra.items() if k != "reason"})
+
+
+def effect_deny_result(exc: BaseException, verb: str) -> CallToolResult:
+    """:func:`deny_result` for the two effect tools, except their own raises
+    (exact type, like ``_TERMINALS``): an unconfirmed ``verb`` answers
+    ``begin_again`` with that verb's next step, and a registry that keeps no
+    effect records or an input outside its bounds answers its effect row."""
+    if type(exc) is CommitUnconfirmed:
+        terminal = _Terminal(
+            CommitUnconfirmed.reason, EFFECT_BEGIN_AGAIN_RECOVER, True, EFFECT_UNCONFIRMED_NEXT_STEPS[verb]
+        )
+        return _result(terminal, str(exc))
+    if type(exc) is EffectInputInvalid:
+        return _result(EFFECT_REFUSALS[EffectInputInvalid.reason], str(exc), {"input": exc.input_name})
+    if type(exc) is EffectRecordUnsupported:
+        return _result(EFFECT_REFUSALS[EffectRecordUnsupported.reason], str(exc))
+    return deny_result(exc)

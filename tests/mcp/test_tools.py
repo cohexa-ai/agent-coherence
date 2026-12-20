@@ -33,6 +33,7 @@ from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
+    EFFECT_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
     CallerPrincipalRefused,
     CasRetriesExhausted,
@@ -40,6 +41,8 @@ from ccs.core.exceptions import (
     CoherenceDirRefused,
     CoherenceError,
     CommitLanding,
+    EffectInputInvalid,
+    EffectRecordUnsupported,
     GiverFenced,
     InternalConcurrencyError,
     LinkOutOfManaged,
@@ -51,6 +54,8 @@ from ccs.mcp.deny import (
     cas_exhausted_result,
     coordinator_unavailable_result,
     deny_result,
+    effect_deny_result,
+    effect_refusal_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
@@ -428,10 +433,13 @@ def test_instructions_state_forbidden_and_trust_boundary() -> None:
 
 # --- what the server tells an agent up front matches what it answers ----------
 
-#: FROZEN: the tools a client lists, eleven, ``swg_release`` among them.
+#: FROZEN: the tools a client lists, thirteen, ``swg_release`` and the two
+#: effect tools among them. Both effect tools are listed whether or not the
+#: coordinator names a reconciler.
 _TOOL_NAMES = (
     "swg_read", "swg_write", "swg_reacquire", "swg_release", "swg_status", "swg_gate",
     "swg_write_cas", "swg_transfer", "swg_accept", "swg_decline", "swg_withdraw",
+    "swg_effect_begin", "swg_effect_settle",
 )
 #: FROZEN: the refusal types the shared table answers that a swg_write never
 #: meets: a compare-and-set's own three, a start's refusal of ``.coherence``
@@ -443,6 +451,7 @@ _SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire")
 #: Constructor arguments for the refusal types that take more than a message.
 _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     CommitLanding: ("data/x.md", 3, 42),
+    EffectInputInvalid: ("key", "detail"),
     GiverFenced: ("data/x.md", "6b0f3c1e-4a5d-5b7e-9c2f-1d3e5a7b9c0d", 3),
     OtherHolder: ("data/x.md", "5d0f3c9a8b7e4d21a6c3b2e1f0d9c8b7"),
     LinkOutOfManaged: ("data/l/x.md", "data/l", "other/x.md"),
@@ -500,6 +509,17 @@ def _handoff_answers(every: list[BaseException]) -> dict[str, list[CallToolResul
     return answers
 
 
+def _effect_answers(every: list[BaseException]) -> dict[str, list[CallToolResult]]:
+    """The two effect tools' refusals: their mapper over ``every`` and their
+    own two raises, and every effect reason they return as a value."""
+    own = [*_instances(EffectInputInvalid), *_instances(EffectRecordUnsupported)]
+    refused = [effect_refusal_result(reason, "d", {}) for reason in sorted(EFFECT_REASONS)]
+    return {
+        f"swg_effect_{verb}": [*(effect_deny_result(exc, verb) for exc in [*every, *own]), *refused]
+        for verb in ("begin", "settle")
+    }
+
+
 def _answers() -> dict[str, list[dict]]:
     """Each tool's possible refusals, from the mapper its code calls, over
     every refusal type the deny tables answer (more than each tool's volume
@@ -514,6 +534,7 @@ def _answers() -> dict[str, list[dict]]:
         **{tool: [deny_result(exc) for exc in every] for tool in _SHARED_TABLE_TOOLS},
         "swg_write_cas": [deny.write_cas_deny_result(exc) for exc in every],
         **_handoff_answers(every),
+        **_effect_answers(every),
     }
     results["swg_write_cas"].append(cas_exhausted_result("detail"))
     unattached = coordinator_unavailable_result("detail")
@@ -595,7 +616,11 @@ def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_an
     )
     unexplained += sorted({("input error", verb) for _, verb in _client_errors() if not _names(INSTRUCTIONS, verb)})
 
-    assert {("swg_write", "write_again"), ("swg_release", "release_again")} <= verbs  # the derivation reached them
+    reached = {
+        ("swg_write", "write_again"), ("swg_release", "release_again"),
+        ("swg_effect_begin", "reconcile"), ("swg_effect_settle", "begin_again"),
+    }
+    assert reached <= verbs  # the derivation reached them
     assert unexplained == []
 
 
@@ -682,10 +707,10 @@ async def _listed_over_stdio(workspace: Path, errlog: Path) -> list[str]:
     return [tool.name for tool in listed.tools]
 
 
-def test_a_stdio_client_lists_eleven_tools_with_swg_release_among_them(tmp_path: Path) -> None:
-    """``tools/list`` over a real stdio session lists the eleven tools,
-    ``swg_release`` among them. Prevents a tool the in-process listing has but
-    the transport a host uses does not serve."""
+def test_a_stdio_client_lists_thirteen_tools_with_the_effect_tools_among_them(tmp_path: Path) -> None:
+    """``tools/list`` over a real stdio session lists the thirteen tools,
+    ``swg_release`` and the two effect tools among them. Prevents a tool the
+    in-process listing has but the transport a host uses does not serve."""
     workspace = tmp_path / "ws"
     _seed(workspace)
     errlog = tmp_path / "server.stderr"
@@ -693,7 +718,16 @@ def test_a_stdio_client_lists_eleven_tools_with_swg_release_among_them(tmp_path:
     names = asyncio.run(_listed_over_stdio(workspace, errlog))
 
     assert sorted(names) == sorted(_TOOL_NAMES), errlog.read_text()
-    assert len(names) == 11 and "swg_release" in names
+    assert len(names) == 13 and {"swg_release", "swg_effect_begin", "swg_effect_settle"} <= set(names)
+
+
+def test_registered_tool_names_are_exactly() -> None:
+    """The built server registers exactly the thirteen tools, whatever the
+    coordinator it will attach to names as its reconciler. Prevents a tool
+    added, dropped or hidden without this list changing with it."""
+    tools = asyncio.run(build_server().list_tools())
+
+    assert sorted(tool.name for tool in tools) == sorted(_TOOL_NAMES)
 
 
 # --- fail-closed: unattached read/reacquire + IO errors ----------------------
