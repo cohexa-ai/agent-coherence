@@ -3431,11 +3431,14 @@ Everything above is single-host. An experimental, demo-grade remote mode — gat
 entirely by `CCS_REMOTE_COORDINATOR=1` (default off, loopback path byte-unchanged)
 — lets a volume connect to a coordinator on another host: `CCS_REMOTE_HOST` /
 `CCS_REMOTE_PORT` name the endpoint, and the bearer secret arrives via
-`CCS_REMOTE_SECRET_FILE` (a mounted file — never an inline env var).
+`CCS_REMOTE_SECRET_FILE` (a mounted regular file holding one line of printable
+ASCII text — never an inline env var; a symlink, FIFO or pipe, socket, device or
+directory there is refused at once).
 
 The client can speak **verified https** to a TLS-terminating front: set
 `CCS_REMOTE_TLS=1` to use https with enforced certificate verification (and
-`CCS_REMOTE_CA_FILE` to trust a private certificate authority). Verification is
+`CCS_REMOTE_CA_FILE`, a regular file holding at least one certificate, to trust a
+private certificate authority). Verification is
 fail-closed — an unverifiable certificate means the bearer is never sent — and a
 verified-https connection needs no `CCS_REMOTE_INSECURE=1` acknowledgement. Without
 https the transport is plaintext HTTP, so encryption is your out-of-band

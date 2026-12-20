@@ -7,6 +7,9 @@ plus the default-OFF ``RemoteCoordinatorConfig`` gate.
 
 from __future__ import annotations
 
+import logging
+import os
+
 import pytest
 
 from ccs.cli import _coherence_client as cc
@@ -16,6 +19,7 @@ from ccs.cli._coherence_client import (
     RemoteCoordinatorConfig,
     resolve_remote_endpoint,
 )
+from tests.coherence_link_helpers import call_beside_fifo
 
 # --- CoordinatorEndpoint: local path unchanged, remote host plumbed ---------
 
@@ -151,3 +155,123 @@ def test_secret_file_symlink_is_rejected(tmp_path):
         env={"CCS_REMOTE_COORDINATOR": "1", "CCS_REMOTE_SECRET_FILE": str(link)}
     )
     assert cfg.secret is None
+
+
+# --- the remote secret file: regular files only, one printable line --------
+
+_TOKEN = "0123456789abcdef0123456789abcdef"
+
+
+def _secret_from(path, caplog):
+    with caplog.at_level(logging.WARNING, logger=cc.__name__):
+        return RemoteCoordinatorConfig.from_env(
+            env={"CCS_REMOTE_COORDINATOR": "1", "CCS_REMOTE_SECRET_FILE": str(path)}
+        ).secret
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def _secret_file(tmp_path, content: bytes, mode: int = 0o600):
+    path = tmp_path / "remote.secret"
+    path.write_bytes(content)
+    os.chmod(path, mode)
+    return path
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["fifo", "link_to_fifo"])
+def test_fifo_secret_file_is_refused_at_once(tmp_path, caplog, linked):
+    fifo = tmp_path / "fifo.secret"
+    os.mkfifo(fifo, 0o600)
+    path = fifo
+    if linked:
+        path = tmp_path / "link.secret"
+        path.symlink_to(fifo)
+    assert call_beside_fifo(lambda: _secret_from(path, caplog), fifo) is None
+    [warning] = _warnings(caplog)
+    assert ("symlink" if linked else "not a regular file") in warning
+    assert warning.count(str(path)) == 1
+
+
+@pytest.mark.parametrize("kind", ["device", "directory"])
+def test_non_regular_secret_file_is_refused(tmp_path, caplog, kind):
+    path = tmp_path / "secret-dir" if kind == "directory" else os.devnull
+    if kind == "directory":
+        path.mkdir()
+    elif not os.path.exists(path):
+        pytest.skip(f"no {os.devnull} on this platform")
+    assert _secret_from(path, caplog) is None
+    [warning] = _warnings(caplog)
+    assert "not a regular file" in warning
+    assert warning.count(str(path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        (_TOKEN[:16].encode() + b"\xff" + _TOKEN[16:].encode(), "not UTF-8"),
+        ("\ufeff".encode() + _TOKEN.encode(), "not printable ASCII"),
+        (_TOKEN[:16].encode() + b"\n" + _TOKEN[16:].encode(), "not printable ASCII"),
+        (b"", "empty"),
+    ],
+    ids=["not_utf8", "byte_order_mark", "two_lines", "empty"],
+)
+def test_unusable_secret_is_refused_without_logging_it(tmp_path, caplog, content, reason):
+    path = _secret_file(tmp_path, content)
+    assert _secret_from(path, caplog) is None
+    [warning] = _warnings(caplog)
+    assert reason in warning
+    assert str(path) in warning
+    for record in caplog.records:
+        assert all(isinstance(arg, str) for arg in record.args)
+        assert _TOKEN[:16] not in record.getMessage()
+        assert _TOKEN[16:] not in record.getMessage()
+
+
+@pytest.mark.parametrize(
+    ("mode", "content"), [(0o600, _TOKEN + "\r\n"), (0o600, _TOKEN), (0o644, _TOKEN)]
+)
+def test_secret_file_is_read(tmp_path, caplog, mode, content):
+    path = _secret_file(tmp_path, content.encode(), mode)
+    assert _secret_from(path, caplog) == _TOKEN
+    warnings = _warnings(caplog)
+    if mode == 0o600:
+        assert warnings == []
+    else:
+        [warning] = warnings
+        assert "group/world-accessible" in warning and "644" in warning
+        assert str(path) in warning and _TOKEN not in warning
+
+
+def test_secret_pasted_in_place_of_a_path_is_never_logged(tmp_path, caplog, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert _secret_from(_TOKEN, caplog) is None
+    [warning] = _warnings(caplog)
+    assert "could not be read" in warning
+    for record in caplog.records:
+        assert _TOKEN not in record.getMessage()
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads a 0o000 file")
+@pytest.mark.parametrize("locked", ["file", "directory"])
+def test_unreadable_secret_file_gives_the_reason(tmp_path, caplog, locked):
+    home = tmp_path / "home"
+    home.mkdir()
+    path = _secret_file(home, _TOKEN.encode(), 0o000 if locked == "file" else 0o600)
+    os.chmod(home, 0o000 if locked == "directory" else 0o700)
+    try:
+        assert _secret_from(path, caplog) is None
+    finally:
+        os.chmod(home, 0o700)
+    [warning] = _warnings(caplog)
+    assert "could not be read" in warning
+    assert (str(path) in warning) == (locked == "file")
+
+
+@pytest.mark.parametrize("env", [{}, {"CCS_REMOTE_SECRET_FILE": "  "}], ids=["unset", "blank"])
+def test_no_secret_file_logs_nothing(caplog, env):
+    with caplog.at_level(logging.WARNING, logger=cc.__name__):
+        cfg = RemoteCoordinatorConfig.from_env(env={"CCS_REMOTE_COORDINATOR": "1", **env})
+    assert cfg.secret is None
+    assert _warnings(caplog) == []

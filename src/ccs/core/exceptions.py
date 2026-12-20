@@ -1602,10 +1602,12 @@ class TlsConfigError(CoherenceError):
 
     Raised at SSL-context build time for an operator misconfiguration of the
     CA-trust anchor: ``CCS_REMOTE_CA_FILE`` names a path that is missing,
-    unreadable, a symlink (refused via ``O_NOFOLLOW`` — a swapped trust anchor is
-    the same attack class as a swapped bearer file), group/world-*writable*, or
-    not valid PEM. Fails CLOSED with an actionable message naming the path rather
-    than surfacing a raw :class:`ssl.SSLError` / :class:`OSError`. Also raised if
+    unreadable, a symlink (refused without being followed — a swapped trust anchor
+    is the same attack class as a swapped bearer file), not a regular file (a FIFO,
+    socket, device or directory, refused without being read), group/world-*writable*,
+    empty of certificate text, or not ASCII PEM. Fails CLOSED with an actionable
+    message naming the path rather than surfacing a raw :class:`ssl.SSLError` /
+    :class:`OSError`. Also raised if
     the built context ever fails its own hardening invariant
     (``check_hostname`` + ``CERT_REQUIRED``) — that guards against a future edit
     silently weakening verification. Carries the CA ``path`` (when applicable)

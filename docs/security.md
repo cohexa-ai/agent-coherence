@@ -28,7 +28,10 @@ a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT
 no telemetry. This host-leaving traffic is opt-in, and the coordinator only binds
 beyond loopback to an RFC-1918/4193 address (see the cross-host demo,
 `examples/cross_host/`). With the flag unset the zero-outbound posture above is
-unchanged.
+unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
+(a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
+one line of printable ASCII text; otherwise no bearer is sent, and a warning
+gives the reason without the file's content.
 
 **BYO substrate bindings (default OFF).** The optional `[coherent-row]` (Postgres)
 and `[coherent-object]` (S3) extras connect to the substrate you declare in a
@@ -71,10 +74,12 @@ and, if verification fails, **fails closed — the bearer token is never sent** 
 an unverifiable connection. There is no way to turn certificate verification off:
 an insecure-https mode simply does not exist in the client's configuration. To
 trust a private certificate authority instead of the system trust store, point
-`CCS_REMOTE_CA_FILE` at a CA-bundle file; it is loaded fail-closed — a symlinked
-bundle is refused, and a group- or world-writable bundle is refused (a trust
-anchor an attacker can rewrite is not a trust anchor). That bundle is re-read on
-every request, so replacing it takes effect on the next one. Without it, the
+`CCS_REMOTE_CA_FILE` at a CA-bundle file; it is loaded fail-closed — it must be
+a regular file holding at least one certificate, so a symlink, FIFO or pipe
+(including process substitution), socket, device or directory is refused at
+once, as is an empty bundle, and a group- or world-writable bundle is refused (a
+trust anchor an attacker can rewrite is not a trust anchor). That bundle is re-read
+on every request, so replacing it takes effect on the next one. Without it, the
 client loads the system trust store once per process, on its first https
 request. Until the process restarts, a certificate removed from that store stays
 trusted, and if the store was missing at that moment, every https request fails
