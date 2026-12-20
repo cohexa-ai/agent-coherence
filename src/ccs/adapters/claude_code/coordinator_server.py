@@ -115,6 +115,7 @@ from ccs.adapters.claude_code.door import (
     resolve_requested,
     stored_file_policy,
 )
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
@@ -1623,6 +1624,9 @@ class CoordinatorHTTPServer:
         db_path = self.coordinator_root / ".coherence" / "state.db"
         selection = read_backend_selection()
         start = check_start(self.coordinator_root, selection.kind, state_log is not None)
+        # Read at every start, before any store is opened: a file that names
+        # no single reconciler refuses the start rather than naming none.
+        self.effect_reconciler: UUID | None = read_effect_reconciler(self.coordinator_root)
         # Kept for /status: the backend this coordinator serves from.
         self.registry_backend: str = selection.kind
         # SQLite keeps every argument it always had. Postgres takes none of
@@ -1682,7 +1686,7 @@ class CoordinatorHTTPServer:
         # reads the profile before the untracked fast path, which must not
         # wait on the registry lock a long registry call may hold.
         self.fold_index_profile: FoldProfile | None = self.registry.fold_index_profile
-        self.service = CoordinatorService(self.registry)
+        self.service = CoordinatorService(self.registry, effect_reconciler=self.effect_reconciler)
         self.policy = TrackedArtifactPolicy.load(self.coordinator_root)
 
         # Shared secret (auth) — generated on first spawn, persisted across restarts.
@@ -8776,6 +8780,11 @@ def _status_counters(coordinator: CoordinatorHTTPServer) -> dict[str, Any]:
         # metrics tier and the degraded answer carry them too.
         "fold_profile": _advertised_fold_profile(coordinator.fold_profile),
         "fold_table_unicode": FOLD_TABLE_UNICODE_VERSION,
+        # Whether the workspace's reconciler file named a reconciler at this
+        # start, so only it may settle an effect record. Never the identity:
+        # a reconciler checks this before each pass, and the file can change
+        # under a coordinator that runs on.
+        "effect_reconciler_named": coordinator.effect_reconciler is not None,
         **coordinator.counters_snapshot(),
     }
 

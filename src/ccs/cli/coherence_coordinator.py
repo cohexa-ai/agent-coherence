@@ -105,6 +105,7 @@ from typing import Sequence
 
 from ccs.adapters.claude_code.auth import is_loopback_host, validate_bind_host
 from ccs.adapters.claude_code.backend_pin import check_start
+from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
     ensure_coordinator,
@@ -344,7 +345,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # here, where their refusal reaches the user.
     try:
         _precheck_start(root)
-    except BackendBindRefused as exc:
+    except (CoherenceDirRefused, BackendBindRefused) as exc:
         return _print_refusal(exc)
     # Fork a detached child to run it.
     return _spawn_detached(root, quiet=args.quiet, bind_host=args.bind_host)
@@ -360,10 +361,12 @@ def _print_refusal(exc: CoherenceDirRefused | StoreHeldError | BackendBindRefuse
 
 
 def _precheck_start(root: Path) -> None:
-    """The start's own checks of the registry backend the environment selects
-    and of the workspace's backend pin, run where this invocation would start
-    a coordinator: a detached worker's refusal would reach no one until the
-    port wait ran out. Raises :class:`BackendBindRefused`.
+    """The start's own checks of the registry backend the environment selects,
+    of the workspace's backend pin and of its reconciler file, run where this
+    invocation would start a coordinator: a detached worker's refusal would
+    reach no one until the port wait ran out. Raises
+    :class:`BackendBindRefused`, or :class:`CoherenceDirRefused` for a
+    reconciler file the start cannot read as one reconciler.
 
     A ``.coherence`` this user cannot search leaves the pin to the worker,
     which repairs the mode of its own directory before its start reads it,
@@ -374,6 +377,7 @@ def _precheck_start(root: Path) -> None:
         return
     # This command's start never feeds a state log.
     check_start(root, selection.kind, feeds_state_log=False)
+    read_effect_reconciler(root)
 
 
 def _report_port(start: _Start, port: int) -> int:

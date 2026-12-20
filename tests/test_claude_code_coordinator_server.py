@@ -20487,7 +20487,7 @@ def test_a_server_failing_at_its_first_step_after_the_store_open_closes_the_stor
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def failing_service(registry: object) -> None:
+    def failing_service(registry: object, **options: object) -> None:
         raise RuntimeError("service failed")
 
     monkeypatch.setattr(mod, "CoordinatorService", failing_service)
@@ -20503,7 +20503,7 @@ def test_a_server_interrupted_after_the_store_open_closes_the_store(
     import ccs.adapters.claude_code.coordinator_server as mod
     from tests.coordinator_helpers import no_sqlite_connection_left_open
 
-    def interrupted_service(registry: object) -> None:
+    def interrupted_service(registry: object, **options: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(mod, "CoordinatorService", interrupted_service)

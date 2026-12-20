@@ -1070,11 +1070,18 @@ COHERENCE_SPECIAL_ENTRY_KIND = "coherence_special_entry"
 """An entry directly inside ``.coherence`` is a FIFO, socket or device, which no
 coordinator creates and whose open can block a start."""
 
+EFFECT_RECONCILER_INVALID_KIND = "effect_reconciler_invalid"
+"""``.coherence/effect-reconciler.json`` is there and a start cannot read it as
+exactly one reconciler: not a regular file, too large, unreadable, or not in
+its one form. A start never reads such a file as naming no reconciler, which
+would let each key's owner settle it."""
+
 COHERENCE_DIR_REFUSAL_KINDS: frozenset[str] = frozenset(
     {
         COHERENCE_LINK_KIND,
         COHERENCE_NOT_A_DIRECTORY_KIND,
         COHERENCE_SPECIAL_ENTRY_KIND,
+        EFFECT_RECONCILER_INVALID_KIND,
     }
 )
 
@@ -1082,11 +1089,13 @@ COHERENCE_DIR_REFUSAL_KINDS: frozenset[str] = frozenset(
 class CoherenceDirRefused(CoherenceError):
     """A coordinator start refused this workspace's ``.coherence`` (#498): it is
     a symlink or not a directory, or it holds a symlink, FIFO, socket or device
-    directly inside it. Nothing was written, joined or probed.
+    directly inside it, or an effect-reconciler file the start cannot read as
+    one reconciler. Nothing was written, joined or probed.
 
     Not a :class:`CoordinatorUnreachable`: no retry, and no coordinator started
-    later, clears it. A person replaces the link or mounts a directory at
-    ``.coherence``, then builds a new volume or session. Carries
+    later, clears it. A person replaces the link, mounts a directory at
+    ``.coherence`` or rewrites the reconciler file, then builds a new volume or
+    session. Carries
     :data:`COHERENCE_DIR_REFUSED_REASON` on the class; ``kind`` (one of
     :data:`COHERENCE_DIR_REFUSAL_KINDS`) says which rule refused it, and
     ``path`` is the refused path, raw: a CLI escapes it before printing. It

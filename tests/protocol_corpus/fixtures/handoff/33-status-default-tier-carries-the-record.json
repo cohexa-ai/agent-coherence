@@ -80,6 +80,7 @@
       "coordinator_version": "<IGNORED>",
       "detail": "minimal",
       "effect_fence_holds_total": 0,
+      "effect_reconciler_named": false,
       "endpoint_counters": {
         "basis_check_total": 0,
         "basis_commit_total": 0,

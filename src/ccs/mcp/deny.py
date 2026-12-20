@@ -60,6 +60,7 @@ from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
     CAS_EXHAUSTED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -172,6 +173,14 @@ COHERENCE_DIR_REFUSED_NEXT_STEP = (
     "person must replace it with a real directory, or mount one at .coherence, and "
     "then restart this MCP server."
 )
+# A start that refused the workspace's reconciler file: the same stop, but
+# the fix is that file, never a link or a directory.
+RECONCILER_FILE_REFUSED_NEXT_STEP = (
+    "Stop: nothing was written. This workspace's .coherence/effect-reconciler.json, which "
+    "names who may settle effect records, is not in the one form a start reads. Do not write "
+    "the managed files by any other route. Report to your user or host that a person must fix "
+    "or remove that file, and then restart this MCP server."
+)
 
 
 # A refuse-mode write another agent holds, from a volume that opted in. Only
@@ -270,6 +279,13 @@ _TERMINALS: dict[type, _Terminal] = {
         COHERENCE_DIR_REFUSED_NEXT_STEP,
     ),
 }
+
+_RECONCILER_FILE_REFUSED = _Terminal(
+    CoherenceDirRefused.reason,
+    COHERENCE_DIR_REFUSED_RECOVER,
+    False,
+    RECONCILER_FILE_REFUSED_NEXT_STEP,
+)
 
 # A handoff verb whose answer did not settle its outcome (#276). It may have
 # landed, and a transfer sent again after the path was read or written can be a
@@ -531,6 +547,14 @@ def _result(terminal: _Terminal, detail: str, extra: dict | None = None) -> Call
     return CallToolResult(isError=True, content=content, structuredContent=structured)
 
 
+def _terminal_for(exc: BaseException) -> _Terminal:
+    """``exc``'s row, by exact type; a refused reconciler file has its own
+    next step under the ``.coherence`` refusal's reason and verb."""
+    if type(exc) is CoherenceDirRefused and exc.kind == EFFECT_RECONCILER_INVALID_KIND:
+        return _RECONCILER_FILE_REFUSED
+    return _TERMINALS.get(type(exc), _UNRECOGNIZED)
+
+
 def deny_result(exc: BaseException) -> CallToolResult:
     """Map a coherence terminal (Type A) to a non-ignorable ``isError`` result,
     preserving the coordinator deny text verbatim in ``detail``."""
@@ -562,7 +586,7 @@ def deny_result(exc: BaseException) -> CallToolResult:
         if exc.settled:
             return _result(_Terminal(exc.reason, PRINCIPAL_REFUSED_RECOVER, False), str(exc))
         return _result(_Terminal(exc.reason, PRINCIPAL_UNSETTLED_RECOVER, True), str(exc))
-    terminal = _TERMINALS.get(type(exc), _UNRECOGNIZED)
+    terminal = _terminal_for(exc)
     # The giver terminal also carries who the path went to and at which version
     # as values the agent can report (the detail says both in prose). Only
     # through its own row: without one it fails closed like any unknown type.

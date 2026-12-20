@@ -48,6 +48,7 @@
     "counts",
     "detail",
     "effect_fence_holds_total",
+    "effect_reconciler_named",
     "endpoint_counters",
     "fresh_shared_hash_mismatch_total",
     "grant_heartbeat_timeout_sec",

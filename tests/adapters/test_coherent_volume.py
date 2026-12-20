@@ -1755,6 +1755,40 @@ def test_a_degrade_volume_warns_naming_the_link_and_stays_detached(
     assert target.read_bytes() == TARGET_BYTES
 
 
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+def test_a_volume_over_a_malformed_reconciler_file_refuses_or_detaches_naming_the_file(
+    tmp_path: Path, fast_cfg: LifecycleConfig, on_error: str
+) -> None:
+    """The coordinator a volume starts reads ``.coherence/effect-reconciler.json``
+    and refuses one it cannot read as one reconciler. A strict volume raises
+    that refusal; a degrade volume warns once, naming the file and the retry,
+    and stays detached. Prevents a volume attached to no coordinator, or one
+    whose note sends the user to replace a link that is not there."""
+    _seed(tmp_path)
+    reconciler_file = tmp_path.resolve() / ".coherence" / "effect-reconciler.json"
+    reconciler_file.parent.mkdir(mode=0o700)
+    reconciler_file.write_text('{"format": 1}')
+
+    try:
+        if on_error == "strict":
+            with pytest.raises(CoherenceDirRefused) as caught:
+                CoherentVolume(tmp_path, managed=("data/**",), on_error="strict", config=fast_cfg)
+            assert (caught.value.kind, caught.value.path) == ("effect_reconciler_invalid", str(reconciler_file))
+            return
+        with pytest.warns(CoherenceDegradedWarning) as warned:
+            vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+    finally:
+        stop_coordinator(tmp_path)
+
+    messages = [str(w.message) for w in warned if issubclass(w.category, CoherenceDegradedWarning)]
+    assert len(messages) == 1, messages
+    assert f"refusing {reconciler_file}: it is not in the form this release reads" in messages[0]
+    assert messages[0].endswith(
+        "This volume stays detached: build a new one once .coherence/effect-reconciler.json is fixed or removed."
+    ), messages[0]
+    assert not vol.is_attached
+
+
 @pytest.mark.parametrize("on_error", ["degrade", "strict"])
 def test_a_refused_name_with_control_characters_is_escaped_where_the_volume_prints_it(
     tmp_path: Path, fast_cfg: LifecycleConfig, caplog: pytest.LogCaptureFixture, on_error: str

@@ -35,6 +35,7 @@ from ccs.core.exceptions import (
     COMMIT_UNCONFIRMED_REASON,
     COORDINATOR_FAILED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
     GIVER_FENCED_REASON,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
     HANDOFF_DECLINE_UNCONFIRMED_REASON,
@@ -291,10 +292,11 @@ def test_coherence_dir_refused_carries_its_reason_kind_and_path_and_crosses_a_pr
         (COHERENCE_LINK_KIND, "coherence_link"),
         (COHERENCE_NOT_A_DIRECTORY_KIND, "coherence_not_a_directory"),
         (COHERENCE_SPECIAL_ENTRY_KIND, "coherence_special_entry"),
+        (EFFECT_RECONCILER_INVALID_KIND, "effect_reconciler_invalid"),
     ]:
         assert constant == literal
     assert COHERENCE_DIR_REFUSAL_KINDS == {
-        "coherence_link", "coherence_not_a_directory", "coherence_special_entry",
+        "coherence_link", "coherence_not_a_directory", "coherence_special_entry", "effect_reconciler_invalid",
     }
     assert COHERENCE_DIR_REFUSED_REASON not in COHERENCE_DIR_REFUSAL_KINDS
 

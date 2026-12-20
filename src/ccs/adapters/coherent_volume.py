@@ -119,6 +119,7 @@ from ccs.core.exceptions import (
     CALLER_PRINCIPAL_CLAIMED_REASON,
     COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EFFECT_RECONCILER_INVALID_KIND,
     GIVER_FENCED_REASON,
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
@@ -789,6 +790,9 @@ _POLICY_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one onc
 #: What a degrade volume adds to a refused ``.coherence`` (#498), for the same
 #: reason: the retry is a new volume.
 _STATE_DIR_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once .coherence is fixed."
+_RECONCILER_FILE_REFUSAL_DEGRADED_NOTE = (
+    "This volume stays detached: build a new one once .coherence/effect-reconciler.json is fixed or removed."
+)
 _STORE_HELD_DEGRADED_NOTE = "This volume stays detached: build a new one once that handle closes."
 _BACKEND_REFUSAL_DEGRADED_NOTE = "This volume stays detached: build a new one once the refusal is resolved."
 
@@ -6167,7 +6171,12 @@ class CoherentVolume:
             raise refusal
         # The volume prints this text itself, and a cloned repository chose the
         # name in it: escaped, it cannot drive the terminal or split the line.
-        self._record_degraded(f"{escape_nonprintable(str(refusal))} {_STATE_DIR_REFUSAL_DEGRADED_NOTE}")
+        note = (
+            _RECONCILER_FILE_REFUSAL_DEGRADED_NOTE
+            if refusal.kind == EFFECT_RECONCILER_INVALID_KIND
+            else _STATE_DIR_REFUSAL_DEGRADED_NOTE
+        )
+        self._record_degraded(f"{escape_nonprintable(str(refusal))} {note}")
 
     def _store_held_or_degrade(self, refusal: StoreHeldError) -> None:
         """Another read-write handle kept the workspace's store past the

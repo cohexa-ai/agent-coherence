@@ -320,6 +320,29 @@ def test_a_coherence_dir_refusal_is_a_stop_that_says_a_person_must_fix_the_direc
     assert "retry" not in words.lower()
 
 
+def test_a_reconciler_file_refusal_is_a_stop_that_names_the_file_not_a_link():
+    """The same stop for a start that refused ``.coherence/effect-reconciler.json``,
+    whose next step names that file, never a link or a directory to replace,
+    and says a person must fix or remove it before the server restarts."""
+    exc = CoherenceDirRefused(
+        "effect_reconciler_invalid",
+        f"{_DIR_REFUSED_PATH}/effect-reconciler.json",
+        f"refusing {_DIR_REFUSED_PATH}/effect-reconciler.json: it is not in the form this release reads",
+    )
+
+    result = deny_result(exc)
+
+    sc = result.structuredContent
+    assert (sc["reason"], sc["recover"], sc["retryable"]) == (_DIR_REFUSED_REASON, "stop_and_report", False)
+    assert sc["detail"] == str(exc)
+    words = sc["next_step"]
+    assert [item.text for item in result.content[1:]] == [words]
+    for phrase in ("stop", "nothing was written", "report", ".coherence/effect-reconciler.json", "restart", "other route"):
+        assert phrase in words.lower(), phrase
+    for phrase in ("symlink", "real directory", "mount", "retry"):
+        assert phrase not in words.lower(), phrase
+
+
 def test_a_split_pair_refusal_keeps_the_stale_view_answer():
     """#264. The split-pair read refusal carries ``split_pair`` on its
     instance so a Python caller tells it from other stale views, but the MCP
