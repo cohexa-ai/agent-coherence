@@ -5,7 +5,8 @@
 ``/basis/commit``, pinned.
 
 The two routes answer, from one caller-recorded basis, whether every input a
-caller read is still the version (and registration) it read, and, on the commit
+caller read is still the version (and registration, and the content hash a
+member names) it read, and, on the commit
 route, compare-and-swap the caller's result only if so. They are served by the
 Python coordinator only. Python rows record what that coordinator answers from
 fixtures under ``fixtures/basis_gate/``; three node-only rows record that the
@@ -56,7 +57,7 @@ from tests.protocol_corpus.harness import (
 pytestmark = pytest.mark.protocol_corpus
 
 _FIXTURE_DIR = "basis_gate"
-_EXPECTED_FIXTURE_COUNT = 18
+_EXPECTED_FIXTURE_COUNT = 20
 
 # Frozen duplicate of the code's vocabulary: a set derived from the code would
 # move its own goalposts. Its cardinality is pinned separately so a same-size
@@ -79,6 +80,8 @@ _REASON_ROWS: dict[str, str] = {
     "input_vanished": "basis-check-hold-input-vanished-tracked-path-never-read",
     "basis_member_unmanaged": "basis-check-hold-basis-member-unmanaged-untracked-path",
     "basis_member_replaced": "basis-check-hold-basis-member-replaced-different-registration",
+    "basis_member_content_differs": "basis-check-hold-basis-member-content-differs",
+    "content_claim_absent": "basis-check-hold-content-claim-absent",
 }
 
 # Reasons no row can drive, each with where it IS pinned. The coverage test
@@ -88,12 +91,7 @@ _EXCLUDED_REASONS: dict[str, str] = {
     # answers it, and the harness cannot hold the registry lock. Pinned by the
     # stalled-registry tests in tests/test_basis_gate_http.py.
     "version_unconfirmed": "degraded: the registry lock is not won inside the deadline",
-    # A member that names a content hash; the /basis routes do not accept one
-    # yet. Pinned by the content-hash tests in tests/test_basis_gate_service.py.
-    "basis_member_content_differs": "a member hash, which the routes refuse",
-    "content_claim_absent": "a member hash, which the routes refuse",
 }
-_MEMBER_HASH_EXCLUSIONS = frozenset({"basis_member_content_differs", "content_claim_absent"})
 
 _CHECK_ROUTE = "/basis/check"
 _COMMIT_ROUTE = "/basis/commit"
@@ -228,10 +226,9 @@ def test_every_hold_reason_has_its_row_or_a_named_exclusion() -> None:
         f"{sorted(BASIS_HOLD_REASONS - rows - excluded)}; unknown names: "
         f"{sorted((rows | excluded) - BASIS_HOLD_REASONS)}"
     )
-    assert excluded == {"version_unconfirmed"} | _MEMBER_HASH_EXCLUSIONS, (
-        "the only exclusions are the degraded hold and the member-hash holds the "
-        "routes cannot carry yet; any other is a new decision and needs its "
-        "reason written into _EXCLUDED_REASONS"
+    assert excluded == {"version_unconfirmed"}, (
+        "the only exclusion is the degraded hold; any other is a new decision and "
+        "needs its reason written into _EXCLUDED_REASONS"
     )
 
     by_name = _by_name()

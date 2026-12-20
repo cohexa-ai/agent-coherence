@@ -24,6 +24,7 @@ import urllib.error
 import uuid
 import warnings
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1050,3 +1051,62 @@ def test_nothing_moved_proceeds_and_a_second_readers_basis_still_proceeds_after_
         CasCommitResult(path="data/second.txt", version=second_out.version + 1)
     )
     assert recorded_version(server, _A) == 1
+
+
+# -- the lost update, through two volumes --------------------------------------
+
+
+def _peer_committed_after_the_read(
+    vol: CoherentVolume, peer: CoherentVolume,
+) -> tuple[bytes, BasisMember]:
+    """``vol`` reads ``a.txt`` to build its next version; a peer then commits
+    its own line with a compare-and-swap, which leaves it no write grant."""
+    read = vol.read_for_basis(_A)
+    assert peer.write_cas_at(_A, 1, b"a1\npeer line\n") == CasCommitResult(path=_A, version=2)
+    return read
+
+
+@_MODES
+def test_a_writer_naming_the_hash_it_built_from_holds_then_lands_after_a_re_read(
+    server: CoordinatorHTTPServer, volumes: VolumeFactory, tmp_path: Path, mode: str,
+) -> None:
+    """The writer refreshed only the version of the member it built from. Naming
+    the hash of those bytes, its check and its commit hold and nothing is
+    written. Its held commit starts a new attempt, so it can read again, build
+    from the peer's bytes and land, recording the hash of what it wrote."""
+    vol, peer = volumes(on_error=mode), volumes()
+    old, member = _peer_committed_after_the_read(vol, peer)
+    stale = replace(member, version=2, content_hash=_sha(old))
+    held = (MovedMember(_A, 2, 2, "basis_member_content_differs"),)
+    assert write_holders(server, _A) == set()
+
+    assert vol.check_basis([stale]) == BasisCheckAnswer("hold", moved=held, recovery="rederive")
+    with pytest.raises(StaleView):
+        vol.read_for_basis(_A)
+    assert vol.commit_if_basis([stale], _A, 2, old + b"my line\n") == BasisCommitAnswer(
+        "hold", moved=held, recovery="rederive",
+    )
+    assert (tmp_path / _A).read_bytes() == b"a1\npeer line\n"
+    assert recorded_version(server, _A) == 2 and vol.degradation_count == 0
+
+    new, fresh = vol.read_for_basis(_A)
+    rebuilt = new + b"my line\n"
+    assert vol.commit_if_basis([replace(fresh, content_hash=_sha(new))], _A, 2, rebuilt) == (
+        CasCommitResult(path=_A, version=3)
+    )
+    (row,) = server.registry.basis_rows([], [_A])
+    assert (tmp_path / _A).read_bytes() == rebuilt and row.content_hash == _sha(rebuilt)
+
+
+def test_the_same_commit_naming_no_hash_lands_and_loses_the_peers_line(
+    server: CoordinatorHTTPServer, volumes: VolumeFactory, tmp_path: Path,
+) -> None:
+    """Control: refreshed to the current version and naming no hash, the
+    writer's commit lands on the peer's version and the peer's line is lost."""
+    vol, peer = volumes(), volumes()
+    old, member = _peer_committed_after_the_read(vol, peer)
+
+    assert vol.commit_if_basis([replace(member, version=2)], _A, 2, old + b"my line\n") == (
+        CasCommitResult(path=_A, version=3)
+    )
+    assert b"peer line" not in (tmp_path / _A).read_bytes()

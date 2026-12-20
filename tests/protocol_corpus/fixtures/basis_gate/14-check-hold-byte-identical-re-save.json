@@ -1,6 +1,6 @@
 {
   "name": "basis-check-hold-byte-identical-re-save",
-  "description": "HOLD `version_moved`. A peer committed the same bytes the file already had, which still moves the version to 2. Only versions and registrations are compared, never content, so the check holds.",
+  "description": "HOLD `version_moved`. A peer committed the same bytes the file already had, which still moves the version to 2. The member names no content hash, so only its version and registration are compared and the check holds.",
   "setup": {
     "tracked": [
       "docs/**"
