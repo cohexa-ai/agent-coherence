@@ -589,11 +589,12 @@ def test_checkpoint_refuses_a_state_directory_member_at_any_depth(
     tmp_path: Path, capsys, member: str
 ) -> None:
     """A ``.coherence`` below the root is another coordinator's state, in any
-    letter case, and is never a workspace member."""
+    letter case, and is never a workspace member. It is refused by its name,
+    before anything on disk is looked at."""
     _seed_file(tmp_path, "sub/.coherence/x", b"state\n")
     rc, _, err = _run(capsys, "checkpoint", "cp1", "--file", member, "--root", str(tmp_path))
     assert rc == 2
-    assert "coordinator state" in err
+    assert "targets coordinator state" in err
     assert str(tmp_path) not in err
 
 

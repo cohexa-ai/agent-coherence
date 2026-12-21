@@ -359,6 +359,29 @@ def test_a_name_removed_after_the_open_does_not_hide_a_state_file(root: Path, mo
     _read_refused_as_state_file_link(root, "a/b/t.md")
 
 
+def test_the_look_before_the_open_clears_only_the_file_it_saw(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The name looked at one single-name file; by the open it names a state
+    file, whose workspace name is gone again by the check. The opened file
+    counts one link, but it is not the file the look saw, so it is compared."""
+    real_open, real_check = workspace_files._open_in, workspace_files._require_regular
+    name = root / "a" / "b" / "f.md"
+
+    def swap_then_open(parent_fd: int, leaf: str, flags: int) -> int:
+        if leaf == "f.md":
+            os.unlink(name)
+            os.link(root / ".coherence" / "probe.txt", name)
+        return real_open(parent_fd, leaf, flags)
+
+    def unlink_then_check(fd: int, rel: str) -> os.stat_result:
+        os.unlink(name)
+        return real_check(fd, rel)
+
+    monkeypatch.setattr(workspace_files, "_open_in", swap_then_open)
+    monkeypatch.setattr(workspace_files, "_require_regular", unlink_then_check)
+
+    _read_refused_as_state_file_link(root, "a/b/f.md")
+
+
 def _fail_leaf_stat(monkeypatch: pytest.MonkeyPatch, leaf: str) -> None:
     real = os.stat
 
