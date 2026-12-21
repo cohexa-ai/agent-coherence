@@ -1,8 +1,9 @@
-"""Pre-commit hook: verify README benchmark table values match expected.json.
+"""Pre-commit hook: verify the published benchmark table matches expected.json.
 
 Reads benchmarks/expected.json, rounds each token_reduction_pct to the nearest integer,
-and checks that each rounded value appears as **NN%** in the README's benchmark
-table.
+and checks that each rounded value appears as **NN%** in the benchmark table of
+docs/reproduce.md. The table lived in README.md until the README became a short
+front page; the name of this tool and of its function are kept for callers.
 
 The table is located in priority order:
   1. The block under a ``## Real-workload benchmarks`` section heading, if present.
@@ -10,13 +11,13 @@ The table is located in priority order:
      (``| Workload | Agents | Reads:Writes | Hit rate | Savings |``) and
      extending until the first non-table line.
 
-This works whether the README places the table at the top with no section
-heading (current main) or under a dedicated heading (some prior shapes).
+docs/reproduce.md carries the table under a ``## Real-workload benchmarks``
+heading; the header-line fallback is kept for a document without one.
 
 Exits 0 if all values match. Exits 1 if any value is missing, or if required files
 are absent.
 
-Usage (pre-commit invokes this automatically when expected.json or README.md is staged):
+Usage (pre-commit invokes this automatically when expected.json or docs/reproduce.md is staged):
     python tools/check_readme_numbers.py
 """
 
@@ -29,7 +30,7 @@ from pathlib import Path
 
 _REPO_ROOT = Path(__file__).parent.parent
 _EXPECTED_PATH = _REPO_ROOT / "benchmarks" / "expected.json"
-_README_PATH = _REPO_ROOT / "README.md"
+_README_PATH = _REPO_ROOT / "docs" / "reproduce.md"
 
 _SECTION_HEADER = "## Real-workload benchmarks"
 _TABLE_HEADER = "| Workload | Agents | Reads:Writes | Hit rate | Savings |"
@@ -37,7 +38,7 @@ _BOLD_PCT_RE = re.compile(r"\*\*(\d+)%\*\*")
 
 
 def _extract_readme_section(readme_text: str) -> str:
-    """Return the README block that contains the benchmark table.
+    """Return the block of the document that contains the benchmark table.
 
     Tries the named section heading first; if absent, falls back to extracting
     the table block by its column-header line. Returns "" if neither anchor
@@ -66,7 +67,7 @@ def _extract_readme_section(readme_text: str) -> str:
 
 
 def check_readme_numbers(expected_path: Path, readme_path: Path) -> bool:
-    """Check that rounded expected values appear in the README table; return True if OK."""
+    """Check that rounded expected values appear in the benchmark table; return True if OK."""
     if not expected_path.exists():
         print(
             f"ERROR: {expected_path} not found — "
@@ -87,7 +88,7 @@ def check_readme_numbers(expected_path: Path, readme_path: Path) -> bool:
     section = _extract_readme_section(readme_path.read_text())
     if not section:
         print(
-            f"ERROR: Could not locate the benchmark table in README.md. "
+            f"ERROR: Could not locate the benchmark table in {readme_path.name}. "
             f"Expected either a '{_SECTION_HEADER}' section heading or a "
             f"table beginning with the column-header line "
             f"'{_TABLE_HEADER}'.",
@@ -104,20 +105,20 @@ def check_readme_numbers(expected_path: Path, readme_path: Path) -> bool:
             missing.append(
                 f"  expected **{display}%** (from '{w['name']}'"
                 f" token_reduction_pct={w['token_reduction_pct']:.2f})"
-                " — not found in README ## Real-workload benchmarks table"
+                f" — not found in the {readme_path.name} ## Real-workload benchmarks table"
             )
 
     if missing:
-        print("README benchmark numbers are stale:", file=sys.stderr)
+        print(f"{readme_path.name} benchmark numbers are stale:", file=sys.stderr)
         for msg in missing:
             print(msg, file=sys.stderr)
         print(
-            "\nUpdate the Savings column in README.md ## Real-workload benchmarks to match expected.json.",
+            f"\nUpdate the Savings column in {readme_path.name} ## Real-workload benchmarks to match expected.json.",
             file=sys.stderr,
         )
         return False
 
-    print("README benchmark numbers are up to date.")
+    print(f"{readme_path.name} benchmark numbers are up to date.")
     return True
 
 

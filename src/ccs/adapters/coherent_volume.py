@@ -5525,7 +5525,7 @@ class CoherentVolume:
         ``CoherenceError`` if it escapes the workspace root, and
         :class:`~ccs.core.exceptions.WorkspacePathRefused` if it resolves into
         the coordinator's state directory (``.coherence``, in any letter case):
-        the volume never reads, writes or names a file there."""
+        the volume never reads or writes a path there that a caller names."""
         abs_path = Path(path)
         if not abs_path.is_absolute():
             abs_path = self._root / abs_path

@@ -179,8 +179,8 @@ and no endpoint to configure on this path. The one exception is a coordinator
 that keeps its state in Postgres: when the server's environment sets
 `CCS_REGISTRY_URL` and its volume starts the coordinator, the coordinator runs
 in the server's process and connects to that store (above). See the MCP
-sections of the [README](../README.md#mcp-server-stale-write-guard-fs) and the
-[guide](guide.md#stale-write-guard-fs-mcp-server) for setup and the thirteen `swg_*`
+sections of the guide, [in short](guide.md#mcp-server-stale-write-guard-fs) and
+[in full](guide.md#stale-write-guard-fs-mcp-server), for setup and the thirteen `swg_*`
 tools.
 
 ## Who the coordinator can tell apart
@@ -543,8 +543,10 @@ Not covered:
 
 The workspace's `.coherence` directory holds the coordinator's own files: its
 store, its port file, the hook secret and the policy files. A
-`CoherentVolume` never reads, hashes, writes or replaces a file there, never
-makes a directory there, and never names a path there to the coordinator,
+`CoherentVolume` reads the port file and the hook secret to reach the
+coordinator, and writes the policy files before it starts one. For a path a
+caller names, it never reads, hashes, writes or replaces a file there, never
+makes a directory there, and never names that path to the coordinator,
 whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 `src/ccs/adapters/claude_code/workspace_files.py`):
 

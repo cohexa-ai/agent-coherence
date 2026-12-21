@@ -71,10 +71,10 @@ PINS: tuple[Pin, ...] = (
         doc_phrase="two versioners releasing one checkpoint both decrement its pin refcount",
     ),
     Pin(
-        name="volume: the same requirement on the project's front page",
+        name="volume: the same requirement in the guide's workspace overview",
         source="src/ccs/adapters/coherent_volume.py",
         source_marker="Fleet requirement (hard, v1)",
-        doc="README.md",
+        doc="docs/guide.md",
         doc_phrase="must declare the **same** `managed` globs",
     ),
     Pin(
@@ -85,11 +85,11 @@ PINS: tuple[Pin, ...] = (
         doc_phrase="an ordinary pre-edit still displaces an opted-in holder",
     ),
     Pin(
-        name="acquire-or-fail: the same limit on the project's front page",
+        name="acquire-or-fail: the same limit in the guide's map of the surfaces",
         source="src/ccs/coordinator/service.py",
         source_marker="an ordinary write still displaces an opted-in holder",
-        doc="README.md",
-        doc_phrase="an ordinary pre-edit still displaces an opted-in holder",
+        doc="docs/guide.md",
+        doc_phrase="It holds among opted-in callers only: an ordinary pre-edit still displaces an opted-in holder",
     ),
     Pin(
         name="refuse mode: a write outside managed still displaces",
@@ -106,10 +106,10 @@ PINS: tuple[Pin, ...] = (
         doc_phrase="a link whose name is under `managed` to a file outside it",
     ),
     Pin(
-        name="refuse mode: the same link check on the project's front page",
+        name="refuse mode: the same link check in the guide's workspace overview",
         source="src/ccs/adapters/coherent_volume.py",
         source_marker="through a link whose name is under ``managed`` to a file outside it",
-        doc="README.md",
+        doc="docs/guide.md",
         doc_phrase="to a file outside it raises `LinkOutOfManaged`",
     ),
     Pin(
@@ -232,10 +232,10 @@ PINS: tuple[Pin, ...] = (
         doc_phrase="A volume never starts the Node coordinator",
     ),
     Pin(
-        name="node: the same on the project's front page",
+        name="node: the same in the guide's workspace overview",
         source="src/ccs/adapters/coherent_volume.py",
         source_marker="The same for the Node coordinator, which no volume starts.",
-        doc="README.md",
+        doc="docs/guide.md",
         doc_phrase="a volume never starts the Node coordinator",
     ),
     Pin(

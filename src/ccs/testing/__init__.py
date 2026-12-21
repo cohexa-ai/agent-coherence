@@ -24,9 +24,10 @@ Current members:
   returning what the contender produces after the resume.
 - :mod:`ccs.testing.claim_ladder` — the machine-checked claim ladder
   (guarantee-ladder plan U7): frozen rungs pairing each claimed guarantee with
-  its README claim-pins and the pytest node-ids that would fail without it.
-  Foreign consumers see rungs and guarantee text only; node-id resolution and
-  the two-way README drift guard live in the repo test tree
+  its claim-pins in the guide's "What it guarantees" section and the pytest
+  node-ids that would fail without it. Foreign consumers see rungs and
+  guarantee text only; node-id resolution and the two-way drift guard live in
+  the repo test tree
   (``tests/conformance/test_claim_ladder.py``). No cross-host rung exists to
   claim.
 - :mod:`ccs.testing.substrate_conformance` — the conformance corpus: the

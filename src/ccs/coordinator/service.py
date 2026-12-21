@@ -1892,10 +1892,14 @@ class CoordinatorService:
 
         Raises:
             ValueError: neither or both of ``effect`` / ``commit`` supplied.
-            SessionInvalidated: the session had ended when ``decide`` read
-                through the view, or (ATOMIC mode) when the commit ran, which
-                then wrote nothing. ESCAPING mode does not detect a session that
-                ends after ``decide``'s last read (#463).
+            SessionInvalidated: the read-set could not be pinned (an id the
+                registry does not hold, a read-set over the size cap, or the
+                live-session cap reached); (ATOMIC mode) the commit target is
+                not in the read-set; or the session had ended when ``decide``
+                read through the view, or (ATOMIC mode) when the commit ran,
+                which then wrote nothing. ESCAPING mode does not detect a
+                session that ends after ``decide``'s last read (#463).
+            CoherenceError: ``decide`` read an artifact outside the read-set.
         """
         if (effect is None) == (commit is None):
             raise ValueError(
@@ -4504,9 +4508,10 @@ class CoordinatorService:
         writes, that hold makes the emitted signals match the holders that
         existed at the instant of removal — a grant established between the
         enumeration and the remove can neither be missed nor phantom-signalled.
-        On a store another process also writes, which this release does not
-        support (a second coordinator on one networked store, or a second SQLite
-        writer where ``flock`` does not exist), the hold serializes this process
+        On a store where another process also writes this coordinator's
+        records, which this release does not support (a second coordinator
+        serving the same tenant of a networked store, or a second SQLite writer
+        where ``flock`` does not exist), the hold serializes this process
         only: a grant made by that process between the enumeration and the
         removal gets no signal, a holder released there in between is
         still signalled, and a commit landing in between leaves the signals

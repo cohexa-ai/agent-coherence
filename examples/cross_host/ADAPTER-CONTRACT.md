@@ -1,10 +1,10 @@
 # Substrate-adapter contract
 
-The cross-host demo claims: *"same protocol, two topologies."* This document
-makes that claim **testable** — it defines the version-CAS contract any substrate
-adapter must satisfy, lists the shipped implementations, and points at the parity
-test that proves both adapters exhibit the same deny semantics against the same
-scenario.
+The remote coordinator demo claims: *"same protocol, two topologies."* This
+document makes that claim **testable** — it defines the version-CAS contract any
+substrate adapter must satisfy, lists the shipped implementations, and points at
+the parity test that proves both adapters exhibit the same deny semantics against
+the same scenario.
 
 ## Why this exists
 
@@ -47,16 +47,16 @@ demo's exit-code contract.
 
 ## Shipped implementations
 
-| Adapter | Substrate | Cross-host transport | Where |
+| Adapter | Substrate | Remote transport | Where |
 |---|---|---|---|
 | **`CoherentVolume`** | Files on a (local or shared) volume; per-key version held in the coordinator's registry | HTTP via the networked coordinator (`CCS_REMOTE_COORDINATOR=1`) | `src/ccs/adapters/coherent_volume.py` |
-| **`CCSStore`** | LangGraph `BaseStore` (KV) | In-process today; the same version-CAS surface, no transport change required | `src/ccs/adapters/ccsstore.py` |
+| **`CCSStore`** | LangGraph `BaseStore` (KV) | In-process only; the same version-CAS surface, no transport change required | `src/ccs/adapters/ccsstore.py` |
 
 Both are first-class shipped adapters in the agent-coherence library. The
-cross-host demo exercises the file substrate over the network; the KV substrate
-is exercised by the LangGraph integration tests.
+remote coordinator demo exercises the file substrate over the network; the KV
+substrate is exercised by the LangGraph integration tests.
 
-### Why this matters for cross-host
+### Why this matters for the remote demo
 
 Adapter-substrate independence is one part of the remote demo (the other part
 is the networked coordinator itself — a single centralized coordinator). A
@@ -71,7 +71,7 @@ matches its workload without buying into a different coordination model.
 runs the **same scenario** through:
 
 1. **`CoherentVolume`** against a real loopback coordinator (the shipped file
-   adapter, the same code path the cross-host demo exercises).
+   adapter, the same code path the remote coordinator demo exercises).
 2. **A minimal in-memory KV adapter** that satisfies the Protocol — *not* a
    shipped product; a reference implementation that proves the contract
    generalizes to substrates the shipped library does not provide.
@@ -102,8 +102,8 @@ protocol, two topologies" claim stops being asserted and starts being proved.
   "Honest scope" section.
 - **Not a strict-mode spec** — the version-CAS deny is independent of strict
   mode's read-fence; both shipped adapters version-CAS write-deny without
-  needing strict-mode enforcement. The cross-host demo runs with the shared key
-  *tracked* but *not strict* (see the README).
+  needing strict-mode enforcement. The remote coordinator demo runs with the
+  shared key *tracked* but *not strict* (see the README).
 - **Not a durability spec** — `synchronous=FULL` durability is a separate
   axis from version-CAS atomicity. A future adapter that backs onto a durable
   log adds durability without changing the CAS surface this contract defines.
