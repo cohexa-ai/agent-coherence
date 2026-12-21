@@ -47,4 +47,5 @@ invariant held — it doubles as a CI gate.
 - Read-side is the CCSStore guarantee. The write-side lost-update deny lives
   in `write_cas` / `CoherentVolume` — that split is the point of this demo,
   not a caveat hidden under it.
-- Cross-host coordination is roadmap (design-partner co-build), not shipped.
+- Enforcement is single-host (one coordinator), and no guarantee is claimed
+  across hosts.

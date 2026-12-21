@@ -69,4 +69,4 @@ The numbers above are a **cost/simulation** proxy, not a correctness proof. The 
 | `gate()` holds an effect whose grant was reclaimed while the version never moved (revoked authority, not changed data) | [`examples/gate_effect_ordering`](../examples/gate_effect_ordering/README.md) |
 | Machine-checked TLA+ safety models (the CI-run specs and their named invariants) | [`formal/tla/`](../formal/tla/README.md) |
 
-Enforcement is single-host (one coordinator). Cross-host coordination is on the roadmap, demand-gated.
+Enforcement is single-host (one coordinator), and no guarantee is claimed across hosts.

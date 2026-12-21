@@ -146,10 +146,16 @@ Code session, `CoherentVolume` process and MCP server that uses the workspace;
 stop the coordinator with `agent-coherence-coordinator
 --prepare-for-migration`; copy the directory with its permissions, for example
 `cp -Rp .coherence /path/to/backup/coherence-0.16.1`, and keep the copy as
-private as the original; then upgrade the package and the plugin. To go back,
-stop the coordinator the same way, put the copy in place of `.coherence/` as a
-real directory, not a link to the copy, and reinstall the release you ran
-before.
+private as the original; then upgrade the package and the plugin. The 0.16.1
+command you run before upgrading reports a clean stop while the detached
+worker keeps running and holds the workspace lock, so a coordinator of this
+release cannot start there (`--check-store` answers `live`). After running
+it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
+names `ccs.cli.coherence_coordinator`, end that process with
+`kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
+upgrade. To go back, stop the coordinator the same way, put the copy in place
+of `.coherence/` as a real directory, not a link to the copy, and reinstall
+the release you ran before.
 
 Putting the copy back forgets every effect-outcome record begun after it was
 taken, so a begin on one of those keys is admitted again. Reconcile those
@@ -200,10 +206,10 @@ release attached to that Node coordinator.
   `strict_mode.yaml` nested deeper than 64 levels, or one with an alias to a
   list or mapping, loads as not valid YAML.
 
-**Remote mode**
+**Remote coordinator mode**
 
-Remote mode (`CCS_REMOTE_COORDINATOR=1`) stays experimental and off by
-default.
+Remote coordinator mode (`CCS_REMOTE_COORDINATOR=1`) stays experimental and
+off by default.
 
 - `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` must name regular files.
   A symlink, FIFO or pipe, socket, device or directory is refused at once, and
@@ -225,13 +231,13 @@ default.
 - **A `pre-edit` the coordinator did not decide.** For a `5xx`, a transport
   failure other than a refused connection, or the coordinator's failure
   envelope, this package's hook client now prints the could-not-verify
-  advisory as added context, where it printed `{}`. The edit still goes
-  ahead. The plugin's Node hook client is unchanged.
+  advisory as added context, where it printed `{}` for a `5xx` or a transport
+  failure and passed the failure envelope through. The edit still goes ahead.
+  The plugin's Node hook client is unchanged.
 - **New wording.** The held-file deny (`.coherence/hook_on_held`) now says the
   file comes free when the holder lets go of it, or at the latest once it has
-  held it for 30 minutes. The split-pair read refusal and the effect gate's
-  split-pair hold now say to retry for up to about a minute. A script or
-  prompt that matches these texts byte for byte must accept the new wording.
+  held it for 30 minutes. A script or prompt that matches this text byte for
+  byte must accept the new wording.
 
 **Python API**
 
@@ -248,6 +254,9 @@ default.
 - `StaleReadGeneration` has a class-level `reason`, `"stale_read_generation"`.
 - A compare-and-swap's `CommitUnconfirmed` message now gives the committer's
   own recovery.
+- `CoherentVolume`'s split-pair read refusal and `gate()`'s split-pair hold
+  now say to retry for up to about a minute. A script or prompt that matches
+  these texts byte for byte must accept the new wording.
 
 **Registries you write**
 
@@ -256,8 +265,8 @@ default.
   must add both before the basis calls work on it, and fill
   `BasisRow.content_hash`: a backend that leaves it unset holds every member
   that names a hash with `content_claim_absent`.
-- Effect-outcome records are a separate, optional capability,
-  `EffectRecordStore`, and `RegistryBase` is unchanged. On a registry without
+- `RegistryBase` gains only those two members. Effect-outcome records are a
+  separate, optional capability, `EffectRecordStore`; on a registry without
   it, the effect calls raise `EffectRecordUnsupported`.
 
 **Coordinator answers and starts**
@@ -280,11 +289,18 @@ default.
 - `agent-coherence-coordinator --prepare-for-migration` now stops the
   coordinator's process, not only its port, and exits `2` when the workspace
   lock is still held, or cannot be checked, 15 seconds after the port closed.
+  The 0.16.1 command you run before upgrading reports a clean stop while the
+  detached worker keeps running and holds the workspace lock, so a coordinator
+  of this release cannot start there (`--check-store` answers `live`). After
+  running it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
+  names `ccs.cli.coherence_coordinator`, end that process with
+  `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
+  upgrade.
 - `agent-coherence-replay` now checks versions won by compare-and-swap
-  commits, so a trace that replayed clean can now report a version regression
-  or a stale read among them. A compare-and-swap that reads its comparand in
-  the tick it commits can show as an AMBIGUOUS stale-read entry, which leaves
-  the exit code unchanged.
+  commits, so a trace that replayed clean, exit `0`, can now report a version
+  regression or a stale read among them and exit `1`. A compare-and-swap that
+  reads its comparand in the tick it commits can show as an AMBIGUOUS
+  stale-read entry, which leaves the exit code unchanged.
 
 **MCP server**
 
@@ -544,10 +560,17 @@ To take that copy:
    uses the workspace.
 2. Stop the coordinator: `agent-coherence-coordinator --prepare-for-migration`
    releases every write grant it holds and shuts it down, and does nothing when
-   no coordinator is running. It reports a clean stop only once the coordinator
-   has let go of the workspace lock, so a new one can start, and exits `2` if
-   the lock is still held, or cannot be checked, 15 seconds after the port
-   closed. Do this before upgrading even if you skip the
+   no coordinator is running. From this release it reports a clean stop only
+   once the coordinator has let go of the workspace lock, so a new one can
+   start, and exits `2` if the lock is still held, or cannot be checked, 15
+   seconds after the port closed. The command of 0.14.1 to 0.16.1, which you
+   run before upgrading, reports a clean stop while the detached worker keeps
+   running and holds the workspace lock, so a coordinator of this release
+   cannot start there (`--check-store` answers `live`). After running it, if
+   `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names
+   `ccs.cli.coherence_coordinator`, end that process with
+   `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy
+   `.coherence/` and upgrade. Do this before upgrading even if you skip the
    copy: a 0.14.1 coordinator left running keeps serving the upgraded clients
    until it exits.
 3. Copy the directory with its permissions, for example
@@ -4020,7 +4043,8 @@ answers the degraded body without counting a watchdog timeout.
   held until its holder releases it again, or until the sweep reclaims it, by
   default from a holder quiet for 10 minutes or one that has held the path for
   30. A Claude Code session releases it at its next `session-stop`, sent when a
-  turn ends; a `CoherentVolume` when it calls `release()` on the file,
+  turn completes normally (a turn ended by an interrupt or an API error sends
+  none); a `CoherentVolume` when it calls `release()` on the file,
   `reacquire()` or `close()`. Until then, a peer that asks not to take a held
   file (`on_held="refuse"`, `SWG_ON_HELD=refuse`, or `.coherence/hook_on_held`
   holding `refuse`) is refused it

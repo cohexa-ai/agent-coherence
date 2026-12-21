@@ -72,8 +72,8 @@ evidence document apply here too:
   and RAG is addressed (above); the right *level* for long-lived memory is not.
 - The right isolation level for different workload shapes remains an open
   research question.
-- Enforcement is single-host (one coordinator). Cross-host coordination is on
-  the roadmap, demand-gated.
+- Enforcement is single-host (one coordinator), and no guarantee is claimed
+  across hosts.
 
 ---
 
