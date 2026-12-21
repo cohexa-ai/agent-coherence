@@ -153,13 +153,39 @@ release cannot start there (`--check-store` answers `live`). After running
 it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
 names `ccs.cli.coherence_coordinator`, end that process with
 `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-upgrade. To go back, stop the coordinator the same way, put the copy in place
+upgrade. If you upgrade first, the `--prepare-for-migration` of 0.17.1 and later
+ends that process for you (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). To go back, stop the coordinator the same way, put the copy in place
 of `.coherence/` as a real directory, not a link to the copy, and reinstall
 the release you ran before.
 
 Putting the copy back forgets every effect-outcome record begun after it was
 taken, so a begin on one of those keys is admitted again. Reconcile those
 effects with their providers before any caller begins one of them again.
+
+### A coordinator a 0.16.1 stop left running
+
+The `--prepare-for-migration` of 0.16.1 and earlier closes the coordinator's
+port but leaves its detached worker running and holding the workspace lock,
+and `.coherence/server.pid` still names the worker's pid and port. If you
+upgrade without ending that worker, the commands of 0.17.1 and later find it:
+
+- `agent-coherence-coordinator --prepare-for-migration` sends it `SIGTERM`,
+  waits up to 15 seconds for the workspace lock to be free, and exits `0` once
+  it is, or `2` if it is not.
+- A start exits `2` at once, naming the worker's pid and port and the command
+  that ends it.
+- `--check-store` still answers `live`, exit `15`, reason
+  `coordinator_running`, and its message names the worker.
+
+The command ends a process only once it confirms the process as this
+workspace's coordinator. `server.pid` must name the process, and it must hold
+the workspace lock and have `server.pid` open. Its command line must be the
+detached worker's, `-m ccs.cli.coherence_coordinator --_daemonized --root`
+followed by this workspace's directory, and a connection to its port must be
+refused. The command line and open files are read on Linux and macOS. Where a
+check fails or cannot be made, for example for another user's process, the
+command leaves the process running, says why, prints the `ps` and `kill` to
+run by hand, and exits `2`.
 
 ### The Claude Code plugin
 
@@ -295,7 +321,9 @@ off by default.
   running it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
   names `ccs.cli.coherence_coordinator`, end that process with
   `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-  upgrade.
+  upgrade. From 0.17.1 the command ends such a process itself, once it confirms
+  the process as this workspace's coordinator, and a start or `--check-store`
+  names it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 - `agent-coherence-replay` now checks versions won by compare-and-swap
   commits, so a trace that replayed clean, exit `0`, can now report a version
   regression or a stale read among them and exit `1`. A compare-and-swap that
@@ -570,7 +598,9 @@ To take that copy:
    `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names
    `ccs.cli.coherence_coordinator`, end that process with
    `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy
-   `.coherence/` and upgrade. Do this before upgrading even if you skip the
+   `.coherence/` and upgrade. If you upgrade first, the
+   `--prepare-for-migration` of 0.17.1 and later ends that process for you (see
+   [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). Do this before upgrading even if you skip the
    copy: a 0.14.1 coordinator left running keeps serving the upgraded clients
    until it exits.
 3. Copy the directory with its permissions, for example
@@ -611,7 +641,7 @@ migration: it is one-way.
 | `newer` | 12 | refuse it: a newer build wrote it |
 | `foreign` | 13 | refuse it: the Claude Code plugin's Node coordinator wrote it; a running Node coordinator that holds the workspace lock reads `live` instead |
 | `unusable` | 14 | fail on the store itself; `reason` says how |
-| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below) |
+| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below). When the Python coordinator holding the lock has nothing listening on its port, a start fails instead, and `message` names it |
 | `cannot_tell` | 16 | unknown: the check could not observe the answer; `reason` says why |
 | `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)), or `.coherence/effect-reconciler.json` cannot be read as one reconciler (see [Naming a reconciler](#naming-a-reconciler)); `message` is the text a start prints, naming the path |
 
@@ -628,7 +658,10 @@ keeps the store at its own schema until it exits, and the next start of this
 build then migrates the store without asking. To learn what that start will
 do, stop the coordinator with `agent-coherence-coordinator
 --prepare-for-migration` (see [Back up `.coherence/` first](#back-up-coherence-first))
-and check again.
+and check again. A coordinator that holds the lock with nothing listening on
+its port, as the `--prepare-for-migration` of 0.16.1 and earlier leaves one,
+makes a start fail rather than join it. The message then names its pid and
+port, and `--prepare-for-migration` ends it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 
 `reason` is `null` for `current`, `fresh` and `will_migrate`. Otherwise it is:
 

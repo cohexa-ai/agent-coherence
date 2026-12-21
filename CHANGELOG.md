@@ -4,6 +4,31 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
+## [Unreleased]
+
+### Fixed
+
+- **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
+  that a 0.16.1 or earlier `--prepare-for-migration` left running.** Those
+  releases close the coordinator's port but leave its detached worker holding
+  the workspace lock, and `server.pid` still names its pid and port. On 0.17.0,
+  `--prepare-for-migration` then exited `2` with "could not reach coordinator"
+  and left the worker running. A start waited 10 seconds and exited `2` with
+  "detached worker did not become reachable within 10s", and `--check-store`
+  answered `live`, saying a start joins it. Now `--prepare-for-migration` sends
+  the worker `SIGTERM`, waits up to 15 seconds for the workspace lock to be
+  free, and then exits `0`. A start exits `2` at once and names the worker's
+  pid and port and the command that ends it. `--check-store` still answers
+  `live` with exit `15` and reason `coordinator_running`, and its message names
+  the worker. The command ends a process only once it confirms it as this
+  workspace's coordinator. `server.pid` must name it, it must hold the
+  workspace lock with `server.pid` open, and its command line must be the
+  detached worker's for this workspace's directory. A connection to its port
+  must also be refused. The command line and open files are read on Linux and
+  macOS. Where any check fails or cannot be made, the process keeps running,
+  and the command says why, prints the `ps` and `kill` to run by hand, and
+  exits `2`.
+
 ## [0.17.0] - 2026-12-20
 
 **A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; on this package's coordinator, a plain write of a strict-mode file is refused rather than lost while another session's compare-and-swap commit of it is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
