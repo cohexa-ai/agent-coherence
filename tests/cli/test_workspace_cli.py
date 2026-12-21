@@ -584,6 +584,53 @@ def test_restore_refuses_persisted_coherence_member(tmp_path: Path, capsys) -> N
     assert (tmp_path / ".coherence" / "hook.secret").exists() is False
 
 
+@pytest.mark.parametrize("member", ["sub/.coherence/x", "sub/.Coherence/x", "a/b/.COHERENCE"])
+def test_checkpoint_refuses_a_state_directory_member_at_any_depth(
+    tmp_path: Path, capsys, member: str
+) -> None:
+    """A ``.coherence`` below the root is another coordinator's state, in any
+    letter case, and is never a workspace member."""
+    _seed_file(tmp_path, "sub/.coherence/x", b"state\n")
+    rc, _, err = _run(capsys, "checkpoint", "cp1", "--file", member, "--root", str(tmp_path))
+    assert rc == 2
+    assert "coordinator state" in err
+    assert str(tmp_path) not in err
+
+
+def test_the_resolved_member_name_is_held_to_the_state_rule_at_any_depth(tmp_path: Path) -> None:
+    """No caller input reaches this check, because a link on the path is
+    refused first, so it is checked directly."""
+    root_real = os.path.realpath(tmp_path)
+    target_real = os.path.join(root_real, "sub", ".COHERENCE", "x")
+
+    with pytest.raises(MemberPathRefused, match="coordinator state"):
+        workspace_cli._refuse_resolved_state("data/x", root_real, target_real)
+
+    workspace_cli._refuse_resolved_state("data/x", root_real, os.path.join(root_real, "sub", ".coherence-notes"))
+
+
+def test_restore_refuses_a_persisted_state_directory_member_at_any_depth(tmp_path: Path, capsys) -> None:
+    """A checkpoint taken before the rule covered every depth restores such a
+    member as target_lost; nothing under it is read or written."""
+    ckpt = _fabricate_checkpoint(
+        tmp_path,
+        CheckpointMember(
+            member_path="sub/.coherence/x",
+            artifact_id=None,
+            native_token="1",
+            fingerprint="d" * 64,
+            captured_at=1.0,
+            arbitration_tier=ArbitrationTier.NO_ARBITER.value,
+            restore_tier=RestoreTier.RESTORABLE_UNPINNED.value,
+        ),
+    )
+    rc, out, _ = _run(capsys, "restore", ckpt, "--root", str(tmp_path))
+    assert rc == 3
+    assert "outcome=target_lost" in out
+    assert str(tmp_path) not in out
+    assert not (tmp_path / "sub").exists()
+
+
 def test_directory_member_is_a_typed_refusal_not_a_traceback(
     tmp_path: Path, capsys
 ) -> None:
