@@ -11,20 +11,26 @@ workspace-relative coordinator key BEFORE it reaches ``CoherentVolume``. It:
 - reuses :func:`policy._normalize_relative` (``removeprefix`` — NEVER ``lstrip``;
   an ``lstrip`` slip silently untracks dotfiles like ``.env``);
 - canonicalises repeated slashes via posix normalisation;
-- rejects every ``.coherence/**`` path — the coordinator's SQLite state, PID/port
-  file, hook secret, and policy YAMLs are an info-disclosure surface, not a user
-  artifact (matched case-insensitively; the dir is always literally
-  ``.coherence`` and a case-variant maps to it on a case-insensitive filesystem);
+- rejects every path with a ``.coherence`` component, at any depth — the
+  coordinator's SQLite state, PID/port file, hook secret, and policy YAMLs are
+  an info-disclosure surface, not a user artifact, and one below the root is
+  another coordinator's (matched case-insensitively; the dir is always
+  literally ``.coherence`` and a case-variant maps to it on a case-insensitive
+  filesystem);
 - rejects path/symlink escapes via realpath containment, and a symlink whose
-  resolved name falls under ``.coherence/**`` by the same case-insensitive rule.
+  resolved name falls under ``.coherence/**`` by the same case-insensitive rule;
+- rejects a regular file with more than one name that is another name, made
+  by a hard link, for a file directly inside the state directory, with the
+  volume's own refusal text.
 
 These checks name the path as it stands when the tool is called. The volume
 applies the state-directory rule again to the path it resolves itself, and
 opens that resolved path from the root one directory at a time without
 following a link, so a link put on the path after the volume's resolve is
-refused rather than followed, and a directory that is the state directory is
-refused under any name. The tool answers such a refusal as ``invalid_path``
-too. A link that appears before the volume's resolve is followed by it, like
+refused rather than followed, a directory that is the state directory is
+refused under any name, and a file that is another name for a state file is
+refused on the descriptor the volume opened. The tool answers such a refusal
+as ``invalid_path`` too. A link that appears before the volume's resolve is followed by it, like
 any link the caller's path spells: one that leads into ``.coherence`` is
 refused by the name rule, and one that leads out of the root is refused as
 outside it.
@@ -34,11 +40,13 @@ from __future__ import annotations
 
 import errno
 import os
+import stat
 from pathlib import Path
 
 from ccs.adapters.claude_code.coordinator_server import validate_path
 from ccs.adapters.claude_code.policy import _normalize_relative
-from ccs.adapters.claude_code.state_dir import STATE_DIR_NAME, is_state_name
+from ccs.adapters.claude_code.state_dir import STATE_DIR_NAME, is_state_name, refuse_state_file_link
+from ccs.core.exceptions import WorkspacePathRefused
 
 
 class UriValidationError(ValueError):
@@ -79,6 +87,9 @@ def validate_uri(uri: object, *, root: Path) -> str:
     # 5. Reject path/symlink escapes: realpath resolves intermediate + final-
     #    component symlinks; a target resolving outside root escapes the guard.
     _reject_path_escape(root, key)
+
+    # 6. Reject another name (a hard link) for a file in the state directory.
+    _reject_state_file_link(root, key)
     return key
 
 
@@ -136,6 +147,30 @@ def _reject_path_escape(root: Path, key: str) -> None:
         raise UriValidationError(
             "path resolves into coordinator state (.coherence/**) via a symlink"
         )
+
+
+def _reject_state_file_link(root: Path, key: str) -> None:
+    """A regular file with more than one name is compared with the state
+    directory's entries; the volume compares the file it opens again. A file
+    that is not there yet, or cannot be looked at, is left to the volume."""
+    root_real = os.path.realpath(root)
+    try:
+        info = os.lstat(os.path.realpath(os.path.join(root_real, key)))
+    except OSError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink == 1:
+        return
+    refusal = _state_file_link_refusal(Path(root_real), info)
+    if refusal is not None:
+        raise UriValidationError(refusal)
+
+
+def _state_file_link_refusal(root: Path, info: os.stat_result) -> str | None:
+    try:
+        refuse_state_file_link(root, info)
+    except WorkspacePathRefused as refused:
+        return str(refused)
+    return None
 
 
 def _is_within(candidate: str, root: str) -> bool:
