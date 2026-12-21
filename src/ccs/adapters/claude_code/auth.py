@@ -33,6 +33,7 @@ import ipaddress
 import logging
 import os
 import secrets
+import stat
 import time
 from pathlib import Path
 
@@ -369,6 +370,14 @@ _PRINCIPAL_VALUE_ALPHABET = frozenset(
 
 _IDENTITY_KEY_ALPHABET = frozenset("0123456789abcdef")
 
+# Opening the replaced file must neither follow a link nor wait on a FIFO.
+# Looked up with a default so the module imports everywhere; without
+# O_NOFOLLOW nothing is emptied rather than risk writing through a link.
+_NO_FOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
+_REPLACED_OPEN_FLAGS = (
+    os.O_WRONLY | _NO_FOLLOW_FLAG | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+)
+
 
 TORN_FILE_GRACE_SEC = 2.0
 """How long an existing but incomplete nonce file is treated as a racer's write
@@ -515,14 +524,43 @@ def store_caller_principal(coordinator_root: Path, identity_key: str, principal:
     path = _principal_file(coordinator_root, identity_key, ".principal")
     temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    replaced = _open_replaced(path)
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(principal + "\n")
         os.replace(temporary, path)
+        _empty_if_still_named(replaced)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
+    finally:
+        if replaced is not None:
+            os.close(replaced)
+
+
+def _open_replaced(path: Path) -> int | None:
+    """The file a rename is about to replace, opened for writing without
+    following a link; ``None`` when there is none to empty (absent, a link,
+    or not a regular file)."""
+    if not _NO_FOLLOW_FLAG:
+        return None
+    try:
+        fd = os.open(str(path), _REPLACED_OPEN_FLAGS)
+    except OSError:
+        return None
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return None
+
+
+def _empty_if_still_named(fd: int | None) -> None:
+    """Empty a replaced file that another name (a hard link) still holds, so
+    the old value is not left readable there. A file with no name left is
+    freed when its descriptor closes."""
+    if fd is not None and os.fstat(fd).st_nlink > 0:
+        os.ftruncate(fd, 0)
 
 
 def verify_bearer(authorization_header: str | None, expected_secret: str) -> bool:

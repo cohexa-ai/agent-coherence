@@ -3656,13 +3656,27 @@ class SqliteArtifactRegistry:
 
     def close(self) -> None:
         """Close the underlying SQLite connection, then free the single-writer
-        lock. Idempotent."""
+        lock. Idempotent.
+
+        A writable store first empties its write-ahead log, so another name
+        (a hard link) for the log keeps no rows once SQLite removes it."""
         with self._lock:
+            self._empty_write_ahead_log()
             try:
                 self._conn.close()
             except sqlite3.ProgrammingError:
                 pass
             self._release_writer_lock()
+
+    def _empty_write_ahead_log(self) -> None:
+        """Best effort: a store another connection is reading keeps its log,
+        and a closed one has nothing to empty."""
+        if self._read_only:
+            return
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as exc:
+            logger.debug("write-ahead log not emptied at close: %s", exc)
 
     def __enter__(self) -> "SqliteArtifactRegistry":
         return self
