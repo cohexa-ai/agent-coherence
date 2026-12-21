@@ -100,7 +100,6 @@ import logging
 import os
 import secrets
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -126,7 +125,7 @@ from ccs.adapters.claude_code.lifecycle import (
 )
 from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
-from ccs.adapters.claude_code.stale_worker import StaleWorker, find_stale_worker
+from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
     StoreCheck,
@@ -687,16 +686,12 @@ def _end_stale_worker(root: Path, stale: StaleWorker, *, quiet: bool) -> bool:
 
     SIGTERM is enough: the coordinator installs no handler for it, so the
     process ends and the kernel frees its lock. Its store is already closed,
-    and SQLite keeps every committed write across the end of a process. The
-    pid was confirmed just before this call; such a coordinator never exits
-    on its own, so its pid is reused here only if something else ends it in
-    between."""
-    try:
-        os.kill(stale.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass  # it ended on its own; the wait below confirms the lock is free
-    except PermissionError as exc:
-        err(f"agent-coherence-coordinator: prepare-for-migration: cannot signal pid {stale.pid}: {exc.strerror}")
+    and SQLite keeps every committed write across the end of a process.
+    :func:`end_stale_worker` pins the process and checks it again before the
+    signal, so a process that took its pid in between is left alone."""
+    refusal = end_stale_worker(root, stale.pid)
+    if refusal is not None:
+        _refuse_stale_worker(root, dataclasses.replace(stale, refusal=refusal))
         return False
     held = _workspace_lock_after_wait(root)
     if held is not False:
