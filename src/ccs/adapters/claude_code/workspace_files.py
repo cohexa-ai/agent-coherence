@@ -12,8 +12,8 @@ directory at a time, each opened relative to the one before with
   followed every link the caller's path spelled;
 - a directory that is the state directory (``.coherence`` at the root, its own
   link followed) is refused (``coordinator_state``), whatever name reaches it;
-- a name whose first component is the state directory's, in any letter case,
-  is refused before anything is opened;
+- a name with any component that names a state directory (``.coherence`` at
+  any depth, in any letter case) is refused before anything is opened;
 - the root itself names no file: ``IsADirectoryError``, as opening it would
   answer.
 

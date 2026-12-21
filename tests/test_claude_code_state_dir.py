@@ -29,10 +29,12 @@ from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.state_dir as state_dir
 from ccs.adapters.claude_code.state_dir import (
     check_coherence_dir,
     dir_link_refusal,
     entry_link_refusal,
+    is_state_name,
     lock_link_refusal,
     not_a_directory_refusal,
     policy_link_refusal,
@@ -499,3 +501,55 @@ def test_each_refusal_text_is_the_shared_literal() -> None:
     assert lock_link_refusal(".coherence/tracked.yaml") == (
         ".coherence/tracked.yaml.lock is a symlink; nothing was written. Remove the link."
     )
+
+
+# --- the state-name rule ------------------------------------------------------
+
+# The 16 code points HFS+ drops from a name when it compares two names.
+_HFS_IGNORABLES = [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF]
+
+
+@pytest.mark.parametrize(
+    "name", ["data/.coherence/x", "data/.Coherence/x", "a/b/.COHERENCE/x", "a/.coherence", ".coherence"]
+)
+def test_any_component_named_coherence_is_state_in_any_letter_case(name: str) -> None:
+    assert is_state_name(name) is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".coherence-notes", "x.coherence", ".coherence2", "coherence", ".coherence-old/x", "a/.coherenc/x",
+        "a/.coh\u00e9rence/x", "a/.\uff43oherence/x", "a/.coh\u200aerence/x", "a/.coh\ufff9erence/x", "",
+    ],
+)
+def test_a_name_that_only_resembles_the_state_directory_is_not_state(name: str) -> None:
+    """Near misses stay ordinary at any depth: an accented or full-width letter
+    is a different name on every supported disk, and a visible or
+    non-ignorable format character is not dropped from a name."""
+    assert is_state_name(name) is False
+
+
+@pytest.mark.parametrize("code_point", [*_HFS_IGNORABLES, 0x200B, 0x00AD, 0x2060, 0xFE0F], ids=hex)
+def test_a_state_name_with_an_ignorable_character_inside_is_still_state(code_point: int) -> None:
+    """A disk that drops default-ignorable characters when it compares names
+    opens ``.coherence`` for a name that carries one, so the rule drops them
+    too."""
+    ignorable = chr(code_point)
+
+    assert is_state_name(f"a/.coh{ignorable}erence/x") is True
+    assert is_state_name(f"{ignorable}.COHERENCE{ignorable}") is True
+
+
+def test_the_ignorable_table_is_the_full_default_ignorable_set() -> None:
+    """Every code point the table holds makes a state name, and the table is
+    the Unicode 15.1 ``Default_Ignorable_Code_Point`` set: sorted, disjoint
+    ranges totalling the 4,174 code points ``DerivedCoreProperties.txt`` lists."""
+    ranges = state_dir._DEFAULT_IGNORABLE_RANGES
+    code_points = [cp for low, high in ranges for cp in range(low, high + 1)]
+
+    assert all(low <= high for low, high in ranges)
+    assert all(ranges[i][1] < ranges[i + 1][0] for i in range(len(ranges) - 1))
+    assert len(code_points) == 4174
+    assert set(_HFS_IGNORABLES) <= set(code_points)
+    assert all(is_state_name(f".coherence{chr(cp)}") for cp in code_points)

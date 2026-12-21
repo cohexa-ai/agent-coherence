@@ -194,7 +194,13 @@ _VERBS: dict[str, Callable[[CoherentVolume, str], object]] = {
 }
 
 
-@pytest.mark.parametrize("spelling", [".coherence/probe.txt", ".COHERENCE/probe.txt", "./.coherence/probe.txt"])
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        ".coherence/probe.txt", ".COHERENCE/probe.txt", "./.coherence/probe.txt",
+        "data/.coherence/probe.txt", "data/.Coherence/x",
+    ],
+)
 @pytest.mark.parametrize("verb", sorted(_VERBS))
 def test_a_path_in_the_state_directory_is_refused_by_every_path_verb(
     root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch, verb: str, spelling: str
@@ -211,7 +217,9 @@ def test_a_path_in_the_state_directory_is_refused_by_every_path_verb(
     assert sent == []
 
 
-@pytest.mark.parametrize("spelling", [".coherence/probe.txt", ".COHERENCE/state.db", "./.coherence"])
+@pytest.mark.parametrize(
+    "spelling", [".coherence/probe.txt", ".COHERENCE/state.db", "./.coherence", "data/.coherence/x"]
+)
 def test_a_basis_member_in_the_state_directory_is_refused_before_anything_is_sent(
     root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch, spelling: str
 ) -> None:
@@ -545,15 +553,14 @@ def test_a_dangling_link_gets_its_missing_directories_at_its_workspace_target(
     assert (root / "data" / "later" / "f.md").read_bytes() == b"new"
 
 
+@pytest.mark.parametrize("member", [".coherence/probe.txt", "data/.coherence/probe.txt"])
 def test_an_effect_member_in_the_state_directory_is_refused_as_state(
-    root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch
+    root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch, member: str
 ) -> None:
     sent = _record_posts(monkeypatch, vol)
 
     with pytest.raises(EffectInputInvalid) as raised:
-        vol.effect_begin(
-            "k1", payload_digest="0" * 64, basis_members=[EffectBasisMember(".coherence/probe.txt", 1)]
-        )
+        vol.effect_begin("k1", payload_digest="0" * 64, basis_members=[EffectBasisMember(member, 1)])
 
     assert raised.value.input_name == "basis"
     assert "state" in str(raised.value) and "outside" not in str(raised.value)
@@ -561,16 +568,32 @@ def test_an_effect_member_in_the_state_directory_is_refused_as_state(
     assert sent == []
 
 
-def test_the_open_shim_hands_state_names_to_the_real_open(root: Path, fast_cfg: LifecycleConfig) -> None:
+@pytest.mark.parametrize("name", [".coherence/probe.txt", "data/.coherence/probe.txt"])
+def test_the_open_shim_hands_state_names_to_the_real_open(root: Path, fast_cfg: LifecycleConfig, name: str) -> None:
     """Under an all-paths glob the shim would route every path to the volume;
-    a state name goes to the real ``open`` instead, as an unmanaged path does."""
+    a state name, at any depth, goes to the real ``open`` instead, as an
+    unmanaged path does."""
     install(root, managed=("**",), config=fast_cfg)
     try:
-        (root / ".coherence" / "probe.txt").write_bytes(_PROBE)
-        with open(root / ".coherence" / "probe.txt", "rb") as handle:
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_bytes(_PROBE)
+        with open(root / name, "rb") as handle:
             assert handle.read() == _PROBE
     finally:
         uninstall()
+
+
+def test_a_write_to_a_state_name_below_the_root_creates_no_directory(root: Path, vol: CoherentVolume) -> None:
+    with pytest.raises(WorkspacePathRefused) as raised:
+        vol.write("data/a/.coherence/x", b"new")
+
+    _assert_refused(raised, WORKSPACE_STATE_KIND, root)
+    assert not (root / "data" / "a").exists()
+
+
+def test_is_managed_answers_a_name_that_only_resembles_state(vol: CoherentVolume) -> None:
+    assert vol.is_managed("data/.coherence-notes/x") is True
+    assert vol.is_managed("data2/.coherence-notes/x") is False
 
 
 def test_the_refusal_pickles_with_its_kind() -> None:

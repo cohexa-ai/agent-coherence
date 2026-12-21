@@ -1122,9 +1122,10 @@ class CoherenceDirRefused(CoherenceError):
 # ``kind in KINDS``, never by a substring of the message.
 WORKSPACE_PATH_REFUSED_REASON = "workspace_path_refused"
 WORKSPACE_STATE_KIND = "coordinator_state"
-"""The path, with its links followed, is in the workspace's coordinator state
-directory (``.coherence``), which holds the coordinator's own files and is
-never a workspace file."""
+"""The path, with its links followed, leads into a coordinator state
+directory: a component named ``.coherence`` at any depth, in any letter case,
+or the workspace's own state directory under another name. It holds a
+coordinator's own files and never a workspace file."""
 
 WORKSPACE_LINK_KIND = "link_on_path"
 """A directory or file on the path was a link when the volume opened it: one
@@ -1135,8 +1136,8 @@ WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, 
 
 _WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
     WORKSPACE_STATE_KIND: (
-        "the path leads into the coordinator's state directory (.coherence), which holds "
-        "no workspace file, so nothing in it was read or written"
+        "the path leads into a coordinator state directory (.coherence, at any depth), "
+        "which holds no workspace file, so nothing in it was read or written"
     ),
     WORKSPACE_LINK_KIND: (
         "a directory or file on the path is a link the volume does not follow (one put "

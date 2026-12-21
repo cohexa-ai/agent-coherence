@@ -44,10 +44,10 @@ def _write(root: Path, rel: str, data: bytes) -> None:
     "name, expected",
     [
         (".coherence", True), (".coherence/x", True), (".Coherence/x/y", True), (".COHERENCE", True),
-        ("data/.coherence/x", False), (".coherence-old/x", False), ("x/.coherence", False), ("", False),
+        ("data/.coherence/x", True), (".coherence-old/x", False), ("x/.coherence", True), ("", False),
     ],
 )
-def test_a_state_name_is_the_state_directory_in_any_letter_case_at_the_root(name: str, expected: bool) -> None:
+def test_a_state_name_is_a_state_directory_in_any_letter_case_at_any_depth(name: str, expected: bool) -> None:
     assert is_state_name(name) is expected
 
 

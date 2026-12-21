@@ -41,13 +41,39 @@ STATE_DIR_NAME = ".coherence"
 """The coordinator's state directory, directly under the workspace root."""
 
 
+# Unicode 15.1 Default_Ignorable_Code_Point (DerivedCoreProperties.txt),
+# 4,174 code points. HFS+ drops 16 of them when it compares names, and a
+# Linux case-folded directory drops the whole set, so a name carrying one can
+# open a ``.coherence`` directory.
+_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_DROP_IGNORABLES: dict[int, None] = {
+    code_point: None for low, high in _DEFAULT_IGNORABLE_RANGES for code_point in range(low, high + 1)
+}
+
+
 def is_state_name(rel: str) -> bool:
     """Whether ``rel``, a path relative to the workspace root in ``/`` form,
-    is in the state directory or is it. Letter case is ignored: a disk that
-    folds case maps every spelling to the one directory, whether or not it
-    exists yet. ASCII lowering is enough, since no other character folds to a
-    letter of the name."""
-    return rel.split("/", 1)[0].lower() == STATE_DIR_NAME
+    has a component that names a coordinator state directory: the
+    workspace's own or another coordinator's below it.
+
+    A component is compared with the name after its default-ignorable
+    characters are dropped and its letters lowered, since a disk that drops
+    those characters or folds case opens the one directory for every such
+    spelling, whether or not it exists yet. Lowering is enough: no other
+    character folds to a letter of the name."""
+    return any(_comparable(component) == STATE_DIR_NAME for component in rel.split("/"))
+
+
+def _comparable(component: str) -> str:
+    if component.isascii():
+        return component.lower()
+    return component.translate(_DROP_IGNORABLES).lower()
 
 
 _STORE_NAME_PREFIXES = ("state.db", "workspace.db")
