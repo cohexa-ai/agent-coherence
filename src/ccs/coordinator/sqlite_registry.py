@@ -3670,6 +3670,7 @@ class SqliteArtifactRegistry:
 
     def _empty_write_ahead_log(self) -> None:
         """Best effort: a store another connection is reading keeps its log,
+        once SQLite has waited out the store's busy timeout for that reader,
         and a closed one has nothing to empty."""
         if self._read_only:
             return

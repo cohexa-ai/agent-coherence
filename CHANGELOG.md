@@ -40,10 +40,13 @@ refuses them at capture with exit `2`.
   `swg_release` and `swg_transfer` refuse it too. An ordinary hard-linked
   workspace file is read and written as before, and the checkpoint CLI still
   refuses every hard-linked member.
-- **A replaced state file leaves nothing on a second name.** A store closed
-  cleanly empties its write-ahead log before SQLite removes it, and the
-  caller-principal writer empties the file it replaces once the new one has
-  its name. A store closed while another connection reads it keeps its log.
+- **The store's write-ahead log and a replaced caller principal leave
+  nothing on a second name.** A store closed cleanly empties its write-ahead
+  log before SQLite removes it, and the caller-principal writer empties the
+  file it replaces once the new one has its name. A store closed while
+  another connection reads it waits out its busy timeout and keeps its log;
+  the other state files the coordinator replaces by a rename keep their old
+  bytes on a second name made earlier.
   See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
 

@@ -605,18 +605,22 @@ volume needs read permission on the workspace root and on every directory on
 a file's path; a directory that may be searched but not listed answers
 `EACCES`.
 
-The coordinator leaves no bytes on another name for a state file it replaces
-or removes in the ordinary course: a store closed cleanly empties its
-write-ahead log before SQLite removes it, and the caller-principal writer
-empties the file it replaces once the new one has the state directory's name.
+Two state files leave no bytes on another name when they are replaced or
+removed: a store closed cleanly empties its write-ahead log before SQLite
+removes it, and the caller-principal writer empties the file it replaces once
+the new one has the state directory's name.
 
 Not covered:
 
 - Another name for a state file whose own name in `.coherence` was since
   replaced by a rename: the old file has only its workspace name, so nothing
-  ties it to the state directory, and it holds the old bytes. The store's
-  write-ahead log, after a stop that was not clean or a close while another
-  connection was reading the store, can be such a file.
+  ties it to the state directory, and it holds the old bytes. The
+  coordinator replaces the policy files this way when a path is tracked or
+  untracked and when a volume merges its globs at start, and the backend pin
+  and the start-refusal file too. The store's write-ahead log, after a stop
+  that was not clean or a close while another connection was reading the
+  store, can be such a file; such a close first waits out the store's busy
+  timeout for that reader.
 - State outside the workspace root, and the files of a `.coherence` below
   it: a path that names one is refused by its name, but the hard-link
   comparison covers only the entries directly inside the root's own

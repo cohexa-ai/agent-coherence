@@ -96,7 +96,28 @@ def test_a_read_only_store_runs_no_checkpoint(tmp_path: Path) -> None:
     assert recording.statements == []
 
 
-def test_a_second_close_runs_no_checkpoint(tmp_path: Path) -> None:
+def test_a_store_another_connection_is_reading_keeps_its_log_and_still_closes(tmp_path: Path) -> None:
+    """The checkpoint waits out the store's busy timeout for a reader, then
+    leaves the log, closes the connection and frees the writer lock."""
+    db = tmp_path / "state.db"
+    registry = SqliteArtifactRegistry(db)
+    real = registry._conn
+    reader = sqlite3.connect(db)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    try:
+        registry.close()
+
+        assert _wal(db).stat().st_size > 0
+        with pytest.raises(sqlite3.ProgrammingError):
+            real.execute("SELECT 1")
+        reopened = SqliteArtifactRegistry(db)
+    finally:
+        reader.close()
+    reopened.close()
+
+
+def test_a_second_close_is_harmless(tmp_path: Path) -> None:
     db = tmp_path / "state.db"
     registry = SqliteArtifactRegistry(db)
     registry.close()
