@@ -211,11 +211,6 @@ _DISCARDED_POST_CAPTURE_OBSERVATIONS = frozenset(_DISCARDED_CONTENT_FLAGS)
 #: any realistic interleave without risking a livelock.
 _OBSERVE_ATTEMPTS = 3
 
-#: The coordinator's own state directory. A member whose name, as given or as
-#: resolved, has a component naming a state directory is refused by the same
-#: name rule the MCP check and the volume use (``is_state_name``).
-_COHERENCE_DIR = STATE_DIR_NAME
-
 _STATE_KEY_REASON = "targets coordinator state (.coherence, at any depth), which is never a workspace member"
 _STATE_RESOLVED_REASON = "resolves into coordinator state (.coherence, at any depth)"
 
@@ -354,7 +349,7 @@ def _refuse_resolved_state(path: str, root_real: str, target_real: str) -> None:
     any name, or whose resolved name relative to the real root has a
     component naming a state directory."""
     resolved_rel = Path(target_real).relative_to(root_real).as_posix()
-    in_root_state = _is_within(target_real, os.path.join(root_real, _COHERENCE_DIR))
+    in_root_state = _is_within(target_real, os.path.join(root_real, STATE_DIR_NAME))
     if in_root_state or is_state_name(resolved_rel):
         raise MemberPathRefused(path, _STATE_RESOLVED_REASON)
 
@@ -960,7 +955,7 @@ def _live_coordinator_pid(root: Path) -> int | None:
     be legitimately absent while idle (``_rewrite_pidfile_drop_port``), so
     liveness is pid-parses AND process-alive (signal 0) — never port-present.
     """
-    pid_file = root / _COHERENCE_DIR / "server.pid"
+    pid_file = root / STATE_DIR_NAME / "server.pid"
     try:
         first_line = pid_file.read_text(encoding="utf-8").splitlines()[0]
         pid = int(first_line.strip())
@@ -1038,7 +1033,7 @@ class _Stack:
         coherence_dir = _ensure_coherence_dir(root)
         if coherence_dir is None:
             raise CoherenceError(
-                f"cannot create {root / _COHERENCE_DIR} — the workspace "
+                f"cannot create {root / STATE_DIR_NAME} — the workspace "
                 "registry needs a writable .coherence directory (read-only "
                 "workspace?)"
             )

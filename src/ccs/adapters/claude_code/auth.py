@@ -33,11 +33,10 @@ import ipaddress
 import logging
 import os
 import secrets
-import stat
 import time
 from pathlib import Path
 
-from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
+from ccs.adapters.claude_code.regular_file import ReadStatus, open_regular, read_state_file
 from ccs.adapters.claude_code.state_dir import state_file_link_refusal
 
 logger = logging.getLogger(__name__)
@@ -370,14 +369,6 @@ _PRINCIPAL_VALUE_ALPHABET = frozenset(
 
 _IDENTITY_KEY_ALPHABET = frozenset("0123456789abcdef")
 
-# Opening the replaced file must neither follow a link nor wait on a FIFO.
-# Looked up with a default so the module imports everywhere; without
-# O_NOFOLLOW nothing is emptied rather than risk writing through a link.
-_NO_FOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
-_REPLACED_OPEN_FLAGS = (
-    os.O_WRONLY | _NO_FOLLOW_FLAG | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-)
-
 
 TORN_FILE_GRACE_SEC = 2.0
 """How long an existing but incomplete nonce file is treated as a racer's write
@@ -542,17 +533,14 @@ def store_caller_principal(coordinator_root: Path, identity_key: str, principal:
 def _open_replaced(path: Path) -> int | None:
     """The file a rename is about to replace, opened for writing without
     following a link; ``None`` when there is none to empty (absent, a link,
-    or not a regular file)."""
-    if not _NO_FOLLOW_FLAG:
+    or not a regular file). Without ``O_NOFOLLOW`` nothing is emptied, rather
+    than write through a link that could only be checked before the open."""
+    if not hasattr(os, "O_NOFOLLOW"):
         return None
     try:
-        fd = os.open(str(path), _REPLACED_OPEN_FLAGS)
+        return open_regular(path, os.O_WRONLY)
     except OSError:
         return None
-    if stat.S_ISREG(os.fstat(fd).st_mode):
-        return fd
-    os.close(fd)
-    return None
 
 
 def _empty_if_still_named(fd: int | None) -> None:

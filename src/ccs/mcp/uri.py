@@ -86,10 +86,8 @@ def validate_uri(uri: object, *, root: Path) -> str:
 
     # 5. Reject path/symlink escapes: realpath resolves intermediate + final-
     #    component symlinks; a target resolving outside root escapes the guard.
-    _reject_path_escape(root, key)
-
-    # 6. Reject another name (a hard link) for a file in the state directory.
-    _reject_state_file_link(root, key)
+    root_real, target_real = _reject_path_escape(root, key)
+    _reject_state_file_link(root_real, target_real)
     return key
 
 
@@ -127,7 +125,9 @@ def _targets_coherence_state(key: str) -> bool:
     return is_state_name(key)
 
 
-def _reject_path_escape(root: Path, key: str) -> None:
+def _reject_path_escape(root: Path, key: str) -> tuple[str, str]:
+    """Returns the real root and target, so the next check looks at the file
+    this one resolved."""
     root_real = os.path.realpath(root)
     target_real = os.path.realpath(Path(root) / key)
     if not _is_within(target_real, root_real):
@@ -147,15 +147,15 @@ def _reject_path_escape(root: Path, key: str) -> None:
         raise UriValidationError(
             "path resolves into coordinator state (.coherence/**) via a symlink"
         )
+    return root_real, target_real
 
 
-def _reject_state_file_link(root: Path, key: str) -> None:
+def _reject_state_file_link(root_real: str, target_real: str) -> None:
     """A regular file with more than one name is compared with the state
     directory's entries; the volume compares the file it opens again. A file
     that is not there yet, or cannot be looked at, is left to the volume."""
-    root_real = os.path.realpath(root)
     try:
-        info = os.lstat(os.path.realpath(os.path.join(root_real, key)))
+        info = os.lstat(target_real)
     except OSError:
         return
     if not stat.S_ISREG(info.st_mode) or info.st_nlink == 1:
