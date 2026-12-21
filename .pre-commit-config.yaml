@@ -2,8 +2,8 @@ repos:
   - repo: local
     hooks:
       - id: check-benchmark-readme-numbers
-        name: Check README benchmark numbers match expected.json
+        name: Check docs/reproduce.md benchmark numbers match expected.json
         language: python
         entry: python tools/check_readme_numbers.py
-        files: (benchmarks/expected\.json|README\.md)
+        files: (benchmarks/expected\.json|docs/reproduce\.md)
         pass_filenames: false

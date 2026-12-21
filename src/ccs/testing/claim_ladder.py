@@ -4,10 +4,11 @@
 """The machine-checked claim ladder (guarantee-ladder plan U7, R-6/KTD-10).
 
 Every guarantee the project claims is a RUNG: a stable slug, the guarantee
-text, the exact README claim-phrases it backs (string-pinned), and the pytest
-node-ids of the tests that would fail without it. The repo-side meta-test
-(``tests/conformance/test_claim_ladder.py``) resolves every node-id at
-collection time and drift-guards the pins against the README in BOTH
+text, the exact claim-phrases it backs (string-pinned; they live in the "What
+it guarantees" section of ``docs/guide.md``, which the README links to), and
+the pytest node-ids of the tests that would fail without it. The repo-side
+meta-test (``tests/conformance/test_claim_ladder.py``) resolves every node-id
+at collection time and drift-guards the pins against that section in BOTH
 directions — a claim without a proving test, or a proving test naming a rung
 nobody claims, fails CI with the rung named.
 
@@ -33,9 +34,11 @@ class ClaimRung:
     """One claimed guarantee level.
 
     - ``rung`` — stable slug (add rungs, never rename one).
-    - ``guarantee`` — the claim, in the same honest wording the README carries.
-    - ``readme_pins`` — exact substrings that must appear in the README; each
-      claim-table row lead must be some rung's pin (the two-way drift guard).
+    - ``guarantee`` — the claim, in the same honest wording the guide carries.
+    - ``readme_pins`` — exact substrings that must appear in the guide's "What
+      it guarantees" text (the name dates from when that text was the README);
+      each claim-table row lead must be some rung's pin (the two-way drift
+      guard).
     - ``proving_tests`` — repo-relative pytest node-ids that would fail if the
       guarantee regressed. Resolved by the repo meta-test, opaque to foreign
       consumers.
