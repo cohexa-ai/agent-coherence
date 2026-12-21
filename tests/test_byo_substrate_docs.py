@@ -3,7 +3,8 @@
 
 """The bring-your-own-substrate examples call what their classes have.
 
-The README, the guide and ``docs/usage/byo-substrate.md`` each show
+The guide and ``docs/usage/byo-substrate.md`` (which also carries the
+overview that used to sit in the README) each show
 ``CoherentRow`` or ``CoherentObject`` code. An example that calls a method its
 class does not have, or passes a keyword its constructor does not take, fails
 on a reader's first run
@@ -37,7 +38,6 @@ _CLASSES: dict[str, type] = {
 
 # Each file, and the heading of its section (None: the whole file).
 _SECTIONS: tuple[tuple[str, str | None], ...] = (
-    ("README.md", "## BYO substrate: coherence over the store you already run"),
     ("docs/guide.md", "## BYO substrate bindings (`CoherentRow`, `CoherentObject`)"),
     ("docs/usage/byo-substrate.md", None),
 )

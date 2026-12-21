@@ -36,6 +36,20 @@ bash scripts/reproduce.sh
 
 `scripts/reproduce.sh` re-runs all scenarios and verifies output against `SUMMARY.md` within ±0.5% tolerance using `tools/verify_baseline.py`.
 
+## Real-workload benchmarks
+
+**Correctness is the wedge; the token savings come with it.** In the in-process adapters (`CCSStore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents SDK adapters), under the default `lazy` strategy, a write sends peers an invalidation signal instead of rebroadcasting the full artifact, so read-heavy fleets stop re-paying for state they already hold. `CoherentVolume`, MCP and Claude Code hook peers get no signal: each learns of the write at its next request to the coordinator. The table below counts no tokens for invalidation signals:
+
+| Workload | Agents | Reads:Writes | Hit rate | Savings |
+|---|---|---|---|---|
+| Planning (read-heavy) | 4 | 12:1 | 75% | **69%** |
+| Code review (moderate) | 3 | 15:4 | 60% | **47%** |
+| High-churn (write-heavy) | 4 | 8:5 | 50% | **29%** |
+
+*Measured on real LangGraph graphs that call a fake chat model, not a live one. Token counts are estimates of the artifact content that store reads and writes move, not tokens a model used. In the code-review and high-churn rows, Writes include the setup write that seeds the shared artifact. To run them, see [Real-workload benchmarks](guide.md#real-workload-benchmarks) in the user guide.*
+
+Those are the **spatial** savings (more agents sharing one artifact). The **temporal** dimension — a source that changes between turns — has its own pre-registered benchmark, **TC-1** (#116): a reproducible savings-regime map of how many re-fetches coherence-gating avoids as the change-rate rises. It runs four agents that write at 5% of their actions and sweeps how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. The metric is *re-fetches-avoided* — a proxy, a regime map, **not** a token/dollar invoice. Run the full grid with the command in [docs/reproduce.md](#temporal-cost-sweep-tc-1) (`python tools/run_cost_sweep.py` with no flags runs a smaller, faster grid); the locked verdict + numbers (PASS at n=50; savings cross 30% at r≈0.32, interpolated between the r=0.30 and r=0.35 samples) live in [`benchmarks/cost_preregistration.md`](../benchmarks/cost_preregistration.md). Shipped in `v0.9.3`.
+
 ## Temporal-cost sweep (TC-1)
 
 A separate, pre-registered benchmark for the **temporal / source-drift** dimension — how many re-fetches coherence-gating avoids as the source changes between turns, versus an always-re-fetch baseline. The sweep runs four agents that write at 5% of their actions and varies how often the source changes, so some of the re-fetches it counts follow a peer's write, not a source change. Distinct from the spatial workloads above (more agents sharing one artifact); do not splice the two.
@@ -70,3 +84,23 @@ The numbers above are a **cost/simulation** proxy, not a correctness proof. The 
 | Machine-checked TLA+ safety models (the CI-run specs and their named invariants) | [`formal/tla/`](../formal/tla/README.md) |
 
 Enforcement is single-host (one coordinator), and no guarantee is claimed across hosts.
+
+## Citing the paper
+
+**Token Coherence: Adapting MESI Cache Protocols to Minimize Synchronization Overhead in Multi-Agent LLM Systems**
+arXiv:[2603.15183](https://arxiv.org/abs/2603.15183)
+
+<details>
+<summary>BibTeX</summary>
+
+```bibtex
+@article{parakhin2026token,
+  title   = {Token Coherence: Adapting MESI Cache Protocols to Minimize
+             Synchronization Overhead in Multi-Agent LLM Systems},
+  author  = {Parakhin, Vladyslav},
+  journal = {arXiv preprint arXiv:2603.15183},
+  year    = {2026}
+}
+```
+
+</details>

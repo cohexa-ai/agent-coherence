@@ -43,6 +43,26 @@ vectors nor ranks: they sit underneath whatever you already use to retrieve and
 remember, keeping the readers honest and — on the write side — denying stale
 write-backs.
 
+## How the protocol works
+
+Each shared artifact is cached locally per agent and reads serve from the local cache when that copy is fresh. Writes commit to a coordinator. In the in-process adapters, under the default `lazy` strategy, a write then sends peers an invalidation signal instead of rebroadcasting the full artifact, so a peer's next read fetches the new version; the simulator (`ccs.simulation`) counts each signal as 12 tokens. `CoherentVolume`, MCP and Claude Code hook peers get no signal, and each learns of a write at its next request to the coordinator. Consistency is single-writer-multiple-reader per artifact with bounded staleness — peers re-fetch on next read.
+
+Two write disciplines share the same guarantee. **Pessimistic:** acquire EXCLUSIVE, commit; a writer whose view went stale is denied and must `reacquire()`. **Optimistic:** `write_cas` — read, compute, commit-CAS; the loser of a race gets a typed conflict and bounded retry. Crash recovery composes with both: a reclaimed writer that completes later is rejected at commit even when the version is unchanged. A pessimistic commit is refused because the writer no longer holds its grant; a commit-CAS is refused by the read-generation fence, because reclaiming a stalled grant bumps the artifact's ownership epoch. On the read side, a [snapshot session](guide.md#multi-artifact-snapshot-sessions) pins a consistent cut across several artifacts, so a multi-artifact read never sees a torn mix of versions.
+
+Five synchronization strategies ship out of the box: `lazy` (default), `eager`, `lease` (TTL-based), `access_count`, and `broadcast`. Pick the one that matches your workload's read/write ratio and how aggressively cached reads should refresh.
+
+## Architecture
+
+- **Protocol** (`ccs.core`, `ccs.strategies`) — coherence state machine and synchronization strategies; no framework dependencies.
+- **Coordinator** (`ccs.coordinator`) — authority service tracking directory state, publishing invalidations, arbitrating commit-CAS, and reclaiming stale grants (crash recovery + read-generation fence).
+- **Adapters** (`ccs.adapters`) — framework integrations for LangGraph, CrewAI, and AutoGen (~100 lines each), plus an experimental OpenAI Agents SDK adapter (`Session`-cache coherence + `RunHooks`).
+- **Coherent workspace** (`ccs.adapters.coherent_volume`) — the **data-plane appliance**: an out-of-process coordinator client that brings the same guarantee to plain files on disk, no framework required. See [Coherent workspace](guide.md#coherent-workspace-the-data-plane-for-shared-files).
+- **MCP server** (`ccs.mcp`) — the `stale-write-guard-fs` stdio server that exposes the coherent-workspace guarantee to any [Model Context Protocol](https://modelcontextprotocol.io) client over thirteen `swg_*` tools. See [MCP server](guide.md#mcp-server-stale-write-guard-fs).
+- **Simulation** (`ccs.simulation`) — deterministic tick-driven engine for scenario benchmarks with failure injection.
+- **Event bus** (`ccs.bus`) — the transport for invalidation signals; in-memory and in-process only (`InMemoryEventBus`).
+
+Protocol safety properties — single-writer, monotonic versioning, the crash-recovery sweep invariants, the OCC no-lost-update, the reclamation fence's no-stale-apply, the effect gate's no-stale-admit, version retention's no-collected-read, the snapshot session's no-read-skew-within-cut, workspace restore's no-partial-restore-registered, and the basis check's no-stale-basis-admit — are model-checked with [TLA+/TLC](../formal/tla/README.md). CI runs the ten swept specs, split across three parallel jobs, on every pull request that changes a TLA+ input (the specs and their configs, the Makefile, the workflows, and the scripts that decide and judge the run) and on every run outside a pull request.
+
 ## What this addresses
 
 | Gap (from [Why Coherence Matters](why-coherence-matters.md)) | How agent-coherence responds |
