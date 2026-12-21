@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.state_dir as state_dir
 import ccs.adapters.claude_code.workspace_files as workspace_files
 from ccs.adapters.claude_code.regular_file import NotRegularFile
 from ccs.adapters.claude_code.state_dir import is_state_name
@@ -23,7 +24,12 @@ from ccs.adapters.claude_code.workspace_files import (
     replace_workspace_file,
     stage_workspace_file,
 )
-from ccs.core.exceptions import WORKSPACE_LINK_KIND, WORKSPACE_STATE_KIND, WorkspacePathRefused
+from ccs.core.exceptions import (
+    WORKSPACE_LINK_KIND,
+    WORKSPACE_STATE_FILE_LINK_KIND,
+    WORKSPACE_STATE_KIND,
+    WorkspacePathRefused,
+)
 
 
 @pytest.fixture
@@ -293,3 +299,106 @@ def test_a_staged_file_is_named_by_its_own_name_only(root: Path, staged: str) ->
 def test_a_name_that_is_not_a_resolved_relative_path_is_a_caller_error(root: Path, rel: str) -> None:
     with pytest.raises(ValueError):
         read_workspace_file(root, rel)
+
+
+# --- another name for a state file --------------------------------------------
+
+
+def _count_listings(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Every listing of a directory the check makes, by its argument."""
+    listed: list[object] = []
+    real = os.scandir
+
+    def counting(path: object = ".") -> object:
+        listed.append(path)
+        return real(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(state_dir.os, "scandir", counting)
+    return listed
+
+
+def _read_refused_as_state_file_link(root: Path, rel: str) -> None:
+    with pytest.raises(WorkspacePathRefused) as refused:
+        read_workspace_file(root, rel)
+    assert refused.value.kind == WORKSPACE_STATE_FILE_LINK_KIND
+
+
+def test_another_name_for_a_state_file_is_refused_on_the_opened_file(root: Path) -> None:
+    os.link(root / ".coherence" / "probe.txt", root / "a" / "b" / "t.md")
+
+    _read_refused_as_state_file_link(root, "a/b/t.md")
+
+
+def test_a_file_with_one_name_is_read_without_listing_the_state_directory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = _count_listings(monkeypatch)
+
+    assert read_workspace_file(root, "a/b/f.md") == b"old"
+    assert listed == []
+
+
+def test_an_ordinary_hard_linked_file_is_read(root: Path) -> None:
+    os.link(root / "a" / "b" / "f.md", root / "a" / "g.md")
+
+    assert read_workspace_file(root, "a/g.md") == b"old"
+
+
+def test_a_name_removed_after_the_open_does_not_hide_a_state_file(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once the workspace name is gone the opened file has one name left, the
+    state directory's, so its link count alone cannot clear it."""
+    os.link(root / ".coherence" / "probe.txt", root / "a" / "b" / "t.md")
+    real = workspace_files._require_regular
+
+    def unlink_then_check(fd: int, rel: str) -> os.stat_result:
+        os.unlink(root / "a" / "b" / "t.md")
+        return real(fd, rel)
+
+    monkeypatch.setattr(workspace_files, "_require_regular", unlink_then_check)
+
+    _read_refused_as_state_file_link(root, "a/b/t.md")
+
+
+def _fail_leaf_stat(monkeypatch: pytest.MonkeyPatch, leaf: str) -> None:
+    real = os.stat
+
+    def failing(path: object, *args: object, dir_fd: int | None = None, follow_symlinks: bool = True) -> object:
+        if path == leaf and not follow_symlinks:
+            raise PermissionError(13, "denied")
+        return real(path, *args, dir_fd=dir_fd, follow_symlinks=follow_symlinks)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(workspace_files.os, "stat", failing)
+
+
+def test_a_failed_look_at_the_name_before_the_open_never_skips_the_check(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.link(root / ".coherence" / "probe.txt", root / "a" / "b" / "t.md")
+    _fail_leaf_stat(monkeypatch, "t.md")
+
+    _read_refused_as_state_file_link(root, "a/b/t.md")
+
+
+def test_a_failed_look_at_an_ordinary_name_still_reads_it(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fail_leaf_stat(monkeypatch, "f.md")
+    listed = _count_listings(monkeypatch)
+
+    assert read_workspace_file(root, "a/b/f.md") == b"old"
+    assert len(listed) == 1
+
+
+def test_a_state_file_made_just_before_the_open_is_compared(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The state directory is listed after the file is opened, so a state
+    file that did not exist when the read began is still compared."""
+    real = workspace_files._open_in
+
+    def replace_then_open(parent_fd: int, name: str, flags: int) -> int:
+        if name == "f.md":
+            (root / ".coherence" / "late.txt").write_bytes(b"late state")
+            os.unlink(root / "a" / "b" / "f.md")
+            os.link(root / ".coherence" / "late.txt", root / "a" / "b" / "f.md")
+        return real(parent_fd, name, flags)
+
+    monkeypatch.setattr(workspace_files, "_open_in", replace_then_open)
+
+    _read_refused_as_state_file_link(root, "a/b/f.md")

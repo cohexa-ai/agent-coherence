@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.state_dir as state_dir
 import ccs.adapters.claude_code.workspace_files as workspace_files
 import ccs.adapters.coherent_volume as cv_module
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
@@ -30,6 +31,7 @@ from ccs.core.basis import BasisMember, EffectBasisMember
 from ccs.core.exceptions import (
     WORKSPACE_LINK_KIND,
     WORKSPACE_PATH_REFUSED_REASON,
+    WORKSPACE_STATE_FILE_LINK_KIND,
     WORKSPACE_STATE_KIND,
     EffectInputInvalid,
     PublishMaterializationError,
@@ -594,6 +596,113 @@ def test_a_write_to_a_state_name_below_the_root_creates_no_directory(root: Path,
 def test_is_managed_answers_a_name_that_only_resembles_state(vol: CoherentVolume) -> None:
     assert vol.is_managed("data/.coherence-notes/x") is True
     assert vol.is_managed("data2/.coherence-notes/x") is False
+
+
+# --- another name for a state file -------------------------------------------
+
+
+def _link_state_file(root: Path, name: str) -> None:
+    """Make ``data/<name>`` another name for the state file ``probe.txt``."""
+    target = root / "data" / name
+    if target.exists():
+        target.unlink()
+    os.link(root / ".coherence" / "probe.txt", target)
+
+
+def _no_staged_file(root: Path) -> bool:
+    return not [entry for entry in os.listdir(root / "data") if entry.endswith(".tmp")]
+
+
+_LINK_VERBS: dict[str, Callable[[CoherentVolume, str], object]] = {
+    **{name: _VERBS[name] for name in (
+        "read", "read_with_version", "read_with_version_generation", "read_for_basis", "reacquire",
+        "write", "write_cas", "write_cas_at",
+    )},
+    "unattached_write": lambda v, p: v._current_bytes_or_empty(v.root / p),
+    "commit_if_basis": lambda v, p: v.commit_if_basis([v.read_for_basis("data/x.md")[1]], p, 1, b"new"),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_LINK_VERBS))
+def test_another_name_for_a_state_file_is_refused_by_every_verb_that_reads(
+    root: Path, vol: CoherentVolume, verb: str
+) -> None:
+    """The file the verb opens is compared with the state directory, so its
+    bytes are never read, hashed or sent, and nothing is written over it."""
+    _link_state_file(root, "t.md")
+
+    with pytest.raises(WorkspacePathRefused) as raised:
+        _LINK_VERBS[verb](vol, "data/t.md")
+
+    _assert_refused(raised, WORKSPACE_STATE_FILE_LINK_KIND, root)
+    assert _state_unchanged(root)
+    assert _no_staged_file(root)
+    assert os.stat(root / "data" / "t.md").st_ino == os.stat(root / ".coherence" / "probe.txt").st_ino
+
+
+def test_another_name_made_after_the_path_resolved_is_refused_at_the_file(
+    root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _after_call(monkeypatch, vol, "_to_relative", 1, lambda: _link_state_file(root, "x.md"))
+
+    with pytest.raises(WorkspacePathRefused) as raised:
+        vol.read("data/x.md")
+
+    _assert_refused(raised, WORKSPACE_STATE_FILE_LINK_KIND, root)
+
+
+def _fail_state_listing(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = os.scandir
+
+    def unlistable(path: object = ".") -> object:
+        if isinstance(path, int):
+            raise PermissionError(13, "denied")
+        return real(path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(state_dir.os, "scandir", unlistable)
+
+
+def test_a_hard_linked_file_is_refused_when_the_state_directory_cannot_be_listed(
+    root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused rather than answered as a read error, so a write never takes
+    the file for absent and skips its check for a foreign edit."""
+    os.link(root / "data" / "x.md", root / "data" / "y.md")
+    _fail_state_listing(monkeypatch)
+
+    for call in (lambda: vol.read("data/x.md"), lambda: vol.write("data/x.md", b"new")):
+        with pytest.raises(WorkspacePathRefused) as raised:
+            call()
+        _assert_refused(raised, WORKSPACE_STATE_FILE_LINK_KIND, root)
+
+    assert (root / "data" / "x.md").read_bytes() == _DECOY
+    assert _no_staged_file(root)
+
+
+def test_an_ordinary_hard_linked_file_is_read_and_written(root: Path, vol: CoherentVolume) -> None:
+    os.link(root / "data" / "x.md", root / "data" / "y.md")
+
+    assert vol.read("data/x.md") == _DECOY
+    vol.write("data/x.md", b"new")
+
+    assert (root / "data" / "x.md").read_bytes() == b"new"
+    assert (root / "data" / "y.md").read_bytes() == _DECOY
+
+
+def test_a_publish_over_another_name_for_a_state_file_leaves_the_state_file_alone(
+    root: Path, vol: CoherentVolume
+) -> None:
+    """A publish of several files renames each new file over its workspace
+    name without reading it; the state file keeps its bytes and its own name.
+    (A publish of one file reads it first, as ``write_cas_at`` does, and is
+    refused there.)"""
+    versions = [vol.read_with_version(name)[1] for name in ("data/x.md", "data/probe.txt")]
+    _link_state_file(root, "x.md")
+
+    vol.atomic_publish([("data/x.md", versions[0], b"published"), ("data/probe.txt", versions[1], b"other")])
+
+    assert (root / "data" / "x.md").read_bytes() == b"published"
+    assert _state_unchanged(root)
 
 
 def test_the_refusal_pickles_with_its_kind() -> None:

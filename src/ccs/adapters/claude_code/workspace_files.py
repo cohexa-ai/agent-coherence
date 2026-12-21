@@ -14,6 +14,10 @@ directory at a time, each opened relative to the one before with
   link followed) is refused (``coordinator_state``), whatever name reaches it;
 - a name with any component that names a state directory (``.coherence`` at
   any depth, in any letter case) is refused before anything is opened;
+- a file read that is another name, made by a hard link, for a file
+  directly inside the state directory is refused on the descriptor the read
+  opened (``state_file_link``), and so is one that cannot be shown not to
+  be; a file shown to have a single name is never compared;
 - the root itself names no file: ``IsADirectoryError``, as opening it would
   answer.
 
@@ -40,7 +44,7 @@ from pathlib import Path
 from ccs.core.exceptions import WORKSPACE_LINK_KIND, WORKSPACE_STATE_KIND, WorkspacePathRefused
 
 from .regular_file import NotRegularFile
-from .state_dir import NO_STATE_DIRECTORY_ERRNOS, STATE_DIR_NAME, is_state_name
+from .state_dir import NO_STATE_DIRECTORY_ERRNOS, STATE_DIR_NAME, is_state_name, refuse_state_file_link
 
 _DIRECTORY_FLAGS = ("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")
 _READ_FLAGS = ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
@@ -142,26 +146,58 @@ def _open_parent(root: Path, rel: str, create: bool) -> tuple[int, str]:
     return fd, names[-1]
 
 
-def _require_regular(fd: int, rel: str) -> None:
+def _require_regular(fd: int, rel: str) -> os.stat_result:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
         code = errno.EISDIR if stat.S_ISDIR(info.st_mode) else errno.EINVAL
         raise NotRegularFile(code, f"{rel} is not a regular file")
+    return info
+
+
+def _stat_leaf(parent_fd: int, leaf: str) -> os.stat_result | None:
+    """The leaf's own status just before it is opened, or ``None`` when it
+    cannot be taken."""
+    try:
+        return os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def _has_one_name(before: os.stat_result | None, opened: os.stat_result) -> bool:
+    """Whether the opened file is shown to have had a single name, the one the
+    walk opened. The opened file's own count is not enough: a name removed
+    between the open and the ``fstat`` leaves a state file with one name, the
+    state directory's. The look just before the open shows which file the
+    one name was."""
+    return (
+        before is not None
+        and _identity(before) == _identity(opened)
+        and before.st_nlink == 1
+        and opened.st_nlink == 1
+    )
+
+
+def _check_opened(root: Path, rel: str, fd: int, before: os.stat_result | None) -> None:
+    opened = _require_regular(fd, rel)
+    if not _has_one_name(before, opened):
+        refuse_state_file_link(root, opened)
 
 
 def read_workspace_file(root: Path, rel: str) -> bytes:
     """The bytes of the file ``rel`` names under ``root``, read through real
-    directories only. Raises :class:`~ccs.core.exceptions.WorkspacePathRefused`
+    directories only, unless the opened file is another name for a state
+    file. Raises :class:`~ccs.core.exceptions.WorkspacePathRefused`
     as the module says, :class:`NotRegularFile` for anything but a regular
     file (a FIFO is refused without blocking), and the open's own ``OSError``
     otherwise (``FileNotFoundError`` for a missing file or directory)."""
     parent_fd, leaf = _open_parent(root, rel, create=False)
     try:
+        before = _stat_leaf(parent_fd, leaf)
         fd = _open_in(parent_fd, leaf, _flags(_READ_FLAGS))
     finally:
         os.close(parent_fd)
     try:
-        _require_regular(fd, rel)
+        _check_opened(root, rel, fd, before)
     except BaseException:
         os.close(fd)  # FileIO would refuse a directory's descriptor and leave it open
         raise
