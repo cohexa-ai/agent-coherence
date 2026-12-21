@@ -543,8 +543,10 @@ Not covered:
 
 The workspace's `.coherence` directory holds the coordinator's own files: its
 store, its port file, the hook secret and the policy files. A
-`CoherentVolume` never reads, hashes, writes or replaces a file there, never
-makes a directory there, and never names a path there to the coordinator,
+`CoherentVolume` reads the port file and the hook secret to reach the
+coordinator, and writes the policy files before it starts one. For a path a
+caller names, it never reads, hashes, writes or replaces a file there, never
+makes a directory there, and never names that path to the coordinator,
 whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 `src/ccs/adapters/claude_code/workspace_files.py`):
 
