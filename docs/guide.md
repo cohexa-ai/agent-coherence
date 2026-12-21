@@ -167,7 +167,8 @@ effects with their providers before any caller begins one of them again.
 The `--prepare-for-migration` of 0.16.1 and earlier closes the coordinator's
 port but leaves its detached worker running and holding the workspace lock,
 and `.coherence/server.pid` still names the worker's pid and port. If you
-upgrade without ending that worker, the commands of 0.17.1 and later find it:
+upgrade without ending that worker, the commands of 0.17.1 and later find it.
+Once they confirm it as this workspace's coordinator, as described below:
 
 - `agent-coherence-coordinator --prepare-for-migration` sends it `SIGTERM`,
   waits up to 15 seconds for the workspace lock to be free, and exits `0` once
@@ -177,15 +178,17 @@ upgrade without ending that worker, the commands of 0.17.1 and later find it:
 - `--check-store` still answers `live`, exit `15`, reason
   `coordinator_running`, and its message names the worker.
 
-The command ends a process only once it confirms the process as this
-workspace's coordinator. `server.pid` must name the process, and it must hold
-the workspace lock and have `server.pid` open. Its command line must be the
-detached worker's, `-m ccs.cli.coherence_coordinator --_daemonized --root`
-followed by this workspace's directory, and a connection to its port must be
-refused. The command line and open files are read on Linux and macOS. Where a
-check fails or cannot be made, for example for another user's process, the
-command leaves the process running, says why, prints the `ps` and `kill` to
-run by hand, and exits `2`.
+A worker is confirmed when `server.pid` names it with a port, the workspace
+lock is held, and the worker has `server.pid` open, as the lock holder does.
+Its command line must be the detached worker's,
+`-m ccs.cli.coherence_coordinator --_daemonized --root` followed by this
+workspace's directory. Only then is its port dialled, and the connection must
+be refused. The command line and open files are read on Linux and macOS. When
+the pid, the command line or the open files fail a check or cannot be read,
+`--prepare-for-migration` leaves the process running, says why, prints the
+`ps` and `kill` to run by hand, and exits `2`, and a start and `--check-store`
+answer as before. A process whose port answers, or does not answer in time, is
+neither ended nor named.
 
 ### The Claude Code plugin
 
@@ -641,7 +644,7 @@ migration: it is one-way.
 | `newer` | 12 | refuse it: a newer build wrote it |
 | `foreign` | 13 | refuse it: the Claude Code plugin's Node coordinator wrote it; a running Node coordinator that holds the workspace lock reads `live` instead |
 | `unusable` | 14 | fail on the store itself; `reason` says how |
-| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below). When the Python coordinator holding the lock has nothing listening on its port, a start fails instead, and `message` names it |
+| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below). When the lock holder is confirmed as this workspace's detached coordinator with nothing listening on its port, a start fails instead, and `message` names it |
 | `cannot_tell` | 16 | unknown: the check could not observe the answer; `reason` says why |
 | `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)), or `.coherence/effect-reconciler.json` cannot be read as one reconciler (see [Naming a reconciler](#naming-a-reconciler)); `message` is the text a start prints, naming the path |
 
@@ -658,9 +661,9 @@ keeps the store at its own schema until it exits, and the next start of this
 build then migrates the store without asking. To learn what that start will
 do, stop the coordinator with `agent-coherence-coordinator
 --prepare-for-migration` (see [Back up `.coherence/` first](#back-up-coherence-first))
-and check again. A coordinator that holds the lock with nothing listening on
-its port, as the `--prepare-for-migration` of 0.16.1 and earlier leaves one,
-makes a start fail rather than join it. The message then names its pid and
+and check again. A detached coordinator of this workspace that holds the lock
+with nothing listening on its port, as the `--prepare-for-migration` of 0.16.1
+and earlier leaves one, makes a start fail rather than join it. The message then names its pid and
 port, and `--prepare-for-migration` ends it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 
 `reason` is `null` for `current`, `fresh` and `will_migrate`. Otherwise it is:

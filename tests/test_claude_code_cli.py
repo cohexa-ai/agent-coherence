@@ -1554,16 +1554,41 @@ def test_prepare_for_migration_fails_when_the_ended_coordinator_keeps_the_lock(
     assert worker.poll() is None
 
 
+def test_prepare_for_migration_does_not_end_a_worker_named_by_a_pid_out_of_range(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a server.pid pid beyond the pid range from being checked as
+    the process it wraps to on macOS and then passed to os.kill unwrapped."""
+    workspace, worker, port = stale_worker
+    out_of_range = 2**32 + worker.pid
+    # Rewritten in place, so the worker keeps its lock on the file.
+    with (workspace / ".coherence" / "server.pid").open("r+", encoding="utf-8") as pid_file:
+        pid_file.write(f"{out_of_range}\n{port}\n")
+        pid_file.truncate()
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert f"pid {out_of_range} is not a process id" in captured.err
+    assert worker.poll() is None
+
+
 @pytest.mark.parametrize(
     "pid_of, reason",
-    [(lambda: 1, "belongs to the system"), (os.getpid, "it is this process"), (os.getppid, "started this command")],
-    ids=["pid-1", "own-pid", "parent-pid"],
+    [
+        (lambda: 1, "belongs to the system"),
+        (os.getpid, "it is this process"),
+        (os.getppid, "started this command"),
+        (lambda: 2**32 + os.getpid(), "is not a process id"),
+    ],
+    ids=["pid-1", "own-pid", "parent-pid", "out-of-range"],
 )
 def test_a_stale_coordinator_check_refuses_a_reserved_pid(
     tmp_path: Path, pid_of: Any, reason: str,
 ) -> None:
-    """Prevents a server.pid that names pid 1, this process or its parent
-    from reaching a signal."""
+    """Prevents a server.pid that names pid 1, this process, its parent or a
+    number beyond the pid range from reaching a signal."""
     from ccs.adapters.claude_code.stale_worker import find_stale_worker
 
     workspace = _new_workspace(tmp_path)

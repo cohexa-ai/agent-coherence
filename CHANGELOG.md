@@ -15,19 +15,22 @@ Alpha — APIs may change before `v1.0`.
   `--prepare-for-migration` then exited `2` with "could not reach coordinator"
   and left the worker running. A start waited 10 seconds and exited `2` with
   "detached worker did not become reachable within 10s", and `--check-store`
-  answered `live`, saying a start joins it. Now `--prepare-for-migration` sends
-  the worker `SIGTERM`, waits up to 15 seconds for the workspace lock to be
-  free, and then exits `0`. A start exits `2` at once and names the worker's
-  pid and port and the command that ends it. `--check-store` still answers
-  `live` with exit `15` and reason `coordinator_running`, and its message names
-  the worker. The command ends a process only once it confirms it as this
-  workspace's coordinator. `server.pid` must name it, it must hold the
-  workspace lock with `server.pid` open, and its command line must be the
-  detached worker's for this workspace's directory. A connection to its port
-  must also be refused. The command line and open files are read on Linux and
-  macOS. Where any check fails or cannot be made, the process keeps running,
-  and the command says why, prints the `ps` and `kill` to run by hand, and
-  exits `2`.
+  answered `live`, saying a start joins it. Now, once a command confirms the
+  worker as this workspace's coordinator (below), `--prepare-for-migration`
+  sends it `SIGTERM`, waits up to 15 seconds for the workspace lock to be free,
+  and then exits `0`. A start exits `2` at once and names the worker's pid and
+  port and the command that ends it. `--check-store` still answers `live` with
+  exit `15` and reason `coordinator_running`, and its message names the worker.
+  A worker is confirmed when `server.pid` names it with a port, the workspace
+  lock is held, the worker has `server.pid` open, as the lock holder does, and
+  its command line is the detached worker's for this workspace's directory.
+  Only then is its port dialled, and the connection must be refused. The
+  command line and open files are read on Linux and macOS. When the pid, the
+  command line or the open files fail a check or cannot be read,
+  `--prepare-for-migration` leaves the process running, says why, prints the
+  `ps` and `kill` to run by hand, and exits `2`, and a start and
+  `--check-store` answer as before. A process whose port answers, or does not
+  answer in time, is neither ended nor named.
 
 ## [0.17.0] - 2026-12-20
 

@@ -13,7 +13,8 @@ to be this workspace's coordinator. It is confirmed when all of these hold:
 
 - the workspace lock is held, and ``server.pid`` names a pid and a port with no
   ``backend=`` line;
-- the pid is not 1, this process or this process's parent;
+- the pid is a process id, at most ``2**31 - 1``, and not 1, this process or
+  this process's parent;
 - the command line the kernel holds for the pid is the detached worker's,
   ``-m ccs.cli.coherence_coordinator --_daemonized --root <root>``, and that
   root is this workspace's directory: the same directory on disk, compared by
@@ -56,6 +57,10 @@ from ccs.adapters.claude_code.coordinator_pin import (
 _WORKER_ARGS = ("-m", "ccs.cli.coherence_coordinator", "--_daemonized", "--root")
 _DEFAULT_BIND_HOST = "127.0.0.1"
 _CONNECT_TIMEOUT_SEC = 1.0
+#: pid_t is a signed 32-bit int on Linux and macOS. ctypes cuts a larger
+#: number down, so the macOS readers would check one process while os.kill
+#: is handed another number.
+_MAX_PID = 2**31 - 1
 
 
 @dataclass(frozen=True)
@@ -109,6 +114,8 @@ def _confirmed_bind_host(root: Path, pid_file: Path, pid: int) -> str:
 def _refuse_reserved(pid: int) -> None:
     if pid <= 1:
         raise _Unconfirmed(f"pid {pid} belongs to the system")
+    if pid > _MAX_PID:
+        raise _Unconfirmed(f"pid {pid} is not a process id")
     if pid == os.getpid():
         raise _Unconfirmed("it is this process")
     if pid == os.getppid():
