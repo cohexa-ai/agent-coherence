@@ -7,10 +7,10 @@ Alpha — APIs may change before `v1.0`.
 ## [Unreleased]
 
 **Upgrade note:** a path with a `.coherence` component at any depth, in any
-letter case, is now coordinator state, and a hard-linked copy of a state file
-is refused. A `CoherentVolume` method raises `WorkspacePathRefused` (`kind`
-`coordinator_state`) for a directory of yours named `.coherence` below the
-root, where it used to read and write it, and no longer creates such a
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it, and no longer creates such a
 directory; `is_managed()` raises it for such a name too, and `install()`'s
 open() shim now hands such a name to the real `open`. The MCP path tools
 answer it `invalid_path`. A file the volume or the MCP tools read that is
@@ -26,10 +26,10 @@ refuses them at capture with exit `2`.
 - **A `.coherence` at any depth is coordinator state.** The state-name rule
   the volume, its basis and effect members, the MCP path check and the
   checkpoint member check share now looks at every path component, not only
-  the first, in any letter case, once the Unicode default-ignorable
-  characters some disks drop when they compare names are left out. A
-  `.coherence` below the root holds another coordinator's state, and one
-  reached through a link is the root's own.
+  the first, in any letter case, once the trailing dots and spaces and the
+  Unicode default-ignorable characters some disks drop when they compare
+  names are left out. A `.coherence` below the root holds another
+  coordinator's state, and one reached through a link is the root's own.
 - **Another name for a state file is refused at the file the volume opens.**
   A regular file a read, hash or read-before-write opens is compared by
   device and inode with the entries directly inside the root's `.coherence`,

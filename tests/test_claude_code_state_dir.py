@@ -544,6 +544,20 @@ def test_a_state_name_with_an_ignorable_character_inside_is_still_state(code_poi
     assert is_state_name(f"{ignorable}.COHERENCE{ignorable}") is True
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a/.coherence./x", ".coherence..", "a/.COHERENCE./x", ".coh\u200berence.", "a/.coherence.\u200b/x",
+        ".coherence ", ".coherence. ", ".coherence .", "a/.COHERENCE /x", ".coherence \u200b",
+    ],
+)
+def test_a_state_name_with_trailing_dots_or_spaces_is_still_state(name: str) -> None:
+    """A disk that drops trailing dots when it compares names opens
+    ``.coherence`` for ``.coherence.``, so the rule drops a trailing run of
+    dots and spaces."""
+    assert is_state_name(name) is True
+
+
 def test_the_ignorable_table_is_the_full_default_ignorable_set() -> None:
     """Every code point the table holds makes a state name, and the table is
     the Unicode 15.1 ``Default_Ignorable_Code_Point`` set: sorted, disjoint

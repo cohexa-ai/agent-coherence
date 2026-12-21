@@ -2343,8 +2343,9 @@ It sends nothing and never raises.
 `CoherentVolume` method that takes a path raises `WorkspacePathRefused` (from
 `ccs.core.exceptions`, a `CoherenceError` with `reason`
 `"workspace_path_refused"`) for a path that resolves to a name with a
-`.coherence` component, at any depth and in any letter case (`kind`
-`"coordinator_state"`), before it sends anything, and so do `check_basis` and
+`.coherence` component, at any depth, in any letter case and with any
+trailing dots or spaces (`kind` `"coordinator_state"`), before it sends anything, and
+so do `check_basis` and
 `commit_if_basis` for a basis member that names one. A `.coherence` below the
 root holds another coordinator's state, so a directory of yours with that
 name, at any depth, is refused too. A file the volume reads that is another

@@ -554,9 +554,10 @@ whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 - every method that takes a path resolves it through its links, then raises
   `WorkspacePathRefused` (`kind` `coordinator_state`) when any component of
   the resolved name is `.coherence`, at any depth and in any letter case,
-  once the Unicode default-ignorable characters some disks drop when they
-  compare names are left out, before it sends anything. A basis member that
-  names `.coherence` is refused the same way;
+  once the trailing dots and spaces and the Unicode default-ignorable
+  characters some disks drop when they compare names are left out, before
+  it sends anything. A basis member that names `.coherence` is refused the
+  same way;
 - every read, hash, staging write and replace then opens the resolved name
   from the workspace root one directory at a time, each relative to the one
   before and with `O_NOFOLLOW`. The resolve followed every link the path

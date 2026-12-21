@@ -78,17 +78,17 @@ def is_state_name(rel: str) -> bool:
     workspace's own or another coordinator's below it.
 
     A component is compared with the name after its default-ignorable
-    characters are dropped and its letters lowered, since a disk that drops
-    those characters or folds case opens the one directory for every such
-    spelling, whether or not it exists yet. Lowering is enough: no other
-    character folds to a letter of the name."""
+    characters and its trailing dots and spaces are dropped and its letters
+    lowered, since a disk that drops those characters or folds case opens the
+    one directory for every such spelling, whether or not it exists yet.
+    Lowering is enough: no other character folds to a letter of the name."""
     return any(_comparable(component) == STATE_DIR_NAME for component in rel.split("/"))
 
 
 def _comparable(component: str) -> str:
     if component.isascii():
-        return component.lower()
-    return component.translate(_DROP_IGNORABLES).lower()
+        return component.rstrip(". ").lower()
+    return component.translate(_DROP_IGNORABLES).rstrip(". ").lower()
 
 
 def refuse_state_file_link(root: Path, info: os.stat_result) -> None:
