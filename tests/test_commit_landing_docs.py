@@ -6,15 +6,17 @@
 A plain write made while another session's compare-and-swap commit of the
 file is still reaching disk is refused for at most a bound, and the docs tell
 a caller how long to wait before a plain write heals a commit that never
-landed. A reader acts on that number, so every place the README, the guide
-and the newest CHANGELOG section that names the refusal state it is checked against
+landed. A reader acts on that number, so every place the guide and the newest
+CHANGELOG section that names the refusal state it is checked against
 ``COMMIT_LANDING_TTL_SEC``: a bound changed in the code fails here until the
 docs say the new one. The guide's section must also name the wire vocabulary a
 client branches on, and the split-pair retry texts must give the bound, not
 the "few seconds" they gave before the guard.
 
 Every search runs over whitespace-normalized text, because the guide wraps
-its prose.
+its prose. The README is a short front page that does not name the refusal;
+the paragraphs it carried moved to the guide, where ``_guide_units`` checks
+them, and ``tests/test_readme_front_page.py`` keeps the front page short.
 """
 
 from __future__ import annotations
@@ -28,7 +30,6 @@ from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
 from ccs.core.exceptions import COMMIT_LANDING_REASON
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_README = _REPO_ROOT / "README.md"
 _GUIDE = _REPO_ROOT / "docs" / "guide.md"
 _CHANGELOG = _REPO_ROOT / "CHANGELOG.md"
 
@@ -69,10 +70,6 @@ def guide() -> str:
     return _GUIDE.read_text(encoding="utf-8")
 
 
-def _readme_units() -> list[str]:
-    return [unit for unit in _units(_README.read_text(encoding="utf-8")) if _mentions_the_refusal(unit)]
-
-
 def _guide_units() -> list[str]:
     """Every unit of the guide's section, which is all about the refusal, and
     each unit elsewhere in the guide that names it."""
@@ -97,7 +94,6 @@ def _changelog_units() -> list[str]:
 @pytest.mark.parametrize(
     "units",
     [
-        pytest.param(_readme_units, id="README"),
         pytest.param(_guide_units, id="guide"),
         pytest.param(_changelog_units, id="CHANGELOG-newest"),
     ],
@@ -173,9 +169,7 @@ def test_the_split_pair_retry_texts_give_the_bound(guide: str) -> None:
     seconds, which a peer's commit can outlast while plain writes stay
     refused."""
     assert COMMIT_LANDING_TTL_SEC == 60.0, "the bound moved: reword 'about a minute' in the docs"
-    readme = _README.read_text(encoding="utf-8")
     for where, row in (
-        ("README swg_read", _table_row(readme, "`swg_read`")),
         ("guide swg_read", _table_row(guide, "`swg_read`")),
         ("guide split_pair hold", _table_row(guide, "`split_pair`")),
     ):

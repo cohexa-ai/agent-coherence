@@ -5,8 +5,9 @@
 
 Resolves every rung's proving tests by ACTUAL pytest collection (a renamed or
 deleted test fails here with the rung named), refuses unconditional skips,
-and drift-guards the rung pins against the README in both directions. The
-node-id resolution lives here, in the repo tree, so a foreign consumer
+and drift-guards the rung pins against the guide's "What it guarantees"
+section in both directions (the README is a short front page and links
+there). The node-id resolution lives here, in the repo tree, so a foreign consumer
 importing the packaged registry never inherits repo-local test references.
 """
 
@@ -24,7 +25,11 @@ import pytest
 from ccs.testing.claim_ladder import CLAIM_LADDER
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_README = _REPO_ROOT / "README.md"
+_GUIDE = _REPO_ROOT / "docs" / "guide.md"
+_CLAIM_HEADING = "## What it guarantees"
+# The guarantees and the surface overview that follows them: the text that
+# carried every claim-phrase when it was the README.
+_CLAIM_TEXT_END = "## Namespace convention"
 
 
 def _all_proving_tests() -> list[tuple[str, str]]:
@@ -240,34 +245,52 @@ def test_skip_guard_allows_skipif_platform_gate() -> None:
     _assert_not_unconditionally_skipped(source, "test_foo", "rung-x", "<inline>")
 
 
-def _claim_section() -> str:
-    text = _README.read_text()
-    start = text.index("## What it guarantees")
-    end = text.index("**Scope, honestly:**", start)
+def _claim_text() -> str:
+    """The guide from its "What it guarantees" heading to the section after
+    the surface overview."""
+    text = _GUIDE.read_text(encoding="utf-8")
+    start = text.index(f"\n{_CLAIM_HEADING}\n")
+    end = text.index(f"\n{_CLAIM_TEXT_END}\n", start)
     return text[start:end]
 
 
-def test_every_rung_pin_appears_in_the_readme() -> None:
-    """Direction A: the registry claims nothing the README does not say."""
-    readme = _README.read_text()
+def _claim_section() -> str:
+    text = _claim_text()
+    end = text.index("**Scope, honestly:**")
+    return text[:end]
+
+
+def test_every_rung_pin_appears_in_the_guarantees() -> None:
+    """Direction A: the registry claims nothing the guide's guarantees and
+    surface overview do not say."""
+    claims = _claim_text()
     for rung in CLAIM_LADDER:
         for pin in rung.readme_pins:
-            assert pin in readme, (
-                f"rung {rung.rung!r} pins {pin!r}, which the README no longer "
-                "contains — retire the rung or restore the claim"
+            assert pin in claims, (
+                f"rung {rung.rung!r} pins {pin!r}, which the guide's "
+                f"{_CLAIM_HEADING!r} text no longer contains — retire the rung "
+                "or restore the claim"
             )
 
 
-def test_every_readme_claim_row_has_a_rung() -> None:
-    """Direction B: the README claims nothing the registry does not back."""
+def test_every_guarantee_row_has_a_rung() -> None:
+    """Direction B: the guarantee table claims nothing the registry does not back."""
     row_leads = re.findall(r"^\| \*\*(.+?)\*\*", _claim_section(), re.MULTILINE)
-    assert row_leads, "the README claim table was not found — update the drift guard"
+    assert row_leads, "the guide's claim table was not found — update the drift guard"
     all_pins = {pin for rung in CLAIM_LADDER for pin in rung.readme_pins}
     for lead in row_leads:
         assert lead in all_pins, (
-            f"README claims {lead!r} but no rung backs it — add the rung (with "
+            f"the guide claims {lead!r} but no rung backs it — add the rung (with "
             "proving tests) or remove the claim"
         )
+
+
+def test_readme_links_to_the_guarantees() -> None:
+    """The front page points at the section the drift guard reads."""
+    readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    # The release PR pins doc links to a tag (blob/vX.Y.Z/docs/...); that tag
+    # must be v0.17.1 or later, the first release with this section.
+    assert re.search(r"\]\((?:[^\s)]*/blob/v\d+\.\d+\.\d+/)?docs/guide\.md#what-it-guarantees\)", readme)
 
 
 def test_readme_row_guard_rejects_extending_lead() -> None:
