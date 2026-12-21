@@ -21,11 +21,16 @@ The texts are wire text: the Node coordinator and the plugin shims print the
 same strings, so a reword here is a reword there. Paths are kept raw; a
 printer escapes them.
 
+:func:`refuse_state_file_link` refuses a workspace file that is another
+name, made by a hard link, for a file directly inside the state directory.
+The volume's walk and the MCP path check both call it.
+
 Standard library and ``ccs.core.exceptions`` only.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -34,11 +39,21 @@ from ccs.core.exceptions import (
     COHERENCE_LINK_KIND,
     COHERENCE_NOT_A_DIRECTORY_KIND,
     COHERENCE_SPECIAL_ENTRY_KIND,
+    WORKSPACE_STATE_FILE_LINK_KIND,
     CoherenceDirRefused,
+    WorkspacePathRefused,
 )
 
 STATE_DIR_NAME = ".coherence"
 """The coordinator's state directory, directly under the workspace root."""
+
+NO_STATE_DIRECTORY_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+"""Errors that say no state directory is there to enter: none at all, a file
+in its place, or a link that loops."""
+
+# Looked up with a default so the module still imports where a flag is
+# missing; the walk that calls the check refuses such a platform first.
+_STATE_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
 # Unicode 15.1 Default_Ignorable_Code_Point (DerivedCoreProperties.txt),
@@ -74,6 +89,48 @@ def _comparable(component: str) -> str:
     if component.isascii():
         return component.lower()
     return component.translate(_DROP_IGNORABLES).lower()
+
+
+def refuse_state_file_link(root: Path, info: os.stat_result) -> None:
+    """Raise :class:`~ccs.core.exceptions.WorkspacePathRefused` (kind
+    ``state_file_link``) when the regular file ``info`` describes is the same
+    file as an entry directly inside ``root``'s state directory: another name
+    for a state file, made by a hard link.
+
+    The state directory is opened now, its own link followed, and each entry
+    is compared by device and inode without following the entry's link. No
+    state directory admits the file. A state directory that cannot be opened
+    or listed refuses it, since a state file could not be ruled out."""
+    try:
+        is_state_file = _names_a_state_file(Path(root), (info.st_dev, info.st_ino))
+    except OSError:
+        is_state_file = True
+    if is_state_file:
+        raise WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND)
+
+
+def _names_a_state_file(root: Path, identity: tuple[int, int]) -> bool:
+    try:
+        state_fd = os.open(root / STATE_DIR_NAME, _STATE_DIR_OPEN_FLAGS)
+    except OSError as exc:
+        if exc.errno in NO_STATE_DIRECTORY_ERRNOS:
+            return False
+        raise
+    try:
+        with os.scandir(state_fd) as entries:
+            return any(_entry_identity(entry) == identity for entry in entries)
+    finally:
+        os.close(state_fd)
+
+
+def _entry_identity(entry: os.DirEntry[str]) -> tuple[int, int] | None:
+    """An entry's device and inode, its own link not followed; ``None`` for
+    one removed while the directory was listed."""
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 _STORE_NAME_PREFIXES = ("state.db", "workspace.db")

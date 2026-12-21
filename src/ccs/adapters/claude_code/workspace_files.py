@@ -40,7 +40,7 @@ from pathlib import Path
 from ccs.core.exceptions import WORKSPACE_LINK_KIND, WORKSPACE_STATE_KIND, WorkspacePathRefused
 
 from .regular_file import NotRegularFile
-from .state_dir import STATE_DIR_NAME, is_state_name
+from .state_dir import NO_STATE_DIRECTORY_ERRNOS, STATE_DIR_NAME, is_state_name
 
 _DIRECTORY_FLAGS = ("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")
 _READ_FLAGS = ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
@@ -48,9 +48,6 @@ _STAGE_FLAGS = ("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW", "O_CLOEXEC")
 _STAGE_MODE = 0o644
 # 64 random bits: a fresh staging name for every write.
 _STAGE_TOKEN_BYTES = 8
-# A missing state directory, a file in its place, or a link that loops: none is
-# a directory the walk can enter.
-_NO_STATE_DIRECTORY = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
 
 
 def _flags(names: tuple[str, ...]) -> int:
@@ -115,7 +112,7 @@ def _state_identity(root_fd: int) -> tuple[int, int] | None:
     try:
         info = os.stat(STATE_DIR_NAME, dir_fd=root_fd)
     except OSError as exc:
-        if exc.errno in _NO_STATE_DIRECTORY:
+        if exc.errno in NO_STATE_DIRECTORY_ERRNOS:
             return None
         raise
     return _identity(info) if stat.S_ISDIR(info.st_mode) else None

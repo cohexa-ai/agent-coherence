@@ -1132,7 +1132,14 @@ WORKSPACE_LINK_KIND = "link_on_path"
 put there after the path was resolved through its links, or one that loops,
 which the resolve leaves in place. The volume follows neither."""
 
-WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND})
+WORKSPACE_STATE_FILE_LINK_KIND = "state_file_link"
+"""The file is another name, made by a hard link, for a file directly inside
+the workspace's coordinator state directory, or that could not be ruled out
+(the state directory could not be listed). Its bytes are a state file's."""
+
+WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset(
+    {WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND, WORKSPACE_STATE_FILE_LINK_KIND}
+)
 
 _WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
     WORKSPACE_STATE_KIND: (
@@ -1144,15 +1151,21 @@ _WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
         "there after the path was resolved, or one that loops), so nothing was read or "
         "written through it; name the file by a path that does not change"
     ),
+    WORKSPACE_STATE_FILE_LINK_KIND: (
+        "the file is another name (a hard link) for a file in the coordinator's state "
+        "directory (.coherence), or that could not be ruled out, so it was neither read "
+        "nor written; give the workspace its own copy of the file instead of a link"
+    ),
 }
 
 
 class WorkspacePathRefused(CoherenceError):
     """A :class:`~ccs.adapters.coherent_volume.CoherentVolume` refused a path:
-    with its links followed it is in the coordinator's state directory, or a
-    link the volume does not follow was on it when the volume opened the file.
-    Nothing in the state directory, and nothing through the link, was read,
-    hashed, written or replaced.
+    with its links followed it is in a coordinator state directory, a link
+    the volume does not follow was on it when the volume opened the file, or
+    the file it opened is another name for a state file. Nothing in the state
+    directory, and nothing through the link, was read, hashed, written or
+    replaced.
 
     The message is fixed per ``kind`` (one of
     :data:`WORKSPACE_PATH_REFUSAL_KINDS`) and never contains the path, the
