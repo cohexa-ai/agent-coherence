@@ -177,12 +177,6 @@ def _has_one_name(before: os.stat_result | None, opened: os.stat_result) -> bool
     )
 
 
-def _check_opened(root: Path, rel: str, fd: int, before: os.stat_result | None) -> None:
-    opened = _require_regular(fd, rel)
-    if not _has_one_name(before, opened):
-        refuse_state_file_link(root, opened)
-
-
 def read_workspace_file(root: Path, rel: str) -> bytes:
     """The bytes of the file ``rel`` names under ``root``, read through real
     directories only, unless the opened file is another name for a state
@@ -197,7 +191,9 @@ def read_workspace_file(root: Path, rel: str) -> bytes:
     finally:
         os.close(parent_fd)
     try:
-        _check_opened(root, rel, fd, before)
+        opened = _require_regular(fd, rel)
+        if not _has_one_name(before, opened):
+            refuse_state_file_link(root, opened)
     except BaseException:
         os.close(fd)  # FileIO would refuse a directory's descriptor and leave it open
         raise
