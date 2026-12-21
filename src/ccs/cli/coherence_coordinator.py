@@ -353,7 +353,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # A worker spawned beside it would lose the lock and join a port nothing
     # listens on, so the start would only time out.
     stale = find_stale_worker(root)
-    if stale is not None and stale.refusal is None:
+    if stale is not None and stale.confirmed:
         err(
             f"agent-coherence-coordinator: {_stale_worker_text(stale)}. No coordinator "
             f"can start here until it ends; end it with: agent-coherence-coordinator "
@@ -503,10 +503,9 @@ def _run_check_store(root: Path, *, as_json: bool, quiet: bool) -> int:
 
 def _naming_a_stale_worker(result: StoreCheck, root: Path) -> StoreCheck:
     """``live`` with its message naming the lock holder when that is this
-    workspace's coordinator and nothing listens on its port. The outcome, its
-    exit code and its reason stay those of ``live``."""
+    workspace's coordinator and nothing listens on its port."""
     stale = find_stale_worker(root)
-    if stale is None or stale.refusal is not None:
+    if stale is None or not stale.confirmed:
         return result
     return dataclasses.replace(
         result,
@@ -597,17 +596,15 @@ def _run_prepare_for_migration(
         err(f"agent-coherence-coordinator: prepare-for-migration HTTP {exc.code}")
         return 2
     except (CoordinatorUnavailable, InsecureTransportRefused) as exc:
-        # A coordinator that kept the lock after its port closed (0.16.1 and
-        # earlier stop so) refuses the request; it is ended here instead.
         stale = find_stale_worker(root) if isinstance(exc, CoordinatorUnavailable) else None
-        if stale is not None and stale.refusal is None:
+        if stale is not None and stale.confirmed:
             return 0 if _end_stale_worker(root, stale, quiet=quiet) else 2
         # Documented contract: 2 on any error reaching the coordinator.
         # Without this, a refused connection escapes as a traceback (exit 1,
         # colliding with the not-a-git-repo code) and grants stay live.
         err(f"agent-coherence-coordinator: prepare-for-migration: {exc}")
         if stale is not None:
-            _refuse_stale_worker(stale, root)
+            _refuse_stale_worker(root, stale)
         return 2
 
     if not resp.get("ok"):
@@ -659,18 +656,16 @@ def _workspace_lock_released(root: Path, *, quiet: bool) -> bool:
     :data:`_LOCK_RELEASE_TIMEOUT_SEC`; when not, says why on stderr. A closed
     port does not show it: a coordinator can stop serving and keep the lock,
     and then no start can follow it (#510). A probe that cannot tell is not a
-    free lock, so it is no clean stop either. A coordinator of 0.16.1 or
-    earlier keeps the lock after its port closes; one confirmed as this
-    workspace's is ended here."""
+    free lock, so it is no clean stop either."""
     held = _workspace_lock_after_wait(root)
     if held is False:
         return True
     stale = find_stale_worker(root) if held else None
-    if stale is not None and stale.refusal is None:
+    if stale is not None and stale.confirmed:
         return _end_stale_worker(root, stale, quiet=quiet)
     _report_lock_still_held(held)
     if stale is not None:
-        _refuse_stale_worker(stale, root)
+        _refuse_stale_worker(root, stale)
     return False
 
 
@@ -717,8 +712,7 @@ def _end_stale_worker(root: Path, stale: StaleWorker, *, quiet: bool) -> bool:
     return True
 
 
-def _refuse_stale_worker(stale: StaleWorker, root: Path) -> None:
-    """Say why the lock holder is left running, and the manual step."""
+def _refuse_stale_worker(root: Path, stale: StaleWorker) -> None:
     pid = stale.pid
     worker = f"-m ccs.cli.coherence_coordinator --_daemonized --root {root}"
     err(
@@ -745,9 +739,7 @@ def _workspace_lock_after_wait(root: Path) -> bool | None:
 def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
     """Internal worker — called via ``--_daemonized``. Run the coordinator
     and block until its stop sequence ends: stop_coordinator, the
-    idle shutdown or a migration request. No SIGTERM handler is installed,
-    so SIGTERM ends the process at once and the kernel frees the workspace
-    lock."""
+    idle shutdown or a migration request."""
     try:
         port = ensure_coordinator(root, bind_host=bind_host)
     except (CoherenceDirRefused, StoreHeldError) as exc:

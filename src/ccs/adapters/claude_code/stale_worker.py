@@ -69,6 +69,10 @@ class StaleWorker:
     port: int
     refusal: str | None = None
 
+    @property
+    def confirmed(self) -> bool:
+        return self.refusal is None
+
 
 class _Unconfirmed(Exception):
     """Why a pid is not confirmed as this workspace's coordinator."""
@@ -96,8 +100,6 @@ def find_stale_worker(root: Path) -> StaleWorker | None:
 
 
 def _confirmed_bind_host(root: Path, pid_file: Path, pid: int) -> str:
-    """The bind host of the coordinator ``pid`` runs for ``root``; raises
-    :class:`_Unconfirmed` when ``pid`` is not confirmed as that coordinator."""
     _refuse_reserved(pid)
     bind_host = _worker_bind_host(_command_line(pid), root)
     _require_open(pid, pid_file)
@@ -114,7 +116,6 @@ def _refuse_reserved(pid: int) -> None:
 
 
 def _worker_bind_host(argv: list[str], root: Path) -> str:
-    """The bind host on a detached worker's command line for ``root``."""
     args = argv[1:]
     has_shape = tuple(args[:4]) == _WORKER_ARGS and (
         len(args) == 5 or (len(args) == 7 and args[5] == "--bind-host")
@@ -140,8 +141,6 @@ def _file_identity(status: os.stat_result) -> tuple[int, int]:
 
 
 def _require_open(pid: int, pid_file: Path) -> None:
-    """Raise :class:`_Unconfirmed` unless ``pid`` has ``pid_file`` open, as
-    the process holding its lock does."""
     try:
         status = os.lstat(pid_file)
     except OSError as exc:
@@ -182,9 +181,6 @@ def _nothing_listens(host: str, port: int) -> bool:
     return False
 
 
-# --- Linux: /proc --------------------------------------------------------------
-
-
 def _linux_command_line(pid: int) -> list[str]:
     raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     return [os.fsdecode(arg) for arg in raw.removesuffix(b"\0").split(b"\0")]
@@ -197,8 +193,6 @@ def _linux_open_files(pid: int) -> Iterator[tuple[int, int]]:
         except OSError:
             continue  # closed since the listing
 
-
-# --- macOS: sysctl and libproc -------------------------------------------------
 
 _CTL_KERN = 1
 _KERN_ARGMAX = 8
@@ -231,7 +225,7 @@ def _sysctl(names: list[int], size: int) -> bytes:
     length = ctypes.c_size_t(size)
     if _LIBC.sysctl(mib, len(names), buffer, ctypes.byref(length), None, 0) != 0:
         raise _errno_error()
-    return buffer.raw[: length.value]
+    return buffer[: length.value]
 
 
 def _darwin_open_files(pid: int) -> Iterator[tuple[int, int]]:
@@ -244,7 +238,7 @@ def _darwin_open_files(pid: int) -> Iterator[tuple[int, int]]:
     if written <= 0:
         raise _errno_error()
     for offset in range(0, written - _FDINFO_SIZE + 1, _FDINFO_SIZE):
-        fd, kind = struct.unpack_from("iI", listing.raw, offset)
+        fd, kind = struct.unpack_from("iI", listing, offset)
         if kind == _PROX_FDTYPE_VNODE and (identity := _darwin_vnode(pid, fd)) is not None:
             yield identity
 
@@ -254,8 +248,8 @@ def _darwin_vnode(pid: int, fd: int) -> tuple[int, int] | None:
     got = _LIBPROC.proc_pidfdinfo(pid, fd, _PROC_PIDFDVNODEPATHINFO, info, _VNODE_PATH_INFO_SIZE)
     if got != _VNODE_PATH_INFO_SIZE:
         return None  # closed since the listing
-    (dev,) = struct.unpack_from("I", info.raw, _VST_DEV_OFFSET)
-    (ino,) = struct.unpack_from("Q", info.raw, _VST_INO_OFFSET)
+    (dev,) = struct.unpack_from("I", info, _VST_DEV_OFFSET)
+    (ino,) = struct.unpack_from("Q", info, _VST_INO_OFFSET)
     return dev, ino
 
 
@@ -277,9 +271,6 @@ def _load_darwin() -> tuple[ctypes.CDLL, ctypes.CDLL]:
     libproc.proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
     libproc.proc_pidfdinfo.restype = ctypes.c_int
     return libc, libproc
-
-
-# --- elsewhere: nothing to read ------------------------------------------------
 
 
 def _unreadable(pid: int) -> list[str]:
