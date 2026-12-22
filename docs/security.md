@@ -413,6 +413,58 @@ around it. The client reads the setting without following a link: a
 `.coherence` that is a link, or a setting file that is a link or not a regular
 file, reads as off.
 
+**Rotating the workspace key.** Rotate the key in `.coherence/hook.secret`
+when it may have leaked, or when a person or program that could read it
+should lose access. A coordinator reads the key once, when it starts, so a
+rotation is made while no coordinator serves the workspace:
+
+1. Stop the coordinator. A Python coordinator stops with
+   `agent-coherence-coordinator --prepare-for-migration`. The Claude Code
+   plugin's Node coordinator writes a `backend=node` line in
+   `.coherence/server.pid` and answers `--prepare-for-migration` with `404`:
+   check that `ps -p <pid> -o command=` shows its `coordinator.js`, then
+   `kill <pid>`. A program that runs a coordinator in its own process stops it
+   with `stop_coordinator`, or by being closed.
+2. Run `agent-coherence-coordinator --rotate-secret`, or call `rotate_secret`
+   (see [Rotating the workspace key](guide.md#rotating-the-workspace-key)). It
+   writes a new random key at mode `0600` and empties `server.pid`. While a
+   coordinator still serves, it changes nothing and names that coordinator's
+   pid and the step that stops it; it never stops or signals one itself.
+3. Start a coordinator again: the next Claude Code session starts one, or run
+   `agent-coherence-coordinator`. It reads the new key and answers the old one
+   with `401`.
+
+The Claude Code hooks read the key on every call and the console scripts on
+every run, so they send the new key at once. A `CoherentVolume`, the MCP
+server and a substrate session read the key when they attach and keep it:
+reopen them after the restart. A rotation changes only `hook.secret` and
+`server.pid`; caller principals, mint nonces and the store stay as they were.
+A backup or copy of `.coherence`, and a hard link to `hook.secret` made before
+the rotation, keep the retired key: restoring such a backup brings it back, so
+rotate again after the restore.
+
+The rotation holds the workspace lock while it checks and writes, so no
+coordinator that takes the lock can start in between. On each side of the
+rename it checks that `server.pid` is still the file it locked: if that file
+was replaced or removed, a coordinator could have locked the new one and read
+the old key, so the rotation refuses before the rename. After the rename it
+raises `SecretRotationUnconfirmed` instead of reporting success: the new key
+is in place, but a coordinator that started meanwhile may still accept the old
+key, so stop every coordinator for the workspace, then start one. The plugin's Node
+coordinator runs without the lock on a host that has neither `perl` nor
+`flock(1)`; there the rotation sees it only through the pid in `server.pid`,
+and one that starts while the rotation runs can keep serving the old key. The
+sign is a `backend=node` line in `server.pid` after the restart whose process
+started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
+and start again.
+
+A coordinator whose `server.pid` was removed while it ran no longer holds
+the workspace lock. With a SQLite store the rotation still sees it through
+the store's writer lock and refuses. A coordinator that keeps its state in
+Postgres takes no such lock, so the rotation cannot see it and goes ahead
+while that coordinator still accepts the old key until it stops. Do not remove
+`server.pid` while a coordinator runs.
+
 ## A repository you clone
 
 The model above trusts every process running as your OS user. A repository you
@@ -764,6 +816,29 @@ A lock file that already exists is made `0600` when it is opened. Deleting the
 file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
+
+### Workspace key
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Workspace key | `<workspace>/.coherence/hook.secret` | `0600` | 64 lowercase hex characters and a newline: the bearer every request to the workspace's coordinator carries |
+
+The first coordinator start writes it, and later starts reuse it.
+[`rotate_secret`](guide.md#rotating-the-workspace-key) replaces it: it writes
+the new key to a private temporary file in `.coherence` at mode `0600`,
+whatever the umask, syncs it, renames it over `hook.secret` and syncs the
+directory, so a reader finds the old key or the whole new one. A failure
+before the rename keeps the old key and leaves no temporary file, and a
+temporary file left by a rotation that was killed is removed by the next one.
+Once the rename returns the new key is in place: a failed directory sync
+after it is logged as a warning, since a power loss could then bring the old
+key back, and rotating again once the volume is healthy settles it. A failed
+close of `server.pid` after the rename is logged as a warning too. A rotation
+refuses, changing nothing, while a coordinator serves the workspace or when it
+cannot tell whether one does, when `server.pid` was replaced while it wrote,
+when `.coherence` is a link or holds one, when
+the workspace has no `.coherence`, and on a platform without `flock`. No
+message, log line or exception carries a key.
 
 ### Workspace backend pin
 
