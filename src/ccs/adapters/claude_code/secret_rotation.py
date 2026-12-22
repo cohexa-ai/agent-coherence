@@ -16,8 +16,9 @@ so no coordinator that takes the lock can start between the check and the
 write. A ``server.pid`` replaced or removed meanwhile no longer excludes a
 start, so the rotation checks that it is still the locked file on each side of
 the rename: before it, it refuses; after it, it raises
-:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. ``server.pid`` is emptied under the lock, so no client dials a port a
-stopped coordinator left in it. The new key goes to a private temporary file
+:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. ``server.pid`` is
+emptied under the lock, so no client dials a port a stopped coordinator left
+in it. The new key goes to a private temporary file
 at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
 directory is synced after the rename. A failure before the rename keeps the
 old key and leaves no temporary file; a temporary file a killed rotation left
