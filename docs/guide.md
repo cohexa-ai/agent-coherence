@@ -9810,6 +9810,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
+| `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; step 0 of the evaluation runbook; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
 | `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
@@ -10147,6 +10148,183 @@ ccs-check-architecture
 ```
 
 Designed for CI gating; runs on every push. The companion script `tools/check_release_readiness.py` (also runs in CI as the release-workflow preflight) is maintainer-only and intentionally not exposed as a console script — it queries this repo's GitHub admin settings and has no end-user use case.
+
+### `agent-coherence-action-lookback`
+
+`agent-coherence-action-lookback` is step 0 of the evaluation runbook. From
+two exports you already have, it counts how often an action fired after an
+input it depended on changed between the decision and the fire. It reads the
+two CSV files, prints one JSON report of counts, and does nothing else: it
+uses only the Python standard library, opens no network connection and writes
+no file. Where the exports cannot answer, the report says "cannot tell" and
+counts the reason. A missing change history makes the result "cannot tell",
+never "unchanged".
+
+```bash
+agent-coherence-action-lookback --actions actions.csv --changes changes.csv \
+    --input account_status --global-input routing_rules \
+    --history-since 2026-01-01T00:00:00Z --history-until 2026-02-01T00:00:00Z
+```
+
+Fill in an [action sheet](usage/action-sheet.md) for the action first: it
+records which inputs to declare, where each one's history lives, and what
+`decided_at` holds.
+
+**The two files.** Each is a UTF-8 CSV file with a header row, comma
+separated, with standard quoting; a byte-order mark is accepted. Header names
+match after trimming spaces, in any letter case. Other columns may be present
+and are not used.
+
+| File | Required columns | One row is |
+|---|---|---|
+| `--actions` | `operation_id`, `record_key`, `decided_at`, `fired_at` | one fired action |
+| `--changes` | `input`, `record_key`, `changed_at` | one change of one input |
+
+- `operation_id` identifies the operation. The same ID on more than one row
+  is a repeat.
+- `record_key` is the record the action acted on, or the record whose input
+  changed. Keys and operation IDs match exactly after trimming spaces; letter
+  case counts.
+- `decided_at` is when the action was decided or approved. Use one of the two
+  for every row, and note on the action sheet which one the export holds.
+- `fired_at` is when the action was sent to the system it acts on, before any
+  of its effects. A time taken when the call returned can put the action's
+  own write-back before it.
+- `input` is the input's name in the changes export. It matches a declared
+  name exactly after trimming spaces, with no case folding.
+- `changed_at` is when the change was made. Every change counts, including a
+  write that left the value as it was.
+
+**Timestamps.** A date, then `T` or one space, then a time to at least the
+minute, an optional fraction of up to 9 digits, and an offset: `Z`, `+HH`,
+`+HHMM` or `+HH:MM` (or the same with `-`). `2026-01-10T10:00:00Z`,
+`2026-01-10 05:00:00-0500` and `2026-01-10 10:00:00+00` are all accepted.
+Times compare as absolute instants, so rows may use different offsets. A time
+without an offset is "cannot tell" with a reason of its own; add the offset in
+the export's query. A written time stands for the whole minute, second or
+fraction it names: `10:00Z` covers 10:00:00 up to 10:01:00, and a fraction of
+7 to 9 digits is cut to microseconds.
+
+**Flags.**
+
+| Flag | Meaning |
+|---|---|
+| `--actions PATH`, `--changes PATH` | The two exports (required) |
+| `--input NAME` | Declare an input kept per record: a change counts for an action only when its row carries the action's record key. Repeatable |
+| `--global-input NAME` | Declare an input with one value for every record, such as a rule set: each of its rows applies to every action, and its record key is ignored. Repeatable. Declare an input global only when one value applies to every record: a per-record input declared global counts every keyed change against every action and inflates the count |
+| `--history-since TIME`, `--history-until TIME` | The span over which the changes file holds every change of every declared input, each read as the instant written. Give both or neither. Declare the span the change source actually kept, not the date range of the query |
+| `--include-names` | Add input names, operation IDs and record keys to the report. With this flag the report holds data from your exports, so keep it on your own systems and share a run without the flag |
+
+Declare at least one input, each name once. The report labels inputs
+`input_1`, `input_2`, … in the order their flags appear on the command line.
+Change rows of inputs you did not declare are counted and otherwise unused.
+
+**How an action is classified.** An action's interval runs from `decided_at`
+to `fired_at`. For each declared input, the input is:
+
+- *changed* when a change row that applies to the action lies wholly after
+  the decision and wholly before the fire. For a per-record input, the row
+  must carry the action's record key. A change inside the interval counts
+  even when no span is declared;
+- *cannot tell*, otherwise, when one of the input reasons below applies;
+- *unchanged* otherwise. Without a declared span that covers the whole
+  interval, an input is never "unchanged".
+
+A change inside the minute, second or fraction that `decided_at` or
+`fired_at` is written to is "cannot tell" (`change_at_boundary`): the exports
+cannot say which came first. An input the action itself writes counts as
+changed whenever the export logs that write before `fired_at`, so leave such
+an input undeclared, or export the time the action was sent.
+
+The action *fired after a declared input changed* when any declared input
+changed. Otherwise it is "cannot tell" when any declared input is "cannot
+tell", and otherwise *no declared input changed*.
+
+**The report.** Every count is present on every run. Times are UTC, written
+`YYYY-MM-DDTHH:MM:SSZ`, with `.ffffff` before the `Z` only when the
+microseconds are not zero.
+
+| Field | Meaning |
+|---|---|
+| `format_version` | `1` |
+| `actions.total` | Rows in the actions file |
+| `actions.with_interval` | Actions with a readable `decided_at` and `fired_at`, fired no earlier than decided |
+| `actions.fired_after_a_declared_input_changed` | Actions for which at least one declared input changed between decision and fire |
+| `actions.no_declared_input_changed` | Actions for which every declared input is unchanged |
+| `actions.cannot_tell`, `actions.cannot_tell_by_reason` | The remaining actions, by action reason |
+| `actions.first_fired_at`, `actions.last_fired_at` | The earliest and latest readable `fired_at`, or `null`: the window the export holds |
+| `history` | The declared span (`since`, `until`), or `null` |
+| `inputs[].label`, `inputs[].global` | `input_N`, and whether the input was declared with `--global-input` |
+| `inputs[].change_rows` | Change rows for this input |
+| `inputs[].change_rows_matching_no_action` | Change rows whose record key is on no row of the actions file; blank keys are not counted; `null` for a global input |
+| `inputs[].actions_with_a_change_row` | Actions with an interval whose record key has at least one row of this input, whatever its time; `null` for a global input |
+| `inputs[].changed`, `unchanged`, `cannot_tell`, `cannot_tell_by_reason` | This input's result for each action with an interval |
+| `change_rows_for_undeclared_inputs` | Change rows whose input was not declared |
+| `repeats.operation_ids_fired_more_than_once` | Operation IDs on more than one row, whatever the outcome |
+| `repeats.extra_fires` | Rows beyond the first for each of those IDs |
+| `repeats.rows_without_operation_id` | Rows with a blank operation ID, never counted as a repeat |
+| `repeats.identical_rows` | Rows identical in every column to an earlier row |
+
+With `--include-names`, each input also carries `name` and `changed_actions`
+(the `operation_id` and `record_key` of each action counted changed for it),
+and `repeats` carries `operation_ids`. Outcome and version values never
+appear. The report is JSON with every non-ASCII character escaped.
+
+While `actions.cannot_tell` is above 0,
+`fired_after_a_declared_input_changed` is the lowest the true count can be,
+and that count plus `cannot_tell` is the highest.
+
+**Before trusting "no declared input changed".** Check that the two exports
+join. For a per-record input, `actions_with_a_change_row` at 0 or near it
+means the record keys did not join; so does `change_rows` at 0 for an input,
+or a `change_rows_for_undeclared_inputs` above 0. The usual causes are an
+input name spelled differently, and record keys that differ in case, padding
+or leading zeros. Fix an export in its source query or in a plain text
+editor, never by saving it again from a spreadsheet, which strips leading
+zeros and rounds long IDs.
+
+**Reasons.** A change row "could apply" to an action when it carries the
+action's record key or a blank one, or belongs to a global input. The report
+counts only the first reason that applies, in this order.
+
+| Action reason | Meaning | Next step |
+|---|---|---|
+| `decided_at_missing` | `decided_at` is blank | Export the decision or approval time |
+| `fired_at_missing` | `fired_at` is blank | Export the time the action was sent |
+| `timestamp_without_offset` | An action time has no offset | Add the offset in the actions export's query |
+| `timestamp_unreadable` | An action time is not in the accepted form, or has no UTC time inside years 1-9999 | Check that the column holds the time |
+| `fired_before_decided` | `fired_at` is before `decided_at` | Check which column holds which time |
+| `input_cannot_tell` | No declared input changed, and at least one is "cannot tell" | Read that input's reasons |
+
+| Input reason | Meaning | Next step |
+|---|---|---|
+| `record_key_missing` | The input is per-record and the action has a blank record key | Export the record key |
+| `history_not_declared` | No span was declared | Pass `--history-since` and `--history-until` |
+| `history_starts_after_decision` | The span starts after the decision | Widen the changes export and the span |
+| `history_ends_before_fire` | The span ends before the fire | Widen the changes export and the span |
+| `change_time_without_offset` | A row that could apply has a `changed_at` without an offset | Add the offset in the changes export's query |
+| `change_time_unreadable` | A row that could apply has a blank or unreadable `changed_at` | Export the change time |
+| `change_key_missing` | The input is per-record, and a row with a blank record key falls in the action's interval or at either end | Export the record key of each change |
+| `change_at_boundary` | A change falls inside the minute, second or fraction `decided_at` or `fired_at` is written to | Check whether the action writes that input itself, or export finer times |
+
+**With no change export.** A changes file holding only its header row still
+gives exact repeat counts, with every action "cannot tell".
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The report was written, whatever the counts |
+| `1` | Internal error. stderr names only the error's type, and stdout is empty |
+| `2` | Usage error |
+| `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+
+**Limits.**
+
+- A retry under a new operation ID is not seen as a repeat.
+- A change between the agent's read and the decision is not seen: the
+  interval starts at `decided_at`.
+- Per-input counts are actions, not change events.
+- Timestamps are compared as written, so a clock difference between the two
+  source systems moves changes near either end of an interval.
 
 ---
 
