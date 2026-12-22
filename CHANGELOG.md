@@ -4,9 +4,11 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
-## [Unreleased]
+## [0.17.1] - 2026-12-22
 
-**Upgrade note:** a path with a `.coherence` component at any depth, in any
+**A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**
+
+**Upgrade note:** the registry schema is unchanged (11), so a 0.17.0 store opens as it is and 0.17.0 still opens a store this release has written. From 0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/` before the first start. Plugin 0.8.0 stays the plugin to pair with this release. A path with a `.coherence` component at any depth, in any
 letter case or with trailing dots or spaces, is now coordinator state, and
 a hard-linked copy of a state file is refused. A `CoherentVolume` method
 raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
@@ -42,7 +44,12 @@ refuses them at capture with exit `2`.
   place, but a coordinator that started meanwhile may still accept the old
   key. With the
   coordinator's state in Postgres, a coordinator whose `server.pid` was
-  removed while it ran is not seen. A
+  removed while it ran is not seen. The Claude Code plugin's Node
+  coordinator runs without the workspace lock on a host that has neither
+  `perl` nor `flock(1)`; there a rotation sees it only through the pid in
+  `server.pid`, and one that starts while the rotation runs can keep
+  serving the old key while the rotation reports success, so stop every
+  coordinator for the workspace first ([details](docs/security.md#who-the-coordinator-can-tell-apart)). A
   temporary key file left by a killed rotation is removed by the next one, and
   a failed directory sync or a failed close of `server.pid` after the rename
   is logged as a warning while the new key stays in place. The command prints
@@ -742,8 +749,10 @@ refuses them at capture with exit `2`.
   other table changes. The coordinator migrates `.coherence/state.db`, and
   `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
   writer open, from version 10 or any earlier version, and there is no down
-  step: releases through 0.16.x refuse a store this release has opened, with
-  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  step: 0.16.0 and 0.16.1 refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`, and earlier releases
+  refuse it with a `SchemaVersionError` that carries no `reason`. Read-only
+  tools, such as
   `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's
