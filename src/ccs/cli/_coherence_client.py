@@ -1366,8 +1366,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req, fp, code, msg, headers, newurl
     ):  # noqa: ANN001, ANN201 - matches the stdlib handler signature
         # Unreached while every code above refuses first; kept so a redirect
-        # path added later still refuses — by the status alone, and with the
-        # answer closed.
+        # path added later still refuses — by the status alone.
         self._refuse(req, fp, code, msg, headers)
 
 
