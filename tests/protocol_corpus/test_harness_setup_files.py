@@ -31,6 +31,14 @@ def _write(workspace: Path, files: dict[str, Any]) -> None:
     harness.apply_setup(workspace, {"files": files})
 
 
+def _can_encode(text: str, encoding: str) -> bool:
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def test_segments_write_the_joined_text_with_the_exact_byte_length(
     tmp_path: Path,
 ) -> None:
@@ -75,8 +83,9 @@ def test_astral_text_is_utf_8_even_when_the_default_encoding_is_not(
     tmp_path: Path,
 ) -> None:
     """A write that leaves the encoding to the host passes on a UTF-8 machine,
-    so run it where the default is ASCII. Control: that environment really does
-    change the default, or this test would prove nothing."""
+    so run it where the default cannot write this text: ASCII under the C
+    locale, or the ANSI code page on Windows. Control: that environment really
+    does give such a default, or this test would prove nothing."""
     env = {
         **os.environ,
         "LC_ALL": "C",
@@ -87,7 +96,8 @@ def test_astral_text_is_utf_8_even_when_the_default_encoding_is_not(
         [sys.executable, "-c", "import locale; print(locale.getpreferredencoding(False))"],
         capture_output=True, text=True, env=env, timeout=60,
     )
-    assert probe.stdout.strip().lower() in {"ascii", "us-ascii", "ansi_x3.4-1968"}, (
+    default_encoding = probe.stdout.strip()
+    assert default_encoding and not _can_encode(_ASTRAL, default_encoding), (
         probe.stdout, probe.stderr,
     )
     script = (
