@@ -16,6 +16,7 @@ sleep.
 
 from __future__ import annotations
 
+import copy
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -1240,3 +1241,102 @@ def test_a_split_pair_hold_names_a_write_whose_commit_did_not_reach_the_coordina
     assert "a write whose commit did not reach the coordinator" in str(held), held
     assert "write()" in str(held), held
 
+
+
+# --- The call without idempotency_key= is pinned byte for byte ---------------
+
+
+def test_a_keyless_version_moved_hold_keeps_its_message_bytes() -> None:
+    """A hold raised without a key carries the same message it always has.
+
+    Prevents a keyed branch from leaking its recovery text into the call that
+    never asked for a record."""
+    with pytest.raises(StaleView) as exc:
+        gate(
+            _StubVolume([(b"cfg", 5, 7), (b"cfg", 6, 7)]),
+            "p",
+            decide=lambda d: "go",
+            effect=lambda x: x,
+        )
+
+    assert str(exc.value) == (
+        "effect held: p moved to v6 since it was read at v5; effect not fired "
+        "(reacquire and re-decide)"
+    )
+
+
+class _SplitOnVerifyStub(_StubVolume):
+    """The verify read (``observe=False``) is refused as a split pair, the way
+    a real volume records the coordinator's answer on ``_last_read_*``."""
+
+    _last_read_split: bool = False
+
+    def read_with_version_generation(
+        self, path: str, *, observe: bool = True
+    ) -> tuple[bytes, int, int | None]:
+        out = super().read_with_version_generation(path, observe=observe)
+        self._last_read_denied = self._last_read_split = not observe
+        return out
+
+
+def test_a_keyless_split_pair_hold_keeps_its_message_bytes() -> None:
+    """The split-pair hold names its own recovery, not the reacquire one, and
+    keeps the bytes it has without a key."""
+    with pytest.raises(StaleView) as exc:
+        gate(
+            _SplitOnVerifyStub([(b"cfg", 5, 7), (b"cfg", 5, 7)]),
+            "p",
+            decide=lambda d: "go",
+            effect=lambda x: x,
+        )
+
+    assert str(exc.value) == (
+        "effect held: p is not on disk as the coordinator records it (a peer's "
+        "write still landing, a change made outside the coordinator, a commit "
+        "whose disk write failed, or a write whose commit did not reach the "
+        "coordinator) since it was read at v5; effect not fired (a peer's write "
+        "still landing clears by itself, so re-gate for up to about a minute; "
+        "only a hold that outlasts that is a change the coordinator has not "
+        "recorded: then reacquire() and write() the bytes it returns, or your "
+        "merge of them, to record them, then read and re-decide)"
+    )
+
+
+def _wire(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
+    """Record the route and payload of every request the volumes send from here on."""
+    real_post = coherent_volume_module._coordinator_post
+    sent: list[tuple[str, dict]] = []
+
+    def recording(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        sent.append((path, copy.deepcopy(payload)))
+        return real_post(endpoint, path, payload, **kwargs)
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", recording)
+    return sent
+
+
+_PRE_READ = "/hooks/pre-read"
+
+
+def test_a_keyless_gate_sends_the_reads_it_always_sent(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a key, neither read asks for the registration: the capture and
+    the verify read send the request every version read sends.
+
+    Prevents the keyed capture's opt-in reaching a caller that never passed a
+    key, and every duck-typed volume that cannot take the keyword."""
+    _seed(tmp_path)
+    vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+    try:
+        vol.write(REL, b"config-v1")
+        sent = _wire(monkeypatch)
+
+        gate(vol, REL, decide=lambda d: "go", effect=lambda x: x)
+
+        reads = [payload for route, payload in sent if route == _PRE_READ]
+        assert [sorted(payload) for payload in reads] == [
+            ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"],
+        ] * 2
+    finally:
+        stop_coordinator(tmp_path)
