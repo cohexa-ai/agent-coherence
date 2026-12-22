@@ -672,8 +672,9 @@ def _inode(path: Path) -> tuple[int, int]:
         ("{pid}\n40999\nbackend=node\n", ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, "kill {pid}"),
         ("{pid}\n40999\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
         ("not a pid file\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+        ("0\n40999\nbackend=node\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
     ],
-    ids=["node", "python-lines", "garbage"],
+    ids=["node", "python-lines", "garbage", "zero"],
 )
 def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_while_it_writes(
     keyed: Path, monkeypatch: pytest.MonkeyPatch, lines: str, cause: str, says: str
@@ -729,6 +730,64 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_cannot_be_read
     assert _temporaries(keyed) == []
 
 
+@pytest.mark.parametrize("left", ["", "{dead}\n40998\n"], ids=["empty", "dead-coordinator-lines"])
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_before_it_is_emptied(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    # A coordinator that runs without the lock can publish after the serving
+    # check has read server.pid. Emptying the file then would erase the only
+    # sign of it, so the rotation reads it again first.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    published = f"{pid}\n40999\nbackend=node\n"
+    real_check = secret_rotation.store_writer_lock_held
+
+    def publish_then_check(root: Path) -> bool | None:
+        _rewrite_in_place(pid_file, published)
+        return real_check(root)
+
+    pid_file.write_text(left.replace("{dead}", str(_dead_pid())))
+    inode = _inode(pid_file)
+    monkeypatch.setattr(secret_rotation, "store_writer_lock_held", publish_then_check)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_NODE_COORDINATOR_RUNNING
+    assert f"kill {pid}" in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert pid_file.read_text() == published
+    assert _inode(pid_file) == inode
+    assert _temporaries(keyed) == []
+
+
+def test_a_rotation_leaves_an_empty_server_pid_alone_so_a_later_write_is_still_seen(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A write that lands just after the rotation's read and before it would
+    # empty the file survives only if the rotation does not empty a file that
+    # is already empty.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_written_since = secret_rotation._written_since
+    reads: list[bool] = []
+
+    def read_then_publish(lock_fd: int, seen: bytes) -> object:
+        written = real_written_since(lock_fd, seen)
+        if not reads:
+            _rewrite_in_place(pid_file, f"{pid}\n40999\nbackend=node\n")
+        reads.append(True)
+        return written
+
+    pid_file.write_text("")
+    monkeypatch.setattr(secret_rotation, "_written_since", read_then_publish)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_NODE_COORDINATOR_RUNNING
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
 def _unconfirmed_with_the_new_key(keyed: Path) -> SecretRotationUnconfirmed:
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationUnconfirmed) as unconfirmed:
@@ -763,7 +822,7 @@ def test_a_rotation_does_not_report_success_when_server_pid_is_written_after_the
     monkeypatch.setattr(secret_rotation, "_sync_after_rename", sync_then_publish)
     unconfirmed = _unconfirmed_with_the_new_key(keyed)
     assert "while the rotation held the workspace lock" in unconfirmed.detail
-    assert (f"pid {pid}" in unconfirmed.detail) == names_pid
+    assert ("(pid " in unconfirmed.detail) == names_pid
     assert _inode(pid_file) == inode
 
 

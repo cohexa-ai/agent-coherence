@@ -3530,9 +3530,14 @@ coordinator, otherwise with `workspace_lock_unavailable`, as it does when it
 cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
 with the new key in place, also when it cannot read the file, since a
 coordinator that started meanwhile may still accept the old key: stop every
-coordinator for the workspace, then start one. A coordinator without the lock
-that writes `server.pid` only after that last check is not seen. It is not a `SecretRotationRefused`, and it
-carries `detail` but no `cause`.
+coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`. The
+rotation reads `server.pid` again just before it empties it, and leaves an
+already empty file alone, so it does not erase lines a coordinator without the
+lock published after its first check. Two writes by such a coordinator are not
+seen: one that lands between that read and the emptying of lines a stopped
+coordinator left, and one made only after the check that follows the
+rename.
 
 Code of yours that runs during a rotation can still raise out of it, before
 or after the rename: a signal handler (the one that raises
