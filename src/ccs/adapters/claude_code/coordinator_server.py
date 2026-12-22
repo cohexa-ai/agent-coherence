@@ -1364,7 +1364,7 @@ class CoordinatorHTTPServer:
         self._last_request_at = self._started_at
         self._shutting_down = False
         self._shutdown_sequence: Callable[[], object] | None = None
-        # ADV-001 (fix): "migration draining" is a halfway state between
+        # ADV-001 (fix): "draining" is a halfway state between
         # serving and shutting_down. While true, new pre-edit requests are
         # rejected (would mint an EXCLUSIVE that the agent can never
         # post-edit since shutdown is imminent). All other endpoints —
@@ -2787,7 +2787,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     if handler is None:
                         self._json(404, {"error": f"unknown route {method} {route_path}"})
                         return
-                    # ADV-001: while the coordinator is draining for migration,
+                    # ADV-001: while the coordinator drains before it stops,
                     # reject NEW write-initiation requests (pre-edit) with a
                     # structured error the agent can see. Existing in-flight
                     # pre-edit→post-edit chains are allowed to complete (the
@@ -2798,13 +2798,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     # the migration handler, and the agent's matching
                     # post-edit hits a dead coordinator (silent failure).
                     if coordinator.migration_draining and (method, route_path) in _MIGRATION_REJECTED_ROUTES:
-                        self._json(503, {
-                            "error": (
-                                "coordinator is draining for backend migration; "
-                                "this write was rejected. Retry after the migration "
-                                "completes and the coordinator restarts."
-                            ),
-                        })
+                        self._json(503, {"error": DRAIN_REFUSAL_ERROR})
                         return
                     # KTD-J (Unit 8): bump the per-endpoint counter BEFORE
                     # invoking the handler so timeouts/exceptions still
@@ -9308,6 +9302,14 @@ def _parse_detail_query(query: str) -> str:
     return "minimal"
 
 
+DRAIN_REFUSAL_ERROR = (
+    "coordinator is stopping; it refused this request and recorded nothing. "
+    "Retry once a coordinator serves this workspace again."
+)
+"""The ``503`` body for a write initiation that arrives while the coordinator
+drains before it stops. It names no reason: the same drain runs before a
+backend migration and before a key rotation."""
+
 MIGRATION_DRAIN_TIMEOUT_SEC = 5.0
 """ADV-001: how long the migration handler waits for in-flight non-pre-edit
 handlers (post-edit, pre-read, etc.) to complete before invalidating
@@ -9321,7 +9323,7 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
 
     Unit 8 (Decision 1, locked 2026-05-18): operator runs
     ``agent-coherence-coordinator --prepare-for-migration`` before
-    switching the Python/Node backend.
+    switching the Python/Node backend, and before rotating the shared key.
 
     ADV-001 (fix): the prior implementation invalidated grants
     synchronously then scheduled shutdown 100ms later. That race let a
@@ -9332,8 +9334,8 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
     New sequence:
 
     1. Flip ``coordinator._migration_draining = True``. Dispatcher
-       starts rejecting NEW pre-edit requests with HTTP 503 + a
-       structured "migration in progress" error visible to the model.
+       starts rejecting NEW write initiations (``_MIGRATION_REJECTED_ROUTES``)
+       with HTTP 503 and ``DRAIN_REFUSAL_ERROR``, which names no reason.
        Other endpoints (post-edit, pre-read, session-stop, /status,
        policy mutations) continue to serve so in-flight chains can
        finish naturally.

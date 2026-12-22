@@ -5996,8 +5996,12 @@ def test_adv001_pre_edit_rejected_during_migration_drain(
             {"session_id": _sid("adv001-A"), "path": "plan.md"},
         )
         assert status == 503
-        assert "migration" in body.get("error", "").lower()
-        assert "draining" in body.get("error", "").lower()
+        # Typed out, not imported: the text is what a client shows.
+        assert body.get("error") == (
+            "coordinator is stopping; it refused this request and recorded nothing. "
+            "Retry once a coordinator serves this workspace again."
+        )
+        assert "migration" not in body.get("error", "").lower()
     finally:
         coordinator._migration_draining = False
 
