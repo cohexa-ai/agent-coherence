@@ -363,11 +363,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args._daemonized:
         return _run_daemonized(root, bind_host=args.bind_host)
 
-    # Release-all-grants + shutdown so the workspace lock comes free.
-    # Routed through the running coordinator so we
-    # invalidate every M/E grant from the same process that owns the
-    # SQLite registry (the operator's CLI invocation may not be that
-    # process when the coordinator was detached on a prior session).
+    # Routed through the running coordinator so we invalidate every M/E
+    # grant from the same process that owns the SQLite registry (the
+    # operator's CLI invocation may not be that process when the
+    # coordinator was detached on a prior session).
     if args.prepare_for_migration:
         return _run_prepare_for_migration(
             root, quiet=args.quiet, bind_host=args.bind_host
