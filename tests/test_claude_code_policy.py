@@ -683,3 +683,25 @@ def test_the_text_bound_counts_mapping_keys_and_values(root: Path) -> None:
     policy = TrackedArtifactPolicy.load(root)
     [(_, reason)] = policy.rejected()
     assert "not valid YAML" in reason
+
+
+def test_a_policy_file_that_declares_a_tag_handle_loads_as_no_entries(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A policy file uses YAML's default tag handles only: one that declares
+    its own with a %TAG directive is not valid YAML and loads as no entries,
+    before any node is built."""
+    _write_policy(root, "%TAG !e! tag:example.com,2000:\n---\n- !e!a runbook.md\n- plan.md\n")
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ()
+    assert policy.rejected() == (
+        (".coherence/tracked.yaml", "not valid YAML, so the file loads as no entries"),
+    )
+    assert "%TAG" in caplog.text
+
+
+def test_a_policy_file_with_a_yaml_version_directive_still_loads(root: Path) -> None:
+    _write_policy(root, "%YAML 1.1\n---\n- runbook.md\n- !!str 2026-01-01\n")
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ("runbook.md", "2026-01-01")
+    assert policy.rejected() == ()

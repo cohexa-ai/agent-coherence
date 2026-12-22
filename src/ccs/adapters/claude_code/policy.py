@@ -1492,9 +1492,10 @@ def _bounded_problem(exc: Exception) -> str:
 
 def load_policy_yaml(data: str | bytes) -> object:
     """``yaml.safe_load`` for a policy body, but a body nested deeper than
-    MAX_POLICY_NESTING, one that aliases a list or mapping, or one whose
-    scalars hold more than MAX_POLICY_TEXT_CHARS characters with each alias
-    written out raises YAMLError before the composer starts. PyYAML's parser
+    MAX_POLICY_NESTING, one that aliases a list or mapping, one that declares
+    a tag handle with a %TAG directive, or one whose scalars hold more than
+    MAX_POLICY_TEXT_CHARS characters with each alias written out raises
+    YAMLError before the composer starts. PyYAML's parser
     does not recurse, so counting its events is safe at any depth. An alias of
     a collection is refused because it can build a value nested deeper than
     the events show (a chain of lists each holding the one before, or a list
@@ -1533,6 +1534,11 @@ class _PolicyEventScan:
             if event.anchor in self.collection_anchors:
                 raise _scan_refusal(f"*{event.anchor} aliases a list or mapping", event)
             self._count(self.anchored_chars.get(event.anchor, 0), event)
+        elif isinstance(event, yaml.DocumentStartEvent) and event.tags:
+            # A declared handle stands for its prefix in every tag written
+            # with it, so the default handles alone keep a node's tag within a
+            # fixed multiple of the text that wrote it.
+            raise _scan_refusal("a %TAG directive is not allowed in a policy file", event)
 
     def _open(self, event: yaml.CollectionStartEvent) -> None:
         self.depth += 1
