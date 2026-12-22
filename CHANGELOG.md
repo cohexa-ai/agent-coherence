@@ -24,13 +24,20 @@ Alpha — APIs may change before `v1.0`.
   A worker is confirmed when `server.pid` names it with a port, the workspace
   lock is held, the worker has `server.pid` open, as the lock holder does, and
   its command line is the detached worker's for this workspace's directory.
-  Only then is its port dialled, and the connection must be refused. The
-  command line and open files are read on Linux and macOS. When the pid, the
-  command line or the open files fail a check or cannot be read,
-  `--prepare-for-migration` leaves the process running, says why, prints the
-  `ps` and `kill` to run by hand, and exits `2`, and a start and
-  `--check-store` answer as before. A process whose port answers, or does not
-  answer in time, is neither ended nor named.
+  It must also listen on no TCP socket, and a connection to the port
+  `server.pid` names must be refused, so a serving coordinator whose port line
+  was edited is never ended. Just before the signal the process is pinned and
+  checked again, so a process that takes its pid in between is not signalled:
+  on Linux through a pidfd (Linux 5.3 or later); on macOS by its start time,
+  read again just before `kill`, which leaves only the moment between that
+  read and the signal. The command line, open files and sockets are read on
+  Linux and macOS. When the pid, the command line or the open files fail a
+  check, when the command line, open files or sockets cannot be read, or when
+  the process cannot be pinned, `--prepare-for-migration` leaves the process
+  running, says why, prints the `ps` and `kill` to run by hand, and exits `2`,
+  and a start and `--check-store` answer as before. A coordinator that
+  listens, or whose port answers or does not answer in time, is neither ended
+  nor named.
 
 ## [0.17.0] - 2026-12-20
 

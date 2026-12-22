@@ -184,13 +184,25 @@ A worker is confirmed when `server.pid` names it with a port, the workspace
 lock is held, and the worker has `server.pid` open, as the lock holder does.
 Its command line must be the detached worker's,
 `-m ccs.cli.coherence_coordinator --_daemonized --root` followed by this
-workspace's directory. Only then is its port dialled, and the connection must
-be refused. The command line and open files are read on Linux and macOS. When
-the pid, the command line or the open files fail a check or cannot be read,
+workspace's directory. Only then is it checked for listening: it must listen
+on no TCP socket, and a connection to the port `server.pid` names must be
+refused. So a coordinator that still serves is never ended, even when its port
+line in `server.pid` was edited to name a port nothing listens on.
+
+Just before the signal, `--prepare-for-migration` pins the process and runs
+every check again, so a process that takes the pid in between is not
+signalled. On Linux the signal goes through a pidfd, which needs Linux 5.3 or
+later. macOS has no pidfd: the process start time must match one read again
+just before `kill`, which leaves only the moment between that read and the
+signal.
+
+The command line, open files and sockets are read on Linux and macOS. When the
+pid, the command line or the open files fail a check, when the command line,
+open files or sockets cannot be read, or when the process cannot be pinned,
 `--prepare-for-migration` leaves the process running, says why, prints the
 `ps` and `kill` to run by hand, and exits `2`, and a start and `--check-store`
-answer as before. A process whose port answers, or does not answer in time, is
-neither ended nor named.
+answer as before. A coordinator that listens, or whose port answers or does
+not answer in time, is neither ended nor named.
 
 ### The Claude Code plugin
 
