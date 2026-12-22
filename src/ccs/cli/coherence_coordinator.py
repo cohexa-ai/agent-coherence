@@ -165,6 +165,7 @@ from ccs.core.exceptions import (
     CoherenceDirRefused,
     RedirectRefused,
     SecretRotationRefused,
+    SecretRotationUnconfirmed,
     TlsConfigError,
     TlsVerificationFailed,
 )
@@ -519,11 +520,12 @@ def _reject_rotate_secret_misuse(
 
 def _run_rotate_secret(root: Path, *, quiet: bool) -> int:
     """Replace the workspace's key and say where it went, or print why the
-    rotation refused. Neither line carries a key; the paths in them come from
-    the workspace, so they are escaped."""
+    rotation refused or could not confirm that no coordinator kept the old
+    key. No line carries a key; the paths in them come from the workspace, so
+    they are escaped."""
     try:
         rotate_secret(root)
-    except (SecretRotationRefused, CoherenceDirRefused) as exc:
+    except (SecretRotationRefused, SecretRotationUnconfirmed, CoherenceDirRefused) as exc:
         err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
         return 2
     except OSError as exc:

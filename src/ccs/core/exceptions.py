@@ -824,13 +824,17 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
 #: The class reason of :class:`SecretRotationRefused`: a rotation of the
 #: workspace's access key refused and changed nothing.
 SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
+#: The class reason of :class:`SecretRotationUnconfirmed`: a rotation put the
+#: new key in place but cannot tell whether a coordinator kept the old one.
+SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
 #: The causes a :class:`SecretRotationRefused` carries. A closed set: a caller
 #: branches on ``cause``, never on the message.
 ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
 ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
 ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
-#: The workspace lock could not be taken, or a check made under it could not
-#: tell whether a coordinator serves.
+#: The workspace lock could not be taken, ``server.pid`` was replaced while the
+#: rotation held it, or a check made under it could not tell whether a
+#: coordinator serves.
 ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
 ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
 SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
@@ -1895,6 +1899,27 @@ class SecretRotationRefused(CoherenceError):
 
     def __reduce__(self) -> tuple[type[SecretRotationRefused], tuple[str, str]]:
         return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationUnconfirmed(CoherenceError):
+    """A rotation renamed the new key over ``hook.secret``, but ``server.pid``
+    was replaced or removed while it ran, so it no longer held the workspace
+    lock a coordinator start takes: a coordinator that started meanwhile may
+    have read the old key and still accept it. Stop every coordinator for the
+    workspace, then start one; it reads the new key.
+
+    ``detail`` names the key file and ``server.pid`` and never carries a key.
+    Rebuilds from ``detail``, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_UNCONFIRMED_REASON
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"{self.reason}: {detail}")
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationUnconfirmed], tuple[str]]:
+        return (type(self), (self.detail,))
 
 
 class BackendIncomplete(BackendBindRefused):

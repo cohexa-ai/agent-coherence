@@ -36,13 +36,17 @@ refuses them at capture with exit `2`.
   nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
   `no_workspace_state`, `workspace_lock_unavailable` or
   `unsupported_platform`; for a serving coordinator, its `detail` names the
-  pid and the step that stops it. With the coordinator's state in Postgres, a
-  coordinator whose `server.pid` was removed while it ran is not seen. A
+  pid and the step that stops it. When `server.pid` is replaced or removed
+  while it writes, it refuses before the rename, and after the rename it
+  raises `SecretRotationUnconfirmed`, with the new key in place, since a
+  coordinator that started meanwhile may still accept the old key. With the
+  coordinator's state in Postgres, a coordinator whose `server.pid` was
+  removed while it ran is not seen. A
   temporary key file left by a killed rotation is removed by the next one, and
   a failed directory sync or a failed close of `server.pid` after the rename
   is logged as a warning while the new key stays in place. The command prints
-  the key file's path and exits `0`, or prints the refusal and exits `2`; no
-  exit code changes. No message, log line or exception carries a key. See
+  the key file's path and exits `0`, or prints the refusal or the unconfirmed
+  rotation and exits `2`; no exit code changes. No message, log line or exception carries a key. See
   [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).
 
 ### Changed

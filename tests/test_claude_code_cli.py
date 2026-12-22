@@ -4625,6 +4625,32 @@ def test_rotate_secret_that_cannot_write_exits_2_and_keeps_the_old_key(
     assert _key_digest(git_workspace) == before
 
 
+def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_place(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = ensure_secret(git_workspace)
+    pid_file = git_workspace / ".coherence" / "server.pid"
+    real_replace = os.replace
+
+    def replace_pid_file_then_rename(source: object, target: object) -> None:
+        pid_file.unlink(missing_ok=True)
+        pid_file.write_text("")
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_pid_file_then_rename)
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+    monkeypatch.undo()
+
+    captured = capsys.readouterr()
+    new_key = (git_workspace / ".coherence" / "hook.secret").read_text().strip()
+    leaked = _carries_a_key(captured.out + captured.err, key, new_key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert "wrote a new key" in captured.err
+    assert "may still accept the old key" in captured.err
+    assert captured.out == ""
+
+
 def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(
     git_workspace: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

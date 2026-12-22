@@ -13,7 +13,10 @@ process and the step that stops it.
 The write happens under the workspace lock, the exclusive ``flock`` on
 ``.coherence/server.pid`` that a coordinator takes before it reads the key,
 so no coordinator that takes the lock can start between the check and the
-write. ``server.pid`` is emptied under the lock, so no client dials a port a
+write. A ``server.pid`` replaced or removed meanwhile no longer excludes a
+start, so the rotation checks that it is still the locked file on each side of
+the rename: before it, it refuses; after it, it raises
+:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. ``server.pid`` is emptied under the lock, so no client dials a port a
 stopped coordinator left in it. The new key goes to a private temporary file
 at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
 directory is synced after the rename. A failure before the rename keeps the
@@ -56,6 +59,7 @@ from ccs.core.exceptions import (
     ROTATION_CAUSE_UNSUPPORTED_PLATFORM,
     ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
     SecretRotationRefused,
+    SecretRotationUnconfirmed,
 )
 
 try:
@@ -86,7 +90,10 @@ def rotate_secret(coordinator_root: Path) -> None:
     when a coordinator serves it, when the workspace lock cannot be taken, or
     on a platform without ``flock``; a ``.coherence`` the state check refuses
     raises :class:`~ccs.core.exceptions.CoherenceDirRefused`, and a failed
-    write raises ``OSError``. Neither key appears in any message.
+    write raises ``OSError``. When ``server.pid`` is replaced after the new key
+    is renamed into place, raises
+    :class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. Neither key
+    appears in any message.
     """
     root = Path(coordinator_root)
     if fcntl is None or not hasattr(os, "O_NOFOLLOW"):
@@ -110,7 +117,7 @@ def rotate_secret(coordinator_root: Path) -> None:
         _refuse_while_serving(fd, root, pid_file)
         os.ftruncate(fd, 0)
         _remove_temporary_keys(coherence_dir)
-        _write_new_key(coherence_dir)
+        _install_new_key(coherence_dir, fd, pid_file)
     finally:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -268,7 +275,38 @@ def _remove_temporary_keys(coherence_dir: Path) -> None:
             os.unlink(path)
 
 
-def _write_new_key(coherence_dir: Path) -> None:
+def _install_new_key(coherence_dir: Path, lock_fd: int, pid_file: Path) -> None:
+    """Rename a new key over ``hook.secret`` while ``server.pid`` is still the
+    file the rotation locked. Once it is replaced or removed, the lock excludes
+    no start: a coordinator can lock the new file and read the old key. Before
+    the rename that refuses with the old key in place; after it the rotation
+    cannot tell whether one did, so it raises rather than report success."""
+    key_file = coherence_dir / SECRET_FILENAME
+    temporary = _stage_new_key(coherence_dir)
+    try:
+        if not _inode_matches(lock_fd, pid_file):
+            raise SecretRotationRefused(
+                ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+                f"{pid_file} was replaced while the rotation wrote the new key, so a coordinator may have "
+                "started; the old key stays. Rotate again",
+            )
+        os.replace(temporary, key_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
+    _sync_after_rename(coherence_dir)
+    if not _inode_matches(lock_fd, pid_file):
+        raise SecretRotationUnconfirmed(
+            f"wrote a new key to {key_file}, but {pid_file} was replaced while the rotation ran, so a "
+            "coordinator that started meanwhile may still accept the old key. Stop every coordinator for this "
+            "workspace, then start one"
+        )
+
+
+def _stage_new_key(coherence_dir: Path) -> Path:
+    """Write a new key to a private temporary file, synced to disk, and
+    return its path; on any failure remove it and raise."""
     payload = (secrets.token_hex(SECRET_BYTES) + "\n").encode("ascii")
     temporary = coherence_dir / f"{SECRET_FILENAME}.{secrets.token_hex(8)}.tmp"
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -284,12 +322,11 @@ def _write_new_key(coherence_dir: Path) -> None:
                 os.close(fd)
             raise
         os.close(fd)
-        os.replace(temporary, coherence_dir / SECRET_FILENAME)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-    _sync_after_rename(coherence_dir)
+    return temporary
 
 
 def _sync_after_rename(coherence_dir: Path) -> None:

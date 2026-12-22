@@ -444,7 +444,11 @@ the rotation, keep the retired key: restoring such a backup brings it back, so
 rotate again after the restore.
 
 The rotation holds the workspace lock while it checks and writes, so no
-coordinator that takes the lock can start in between. The plugin's Node
+coordinator that takes the lock can start in between. On each side of the
+rename it checks that `server.pid` is still the file it locked: if that file
+was replaced or removed, a coordinator could have locked the new one and read
+the old key, so the rotation refuses before the rename, and after it raises
+`SecretRotationUnconfirmed` instead of reporting success. The plugin's Node
 coordinator runs without the lock on a host that has neither `perl` nor
 `flock(1)`; there the rotation sees it only through the pid in `server.pid`,
 and one that starts while the rotation runs can keep serving the old key. The
@@ -829,7 +833,8 @@ after it is logged as a warning, since a power loss could then bring the old
 key back, and rotating again once the volume is healthy settles it. A failed
 close of `server.pid` after the rename is logged as a warning too. A rotation
 refuses, changing nothing, while a coordinator serves the workspace or when it
-cannot tell whether one does, when `.coherence` is a link or holds one, when
+cannot tell whether one does, when `server.pid` was replaced while it wrote,
+when `.coherence` is a link or holds one, when
 the workspace has no `.coherence`, and on a platform without `flock`. No
 message, log line or exception carries a key.
 

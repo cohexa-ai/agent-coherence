@@ -45,6 +45,7 @@ from ccs.core.exceptions import (
     ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
     CoherenceDirRefused,
     SecretRotationRefused,
+    SecretRotationUnconfirmed,
 )
 
 KEY_SHAPE = re.compile(rb"[0-9a-f]{64}\n")
@@ -594,6 +595,59 @@ def test_a_rotation_refuses_when_server_pid_is_replaced_while_it_locks(
     assert pid_file.read_bytes() == b""
 
 
+def _replace(pid_file: Path) -> None:
+    """What a start sees after ``server.pid`` is removed: a new file, a new inode."""
+    os.unlink(pid_file)
+    pid_file.write_text("")
+
+
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_replaced_while_it_writes(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A coordinator can lock the replacement and read the old key before the
+    # rename, so the rotation must not put the new key in place.
+    pid_file = keyed / ".coherence" / "server.pid"
+    real_write_all = secret_rotation._write_all
+
+    def replace_then_write(fd: int, payload: bytes) -> None:
+        _replace(pid_file)
+        real_write_all(fd, payload)
+
+    monkeypatch.setattr(secret_rotation, "_write_all", replace_then_write)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert "was replaced while the rotation wrote" in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
+def test_a_rotation_does_not_report_success_when_server_pid_is_replaced_as_it_renames(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid_file = keyed / ".coherence" / "server.pid"
+    real_replace = os.replace
+
+    def replace_pid_file_then_rename(source: object, target: object) -> None:
+        _replace(pid_file)
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_pid_file_then_rename)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationUnconfirmed) as unconfirmed:
+        rotate_secret(keyed)
+    monkeypatch.undo()
+    new_key = (keyed / ".coherence" / "hook.secret").read_bytes()
+    key_written = KEY_SHAPE.fullmatch(new_key) is not None and _digests(keyed)["hook.secret"] != before
+    assert key_written, "the new key is not in place"
+    leaked = new_key.strip().decode() in str(unconfirmed.value)
+    assert not leaked, "the error carries the key"
+    assert str(pid_file) in unconfirmed.value.detail
+    assert _temporaries(keyed) == []
+    assert pickle.loads(pickle.dumps(unconfirmed.value)).detail == unconfirmed.value.detail
+
+
 # ----------------------------------------------------------------------
 # The workspace lock
 # ----------------------------------------------------------------------
@@ -619,9 +673,9 @@ def test_while_it_writes_the_rotation_holds_the_lock_and_server_pid_names_no_por
     pid_file = keyed / ".coherence" / "server.pid"
     pid_file.write_text(f"{_dead_pid()}\n40999\n")
     seen: dict[str, object] = {}
-    real_write = secret_rotation._write_new_key
+    real_write = secret_rotation._stage_new_key
 
-    def observing_write(coherence_dir: Path) -> None:
+    def observing_write(coherence_dir: Path) -> Path:
         fd = os.open(pid_file, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -631,9 +685,9 @@ def test_while_it_writes_the_rotation_holds_the_lock_and_server_pid_names_no_por
         finally:
             os.close(fd)
         seen["server.pid"] = pid_file.read_bytes()
-        real_write(coherence_dir)
+        return real_write(coherence_dir)
 
-    monkeypatch.setattr(secret_rotation, "_write_new_key", observing_write)
+    monkeypatch.setattr(secret_rotation, "_stage_new_key", observing_write)
     rotate_secret(keyed)
     assert seen == {"contended": True, "server.pid": b""}
 

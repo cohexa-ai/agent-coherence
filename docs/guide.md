@@ -3456,7 +3456,7 @@ key in place:
 | `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
 | `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
 | `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
-| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it, or a check under the lock could not tell whether a coordinator serves |
+| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
 For a serving coordinator, `detail` names its pid and the stop; branch on
@@ -3464,9 +3464,17 @@ For a serving coordinator, `detail` names its pid and the stop; branch on
 raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
 key still in place. Once the new key is renamed into place the rotation has
 happened. After that, a failed directory sync or a failed close of
-`server.pid` is logged as a warning, not raised.
-`agent-coherence-coordinator --rotate-secret` prints the refusal on one line
-and exits `2`; outside a git repository it exits `1`. Neither the command nor
+`server.pid` is logged as a warning, not raised. A `server.pid` replaced or
+removed while the rotation runs no longer excludes a start, so a coordinator
+could lock the new file and read the old key: the rotation checks that
+`server.pid` is still the file it locked on each side of the rename. Before
+the rename it refuses with `workspace_lock_unavailable`; after it, it raises
+`SecretRotationUnconfirmed` with the new key in place, since a coordinator
+that started meanwhile may still accept the old key: stop every coordinator
+for the workspace, then start one.
+`agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
+could not confirm the rotation, on one line and exits `2`; outside a git
+repository it exits `1`. Neither the command nor
 the function prints, logs or raises a key.
 
 The Claude Code hooks read the key on every call and the console scripts on
