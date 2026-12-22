@@ -6,6 +6,21 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
+**Upgrade note:** a path with a `.coherence` component at any depth, in any
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
+another name, made by a hard link, for a file in the workspace's
+`.coherence` raises `WorkspacePathRefused` with the new `kind`
+`state_file_link`; give the workspace its own copy instead of a link. A
+checkpoint taken earlier whose members include a `.coherence` below the root
+restores those members as `target_lost`, and `agent-coherence-workspace`
+refuses them at capture with exit `2`.
+
 ### Fixed
 
 - **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
@@ -38,6 +53,35 @@ Alpha — APIs may change before `v1.0`.
   and a start and `--check-store` answer as before. A coordinator that
   listens, or whose port answers or does not answer in time, is neither ended
   nor named.
+
+### Security
+
+- **A `.coherence` at any depth is coordinator state.** The state-name rule
+  the volume, its basis and effect members, the MCP path check and the
+  checkpoint member check share now looks at every path component, not only
+  the first, in any letter case, once the trailing dots and spaces and the
+  Unicode default-ignorable characters some disks drop when they compare
+  names are left out. A `.coherence` below the root holds another
+  coordinator's state, and one reached through a link is the root's own.
+- **Another name for a state file is refused at the file the volume opens.**
+  A regular file a read, hash or read-before-write opens is compared by
+  device and inode with the entries directly inside the root's `.coherence`,
+  listed after the open, unless the file is shown to have had a single name,
+  the one the walk opened. A match is refused (`kind` `state_file_link`)
+  before a byte is read, and so is a hard-linked file when `.coherence` cannot
+  be opened or listed. The MCP path check makes the same comparison first, so
+  `swg_release` and `swg_transfer` refuse it too. An ordinary hard-linked
+  workspace file is read and written as before, and the checkpoint CLI still
+  refuses every hard-linked member.
+- **The store's write-ahead log and a replaced caller principal leave
+  nothing on a second name.** A store closed cleanly empties its write-ahead
+  log before SQLite removes it, and the caller-principal writer empties the
+  file it replaces once the new one has its name, when that file is a
+  principal it stored (its own private file holding a principal value, and
+  no other state file). A store closed while another connection reads it waits out its busy timeout
+  and keeps its log; the other state files the coordinator replaces by a
+  rename keep their old bytes on a second name made earlier. See
+  [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
 
 ## [0.17.0] - 2026-12-20
 

@@ -542,18 +542,22 @@ Not covered:
 ## Coordinator state through a `CoherentVolume`
 
 The workspace's `.coherence` directory holds the coordinator's own files: its
-store, its port file, the hook secret and the policy files. A
-`CoherentVolume` reads the port file and the hook secret to reach the
+store, its port file, the hook secret, the caller principals and the policy
+files. A `.coherence` below the workspace root holds another coordinator's.
+A `CoherentVolume` reads the port file and the hook secret to reach the
 coordinator, and writes the policy files before it starts one. For a path a
-caller names, it never reads, hashes, writes or replaces a file there, never
+caller names, it never reads, hashes, writes or replaces a file in one, never
 makes a directory there, and never names that path to the coordinator,
 whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 `src/ccs/adapters/claude_code/workspace_files.py`):
 
 - every method that takes a path resolves it through its links, then raises
-  `WorkspacePathRefused` (`kind` `coordinator_state`) when the resolved name's
-  first component is `.coherence` in any letter case, before it sends
-  anything. A basis member that names `.coherence` is refused the same way;
+  `WorkspacePathRefused` (`kind` `coordinator_state`) when any component of
+  the resolved name is `.coherence`, at any depth and in any letter case,
+  once the trailing dots and spaces and the Unicode default-ignorable
+  characters some disks drop when they compare names are left out, before
+  it sends anything. A basis member that names `.coherence` is refused the
+  same way;
 - every read, hash, staging write and replace then opens the resolved name
   from the workspace root one directory at a time, each relative to the one
   before and with `O_NOFOLLOW`. The resolve followed every link the path
@@ -563,6 +567,16 @@ whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
   refused (`kind` `coordinator_state`) under any name. Nothing is read or
   written through either; like a disk error, such a refusal can come after
   the operation sent a request;
+- a regular file a read, hash or read-before-write opens is then compared,
+  by device and inode, with each entry directly inside the root's
+  `.coherence`, listed after the open without following an entry's link. A
+  match is another name, made by a hard link, for a state file, and is
+  refused (`kind` `state_file_link`) before a byte of it is read; so is the
+  file when `.coherence` cannot be opened or listed, since a state file
+  could not be ruled out. The comparison is skipped only for a file shown to
+  have had a single name, the one the walk opened: the name, looked at just
+  before the open, and the opened file are the same file, and each counts
+  one link. An ordinary hard-linked file is read and written as before;
 - a write stages its bytes in a new file beside the target, created with
   `O_CREAT | O_EXCL | O_NOFOLLOW` under a fresh random name, and walks the
   path again before it renames that file onto the target;
@@ -571,6 +585,10 @@ whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 
 The `stale-write-guard-fs` server checks each tool's path against the same
 rule first, and the volume applies it again to the path it resolves itself.
+The server also compares a regular file with more than one name, once its
+links are followed, with the entries in `.coherence` the same way, so
+`swg_release` and `swg_transfer`, which open no file, refuse a second name
+for a state file too.
 Every path tool answers the volume's refusal as `invalid_path` with
 `recover: fix_path`, as it answers its own, except `swg_effect_begin`, which
 answers a basis member the volume refuses as `effect_input_invalid` with
@@ -587,12 +605,36 @@ volume needs read permission on the workspace root and on every directory on
 a file's path; a directory that may be searched but not listed answers
 `EACCES`.
 
+Two state files leave no bytes on another name when they are replaced or
+removed: a store closed cleanly empties its write-ahead log before SQLite
+removes it, and the caller-principal writer empties the file it replaces once
+the new one has the state directory's name. It empties only a file shown to be
+a principal it stored: the process's own file, closed to group and others,
+holding a principal value or the start of one, and named by no other entry of
+the state directory. Any other file that took the principal's name keeps its
+bytes, a mint nonce or the hook secret among them, and so does every file
+when the state directory cannot be listed.
+
 Not covered:
 
-- A hard link to a file under `.coherence` made elsewhere in the workspace.
-  It is a second name for that file, and the walk sees a regular file.
-- `install()`'s open() shim hands a path under `.coherence` to the real
-  `open`, as it does an unmanaged path; it refuses nothing there itself.
+- Another name for a state file whose own name in `.coherence` was since
+  replaced by a rename: the old file has only its workspace name, so nothing
+  ties it to the state directory, and it holds the old bytes. The
+  coordinator replaces the policy files this way when a path is tracked or
+  untracked and when a volume merges its globs at start, and the backend pin
+  and the start-refusal file too. The store's write-ahead log, after a stop
+  that was not clean or a close while another connection was reading the
+  store, can be such a file; such a close first waits out the store's busy
+  timeout for that reader.
+- State outside the workspace root, and the files of a `.coherence` below
+  it: a path that names one is refused by its name, but the hard-link
+  comparison covers only the entries directly inside the root's own
+  `.coherence`.
+- A filesystem that reports one link for a file that has more.
+- `install()`'s open() shim hands a path with a `.coherence` component to the
+  real `open`, as it does an unmanaged path, and opens another name for a
+  state file like any other file, so a write mode writes through it; it
+  refuses nothing there itself.
 - A process running as your OS user that opens `.coherence` itself, which the
   model above already trusts.
 
@@ -908,7 +950,7 @@ wholly inside the workspace root:
 | Any symlink component, including the leaf | A symlink swapped in after validation would redirect the write; reads and writes use `O_NOFOLLOW` so a late swap is rejected atomically at open |
 | A regular file with more than one link | A hard link means an outside co-owner: capturing it reads foreign bytes, and restoring it writes through the shared inode outside the root |
 | A non-regular file (FIFO, socket, block/char device) | Opening one can block indefinitely; the open is non-blocking and the check is re-taken on the file descriptor |
-| Anything under `.coherence/**` | The coordinator's own state is never a workspace member |
+| A path with a `.coherence` component, at any depth and in any letter case, as given or as resolved | A coordinator's own state, the workspace's or a nested one's, is never a workspace member |
 
 Refusals are typed and land differently by leg, deliberately: at **capture** a
 refusal aborts with exit `2` and nothing persists; inside a **restore** leg the

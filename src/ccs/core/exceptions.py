@@ -1122,36 +1122,50 @@ class CoherenceDirRefused(CoherenceError):
 # ``kind in KINDS``, never by a substring of the message.
 WORKSPACE_PATH_REFUSED_REASON = "workspace_path_refused"
 WORKSPACE_STATE_KIND = "coordinator_state"
-"""The path, with its links followed, is in the workspace's coordinator state
-directory (``.coherence``), which holds the coordinator's own files and is
-never a workspace file."""
+"""The path, with its links followed, leads into a coordinator state
+directory: a component named ``.coherence`` at any depth, in any letter case,
+or the workspace's own state directory under another name. It holds a
+coordinator's own files and never a workspace file."""
 
 WORKSPACE_LINK_KIND = "link_on_path"
 """A directory or file on the path was a link when the volume opened it: one
 put there after the path was resolved through its links, or one that loops,
 which the resolve leaves in place. The volume follows neither."""
 
-WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND})
+WORKSPACE_STATE_FILE_LINK_KIND = "state_file_link"
+"""The file is another name, made by a hard link, for a file directly inside
+the workspace's coordinator state directory, or that could not be ruled out
+(the state directory could not be listed). Its bytes are a state file's."""
+
+WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset(
+    {WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND, WORKSPACE_STATE_FILE_LINK_KIND}
+)
 
 _WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
     WORKSPACE_STATE_KIND: (
-        "the path leads into the coordinator's state directory (.coherence), which holds "
-        "no workspace file, so nothing in it was read or written"
+        "the path leads into a coordinator state directory (.coherence, at any depth), "
+        "which holds no workspace file, so nothing in it was read or written"
     ),
     WORKSPACE_LINK_KIND: (
         "a directory or file on the path is a link the volume does not follow (one put "
         "there after the path was resolved, or one that loops), so nothing was read or "
         "written through it; name the file by a path that does not change"
     ),
+    WORKSPACE_STATE_FILE_LINK_KIND: (
+        "the file is another name (a hard link) for a file in the coordinator's state "
+        "directory (.coherence), or that could not be ruled out, so it was neither read "
+        "nor written; give the workspace its own copy of the file instead of a link"
+    ),
 }
 
 
 class WorkspacePathRefused(CoherenceError):
     """A :class:`~ccs.adapters.coherent_volume.CoherentVolume` refused a path:
-    with its links followed it is in the coordinator's state directory, or a
-    link the volume does not follow was on it when the volume opened the file.
-    Nothing in the state directory, and nothing through the link, was read,
-    hashed, written or replaced.
+    with its links followed it is in a coordinator state directory, a link
+    the volume does not follow was on it when the volume opened the file, or
+    the file it opened is another name for a state file. Nothing in the state
+    directory, and nothing through the link, was read, hashed, written or
+    replaced.
 
     The message is fixed per ``kind`` (one of
     :data:`WORKSPACE_PATH_REFUSAL_KINDS`) and never contains the path, the

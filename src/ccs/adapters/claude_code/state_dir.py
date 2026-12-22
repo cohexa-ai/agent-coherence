@@ -21,11 +21,16 @@ The texts are wire text: the Node coordinator and the plugin shims print the
 same strings, so a reword here is a reword there. Paths are kept raw; a
 printer escapes them.
 
+:func:`refuse_state_file_link` refuses a workspace file that is another
+name, made by a hard link, for a file directly inside the state directory.
+The volume's walk and the MCP path check both call it.
+
 Standard library and ``ccs.core.exceptions`` only.
 """
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -34,20 +39,105 @@ from ccs.core.exceptions import (
     COHERENCE_LINK_KIND,
     COHERENCE_NOT_A_DIRECTORY_KIND,
     COHERENCE_SPECIAL_ENTRY_KIND,
+    WORKSPACE_STATE_FILE_LINK_KIND,
     CoherenceDirRefused,
+    WorkspacePathRefused,
 )
 
 STATE_DIR_NAME = ".coherence"
 """The coordinator's state directory, directly under the workspace root."""
 
+NO_STATE_DIRECTORY_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+"""Errors that say no state directory is there to enter: none at all, a file
+in its place, or a link that loops."""
+
+# Looked up with a default so the module still imports where a flag is
+# missing; the walk that calls the check refuses such a platform first.
+_STATE_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+# Unicode 15.1 Default_Ignorable_Code_Point (DerivedCoreProperties.txt),
+# 4,174 code points. HFS+ drops 16 of them when it compares names, and a
+# Linux case-folded directory drops the whole set, so a name carrying one can
+# open a ``.coherence`` directory.
+_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+    (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_DROP_IGNORABLES: dict[int, None] = {
+    code_point: None for low, high in _DEFAULT_IGNORABLE_RANGES for code_point in range(low, high + 1)
+}
+
 
 def is_state_name(rel: str) -> bool:
     """Whether ``rel``, a path relative to the workspace root in ``/`` form,
-    is in the state directory or is it. Letter case is ignored: a disk that
-    folds case maps every spelling to the one directory, whether or not it
-    exists yet. ASCII lowering is enough, since no other character folds to a
-    letter of the name."""
-    return rel.split("/", 1)[0].lower() == STATE_DIR_NAME
+    has a component that names a coordinator state directory: the
+    workspace's own or another coordinator's below it.
+
+    A component is compared with the name after its default-ignorable
+    characters and its trailing dots and spaces are dropped and its letters
+    lowered, since a disk that drops those characters or folds case opens the
+    one directory for every such spelling, whether or not it exists yet.
+    Lowering is enough: no other character folds to a letter of the name."""
+    return any(_comparable(component) == STATE_DIR_NAME for component in rel.split("/"))
+
+
+def _comparable(component: str) -> str:
+    if component.isascii():
+        return component.rstrip(". ").lower()
+    return component.translate(_DROP_IGNORABLES).rstrip(". ").lower()
+
+
+def refuse_state_file_link(root: Path, info: os.stat_result) -> None:
+    """Raise :class:`~ccs.core.exceptions.WorkspacePathRefused` (kind
+    ``state_file_link``) when the regular file ``info`` describes is the same
+    file as an entry directly inside ``root``'s state directory: another name
+    for a state file, made by a hard link.
+
+    The state directory is opened now, its own link followed, and each entry
+    is compared by device and inode without following the entry's link. No
+    state directory admits the file. A state directory that cannot be opened
+    or listed refuses it, since a state file could not be ruled out."""
+    if names_a_state_file(root, info):
+        raise WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND)
+
+
+def names_a_state_file(root: Path, info: os.stat_result) -> bool:
+    """Whether the file ``info`` describes is an entry directly inside
+    ``root``'s state directory, compared by device and inode. ``True`` also
+    when the state directory cannot be opened or listed, since a state file
+    could not be ruled out; ``False`` when there is no state directory."""
+    try:
+        return _names_a_state_file(Path(root), (info.st_dev, info.st_ino))
+    except OSError:
+        return True
+
+
+def _names_a_state_file(root: Path, identity: tuple[int, int]) -> bool:
+    try:
+        state_fd = os.open(root / STATE_DIR_NAME, _STATE_DIR_OPEN_FLAGS)
+    except OSError as exc:
+        if exc.errno in NO_STATE_DIRECTORY_ERRNOS:
+            return False
+        raise
+    try:
+        with os.scandir(state_fd) as entries:
+            return any(_entry_identity(entry) == identity for entry in entries)
+    finally:
+        os.close(state_fd)
+
+
+def _entry_identity(entry: os.DirEntry[str]) -> tuple[int, int] | None:
+    """An entry's device and inode, its own link not followed; ``None`` for
+    one removed while the directory was listed."""
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 _STORE_NAME_PREFIXES = ("state.db", "workspace.db")

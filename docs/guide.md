@@ -2390,9 +2390,17 @@ It sends nothing and never raises.
 **The coordinator's state directory is never a workspace file.** Every
 `CoherentVolume` method that takes a path raises `WorkspacePathRefused` (from
 `ccs.core.exceptions`, a `CoherenceError` with `reason`
-`"workspace_path_refused"`) for a path that resolves into `.coherence`, in any
-letter case, before it sends anything, and so do `check_basis` and
-`commit_if_basis` for a basis member that names one. The volume also opens
+`"workspace_path_refused"`) for a path that resolves to a name with a
+`.coherence` component, at any depth, in any letter case and with any
+trailing dots or spaces (`kind` `"coordinator_state"`), before it sends anything, and
+so do `check_basis` and
+`commit_if_basis` for a basis member that names one. A `.coherence` below the
+root holds another coordinator's state, so a directory of yours with that
+name, at any depth, is refused too. A file the volume reads that is another
+name, made by a hard link, for a file directly inside `.coherence` is refused
+(`kind` `"state_file_link"`), and so is a hard-linked file when `.coherence`
+cannot be listed; an ordinary hard-linked file is read and written as before.
+The volume also opens
 every file from the root one directory at a time without following a link,
 so a link on the path that its resolve did not follow (one put there since,
 or one that loops) is refused (`kind` `"link_on_path"`), as is the state
@@ -4621,7 +4629,7 @@ Exit codes:
 |---|---|
 | `0` | the verb succeeded (restore: concluded with no member in `conflict` / `target_lost` / `held_unconfirmed`) — never a claim that nothing was overwritten: a restore that put a member back over content committed after the capture also exits `0`, and says so per member in the report |
 | `1` | not in a git repository, or a validation error (no members, a `..` traversal in a member argument), or a typed contention error |
-| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a `.coherence/**` self-target; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
+| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a path with a `.coherence` component at any depth, in any letter case; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
 | `3` | the restore **concluded**, but at least one member ended in `conflict` / `target_lost` / `held_unconfirmed`, or the restore registration was refused — the per-member report on stdout is the truth; the exit code just tells you to read it |
 | `4` | opt-in, and only with `restore --exit-nonzero-on-discarded-content`: the restore concluded clean by the codes above, but at least one member's write discarded content the checkpoint did not hold, or the run holds no record of what that member's write overwrote. Without the flag the same run exits `0`, and both producers of `3` take precedence over it. It is evaluated after the engine returns, so it reports the writes and never prevents one |
 
@@ -8579,8 +8587,9 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
 blindly. The server validates every file URI — path traversal and any access to
-the coordinator's own state directory, named in any letter case or reached
-through a symbolic link, are rejected with `invalid_path` — and fails closed on IO
+a coordinator state directory, named in any letter case at any depth or reached
+through a symbolic link, and a file that is another name (a hard link) for a
+state file, are rejected with `invalid_path` — and fails closed on IO
 errors. The volume then applies the same `.coherence` rule to the path it
 resolves itself and opens that path without following a link. Every path tool
 but `swg_effect_begin` answers the volume's refusal as `invalid_path` too, with
