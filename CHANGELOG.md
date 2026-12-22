@@ -98,6 +98,22 @@ a strict path whose tracked entry was in it at the next coordinator start.
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
   Node coordinator does not apply these bounds yet.
+- **A key rotation no longer reports success while a coordinator without the
+  workspace lock may have kept the old key.** Where the plugin's Node
+  coordinator cannot take the workspace lock, it writes its lines into the
+  same `server.pid` the rotation locked and emptied, so the check that
+  `server.pid` is still the file the rotation locked passed. The rotation now
+  also reads `server.pid` through its lock on each side of the rename:
+  - Before the rename, lines there make it refuse with the old key in place:
+    `node_coordinator_running` when they name the plugin's Node coordinator,
+    `workspace_lock_unavailable` otherwise, and when the file cannot be read.
+  - After the rename, lines there, or a failed read, raise
+    `SecretRotationUnconfirmed`, with the new key in place;
+    `agent-coherence-coordinator --rotate-secret` exits `2`.
+
+  A coordinator without the lock that publishes only after the check that
+  follows the rename is still not seen. The `rotate_secret` docstring now
+  names every refusal by its cause.
 
 ## [0.17.1] - 2026-12-22
 

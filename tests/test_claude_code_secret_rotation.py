@@ -648,6 +648,147 @@ def test_a_rotation_does_not_report_success_when_server_pid_is_replaced_as_it_re
     assert pickle.loads(pickle.dumps(unconfirmed.value)).detail == unconfirmed.value.detail
 
 
+def _rewrite_in_place(pid_file: Path, text: str) -> None:
+    """What the plugin's Node coordinator does when it runs without the lock:
+    truncate ``server.pid`` and write its lines on the same inode, taking no
+    lock."""
+    fd = os.open(pid_file, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
+
+
+@pytest.mark.parametrize(
+    ("lines", "cause", "says"),
+    [
+        ("{pid}\n40999\nbackend=node\n", ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, "kill {pid}"),
+        ("{pid}\n40999\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+        ("not a pid file\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+    ],
+    ids=["node", "python-lines", "garbage"],
+)
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_while_it_writes(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, lines: str, cause: str, says: str
+) -> None:
+    # A coordinator that runs without the lock can read the old key and then
+    # publish on the very inode the rotation locked, so the inode check alone
+    # passes; the content it wrote is what gives it away.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_write_all = secret_rotation._write_all
+
+    def publish_then_write(fd: int, payload: bytes) -> None:
+        _rewrite_in_place(pid_file, lines.replace("{pid}", str(pid)))
+        real_write_all(fd, payload)
+
+    pid_file.write_text("")
+    inode = _inode(pid_file)
+    monkeypatch.setattr(secret_rotation, "_write_all", publish_then_write)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == cause
+    assert says.replace("{pid}", str(pid)) in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+    assert _inode(pid_file) == inode
+
+
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_cannot_be_read_before_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_pread = os.pread
+    staged: list[bool] = []
+    real_write_all = secret_rotation._write_all
+
+    def write_then_arm(fd: int, payload: bytes) -> None:
+        real_write_all(fd, payload)
+        staged.append(True)
+
+    def pread_failing_once_staged(fd: int, length: int, offset: int) -> bytes:
+        if staged:
+            raise OSError(errno.EIO, "injected")
+        return real_pread(fd, length, offset)
+
+    monkeypatch.setattr(secret_rotation, "_write_all", write_then_arm)
+    monkeypatch.setattr(os, "pread", pread_failing_once_staged)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert "cannot be read" in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
+def _unconfirmed_with_the_new_key(keyed: Path) -> SecretRotationUnconfirmed:
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationUnconfirmed) as unconfirmed:
+        rotate_secret(keyed)
+    new_key = (keyed / ".coherence" / "hook.secret").read_bytes()
+    key_written = KEY_SHAPE.fullmatch(new_key) is not None and _digests(keyed)["hook.secret"] != before
+    assert key_written, "the new key is not in place"
+    leaked = new_key.strip().decode() in str(unconfirmed.value)
+    assert not leaked, "the error carries the key"
+    assert _temporaries(keyed) == []
+    return unconfirmed.value
+
+
+@pytest.mark.parametrize(
+    ("lines", "names_pid"),
+    [("{pid}\n40999\nbackend=node\n", True), ("not a pid file\n", False)],
+    ids=["node", "garbage"],
+)
+def test_a_rotation_does_not_report_success_when_server_pid_is_written_after_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, lines: str, names_pid: bool
+) -> None:
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_sync = secret_rotation._sync_after_rename
+
+    def sync_then_publish(coherence_dir: Path) -> None:
+        real_sync(coherence_dir)
+        _rewrite_in_place(pid_file, lines.replace("{pid}", str(pid)))
+
+    pid_file.write_text("")
+    inode = _inode(pid_file)
+    monkeypatch.setattr(secret_rotation, "_sync_after_rename", sync_then_publish)
+    unconfirmed = _unconfirmed_with_the_new_key(keyed)
+    assert "while the rotation held the workspace lock" in unconfirmed.detail
+    assert (f"pid {pid}" in unconfirmed.detail) == names_pid
+    assert _inode(pid_file) == inode
+
+
+def test_a_rotation_does_not_report_success_when_server_pid_cannot_be_read_after_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_pread = os.pread
+    renamed: list[bool] = []
+    real_sync = secret_rotation._sync_after_rename
+
+    def sync_then_arm(coherence_dir: Path) -> None:
+        real_sync(coherence_dir)
+        renamed.append(True)
+
+    def pread_failing_once_renamed(fd: int, length: int, offset: int) -> bytes:
+        if renamed:
+            raise OSError(errno.EIO, "injected")
+        return real_pread(fd, length, offset)
+
+    monkeypatch.setattr(secret_rotation, "_sync_after_rename", sync_then_arm)
+    monkeypatch.setattr(os, "pread", pread_failing_once_renamed)
+    unconfirmed = _unconfirmed_with_the_new_key(keyed)
+    assert "cannot be read after the rename" in unconfirmed.detail
+
+
 # ----------------------------------------------------------------------
 # The workspace lock
 # ----------------------------------------------------------------------
