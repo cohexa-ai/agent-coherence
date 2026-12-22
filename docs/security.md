@@ -413,6 +413,58 @@ around it. The client reads the setting without following a link: a
 `.coherence` that is a link, or a setting file that is a link or not a regular
 file, reads as off.
 
+**Rotating the workspace key.** Rotate the key in `.coherence/hook.secret`
+when it may have leaked, or when a person or program that could read it
+should lose access. A coordinator reads the key once, when it starts, so a
+rotation is made while no coordinator serves the workspace:
+
+1. Stop the coordinator. A Python coordinator stops with
+   `agent-coherence-coordinator --prepare-for-migration`. The Claude Code
+   plugin's Node coordinator writes a `backend=node` line in
+   `.coherence/server.pid` and answers `--prepare-for-migration` with `404`:
+   check that `ps -p <pid> -o command=` shows its `coordinator.js`, then
+   `kill <pid>`. A program that runs a coordinator in its own process stops it
+   with `stop_coordinator`, or by being closed.
+2. Run `agent-coherence-coordinator --rotate-secret`, or call `rotate_secret`
+   (see [Rotating the workspace key](guide.md#rotating-the-workspace-key)). It
+   writes a new random key at mode `0600` and empties `server.pid`. While a
+   coordinator still serves, it changes nothing and names that coordinator's
+   pid and the step that stops it; it never stops or signals one itself.
+3. Start a coordinator again: the next Claude Code session starts one, or run
+   `agent-coherence-coordinator`. It reads the new key and answers the old one
+   with `401`.
+
+The Claude Code hooks read the key on every call and the console scripts on
+every run, so they send the new key at once. A `CoherentVolume`, the MCP
+server and a substrate session read the key when they attach and keep it:
+reopen them after the restart. A rotation changes only `hook.secret` and
+`server.pid`; caller principals, mint nonces and the store stay as they were.
+A backup or copy of `.coherence`, and a hard link to `hook.secret` made before
+the rotation, keep the retired key: restoring such a backup brings it back, so
+rotate again after the restore.
+
+The rotation holds the workspace lock while it checks and writes, so no
+coordinator that takes the lock can start in between. On each side of the
+rename it checks that `server.pid` is still the file it locked: if that file
+was replaced or removed, a coordinator could have locked the new one and read
+the old key, so the rotation refuses before the rename. After the rename it
+raises `SecretRotationUnconfirmed` instead of reporting success: the new key
+is in place, but a coordinator that started meanwhile may still accept the old
+key, so stop every coordinator for the workspace, then start one. The plugin's Node
+coordinator runs without the lock on a host that has neither `perl` nor
+`flock(1)`; there the rotation sees it only through the pid in `server.pid`,
+and one that starts while the rotation runs can keep serving the old key. The
+sign is a `backend=node` line in `server.pid` after the restart whose process
+started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
+and start again.
+
+A coordinator whose `server.pid` was removed while it ran no longer holds
+the workspace lock. With a SQLite store the rotation still sees it through
+the store's writer lock and refuses. A coordinator that keeps its state in
+Postgres takes no such lock, so the rotation cannot see it and goes ahead
+while that coordinator still accepts the old key until it stops. Do not remove
+`server.pid` while a coordinator runs.
+
 ## A repository you clone
 
 The model above trusts every process running as your OS user. A repository you
@@ -542,18 +594,22 @@ Not covered:
 ## Coordinator state through a `CoherentVolume`
 
 The workspace's `.coherence` directory holds the coordinator's own files: its
-store, its port file, the hook secret and the policy files. A
-`CoherentVolume` reads the port file and the hook secret to reach the
+store, its port file, the hook secret, the caller principals and the policy
+files. A `.coherence` below the workspace root holds another coordinator's.
+A `CoherentVolume` reads the port file and the hook secret to reach the
 coordinator, and writes the policy files before it starts one. For a path a
-caller names, it never reads, hashes, writes or replaces a file there, never
+caller names, it never reads, hashes, writes or replaces a file in one, never
 makes a directory there, and never names that path to the coordinator,
 whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 `src/ccs/adapters/claude_code/workspace_files.py`):
 
 - every method that takes a path resolves it through its links, then raises
-  `WorkspacePathRefused` (`kind` `coordinator_state`) when the resolved name's
-  first component is `.coherence` in any letter case, before it sends
-  anything. A basis member that names `.coherence` is refused the same way;
+  `WorkspacePathRefused` (`kind` `coordinator_state`) when any component of
+  the resolved name is `.coherence`, at any depth and in any letter case,
+  once the trailing dots and spaces and the Unicode default-ignorable
+  characters some disks drop when they compare names are left out, before
+  it sends anything. A basis member that names `.coherence` is refused the
+  same way;
 - every read, hash, staging write and replace then opens the resolved name
   from the workspace root one directory at a time, each relative to the one
   before and with `O_NOFOLLOW`. The resolve followed every link the path
@@ -563,6 +619,16 @@ whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
   refused (`kind` `coordinator_state`) under any name. Nothing is read or
   written through either; like a disk error, such a refusal can come after
   the operation sent a request;
+- a regular file a read, hash or read-before-write opens is then compared,
+  by device and inode, with each entry directly inside the root's
+  `.coherence`, listed after the open without following an entry's link. A
+  match is another name, made by a hard link, for a state file, and is
+  refused (`kind` `state_file_link`) before a byte of it is read; so is the
+  file when `.coherence` cannot be opened or listed, since a state file
+  could not be ruled out. The comparison is skipped only for a file shown to
+  have had a single name, the one the walk opened: the name, looked at just
+  before the open, and the opened file are the same file, and each counts
+  one link. An ordinary hard-linked file is read and written as before;
 - a write stages its bytes in a new file beside the target, created with
   `O_CREAT | O_EXCL | O_NOFOLLOW` under a fresh random name, and walks the
   path again before it renames that file onto the target;
@@ -571,6 +637,10 @@ whatever path it is given (`src/ccs/adapters/coherent_volume.py`,
 
 The `stale-write-guard-fs` server checks each tool's path against the same
 rule first, and the volume applies it again to the path it resolves itself.
+The server also compares a regular file with more than one name, once its
+links are followed, with the entries in `.coherence` the same way, so
+`swg_release` and `swg_transfer`, which open no file, refuse a second name
+for a state file too.
 Every path tool answers the volume's refusal as `invalid_path` with
 `recover: fix_path`, as it answers its own, except `swg_effect_begin`, which
 answers a basis member the volume refuses as `effect_input_invalid` with
@@ -587,12 +657,36 @@ volume needs read permission on the workspace root and on every directory on
 a file's path; a directory that may be searched but not listed answers
 `EACCES`.
 
+Two state files leave no bytes on another name when they are replaced or
+removed: a store closed cleanly empties its write-ahead log before SQLite
+removes it, and the caller-principal writer empties the file it replaces once
+the new one has the state directory's name. It empties only a file shown to be
+a principal it stored: the process's own file, closed to group and others,
+holding a principal value or the start of one, and named by no other entry of
+the state directory. Any other file that took the principal's name keeps its
+bytes, a mint nonce or the hook secret among them, and so does every file
+when the state directory cannot be listed.
+
 Not covered:
 
-- A hard link to a file under `.coherence` made elsewhere in the workspace.
-  It is a second name for that file, and the walk sees a regular file.
-- `install()`'s open() shim hands a path under `.coherence` to the real
-  `open`, as it does an unmanaged path; it refuses nothing there itself.
+- Another name for a state file whose own name in `.coherence` was since
+  replaced by a rename: the old file has only its workspace name, so nothing
+  ties it to the state directory, and it holds the old bytes. The
+  coordinator replaces the policy files this way when a path is tracked or
+  untracked and when a volume merges its globs at start, and the backend pin
+  and the start-refusal file too. The store's write-ahead log, after a stop
+  that was not clean or a close while another connection was reading the
+  store, can be such a file; such a close first waits out the store's busy
+  timeout for that reader.
+- State outside the workspace root, and the files of a `.coherence` below
+  it: a path that names one is refused by its name, but the hard-link
+  comparison covers only the entries directly inside the root's own
+  `.coherence`.
+- A filesystem that reports one link for a file that has more.
+- `install()`'s open() shim hands a path with a `.coherence` component to the
+  real `open`, as it does an unmanaged path, and opens another name for a
+  state file like any other file, so a write mode writes through it; it
+  refuses nothing there itself.
 - A process running as your OS user that opens `.coherence` itself, which the
   model above already trusts.
 
@@ -722,6 +816,29 @@ A lock file that already exists is made `0600` when it is opened. Deleting the
 file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
+
+### Workspace key
+
+| File | Path | Mode | Holds |
+|---|---|---|---|
+| Workspace key | `<workspace>/.coherence/hook.secret` | `0600` | 64 lowercase hex characters and a newline: the bearer every request to the workspace's coordinator carries |
+
+The first coordinator start writes it, and later starts reuse it.
+[`rotate_secret`](guide.md#rotating-the-workspace-key) replaces it: it writes
+the new key to a private temporary file in `.coherence` at mode `0600`,
+whatever the umask, syncs it, renames it over `hook.secret` and syncs the
+directory, so a reader finds the old key or the whole new one. A failure
+before the rename keeps the old key and leaves no temporary file, and a
+temporary file left by a rotation that was killed is removed by the next one.
+Once the rename returns the new key is in place: a failed directory sync
+after it is logged as a warning, since a power loss could then bring the old
+key back, and rotating again once the volume is healthy settles it. A failed
+close of `server.pid` after the rename is logged as a warning too. A rotation
+refuses, changing nothing, while a coordinator serves the workspace or when it
+cannot tell whether one does, when `server.pid` was replaced while it wrote,
+when `.coherence` is a link or holds one, when
+the workspace has no `.coherence`, and on a platform without `flock`. No
+message, log line or exception carries a key.
 
 ### Workspace backend pin
 
@@ -908,7 +1025,7 @@ wholly inside the workspace root:
 | Any symlink component, including the leaf | A symlink swapped in after validation would redirect the write; reads and writes use `O_NOFOLLOW` so a late swap is rejected atomically at open |
 | A regular file with more than one link | A hard link means an outside co-owner: capturing it reads foreign bytes, and restoring it writes through the shared inode outside the root |
 | A non-regular file (FIFO, socket, block/char device) | Opening one can block indefinitely; the open is non-blocking and the check is re-taken on the file descriptor |
-| Anything under `.coherence/**` | The coordinator's own state is never a workspace member |
+| A path with a `.coherence` component, at any depth and in any letter case, as given or as resolved | A coordinator's own state, the workspace's or a nested one's, is never a workspace member |
 
 Refusals are typed and land differently by leg, deliberately: at **capture** a
 refusal aborts with exit `2` and nothing persists; inside a **restore** leg the

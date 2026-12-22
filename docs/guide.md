@@ -19,32 +19,33 @@ full command-line toolset, and the API reference.
 ## Contents
 
 1. [Installation](#installation)
-2. [Upgrading from 0.16.1](#upgrading-from-0161)
-3. [Upgrading from 0.15.0](#upgrading-from-0150)
-4. [Upgrading from 0.14.1](#upgrading-from-0141)
-5. [Quick start](#quick-start)
-6. [Limits and boundaries](#limits-and-boundaries)
-7. [What it guarantees](#what-it-guarantees)
-8. [The surfaces in short](#the-surfaces-in-short)
-9. [Namespace convention](#namespace-convention)
-10. [Strategies](#strategies)
-11. [Observability](#observability)
-12. [State transitions log](#state-transitions-log)
-13. [Content audit log](#content-audit-log)
-14. [Crash recovery](#crash-recovery)
-15. [Version retention and read-at-version](#version-retention-and-read-at-version)
-16. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
-17. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
-18. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
-19. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
-20. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
-21. [Effect fence over HTTP](#effect-fence-over-http)
-22. [Basis check](#basis-check)
-23. [Effect-outcome record](#effect-outcome-record)
-24. [Caller principal](#caller-principal)
-25. [Targeted grant handoff](#targeted-grant-handoff)
-26. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
-27. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
+2. [Upgrading from 0.17.0](#upgrading-from-0170)
+3. [Upgrading from 0.16.1](#upgrading-from-0161)
+4. [Upgrading from 0.15.0](#upgrading-from-0150)
+5. [Upgrading from 0.14.1](#upgrading-from-0141)
+6. [Quick start](#quick-start)
+7. [Limits and boundaries](#limits-and-boundaries)
+8. [What it guarantees](#what-it-guarantees)
+9. [The surfaces in short](#the-surfaces-in-short)
+10. [Namespace convention](#namespace-convention)
+11. [Strategies](#strategies)
+12. [Observability](#observability)
+13. [State transitions log](#state-transitions-log)
+14. [Content audit log](#content-audit-log)
+15. [Crash recovery](#crash-recovery)
+16. [Version retention and read-at-version](#version-retention-and-read-at-version)
+17. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
+18. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
+19. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
+20. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
+21. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
+22. [Effect fence over HTTP](#effect-fence-over-http)
+23. [Basis check](#basis-check)
+24. [Effect-outcome record](#effect-outcome-record)
+25. [Caller principal](#caller-principal)
+26. [Targeted grant handoff](#targeted-grant-handoff)
+27. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
+28. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
     - [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)
 28. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
 29. [Inline benchmark mode](#inline-benchmark-mode)
@@ -106,6 +107,52 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 ---
 
+## Upgrading from 0.17.0
+
+This release keeps registry schema 11, so a 0.17.0 store opens as it is and
+needs no migration, and 0.17.0 still opens a store this release has written.
+Upgrade the coordinator and its clients together, as before. Plugin 0.8.0
+stays the plugin to pair with it. Coming from 0.16.1 or earlier, read
+[Upgrading from 0.16.1](#upgrading-from-0161) first and back up `.coherence/`.
+
+What a 0.17.0 user can notice:
+
+- **A `.coherence` at any depth is coordinator state.** A path with a
+  `.coherence` component below the root, in any letter case or with trailing
+  dots or spaces, raises `WorkspacePathRefused` (`kind` `coordinator_state`)
+  from a `CoherentVolume` method, where 0.17.0 read and wrote it, and the
+  volume no longer creates such a directory. The MCP path tools answer it
+  `invalid_path`. A checkpoint taken earlier whose members include such a
+  path restores them as `target_lost`, and `agent-coherence-workspace`
+  refuses them at capture with exit `2`. Rename a directory of yours that
+  carries the name.
+- **A hard-linked second name for a state file is refused.** A file the
+  volume or the MCP tools read that is another name, made by a hard link, for
+  a file directly inside the workspace's `.coherence` raises
+  `WorkspacePathRefused` with `kind` `state_file_link` before a byte is read.
+  An ordinary hard-linked workspace file reads and writes as before. Give the
+  workspace its own copy instead of a link.
+- **`--prepare-for-migration` ends a coordinator a 0.16.1 stop left behind.**
+  Once it confirms that the process `server.pid` names is this workspace's
+  detached worker, holding the lock with no port open, it sends it `SIGTERM`
+  and exits `0` when the lock is free. When it cannot confirm that, it leaves
+  the process running, prints the `ps` and `kill` to run by hand, and exits
+  `2`. A start in that state exits `2` at once and names the worker.
+- **The workspace key can be replaced.** `agent-coherence-coordinator
+  --rotate-secret`, or `rotate_secret(root)`, writes a new key to
+  `.coherence/hook.secret` while no coordinator serves the workspace; see
+  [Rotating the workspace key](#rotating-the-workspace-key). No existing
+  exit code changes.
+- **The coordinator's `401` warning has new wording.** It names a missing or
+  unknown key and says to restart the coordinator, or reopen a client that
+  kept a key from before a rotation. The `auth: 401` prefix is unchanged, so
+  match on that rather than on the rest of the line.
+
+The [CHANGELOG](../CHANGELOG.md) has every change, including the Security
+entries.
+
+---
+
 ## Upgrading from 0.16.1
 
 This release moves the workspace store to registry schema 11, which adds the
@@ -155,13 +202,54 @@ release cannot start there (`--check-store` answers `live`). After running
 it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
 names `ccs.cli.coherence_coordinator`, end that process with
 `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-upgrade. To go back, stop the coordinator the same way, put the copy in place
+upgrade. If you upgrade first, the `--prepare-for-migration` of 0.17.1 and later
+ends that process for you (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). To go back, stop the coordinator the same way, put the copy in place
 of `.coherence/` as a real directory, not a link to the copy, and reinstall
 the release you ran before.
 
 Putting the copy back forgets every effect-outcome record begun after it was
 taken, so a begin on one of those keys is admitted again. Reconcile those
 effects with their providers before any caller begins one of them again.
+
+### A coordinator a 0.16.1 stop left running
+
+The `--prepare-for-migration` of 0.16.1 and earlier closes the coordinator's
+port but leaves its detached worker running and holding the workspace lock,
+and `.coherence/server.pid` still names the worker's pid and port. If you
+upgrade without ending that worker, the commands of 0.17.1 and later find it.
+Once they confirm it as this workspace's coordinator, as described below:
+
+- `agent-coherence-coordinator --prepare-for-migration` sends it `SIGTERM`,
+  waits up to 15 seconds for the workspace lock to be free, and exits `0` once
+  it is, or `2` if it is not.
+- A start exits `2` at once, naming the worker's pid and port and the command
+  that ends it.
+- `--check-store` still answers `live`, exit `15`, reason
+  `coordinator_running`, and its message names the worker.
+
+A worker is confirmed when `server.pid` names it with a port, the workspace
+lock is held, and the worker has `server.pid` open, as the lock holder does.
+Its command line must be the detached worker's,
+`-m ccs.cli.coherence_coordinator --_daemonized --root` followed by this
+workspace's directory. Only then is it checked for listening: it must listen
+on no TCP socket, and a connection to the port `server.pid` names must be
+refused. So a coordinator that still serves is never ended, even when its port
+line in `server.pid` was edited to name a port nothing listens on.
+
+Just before the signal, `--prepare-for-migration` pins the process and runs
+every check again, so a process that takes the pid in between is not
+signalled. On Linux the signal goes through a pidfd, which needs Linux 5.3 or
+later. macOS has no pidfd: the process start time must match one read again
+just before `kill`, which leaves only the moment between that read and the
+signal.
+
+The command line, open files and sockets are read on Linux and macOS. When the
+pid, the command line or the open files fail a check, when the command line,
+open files or sockets cannot be read, or when the process cannot be pinned,
+`--prepare-for-migration` leaves the process running, says why, prints the
+`ps` and `kill` to run by hand, and exits `2`, and a start and `--check-store`
+answer as before. A coordinator that listens, or whose port answers or does
+not answer in time, is neither ended nor named.
 
 ### The Claude Code plugin
 
@@ -297,7 +385,9 @@ off by default.
   running it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
   names `ccs.cli.coherence_coordinator`, end that process with
   `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-  upgrade.
+  upgrade. From 0.17.1 the command ends such a process itself, once it confirms
+  the process as this workspace's coordinator, and a start or `--check-store`
+  names it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 - `agent-coherence-replay` now checks versions won by compare-and-swap
   commits, so a trace that replayed clean, exit `0`, can now report a version
   regression or a stale read among them and exit `1`. A compare-and-swap that
@@ -572,7 +662,9 @@ To take that copy:
    `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names
    `ccs.cli.coherence_coordinator`, end that process with
    `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy
-   `.coherence/` and upgrade. Do this before upgrading even if you skip the
+   `.coherence/` and upgrade. If you upgrade first, the
+   `--prepare-for-migration` of 0.17.1 and later ends that process for you (see
+   [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). Do this before upgrading even if you skip the
    copy: a 0.14.1 coordinator left running keeps serving the upgraded clients
    until it exits.
 3. Copy the directory with its permissions, for example
@@ -580,7 +672,9 @@ To take that copy:
    `state.db`, and `workspace.db` if you used `agent-coherence-workspace`, with
    any `-wal` and `-shm` files beside them, and the coordinator's secret, so
    keep it as private as the original (see
-   [security.md](security.md#local-config-and-data-files)).
+   [security.md](security.md#local-config-and-data-files)). Restoring the copy
+   brings back the key it holds: if you rotated the key since, rotate it again
+   (see [Rotating the workspace key](#rotating-the-workspace-key)).
 4. Upgrade the package and the plugin. The next client that needs a
    coordinator starts a 0.15.0 one, which migrates the store.
 
@@ -613,7 +707,7 @@ migration: it is one-way.
 | `newer` | 12 | refuse it: a newer build wrote it |
 | `foreign` | 13 | refuse it: the Claude Code plugin's Node coordinator wrote it; a running Node coordinator that holds the workspace lock reads `live` instead |
 | `unusable` | 14 | fail on the store itself; `reason` says how |
-| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below) |
+| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below). When the lock holder is confirmed as this workspace's detached coordinator with nothing listening on its port, a start fails instead, and `message` names it |
 | `cannot_tell` | 16 | unknown: the check could not observe the answer; `reason` says why |
 | `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)), or `.coherence/effect-reconciler.json` cannot be read as one reconciler (see [Naming a reconciler](#naming-a-reconciler)); `message` is the text a start prints, naming the path |
 
@@ -630,7 +724,10 @@ keeps the store at its own schema until it exits, and the next start of this
 build then migrates the store without asking. To learn what that start will
 do, stop the coordinator with `agent-coherence-coordinator
 --prepare-for-migration` (see [Back up `.coherence/` first](#back-up-coherence-first))
-and check again.
+and check again. A detached coordinator of this workspace that holds the lock
+with nothing listening on its port, as the `--prepare-for-migration` of 0.16.1
+and earlier leaves one, makes a start fail rather than join it. The message then names its pid and
+port, and `--prepare-for-migration` ends it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 
 `reason` is `null` for `current`, `fresh` and `will_migrate`. Otherwise it is:
 
@@ -1231,13 +1328,17 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.17.0` released — an effect-outcome record, a basis check that writes one file only while every input is unchanged, and a plain write refused rather than lost while a compare-and-swap commit lands.** A caller that drives a payment, a deploy or a message records it under a key before it fires, so a retry after a timeout or a crash learns that the effect may already have fired instead of firing it again: in process, over HTTP, from `CoherentVolume` and over MCP (`swg_effect_begin`, `swg_effect_settle`). A basis check records the version and registration of every file a decision read, and optionally the hash of its bytes, and `commit_if_basis` writes one file only while all of them are unchanged. On this package's coordinator, a plain `write()` of a strict-mode file made while another session's compare-and-swap commit of it is still reaching disk raises `CommitLanding` and writes nothing; a `remote_endpoint` volume is not guarded. `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names (such a path raises `WorkspacePathRefused`), and `agent-coherence-verify-evidence` checks a signed evidence export offline.
+**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); on a host without `perl` or `flock(1)`, stop the plugin's Node coordinator first, since it runs without the workspace lock there. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+
+This builds on 0.17.0:
+
+**`v0.17.0` — an effect-outcome record, a basis check that writes one file only while every input is unchanged, and a plain write refused rather than lost while a compare-and-swap commit lands.** A caller that drives a payment, a deploy or a message records it under a key before it fires, so a retry after a timeout or a crash learns that the effect may already have fired instead of firing it again: in process, over HTTP, from `CoherentVolume` and over MCP (`swg_effect_begin`, `swg_effect_settle`). A basis check records the version and registration of every file a decision read, and optionally the hash of its bytes, and `commit_if_basis` writes one file only while all of them are unchanged. On this package's coordinator, a plain `write()` of a strict-mode file made while another session's compare-and-swap commit of it is still reaching disk raises `CommitLanding` and writes nothing; a `remote_endpoint` volume is not guarded. `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names (such a path raises `WorkspacePathRefused`), and `agent-coherence-verify-evidence` checks a signed evidence export offline.
 
 A coordinator can also keep its state in a Postgres store you provision; that is experimental and off by default, takes one coordinator per workspace and per Postgres tenant, makes the one Postgres primary a single point of failure that nothing here replicates or fails over, and is refused for a workspace on a disk that folds file names (the macOS default) ([details](#keeping-coordinator-state-in-postgres)).
 
-This builds on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
+0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of this release migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with this release; pair it with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
+**Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of 0.17.0 or later migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
 See [CHANGELOG.md](../CHANGELOG.md) for the full version history and [releases](https://github.com/Cohexa-ai/agent-coherence/releases) for tagged artifacts. Alpha — APIs may change before `v1.0`.
 
@@ -2342,9 +2443,17 @@ It sends nothing and never raises.
 **The coordinator's state directory is never a workspace file.** Every
 `CoherentVolume` method that takes a path raises `WorkspacePathRefused` (from
 `ccs.core.exceptions`, a `CoherenceError` with `reason`
-`"workspace_path_refused"`) for a path that resolves into `.coherence`, in any
-letter case, before it sends anything, and so do `check_basis` and
-`commit_if_basis` for a basis member that names one. The volume also opens
+`"workspace_path_refused"`) for a path that resolves to a name with a
+`.coherence` component, at any depth, in any letter case and with any
+trailing dots or spaces (`kind` `"coordinator_state"`), before it sends anything, and
+so do `check_basis` and
+`commit_if_basis` for a basis member that names one. A `.coherence` below the
+root holds another coordinator's state, so a directory of yours with that
+name, at any depth, is refused too. A file the volume reads that is another
+name, made by a hard link, for a file directly inside `.coherence` is refused
+(`kind` `"state_file_link"`), and so is a hard-linked file when `.coherence`
+cannot be listed; an ordinary hard-linked file is read and written as before.
+The volume also opens
 every file from the root one directory at a time without following a link,
 so a link on the path that its resolve did not follow (one put there since,
 or one that loops) is refused (`kind` `"link_on_path"`), as is the state
@@ -3357,6 +3466,78 @@ warns once and stays detached, the `stale-write-guard-fs` server does not
 start, and `agent-coherence-coordinator` prints one line and exits `2`. To ask
 before a start migrates the store, call
 [`check_store`](#checking-a-store-before-a-coordinator-starts) first.
+
+### Rotating the workspace key
+
+Every request to the workspace's coordinator carries the key in
+`.coherence/hook.secret`, and a coordinator reads that key once, when it
+starts. To retire a key that may have leaked, or that a person or program
+should no longer hold, stop the coordinator, rotate, and start one again:
+
+```bash
+agent-coherence-coordinator --prepare-for-migration
+agent-coherence-coordinator --rotate-secret
+```
+
+```text
+rotate-secret: wrote a new key to /work/repo/.coherence/hook.secret; the next coordinator to start accepts only the new key (the next Claude Code session starts one, or run agent-coherence-coordinator)
+```
+
+The next coordinator to start reads the new key and answers the old one with
+`401`. `--quiet` prints nothing on success. A host calls the same operation
+from Python:
+
+```python
+from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.core.exceptions import SecretRotationRefused, SecretRotationUnconfirmed
+
+try:
+    rotate_secret(root)
+except SecretRotationRefused as refused:  # the old key is still in place
+    print(refused.cause, refused.detail)
+except SecretRotationUnconfirmed as unconfirmed:  # the new key is in place
+    print(unconfirmed.detail)
+```
+
+`rotate_secret` writes a new random key at mode `0600` through a private
+temporary file and a rename, and empties `server.pid`. It never stops,
+restarts or signals a coordinator. It returns `None` once the key is
+replaced. `SecretRotationRefused` leaves the old key in place:
+
+| `SecretRotationRefused.cause` | When |
+|---|---|
+| `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
+| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
+| `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
+
+For a serving coordinator, `detail` names its pid and the stop; branch on
+`cause`, never on the text. A `.coherence` that is a link, or holds one,
+raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
+key still in place. Once the new key is renamed into place the rotation has
+happened. After that, a failed directory sync or a failed close of
+`server.pid` is logged as a warning, not raised. A `server.pid` replaced or
+removed while the rotation runs no longer excludes a start, so a coordinator
+could lock the new file and read the old key: the rotation checks that
+`server.pid` is still the file it locked on each side of the rename. Before
+the rename it refuses with `workspace_lock_unavailable`; after it, it raises
+`SecretRotationUnconfirmed` with the new key in place, since a coordinator
+that started meanwhile may still accept the old key: stop every coordinator
+for the workspace, then start one. It is not a `SecretRotationRefused`, and it
+carries `detail` but no `cause`.
+`agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
+could not confirm the rotation, on one line and exits `2`; outside a git
+repository it exits `1`. Neither the command nor
+the function prints, logs or raises a key.
+
+The Claude Code hooks read the key on every call and the console scripts on
+every run, so they use the new key at once. A `CoherentVolume`, the MCP server
+and a substrate session read it when they attach: reopen them after the
+restart. A backup of `.coherence` holds the key it was taken with, so restoring
+one brings that key back; rotate again after the restore. See
+[security.md](security.md#who-the-coordinator-can-tell-apart) for the plugin's
+coordinator on a host without `perl` or `flock(1)`.
 
 ### `.coherence` must be a real directory
 
@@ -4573,7 +4754,7 @@ Exit codes:
 |---|---|
 | `0` | the verb succeeded (restore: concluded with no member in `conflict` / `target_lost` / `held_unconfirmed`) — never a claim that nothing was overwritten: a restore that put a member back over content committed after the capture also exits `0`, and says so per member in the report |
 | `1` | not in a git repository, or a validation error (no members, a `..` traversal in a member argument), or a typed contention error |
-| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a `.coherence/**` self-target; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
+| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a path with a `.coherence` component at any depth, in any letter case; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
 | `3` | the restore **concluded**, but at least one member ended in `conflict` / `target_lost` / `held_unconfirmed`, or the restore registration was refused — the per-member report on stdout is the truth; the exit code just tells you to read it |
 | `4` | opt-in, and only with `restore --exit-nonzero-on-discarded-content`: the restore concluded clean by the codes above, but at least one member's write discarded content the checkpoint did not hold, or the run holds no record of what that member's write overwrote. Without the flag the same run exits `0`, and both producers of `3` take precedence over it. It is evaluated after the engine returns, so it reports the writes and never prevents one |
 
@@ -8531,8 +8712,9 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
 blindly. The server validates every file URI — path traversal and any access to
-the coordinator's own state directory, named in any letter case or reached
-through a symbolic link, are rejected with `invalid_path` — and fails closed on IO
+a coordinator state directory, named in any letter case at any depth or reached
+through a symbolic link, and a file that is another name (a hard link) for a
+state file, are rejected with `invalid_path` — and fails closed on IO
 errors. The volume then applies the same `.coherence` rule to the path it
 resolves itself and opens that path without following a link. Every path tool
 but `swg_effect_begin` answers the volume's refusal as `invalid_path` too, with
@@ -9753,7 +9935,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |
