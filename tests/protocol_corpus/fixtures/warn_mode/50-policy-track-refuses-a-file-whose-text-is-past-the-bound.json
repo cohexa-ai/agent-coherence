@@ -1,0 +1,57 @@
+{
+  "name": "policy-track-refuses-a-file-whose-text-is-past-the-bound",
+  "description": "tracked.yaml holds 65537 characters of text with each alias written out, much of it outside the Basic Multilingual Plane, so it loads as no entries. Both backends answer 400 saying it is not valid YAML, with the same line and column, and write nothing.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": [
+        [
+          "- \"docs/**\"\n- [&a \"",
+          1
+        ],
+        [
+          "😀",
+          1023
+        ],
+        [
+          "\"",
+          1
+        ],
+        [
+          ", *a",
+          63
+        ],
+        [
+          "]\n- \"",
+          1
+        ],
+        [
+          "b",
+          58
+        ],
+        [
+          "\"\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/track",
+    "body": {
+      "paths": [
+        "ok.md"
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": ".coherence/tracked.yaml is not valid YAML, so it loads as no entries; nothing was written. The parser stopped near line 3, column 3: the text it holds, aliases written out, is longer than 65536 characters. Rewrite it with one entry per line, each a double-quoted string such as - \"*.md\", then retry."
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}
