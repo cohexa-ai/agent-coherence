@@ -264,6 +264,74 @@ def test_verify_bearer_accepts_only_the_exact_key() -> None:
 
 
 # ----------------------------------------------------------------------
+# Idle timer: only a request that passes the Host and bearer checks
+# refreshes it
+# ----------------------------------------------------------------------
+
+
+def _send_and_see_idle_timer_move(
+    coordinator, send: Callable[[], tuple[int, dict]],
+) -> tuple[int, bool]:
+    """Send one request; return its status and whether ``last_request_at``
+    moved. The short sleep first keeps the clock's resolution from hiding a
+    move."""
+    before = coordinator.last_request_at
+    time.sleep(0.05)
+    status, _ = send()
+    return status, coordinator.last_request_at != before
+
+
+def _client_with_authorization(coordinator, authorization: Optional[str]) -> _Client:
+    """A client whose Authorization header is ``authorization``, or absent."""
+    sender = _Client("127.0.0.1", coordinator.port, "")
+    if authorization is None:
+        del sender.headers["Authorization"]
+    else:
+        sender.headers["Authorization"] = authorization
+    return sender
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(None, id="no-bearer"),
+        pytest.param("Bearer not-the-secret", id="wrong-ascii-bearer"),
+        pytest.param("Bearer " + "\u00e9" * 64, id="non-ascii-bearer"),
+    ],
+)
+def test_a_401_leaves_the_idle_timer_alone(coordinator, authorization: Optional[str]) -> None:
+    sender = _client_with_authorization(coordinator, authorization)
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: sender.get("/status"))
+    assert status == 401
+    assert timer_moved is False, "a request refused at the bearer check refreshed the idle timer"
+
+
+def test_a_403_for_a_bad_host_leaves_the_idle_timer_alone(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator,
+        lambda: client.get("/status", headers_override={"Host": "attacker.example.com"}),
+    )
+    assert status == 403
+    assert timer_moved is False, "a request refused at the Host check refreshed the idle timer"
+
+
+def test_an_authenticated_request_refreshes_the_idle_timer(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: client.get("/status"))
+    assert status == 200
+    assert timer_moved is True, "an authenticated request did not refresh the idle timer"
+
+
+def test_an_authenticated_unknown_route_refreshes_the_idle_timer(
+    coordinator, client: _Client,
+) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator, lambda: client.get("/no-such-route"),
+    )
+    assert status == 404
+    assert timer_moved is True, "an authenticated 404 did not refresh the idle timer"
+
+
+# ----------------------------------------------------------------------
 # Routing
 # ----------------------------------------------------------------------
 

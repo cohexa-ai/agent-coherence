@@ -2757,8 +2757,6 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                 self._json(503, {"error": "coordinator shutting down"})
                 return
             try:
-                coordinator.mark_request()
-
                 # Auth + Host check on every endpoint
                 if not verify_host(self.headers.get("Host"), coordinator.host_allowlist):
                     self._json(403, {"error": "host header not allowlisted"})
@@ -2770,6 +2768,9 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     coordinator.record_401()
                     self._json(401, {"error": "missing or invalid bearer token"})
                     return
+                # Only an authenticated request is activity: refused ones must
+                # not keep an otherwise idle coordinator running.
+                coordinator.mark_request()
 
                 # Route. R12 (Unit 6): query string is intentionally
                 # separated from the route key so /status?detail=full

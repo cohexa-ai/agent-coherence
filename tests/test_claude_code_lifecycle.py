@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import http.client
 import multiprocessing as mp
 import os
 import select
@@ -35,6 +36,7 @@ import pytest
 
 import ccs
 from ccs.adapters.claude_code import coordinator_server, lifecycle, state_dir
+from ccs.adapters.claude_code.auth import load_secret
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import (
     CoordinatorHandle,
@@ -354,6 +356,73 @@ def test_idle_shutdown_triggers_and_clears_port(
         assert port_2 > 0
     finally:
         stop_coordinator(workspace)
+
+
+def _get_status_code(port: int, authorization: str) -> int | None:
+    """One ``GET /status``: its status code, or None when nothing answered
+    (the coordinator has stopped)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/status", headers={"Authorization": authorization})
+        return conn.getresponse().status
+    except OSError:
+        return None
+    finally:
+        conn.close()
+
+
+def test_idle_shutdown_is_not_held_off_by_refused_requests(
+    workspace: Path, fast_cfg: LifecycleConfig,
+) -> None:
+    """A coordinator whose only requests fail the bearer check stops after
+    the idle threshold: a refused request is not activity."""
+    port = ensure_coordinator(workspace, config=replace(fast_cfg, idle_shutdown_sec=1.0))
+    assert port > 0
+    stop_sending = threading.Event()
+    statuses: list[int | None] = []
+
+    def send_refused_requests() -> None:
+        while not stop_sending.is_set():
+            statuses.append(_get_status_code(port, "Bearer not-the-secret"))
+            stop_sending.wait(0.1)
+
+    sender = threading.Thread(target=send_refused_requests, daemon=True)
+    sender.start()
+    try:
+        stopped = lifecycle.wait_for_shutdown(workspace, poll_interval_sec=0.05, timeout_sec=10.0)
+    finally:
+        stop_sending.set()
+        sender.join(timeout=10.0)
+        stop_coordinator(workspace)
+    assert stopped is True, "requests refused with 401 kept an idle coordinator running"
+    assert 401 in statuses, "no request reached the bearer check"
+
+
+def test_authenticated_requests_hold_off_idle_shutdown_until_they_end(
+    workspace: Path, fast_cfg: LifecycleConfig,
+) -> None:
+    """Authenticated requests every 0.1 s keep the coordinator answering for
+    twice its idle threshold, and it stops once they end. The threshold is
+    1.5 s, not 0.5 s: the idle clock starts when the server object is built,
+    so a slow first start could stop a 0.5 s coordinator before its first
+    request."""
+    port = ensure_coordinator(workspace, config=replace(fast_cfg, idle_shutdown_sec=1.5))
+    assert port > 0
+    try:
+        secret = load_secret(workspace)
+        assert secret is not None
+        authorization = "Bearer " + secret
+        statuses: list[int | None] = []
+        keep_alive_until = time.monotonic() + 3.0
+        while time.monotonic() < keep_alive_until:
+            statuses.append(_get_status_code(port, authorization))
+            time.sleep(0.1)
+        kept_answering = all(code == 200 for code in statuses)
+        stopped = lifecycle.wait_for_shutdown(workspace, poll_interval_sec=0.05, timeout_sec=10.0)
+    finally:
+        stop_coordinator(workspace)
+    assert kept_answering, "authenticated requests did not keep the coordinator answering"
+    assert stopped is True, "the coordinator did not stop once the requests ended"
 
 
 # ----------------------------------------------------------------------
