@@ -188,6 +188,24 @@ def test_the_owner_section_keeps_one_identity_to_one_process_at_a_time(guide: st
         assert words in owner, words
 
 
+def test_the_owner_section_lets_a_restarted_worker_settle_its_own_keys(guide: str) -> None:
+    """A worker restarted under its slot identity settles the keys its earlier
+    process began; only an owner whose identity nothing can present again
+    needs a named reconciler. Saying a reconciler is the only way would
+    contradict the restart rule and the refusal rows."""
+    owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
+    restart = (
+        "A worker restarted under its slot identity settles the keys its earlier"
+        " process began, once that process is known to have stopped."
+    )
+    assert restart in owner
+    assert (
+        "To settle the keys of a worker known to have stopped whose identity nothing"
+        " can present again" in owner
+    )
+    assert owner.index(restart) < owner.index("name a reconciler (see")
+
+
 _MCP_EFFECT_TOOLS_LEAD = "**Effect tools: `swg_effect_begin` and `swg_effect_settle`.**"
 
 

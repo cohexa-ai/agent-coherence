@@ -6321,7 +6321,11 @@ Every worker derives the key of each retry the same way too, from the effect
 and the retry's number, as in `billing/invoice-0042/charge/2`, never from the
 worker or at random, so two workers retrying one job reach one key.
 
-To settle the keys of a worker known to have stopped, name a reconciler (see
+A worker restarted under its slot identity settles the keys its earlier
+process began, once that process is known to have stopped. To settle the keys
+of a worker known to have stopped whose identity nothing can present again,
+such as one minted per process with `uuid.uuid4()` or the session of a volume
+or an MCP server, name a reconciler (see
 [Naming a reconciler](#naming-a-reconciler)): it settles any key, whoever
 began it, as [Settling a key `rejected`](#settling-a-key-rejected) says.
 Without one, since this release has no way to release them, those keys stay
