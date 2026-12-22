@@ -111,7 +111,7 @@ policy does not cover, such as deletes and replication.
   counted in one line, and the warnings for ignore entries that strict mode
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
-  Node coordinator does not apply these bounds yet.
+  Node coordinator applies the same bounds in plugin releases after 0.8.0.
 - **The S3 bucket policy the library emits requires a conditional write.**
   `conditional_write_bucket_policy` emits two Deny statements over the covered
   keys that bind every principal. One refuses a whole-object write
