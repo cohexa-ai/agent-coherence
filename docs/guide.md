@@ -10282,8 +10282,8 @@ input it depended on changed between the decision and the fire. It reads the
 two CSV files, prints one JSON report of counts, and does nothing else: it
 uses only the Python standard library, opens no network connection and writes
 no file. Where the exports cannot answer, the report says "cannot tell" and
-counts the reason. A missing change history makes the result "cannot tell",
-never "unchanged".
+counts the reason. Without a declared span, a missing change history makes
+the result "cannot tell", never "unchanged".
 
 ```bash
 agent-coherence-action-lookback --actions actions.csv --changes changes.csv \
@@ -10433,14 +10433,17 @@ counts only the first reason that applies, in this order.
 | `change_at_boundary` | A change falls inside the minute, second or fraction `decided_at` or `fired_at` is written to | Check whether the action writes that input itself, or export finer times |
 
 **With no change export.** A changes file holding only its header row still
-gives exact repeat counts, with every action "cannot tell".
+gives exact repeat counts. Leave out `--history-since` and `--history-until`,
+and every action is "cannot tell". A declared span says the changes file holds
+every change in it, so over an empty changes file it counts every input
+"unchanged".
 
 | Exit code | Meaning |
 |---|---|
 | `0` | The report was written, whatever the counts |
 | `1` | Internal error. stderr names only the error's type, and stdout is empty |
 | `2` | Usage error |
-| `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+| `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a field longer than the CSV field limit (131,072 characters), a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
 
 **Limits.**
 

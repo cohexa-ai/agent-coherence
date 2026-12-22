@@ -128,6 +128,10 @@ UNTERMINATED_QUOTE = (ACTIONS_HEADER
                  "changes file: has a row with the wrong number of fields at line 2", id="long-row"),
     pytest.param(UNTERMINATED_QUOTE, SMALL_CHANGES, "actions file: has malformed CSV quoting at line 5",
                  id="unterminated-quote"),
+    pytest.param("operation_id,record_key,decided_at,fired_at,payload\n"
+                 + "zq-op-1,zq-acct-1,2026-01-10T10:00:00Z,2026-01-10T11:00:00Z," + "x" * 200_000 + "\n",
+                 SMALL_CHANGES, "actions file: has a field longer than the CSV field limit at line 2",
+                 id="field-over-the-limit"),
 ])
 def test_an_unreadable_file_exits_4_naming_its_role_and_a_fixed_reason(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], actions: str | bytes, changes: str, expected: str,
@@ -168,6 +172,14 @@ def test_a_trailing_blank_line_is_skipped(tmp_path: Path, capsys: pytest.Capture
     assert code == 0
     assert err == ""
     assert padded == plain
+
+
+def test_blank_header_cells_name_columns_that_are_not_used(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    actions = ("operation_id,record_key,decided_at,fired_at,,\n"
+               "zq-op-1,zq-acct-1,2026-01-10T10:00:00Z,2026-01-10T11:00:00Z,,\n")
+    changes = "input,,record_key,,changed_at\nzq-limit,zq-x,zq-acct-1,zq-y,2026-01-10T10:30:00Z\n"
+    report = _report(capsys, _files(tmp_path, actions, changes) + ["--input", "zq-limit"] + SPAN)
+    assert report["inputs"][0]["changed"] == 1
 
 
 # --- internal errors ----------------------------------------------------------------------------
@@ -388,13 +400,132 @@ def _lookback(tmp_path: Path, capsys: pytest.CaptureFixture[str], actions: str, 
     return _report(capsys, _files(tmp_path, ACTIONS_HEADER + actions, CHANGES_HEADER + changes) + flags)
 
 
-def test_a_change_at_the_decision_time_is_at_a_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+BOTH_KINDS = [
+    pytest.param("--input", "zq-limit", "zq-acct-1", id="per-record"),
+    pytest.param("--global-input", "zq-policy", "", id="global"),
+]
+
+
+@pytest.mark.parametrize(("flag", "name", "record_key"), BOTH_KINDS)
+def test_a_change_at_the_decision_time_is_at_a_boundary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str, name: str, record_key: str,
+) -> None:
     report = _lookback(tmp_path, capsys,
                        _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
-                       _change("zq-limit", "zq-acct-1", "2026-01-10T10:00:00Z"),
-                       ["--input", "zq-limit"] + SPAN)
+                       _change(name, record_key, "2026-01-10T10:00:00Z"),
+                       [flag, name] + SPAN)
     assert _input_reasons(report) == {"change_at_boundary": 1}
     assert report["actions"]["cannot_tell_by_reason"]["input_cannot_tell"] == 1
+
+
+@pytest.mark.parametrize(("changed", "expected"), [
+    pytest.param("2026-01-10T10:00:01Z", "changed", id="a-second-after-the-decision"),
+    pytest.param("2026-01-10T10:59:59Z", "changed", id="a-second-before-the-fire"),
+    pytest.param("2026-01-10T09:59:59Z", "unchanged", id="a-second-before-the-decision"),
+    pytest.param("2026-01-10T11:00:01Z", "unchanged", id="a-second-after-the-fire"),
+])
+def test_a_change_a_second_from_either_end_falls_on_its_own_side(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], changed: str, expected: str,
+) -> None:
+    report = _lookback(tmp_path, capsys,
+                       _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
+                       _change("zq-limit", "zq-acct-1", changed), ["--input", "zq-limit"] + SPAN)
+    assert _input_reasons(report) == {expected: 1}
+
+
+def test_a_span_from_the_decision_to_the_end_of_the_fire_covers_the_action(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    span = ["--history-since", "2026-01-10T10:00:00Z", "--history-until", "2026-01-10T11:00:01Z"]
+    report = _lookback(tmp_path, capsys, _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
+                       "", ["--input", "zq-limit"] + span)
+    assert _input_reasons(report) == {"unchanged": 1}
+
+
+def test_a_fire_a_second_before_its_decision_is_fired_before_decided(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = _lookback(tmp_path, capsys, _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T09:59:59Z"),
+                       "", ["--input", "zq-limit"] + SPAN)
+    reasons = report["actions"]["cannot_tell_by_reason"]
+    assert {reason: count for reason, count in reasons.items() if count} == {"fired_before_decided": 1}
+
+
+def test_a_change_written_to_the_minute_ties_with_a_time_written_to_a_second_inside_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Each change's minute starts before the decision's or the fire's second does.
+    actions = (_one_action("zq-acct-1", "2026-01-10T10:00:30Z", "2026-01-10T11:00:00Z")
+               + _one_action("zq-acct-2", "2026-01-11T10:00:00Z", "2026-01-11T11:00:30Z", "zq-op-2"))
+    changes = (_change("zq-limit", "zq-acct-1", "2026-01-10T10:00Z")
+               + _change("zq-limit", "zq-acct-2", "2026-01-11T11:00Z"))
+    report = _lookback(tmp_path, capsys, actions, changes, ["--input", "zq-limit"] + SPAN)
+    assert _input_reasons(report) == {"change_at_boundary": 2}
+
+
+def test_a_fraction_of_a_second_covers_only_its_last_digit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The decision at .2 covers [.2, .3), so a change at .5 falls after it.
+    report = _lookback(tmp_path, capsys,
+                       _one_action("zq-acct-1", "2026-01-10T10:00:00.2Z", "2026-01-10T11:00:00.25Z"),
+                       _change("zq-limit", "zq-acct-1", "2026-01-10T10:00:00.5Z"), ["--input", "zq-limit"] + SPAN)
+    assert _input_reasons(report) == {"changed": 1}
+    assert report["actions"]["first_fired_at"] == "2026-01-10T11:00:00.250000Z"
+
+
+@pytest.mark.parametrize("span", [pytest.param(SPAN, id="span-declared"), pytest.param([], id="no-span")])
+def test_a_header_only_changes_file_is_cannot_tell_only_without_a_span(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], span: list[str],
+) -> None:
+    report = _lookback(tmp_path, capsys, _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
+                       "", ["--input", "zq-limit"] + span)
+    assert _input_reasons(report) == ({"unchanged": 1} if span else {"history_not_declared": 1})
+
+
+@pytest.mark.parametrize(("flag", "name", "record_key"), BOTH_KINDS)
+def test_change_rows_written_latest_first_are_still_found(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], flag: str, name: str, record_key: str,
+) -> None:
+    changes = _change(name, record_key, "2026-01-10T12:00:00Z") + _change(name, record_key, "2026-01-10T10:30:00Z")
+    report = _lookback(tmp_path, capsys, _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
+                       changes, [flag, name] + SPAN)
+    assert _input_reasons(report) == {"changed": 1}
+
+
+def test_repeated_change_rows_are_each_counted_and_tie_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    changes = (_change("zq-limit", "zq-acct-1", "2026-01-10T11:00Z") * 200
+               + _change("zq-policy", "", "2026-01-10T11:00Z") * 200)
+    report = _lookback(tmp_path, capsys, _one_action("zq-acct-1", "2026-01-10T10:00:00Z", "2026-01-10T11:00:30Z"),
+                       changes, ["--input", "zq-limit", "--global-input", "zq-policy"] + SPAN)
+    assert [_input_reasons(report, position) for position in (0, 1)] == [{"change_at_boundary": 1}] * 2
+    assert [entry["change_rows"] for entry in report["inputs"]] == [200, 200]
+
+
+def test_the_change_index_keeps_a_repeated_span_once() -> None:
+    # Every action inside the span's minute would walk each repeat again.
+    span = lookback.Span(0, 60_000_000)
+    index = lookback._ChangeIndex(lookback.Declared("zq-limit", is_global=False))
+    for _ in range(3):
+        index.add("zq-acct-1", span)
+        index.add("", span)
+    index.sort()
+    kept_once = index.by_key == {"zq-acct-1": [span]} and index.shared == [span]
+    assert kept_once, "a repeated span was kept more than once"
+    assert index.change_rows == 6
+
+
+def test_padded_record_keys_and_operation_ids_match_after_trimming(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    actions = (_one_action(" zq-acct-1 ", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z", " zq-op-1")
+               + _one_action("zq-acct-2", "2026-01-11T10:00:00Z", "2026-01-11T11:00:00Z", "zq-op-1 "))
+    report = _lookback(tmp_path, capsys, actions, _change("zq-limit", "zq-acct-1", "2026-01-10T10:30:00Z"),
+                       ["--input", "zq-limit"] + SPAN)
+    assert _input_reasons(report) == {"changed": 1, "unchanged": 1}
+    assert report["repeats"]["operation_ids_fired_more_than_once"] == 1
 
 
 def test_a_change_inside_the_minute_a_time_is_written_to_is_at_a_boundary(

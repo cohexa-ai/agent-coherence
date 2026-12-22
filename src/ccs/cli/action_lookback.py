@@ -25,8 +25,9 @@ Exit codes:
   only the error's type, and stdout stays empty.
 - ``2`` usage error (from argparse).
 - ``4`` an input file could not be read: missing or unreadable, not UTF-8,
-  malformed CSV quoting, a required column missing, a header name repeated, or
-  a row with the wrong number of fields. stderr names the file's role and the
+  malformed CSV quoting, a field longer than the CSV field limit (131,072
+  characters), a required column missing, a header name repeated, or a row
+  with the wrong number of fields. stderr names the file's role and the
   reason, never a cell, and stdout stays empty.
 """
 
@@ -150,9 +151,9 @@ class _ChangeIndex:
             self.unreadable_keys.add(record_key)
 
     def sort(self) -> None:
-        self.shared.sort()
-        for spans in self.by_key.values():
-            spans.sort()
+        # Only whether a span is present counts, and each repeat of one would be walked again for every action.
+        self.shared = sorted(set(self.shared))
+        self.by_key = {key: sorted(set(spans)) for key, spans in self.by_key.items()}
 
     def applying(self, record_key: str) -> list[Span]:
         return self.shared if self.declared.is_global else self.by_key.get(record_key, [])
@@ -269,15 +270,24 @@ def _read_table(path: Path, role: str, required: tuple[str, ...]) -> _Table:
         with open(path, encoding="utf-8-sig", newline="") as handle:
             reader = csv.reader(handle, strict=True)
             try:
-                columns = _columns(next(reader, []), role, required)
-                return _Table(columns, list(_rows(reader, role, len(columns))))
-            except csv.Error:
-                raise _Unreadable(role, "has malformed CSV quoting", reader.line_num) from None
+                header = next(reader, [])
+                columns = _columns(header, role, required)
+                # The header's own width: blank column names collapse into one key of ``columns``.
+                return _Table(columns, list(_rows(reader, role, len(header))))
+            except csv.Error as exc:
+                raise _Unreadable(role, _csv_reason(exc), reader.line_num) from None
     except UnicodeDecodeError:
         # No line number: a streaming decode fails hundreds of lines before the line that holds the bytes.
         raise _Unreadable(role, "is not UTF-8 text") from None
     except OSError:
         raise _Unreadable(role, "cannot be read") from None
+
+
+def _csv_reason(error: csv.Error) -> str:
+    # The error's text is matched, never printed: another csv error's text can quote the file.
+    if str(error).startswith("field larger than field limit"):
+        return "has a field longer than the CSV field limit"
+    return "has malformed CSV quoting"
 
 
 def _columns(header: list[str], role: str, required: tuple[str, ...]) -> dict[str, int]:
