@@ -254,6 +254,16 @@ def test_verify_bearer_refuses_against_a_non_ascii_key_without_raising() -> None
     assert is_accepted is False, "an ASCII bearer must not match a non-ASCII key"
 
 
+def test_verify_bearer_compares_a_non_ascii_key_like_any_other() -> None:
+    """A non-ASCII key is not refused outright: the exact key matches, and a
+    bearer one character off does not."""
+    non_ascii_key = "\u00e9" * 63 + "a"
+    accepts_exact = verify_bearer("Bearer " + non_ascii_key, non_ascii_key)
+    accepts_near = verify_bearer("Bearer " + "\u00e9" * 63 + "b", non_ascii_key)
+    assert accepts_exact is True, "the exact non-ASCII key must be accepted"
+    assert accepts_near is False, "a bearer one character off must be refused"
+
+
 def test_verify_bearer_refuses_a_lone_surrogate_without_raising() -> None:
     is_accepted = verify_bearer("Bearer " + "\ud800" * 64, _TEST_KEY)
     assert is_accepted is False, "a bearer holding a lone surrogate must be refused"
@@ -5814,6 +5824,50 @@ def test_ensure_secret_removes_a_new_key_whose_flush_fails_and_raises(
 
     with monkeypatch.context() as flush_patch:
         flush_patch.setattr(file_sync, "flush_to_disk", failing_flush)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+class _CloseRaisesAfterClosing:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret``: its close
+    closes the file, then raises as a close that fails to write back would."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_CloseRaisesAfterClosing":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._inner.close()
+        raise OSError(errno.EIO, "injected")
+
+
+def test_ensure_secret_removes_a_new_key_whose_close_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that fails after the key was flushed still removes the file and
+    raises, as the docs say for a failed write, flush or close."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+    real_fdopen = os.fdopen
+
+    def fdopen_whose_close_fails(fd: int, *args: Any, **kwargs: Any) -> Any:
+        return _CloseRaisesAfterClosing(real_fdopen(fd, *args, **kwargs))
+
+    with monkeypatch.context() as close_patch:
+        close_patch.setattr(os, "fdopen", fdopen_whose_close_fails)
         with pytest.raises(OSError) as raised:
             ensure_secret(tmp_path)
     assert raised.value.errno == errno.EIO

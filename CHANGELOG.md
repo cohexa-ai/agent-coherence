@@ -116,7 +116,8 @@ policy does not cover, such as deletes and replication.
   closed, `auth_401_total` did not count it and the server printed a
   traceback. Both sides are now compared as UTF-8 bytes, so the request gets
   the usual `401` and is counted. A `hook.secret` edited to hold a non-ASCII
-  character makes every bearer a mismatch instead of breaking every request.
+  character no longer breaks every request: a bearer that is not exactly that
+  key gets `401`.
 - **Refused requests no longer keep an idle coordinator running.** A request
   refused at the Host check (`403`) or for a missing or wrong key (`401`),
   such as one from a client still holding a key a rotation retired, refreshed

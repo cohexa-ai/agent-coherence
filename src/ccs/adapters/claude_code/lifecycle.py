@@ -151,7 +151,8 @@ class LifecycleConfig:
     covers it.
     """
 
-    #: Wall-clock seconds of inactivity before the coordinator self-stops.
+    #: Wall-clock seconds without an authenticated request before the
+    #: coordinator self-stops.
     #: 0 disables idle shutdown (tests, long-running benchmarks).
     idle_shutdown_sec: float = 900.0
 

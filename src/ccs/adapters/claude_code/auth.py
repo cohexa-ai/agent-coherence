@@ -291,9 +291,6 @@ def ensure_secret(coordinator_root: Path) -> str:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(new_token + "\n")
-                # Hand the key to the file before the disk flush: flushing
-                # first would sync an empty file and keep it empty for about
-                # as long as a racing start waits before it gives up.
                 f.flush()
                 # A racing start can read the key here and keep serving it
                 # after a failed flush removes the file, so its clients get
@@ -309,8 +306,6 @@ def ensure_secret(coordinator_root: Path) -> str:
         try:
             file_sync.sync_directory(coherence_dir)
         except OSError as exc:
-            # The key is readable once its file is closed, and a retry would
-            # find it and sync nothing, so this is a warning, not an error.
             logger.warning(
                 "generated shared secret at %s, but syncing %s failed (%s); after a power loss the file "
                 "could be missing, and the next start would write a new key",
@@ -612,8 +607,8 @@ def verify_bearer(authorization_header: str | None, expected_secret: str) -> boo
     Both sides are compared as UTF-8 bytes: :func:`hmac.compare_digest`
     raises on a ``str`` holding a non-ASCII character, on either side, which
     would drop the request unanswered instead of refusing it. Encoding with
-    ``surrogatepass`` cannot fail, so a non-ASCII bearer or key is simply a
-    mismatch."""
+    ``surrogatepass`` cannot fail, so a non-ASCII bearer or key is compared
+    like any other: refused unless it equals the key."""
     if not authorization_header:
         return False
     if not authorization_header.startswith(_BEARER_PREFIX):

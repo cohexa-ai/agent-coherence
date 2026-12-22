@@ -1364,7 +1364,7 @@ class CoordinatorHTTPServer:
         self._last_request_at = self._started_at
         self._shutting_down = False
         self._shutdown_sequence: Callable[[], object] | None = None
-        # ADV-001 (fix): "draining" is a halfway state between
+        # "draining" is a halfway state between
         # serving and shutting_down. While true, new pre-edit requests are
         # rejected (would mint an EXCLUSIVE that the agent can never
         # post-edit since shutdown is imminent). All other endpoints —
@@ -1974,8 +1974,8 @@ class CoordinatorHTTPServer:
 
     @property
     def last_request_at(self) -> float:
-        """Monotonic reference point of the most recent request (or server
-        start if none yet). NOT a wall-clock timestamp — do not emit on the
+        """Monotonic reference point of the most recent request that passed
+        the Host and bearer checks (or server start if none yet). NOT a wall-clock timestamp — do not emit on the
         wire or convert to ISO (finding L5).
 
         P3 ce-review fix #39 (kieran-python): the idle-shutdown loop in
@@ -1986,7 +1986,8 @@ class CoordinatorHTTPServer:
 
     @property
     def idle_seconds(self) -> float:
-        """Monotonic seconds since the most recent request (NTP-/suspend-safe)."""
+        """Monotonic seconds since the most recent request that passed the
+        Host and bearer checks (NTP-/suspend-safe)."""
         return time.monotonic() - self._last_request_at
 
     @property
@@ -2768,8 +2769,6 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     coordinator.record_401()
                     self._json(401, {"error": "missing or invalid bearer token"})
                     return
-                # Only an authenticated request is activity: refused ones must
-                # not keep an otherwise idle coordinator running.
                 coordinator.mark_request()
 
                 # Route. R12 (Unit 6): query string is intentionally
@@ -2787,7 +2786,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     if handler is None:
                         self._json(404, {"error": f"unknown route {method} {route_path}"})
                         return
-                    # ADV-001: while the coordinator drains before it stops,
+                    # While the coordinator drains before it stops,
                     # reject NEW write-initiation requests (pre-edit) with a
                     # structured error the agent can see. Existing in-flight
                     # pre-edit→post-edit chains are allowed to complete (the
@@ -4261,7 +4260,7 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Require-class, like ``/hooks/post-edit-cas``: the commit is attributed to
     the agent the caller-principal gate admits, and it has no untracked fast
-    path (an untracked target holds). Refused during a migration drain."""
+    path (an untracked target holds). Refused while the coordinator drains before it stops."""
     body = req._read_json()
     if body is None:
         return
@@ -4652,7 +4651,7 @@ def _handle_effect_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     in. A refused input is HTTP 400 ``{"error", "reason":
     "effect_input_invalid", "input"}``. An answer that may have landed is
     ``{"ok": false, "degraded": true, "reason": "commit_unconfirmed",
-    "held_by"}``. Registers no session. Refused during a migration drain."""
+    "held_by"}``. Registers no session. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_BEGIN)
 
 
@@ -4664,7 +4663,7 @@ def _handle_effect_settle(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     ``{"ok": true, "record"}`` or ``{"ok": false, "reason", "record"}``.
     While a reconciler is named only it settles; while none is, only the
     identity that began the key. 400 and the degraded answer as for
-    :func:`_handle_effect_begin`. Refused during a migration drain."""
+    :func:`_handle_effect_begin`. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_SETTLE)
 
 
@@ -4674,7 +4673,7 @@ def _handle_effect_record(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     Request: ``{session_id, agent_id?, key}``. Answers, HTTP 200: ``{"ok":
     true, "record"}``, or ``{"ok": false, "reason": "effect_not_found",
     "record": null}`` for a key never begun; cut short, ``{"ok": false,
-    "degraded": true}``. Writes nothing and serves during a migration drain."""
+    "degraded": true}``. Writes nothing and serves while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_RECORD)
 
 
@@ -9306,9 +9305,6 @@ DRAIN_REFUSAL_ERROR = (
     "coordinator is stopping; it refused this request and recorded nothing. "
     "Retry once a coordinator serves this workspace again."
 )
-"""The ``503`` body for a write initiation that arrives while the coordinator
-drains before it stops. It names no reason: the same drain runs before a
-backend migration and before a key rotation."""
 
 MIGRATION_DRAIN_TIMEOUT_SEC = 5.0
 """ADV-001: how long the migration handler waits for in-flight non-pre-edit
@@ -9334,7 +9330,7 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
 
     1. Flip ``coordinator._migration_draining = True``. Dispatcher
        starts rejecting NEW write initiations (``_MIGRATION_REJECTED_ROUTES``)
-       with HTTP 503 and ``DRAIN_REFUSAL_ERROR``, which names no reason.
+       with HTTP 503 and ``DRAIN_REFUSAL_ERROR``.
        Other endpoints (post-edit, pre-read, session-stop, /status,
        policy mutations) continue to serve so in-flight chains can
        finish naturally.
@@ -9538,13 +9534,13 @@ _ROUTES: dict[tuple[str, str], Callable] = {
     ("POST", "/handoff/withdraw"): _handle_handoff_withdraw,
     # The basis check and the commit under a basis. Registered HERE so they
     # ride the one dispatcher seam. The check initiates no write and serves
-    # during a migration drain; the commit is a version-bumping write and is
+    # while the coordinator drains before it stops; the commit is a version-bumping write and is
     # refused then. Python-only: the Node backend answers them 404.
     _BASIS_CHECK_ROUTE: _handle_basis_check,
     _BASIS_COMMIT_ROUTE: _handle_basis_commit,
     # The effect-outcome record: begin, settle and read a key. Registered HERE
     # so they ride the one dispatcher seam. Begin and settle write and are
-    # refused during a migration drain; the read serves. Python-only: the
+    # refused while the coordinator drains before it stops; the read serves. Python-only: the
     # Node backend answers them 404.
     _EFFECT_BEGIN_ROUTE: _handle_effect_begin,
     _EFFECT_SETTLE_ROUTE: _handle_effect_settle,

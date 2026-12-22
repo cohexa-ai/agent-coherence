@@ -36,7 +36,7 @@ import pytest
 
 import ccs
 from ccs.adapters.claude_code import coordinator_server, lifecycle, state_dir
-from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import (
     CoordinatorHandle,
@@ -375,8 +375,11 @@ def test_idle_shutdown_is_not_held_off_by_refused_requests(
     workspace: Path, fast_cfg: LifecycleConfig,
 ) -> None:
     """A coordinator whose only requests fail the bearer check stops after
-    the idle threshold: a refused request is not activity."""
-    port = ensure_coordinator(workspace, config=replace(fast_cfg, idle_shutdown_sec=1.0))
+    the idle threshold: a refused request is not activity. The key is made
+    first so its disk flush stays out of the start, which the idle clock
+    already counts."""
+    ensure_secret(workspace)
+    port = ensure_coordinator(workspace, config=replace(fast_cfg, idle_shutdown_sec=1.5))
     assert port > 0
     stop_sending = threading.Event()
     statuses: list[int | None] = []
@@ -405,7 +408,8 @@ def test_authenticated_requests_hold_off_idle_shutdown_until_they_end(
     twice its idle threshold, and it stops once they end. The threshold is
     1.5 s, not 0.5 s: the idle clock starts when the server object is built,
     so a slow first start could stop a 0.5 s coordinator before its first
-    request."""
+    request. The key is made first so its disk flush stays out of the start."""
+    ensure_secret(workspace)
     port = ensure_coordinator(workspace, config=replace(fast_cfg, idle_shutdown_sec=1.5))
     assert port > 0
     try:

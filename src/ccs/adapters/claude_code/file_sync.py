@@ -3,8 +3,6 @@
 
 """Put a file's bytes, and a directory's entries, on stable storage.
 
-The first write of ``.coherence/hook.secret`` and a key rotation both use
-these helpers, so a test that patches one of them here reaches every call.
 Every client imports the key code, so this module imports, and its callers
 import, on a platform without ``fcntl``.
 """
