@@ -307,7 +307,10 @@ def real_s3_client():
 
     Requires ``CCS_REAL_S3_BUCKET`` to have VERSIONING ENABLED;
     ``CCS_REAL_S3_OBJECT_LOCK=1`` declares the bucket also has Object Lock
-    (upgrading the pin declaration the DECLARED scenarios verify).
+    (upgrading the pin declaration the DECLARED scenarios verify). The keys
+    this arm writes must not be covered by the bucket policy
+    ``conditional_write_bucket_policy`` emits: the scenario seams write without
+    a conditional header, and that policy refuses them.
     """
     bucket = os.environ.get("CCS_REAL_S3_BUCKET")
     if not bucket:
