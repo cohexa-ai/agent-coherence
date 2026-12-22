@@ -10163,15 +10163,15 @@ longer than 65536 characters with each alias of a string written out as the
 text it stands for, or that declares its own tag handle with a `%TAG`
 directive. A policy file is a flat list, so a valid one never comes near any
 of these; within 64 KiB, only aliases can take a file's text past 65536
-characters. The Claude Code plugin's Node coordinator and Node hook client
-apply the same cap and the same four refusals in plugin releases after
-0.8.0. An entry that is not a string counts as rejected by its type name,
+characters. An entry that is not a string counts as rejected by its type name,
 such as `<int>`, and a file holding a value PyYAML cannot build loads as no
 entries, like a file that is not valid YAML. The coordinator logs at most ten rejected entries of a file
 one by one, each as at most its first 200 characters and its length, then
 counts the rest in one line; the rejected count includes every one. A start
 loads the files as they are, so when `tracked.yaml` is the rejected file, a
 strict path whose tracked entry was in it is not strict after the next start.
+The Claude Code plugin's Node coordinator and Node hook client apply the same
+cap and the same four refusals in plugin releases after 0.8.0.
 
 **Escaping.** Every string these commands print from a coordinator answer
 (paths, session names, states, reclaim triggers, handoff statuses, counter
