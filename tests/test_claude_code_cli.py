@@ -4636,6 +4636,9 @@ def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(
     rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
 
     captured = capsys.readouterr()
+    # Checked first: a failing assert on the text below would print it.
+    leaked = _carries_a_key(captured.out + captured.err, load_secret(elsewhere))
+    assert not leaked, "a key appears in the command's output"
     assert rc == 2
     assert ".coherence" in captured.err
     assert "Traceback" not in captured.err

@@ -249,6 +249,51 @@ def test_a_failed_directory_sync_after_the_rename_keeps_the_new_key_and_warns(
     assert str(keyed / ".coherence") in messages[0]
 
 
+def _fail_closing_server_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the close of the rotation's ``server.pid`` descriptor fail after
+    it has really closed, as a close that reports a deferred write error does."""
+    real_open, real_close = secret_rotation._open_pidfile, os.close
+    opened: list[int] = []
+
+    def recording_open(path: Path) -> int | None:
+        fd = real_open(path)
+        if fd is not None:
+            opened.append(fd)
+        return fd
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in opened:
+            opened.remove(fd)
+            raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(secret_rotation, "_open_pidfile", recording_open)
+    monkeypatch.setattr(os, "close", failing_close)
+
+
+def test_a_failed_close_of_server_pid_after_the_rename_keeps_the_new_key_and_warns(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="ccs")
+    before = _digests(keyed)["hook.secret"]
+    _fail_closing_server_pid(monkeypatch)
+    rotate_secret(keyed)
+    assert _digests(keyed)["hook.secret"] != before
+    new_key = load_secret(keyed)
+    messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    leaked = any(new_key and new_key in message for message in messages)
+    assert not leaked, "the warning carries the key"
+    assert len(messages) == 1
+    assert str(keyed / ".coherence" / "server.pid") in messages[0]
+
+
+def test_a_failed_close_of_server_pid_keeps_the_refusal(keyed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fail_closing_server_pid(monkeypatch)
+    monkeypatch.setattr(fcntl, "flock", _no_lock_support)
+    refusal = _refused(keyed)
+    assert refusal.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+
+
 def test_a_rotation_removes_a_temporary_key_file_an_interrupted_rotation_left(keyed: Path) -> None:
     coherence = keyed / ".coherence"
     left = coherence / "hook.secret.0123456789abcdef.tmp"

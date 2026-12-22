@@ -3463,8 +3463,8 @@ For a serving coordinator, `detail` names its pid and the stop; branch on
 `cause`, never on the text. A `.coherence` that is a link, or holds one,
 raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
 key still in place. Once the new key is renamed into place the rotation has
-happened: a failed directory sync after that is logged as a warning, not
-raised.
+happened: a failed directory sync, or a failed close of `server.pid`, after
+that is logged as a warning, not raised.
 `agent-coherence-coordinator --rotate-secret` prints the refusal on one line
 and exits `2`; outside a git repository it exits `1`. Neither the command nor
 the function prints, logs or raises a key.

@@ -19,7 +19,8 @@ at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
 directory is synced after the rename. A failure before the rename keeps the
 old key and leaves no temporary file; a temporary file a killed rotation left
 is removed by the next one. Once the rename returns the new key is in place,
-so a failed directory sync after it is logged as a warning, not raised.
+so a failed directory sync or a failed close of ``server.pid`` after it is
+logged as a warning, not raised.
 """
 
 from __future__ import annotations
@@ -113,7 +114,17 @@ def rotate_secret(coordinator_root: Path) -> None:
     finally:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
+        _close_pid_file(fd, pid_file)
+
+
+def _close_pid_file(fd: int, pid_file: Path) -> None:
+    """Runs after the rename on success, and after a refusal otherwise, so a
+    failed close is logged rather than raised: raising would report a rotation
+    that happened as failed, or replace the refusal that explains why not."""
+    try:
         os.close(fd)
+    except OSError as exc:
+        logger.warning("rotate-secret: closing %s failed (%s)", pid_file, exc.strerror or exc)
 
 
 def _lock_or_refuse(fd: int, root: Path, pid_file: Path) -> None:
