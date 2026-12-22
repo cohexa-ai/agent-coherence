@@ -17,7 +17,9 @@ import json
 import logging
 import os
 import pickle
+import re
 import sqlite3
+import stat
 import statistics
 import sys
 import threading
@@ -32,8 +34,9 @@ from urllib import request as urlrequest
 import pytest
 import yaml
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code import policy as policy_module
-from ccs.adapters.claude_code.auth import load_secret, verify_bearer
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret, verify_bearer
 from ccs.adapters.claude_code.coordinator_server import (
     _SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
     MAX_POLICY_PATHS_PER_REQUEST,
@@ -5706,6 +5709,144 @@ def test_ensure_secret_never_reads_the_secret_of_a_linked_coherence(tmp_path: Pa
     )
     assert sorted(os.listdir(elsewhere)) == ["hook.secret"]
     assert (elsewhere / "hook.secret").read_bytes() == TARGET_BYTES
+
+
+# ----------------------------------------------------------------------
+# The first key reaches stable storage before ensure_secret returns
+# ----------------------------------------------------------------------
+
+_KEY_LINE = re.compile(rb"[0-9a-f]{64}\n")
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+class _RecordsItsClose:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret`` and records its close."""
+
+    def __init__(self, inner: Any, events: list[tuple[object, ...]]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_RecordsItsClose":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._inner.closed:
+            self._inner.close()
+            self._events.append(("close", "file"))
+
+
+def _record_first_key_syncs(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[tuple[object, ...]]:
+    """Record, keyed by inode, each disk flush of ``hook.secret`` (with whether
+    the file then held a whole key line) or of ``.coherence``, and the close of
+    the file ``ensure_secret`` writes the key through."""
+    coherence_dir = root / ".coherence"
+    secret_path = coherence_dir / "hook.secret"
+    events: list[tuple[object, ...]] = []
+    real_flush, real_fdopen = file_sync.flush_to_disk, os.fdopen
+
+    def recording_flush(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == _inode(coherence_dir):
+            events.append(("flush", "directory"))
+        elif secret_path.exists() and (info.st_dev, info.st_ino) == _inode(secret_path):
+            with open(secret_path, "rb") as reader:
+                same_file = os.fstat(reader.fileno()).st_ino == info.st_ino
+                content = reader.read()
+            events.append(("flush", "file", len(content), same_file and _KEY_LINE.fullmatch(content) is not None))
+        real_flush(fd)
+
+    def recording_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        opened = real_fdopen(fd, *args, **kwargs)
+        if secret_path.exists() and os.fstat(fd).st_ino == secret_path.stat().st_ino:
+            return _RecordsItsClose(opened, events)
+        return opened
+
+    monkeypatch.setattr(file_sync, "flush_to_disk", recording_flush)
+    monkeypatch.setattr(os, "fdopen", recording_fdopen)
+    return events
+
+
+def test_ensure_secret_flushes_a_whole_new_key_before_closing_it_then_syncs_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first key flushed to disk once, while the file holds all 65 bytes
+    and is still open, and ``.coherence`` synced after it.
+
+    Prevents a power loss soon after a first start leaving an empty or missing
+    ``hook.secret``, which every later start refuses or replaces."""
+    events = _record_first_key_syncs(monkeypatch, tmp_path)
+    token = ensure_secret(tmp_path)
+    written = (tmp_path / ".coherence" / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert written, "hook.secret does not hold the returned key"
+    assert events == [("flush", "file", 65, True), ("close", "file"), ("flush", "directory")]
+
+
+def test_ensure_secret_syncs_nothing_for_a_key_already_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = ensure_secret(tmp_path)
+    synced: list[str] = []
+    monkeypatch.setattr(file_sync, "flush_to_disk", lambda fd: synced.append("flush"))
+    monkeypatch.setattr(file_sync, "sync_directory", lambda directory: synced.append("directory"))
+    same = ensure_secret(tmp_path) == first
+    assert same, "a second call returned a different key"
+    assert synced == []
+
+
+def test_ensure_secret_removes_a_new_key_whose_flush_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prevents a start that reports a failure leaving behind a key that was
+    never put on stable storage; the next call writes a fresh one."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+
+    def failing_flush(fd: int) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as flush_patch:
+        flush_patch.setattr(file_sync, "flush_to_disk", failing_flush)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+def test_ensure_secret_keeps_and_returns_a_new_key_when_the_directory_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The key is readable once its file is closed, and a retry would take the
+    path that syncs nothing, so a failed sync of ``.coherence`` is a warning
+    that names it, not an error."""
+    caplog.set_level(logging.DEBUG, logger="ccs")
+    coherence_dir = tmp_path / ".coherence"
+
+    def failing_sync(directory: Path) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(file_sync, "sync_directory", failing_sync)
+    token = ensure_secret(tmp_path)
+    kept = (coherence_dir / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert kept, "hook.secret does not hold the returned key"
+    leaked = any(token in record.getMessage() for record in caplog.records)
+    assert not leaked, "a log record carries the key"
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    # The key file's path starts with the directory's, so look past it.
+    names_the_directory = str(coherence_dir) in warnings[0].replace(str(coherence_dir / "hook.secret"), "")
+    assert names_the_directory, "the warning does not name .coherence"
+    assert "injected" in warnings[0]
 
 
 # ----------------------------------------------------------------------

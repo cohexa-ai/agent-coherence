@@ -37,6 +37,7 @@ import stat
 import time
 from pathlib import Path
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code.regular_file import ReadStatus, open_regular, read_state_file
 from ccs.adapters.claude_code.state_dir import names_a_state_file, state_file_link_refusal
 
@@ -238,6 +239,13 @@ def ensure_secret(coordinator_root: Path) -> str:
     a ``hook.secret`` that is a symlink, or one in a ``.coherence`` that is
     (#498).
 
+    A new key is on stable storage before this returns: its file is flushed
+    to disk while it holds the whole key and before it is closed, then
+    ``.coherence`` is synced. If writing, flushing or closing the new file
+    fails, the file is removed and the ``OSError`` raised. If only the sync
+    of ``.coherence`` fails, a warning naming it is logged and the key is
+    still returned. A key already there is returned without a sync.
+
     R11 (Unit 6): the empty-file recovery branch is now a bounded
     O_EXCL retry loop instead of the prior O_TRUNC re-write. The
     O_TRUNC path could clobber a concurrent spawn's valid secret in
@@ -283,12 +291,33 @@ def ensure_secret(coordinator_root: Path) -> str:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(new_token + "\n")
+                # Hand the key to the file before the disk flush: flushing
+                # first would sync an empty file and keep it empty for about
+                # as long as a racing start waits before it gives up.
+                f.flush()
+                # A racing start can read the key here and keep serving it
+                # after a failed flush removes the file, so its clients get
+                # 401 until it restarts. Starts through the library hold the
+                # workspace lock; only a start without it can race here.
+                file_sync.flush_to_disk(f.fileno())
         except BaseException:
             # This call created the file, so no other process is writing it.
             # Left empty, it would make every later start refuse it (#488).
             with contextlib.suppress(OSError):
                 os.unlink(secret_path)
             raise
+        try:
+            file_sync.sync_directory(coherence_dir)
+        except OSError as exc:
+            # The key is readable once its file is closed, and a retry would
+            # find it and sync nothing, so this is a warning, not an error.
+            logger.warning(
+                "generated shared secret at %s, but syncing %s failed (%s); after a power loss the file "
+                "could be missing, and the next start would write a new key",
+                secret_path,
+                coherence_dir,
+                exc.strerror or exc,
+            )
         logger.info("generated shared secret at %s", secret_path)
         return new_token
 
