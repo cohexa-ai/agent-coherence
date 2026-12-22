@@ -829,6 +829,8 @@ SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
 ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
 ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
 ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
+#: The workspace lock could not be taken, or a check made under it could not
+#: tell whether a coordinator serves.
 ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
 ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
 SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(

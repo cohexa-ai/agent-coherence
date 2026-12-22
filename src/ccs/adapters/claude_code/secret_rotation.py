@@ -31,15 +31,17 @@ from pathlib import Path
 
 from ccs.adapters.claude_code.auth import SECRET_BYTES, SECRET_FILENAME
 from ccs.adapters.claude_code.coordinator_pin import (
+    PID_FILE_MAX_BYTES,
     PID_FILE_NAME,
     PidFileLines,
     lines_of,
+    parse_pid_file,
     pid_is_alive,
     read_pid_file,
 )
 from ccs.adapters.claude_code.lifecycle import _inode_matches, _open_pidfile
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
-from ccs.adapters.claude_code.store_check import store_is_held
+from ccs.adapters.claude_code.store_check import store_writer_lock_held
 from ccs.coordinator.sqlite_registry import LOCK_CONTENDED_ERRNOS
 from ccs.core.exceptions import (
     ROTATION_CAUSE_COORDINATOR_RUNNING,
@@ -93,7 +95,7 @@ def rotate_secret(coordinator_root: Path) -> None:
         raise SecretRotationRefused(ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, f"{pid_file} cannot be opened")
     try:
         _lock_or_refuse(fd, root, pid_file)
-        _refuse_while_serving(root, pid_file)
+        _refuse_while_serving(fd, root, pid_file)
         os.ftruncate(fd, 0)
         _write_new_key(coherence_dir)
     finally:
@@ -125,17 +127,45 @@ def _lock_or_refuse(fd: int, root: Path, pid_file: Path) -> None:
         )
 
 
-def _refuse_while_serving(root: Path, pid_file: Path) -> None:
+def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> None:
     """Under the lock: refuse when a coordinator that takes no lock still
     serves, as the plugin's Node coordinator does on a host without a flock
     helper, or when a process holds the store's writer lock, as a coordinator
-    whose ``server.pid`` was removed while it ran still does."""
-    lines = _pid_lines(pid_file)
+    whose ``server.pid`` was removed while it ran still does. A check that
+    cannot tell refuses too."""
+    lines = _locked_pid_lines(fd, pid_file)
     if lines.backend is not None and lines.pid is not None and pid_is_alive(lines.pid):
         refusal = _unlocked_node_refusal(pid_file, lines.pid)
         raise SecretRotationRefused(ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, refusal)
-    if store_is_held(root):
+    store_held = store_writer_lock_held(root)
+    if store_held is None:
+        raise SecretRotationRefused(
+            ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+            f"cannot tell whether a process holds the writer lock of {root / '.coherence' / 'state.db'}; "
+            "check that this user can read .coherence, then rotate again",
+        )
+    if store_held:
         raise SecretRotationRefused(ROTATION_CAUSE_COORDINATOR_RUNNING, _held_store_refusal(root, pid_file))
+
+
+def _locked_pid_lines(fd: int, pid_file: Path) -> PidFileLines:
+    """``server.pid`` as read through the locked ``fd``. Empty, or the lines a
+    coordinator writes; anything else may name a coordinator this cannot see,
+    so it refuses."""
+    try:
+        data = os.pread(fd, PID_FILE_MAX_BYTES + 1, 0)
+    except OSError as exc:
+        raise SecretRotationRefused(
+            ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, f"{pid_file} cannot be read: {exc.strerror}"
+        ) from exc
+    lines = parse_pid_file(data.decode("utf-8", errors="replace"))
+    if len(data) > PID_FILE_MAX_BYTES or (data.strip() and lines.pid is None):
+        raise SecretRotationRefused(
+            ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+            f"{pid_file} does not read as a coordinator's pid file, so the rotation cannot tell whether it "
+            "names one that still serves. Once no coordinator serves this workspace, empty it, then rotate again",
+        )
+    return lines
 
 
 def _holder_refusal(root: Path, pid_file: Path) -> SecretRotationRefused:

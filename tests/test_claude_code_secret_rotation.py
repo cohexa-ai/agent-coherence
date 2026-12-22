@@ -34,6 +34,7 @@ from ccs.adapters.claude_code import secret_rotation
 from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.adapters.claude_code.store_check import store_writer_lock_held
 from ccs.coordinator.sqlite_registry import writer_lock_path
 from ccs.core.exceptions import (
     ROTATION_CAUSE_COORDINATOR_RUNNING,
@@ -340,6 +341,29 @@ def test_a_rotation_refuses_while_a_process_holds_the_store_writer_lock(
     refusal = _refused(keyed)
     assert refusal.cause == ROTATION_CAUSE_COORDINATOR_RUNNING
     assert "state.db" in refusal.detail
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file of mode 000")
+def test_a_rotation_refuses_when_it_cannot_tell_whether_the_store_writer_lock_is_held(keyed: Path) -> None:
+    lock_file = writer_lock_path(keyed / ".coherence" / "state.db")
+    lock_file.touch(mode=0o000)
+    try:
+        assert store_writer_lock_held(keyed) is None
+        refusal = _refused(keyed)
+    finally:
+        lock_file.chmod(0o600)
+    assert refusal.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert "cannot tell" in refusal.detail
+
+
+@pytest.mark.parametrize(
+    "contents", [b"not a pid\n40999\n", b"0\n40999\nbackend=node\n", b"1\n" * 3000], ids=["text", "zero", "oversized"]
+)
+def test_a_rotation_refuses_a_server_pid_that_does_not_read_as_a_coordinators(keyed: Path, contents: bytes) -> None:
+    (keyed / ".coherence" / "server.pid").write_bytes(contents)
+    refusal = _refused(keyed)
+    assert refusal.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert "empty it" in refusal.detail
 
 
 def test_a_rotation_refuses_a_workspace_with_no_state_directory(workspace: Path) -> None:
