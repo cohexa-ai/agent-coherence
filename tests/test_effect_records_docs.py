@@ -263,6 +263,7 @@ def test_every_refusal_that_sends_a_reader_to_settle_follows_both_rules(guide: s
     assert _REJECTED_LINK in unknown_row and _OWNER_LINK in unknown_row
     assert "a paused or slow worker, or a call already sent, can still make it happen" in unknown_row
     assert "A caller that did not begin the key leaves it to its owner" in unknown_row
+    assert "settle the key as its owner" not in unknown_row
     (not_owner_row,) = _rows_starting(guide, "| `effect_not_owner` | settle |")
     assert "leave the key to its owner. Once the owner is known to have stopped" in not_owner_row
     assert "settle with the identity that began the key" not in not_owner_row
