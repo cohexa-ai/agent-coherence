@@ -1473,8 +1473,6 @@ def policy_bytes_too_large(text: str) -> bool:
 
 
 def _excerpt_list(patterns: Sequence[str]) -> str:
-    """At most MAX_ENTRY_WARNINGS of ``patterns``, each a quoted excerpt,
-    then how many more there are."""
     named = ", ".join(quoted_excerpt(pattern) for pattern in patterns[:MAX_ENTRY_WARNINGS])
     rest = len(patterns) - MAX_ENTRY_WARNINGS
     return f"{named} and {rest} more" if rest > 0 else named
@@ -1545,8 +1543,6 @@ def load_policy_yaml(data: str | bytes) -> object:
 
 @dataclass
 class _PolicyEventScan:
-    """What :func:`load_policy_yaml` has counted of a body's events so far."""
-
     depth: int = 0
     text_chars: int = 0
     collection_anchors: set[str] = field(default_factory=set)
@@ -1670,9 +1666,6 @@ def _load_yaml_patterns(
 
 
 class _Rejection(NamedTuple):
-    """A rejected entry as ``rejected`` records it, why, and as a log line
-    shows it."""
-
     recorded: str
     reason: str
     shown: str
@@ -1708,7 +1701,8 @@ def _rejection_of(item: object) -> _Rejection | None:
     the path guard refuses is recorded as a bounded excerpt."""
     if not isinstance(item, str):
         type_name = type(item).__name__
-        return _Rejection(f"<{type_name}>", f"non-string pattern ({type_name})", f"<{type_name}>")
+        label = f"<{type_name}>"
+        return _Rejection(label, f"non-string pattern ({type_name})", label)
     reason = _validate_pattern(item)
     if reason is None:
         return None

@@ -11437,9 +11437,9 @@ def merge_policy_globs(yaml_paths: Iterable[Path], globs: tuple[str, ...]) -> No
     Raises a ``ValueError`` (:class:`_PolicyFileUnloadable`), before writing
     any file, naming one that cannot be read, is larger than
     MAX_POLICY_YAML_BYTES, is not valid YAML or is not a list, with the
-    routes' own refusal (#305), or one the merge would take past that cap. Reading it as empty would
-    replace every entry in it with only these globs, at the restart that would
-    otherwise report it in ``rejected_pattern_count``.
+    routes' own refusal (#305), or one the merge would take past that cap.
+    Reading it as empty would replace every entry in it with only these globs,
+    at the restart that would otherwise report it in ``rejected_pattern_count``.
 
     Two phases (#499). A read without a lock refuses, or returns when no file
     needs a change, taking no lock and creating no file. Otherwise the merge
