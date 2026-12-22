@@ -31,7 +31,7 @@ from urllib import request as urlrequest
 
 import pytest
 
-from ccs.adapters.claude_code import secret_rotation
+from ccs.adapters.claude_code import file_sync, secret_rotation
 from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
@@ -212,7 +212,7 @@ def test_a_failed_rename_keeps_the_old_key_and_leaves_no_temporary_file(
     assert _digests(keyed)["hook.secret"] != before
 
 
-@pytest.mark.parametrize("step", ["_write_all", "_flush_to_disk"])
+@pytest.mark.parametrize("step", ["write_all", "flush_to_disk"])
 def test_a_failed_write_keeps_the_old_key_and_leaves_no_temporary_file(
     keyed: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -221,7 +221,7 @@ def test_a_failed_write_keeps_the_old_key_and_leaves_no_temporary_file(
     def refuse(*_args: object) -> None:
         raise OSError(errno.EIO, "injected")
 
-    monkeypatch.setattr(secret_rotation, step, refuse)
+    monkeypatch.setattr(file_sync, step, refuse)
     with pytest.raises(OSError, match="injected"):
         rotate_secret(keyed)
     assert _digests(keyed)["hook.secret"] == before
@@ -237,7 +237,7 @@ def test_a_failed_directory_sync_after_the_rename_keeps_the_new_key_and_warns(
     def refuse(_directory: Path) -> None:
         raise OSError(errno.EINVAL, "injected")
 
-    monkeypatch.setattr(secret_rotation, "_sync_directory", refuse)
+    monkeypatch.setattr(file_sync, "sync_directory", refuse)
     rotate_secret(keyed)
     assert _digests(keyed)["hook.secret"] != before
     assert _temporaries(keyed) == []
@@ -318,7 +318,7 @@ def test_a_failed_write_keeps_its_own_error_when_closing_the_temporary_file_fail
             written.remove(fd)
             raise OSError(errno.EIO, "injected")
 
-    monkeypatch.setattr(secret_rotation, "_write_all", full_disk)
+    monkeypatch.setattr(file_sync, "write_all", full_disk)
     monkeypatch.setattr(os, "close", failing_close)
     with pytest.raises(OSError) as raised:
         rotate_secret(keyed)
@@ -342,14 +342,14 @@ def test_a_rotation_removes_a_temporary_key_file_an_interrupted_rotation_left(ke
 def test_a_rotation_syncs_the_key_file_and_then_its_directory(
     keyed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real_flush = secret_rotation._flush_to_disk
+    real_flush = file_sync.flush_to_disk
     flushed: list[str] = []
 
     def recording_flush(fd: int) -> None:
         flushed.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
         real_flush(fd)
 
-    monkeypatch.setattr(secret_rotation, "_flush_to_disk", recording_flush)
+    monkeypatch.setattr(file_sync, "flush_to_disk", recording_flush)
     rotate_secret(keyed)
     assert flushed == ["file", "directory"]
 
@@ -607,13 +607,13 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_replaced_wh
     # A coordinator can lock the replacement and read the old key before the
     # rename, so the rotation must not put the new key in place.
     pid_file = keyed / ".coherence" / "server.pid"
-    real_write_all = secret_rotation._write_all
+    real_write_all = file_sync.write_all
 
     def replace_then_write(fd: int, payload: bytes) -> None:
         _replace(pid_file)
         real_write_all(fd, payload)
 
-    monkeypatch.setattr(secret_rotation, "_write_all", replace_then_write)
+    monkeypatch.setattr(file_sync, "write_all", replace_then_write)
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationRefused) as refused:
         rotate_secret(keyed)
@@ -684,7 +684,7 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_whi
     # passes; the content it wrote is what gives it away.
     pid_file = keyed / ".coherence" / "server.pid"
     pid = _dead_pid()
-    real_write_all = secret_rotation._write_all
+    real_write_all = file_sync.write_all
 
     def publish_then_write(fd: int, payload: bytes) -> None:
         _rewrite_in_place(pid_file, lines.replace("{pid}", str(pid)))
@@ -692,7 +692,7 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_whi
 
     pid_file.write_text("")
     inode = _inode(pid_file)
-    monkeypatch.setattr(secret_rotation, "_write_all", publish_then_write)
+    monkeypatch.setattr(file_sync, "write_all", publish_then_write)
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationRefused) as refused:
         rotate_secret(keyed)
@@ -708,7 +708,7 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_cannot_be_read
 ) -> None:
     real_pread = os.pread
     staged: list[bool] = []
-    real_write_all = secret_rotation._write_all
+    real_write_all = file_sync.write_all
 
     def write_then_arm(fd: int, payload: bytes) -> None:
         real_write_all(fd, payload)
@@ -719,7 +719,7 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_cannot_be_read
             raise OSError(errno.EIO, "injected")
         return real_pread(fd, length, offset)
 
-    monkeypatch.setattr(secret_rotation, "_write_all", write_then_arm)
+    monkeypatch.setattr(file_sync, "write_all", write_then_arm)
     monkeypatch.setattr(os, "pread", pread_failing_once_staged)
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationRefused) as refused:
