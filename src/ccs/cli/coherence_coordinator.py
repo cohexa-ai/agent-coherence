@@ -68,16 +68,22 @@ suppresses.
 with a new key while no coordinator serves the workspace
 (:func:`ccs.adapters.claude_code.secret_rotation.rotate_secret`), so the next
 coordinator to start accepts only the new key. While one serves, it refuses
-and names the coordinator and the step that stops it; it never stops one
-itself. It prints the key file's path, never a key.
+and names the step that stops it; it never stops one itself. It prints the
+key file's path, never a key.
 
 Exit codes (``--rotate-secret``):
-- 0: a new key was written
+- 0: a new key was written, and ``server.pid`` was still the file the
+     rotation locked
 - 1: not in a git repository (no coordinator root resolved)
-- 2: refused (a coordinator serves the workspace, no ``.coherence`` yet, the
-     workspace lock could not be taken, or a platform without ``flock``),
-     ``.coherence`` refused as above, the key could not be written, or a
-     usage error
+- 2: refused (a coordinator serves the workspace or the rotation cannot tell
+     whether one does, no ``.coherence`` yet, the workspace lock could not be
+     taken, ``server.pid`` was replaced while the rotation held it, or a
+     platform without ``flock``), ``.coherence`` refused (a symlink or not a
+     directory, or holding a symlink, FIFO, socket or device), the key could
+     not be written, the new key was written but ``server.pid`` was replaced
+     meanwhile, so the rotation could not confirm that no coordinator kept the
+     old one (``SecretRotationUnconfirmed``; stop every coordinator for the
+     workspace, then start one), or a usage error
 
 Exit codes (spawn mode):
 - 0: coordinator is up and reachable (port printed to stdout)
@@ -289,7 +295,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Start nothing: replace .coherence/hook.secret with a new key while "
             "no coordinator serves this workspace, so the next coordinator to "
             "start accepts only the new key. While one serves, it refuses and "
-            "names the coordinator and how to stop it."
+            "says how to stop it. Exits 0 when the new key is written and "
+            "confirmed; 2 when it refuses, cannot write the key, or wrote the "
+            "new key but could not confirm that no coordinator kept the old one; "
+            "1 when no --root is given and no git repository is found."
         ),
     )
     parser.add_argument(

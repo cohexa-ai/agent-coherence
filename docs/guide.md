@@ -1328,7 +1328,7 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); on a host without `perl` or `flock(1)`, stop the plugin's Node coordinator first, since it runs without the workspace lock there. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
 
 This builds on 0.17.0:
 
@@ -3512,13 +3512,14 @@ replaced. `SecretRotationRefused` leaves the old key in place:
 | `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
-For a serving coordinator, `detail` names its pid and the stop; branch on
-`cause`, never on the text. A `.coherence` that is a link, or holds one,
-raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
-key still in place. Once the new key is renamed into place the rotation has
-happened. After that, a failed directory sync or a failed close of
-`server.pid` is logged as a warning, not raised. A `server.pid` replaced or
-removed while the rotation runs no longer excludes a start, so a coordinator
+For a serving coordinator, `detail` names the step that stops it, with its
+pid where `server.pid` gives one; branch on `cause`, never on the text. A
+`.coherence` that is a link or not a directory, or that holds a link, FIFO,
+socket or device, raises `CoherenceDirRefused`, and a failed write raises
+`OSError` with the old key still in place. Once the new key is renamed into
+place the rotation has happened. After that, a failed directory sync or a
+failed close of `server.pid` is logged as a warning, not raised. A
+`server.pid` replaced or removed while the rotation runs no longer excludes a start, so a coordinator
 could lock the new file and read the old key: the rotation checks that
 `server.pid` is still the file it locked on each side of the rename. Before
 the rename it refuses with `workspace_lock_unavailable`; after it, it raises
@@ -3526,6 +3527,20 @@ the rename it refuses with `workspace_lock_unavailable`; after it, it raises
 that started meanwhile may still accept the old key: stop every coordinator
 for the workspace, then start one. It is not a `SecretRotationRefused`, and it
 carries `detail` but no `cause`.
+
+Code of yours that runs during a rotation can still raise out of it, before
+or after the rename: a signal handler (the one that raises
+`KeyboardInterrupt` among them), an audit hook, or your logging setup (a
+filter, a handler or a record factory) while the rotation logs a warning. So
+can a `MemoryError` or `RecursionError`. Once the rotation has opened
+`server.pid`, the warning about a failed close of it comes last, so an
+exception raised from it replaces the one the rotation was raising,
+`SecretRotationRefused` and `SecretRotationUnconfirmed` included. A `None`
+return or `SecretRotationUnconfirmed` says the key was replaced, and
+`SecretRotationRefused` or `CoherenceDirRefused` says it was not; any other
+exception says neither. After one, stop every coordinator for the workspace
+and rotate again.
+
 `agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
 could not confirm the rotation, on one line and exits `2`; outside a git
 repository it exits `1`. Neither the command nor
@@ -3537,7 +3552,8 @@ and a substrate session read it when they attach: reopen them after the
 restart. A backup of `.coherence` holds the key it was taken with, so restoring
 one brings that key back; rotate again after the restore. See
 [security.md](security.md#who-the-coordinator-can-tell-apart) for the plugin's
-coordinator on a host without `perl` or `flock(1)`.
+coordinator off macOS, which can run without the workspace lock even where
+`perl` or `flock(1)` is installed.
 
 ### `.coherence` must be a real directory
 
@@ -3661,9 +3677,10 @@ holds the workspace lock, the `flock` every Python coordinator holds on
 | No file, or a file it cannot read | sends the request: it cannot tell, so an attached client keeps working (for a `backend=node` file, only while its pid runs) |
 | A link, or anything but a pid file (a directory, a file over 4096 bytes) | sends nothing |
 
-The plugin's Node coordinator writes `backend=node` in its pid file and runs
-without the lock where it cannot take one (no flock helper, or a file system
-that refuses it); for that file the client checks that the pid still runs, also
+The plugin's Node coordinator writes `backend=node` in its pid file and can
+run without the lock where it cannot take one (off macOS, when neither `perl`
+nor `flock(1)` takes it for it, or on a file system that refuses it); for that
+file the client checks that the pid still runs, also
 once the coordinator has removed the file at its stop. Where `fcntl` does not
 exist the lock cannot be probed, and the request goes.
 

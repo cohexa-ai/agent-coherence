@@ -428,8 +428,9 @@ rotation is made while no coordinator serves the workspace:
 2. Run `agent-coherence-coordinator --rotate-secret`, or call `rotate_secret`
    (see [Rotating the workspace key](guide.md#rotating-the-workspace-key)). It
    writes a new random key at mode `0600` and empties `server.pid`. While a
-   coordinator still serves, it changes nothing and names that coordinator's
-   pid and the step that stops it; it never stops or signals one itself.
+   coordinator still serves, it refuses, keeps the old key, and names the
+   step that stops that coordinator, with its pid where `server.pid` gives
+   one; it never stops or signals one itself.
 3. Start a coordinator again: the next Claude Code session starts one, or run
    `agent-coherence-coordinator`. It reads the new key and answers the old one
    with `401`.
@@ -438,7 +439,8 @@ The Claude Code hooks read the key on every call and the console scripts on
 every run, so they send the new key at once. A `CoherentVolume`, the MCP
 server and a substrate session read the key when they attach and keep it:
 reopen them after the restart. A rotation changes only `hook.secret` and
-`server.pid`; caller principals, mint nonces and the store stay as they were.
+`server.pid`, and removes the temporary key files an earlier rotation left;
+caller principals, mint nonces and the store stay as they were.
 A backup or copy of `.coherence`, and a hard link to `hook.secret` made before
 the rotation, keep the retired key: restoring such a backup brings it back, so
 rotate again after the restore.
@@ -450,11 +452,16 @@ was replaced or removed, a coordinator could have locked the new one and read
 the old key, so the rotation refuses before the rename. After the rename it
 raises `SecretRotationUnconfirmed` instead of reporting success: the new key
 is in place, but a coordinator that started meanwhile may still accept the old
-key, so stop every coordinator for the workspace, then start one. The plugin's Node
-coordinator runs without the lock on a host that has neither `perl` nor
-`flock(1)`; there the rotation sees it only through the pid in `server.pid`,
-and one that starts while the rotation runs can keep serving the old key. The
-sign is a `backend=node` line in `server.pid` after the restart whose process
+key, so stop every coordinator for the workspace, then start one. Off macOS
+the plugin's Node coordinator takes the lock through `perl`, or through
+`flock(1)` when `perl` is missing or fails without an answer. It runs without
+the lock when the helper answers that the file system cannot lock the file,
+or when neither helper answers, because both are missing or fail. A BusyBox
+`flock(1)` reports a file system that cannot lock as a lock another process
+holds, and the coordinator then exits instead. Where it runs without the
+lock, the rotation sees it only through the pid in
+`server.pid`, and one that starts while the rotation runs can keep serving the
+old key. The sign is a `backend=node` line in `server.pid` after the restart whose process
 started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
 and start again.
 
@@ -831,17 +838,23 @@ The first coordinator start writes it, and later starts reuse it.
 the new key to a private temporary file in `.coherence` at mode `0600`,
 whatever the umask, syncs it, renames it over `hook.secret` and syncs the
 directory, so a reader finds the old key or the whole new one. A failure
-before the rename keeps the old key and leaves no temporary file, and a
-temporary file left by a rotation that was killed is removed by the next one.
+before the rename keeps the old key and tries to remove any temporary file
+it wrote (an interrupt just as the file is created can leave it), and the
+next rotation that passes its checks removes the temporary key files earlier
+ones left.
 Once the rename returns the new key is in place: a failed directory sync
 after it is logged as a warning, since a power loss could then bring the old
 key back, and rotating again once the volume is healthy settles it. A failed
 close of `server.pid` after the rename is logged as a warning too. A rotation
-refuses, changing nothing, while a coordinator serves the workspace or when it
-cannot tell whether one does, when `server.pid` was replaced while it wrote,
-when `.coherence` is a link or holds one, when
-the workspace has no `.coherence`, and on a platform without `flock`. No
-message, log line or exception carries a key.
+refuses, keeping the old key, while a coordinator serves the workspace or when
+it cannot tell whether one does, when `server.pid` was replaced while it
+wrote, when `.coherence` is a link or not a directory or holds a link, FIFO,
+socket or device, when the workspace has no `.coherence`, and on a platform
+without `flock`. A refusal can still change `.coherence`. Taking the
+workspace lock creates an empty `server.pid` if there was none. When the
+rotation refuses because `server.pid` was replaced while it wrote, it has
+already emptied the file it locked and removed the temporary key files an
+earlier rotation left. No message, log line or exception carries a key.
 
 ### Workspace backend pin
 

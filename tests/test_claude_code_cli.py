@@ -4628,7 +4628,10 @@ def test_rotate_secret_that_cannot_write_exits_2_and_keeps_the_old_key(
 def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_place(
     git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # SecretRotationUnconfirmed is not a refusal, but the command exits 2 for
+    # it as for one: exit 0 would say that no coordinator kept the old key.
     key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
     pid_file = git_workspace / ".coherence" / "server.pid"
     real_replace = os.replace
 
@@ -4646,9 +4649,12 @@ def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_pl
     leaked = _carries_a_key(captured.out + captured.err, key, new_key)
     assert not leaked, "a key appears in the command's output"
     assert rc == 2
+    assert captured.out == ""
+    assert captured.err.startswith("agent-coherence-coordinator: secret_rotation_unconfirmed: ")
+    assert len(captured.err.splitlines()) == 1
     assert "wrote a new key" in captured.err
     assert "may still accept the old key" in captured.err
-    assert captured.out == ""
+    assert _key_digest(git_workspace) != before, "the new key is not in place"
 
 
 def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(
