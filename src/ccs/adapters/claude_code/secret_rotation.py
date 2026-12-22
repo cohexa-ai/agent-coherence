@@ -105,8 +105,6 @@ def rotate_secret(coordinator_root: Path) -> None:
 
 
 def _lock_or_refuse(fd: int, root: Path, pid_file: Path) -> None:
-    """Take the workspace lock on ``fd`` within :data:`LOCK_BUDGET_SEC`, or
-    refuse naming whoever holds it."""
     deadline = time.monotonic() + LOCK_BUDGET_SEC
     while True:
         try:
@@ -139,11 +137,7 @@ def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> None:
         raise SecretRotationRefused(ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, refusal)
     store_held = store_writer_lock_held(root)
     if store_held is None:
-        raise SecretRotationRefused(
-            ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
-            f"cannot tell whether a process holds the writer lock of {root / '.coherence' / 'state.db'}; "
-            "check that this user can read .coherence, then rotate again",
-        )
+        raise SecretRotationRefused(ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, _store_unreadable_refusal(root))
     if store_held:
         raise SecretRotationRefused(ROTATION_CAUSE_COORDINATOR_RUNNING, _held_store_refusal(root, pid_file))
 
@@ -169,16 +163,12 @@ def _locked_pid_lines(fd: int, pid_file: Path) -> PidFileLines:
 
 
 def _holder_refusal(root: Path, pid_file: Path) -> SecretRotationRefused:
-    lines = _pid_lines(pid_file)
+    lines = lines_of(read_pid_file(pid_file.parent))
     if lines.pid == os.getpid():
         return SecretRotationRefused(ROTATION_CAUSE_COORDINATOR_RUNNING, _this_process_refusal(root, pid_file))
     if lines.backend is not None and lines.pid is not None:
         return SecretRotationRefused(ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, _node_refusal(pid_file, lines.pid))
     return SecretRotationRefused(ROTATION_CAUSE_COORDINATOR_RUNNING, _python_refusal(root, pid_file, lines))
-
-
-def _pid_lines(pid_file: Path) -> PidFileLines:
-    return lines_of(read_pid_file(pid_file.parent))
 
 
 def _this_process_refusal(root: Path, pid_file: Path) -> str:
@@ -219,17 +209,26 @@ def _unlocked_node_refusal(pid_file: Path, pid: int) -> str:
     )
 
 
+def _store_unreadable_refusal(root: Path) -> str:
+    return (
+        f"cannot tell whether a process holds the writer lock of {_store_file(root)}; "
+        "check that this user can read .coherence, then rotate again"
+    )
+
+
 def _held_store_refusal(root: Path, pid_file: Path) -> str:
     return (
-        f"a process holds the writer lock of {root / '.coherence' / 'state.db'} though {pid_file} names no "
+        f"a process holds the writer lock of {_store_file(root)} though {pid_file} names no "
         "running coordinator: a coordinator whose server.pid was removed while it ran may still serve the old "
         "key. Stop every coordinator for this workspace, then rotate again"
     )
 
 
+def _store_file(root: Path) -> Path:
+    return root / ".coherence" / "state.db"
+
+
 def _write_new_key(coherence_dir: Path) -> None:
-    """Write a new key to a private temporary file at mode 0600, sync it, and
-    rename it over ``hook.secret``, then sync the directory."""
     payload = (secrets.token_hex(SECRET_BYTES) + "\n").encode("ascii")
     temporary = coherence_dir / f"{SECRET_FILENAME}.{secrets.token_hex(8)}.tmp"
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -267,8 +266,14 @@ def _flush_to_disk(fd: int) -> None:
     """Sync ``fd`` to stable storage. On macOS ``fsync`` leaves the data in
     the drive's cache, so a power loss could bring back a retired key;
     ``F_FULLFSYNC`` flushes it, and a volume that refuses it gets ``fsync``."""
-    if sys.platform == "darwin":
-        with contextlib.suppress(OSError):
-            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-            return
+    if sys.platform == "darwin" and _full_fsync(fd):
+        return
     os.fsync(fd)
+
+
+def _full_fsync(fd: int) -> bool:
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    except OSError:
+        return False
+    return True
