@@ -17,14 +17,19 @@ write. ``server.pid`` is emptied under the lock, so no client dials a port a
 stopped coordinator left in it. The new key goes to a private temporary file
 at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
 directory is synced after the rename. A failure before the rename keeps the
-old key and leaves no temporary file.
+old key and leaves no temporary file; a temporary file a killed rotation left
+is removed by the next one. Once the rename returns the new key is in place,
+so a failed directory sync after it is logged as a warning, not raised.
 """
 
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
+import re
 import secrets
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -63,6 +68,12 @@ except ImportError:  # pragma: no cover - Windows has no flock
 LOCK_BUDGET_SEC = 1.0
 _LOCK_RETRY_INTERVAL_SEC = 0.02
 
+#: The name a rotation gives its temporary key file. Only a rotation creates
+#: it, and only while it holds the workspace lock.
+_TEMPORARY_KEY_NAME = re.compile(rf"{re.escape(SECRET_FILENAME)}\.[0-9a-f]{{16}}\.tmp")
+
+logger = logging.getLogger(__name__)
+
 
 def rotate_secret(coordinator_root: Path) -> None:
     """Replace ``coordinator_root``'s ``hook.secret`` with a new random key.
@@ -97,6 +108,7 @@ def rotate_secret(coordinator_root: Path) -> None:
         _lock_or_refuse(fd, root, pid_file)
         _refuse_while_serving(fd, root, pid_file)
         os.ftruncate(fd, 0)
+        _remove_temporary_keys(coherence_dir)
         _write_new_key(coherence_dir)
     finally:
         with contextlib.suppress(OSError):
@@ -128,9 +140,10 @@ def _lock_or_refuse(fd: int, root: Path, pid_file: Path) -> None:
 def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> None:
     """Under the lock: refuse when a coordinator that takes no lock still
     serves, as the plugin's Node coordinator does on a host without a flock
-    helper, or when a process holds the store's writer lock, as a coordinator
-    whose ``server.pid`` was removed while it ran still does. A check that
-    cannot tell refuses too."""
+    helper, or when a process holds the SQLite store's writer lock, as a
+    coordinator whose ``server.pid`` was removed while it ran still does. A
+    store in Postgres takes no writer lock, so such a coordinator is not seen
+    there. A check that cannot tell refuses too."""
     lines = _locked_pid_lines(fd, pid_file)
     if lines.backend is not None and lines.pid is not None and pid_is_alive(lines.pid):
         refusal = _unlocked_node_refusal(pid_file, lines.pid)
@@ -179,16 +192,17 @@ def _this_process_refusal(root: Path, pid_file: Path) -> str:
 
 
 def _python_refusal(root: Path, pid_file: Path, lines: PidFileLines) -> str:
+    stop = f"agent-coherence-coordinator --root {shlex.quote(str(root))} --prepare-for-migration"
     if lines.pid is None:
         return (
             f"a coordinator that is starting or stopping holds {pid_file}; wait for it, or stop it with "
-            f"`agent-coherence-coordinator --root {root} --prepare-for-migration`, then rotate again"
+            f"`{stop}`, then rotate again"
         )
     where = f"pid {lines.pid}" if lines.port is None else f"pid {lines.pid}, port {lines.port}"
     return (
         f"a coordinator holds {pid_file} and serves this workspace ({where}). "
         f"If `ps -p {lines.pid} -o command=` shows `-m ccs.cli.coherence_coordinator`, stop it with "
-        f"`agent-coherence-coordinator --root {root} --prepare-for-migration`; if it shows another program, "
+        f"`{stop}`; if it shows another program, "
         "that program runs the coordinator in its own process: close it. Then rotate again"
     )
 
@@ -228,6 +242,20 @@ def _store_file(root: Path) -> Path:
     return root / ".coherence" / "state.db"
 
 
+def _remove_temporary_keys(coherence_dir: Path) -> None:
+    """Remove the temporary key files a rotation killed before its rename
+    left behind; under the workspace lock no other rotation is writing one."""
+    with os.scandir(coherence_dir) as entries:
+        leftovers = [
+            entry.path
+            for entry in entries
+            if _TEMPORARY_KEY_NAME.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+        ]
+    for path in leftovers:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+
+
 def _write_new_key(coherence_dir: Path) -> None:
     payload = (secrets.token_hex(SECRET_BYTES) + "\n").encode("ascii")
     temporary = coherence_dir / f"{SECRET_FILENAME}.{secrets.token_hex(8)}.tmp"
@@ -245,7 +273,22 @@ def _write_new_key(coherence_dir: Path) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-    _sync_directory(coherence_dir)
+    _sync_after_rename(coherence_dir)
+
+
+def _sync_after_rename(coherence_dir: Path) -> None:
+    """The new key is in place once the rename returns, so a failed sync
+    does not report a failed rotation; it says what a power loss could undo."""
+    try:
+        _sync_directory(coherence_dir)
+    except OSError as exc:
+        logger.warning(
+            "rotate-secret: the new key is in %s, but syncing %s failed (%s); after a power loss the old key "
+            "could come back, so rotate again once the volume is healthy",
+            coherence_dir / SECRET_FILENAME,
+            coherence_dir,
+            exc.strerror or exc,
+        )
 
 
 def _write_all(fd: int, payload: bytes) -> None:

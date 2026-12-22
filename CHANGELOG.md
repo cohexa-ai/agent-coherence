@@ -35,8 +35,12 @@ refuses them at capture with exit `2`.
   tell whether one does, it raises `SecretRotationRefused` and changes
   nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
   `no_workspace_state`, `workspace_lock_unavailable` or
-  `unsupported_platform`, and its `detail` names the coordinator's pid and the
-  step that stops it. The command prints the key file's path and exits `0`,
+  `unsupported_platform`; for a serving coordinator, its `detail` names the
+  pid and the step that stops it. With the coordinator's state in Postgres, a
+  coordinator whose `server.pid` was removed while it ran is not seen. A
+  temporary key file left by a killed rotation is removed by the next one, and
+  a failed directory sync after the rename is logged as a warning while the
+  new key stays in place. The command prints the key file's path and exits `0`,
   or prints the refusal and exits `2`; no exit code changes. No message, log
   line or exception carries a key. See
   [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).

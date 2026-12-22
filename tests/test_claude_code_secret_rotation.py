@@ -18,6 +18,7 @@ import logging
 import os
 import pickle
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -210,6 +211,55 @@ def test_a_failed_rename_keeps_the_old_key_and_leaves_no_temporary_file(
     assert _digests(keyed)["hook.secret"] != before
 
 
+@pytest.mark.parametrize("step", ["_write_all", "_flush_to_disk"])
+def test_a_failed_write_keeps_the_old_key_and_leaves_no_temporary_file(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    before = _digests(keyed)["hook.secret"]
+
+    def refuse(*_args: object) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(secret_rotation, step, refuse)
+    with pytest.raises(OSError, match="injected"):
+        rotate_secret(keyed)
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
+def test_a_failed_directory_sync_after_the_rename_keeps_the_new_key_and_warns(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="ccs")
+    before = _digests(keyed)["hook.secret"]
+
+    def refuse(_directory: Path) -> None:
+        raise OSError(errno.EINVAL, "injected")
+
+    monkeypatch.setattr(secret_rotation, "_sync_directory", refuse)
+    rotate_secret(keyed)
+    assert _digests(keyed)["hook.secret"] != before
+    assert _temporaries(keyed) == []
+    new_key = load_secret(keyed)
+    messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    leaked = any(new_key and new_key in message for message in messages)
+    assert not leaked, "the warning carries the key"
+    assert len(messages) == 1
+    assert "power loss" in messages[0]
+    assert str(keyed / ".coherence") in messages[0]
+
+
+def test_a_rotation_removes_a_temporary_key_file_an_interrupted_rotation_left(keyed: Path) -> None:
+    coherence = keyed / ".coherence"
+    left = coherence / "hook.secret.0123456789abcdef.tmp"
+    left.write_bytes(b"0" * 64 + b"\n")
+    other = coherence / "hook.secret.notes.tmp"
+    other.write_text("kept")
+    rotate_secret(keyed)
+    assert not left.exists()
+    assert other.read_text() == "kept"
+
+
 def test_a_rotation_syncs_the_key_file_and_then_its_directory(
     keyed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -242,8 +292,10 @@ def test_after_a_rotation_the_next_coordinator_refuses_the_old_key(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:
     assert ensure_coordinator(workspace, config=fast_cfg) > 0
-    old_key = load_secret(workspace)
-    stop_coordinator(workspace)
+    try:
+        old_key = load_secret(workspace)
+    finally:
+        stop_coordinator(workspace)
 
     rotate_secret(workspace)
     new_key = load_secret(workspace)
@@ -253,7 +305,10 @@ def test_after_a_rotation_the_next_coordinator_refuses_the_old_key(
     port = ensure_coordinator(workspace, config=fast_cfg)
     assert port > 0
     try:
-        assert _request(port, old_key)[0] == 401
+        # Each status is bound first: a failing assert on the call itself
+        # would print the key it was called with.
+        old_status = _request(port, old_key)[0]
+        assert old_status == 401
         status, body = _request(port, new_key)
         assert status == 200
         assert body["auth_401_total"] == 1
@@ -304,6 +359,21 @@ def test_a_rotation_refuses_while_another_process_holds_the_lock(
     assert f"ps -p {holder.pid} -o command=" in refusal.detail
     assert "--prepare-for-migration" in refusal.detail
     assert secret_rotation.LOCK_BUDGET_SEC <= waited < secret_rotation.LOCK_BUDGET_SEC + 2.0
+
+
+@pytest.mark.parametrize("contents", ["", "{pid}\n40999\n"], ids=["starting", "serving"])
+def test_a_rotation_names_a_stop_that_runs_for_a_root_with_a_space(
+    tmp_path: Path, children: list[subprocess.Popen[str]], contents: str
+) -> None:
+    workspace = tmp_path / "work space"
+    workspace.mkdir()
+    ensure_secret(workspace)
+    _start(children, _LOCK_HOLDER, str(workspace / ".coherence" / "server.pid"), contents)
+    refusal = _refused(workspace)
+    assert refusal.cause == ROTATION_CAUSE_COORDINATOR_RUNNING
+    assert ("starting or stopping" in refusal.detail) == (contents == "")
+    stop = next(part for part in refusal.detail.split("`") if part.startswith("agent-coherence-coordinator"))
+    assert shlex.split(stop) == ["agent-coherence-coordinator", "--root", str(workspace), "--prepare-for-migration"]
 
 
 def test_a_rotation_names_a_locked_node_coordinator_and_its_stop(
@@ -392,6 +462,37 @@ def test_a_rotation_refuses_a_linked_state_entry(tmp_path: Path, linked: str) ->
 def test_a_rotation_refuses_on_a_platform_without_flock(keyed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(secret_rotation, "fcntl", None)
     assert _refused(keyed).cause == ROTATION_CAUSE_UNSUPPORTED_PLATFORM
+
+
+def test_a_rotation_refuses_on_a_platform_without_o_nofollow(keyed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    assert _refused(keyed).cause == ROTATION_CAUSE_UNSUPPORTED_PLATFORM
+
+
+def _no_lock_support(*_args: object) -> None:
+    raise OSError(errno.ENOLCK, "no locks available")
+
+
+def _unreadable(*_args: object) -> bytes:
+    raise OSError(errno.EIO, "injected")
+
+
+@pytest.mark.parametrize(
+    ("target", "name", "replacement", "says"),
+    [
+        (fcntl, "flock", _no_lock_support, "cannot be locked"),
+        (secret_rotation, "_open_pidfile", lambda _path: None, "cannot be opened"),
+        (os, "pread", _unreadable, "cannot be read"),
+    ],
+    ids=["lock-error", "open-error", "read-error"],
+)
+def test_a_rotation_refuses_when_the_workspace_lock_or_server_pid_cannot_be_used(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, target: object, name: str, replacement: object, says: str
+) -> None:
+    monkeypatch.setattr(target, name, replacement)
+    refusal = _refused(keyed)
+    assert refusal.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert says in refusal.detail
 
 
 def test_a_rotation_refuses_when_server_pid_is_replaced_while_it_locks(
@@ -484,8 +585,8 @@ def test_no_log_record_or_refusal_carries_a_key(
     _start(children, _LOCK_HOLDER, str(keyed / ".coherence" / "server.pid"), "{pid}\n40999\n")
     refusal = _refused(keyed)
     texts = [record.getMessage() for record in caplog.records] + [str(refusal), refusal.detail]
-    leaked = [text for text in texts for key in (old_key, new_key) if key and key in text]
-    assert leaked == []
+    leaked = any(key and key in text for text in texts for key in (old_key, new_key))
+    assert not leaked, "a key appears in a log record or a refusal"
 
 
 def test_the_refusal_pickles_whole_and_rejects_an_unknown_cause() -> None:

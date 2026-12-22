@@ -452,6 +452,13 @@ sign is a `backend=node` line in `server.pid` after the restart whose process
 started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
 and start again.
 
+A coordinator whose `server.pid` was removed while it ran no longer holds
+the workspace lock. With a SQLite store the rotation still sees it through
+the store's writer lock and refuses. A coordinator that keeps its state in
+Postgres takes no such lock, so the rotation cannot see it and goes ahead
+while that coordinator still accepts the old key until it stops. Do not remove
+`server.pid` while a coordinator runs.
+
 ## A repository you clone
 
 The model above trusts every process running as your OS user. A repository you
@@ -815,7 +822,11 @@ The first coordinator start writes it, and later starts reuse it.
 the new key to a private temporary file in `.coherence` at mode `0600`,
 whatever the umask, syncs it, renames it over `hook.secret` and syncs the
 directory, so a reader finds the old key or the whole new one. A failure
-before the rename keeps the old key and leaves no temporary file. It refuses,
+before the rename keeps the old key and leaves no temporary file, and a
+temporary file left by a rotation that was killed is removed by the next one.
+Once the rename returns the new key is in place: a failed directory sync
+after it is logged as a warning, since a power loss could then bring the old
+key back, and rotating again once the volume is healthy settles it. It refuses,
 changing nothing, while a coordinator serves the workspace or when it cannot
 tell whether one does, when `.coherence` is a link or holds one, when the
 workspace has no `.coherence`, and on a platform without `flock`. No message, log line or exception carries a key.

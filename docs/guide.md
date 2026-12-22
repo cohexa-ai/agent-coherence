@@ -3448,8 +3448,8 @@ except SecretRotationRefused as refused:
 
 `rotate_secret` writes a new random key at mode `0600` through a private
 temporary file and a rename, and empties `server.pid`. It never stops,
-restarts or signals a coordinator. It returns `None`, or raises and changes
-nothing:
+restarts or signals a coordinator. It returns `None`, or raises with the old
+key in place:
 
 | `SecretRotationRefused.cause` | When |
 |---|---|
@@ -3459,9 +3459,12 @@ nothing:
 | `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it, or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
-`detail` names the pid and the stop; branch on `cause`, never on the text. A
-`.coherence` that is a link, or holds one, raises `CoherenceDirRefused`, and a
-failed write raises `OSError` with the old key still in place.
+For a serving coordinator, `detail` names its pid and the stop; branch on
+`cause`, never on the text. A `.coherence` that is a link, or holds one,
+raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
+key still in place. Once the new key is renamed into place the rotation has
+happened: a failed directory sync after that is logged as a warning, not
+raised.
 `agent-coherence-coordinator --rotate-secret` prints the refusal on one line
 and exits `2`; outside a git repository it exits `1`. Neither the command nor
 the function prints, logs or raises a key.
