@@ -959,33 +959,57 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
     }
 
 
-def conditional_write_bucket_policy(bucket: str, key_or_prefix: str = "*") -> dict[str, Any]:
-    """The owner-managed bucket policy that REQUIRES a conditional write.
+def _require_conditional_write(obj_arn: str) -> dict[str, Any]:
+    # AWS types s3:ObjectCreationOperation as Boolean, so it takes the Bool
+    # operator. Both headers must be absent for the Deny to apply, so the
+    # binding's creates (If-None-Match) pass as well as its overwrites (If-Match).
+    return {
+        "Sid": "CoherenceRequireConditionalWrite",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": obj_arn,
+        "Condition": {
+            "Null": {"s3:if-match": "true", "s3:if-none-match": "true"},
+            "Bool": {"s3:ObjectCreationOperation": "true"},
+        },
+    }
 
-    Denies any single-object ``s3:PutObject`` that carries no ``If-Match``
-    (``Null s3:if-match`` true), so a writer cannot bypass compare-and-set with an
-    unconditional overwrite. Multipart uploads cannot carry conditional headers, so
-    the Deny is scoped to ``s3:ObjectCreationOperation`` == ``PutObject`` and thus
-    exempts them (this binding never uses multipart — the exemption only keeps the
-    policy from blocking a legitimate MPU by another principal). Owner-managed and
-    agent-unremovable (the writer role holds no ``s3:PutBucketPolicy``).
+
+def _refuse_form_upload(obj_arn: str) -> dict[str, Any]:
+    # The binding never uploads through a browser form (s3:authType POST), so
+    # the policy refuses those uploads outright.
+    return {
+        "Sid": "CoherenceRefuseFormUpload",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": obj_arn,
+        "Condition": {"StringEquals": {"s3:authType": "POST"}},
+    }
+
+
+def conditional_write_bucket_policy(bucket: str, key_or_prefix: str = "*") -> dict[str, Any]:
+    """The owner-managed AWS S3 bucket policy that requires a conditional write.
+
+    Two Deny statements over the object ARN, binding every principal:
+
+    - a whole-object write (``s3:ObjectCreationOperation`` true: PutObject,
+      CompleteMultipartUpload, a copy's destination) that carries neither an
+      ``If-Match`` nor an ``If-None-Match`` header is refused, so the binding's
+      creates (``If-None-Match: *``) and overwrites (``If-Match``) still succeed;
+    - a browser-form (POST) upload is refused, with or without a header.
+
+    Part uploads, legal-hold calls and deletes are not touched, and the policy
+    checks that a header is present, not its value. AWS S3 only. The shape
+    follows AWS's documented condition keys and operators; this project checks it
+    against a model of AWS's condition rules, not a live bucket. Merge it into the
+    bucket's existing policy: ``put-bucket-policy`` replaces the whole document.
     """
     obj_arn = f"arn:aws:s3:::{bucket}/{key_or_prefix}"
     return {
         "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "RequireIfMatchOnOverwrite",
-                "Effect": "Deny",
-                "Principal": "*",
-                "Action": "s3:PutObject",
-                "Resource": obj_arn,
-                "Condition": {
-                    "Null": {"s3:if-match": "true"},
-                    "StringEquals": {"s3:ObjectCreationOperation": "PutObject"},
-                },
-            },
-        ],
+        "Statement": [_require_conditional_write(obj_arn), _refuse_form_upload(obj_arn)],
     }
 
 
@@ -993,8 +1017,8 @@ def s3_policy_docs(bucket: str, key_or_prefix: str) -> dict[str, Any]:
     """Both policies an operator applies to enforce coherence at the bucket.
 
     Returns the writer's least-privilege IAM policy and the owner-managed
-    conditional-write-enforcing bucket policy. A documentation helper (the Unit-8
-    docs surface) — the binding never applies either at runtime.
+    conditional-write bucket policy. A documentation helper: the binding never
+    applies either at runtime.
     """
     return {
         "writer_iam_policy": least_privilege_iam_policy(bucket, key_or_prefix),
