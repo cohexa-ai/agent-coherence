@@ -20,6 +20,28 @@ After upgrading, check the rejected count on the Policy line of
 `agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
 a strict path whose tracked entry was in it at the next coordinator start.
 
+### Added
+
+- **`agent-coherence-action-lookback` counts past actions that fired after a
+  declared input changed between decision and fire.** It is step 0 of the
+  evaluation runbook. It reads two CSV exports, fired actions and input
+  changes, and prints one JSON report of counts: actions that fired after a
+  declared input changed, by input; actions with no declared input changed;
+  "cannot tell" by reason wherever a timestamp or the change history cannot
+  answer; and repeats on one operation ID. You declare the inputs (`--input`,
+  `--global-input`) and the span the changes export covers
+  (`--history-since`, `--history-until`); without a span, a missing change
+  history makes the result "cannot tell", never "unchanged". The report names
+  no operation ID, record key or input name unless you pass `--include-names`.
+  The command uses only the standard library, opens no network connection and
+  writes no file. It exits `0` when the report was written, whatever the
+  counts, `1` on an internal error, `2` on a usage error and `4` when an input
+  file cannot be read. The guide's
+  [`agent-coherence-action-lookback`](docs/guide.md#agent-coherence-action-lookback)
+  section describes the files, flags, report and reasons, and
+  [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
+  in for each action before a run.
+
 ### Fixed
 
 - **No policy entry stops the policy loading, whatever its value.** An
