@@ -102,6 +102,14 @@ policy does not cover, such as deletes and replication.
   running Python coordinator, and a workspace stays on the coordinator that
   created its store, since each refuses a store the other created. The help
   now says what the flag does. The flag itself is unchanged.
+- **The guide names the effect features the plugin's Node coordinator does
+  not serve.** Its section on a volume on the Node coordinator, its limits
+  list and its map of the surfaces now say that the Node coordinator has no
+  effect-outcome record and no HTTP effect fence: only this package's
+  coordinator serves `POST /hooks/effect-fence`, and the record from 0.17.0.
+  The section also says how a plugin workspace selects this package's
+  coordinator before its first session, and that neither `gate()` nor
+  `swg_gate` can confirm a grant on the Node coordinator.
 
 ### Security
 
