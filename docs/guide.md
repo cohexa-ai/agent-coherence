@@ -2843,7 +2843,7 @@ the client sends nothing because the coordinator it attached to has exited or
 been replaced (see
 [A client sends nothing to a coordinator that exited](#a-client-sends-nothing-to-a-coordinator-that-exited)),
 for example after that coordinator shut down after `idle_shutdown_sec` with no
-requests. Nothing the caller does can release those grants, and a
+authenticated requests. Nothing the caller does can release those grants, and a
 coordinator's sweep takes them back; a coordinator started since, even on the
 same port, keeps them until its sweep, so a refuse-mode peer waits for it.
 `close()` still raises as above when the connect times out, the name does not
@@ -3356,7 +3356,9 @@ it never finds a coordinator started after the old one went away:
 
 A coordinator goes away when it is killed or crashes, when the session or
 process hosting it exits, or after `idle_shutdown_sec` (900 s by default) with
-no requests. During a graceful stop it answers `503` for a moment before it
+no authenticated requests. A request refused at the Host check (`403`) or for
+its key (`401`), such as one from a client still holding a key a rotation
+retired, does not keep it running. During a graceful stop it answers `503` for a moment before it
 stops listening. A commit in that moment raises `CommitUnconfirmed`, as on any
 `5xx`: re-read before retrying a compare-and-swap, and write the path again
 after a plain `write()`; any other request raises
@@ -3366,11 +3368,14 @@ nothing.
 `agent-coherence-coordinator --prepare-for-migration` stops the coordinator
 after a drain. Until the requests already under way finish, a few seconds at
 most, it refuses the commit of `write_cas`, `write_cas_at`, `atomic_publish`
-and `commit_if_basis` with `503` before any work runs. A strict commit raises
+and `commit_if_basis` with `503` before any work runs; the error reads
+`coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+A strict commit raises
 `CommitUnconfirmed`, as on any `5xx`, but here nothing landed, and a re-read
 shows the file as it was. A retry meets the same `503` until the drain ends;
 then the coordinator stops and the call raises `CoordinatorUnreachable`. So do
-not retry in a tight loop: wait for the migration to finish, then build a new
+not retry in a tight loop: wait until a coordinator serves the workspace again,
+after the migration or key rotation the stop was for, then build a new
 `CoherentVolume`. During the drain a plain `write()` is refused at its grant
 request, with `CoordinatorFailed`, and writes nothing.
 Reads, and the post-edit of a `write()` already under way, are still answered.
@@ -3483,7 +3488,7 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, `RuntimeError`
 when it cannot read the hook secret or start a thread, and
 `BackendBindRefused` when it cannot serve from the store its environment
 selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
@@ -3797,7 +3802,7 @@ check times out (see [When the registry is busy](#when-the-registry-is-busy)).
 |---|---|
 | The coordinator answered with a JSON object, a refusal included | that answer, as before |
 | The coordinator answered `200` with its failure envelope, `{"ok": false, "reason": "internal: <type>"}`: its handler raised before deciding, as when its store stayed locked past its wait | the advisory |
-| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping or draining for a migration (`503`) | the advisory |
+| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping, or draining before it stops (`503`) | the advisory |
 | The connection was reset or closed early, the answer was cut short, no answer came within the client's timeout, or the coordinator never accepted the connection | the advisory |
 | Nothing listens on the port (the connection is refused) | `{}` |
 | No coordinator is known, or one is shown gone, before anything is sent | `{}` |
@@ -5804,7 +5809,7 @@ The `400` answer is `{"error": "<text>"}`, naming what to fix:
 **Caller principal.** `/basis/check` is accept-class and `/basis/commit` is
 require-class, like `/hooks/post-edit-cas` (see
 [What is checked, and where](#what-is-checked-and-where)). `/basis/commit` is
-refused with `503` while the coordinator drains for a migration, as the other
+refused with `503` while the coordinator drains before it stops, as the other
 commit routes are; `/basis/check` is still answered.
 
 **Deadlines.** The service and registry locks are taken with a deadline half a
@@ -6214,7 +6219,8 @@ begin or settle wrote nothing.
   `effect_outcome_unknown`: the key stays `unknown` until it is settled.
 - **A registry that keeps no effect records** answers
   `{"ok": false, "reason": "effect_record_unsupported"}` on all three.
-- **During a migration drain** begin and settle are refused with `503`, and
+- **While the coordinator drains before it stops** begin and settle are
+  refused with `503`, and
   the record is still read.
 - **Size.** A begin's body may be up to 1 MiB, which 64 members at the longest
   path fit in; every other route keeps the usual limit.
@@ -7823,7 +7829,7 @@ refused because of it.
   coordinator. The Claude Code plugin's Node coordinator answers them `404`,
   keeps no transfer records and answers `session-stop` as before, and the
   [handoff commands](#handoff-commands) exit `4` against it. The routes
-  keep answering while the coordinator drains for a backend migration.
+  keep answering while the coordinator drains before it stops.
 - **One model with both the hooks and the MCP server is two sessions,** and a
   handoff fences only the one that gave it. See
   [From the MCP server](#from-the-mcp-server).
@@ -8153,7 +8159,7 @@ keeps none of them. A refuse-mode `CoherentVolume` types each answer for you; se
 | Node coordinator: another agent has held the path EXCLUSIVE or MODIFIED for 1800 s or more | the plain admit, with no collision warning: the coordinator reclaims that grant in the same decision (see **On the Node coordinator**) | none | proceed |
 | no other agent holds the path EXCLUSIVE or MODIFIED | the admit an ordinary `pre-edit` gets, but never with a collision warning: the decision displaced nobody, even when a holder let go just before it | as for an ordinary `pre-edit` | proceed |
 | Node coordinator: the grant is made, and only delivering the caller's queued notices finds the store busy | the admit, without the notices, which stay queued for the caller's next answer | none | proceed |
-| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping or draining for a migration), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
+| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping, or draining before it stops), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
 | a Claude Code hook client sends it, this package's or the plugin's Node hook client in plugin 0.8.0 and later, in a workspace whose `.coherence/hook_on_held` holds `refuse` | any row above | as in that row | lets the edit go ahead on an admit; passes the strict deny and the `handed_off` deny to Claude Code unchanged; turns `other_holder` into a deny naming the holder; denies on every other answer and on no answer, and sends no release (see [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)) |
 
 **When the path comes free.** The refusal carries no retry hint because none

@@ -57,10 +57,10 @@ import os
 import re
 import secrets
 import shlex
-import sys
 import time
 from pathlib import Path
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code.auth import SECRET_BYTES, SECRET_FILENAME
 from ccs.adapters.claude_code.coordinator_pin import (
     PID_FILE_MAX_BYTES,
@@ -438,8 +438,8 @@ def _stage_new_key(coherence_dir: Path) -> Path:
         try:
             # The umask may have narrowed the mode the open asked for.
             os.fchmod(fd, 0o600)
-            _write_all(fd, payload)
-            _flush_to_disk(fd)
+            file_sync.write_all(fd, payload)
+            file_sync.flush_to_disk(fd)
         except BaseException:
             # The write's own error says why; a failed close must not replace it.
             with contextlib.suppress(OSError):
@@ -457,7 +457,7 @@ def _sync_after_rename(coherence_dir: Path) -> None:
     """The new key is in place once the rename returns, so a failed sync
     does not report a failed rotation; it says what a power loss could undo."""
     try:
-        _sync_directory(coherence_dir)
+        file_sync.sync_directory(coherence_dir)
     except OSError as exc:
         logger.warning(
             "rotate-secret: the new key is in %s, but syncing %s failed (%s); after a power loss the old key "
@@ -466,34 +466,3 @@ def _sync_after_rename(coherence_dir: Path) -> None:
             coherence_dir,
             exc.strerror or exc,
         )
-
-
-def _write_all(fd: int, payload: bytes) -> None:
-    written = 0
-    while written < len(payload):
-        written += os.write(fd, payload[written:])
-
-
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        _flush_to_disk(fd)
-    finally:
-        os.close(fd)
-
-
-def _flush_to_disk(fd: int) -> None:
-    """Sync ``fd`` to stable storage. On macOS ``fsync`` leaves the data in
-    the drive's cache, so a power loss could bring back a retired key;
-    ``F_FULLFSYNC`` flushes it, and a volume that refuses it gets ``fsync``."""
-    if sys.platform == "darwin" and _full_fsync(fd):
-        return
-    os.fsync(fd)
-
-
-def _full_fsync(fd: int) -> bool:
-    try:
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    except OSError:
-        return False
-    return True

@@ -110,6 +110,34 @@ policy does not cover, such as deletes and replication.
   The section also says how a plugin workspace selects this package's
   coordinator before its first session, and that neither `gate()` nor
   `swg_gate` can confirm a grant on the Node coordinator.
+- **A bearer with a non-ASCII character gets `401`.** The coordinator
+  compared the presented key as text with `hmac.compare_digest`, which raises
+  on a non-ASCII character, so such a request got no answer: the connection
+  closed, `auth_401_total` did not count it and the server printed a
+  traceback. Both sides are now compared as UTF-8 bytes, so the request gets
+  the usual `401` and is counted. A `hook.secret` edited to hold a non-ASCII
+  character no longer breaks every request: a bearer that is not exactly that
+  key gets `401`.
+- **Refused requests no longer keep an idle coordinator running.** A request
+  refused at the Host check (`403`) or for a missing or wrong key (`401`),
+  such as one from a client still holding a key a rotation retired, refreshed
+  the idle timer, so it kept the coordinator from stopping after
+  `idle_shutdown_sec`. Only a request that passes both checks counts as
+  activity now, including one answered `404`.
+- **The first `hook.secret` is synced to disk.** A first start wrote the key
+  without syncing the file or `.coherence`, so a power loss soon after could
+  leave the file empty or missing, and every later start refuses an empty one.
+  A Python coordinator's first start now flushes the key to disk while the
+  file holds all of it (`F_FULLFSYNC` on macOS, falling back to `fsync`;
+  `fsync` elsewhere), then syncs `.coherence`, as a rotation does. If that
+  flush fails, the file is removed and the `OSError` is raised; if only the
+  sync of `.coherence` fails, a warning names it and the key is kept.
+- **The drain refusal names no reason.** While `--prepare-for-migration`
+  drains a coordinator, it refuses new write initiations with `503` and the
+  error `coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+  The old text named a backend migration, but the same drain runs before a
+  key rotation, and nothing restarts the coordinator by itself afterwards. The
+  status and the refused routes are unchanged.
 
 ### Security
 

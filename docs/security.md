@@ -841,7 +841,11 @@ drops at once, and creates nothing.
 |---|---|---|---|
 | Workspace key | `<workspace>/.coherence/hook.secret` | `0600` | 64 lowercase hex characters and a newline: the bearer every request to the workspace's coordinator carries |
 
-The first coordinator start writes it, and later starts reuse it.
+The first coordinator start writes it, and later starts reuse it. A Python
+coordinator's first start creates the file, flushes the key to disk while the
+file holds all of it and syncs `.coherence`, as a rotation does. A power loss
+between creating the file and that flush can still leave it empty, and a start
+then refuses it until it is removed.
 [`rotate_secret`](guide.md#rotating-the-workspace-key) replaces it: it writes
 the new key to a private temporary file in `.coherence` at mode `0600`,
 whatever the umask, syncs it, renames it over `hook.secret` and syncs the
