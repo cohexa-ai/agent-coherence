@@ -832,9 +832,10 @@ SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
 ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
 ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
 ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
-#: The workspace lock could not be taken, ``server.pid`` was replaced while the
-#: rotation held it, or a check made under it could not tell whether a
-#: coordinator serves.
+#: The workspace lock could not be taken; ``server.pid`` was replaced,
+#: emptied, or written with lines that do not name the plugin's Node
+#: coordinator while the rotation held it; or a check made under it could not
+#: tell whether a coordinator serves.
 ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
 ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
 SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
@@ -1879,9 +1880,10 @@ class SecretRotationRefused(CoherenceError):
     """A rotation of the workspace's access key refused: ``hook.secret`` still
     holds the old key. A refusal raised before the rotation writes leaves what
     ``server.pid`` says as it was; where no ``server.pid`` was there, taking
-    the workspace lock left an empty one, as a start does. The refusal for a
-    ``server.pid`` replaced while the new key was written comes later: by then
-    the rotation has emptied the file it locked, removed the temporary key
+    the workspace lock left an empty one, as a start does. The refusals made
+    just before the rename, for a ``server.pid`` replaced, written or
+    unreadable while the new key was written, come later: by then the
+    rotation has emptied the file it locked, removed the temporary key
     files an earlier rotation left, and written its own, which it then tries
     to remove.
 
@@ -1910,11 +1912,13 @@ class SecretRotationRefused(CoherenceError):
 
 
 class SecretRotationUnconfirmed(CoherenceError):
-    """A rotation renamed the new key over ``hook.secret``, but ``server.pid``
-    was replaced or removed while it ran, so it no longer held the workspace
-    lock a coordinator start takes: a coordinator that started meanwhile may
-    have read the old key and still accept it. Stop every coordinator for the
-    workspace, then start one; it reads the new key.
+    """A rotation renamed the new key over ``hook.secret``, but its check after
+    the rename found ``server.pid`` replaced or removed, so the lock it held
+    no longer kept a coordinator from starting; or written, so a coordinator
+    that runs without the lock published in it; or could not read it. A
+    coordinator that started meanwhile may have read the old key and still
+    accept it. Stop every coordinator for the workspace, then start one; it
+    reads the new key.
 
     ``detail`` names the key file and ``server.pid`` and never carries a key.
     Rebuilds from ``detail``, so it pickles whole.

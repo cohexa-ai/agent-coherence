@@ -95,6 +95,21 @@ policy does not cover, such as deletes and replication.
     `SecretRotationUnconfirmed`. A return or a `SecretRotationUnconfirmed`
     says the key was replaced, and a `SecretRotationRefused` or a
     `CoherenceDirRefused` that it was not; any other exception says neither.
+- **`agent-coherence-coordinator --help` no longer sends you to a migration
+  runbook that does not exist.** The `--prepare-for-migration` help said to
+  run it before switching the coherence backend between Python and Node, and
+  named a v0.1.1 runbook. The flag converts no store: it drains and stops a
+  running Python coordinator, and a workspace stays on the coordinator that
+  created its store, since each refuses a store the other created. The help
+  now says what the flag does. The flag itself is unchanged.
+- **The guide names the effect features the plugin's Node coordinator does
+  not serve.** Its section on a volume on the Node coordinator, its limits
+  list and its map of the surfaces now say that the Node coordinator has no
+  effect-outcome record and no HTTP effect fence: only this package's
+  coordinator serves `POST /hooks/effect-fence`, and the record from 0.17.0.
+  The section also says how a plugin workspace selects this package's
+  coordinator before its first session, and that neither `gate()` nor
+  `swg_gate` can confirm a grant on the Node coordinator.
 
 ### Security
 
@@ -112,6 +127,27 @@ policy does not cover, such as deletes and replication.
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
   Node coordinator applies the same bounds in plugin releases after 0.8.0.
+- **A key rotation no longer reports success while a coordinator without the
+  workspace lock may have kept the old key.** Where the plugin's Node
+  coordinator cannot take the workspace lock, it writes its lines into the
+  same `server.pid` the rotation locked and emptied, so the check that
+  `server.pid` is still the file the rotation locked passed. The rotation now
+  also reads `server.pid` through its lock on each side of the rename:
+  - Before the rename, lines there make it refuse with the old key in place:
+    `node_coordinator_running` when they name the plugin's Node coordinator,
+    `workspace_lock_unavailable` otherwise, and when the file cannot be read.
+  - After the rename, lines there, or a failed read, raise
+    `SecretRotationUnconfirmed`, with the new key in place;
+    `agent-coherence-coordinator --rotate-secret` exits `2`.
+
+  Before emptying `server.pid` the rotation also reads it again: lines such
+  a coordinator published since the rotation checked that no coordinator
+  serves make it refuse rather than be erased, and an already empty file is
+  left alone, so the checks around the rename still see a later write. Still
+  not seen: lines that land between that read and the emptying of lines a
+  stopped coordinator left, and lines published only after the check that
+  follows the rename. The `rotate_secret` docstring now names every refusal by
+  its cause.
 - **The S3 bucket policy the library emits requires a conditional write.**
   `conditional_write_bucket_policy` emits two Deny statements over the covered
   keys that bind every principal. One refuses a whole-object write

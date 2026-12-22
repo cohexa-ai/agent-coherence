@@ -997,7 +997,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Recovery is the agent's.** Over MCP a refusal carries a `recover` verb and often a `next_step`, and in Python it is a typed exception ([MCP server](#stale-write-guard-fs-mcp-server)). The agent then re-reads, rebuilds its change and retries, and nothing here merges content or rebuilds a change for it. `CoherentVolume.write_cas` does retry inside the call, but each retry only runs your `make_content` again on the current bytes, so the rebuild is still your code ([details](#concurrent-writers-write_cas)).
 - **No verdict on the work.** It checks that what an agent read is still current. It does not judge whether the result is right or the task is done.
 - **Claude Code warns by default.** The Claude Code hooks deny a session whose copy of a file went stale only in strict mode, on the files you opt in ([details](#after-a-strict-mode-stale-deny)). By default, if the coordinator is overloaded or does not answer, the hook lets the call through, in strict mode too ([#223](https://github.com/Cohexa-ai/agent-coherence/issues/223)); for an Edit or Write sent to a running coordinator, this package's hook client (`agent-coherence-hook-client`) also tells the model the check did not run, and the plugin's Node hook client does not ([details](#when-a-claude-code-edit-gets-no-answer)). By default the hooks also do not settle two sessions editing one file at the same time: the later edit is admitted with a note ([details](#acquire-or-fail-on-pre-edit)).
-- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
+- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check, HTTP effect fence, effect-outcome record or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
@@ -1118,7 +1118,7 @@ RAG corpora and agent memory are **shared mutable state**, so the stale-read→w
 - [Workspace versioning & restore](#workspace-versioning--restore) — `WorkspaceVersioner`, checkpoint a mixed file + S3 workspace, name who may restore it, and bring it back with per-member honesty
 - [Foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator) — catch out-of-band edits (a human, a formatter, a script) at the read/write boundary, and count the ones in between offline ([foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back))
 - [MCP server](#mcp-server-stale-write-guard-fs) — `stale-write-guard-fs`, the same guarantee for any MCP client, no Python integration required
-- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`.
+- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`. `POST /hooks/effect-fence` and the record's routes are served by the Python coordinator only.
 - [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions) — read several artifacts as one consistent cut; no torn reads
 - [Atomic multi-file publish](#atomic-multi-file-publish) — `atomic_publish`, land a set of files all-or-nothing; never a torn pair
 - [Basis check](#basis-check-act-only-while-every-input-is-unchanged) — a check, review or approval records the version of every input it read; later, maybe from another process, `check_basis` answers at one instant whether all are unchanged and names every one that moved, and `commit_if_basis` writes one file only while they all are. In process, on `CoherentVolume` and over HTTP; served by the Python coordinator only
@@ -3216,6 +3216,33 @@ coordinator on its store, which refuses it.
   they land, as before. Do not mix plain and compare-and-swap writes on one
   file there (see
   [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
+- **No effect-outcome record.** The Node coordinator does not serve
+  `/hooks/effect-begin`, `/hooks/effect-settle` or `/hooks/effect-record`, and
+  does not read `.coherence/effect-reconciler.json`. So `effect_begin`,
+  `effect_settle` and `get_effect_record` raise `EffectRecordUnsupported` on
+  the route's `404`, under either `on_error`: nothing ran, nothing was
+  recorded, and a retry gets the same answer. The volume stays attached and is
+  not counted degraded, and the MCP server's effect tools answer
+  `effect_record_unsupported`. The record needs this package's coordinator,
+  0.17.0 or later (see [Effect-outcome record](#effect-outcome-record)). A
+  plugin workspace runs the coordinator its first session chose: on a machine
+  with a usable Node runtime that is the Node coordinator, unless the Python
+  one was selected first or has already created the store. To select it, run
+  `agent-coherence-coordinator --check-store` at the repository root (the
+  main checkout's root, for a linked worktree) and, only while it answers
+  `fresh`, write `python` to `.coherence/coordinator_backend` there; see
+  "Selecting the backend" in the plugin README's
+  [Architecture](https://github.com/Cohexa-ai/agent-coherence-plugin#architecture)
+  section. This package's coordinator refuses a store the Node coordinator
+  created, and no tool converts one.
+- **No HTTP effect fence.** The Node coordinator does not implement
+  `POST /hooks/effect-fence` and answers it `404`, which a caller must treat
+  as a hold (see
+  [Anything that is not a verdict is a hold](#anything-that-is-not-a-verdict-is-a-hold)).
+  `gate()` and `swg_gate` do not use that route, and neither confirms a grant
+  there: the Node coordinator reports no ownership generation, so `gate()`
+  holds, and `swg_gate`, given the `null` `owner_generation` that `swg_read`
+  returns there, answers `missing_comparand`.
 - **`gate()` always holds.** The Node coordinator reports no ownership
   generation, so `gate()` can never confirm the grant leg and holds every time
   (see **Fail-closed comparands** under
@@ -3507,9 +3534,9 @@ replaced. `SecretRotationRefused` leaves the old key in place:
 | `SecretRotationRefused.cause` | When |
 |---|---|
 | `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
-| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it, or wrote `server.pid` while the rotation held the lock: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
 | `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
-| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
+| `workspace_lock_unavailable` | the workspace lock could not be taken; `server.pid` was replaced while the rotation locked it or wrote the new key; `server.pid` was emptied, or written with lines that do not name the plugin's Node coordinator, while the rotation held the lock; or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
 For a serving coordinator, `detail` names the step that stops it, with its
@@ -3519,14 +3546,26 @@ socket or device, raises `CoherenceDirRefused`, and a failed write raises
 `OSError` with the old key still in place. Once the new key is renamed into
 place the rotation has happened. After that, a failed directory sync or a
 failed close of `server.pid` is logged as a warning, not raised. A
-`server.pid` replaced or removed while the rotation runs no longer excludes a start, so a coordinator
-could lock the new file and read the old key: the rotation checks that
-`server.pid` is still the file it locked on each side of the rename. Before
-the rename it refuses with `workspace_lock_unavailable`; after it, it raises
-`SecretRotationUnconfirmed` with the new key in place, since a coordinator
-that started meanwhile may still accept the old key: stop every coordinator
-for the workspace, then start one. It is not a `SecretRotationRefused`, and it
-carries `detail` but no `cause`.
+`server.pid` replaced or removed while the rotation runs no longer excludes
+a start, so a coordinator could lock the new file and read the old key. A
+coordinator that runs without the lock, as the plugin's Node coordinator can,
+writes its lines into the very file the rotation locked and emptied. So on
+each side of the rename the rotation checks that `server.pid` is still that
+file and still empty. Before the rename it refuses with the old key in
+place: with `node_coordinator_running` when the lines name the plugin's Node
+coordinator, otherwise with `workspace_lock_unavailable`, as it does when it
+cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
+with the new key in place, also when it cannot read the file, since a
+coordinator that started meanwhile may still accept the old key: stop every
+coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`.
+Before it empties `server.pid`, the rotation reads it again: lines a
+coordinator without the lock published since the rotation checked that no
+coordinator serves make it refuse rather than be erased, and an already empty
+file is left alone, so the checks around the rename still see a later write.
+Two writes by such a coordinator are not seen: one that lands between that read and the emptying of lines a stopped
+coordinator left, and one made only after the check that follows the
+rename.
 
 Code of yours that runs during a rotation can still raise out of it, before
 or after the rename: a signal handler (the one that raises
