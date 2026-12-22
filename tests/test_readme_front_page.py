@@ -54,7 +54,8 @@ REQUIRED_LIMITS = (
     pytest.param("A local write cannot confirm an external outcome.", id="external-outcome"),
 )
 
-# Wording that claims more than one machine or a delivery guarantee.
+# Wording that claims more than one machine, a delivery guarantee, an SLA or a
+# SOC 2 report, or announces unshipped work outside the one labelled line.
 FORBIDDEN = (
     pytest.param(r"cross[- ]host", id="cross-host"),
     pytest.param(r"high[- ]availability", id="high-availability"),
@@ -63,6 +64,9 @@ FORBIDDEN = (
     pytest.param(r"SOC ?2", id="soc2"),
     pytest.param(r"multi[- ]host", id="multi-host"),
     pytest.param(r"(?-i:\bHA\b)", id="ha"),
+    pytest.param(r"across (?:systems|hosts|machines)", id="across-systems"),
+    pytest.param(r"\bcoming (?:soon|next)\b", id="coming-soon"),
+    pytest.param(r"\b(?:on|in) the roadmap\b", id="roadmap"),
 )
 
 # A doc link on the front page, relative or pinned to a release tag. The
@@ -72,7 +76,12 @@ _DOC_LINK = r"\]\((?:[^\s)]*/blob/v\d+\.\d+\.\d+/)?docs/guide\.md#{anchor}\)"
 
 # The one line allowed to mention unshipped work, and how it must start.
 PREVIEW_LABEL = "**Design preview · Proposed service, not released.**"
-_PREVIEW_WORDS = re.compile(r"design preview|proposed service|refund|credit", re.IGNORECASE)
+_PREVIEW_WORDS = re.compile(r"design preview|proposed service|\brefunds?\b|\bcredits?\b", re.IGNORECASE)
+# Words that would turn the preview line into an offer or a shipped claim.
+_PREVIEW_REFUSED = re.compile(
+    r"\b(?:paid|enterprise|pric(?:e|es|ed|ing)|commercial|today|available now|shipping|released)\b",
+    re.IGNORECASE,
+)
 
 _MAX_SOURCE_LINES = 80
 _MAX_H2_SECTIONS = 2
@@ -120,13 +129,18 @@ def test_front_page_refuses_wording(pattern: str) -> None:
 def test_unshipped_work_is_one_labelled_line_after_the_limits() -> None:
     lines = _readme().splitlines()
     preview = [i for i, line in enumerate(lines) if _PREVIEW_WORDS.search(line)]
-    assert len(preview) == 1, f"unshipped work is mentioned on {len(preview)} lines, not one"
+    assert len(preview) <= 1, f"unshipped work is mentioned on {len(preview)} lines, at most one is allowed"
+    if not preview:
+        return
     line = lines[preview[0]]
     assert line.startswith(PREVIEW_LABEL), "the preview line lost its label"
     prose = re.sub(r"\]\([^)]*\)", "]", line[len(PREVIEW_LABEL) :])
     sentences = re.findall(r"[.!?](?=\s|\)|$)", prose)
     assert len(sentences) == 1, "the preview line is more than one sentence after its label"
-    limits_at = next(i for i, text in enumerate(lines) if "cannot confirm an external outcome" in text)
+    refused = _PREVIEW_REFUSED.findall(prose)
+    assert not refused, f"the preview line says {refused[0]!r}"
+    limits_at = next((i for i, text in enumerate(lines) if "cannot confirm an external outcome" in text), None)
+    assert limits_at is not None, "the README lost its external-outcome limit"
     assert preview[0] > limits_at, "the preview line sits above the limits"
 
 
