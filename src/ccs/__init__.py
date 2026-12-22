@@ -3,4 +3,4 @@
 
 """agent-coherence core package."""
 
-__version__ = "0.17.1.dev0"
+__version__ = "0.17.2.dev0"

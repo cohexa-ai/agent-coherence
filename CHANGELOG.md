@@ -6,21 +6,6 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
-**Upgrade note:** a path with a `.coherence` component at any depth, in any
-letter case or with trailing dots or spaces, is now coordinator state, and
-a hard-linked copy of a state file is refused. A `CoherentVolume` method
-raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
-yours named `.coherence` below the root, where it used to read and write it,
-and no longer creates such a directory; `is_managed()` raises it for such a
-name too, and `install()`'s open() shim now hands such a name to the real
-`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
-another name, made by a hard link, for a file in the workspace's
-`.coherence` raises `WorkspacePathRefused` with the new `kind`
-`state_file_link`; give the workspace its own copy instead of a link. A
-checkpoint taken earlier whose members include a `.coherence` below the root
-restores those members as `target_lost`, and `agent-coherence-workspace`
-refuses them at capture with exit `2`.
-
 **Upgrade note:** the Python coordinator now reads a committed policy file
 (`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
 64 KiB (65536 bytes). A larger file loads as no entries and counts as one
@@ -34,6 +19,51 @@ entry that is not a string is now recorded by its type name, such as `<int>`.
 After upgrading, check the rejected count on the Policy line of
 `agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
 a strict path whose tracked entry was in it at the next coordinator start.
+
+### Fixed
+
+- **No policy entry stops the policy loading, whatever its value.** An
+  entry that is not a string is recorded by its type name, such as `<int>`,
+  and never converted to text. A file holding a value PyYAML's safe
+  constructors cannot build loads as no entries and counts as one rejected
+  pattern naming it, as a file that is not valid YAML does; track and
+  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
+
+### Security
+
+- **A committed policy file is read with a size cap, and the text built from
+  it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
+  and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
+  track or untrack writes to one, and when a volume or session start merges
+  its globs. Before it builds any entry, it counts the characters a file's
+  text holds with each alias of a string written out, and refuses a file past
+  65536 characters as not valid YAML; it refuses a `%TAG` directive the same
+  way. A rejected entry is recorded and logged as at most its first 200
+  characters and its length, with each character that is not printable
+  escaped. A file's rejected entries are logged one by one up to ten and then
+  counted in one line, and the warnings for ignore entries that strict mode
+  overrides and for patterns that go through a link name at most ten each.
+  What a committed policy file says still decides the policy. The plugin's
+  Node coordinator does not apply these bounds yet.
+
+## [0.17.1] - 2026-12-22
+
+**A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**
+
+**Upgrade note:** the registry schema is unchanged (11), so a 0.17.0 store opens as it is and 0.17.0 still opens a store this release has written. From 0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/` before the first start. Plugin 0.8.0 stays the plugin to pair with this release. A path with a `.coherence` component at any depth, in any
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
+another name, made by a hard link, for a file in the workspace's
+`.coherence` raises `WorkspacePathRefused` with the new `kind`
+`state_file_link`; give the workspace its own copy instead of a link. A
+checkpoint taken earlier whose members include a `.coherence` below the root
+restores those members as `target_lost`, and `agent-coherence-workspace`
+refuses them at capture with exit `2`.
 
 ### Added
 
@@ -56,7 +86,12 @@ a strict path whose tracked entry was in it at the next coordinator start.
   place, but a coordinator that started meanwhile may still accept the old
   key. With the
   coordinator's state in Postgres, a coordinator whose `server.pid` was
-  removed while it ran is not seen. A
+  removed while it ran is not seen. The Claude Code plugin's Node
+  coordinator runs without the workspace lock on a host that has neither
+  `perl` nor `flock(1)`; there a rotation sees it only through the pid in
+  `server.pid`, and one that starts while the rotation runs can keep
+  serving the old key while the rotation reports success, so stop every
+  coordinator for the workspace first ([details](docs/security.md#who-the-coordinator-can-tell-apart)). A
   temporary key file left by a killed rotation is removed by the next one, and
   a failed directory sync or a failed close of `server.pid` after the rename
   is logged as a warning while the new key stays in place. The command prints
@@ -114,12 +149,6 @@ a strict path whose tracked entry was in it at the next coordinator start.
   the garbage collector closed it, with a `ResourceWarning` for an unclosed
   socket at whatever later point that ran. The answer is now closed as the
   redirect is refused.
-- **No policy entry stops the policy loading, whatever its value.** An
-  entry that is not a string is recorded by its type name, such as `<int>`,
-  and never converted to text. A file holding a value PyYAML's safe
-  constructors cannot build loads as no entries and counts as one rejected
-  pattern naming it, as a file that is not valid YAML does; track and
-  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
 
 ### Security
 
@@ -149,20 +178,6 @@ a strict path whose tracked entry was in it at the next coordinator start.
   and keeps its log; the other state files the coordinator replaces by a
   rename keep their old bytes on a second name made earlier. See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
-- **A committed policy file is read with a size cap, and the text built from
-  it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
-  and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
-  track or untrack writes to one, and when a volume or session start merges
-  its globs. Before it builds any entry, it counts the characters a file's
-  text holds with each alias of a string written out, and refuses a file past
-  65536 characters as not valid YAML; it refuses a `%TAG` directive the same
-  way. A rejected entry is recorded and logged as at most its first 200
-  characters and its length, with each character that is not printable
-  escaped. A file's rejected entries are logged one by one up to ten and then
-  counted in one line, and the warnings for ignore entries that strict mode
-  overrides and for patterns that go through a link name at most ten each.
-  What a committed policy file says still decides the policy. The plugin's
-  Node coordinator does not apply these bounds yet.
 
 ## [0.17.0] - 2026-12-20
 
@@ -776,8 +791,10 @@ a strict path whose tracked entry was in it at the next coordinator start.
   other table changes. The coordinator migrates `.coherence/state.db`, and
   `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
   writer open, from version 10 or any earlier version, and there is no down
-  step: releases through 0.16.x refuse a store this release has opened, with
-  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  step: 0.16.0 and 0.16.1 refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`, and earlier releases
+  refuse it with a `SchemaVersionError` that carries no `reason`. Read-only
+  tools, such as
   `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's
