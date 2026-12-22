@@ -424,7 +424,20 @@ def test_writer_iam_denies_delete_and_grants_get_put() -> None:
     allow = next(s for s in statements if s["Effect"] == "Allow")
     deny = next(s for s in statements if s["Effect"] == "Deny")
     assert set(allow["Action"]) == {"s3:GetObject", "s3:PutObject"}
-    assert "s3:DeleteObject" in deny["Action"]
+    assert deny["Action"] == [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+    ]
+    assert deny["Resource"] == ["arn:aws:s3:::b/k", "arn:aws:s3:::b"]
+
+
+def test_descriptor_least_privilege_names_both_bucket_policy_actions() -> None:
+    obj, _ = _make()
+    text = obj.descriptor.least_privilege
+    assert "s3:PutBucketPolicy" in text
+    assert "s3:DeleteBucketPolicy" in text
 
 
 # --- integration (real S3 / S3-compatible; deselected by default) --------------

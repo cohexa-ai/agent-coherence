@@ -103,9 +103,11 @@ _DESCRIPTOR = CapabilityDescriptor(
     least_privilege=(
         "a writer principal with s3:GetObject + s3:PutObject scoped to the exact "
         "key/prefix ARN only — the If-Match writer needs s3:GetObject to fetch the "
-        "ETag; explicit denies for s3:DeleteObject and any wildcard (no s3:*), and "
-        "no s3:PutBucketPolicy so the conditional-write bucket policy stays "
-        "owner-managed and agent-unremovable"
+        "ETag; no wildcard (no s3:*), and explicit denies for s3:DeleteObject, "
+        "s3:DeleteObjectVersion, s3:PutBucketPolicy and s3:DeleteBucketPolicy, so "
+        "the writer can neither delete the object nor replace or remove the "
+        "owner-managed conditional-write bucket policy (the account root, and any "
+        "principal granted bucket-policy permissions, still can)"
     ),
     consistency_note=(
         "reconciliation reads target the SAME Region/endpoint as the write (one "
@@ -934,9 +936,12 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
     """The minimal WRITER IAM policy: read the ETag + conditional-put the key.
 
     Grants only ``s3:GetObject`` (an If-Match writer must fetch the ETag) and
-    ``s3:PutObject`` on the exact key/prefix ARN, and explicitly DENIES delete and
-    bucket-policy writes — the object can never be removed out from under
-    coherence, and the writer can never relax the conditional-write bucket policy.
+    ``s3:PutObject`` on the exact key/prefix ARN, and explicitly DENIES object
+    deletes and bucket-policy changes (``s3:PutBucketPolicy`` and
+    ``s3:DeleteBucketPolicy``): the writer can neither remove the object out from
+    under coherence nor replace or remove the conditional-write bucket policy.
+    The account root, and any principal granted bucket-policy permissions, still
+    can.
     """
     obj_arn = f"arn:aws:s3:::{bucket}/{key_or_prefix}"
     bucket_arn = f"arn:aws:s3:::{bucket}"
@@ -952,7 +957,12 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
             {
                 "Sid": "CoherenceDenyDestructive",
                 "Effect": "Deny",
-                "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutBucketPolicy"],
+                "Action": [
+                    "s3:DeleteObject",
+                    "s3:DeleteObjectVersion",
+                    "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy",
+                ],
                 "Resource": [obj_arn, bucket_arn],
             },
         ],
