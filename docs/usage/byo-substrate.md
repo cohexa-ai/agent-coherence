@@ -238,8 +238,9 @@ cross-account grants, log-delivery allows):
 
 1. `aws s3api get-bucket-policy --bucket my-bucket --query Policy --output text > policy.json`
    (an error saying no policy exists means you start from an empty `Statement` list);
-2. add the two statements to its `Statement` list, and remove any statement
-   with Sid `RequireIfMatchOnOverwrite`, which earlier releases emitted;
+2. add the two statements to its `Statement` list, replacing any statement
+   with the same Sid, and remove any statement with Sid
+   `RequireIfMatchOnOverwrite`, which earlier releases emitted;
 3. `aws s3api put-bucket-policy --bucket my-bucket --policy file://policy.json`.
 
 For a second prefix, give its statements their own Sids (Sids must be unique in a
