@@ -2273,6 +2273,20 @@ def test_a_keyed_hold_with_no_forward_move_sends_no_begin(reads: list, cause: st
     )
 
 
+def test_a_keyed_hold_that_sends_no_begin_keeps_its_message_bytes() -> None:
+    """A HOLD with no begin behind it names its own recovery, the split
+    pair's here, byte for byte as without a key."""
+    keyed = _KeyedStub([(b"cfg", 5, 7), (b"cfg", 5, 7)])
+    keyed.verify_flags = frozenset({"split"})
+    with pytest.raises(StaleView) as keyless:
+        gate(_SplitOnVerifyStub([(b"cfg", 5, 7), (b"cfg", 5, 7)]), "p", decide=lambda d: "go", effect=lambda x: x)
+
+    exc = _held_stub(keyed)
+
+    assert (exc.hold_cause, exc.key_state) == (HOLD_SPLIT_PAIR, KEY_STATE_NOT_CHECKED)
+    assert str(exc) == str(keyless.value)
+
+
 def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     """A store restored from an older copy can admit a held member's begin.
     The HOLD still wins: the effect does not run, and the admission is the
