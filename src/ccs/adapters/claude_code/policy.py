@@ -238,7 +238,7 @@ class TrackedArtifactPolicy:
                 "those paths stay tracked and enforced (#261). To stop enforcing a "
                 "strict path, remove its entry from .coherence/strict_mode.yaml and "
                 "restart the coordinator.",
-                ", ".join(overridden),
+                _excerpt_list(overridden),
             )
         return policy
 
@@ -502,20 +502,43 @@ class TrackedArtifactPolicy:
         and Write reach the coordinator under the target's path, which a
         pattern written against the link's path does not match. An ignored
         pattern that misses only leaves more coordinated, so ignored patterns
-        are not checked."""
-        labelled = [
-            *(("tracked", p) for p in _union(self.tracked_patterns, self.user_added_patterns)),
-            *(("strict", p) for p in self.strict_mode_paths),
-        ]
-        for label, pattern in labelled:
+        are not checked.
+
+        Strict patterns come first, so a pattern both strict and tracked is
+        named as strict. Each label names at most MAX_ENTRY_WARNINGS patterns
+        a call and counts the rest in one line, so no number of tracked
+        patterns leaves a strict one unnamed. Every pattern counts as logged,
+        named or not."""
+        labelled = (
+            ("strict", self.strict_mode_paths),
+            ("tracked", _union(self.tracked_patterns, self.user_added_patterns)),
+        )
+        for label, patterns in labelled:
+            linked = self._newly_linked(patterns)
+            for pattern, link in linked[:MAX_ENTRY_WARNINGS]:
+                target = _link_target_of(self.coordinator_root, link)
+                subject = f"{label} pattern {quoted_excerpt(pattern)}"
+                logger.warning("%s", _linked_pattern_message(subject, link, target))
+            if len(linked) > MAX_ENTRY_WARNINGS:
+                logger.warning(
+                    "%d more %s patterns go through a link inside the workspace, so they do not cover "
+                    "a Read, Edit or Write through it",
+                    len(linked) - MAX_ENTRY_WARNINGS, label,
+                )
+
+    def _newly_linked(self, patterns: Iterable[str]) -> list[tuple[str, str]]:
+        """Each of ``patterns`` not logged before whose literal segments pass
+        through a link, with that link, in order; each is marked as logged."""
+        linked: list[tuple[str, str]] = []
+        for pattern in patterns:
             if pattern in self._linked_prefixes_logged:
                 continue
             link = _first_linked_segment(self.coordinator_root, _literal_segments(pattern))
             if link is None:
                 continue
             self._linked_prefixes_logged.add(pattern)
-            target = _link_target_of(self.coordinator_root, link)
-            logger.warning("%s", _linked_pattern_message(f"{label} pattern {_quoted(pattern)}", link, target))
+            linked.append((pattern, link))
+        return linked
 
     def count_strict_mode_matches(self, candidate_paths: Iterable[str]) -> int:
         """Count how many of ``candidate_paths`` are in strict mode.
@@ -1339,7 +1362,7 @@ def _printable(text: str) -> str:
 def _linked_pattern_message(subject: str, link: str, target: _LinkTarget) -> str:
     """The log line for a pattern (``subject``) that passes through ``link``,
     by where its target lies."""
-    head = f"{subject} goes through the link {_quoted(link)}"
+    head = f"{subject} goes through the link {quoted_excerpt(link)}"
     if not target.resolves:
         return (
             f"{head} inside the workspace, which does not resolve. The hook client sends nothing for a "
@@ -1354,7 +1377,7 @@ def _linked_pattern_message(subject: str, link: str, target: _LinkTarget) -> str
         )
     return (
         f"{head} inside the workspace. The hook client follows the link, so a Read, Edit or Write "
-        f"through it reaches the coordinator under the path of its target {_quoted(target.path)}, "
+        f"through it reaches the coordinator under the path of its target {quoted_excerpt(target.path)}, "
         "which this entry does not match; name the target to cover them."
     )
 
@@ -1447,6 +1470,14 @@ def policy_bytes_too_large(text: str) -> bool:
     same ``>`` the capped read applies, so a file of exactly the cap reads and
     writes everywhere."""
     return len(text.encode("utf-8")) > MAX_POLICY_YAML_BYTES
+
+
+def _excerpt_list(patterns: Sequence[str]) -> str:
+    """At most MAX_ENTRY_WARNINGS of ``patterns``, each a quoted excerpt,
+    then how many more there are."""
+    named = ", ".join(quoted_excerpt(pattern) for pattern in patterns[:MAX_ENTRY_WARNINGS])
+    rest = len(patterns) - MAX_ENTRY_WARNINGS
+    return f"{named} and {rest} more" if rest > 0 else named
 
 
 def policy_excerpt(text: str) -> str:

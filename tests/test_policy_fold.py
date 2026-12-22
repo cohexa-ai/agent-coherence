@@ -748,8 +748,8 @@ def test_a_tracked_or_strict_glob_whose_literal_prefix_crosses_a_link_inside_the
     loaded = TrackedArtifactPolicy.load(tmp_path)
     at_load = _link_lines(link_log)
     assert len(at_load) == 2, at_load
-    assert 'tracked pattern "aliased/**" goes through the link "aliased"' in at_load[0]
-    assert 'strict pattern "linked/*.md" goes through the link "linked"' in at_load[1]
+    assert 'strict pattern "linked/*.md" goes through the link "linked"' in at_load[0]
+    assert 'tracked pattern "aliased/**" goes through the link "aliased"' in at_load[1]
 
     link_log.clear()
     reloaded = loaded.reloaded()
@@ -761,6 +761,62 @@ def test_a_tracked_or_strict_glob_whose_literal_prefix_crosses_a_link_inside_the
     at_reload = _link_lines(link_log)
     assert len(at_reload) == 1, at_reload
     assert 'tracked pattern "linked/deep/**" goes through the link "linked"' in at_reload[0]
+
+
+def _count_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "go through a link" in record.getMessage()]
+
+
+def test_patterns_through_a_link_are_logged_one_by_one_up_to_a_fixed_count_per_label(
+    tmp_path: Path, link_log: pytest.LogCaptureFixture
+) -> None:
+    """A load names at most a fixed count of tracked patterns that go through
+    a link, then counts the rest in one line; a reload logs none of them."""
+    (tmp_path / "real").mkdir()
+    os.symlink("real", tmp_path / "linked")
+    _write_policy(tmp_path, {"tracked": [f"linked/{i}.md" for i in range(25)]})
+
+    loaded = TrackedArtifactPolicy.load(tmp_path)
+    assert len(_link_lines(link_log)) == policy_module.MAX_ENTRY_WARNINGS
+    [counted] = _count_lines(link_log)
+    assert counted.startswith("15 more tracked patterns go through a link")
+
+    link_log.clear()
+    loaded.reloaded()
+    assert _link_lines(link_log) == [] and _count_lines(link_log) == []
+
+
+def test_a_strict_pattern_through_a_link_is_named_whatever_the_tracked_patterns_are(
+    tmp_path: Path, link_log: pytest.LogCaptureFixture
+) -> None:
+    """Strict patterns are checked first, with a count of their own, so no
+    number of tracked patterns through a link leaves a strict one unnamed,
+    even one that is tracked too."""
+    (tmp_path / "real").mkdir()
+    os.symlink("real", tmp_path / "linked")
+    tracked = [f"linked/{i}.md" for i in range(25)]
+    _write_policy(tmp_path, {"tracked": tracked, "strict": ["linked/24.md"]})
+
+    TrackedArtifactPolicy.load(tmp_path)
+    lines = _link_lines(link_log)
+    assert lines[0].startswith('strict pattern "linked/24.md" goes through the link "linked"')
+    assert sum(line.startswith("tracked pattern") for line in lines) == policy_module.MAX_ENTRY_WARNINGS
+    assert [line.split(" go ")[0] for line in _count_lines(link_log)] == ["14 more tracked patterns"]
+
+
+def test_a_pattern_through_a_link_is_logged_as_an_excerpt_on_one_line(
+    tmp_path: Path, link_log: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "real").mkdir()
+    os.symlink("real", tmp_path / "linked")
+    long_name = "b" * 2000
+    _write_policy(tmp_path, {"tracked": [f"linked/{long_name}\u2028.md"]})
+
+    TrackedArtifactPolicy.load(tmp_path)
+    [line] = _link_lines(link_log)
+    assert line.isprintable()
+    assert "characters in all" in line
+    assert len(line) <= 2 * policy_module.POLICY_EXCERPT_CHARS + 600
 
 
 def test_a_linked_glob_of_a_policy_without_strict_patterns_is_logged_once_across_reloads(
@@ -793,10 +849,11 @@ def test_a_strict_or_tracked_entry_naming_a_linked_file_is_logged_once_naming_th
 
     loaded = TrackedArtifactPolicy.load(tmp_path)
     at_load = _link_lines(link_log)
-    # One line per entry, though the same entry is both tracked and strict.
+    # One line per entry, though the same entry is both tracked and strict;
+    # strict patterns come first, so it is named as strict.
     assert len(at_load) == 2, at_load
     assert at_load[0] == (
-        'tracked pattern "docs/current.md" goes through the link "docs/current.md" inside the '
+        'strict pattern "docs/current.md" goes through the link "docs/current.md" inside the '
         "workspace. The hook client follows the link, so a Read, Edit or Write through it reaches "
         'the coordinator under the path of its target "docs/v2/spec.md", which this entry does not '
         "match; name the target to cover them."
@@ -827,12 +884,12 @@ def test_an_entry_through_a_link_whose_target_is_outside_the_workspace_is_logged
     TrackedArtifactPolicy.load(root)
     at_load = _link_lines(link_log)
     assert len(at_load) == 2, at_load
-    assert at_load[0].startswith('tracked pattern "ext/**" goes through the link "ext"')
-    assert at_load[1] == (
+    assert at_load[0] == (
         'strict pattern "data/out.md" goes through the link "data/out.md", whose target is outside '
         "the workspace. A Read, Edit or Write through it is not coordinated at all: the hook client "
         "sends nothing for a path outside the workspace, so no rewrite of this entry covers them."
     )
+    assert at_load[1].startswith('tracked pattern "ext/**" goes through the link "ext"')
     for line in at_load:
         assert "not coordinated at all" in line
         assert "name the target" not in line

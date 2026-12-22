@@ -32,6 +32,8 @@ from ccs.adapters.claude_code.policy import (
     _CLASS,
     _LIT,
     DEFAULT_TRACKED_PATTERNS,
+    MAX_ENTRY_WARNINGS,
+    POLICY_EXCERPT_CHARS,
     STRICT_MODE_PATH_WARN_THRESHOLD,
     TrackedArtifactPolicy,
     _BudgetExhausted,
@@ -193,6 +195,43 @@ def test_strict_mode_wins_over_ignored_yaml(root: Path, caplog: pytest.LogCaptur
     assert policy.is_strict_mode("src/special/secret.py")
     assert policy.ignored_patterns_overridden_by_strict() == ("src/special/secret.py",)
     assert any("strict wins" in r.getMessage() for r in caplog.records)
+
+
+def _overridden_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "strict wins" in r.getMessage()]
+
+
+def test_the_overridden_ignore_warning_names_a_fixed_count_of_entries_each_as_an_excerpt(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The load names at most a fixed count of overridden ignore entries,
+    each quoted as a bounded excerpt, and counts the rest, in one line."""
+    ignored = [f"data/{i}-{'a' * 1000}.md" for i in range(30)]
+    (root / ".coherence" / "ignored.yaml").write_text("".join(f"- {p}\n" for p in ignored))
+    (root / ".coherence" / "tracked.yaml").write_text("- data/**\n")
+    (root / ".coherence" / "strict_mode.yaml").write_text("- data/**\n")
+    with caplog.at_level(logging.WARNING, logger="ccs.adapters.claude_code.policy"):
+        policy = TrackedArtifactPolicy.load(root)
+
+    assert len(policy.ignored_patterns_overridden_by_strict()) == 30
+    [message] = _overridden_warnings(caplog)
+    assert message.count("data/") == MAX_ENTRY_WARNINGS
+    assert "and 20 more" in message
+    assert len(message) <= MAX_ENTRY_WARNINGS * (2 * POLICY_EXCERPT_CHARS + 64) + 1000
+
+
+def test_an_overridden_ignore_entry_is_quoted_on_one_line(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (root / ".coherence" / "ignored.yaml").write_text('- "data/a\\nb\\u202ec.md"\n')
+    (root / ".coherence" / "tracked.yaml").write_text("- data/**\n")
+    (root / ".coherence" / "strict_mode.yaml").write_text("- data/**\n")
+    with caplog.at_level(logging.WARNING, logger="ccs.adapters.claude_code.policy"):
+        TrackedArtifactPolicy.load(root)
+
+    [message] = _overridden_warnings(caplog)
+    assert '"data/a\\nb\\u202ec.md"' in message
+    assert message.isprintable()
 
 
 def test_a_broader_ignore_pattern_does_not_untrack_a_strict_path(root: Path) -> None:
