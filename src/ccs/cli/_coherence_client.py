@@ -1350,7 +1350,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     The refused answer is closed before the refusal is raised. Nothing reads
     it, and left open it keeps its socket open for as long as anything holds
-    the refusal, to be reclaimed only by the garbage collector.
+    the refusal; held in a reference cycle, until the garbage collector
+    reclaims it.
     """
 
     def _refuse(self, req, fp, code, msg, headers):  # noqa: ANN001, ANN202 - stdlib signature
