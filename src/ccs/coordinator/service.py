@@ -4220,7 +4220,10 @@ class CoordinatorService:
         ``caller`` is the caller principal's session-level identity, as the
         transfer verbs take it. It becomes the record's owner, the identity
         that may settle the key while no reconciler is named (see
-        :meth:`effect_settle`). ``begun_at`` is wall-clock epoch seconds. The
+        :meth:`effect_settle`). Use one ``caller`` in one process at a time:
+        two processes running at once under it settle each other's keys, and
+        the record cannot tell them apart. ``begun_at`` is wall-clock epoch
+        seconds. The
         answer is the registry's, as it built it: see
         :meth:`EffectRecordStore.effect_begin
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
@@ -4258,8 +4261,10 @@ class CoordinatorService:
         effect: ``settled_as`` (``confirmed`` or ``rejected``) at
         ``settled_at`` (wall-clock epoch seconds), with ``evidence_digest``,
         the lowercase SHA-256 hex digest ``caller`` computed over its own
-        proof that the effect was applied or, for ``rejected``, was not. The
-        proof itself never reaches the library.
+        proof that the effect was applied or, for ``rejected``, was not
+        applied and cannot still be: no process that may fire it is still
+        running, and no call already sent can still land. The proof itself
+        never reaches the library.
 
         ``caller`` is the settler, stored on the record. While
         :attr:`effect_reconciler` is named, only it may settle

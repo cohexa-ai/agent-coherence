@@ -655,7 +655,9 @@ EFFECT_OUTCOME_UNKNOWN_REASON = "effect_outcome_unknown"
 """A begin on a key whose record is still ``unknown``, whatever the payload
 digest: the first attempt may already have fired. The refusal carries the
 record, so the caller sees the stored digest. Reconcile the effect with its
-provider and settle the key; never retry under a new key to get past it."""
+provider and settle the key, ``rejected`` only when the effect did not happen
+and cannot still happen: a worker still running, or a call already sent, may
+yet fire it. Never retry under a new key to get past it."""
 
 EFFECT_ALREADY_CONFIRMED_REASON = "effect_already_confirmed"
 """A begin with the recorded payload digest on a key settled ``confirmed``:

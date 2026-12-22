@@ -329,7 +329,8 @@ def _no_more(args: argparse.Namespace) -> dict[str, Any]:
 
 _SETTLE = _Verb(
     "settle",
-    "Settle an effect's key, as the workspace's reconciler, with the outcome found in the outside system.",
+    "Settle an effect's key, as the workspace's reconciler, with the outcome found in the outside "
+    "system: --rejected only when it did not happen and cannot still happen.",
     _settle_request,
     "not settled",
     _settled,
@@ -356,7 +357,11 @@ def settle_main(argv: Sequence[str] | None = None) -> int:
     parser = _session_parser(_SETTLE)
     outcome = parser.add_mutually_exclusive_group(required=True)
     outcome.add_argument("--confirmed", action="store_true", help="The effect was applied.")
-    outcome.add_argument("--rejected", action="store_true", help="The effect was not applied.")
+    outcome.add_argument(
+        "--rejected", action="store_true",
+        help="The effect was not applied and cannot still be: no worker that may fire it is still "
+        "running, and no call already sent can still land.",
+    )
     parser.add_argument(
         "--evidence-digest", required=True, metavar="SHA256_HEX",
         help="The lowercase SHA-256 hex digest of the evidence the outcome was decided on.",

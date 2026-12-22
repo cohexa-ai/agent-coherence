@@ -4713,7 +4713,9 @@ class CoherentVolume:
 
     def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:
         """Record the outcome of the effect ``key`` names: ``settled_as`` is
-        ``confirmed`` (it happened) or ``rejected`` (it did not), and
+        ``confirmed`` (it happened) or ``rejected`` (it did not happen and
+        cannot still happen: no thread, task or process acting as this
+        volume, and no call already sent, may still fire it), and
         ``evidence_digest`` the lowercase SHA-256 hex digest of what showed
         it.
 
