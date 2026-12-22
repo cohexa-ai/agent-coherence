@@ -1492,38 +1492,66 @@ def _bounded_problem(exc: Exception) -> str:
 
 def load_policy_yaml(data: str | bytes) -> object:
     """``yaml.safe_load`` for a policy body, but a body nested deeper than
-    MAX_POLICY_NESTING, or one that aliases a list or mapping, raises YAMLError
-    before the composer starts. PyYAML's parser does not recurse, so counting
-    its events is safe at any depth. An alias of a collection is refused
-    because it can build a value nested deeper than the events show (a chain
-    of lists each holding the one before, or a list holding itself); without
-    one, the value is a tree no deeper than the events. An alias of a string
-    still loads."""
+    MAX_POLICY_NESTING, one that aliases a list or mapping, or one whose
+    scalars hold more than MAX_POLICY_TEXT_CHARS characters with each alias
+    written out raises YAMLError before the composer starts. PyYAML's parser
+    does not recurse, so counting its events is safe at any depth. An alias of
+    a collection is refused because it can build a value nested deeper than
+    the events show (a chain of lists each holding the one before, or a list
+    holding itself); without one, the value is a tree no deeper than the
+    events. An alias of a string still loads, and counts as the text it
+    stands for."""
     loader = yaml.SafeLoader(data)
     try:
-        depth = 0
-        collection_anchors: set[str] = set()
+        scan = _PolicyEventScan()
         while loader.check_event():
-            event = loader.get_event()
-            if isinstance(event, yaml.CollectionStartEvent):
-                depth += 1
-                if depth > MAX_POLICY_NESTING:
-                    raise yaml.MarkedYAMLError(
-                        problem=f"collections nest deeper than {MAX_POLICY_NESTING} levels",
-                        problem_mark=event.start_mark,
-                    )
-                if event.anchor is not None:
-                    collection_anchors.add(event.anchor)
-            elif isinstance(event, yaml.CollectionEndEvent):
-                depth -= 1
-            elif isinstance(event, yaml.AliasEvent) and event.anchor in collection_anchors:
-                raise yaml.MarkedYAMLError(
-                    problem=f"*{event.anchor} aliases a list or mapping",
-                    problem_mark=event.start_mark,
-                )
+            scan.see(loader.get_event())
     finally:
         loader.dispose()
     return yaml.safe_load(data)
+
+
+@dataclass
+class _PolicyEventScan:
+    """What :func:`load_policy_yaml` has counted of a body's events so far."""
+
+    depth: int = 0
+    text_chars: int = 0
+    collection_anchors: set[str] = field(default_factory=set)
+    anchored_chars: dict[str, int] = field(default_factory=dict)
+
+    def see(self, event: yaml.Event) -> None:
+        if isinstance(event, yaml.CollectionStartEvent):
+            self._open(event)
+        elif isinstance(event, yaml.CollectionEndEvent):
+            self.depth -= 1
+        elif isinstance(event, yaml.ScalarEvent):
+            self._count(len(event.value), event)
+            if event.anchor is not None:
+                self.anchored_chars[event.anchor] = len(event.value)
+        elif isinstance(event, yaml.AliasEvent):
+            if event.anchor in self.collection_anchors:
+                raise _scan_refusal(f"*{event.anchor} aliases a list or mapping", event)
+            self._count(self.anchored_chars.get(event.anchor, 0), event)
+
+    def _open(self, event: yaml.CollectionStartEvent) -> None:
+        self.depth += 1
+        if self.depth > MAX_POLICY_NESTING:
+            raise _scan_refusal(f"collections nest deeper than {MAX_POLICY_NESTING} levels", event)
+        if event.anchor is not None:
+            self.collection_anchors.add(event.anchor)
+
+    def _count(self, chars: int, event: yaml.Event) -> None:
+        self.text_chars += chars
+        if self.text_chars > MAX_POLICY_TEXT_CHARS:
+            raise _scan_refusal(
+                f"the text it holds, aliases written out, is longer than {MAX_POLICY_TEXT_CHARS} characters",
+                event,
+            )
+
+
+def _scan_refusal(problem: str, event: yaml.Event) -> yaml.MarkedYAMLError:
+    return yaml.MarkedYAMLError(problem=problem, problem_mark=event.start_mark)
 
 
 def policy_file_name(yaml_path: Path) -> str:

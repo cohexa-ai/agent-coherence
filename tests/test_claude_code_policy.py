@@ -25,6 +25,7 @@ import yaml
 from ccs.adapters.claude_code.policy import (
     DEFAULT_TRACKED_PATTERNS,
     MAX_ENTRY_WARNINGS,
+    MAX_POLICY_TEXT_CHARS,
     MAX_POLICY_YAML_BYTES,
     POLICY_EXCERPT_CHARS,
     POLICY_PROBLEM_CHARS,
@@ -637,3 +638,48 @@ def test_a_malformed_policy_file_logs_a_bounded_parser_problem(
     [record] = [r for r in caplog.records if "malformed YAML" in r.getMessage()]
     assert "near line 1" in record.getMessage()
     _assert_bounded_log(caplog.records)
+
+
+def _aliased_policy(item_chars: int, copies: int, tail: str = "") -> str:
+    """A policy body with one string entry of ``item_chars`` characters and
+    ``copies`` entries that alias it, then ``tail``."""
+    return f'- &s "{"x" * item_chars}"\n' + "- *s\n" * copies + tail
+
+
+def test_a_policy_file_whose_text_with_aliases_written_out_is_too_long_loads_as_no_entries(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The characters a policy file's scalars hold are counted with each
+    alias written out, before any entry is built; past the bound the file is
+    not valid YAML and loads as no entries."""
+    _write_policy(root, _aliased_policy(1024, 64))
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ()
+    assert policy.rejected() == (
+        (".coherence/tracked.yaml", "not valid YAML, so the file loads as no entries"),
+    )
+    assert f"longer than {MAX_POLICY_TEXT_CHARS} characters" in caplog.text
+    _assert_bounded_log(caplog.records)
+
+
+def test_a_policy_file_whose_text_with_aliases_written_out_is_at_the_bound_loads(root: Path) -> None:
+    _write_policy(root, _aliased_policy(1024, 63))
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ("x" * 1024,) * 64
+    assert policy.rejected() == ()
+
+
+def test_one_character_past_the_text_bound_is_refused(root: Path) -> None:
+    _write_policy(root, _aliased_policy(1024, 63, tail="- y\n"))
+    policy = TrackedArtifactPolicy.load(root)
+    [(_, reason)] = policy.rejected()
+    assert "not valid YAML" in reason
+
+
+def test_the_text_bound_counts_mapping_keys_and_values(root: Path) -> None:
+    """Every scalar counts, wherever it sits, so a file the size cap admits
+    builds no more text than the bound."""
+    _write_policy(root, f'- &s "{"x" * 1024}"\n' + "- {*s: *s}\n" * 32)
+    policy = TrackedArtifactPolicy.load(root)
+    [(_, reason)] = policy.rejected()
+    assert "not valid YAML" in reason
