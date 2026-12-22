@@ -832,10 +832,10 @@ SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
 ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
 ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
 ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
-#: The workspace lock could not be taken, ``server.pid`` was replaced, or
-#: written by something other than the plugin's Node coordinator, while the
-#: rotation held it, or a check made under it could not tell whether a
-#: coordinator serves.
+#: The workspace lock could not be taken; ``server.pid`` was replaced,
+#: emptied, or written with lines that do not name the plugin's Node
+#: coordinator while the rotation held it; or a check made under it could not
+#: tell whether a coordinator serves.
 ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
 ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
 SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(

@@ -3509,7 +3509,7 @@ replaced. `SecretRotationRefused` leaves the old key in place:
 | `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
 | `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it, or wrote `server.pid` while the rotation held the lock: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
 | `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
-| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or was written then by something other than the plugin's Node coordinator, or a check under the lock could not tell whether a coordinator serves |
+| `workspace_lock_unavailable` | the workspace lock could not be taken; `server.pid` was replaced while the rotation locked it or wrote the new key; `server.pid` was emptied, or written with lines that do not name the plugin's Node coordinator, while the rotation held the lock; or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
 For a serving coordinator, `detail` names the step that stops it, with its
@@ -3531,11 +3531,12 @@ cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
 with the new key in place, also when it cannot read the file, since a
 coordinator that started meanwhile may still accept the old key: stop every
 coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
-is not a `SecretRotationRefused`, and it carries `detail` but no `cause`. The
-rotation reads `server.pid` again just before it empties it, and leaves an
-already empty file alone, so it does not erase lines a coordinator without the
-lock published after its first check. Two writes by such a coordinator are not
-seen: one that lands between that read and the emptying of lines a stopped
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`.
+Before it empties `server.pid`, the rotation reads it again: lines a
+coordinator without the lock published since the rotation checked that no
+coordinator serves make it refuse rather than be erased, and an already empty
+file is left alone, so the checks around the rename still see a later write.
+Two writes by such a coordinator are not seen: one that lands between that read and the emptying of lines a stopped
 coordinator left, and one made only after the check that follows the
 rename.
 

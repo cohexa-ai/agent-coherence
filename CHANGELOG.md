@@ -111,9 +111,11 @@ a strict path whose tracked entry was in it at the next coordinator start.
     `SecretRotationUnconfirmed`, with the new key in place;
     `agent-coherence-coordinator --rotate-secret` exits `2`.
 
-  The rotation also reads `server.pid` again just before emptying it and
-  leaves an already empty file alone, so it no longer erases lines such a
-  coordinator published after the rotation's first check. Still not seen:
+  Before emptying `server.pid` the rotation also reads it again: lines such
+  a coordinator published since the rotation checked that no coordinator
+  serves make it refuse rather than be erased, and an already empty file is
+  left alone, so the checks around the rename still see a later write. Still
+  not seen:
   lines that land between that read and the emptying of lines a stopped
   coordinator left, and lines published only after the check that follows
   the rename. The `rotate_secret` docstring now names every refusal by its

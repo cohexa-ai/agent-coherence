@@ -746,9 +746,17 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_bef
         _rewrite_in_place(pid_file, published)
         return real_check(root)
 
+    real_stage = secret_rotation._stage_new_key
+    staged: list[bool] = []
+
+    def recording_stage(coherence_dir: Path) -> Path:
+        staged.append(True)
+        return real_stage(coherence_dir)
+
     pid_file.write_text(left.replace("{dead}", str(_dead_pid())))
     inode = _inode(pid_file)
     monkeypatch.setattr(secret_rotation, "store_writer_lock_held", publish_then_check)
+    monkeypatch.setattr(secret_rotation, "_stage_new_key", recording_stage)
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationRefused) as refused:
         rotate_secret(keyed)
@@ -757,6 +765,7 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_bef
     assert _digests(keyed)["hook.secret"] == before
     assert pid_file.read_text() == published
     assert _inode(pid_file) == inode
+    assert staged == [], "the refusal came after a new key was staged"
     assert _temporaries(keyed) == []
 
 
@@ -823,6 +832,7 @@ def test_a_rotation_does_not_report_success_when_server_pid_is_written_after_the
     unconfirmed = _unconfirmed_with_the_new_key(keyed)
     assert "while the rotation held the workspace lock" in unconfirmed.detail
     assert ("(pid " in unconfirmed.detail) == names_pid
+    assert (f"(pid {pid})" in unconfirmed.detail) == names_pid
     assert _inode(pid_file) == inode
 
 

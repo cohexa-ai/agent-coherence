@@ -19,10 +19,12 @@ no longer excludes a start, and a coordinator that runs without the lock
 writes its lines into the very file the rotation locked. So on each side of
 the rename the rotation checks that ``server.pid`` is still that file and
 still empty: before the rename, it refuses; after it, it raises
-:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. The rotation reads
-``server.pid`` again just before emptying it and leaves an already empty file
-alone, so it does not erase lines published after its first check. Two writes
-by a coordinator without the lock are not seen: one that lands between that
+:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. Before emptying
+``server.pid`` the rotation reads it again: lines a coordinator without the
+lock published since the rotation checked that no coordinator serves make it
+refuse rather than be erased, and an already empty file is left alone, so the
+checks around the rename still see a later write. Two writes by such a
+coordinator are not seen: one that lands between that
 read and the emptying of lines a stopped coordinator left, and one made only
 after the check that follows the rename. The new key goes to a private temporary file
 at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
@@ -114,8 +116,9 @@ def rotate_secret(coordinator_root: Path) -> None:
 
     - ``coordinator_running``: the workspace lock stays held and
       ``server.pid`` names this process or does not name the plugin's Node
-      coordinator (a Python coordinator, or any coordinator while it starts
-      or stops); or a process holds the store's writer lock though
+      coordinator, as while a Python coordinator serves, or while a
+      coordinator starts or stops with no Node coordinator's lines in
+      ``server.pid``; or a process holds the store's writer lock though
       ``server.pid`` names no running coordinator;
     - ``node_coordinator_running``: ``server.pid`` names the plugin's Node
       coordinator while the lock stays held, or under a live pid while the
@@ -124,9 +127,10 @@ def rotate_secret(coordinator_root: Path) -> None:
     - ``no_workspace_state``: the workspace has no ``.coherence``, so nothing
       has served it;
     - ``workspace_lock_unavailable``: ``server.pid`` cannot be opened, locked
-      or read, does not read as a coordinator's pid file, or was replaced, or
-      written by something else, while the rotation held the lock; or the
-      rotation cannot tell whether a process holds the store's writer lock;
+      or read, or does not read as a coordinator's pid file; it was replaced,
+      emptied, or written with lines that do not name the plugin's Node
+      coordinator while the rotation held the lock; or the rotation cannot
+      tell whether a process holds the store's writer lock;
     - ``unsupported_platform``: the platform has no ``flock``.
 
     A ``.coherence`` the state check refuses raises

@@ -463,11 +463,12 @@ or when neither helper answers, because both are missing or fail. A BusyBox
 `flock(1)` reports a file system that cannot lock as a lock another process
 holds, and the coordinator then exits instead. Where it runs without the
 lock, the rotation sees it only through `server.pid`. Lines it publishes
-there while the rotation checks and writes are caught by those checks: the
-rotation reads `server.pid` again just before emptying it and leaves an
-already empty file alone, so it does not erase them. Lines that land between
-that read and the emptying of lines a stopped coordinator left are erased and
-not seen. One that read the old key and publishes only after the check that
+there after the rotation checked that no coordinator serves are caught: the
+rotation reads `server.pid` again before emptying it and refuses if it
+changed, and it leaves an already empty file alone, so the checks around the
+rename still see a later write. Two cases are not caught. Lines that land
+between that read and the emptying of lines a stopped coordinator left are
+erased. One that read the old key and publishes only after the check that
 follows the rename can keep serving the old key. The sign is a `backend=node` line in `server.pid` after the restart whose process
 started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
 and start again.
