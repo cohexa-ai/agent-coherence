@@ -1,9 +1,10 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The README's benchmark table matches the result files it reports.
+"""The published benchmark table matches the result files it reports.
 
-Each row of the README's real-workload table names a LangGraph benchmark whose
+The real-workload table lives in ``docs/reproduce.md`` (the README links to
+it). Each row of that table names a LangGraph benchmark whose
 run is committed under ``benchmarks/results/langgraph_real/``. The Agents,
 Reads:Writes, Hit rate and Savings cells must equal what that file records, so
 a cell edited by hand, or a re-run that never reached the table, fails here.
@@ -19,11 +20,11 @@ from pathlib import Path
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_README_PATH = _REPO_ROOT / "README.md"
+_TABLE_DOC = _REPO_ROOT / "docs" / "reproduce.md"
 _RESULTS_DIR = _REPO_ROOT / "benchmarks" / "results" / "langgraph_real"
 _TABLE_HEADER = "| Workload | Agents | Reads:Writes | Hit rate | Savings |"
 
-# Each README row and the result file its numbers come from.
+# Each table row and the result file its numbers come from.
 _RESULT_FILE_BY_ROW = {
     "Planning (read-heavy)": "4-agent_planning_pipeline_(read-heavy).json",
     "Code review (moderate)": "3-agent_code_review_(write-moderate).json",
@@ -36,11 +37,11 @@ def _cells(line: str) -> list[str]:
 
 
 def _readme_table() -> dict[str, dict[str, str]]:
-    """The README's benchmark table, one dict per row keyed by column name."""
-    readme = _README_PATH.read_text(encoding="utf-8")
-    assert readme.count(_TABLE_HEADER) == 1, "the README has no single benchmark table"
+    """The benchmark table, one dict per row keyed by column name."""
+    doc = _TABLE_DOC.read_text(encoding="utf-8")
+    assert doc.count(_TABLE_HEADER) == 1, "docs/reproduce.md has no single benchmark table"
     # The first line is the rest of the header line, the second the separator.
-    body = readme.split(_TABLE_HEADER, 1)[1].splitlines()[2:]
+    body = doc.split(_TABLE_HEADER, 1)[1].splitlines()[2:]
     rows: dict[str, dict[str, str]] = {}
     for line in body:
         if not line.startswith("|"):

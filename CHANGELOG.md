@@ -4,11 +4,144 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
+## [0.17.1] - 2026-12-22
+
+**A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**
+
+**Upgrade note:** the registry schema is unchanged (11), so a 0.17.0 store opens as it is and 0.17.0 still opens a store this release has written. From 0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/` before the first start. Plugin 0.8.0 stays the plugin to pair with this release. A path with a `.coherence` component at any depth, in any
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
+another name, made by a hard link, for a file in the workspace's
+`.coherence` raises `WorkspacePathRefused` with the new `kind`
+`state_file_link`; give the workspace its own copy instead of a link. A
+checkpoint taken earlier whose members include a `.coherence` below the root
+restores those members as `target_lost`, and `agent-coherence-workspace`
+refuses them at capture with exit `2`.
+
+### Added
+
+- **`rotate_secret` and `agent-coherence-coordinator --rotate-secret` replace
+  the workspace key.** `rotate_secret(root)`, in
+  `ccs.adapters.claude_code.secret_rotation`, writes a new random key to
+  `.coherence/hook.secret` while no coordinator serves the workspace, so the
+  next coordinator to start answers the old key with `401`. It writes through
+  a private temporary file at mode `0600`, whatever the umask, syncs it,
+  renames it into place and syncs the directory, under the workspace lock a
+  coordinator takes before it reads the key, and empties `server.pid`. It
+  never stops or signals a coordinator. While one serves, or when it cannot
+  tell whether one does, it raises `SecretRotationRefused` and changes
+  nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
+  `no_workspace_state`, `workspace_lock_unavailable` or
+  `unsupported_platform`; for a serving coordinator, its `detail` names the
+  pid and the step that stops it. When `server.pid` is replaced or removed
+  while it writes, it refuses before the rename, and after the rename it
+  raises `SecretRotationUnconfirmed`, which is not a refusal: the new key is in
+  place, but a coordinator that started meanwhile may still accept the old
+  key. With the
+  coordinator's state in Postgres, a coordinator whose `server.pid` was
+  removed while it ran is not seen. The Claude Code plugin's Node
+  coordinator runs without the workspace lock on a host that has neither
+  `perl` nor `flock(1)`; there a rotation sees it only through the pid in
+  `server.pid`, and one that starts while the rotation runs can keep
+  serving the old key while the rotation reports success, so stop every
+  coordinator for the workspace first ([details](docs/security.md#who-the-coordinator-can-tell-apart)). A
+  temporary key file left by a killed rotation is removed by the next one, and
+  a failed directory sync or a failed close of `server.pid` after the rename
+  is logged as a warning while the new key stays in place. The command prints
+  the key file's path and exits `0`, or prints the refusal or the unconfirmed
+  rotation and exits `2`; no exit code changes. No message, log line or exception carries a key. See
+  [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).
+
+### Changed
+
+- **The coordinator's `401` warning names the real cause.** It said the usual
+  cause was a missing `hook.secret`, but both hook clients refuse before they
+  send when the file is missing. It now says the request carried no key or a
+  key the coordinator does not hold, that the coordinator reads
+  `hook.secret` only when it starts, and what to do: restart the coordinator
+  when the file was replaced while it ran, or reopen a client that kept a key
+  from before a rotation. The `auth: 401` prefix, the 60-second dedupe and the
+  response body are unchanged.
+
+### Fixed
+
+- **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
+  that a 0.16.1 or earlier `--prepare-for-migration` left running.** Those
+  releases close the coordinator's port but leave its detached worker holding
+  the workspace lock, and `server.pid` still names its pid and port. On 0.17.0,
+  `--prepare-for-migration` then exited `2` with "could not reach coordinator"
+  and left the worker running. A start waited 10 seconds and exited `2` with
+  "detached worker did not become reachable within 10s", and `--check-store`
+  answered `live`, saying a start joins it. Now, once a command confirms the
+  worker as this workspace's coordinator (below), `--prepare-for-migration`
+  sends it `SIGTERM`, waits up to 15 seconds for the workspace lock to be free,
+  and then exits `0`. A start exits `2` at once and names the worker's pid and
+  port and the command that ends it. `--check-store` still answers `live` with
+  exit `15` and reason `coordinator_running`, and its message names the worker.
+  A worker is confirmed when `server.pid` names it with a port, the workspace
+  lock is held, the worker has `server.pid` open, as the lock holder does, and
+  its command line is the detached worker's for this workspace's directory.
+  It must also listen on no TCP socket, and a connection to the port
+  `server.pid` names must be refused, so a serving coordinator whose port line
+  was edited is never ended. Just before the signal the process is pinned and
+  checked again, so a process that takes its pid in between is not signalled:
+  on Linux through a pidfd (Linux 5.3 or later); on macOS by its start time,
+  read again just before `kill`, which leaves only the moment between that
+  read and the signal. The command line, open files and sockets are read on
+  Linux and macOS. When the pid, the command line or the open files fail a
+  check, when the command line, open files or sockets cannot be read, or when
+  the process cannot be pinned, `--prepare-for-migration` leaves the process
+  running, says why, prints the `ps` and `kill` to run by hand, and exits `2`,
+  and a start and `--check-store` answer as before. A coordinator that
+  listens, or whose port answers or does not answer in time, is neither ended
+  nor named.
+- **A redirect the coordinator client refuses now closes its connection at
+  once.** The client refuses any redirect rather than follow it, but it left
+  the refused answer open, so its socket stayed open for as long as anything
+  kept the `RedirectRefused`. When the refusal sat in a reference cycle, only
+  the garbage collector closed it, with a `ResourceWarning` for an unclosed
+  socket at whatever later point that ran. The answer is now closed as the
+  redirect is refused.
+
+### Security
+
+- **A `.coherence` at any depth is coordinator state.** The state-name rule
+  the volume, its basis and effect members, the MCP path check and the
+  checkpoint member check share now looks at every path component, not only
+  the first, in any letter case, once the trailing dots and spaces and the
+  Unicode default-ignorable characters some disks drop when they compare
+  names are left out. A `.coherence` below the root holds another
+  coordinator's state, and one reached through a link is the root's own.
+- **Another name for a state file is refused at the file the volume opens.**
+  A regular file a read, hash or read-before-write opens is compared by
+  device and inode with the entries directly inside the root's `.coherence`,
+  listed after the open, unless the file is shown to have had a single name,
+  the one the walk opened. A match is refused (`kind` `state_file_link`)
+  before a byte is read, and so is a hard-linked file when `.coherence` cannot
+  be opened or listed. The MCP path check makes the same comparison first, so
+  `swg_release` and `swg_transfer` refuse it too. An ordinary hard-linked
+  workspace file is read and written as before, and the checkpoint CLI still
+  refuses every hard-linked member.
+- **The store's write-ahead log and a replaced caller principal leave
+  nothing on a second name.** A store closed cleanly empties its write-ahead
+  log before SQLite removes it, and the caller-principal writer empties the
+  file it replaces once the new one has its name, when that file is a
+  principal it stored (its own private file holding a principal value, and
+  no other state file). A store closed while another connection reads it waits out its busy timeout
+  and keeps its log; the other state files the coordinator replaces by a
+  rename keep their old bytes on a second name made earlier. See
+  [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+
 ## [0.17.0] - 2026-12-20
 
-**A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; a plain write is refused rather than lost while another session's compare-and-swap commit of the file is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads, writes or names a file in the coordinator's state directory; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
+**A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; on this package's coordinator, a plain write of a strict-mode file is refused rather than lost while another session's compare-and-swap commit of it is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
 
-**Upgrade note:** back up `.coherence/` before the first start: the registry schema moves from 10 to 11 (one new table, `effect_records`), a writer of this release migrates `state.db` and `workspace.db` on its first read-write open with no step back, and 0.16.0 and 0.16.1 then refuse the store with `SchemaVersionError`, `reason` `schema_newer`; read-only tools of this release, such as `agent-coherence-replay resolve`, refuse a version-10 store with `schema_older` until a writer of this release has opened it. The guide's [Upgrading from 0.16.1](docs/guide.md#upgrading-from-0161) section gives the steps and lists every change. Upgrade the coordinator and its clients (`CoherentVolume`, `CoherentRow`, `CoherentObject`, the MCP server, the hook client and the console scripts) together. A `CoherentVolume.write()` made while another session's compare-and-swap commit of the file is still reaching disk now raises `CommitLanding`, a `StaleView`, in both `on_error` modes, and `swg_write` answers `commit_landing` with `recover: read_then_merge`. Every `CoherentVolume` method that takes a path raises `WorkspacePathRefused`, a `CoherenceError`, for a path into `.coherence`, and the MCP path tools answer it `invalid_path`; a write stages its bytes in `<name>.<16 hex digits>.tmp`, and a directory the volume may search but not list now answers `EACCES`. In remote mode, which stays experimental and off by default, `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` must name regular files, not a pipe (process substitution, `<(...)`, included), a socket, a device or a directory; the secret must be one line of printable ASCII, or the client sends no bearer, and the CA bundle must hold a certificate, or `TlsConfigError` is raised. A bearer that is not one line of printable ASCII, passed to `resolve_remote_endpoint` or read from `.coherence/hook.secret` in local mode too, now raises `CoordinatorUnavailable` before any request. A `**/` that starts a path segment now matches whole directories only, so `**/plan.md` no longer tracks `myplan.md` in policy files or `managed` globs, and a policy file nested deeper than 64 levels, or with an alias to a list or mapping, loads as not valid YAML. The Python hook client's `pre-edit` prints the could-not-verify advisory where it printed `{}` for a `5xx`, a transport failure or a failure envelope; the held-file deny, the split-pair read refusal and the effect gate's split-pair hold have new wording, so a script that matches those texts byte for byte must accept it. `CasConflict` compares its new `current_token`, so match a refusal with `isinstance`; `CoherentRow.read()` raises `CoherenceError` for a value column that does not hold bytes; `agent-coherence-replay` now checks compare-and-swap commits, so a trace that replayed clean can now fail; and `agent-coherence-coordinator --prepare-for-migration` now stops the coordinator's process and exits `2` when the workspace lock stays held after the port closed. A registry you write for an in-process `CoordinatorService` must add `basis_rows` and `commit_cas_if_basis`, and fill `BasisRow.content_hash`, before the basis calls work on it. Every `/status` view adds `pre_edit_commit_landing`, `pre_edit_commit_landing_refusals_total`, `commit_landing_expired_admits_total` and `effect_reconciler_named`, and the MCP server has thirteen tools. Keeping coordinator state in Postgres is experimental and off by default: one coordinator per workspace and per Postgres tenant, and the one primary is a single point of failure. Building from source needs setuptools 77 or newer. Plugin 0.7.1 works with this release, whose schema change does not touch the Node coordinator's own store; pair it with plugin 0.8.0 or later, whose Node coordinator and Node hook client match `**/` the same way and whose Node hook client follows `.coherence/hook_on_held`. With an older plugin they can disagree with this release on names such as `myplan.md`.
+**Upgrade note:** back up `.coherence/` before the first start: the registry schema moves from 10 to 11 (one new table, `effect_records`), a writer of this release migrates `state.db` and `workspace.db` on its first read-write open with no step back, and 0.16.0 and 0.16.1 then refuse the store with `SchemaVersionError`, `reason` `schema_newer`; read-only tools of this release, such as `agent-coherence-replay resolve`, refuse a version-10 store with `schema_older` until a writer of this release has opened it. The guide's [Upgrading from 0.16.1](docs/guide.md#upgrading-from-0161) section gives the steps and lists the changes. The 0.16.1 command you run before upgrading reports a clean stop while the detached worker keeps running and holds the workspace lock, so a coordinator of this release cannot start there (`--check-store` answers `live`). After running it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names `ccs.cli.coherence_coordinator`, end that process with `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and upgrade. Upgrade the coordinator and its clients (`CoherentVolume`, `CoherentRow`, `CoherentObject`, the MCP server, the hook client and the console scripts) together. On this package's coordinator, a `CoherentVolume.write()` of a strict-mode file made while another session's compare-and-swap commit of it is still reaching disk now raises `CommitLanding`, a `StaleView`, in both `on_error` modes, and `swg_write` answers `commit_landing` with `recover: read_then_merge`; a `remote_endpoint` volume is not guarded. Every `CoherentVolume` method that takes a path raises `WorkspacePathRefused`, a `CoherenceError`, for a path into `.coherence`, and the MCP path tools answer it `invalid_path`; a write stages its bytes in `<name>.<16 hex digits>.tmp`, and a directory the volume may search but not list now answers `EACCES`. In remote mode, which stays experimental and off by default, `CCS_REMOTE_SECRET_FILE` and `CCS_REMOTE_CA_FILE` must name regular files, not a pipe (process substitution, `<(...)`, included), a socket, a device or a directory; the secret must be one line of printable ASCII, or the client sends no bearer, and the CA bundle must hold a certificate, or `TlsConfigError` is raised. A bearer that is not one line of printable ASCII, passed to `resolve_remote_endpoint` or read from `.coherence/hook.secret` in local mode too, now raises `CoordinatorUnavailable` before any request. A `**/` that starts a path segment now matches whole directories only, so `**/plan.md` no longer tracks `myplan.md` in policy files or `managed` globs, and a policy file nested deeper than 64 levels, or with an alias to a list or mapping, loads as not valid YAML. The Python hook client's `pre-edit` prints the could-not-verify advisory for a `5xx`, a transport failure or a failure envelope, where it printed `{}` for a `5xx` or a transport failure and passed a failure envelope through; the held-file deny, the split-pair read refusal and the effect gate's split-pair hold have new wording, so a script that matches those texts byte for byte must accept it. `CasConflict` compares its new `current_token`, so match a refusal with `isinstance`; `CoherentRow.read()` raises `CoherenceError` for a value column that does not hold bytes; `agent-coherence-replay` now checks compare-and-swap commits, so a trace that replayed clean can now fail; and `agent-coherence-coordinator --prepare-for-migration` now stops the coordinator's process and exits `2` when the workspace lock stays held after the port closed. A registry you write for an in-process `CoordinatorService` must add `basis_rows` and `commit_cas_if_basis`, and fill `BasisRow.content_hash`, before the basis calls work on it. Every `/status` view adds `pre_edit_commit_landing`, `pre_edit_commit_landing_refusals_total`, `commit_landing_expired_admits_total` and `effect_reconciler_named`, and the MCP server has thirteen tools. Keeping coordinator state in Postgres is experimental and off by default: one coordinator per workspace and per Postgres tenant, the one primary is a single point of failure that nothing here replicates or fails over, and a Postgres start is refused on a disk that folds file names. Building from source needs setuptools 77 or newer. Plugin 0.7.1 works with this release, whose schema change does not touch the Node coordinator's own store; pair it with plugin 0.8.0 or later, whose Node coordinator and Node hook client match `**/` the same way and whose Node hook client follows `.coherence/hook_on_held`. With an older plugin they can disagree with this release on names such as `myplan.md`.
 
 ### Added
 
@@ -207,9 +340,7 @@ Alpha — APIs may change before `v1.0`.
   removal, principal claims and notices: one name gets one id, a removal
   waits out every writer already holding the artifact, the first principal
   claimed for an identity is honoured, and a notice is delivered at most
-  once. The module docstring
-  names the one Postgres primary the coordinator then depends on and the clock
-  each stored time comes from. The
+  once. The
   store keeps content hashes, not bodies, so the binding refuses
   `retain_versions=True` and its two version reads. A parity suite runs the
   shipped registry tests for these members, and its own tests where none
@@ -448,8 +579,11 @@ Alpha — APIs may change before `v1.0`.
   coordinator that keeps its state in Postgres still serves one workspace on
   one machine: one coordinator per workspace and per Postgres tenant, and
   several coordinators on one tenant, on one machine or several, are not
-  supported in this release. The one Postgres primary is a single point of
-  failure, with no replication or failover, and a Postgres start on a disk
+  supported in this release. The Postgres server may run on another machine,
+  reached over verified TLS; that moves where the one coordinator keeps its
+  state, not how many machines it serves. The one Postgres primary is a
+  single point of failure, with no replication or failover, and a Postgres
+  start on a disk
   that folds file names is refused. `CCSStore`, the
   framework adapters, `agent-coherence-replay resolve`, `--check-store` and the offline diagnose
   readers keep reading SQLite or memory as before. The guide's "Keeping
@@ -615,8 +749,10 @@ Alpha — APIs may change before `v1.0`.
   other table changes. The coordinator migrates `.coherence/state.db`, and
   `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
   writer open, from version 10 or any earlier version, and there is no down
-  step: releases through 0.16.x refuse a store this release has opened, with
-  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  step: 0.16.0 and 0.16.1 refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`, and earlier releases
+  refuse it with a `SchemaVersionError` that carries no `reason`. Read-only
+  tools, such as
   `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's
@@ -811,15 +947,6 @@ Alpha — APIs may change before `v1.0`.
   commit now holds with `basis_member_content_differs`, and one naming the hash
   of the committed bytes proceeds. A simulated source mutation records the hash
   of its new body.
-- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
-  coordinator's state directory spelled in another letter case.** A path is
-  already refused when its first component is `.coherence` in any letter case,
-  because a case-insensitive disk such as the macOS default maps every
-  spelling to the one directory. The name a symbolic link resolves to is now
-  held to the same rule. Before, a link inside the workspace whose target
-  spelled the directory in another case was accepted, so on such a disk a read
-  or write through it reached the coordinator's own state. Every path tool now
-  answers `invalid_path` for it, whether or not the directory exists yet.
 - **A bearer that is not printable ASCII text on one line is refused before any
   request.** `resolve_remote_endpoint` raises `CoordinatorUnavailable` for a
   secret with a line break, tab, other control character or non-ASCII character,
@@ -933,8 +1060,9 @@ Alpha — APIs may change before `v1.0`.
 
 ### Security
 
-- **A `CoherentVolume` never reads, writes or names a file in the
-  coordinator's state directory, and holds to that at the file it opens.**
+- **A `CoherentVolume` never reads or writes a path into the coordinator's
+  state directory that a caller names, and holds to that at the file it
+  opens.**
   Every method that takes a path raises the new `WorkspacePathRefused` (a
   `CoherenceError`, `reason` `workspace_path_refused`, `kind`
   `coordinator_state`) for a path that resolves into `.coherence` in any
@@ -958,6 +1086,15 @@ Alpha — APIs may change before `v1.0`.
   a multi-file one `PublishMaterializationError`; and code that catches
   `CoherenceError` from a volume method now also catches this refusal. See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+- **The `stale-write-guard-fs` MCP server refuses a symbolic link into its
+  coordinator's state directory spelled in another letter case.** A path is
+  already refused when its first component is `.coherence` in any letter case,
+  because a case-insensitive disk such as the macOS default maps every
+  spelling to the one directory. The name a symbolic link resolves to is now
+  held to the same rule. Before, a link inside the workspace whose target
+  spelled the directory in another case was accepted, so on such a disk a read
+  or write through it reached the coordinator's own state. Every path tool now
+  answers `invalid_path` for it, whether or not the directory exists yet.
 - **An empty `CCS_REMOTE_CA_FILE` no longer makes the remote-mode client
   trust the system's certificate authorities
   ([#536](https://github.com/Cohexa-ai/agent-coherence/issues/536)).** The
@@ -1022,14 +1159,20 @@ Alpha — APIs may change before `v1.0`.
   settles are synced at `synchronous=FULL` (#666).
 - `CoordinatorService.effect_gate` with `effect=` fires the effect when its
   session ended after `decide`'s last read and no member moved, since the
-  re-validate step compares versions only; its docstring says a dead session
-  never fires. A read through the ended session raises `SessionInvalidated`,
-  and the commit form refuses at its commit (#463).
+  re-validate step compares versions only. A read through the ended session
+  raises `SessionInvalidated`, and the commit form raises at its commit and
+  writes nothing (#463).
 - With the coordinator's state in Postgres, a store answer lost on a
   `pre-edit`, a post-edit failure release or a session-stop release is
-  answered as a refusal or a grant still held, not as an unknown outcome, so
-  a grant that did land stays until the heartbeat sweep reclaims it, about 10
-  minutes later (#778).
+  answered as a refusal or a grant still held, not as an unknown outcome. A
+  `CoherentVolume` raises that refusal as `StaleView`; in a Claude Code
+  session it carries no `permissionDecision`, so Claude Code decides the edit
+  as it otherwise would, unless `.coherence/hook_on_held` holds `refuse` and
+  the file is strict. A grant left held this way stays held until its holder
+  releases it again (a Claude Code session at its next `session-stop`, a
+  `CoherentVolume` at `release()`, `reacquire()` or `close()`), or until the
+  sweep reclaims it, by default from a holder quiet for 10 minutes or one
+  that has held the path for 30 (#778).
 - The verification read behind `gate()` and `swg_gate` registers a tracked
   path the coordinator holds no record of, at version 1 with a `SHARED` grant
   for the caller. The fence then proceeds for an input captured at version 1,

@@ -3175,8 +3175,8 @@ class CoherentVolume:
         either mode. ``False`` for a path Python cannot resolve, a link that
         loops on Python 3.11 and 3.12, whose write raises before it sends
         anything. A path outside the root raises
-        :class:`~ccs.core.exceptions.CoherenceError`, and one in the
-        coordinator's state directory
+        :class:`~ccs.core.exceptions.CoherenceError`, and one with a
+        ``.coherence`` component at any depth
         :class:`~ccs.core.exceptions.WorkspacePathRefused`, as every operation
         does.
         Sends nothing."""
@@ -5525,7 +5525,7 @@ class CoherentVolume:
         ``CoherenceError`` if it escapes the workspace root, and
         :class:`~ccs.core.exceptions.WorkspacePathRefused` if it resolves into
         the coordinator's state directory (``.coherence``, in any letter case):
-        the volume never reads, writes or names a file there."""
+        the volume never reads or writes a path there that a caller names."""
         abs_path = Path(path)
         if not abs_path.is_absolute():
             abs_path = self._root / abs_path

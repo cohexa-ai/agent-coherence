@@ -5806,6 +5806,12 @@ def test_p1_6_repeated_401s_dedupe_warning_logs(
         f"expected exactly one 401 WARNING per dedupe window; got {len(auth_warnings)}: "
         f"{[r.getMessage() for r in auth_warnings]}"
     )
+    message = auth_warnings[0].getMessage()
+    assert "only when it starts" in message
+    assert "restart the coordinator" in message
+    assert "reopen that client" in message
+    assert "missing" not in message
+    assert "wrong-secret" not in message
 
 
 def test_p1_6_status_metrics_exposes_auth_401_counter(client: _Client) -> None:
@@ -10319,7 +10325,6 @@ def test_a_fence_call_with_effect_record_fields_stores_no_effect_record(served_d
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _GUIDE_PATH = _REPO_ROOT / "docs" / "guide.md"
-_README_PATH = _REPO_ROOT / "README.md"
 
 
 def _normalized(text: str) -> str:
@@ -10491,14 +10496,15 @@ def test_documented_reasons_are_exactly_the_published_set() -> None:
 
 
 def test_tool_tables_name_the_http_fence() -> None:
-    """Neither published tool table leaves the fence looking tool-only.
+    """The published tool table does not leave the fence looking tool-only.
 
     The MCP tool table is where a reader decides what surfaces exist. While it
     listed ``swg_gate`` and nothing else, the reasonable conclusion was that an
     agent needs MCP (or Python) to reach a fence verdict at all — which is
-    exactly the reader this route exists for.
+    exactly the reader this route exists for. The guide carries the one tool
+    table; the README is a short front page that links to it.
     """
-    for doc in (_GUIDE_PATH, _README_PATH):
+    for doc in (_GUIDE_PATH,):
         rows = [
             line for line in doc.read_text(encoding="utf-8").splitlines()
             if line.startswith("| `")

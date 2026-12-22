@@ -1401,15 +1401,16 @@ class CoordinatorHTTPServer:
         self._reliability_counter_lock = threading.Lock()
         self._watchdog_timeouts_total: int = 0
         self._watchdog_queue_overflows_total: int = 0
-        # P1 #6: silent 401 surface. If hook.secret is deleted out from
-        # under a running coordinator (operator misclick, accidental
-        # rm in .coherence), every subsequent hook request from any
-        # session 401s. The client treats 401 as "no coordinator
-        # available" and degrades silently — agents lose the coherence
-        # layer with zero operator signal. Counter + WARNING log
-        # surface the symptom; 60s dedupe avoids spamming the log when
-        # a real burst hits. ``self._last_401_warn_at`` is the
-        # monotonic timestamp of the last warning emission.
+        # Silent 401 surface. Both hook clients refuse before they send
+        # when hook.secret is missing, so a 401 from one means it holds a
+        # key this coordinator does not hold: the file was replaced
+        # while the coordinator ran (it reads the file once, at start),
+        # or a client kept a key from before a rotation. Every request
+        # from that client 401s and the client degrades silently, so the
+        # counter + WARNING log are the only operator signal. 60s dedupe
+        # avoids spamming the log in a burst.
+        # ``self._last_401_warn_at`` is the monotonic timestamp of the
+        # last warning emission.
         self._auth_401_total: int = 0
         self._last_401_warn_at: float = 0.0
         self._auth_401_warn_lock = threading.Lock()
@@ -2321,16 +2322,13 @@ class CoordinatorHTTPServer:
             self._watchdog_late_aborts_total += 1
 
     def record_401(self) -> None:
-        """P1 #6: bump ``auth_401_total`` and (deduped to once per 60s)
-        emit a WARNING log explaining the most common cause — operator
-        deleted ``hook.secret`` while the coordinator was running, so
-        every hook request from every session now 401s and the client
-        treats it as a coordinator-unavailable degrade. Without this
-        signal an operator sees no symptom except "coherence stopped
-        working" with no log line to point at. We deliberately do NOT
-        shut down the coordinator on 401 — the secret may be restored,
-        or this may be a single bad request rather than a system
-        misconfig."""
+        """Bump ``auth_401_total`` and (deduped to once per 60s) emit a
+        WARNING log saying a request carried no key or a key this
+        coordinator does not hold. The coordinator reads ``hook.secret``
+        only when it starts, so the fix is a restart (file replaced while it
+        ran) or reopening the client (it kept a key from before a rotation).
+        Neither key nor the bearer is logged. We deliberately do NOT shut down the
+        coordinator on 401 — it may be a single bad request."""
         self._auth_401_total += 1
         now = time.monotonic()
         with self._auth_401_warn_lock:
@@ -2338,10 +2336,12 @@ class CoordinatorHTTPServer:
                 return
             self._last_401_warn_at = now
         logger.warning(
-            "auth: 401 on request — bearer mismatch or hook.secret missing. "
-            "If this is the first 401 after a healthy period, check that "
-            "%s/.coherence/hook.secret exists and matches the client's "
-            "bearer. Subsequent 401s within 60s suppressed; total: %d.",
+            "auth: 401 on request — it carried no key or a key this "
+            "coordinator does not hold. The coordinator reads %s/.coherence/hook.secret "
+            "only when it starts: if the file was replaced while it ran, "
+            "restart the coordinator; if a client kept a key from before a "
+            "rotation, reopen that client. Subsequent 401s within 60s "
+            "suppressed; total: %d.",
             self.coordinator_root,
             self._auth_401_total,
         )

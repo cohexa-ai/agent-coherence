@@ -25,7 +25,7 @@ import pytest
 
 from ccs.cli import _coherence_client as cc
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable
-from ccs.core.exceptions import CallerPrincipalRefused
+from ccs.core.exceptions import CallerPrincipalRefused, RedirectRefused
 from tests.loopback_helpers import refusing_port
 from tests.pid_lock_helpers import release_coordinator_lock, write_coordinator_pid_file
 
@@ -382,3 +382,51 @@ def test_a_refused_caller_principal_is_named_principal_refused(settled: bool) ->
 )
 def test_anything_outside_the_send_failures_is_named_unexpected(exc: BaseException) -> None:
     assert cc.classify_send_failure(exc) == "unexpected"
+
+
+# ----------------------------------------------------------------------
+# A refused redirect releases the connection it was answered on.
+# ----------------------------------------------------------------------
+
+
+def _redirect_then_hand_over(held: dict, code: int) -> Callable[[socket.socket], None]:
+    """An act that answers with a ``code`` redirect and, instead of closing the
+    connection, hands it to the test in ``held``."""
+
+    def act(conn: socket.socket) -> None:
+        conn.sendall(b"HTTP/1.1 %d Moved\r\nLocation: http://127.0.0.1:4/elsewhere\r\nContent-Length: 2\r\n\r\n{}" % code)
+        held["conn"] = conn
+        held["answered"].set()
+
+    return act
+
+
+def _closed_by_the_client(conn: socket.socket) -> bool:
+    """Whether the client has closed its end: a read returns end-of-file."""
+    conn.settimeout(1.0)
+    try:
+        return conn.recv(1) == b""
+    except TimeoutError:
+        return False
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_refused_redirect_closes_the_connection_it_came_in_on(one_shot: Callable, code: int) -> None:
+    """A redirect is refused, never followed, and the answer it came in is
+    closed as it is refused, so its connection is released at once. Left open,
+    the socket stayed open for as long as anything held the refusal and was
+    reclaimed only by the garbage collector, with an unclosed-socket warning
+    at whatever later point that ran. The refusal is still held here when the
+    connection is checked, so only the client closing it can end it."""
+    held: dict = {"answered": threading.Event()}
+    port, _seen = one_shot(_redirect_then_hand_over(held, code))
+    try:
+        with pytest.raises(RedirectRefused) as raised:
+            cc.get(CoordinatorEndpoint(port=port, bearer="test-bearer"), "/status")
+
+        assert held["answered"].wait(5), "control: the listener answered"
+        assert raised.value.status == code, "control: the redirect was refused"
+        assert _closed_by_the_client(held["conn"]), "the refused redirect's connection is still open"
+    finally:
+        if "conn" in held:
+            held["conn"].close()

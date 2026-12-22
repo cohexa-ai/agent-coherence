@@ -61,10 +61,8 @@ that gap.
 
 ## Scope (honest)
 
-Single-host: a loopback coordinator over SQLite-WAL. **Cross-host** concurrent
-writers (a network coordinator + a durable cross-host registry) are the
-demand-gated follow-on — see the roadmap's *Epic — Cross-Host Concurrency*
-(Pieces #3–#5). Until that ships, multi-host prospects are pattern-only.
+Single-host: a loopback coordinator over SQLite-WAL. Enforcement is
+single-host (one coordinator), and no guarantee is claimed across hosts.
 
 **Contention bound.** The guarantee `write_cas` makes is *every update lands,
 or a typed error is raised* — never a silent loss. Under sustained same-key

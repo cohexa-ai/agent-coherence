@@ -212,8 +212,8 @@ library's mechanism, and none of them are users of it.
 
 The pattern is invariant across surfaces: an automated actor reads shared state,
 does work, and writes back against a version that has since moved. As with
-Segment A, the shipped enforcement here is single-host (one coordinator);
-cross-host coordination is on the roadmap, demand-gated.
+Segment A, the shipped enforcement here is single-host (one coordinator), and
+no guarantee is claimed across hosts.
 
 ## 7. Open questions
 
@@ -235,7 +235,7 @@ If you are hitting this shape in production — a stale read that lands on a
 write-back over a peer's update, on shared memory, a repo, or a config — we
 would like to hear how it shows up for you. Independent reproductions of the
 failure class are especially useful. The shipped enforcement is single-host
-(one coordinator); cross-host coordination is on the roadmap, demand-gated.
+(one coordinator), and no guarantee is claimed across hosts.
 
 ---
 

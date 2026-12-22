@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import http.server
 import json
 import logging
@@ -510,8 +511,14 @@ _PASS_THROUGH = (
 def _run(driver: Any, script: _Script, root: Path, cfg: LifecycleConfig, client: Any = None) -> _Ran:
     """Attach a client — or take the one handed in — and run the driver's
     public operation once, with the library's DEBUG log and every warning
-    captured for the leak check and kept out of pytest's own report."""
+    captured for the leak check and kept out of pytest's own report.
+
+    Garbage is collected before the record opens. An object another test
+    left behind, such as a socket it never closed, is otherwise reclaimed
+    whenever the collector next runs, and the warning it raises then would
+    be recorded as this client's."""
     ran = _Ran(client)
+    gc.collect()
     with _client_log() as log, warnings.catch_warnings(record=True) as warned:
         warnings.simplefilter("always")
         if ran.client is None:
@@ -831,3 +838,63 @@ def test_a_session_known_bound_under_another_nonce_is_claimed_again_by_the_subst
     assert script.redacted() == first_wire + rendered
     _assert_refused(second, _FOREIGN, second_message, settled=True)
     driver.assert_quiet(second)
+
+
+# --- the record window holds only what the run warned ------------------------------
+
+_LEFT_BEHIND = "an object another test left behind"
+
+
+class _LeftBehind:
+    """Garbage another test left: an object in a reference cycle that warns
+    when the collector reclaims it, as a socket nobody closed does."""
+
+    def __init__(self) -> None:
+        self.cycle = self
+
+    def __del__(self) -> None:
+        warnings.warn(_LEFT_BEHIND, ResourceWarning, stacklevel=1)
+
+
+class _CollectingVolumeDriver(_VolumeDriver):
+    """The strict volume, whose operation starts by running the collector, so
+    any garbage still waiting for it is reclaimed inside the record window."""
+
+    def act(self, client: Any, root: Path) -> bytes:
+        gc.collect()
+        return super().act(client, root)
+
+
+@pytest.mark.filterwarnings(f"ignore:{_LEFT_BEHIND}:ResourceWarning")
+def test_a_warning_from_garbage_left_before_the_run_is_not_recorded_as_the_clients(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A row's warnings are only what its run warned. Garbage left before the
+    run, reclaimed whenever the collector next runs, is collected before the
+    record opens: its warning is never counted as the client's. Before, a row
+    failed whenever the collector happened to reclaim another test's unclosed
+    socket inside its window. The collector is off until the run, so the
+    garbage is still there when the run starts."""
+    with warnings.catch_warnings(record=True) as control:
+        warnings.simplefilter("always")
+        _LeftBehind()
+        gc.collect()
+    # The collector reclaims every test's garbage, so count only this one's.
+    reclaimed = [str(w.message) for w in control].count(_LEFT_BEHIND)
+    assert reclaimed == 1, "control: the garbage warns when reclaimed"
+    driver = _CollectingVolumeDriver("strict")
+    script = _script_for(driver, _CASES[0])
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        _LeftBehind()
+        with _scripted_coordinator(tmp_path, script):
+            ran = _run(driver, script, tmp_path, fast_cfg)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    _assert_nothing_leaks(script, ran)
+    _fail_if_escaped(ran)
+    assert ran.witness == driver.answered, "control: the run completed"
+    assert ran.warned == [], "a warning from garbage left before the run was recorded as the client's"
