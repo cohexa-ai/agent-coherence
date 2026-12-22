@@ -64,6 +64,37 @@ policy does not cover, such as deletes and replication.
   constructors cannot build loads as no entries and counts as one rejected
   pattern naming it, as a file that is not valid YAML does; track and
   untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
+- **The key rotation docs no longer claim more than the rotation does.** The
+  0.17.1 notes, `docs/security.md` and the `SecretRotationRefused` docstrings
+  said a refused rotation changes nothing. A refusal keeps the old key but can
+  still change `.coherence`. Taking the workspace lock creates an empty
+  `server.pid` if there was none. When the rotation refuses because
+  `server.pid` was replaced while it wrote the new key, it has already emptied
+  the file it locked and removed the temporary key files an earlier rotation
+  left. The rotation itself is unchanged. `agent-coherence-coordinator --help`
+  now gives the exit codes of `--rotate-secret`: `0` when the new key is
+  written and confirmed; `2` when it refuses, cannot write the key, or wrote
+  the new key but could not confirm that no coordinator kept the old one; `1`
+  when no `--root` is given and no git repository is found. The docs now also
+  say that:
+  - a failure before the rename tries to remove any temporary file it wrote,
+    and the next rotation that passes its checks removes the ones earlier
+    rotations left;
+  - `CoherenceDirRefused` also covers a `.coherence` that is not a directory,
+    or that holds a FIFO, socket or device, not only a link;
+  - off macOS, the plugin's Node coordinator can run without the workspace
+    lock even where `perl` or `flock(1)` is installed, when the helper it
+    uses cannot lock the file or fails;
+  - a refusal names the step that stops a serving coordinator, with its pid
+    only where `server.pid` gives one, and its `detail` can carry the
+    operating system's error message;
+  - code the host runs during a rotation, such as a signal handler, an audit
+    hook or the logging setup, can raise out of it before or after the
+    rename. An exception raised from the warning about a failed close of
+    `server.pid`, which comes last, replaces a `SecretRotationRefused` or a
+    `SecretRotationUnconfirmed`. A return or a `SecretRotationUnconfirmed`
+    says the key was replaced, and a `SecretRotationRefused` or a
+    `CoherenceDirRefused` that it was not; any other exception says neither.
 
 ### Security
 
