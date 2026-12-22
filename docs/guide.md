@@ -3507,9 +3507,9 @@ replaced. `SecretRotationRefused` leaves the old key in place:
 | `SecretRotationRefused.cause` | When |
 |---|---|
 | `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
-| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it, or wrote `server.pid` while the rotation held the lock: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
 | `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
-| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
+| `workspace_lock_unavailable` | the workspace lock could not be taken; `server.pid` was replaced while the rotation locked it or wrote the new key; `server.pid` was emptied, or written with lines that do not name the plugin's Node coordinator, while the rotation held the lock; or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
 For a serving coordinator, `detail` names the step that stops it, with its
@@ -3519,14 +3519,26 @@ socket or device, raises `CoherenceDirRefused`, and a failed write raises
 `OSError` with the old key still in place. Once the new key is renamed into
 place the rotation has happened. After that, a failed directory sync or a
 failed close of `server.pid` is logged as a warning, not raised. A
-`server.pid` replaced or removed while the rotation runs no longer excludes a start, so a coordinator
-could lock the new file and read the old key: the rotation checks that
-`server.pid` is still the file it locked on each side of the rename. Before
-the rename it refuses with `workspace_lock_unavailable`; after it, it raises
-`SecretRotationUnconfirmed` with the new key in place, since a coordinator
-that started meanwhile may still accept the old key: stop every coordinator
-for the workspace, then start one. It is not a `SecretRotationRefused`, and it
-carries `detail` but no `cause`.
+`server.pid` replaced or removed while the rotation runs no longer excludes
+a start, so a coordinator could lock the new file and read the old key. A
+coordinator that runs without the lock, as the plugin's Node coordinator can,
+writes its lines into the very file the rotation locked and emptied. So on
+each side of the rename the rotation checks that `server.pid` is still that
+file and still empty. Before the rename it refuses with the old key in
+place: with `node_coordinator_running` when the lines name the plugin's Node
+coordinator, otherwise with `workspace_lock_unavailable`, as it does when it
+cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
+with the new key in place, also when it cannot read the file, since a
+coordinator that started meanwhile may still accept the old key: stop every
+coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`.
+Before it empties `server.pid`, the rotation reads it again: lines a
+coordinator without the lock published since the rotation checked that no
+coordinator serves make it refuse rather than be erased, and an already empty
+file is left alone, so the checks around the rename still see a later write.
+Two writes by such a coordinator are not seen: one that lands between that read and the emptying of lines a stopped
+coordinator left, and one made only after the check that follows the
+rename.
 
 Code of yours that runs during a rotation can still raise out of it, before
 or after the rename: a signal handler (the one that raises

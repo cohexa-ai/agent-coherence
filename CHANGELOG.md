@@ -112,6 +112,27 @@ policy does not cover, such as deletes and replication.
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
   Node coordinator does not apply these bounds yet.
+- **A key rotation no longer reports success while a coordinator without the
+  workspace lock may have kept the old key.** Where the plugin's Node
+  coordinator cannot take the workspace lock, it writes its lines into the
+  same `server.pid` the rotation locked and emptied, so the check that
+  `server.pid` is still the file the rotation locked passed. The rotation now
+  also reads `server.pid` through its lock on each side of the rename:
+  - Before the rename, lines there make it refuse with the old key in place:
+    `node_coordinator_running` when they name the plugin's Node coordinator,
+    `workspace_lock_unavailable` otherwise, and when the file cannot be read.
+  - After the rename, lines there, or a failed read, raise
+    `SecretRotationUnconfirmed`, with the new key in place;
+    `agent-coherence-coordinator --rotate-secret` exits `2`.
+
+  Before emptying `server.pid` the rotation also reads it again: lines such
+  a coordinator published since the rotation checked that no coordinator
+  serves make it refuse rather than be erased, and an already empty file is
+  left alone, so the checks around the rename still see a later write. Still
+  not seen: lines that land between that read and the emptying of lines a
+  stopped coordinator left, and lines published only after the check that
+  follows the rename. The `rotate_secret` docstring now names every refusal by
+  its cause.
 - **The S3 bucket policy the library emits requires a conditional write.**
   `conditional_write_bucket_policy` emits two Deny statements over the covered
   keys that bind every principal. One refuses a whole-object write
