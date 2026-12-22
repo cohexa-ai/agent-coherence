@@ -578,13 +578,22 @@ def verify_bearer(authorization_header: str | None, expected_secret: str) -> boo
 
     Constant-time prevents timing oracles on the token bytes — relevant
     because the server's response time is observable from another process
-    on the same machine."""
+    on the same machine.
+
+    Both sides are compared as UTF-8 bytes: :func:`hmac.compare_digest`
+    raises on a ``str`` holding a non-ASCII character, on either side, which
+    would drop the request unanswered instead of refusing it. Encoding with
+    ``surrogatepass`` cannot fail, so a non-ASCII bearer or key is simply a
+    mismatch."""
     if not authorization_header:
         return False
     if not authorization_header.startswith(_BEARER_PREFIX):
         return False
     presented = authorization_header[len(_BEARER_PREFIX):]
-    return hmac.compare_digest(presented, expected_secret)
+    return hmac.compare_digest(
+        presented.encode("utf-8", errors="surrogatepass"),
+        expected_secret.encode("utf-8", errors="surrogatepass"),
+    )
 
 
 def _host_from_header(host_header: str) -> str:

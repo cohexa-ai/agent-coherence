@@ -33,7 +33,7 @@ import pytest
 import yaml
 
 from ccs.adapters.claude_code import policy as policy_module
-from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.auth import load_secret, verify_bearer
 from ccs.adapters.claude_code.coordinator_server import (
     _SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
     MAX_POLICY_PATHS_PER_REQUEST,
@@ -205,6 +205,62 @@ def test_localhost_host_accepted(coordinator) -> None:
     )
     with urlrequest.urlopen(req, timeout=5) as resp:
         assert resp.status == 200
+
+
+_UNAUTHORIZED_BODY = {"error": "missing or invalid bearer token"}
+
+#: A key-shaped test value for the direct ``verify_bearer`` checks: never a
+#: real ``hook.secret``, and never put in an assertion message.
+_TEST_KEY = _hash("bearer-check-test-key")
+
+
+def test_non_ascii_bearer_gets_the_counted_401(coordinator, client: _Client) -> None:
+    """``http.client`` sends a ``str`` header as latin-1, so this bearer arrives
+    as a non-ASCII ``str``. It must get the usual 401 and be counted, not drop
+    the connection unanswered."""
+    before = coordinator._auth_401_total
+    status, body = client.get("/status", headers_override={"Authorization": "Bearer " + "\u00e9" * 64})
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_right_key_with_a_non_ascii_suffix_gets_the_counted_401(
+    coordinator, client: _Client,
+) -> None:
+    """The real key followed by one non-ASCII character is a wrong bearer like
+    any other: answered 401 and counted."""
+    before = coordinator._auth_401_total
+    status, body = client.get(
+        "/status", headers_override={"Authorization": client.headers["Authorization"] + "\u00e9"},
+    )
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_verify_bearer_refuses_a_latin1_bearer_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\u00e9" * 64, _TEST_KEY)
+    assert is_accepted is False, "a non-ASCII bearer must be refused"
+
+
+def test_verify_bearer_refuses_against_a_non_ascii_key_without_raising() -> None:
+    """A hand-edited ``hook.secret`` holding a non-ASCII value must not make
+    the check raise for an ASCII bearer: the request still gets its 401."""
+    is_accepted = verify_bearer("Bearer " + _TEST_KEY, "\u00e9" * 64)
+    assert is_accepted is False, "an ASCII bearer must not match a non-ASCII key"
+
+
+def test_verify_bearer_refuses_a_lone_surrogate_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\ud800" * 64, _TEST_KEY)
+    assert is_accepted is False, "a bearer holding a lone surrogate must be refused"
+
+
+def test_verify_bearer_accepts_only_the_exact_key() -> None:
+    accepts_exact = verify_bearer("Bearer " + _TEST_KEY, _TEST_KEY)
+    accepts_wrong = verify_bearer("Bearer " + _hash("another-test-key"), _TEST_KEY)
+    assert accepts_exact is True, "the exact key must be accepted"
+    assert accepts_wrong is False, "a wrong ASCII key must be refused"
 
 
 # ----------------------------------------------------------------------
