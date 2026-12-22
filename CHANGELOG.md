@@ -10,16 +10,49 @@ Alpha — APIs may change before `v1.0`.
 letter case or with trailing dots or spaces, is now coordinator state, and
 a hard-linked copy of a state file is refused. A `CoherentVolume` method
 raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
-yours named `.coherence` below the root, where it used to read and write it, and no longer creates such a
-directory; `is_managed()` raises it for such a name too, and `install()`'s
-open() shim now hands such a name to the real `open`. The MCP path tools
-answer it `invalid_path`. A file the volume or the MCP tools read that is
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
 another name, made by a hard link, for a file in the workspace's
 `.coherence` raises `WorkspacePathRefused` with the new `kind`
 `state_file_link`; give the workspace its own copy instead of a link. A
 checkpoint taken earlier whose members include a `.coherence` below the root
 restores those members as `target_lost`, and `agent-coherence-workspace`
 refuses them at capture with exit `2`.
+
+### Fixed
+
+- **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
+  that a 0.16.1 or earlier `--prepare-for-migration` left running.** Those
+  releases close the coordinator's port but leave its detached worker holding
+  the workspace lock, and `server.pid` still names its pid and port. On 0.17.0,
+  `--prepare-for-migration` then exited `2` with "could not reach coordinator"
+  and left the worker running. A start waited 10 seconds and exited `2` with
+  "detached worker did not become reachable within 10s", and `--check-store`
+  answered `live`, saying a start joins it. Now, once a command confirms the
+  worker as this workspace's coordinator (below), `--prepare-for-migration`
+  sends it `SIGTERM`, waits up to 15 seconds for the workspace lock to be free,
+  and then exits `0`. A start exits `2` at once and names the worker's pid and
+  port and the command that ends it. `--check-store` still answers `live` with
+  exit `15` and reason `coordinator_running`, and its message names the worker.
+  A worker is confirmed when `server.pid` names it with a port, the workspace
+  lock is held, the worker has `server.pid` open, as the lock holder does, and
+  its command line is the detached worker's for this workspace's directory.
+  It must also listen on no TCP socket, and a connection to the port
+  `server.pid` names must be refused, so a serving coordinator whose port line
+  was edited is never ended. Just before the signal the process is pinned and
+  checked again, so a process that takes its pid in between is not signalled:
+  on Linux through a pidfd (Linux 5.3 or later); on macOS by its start time,
+  read again just before `kill`, which leaves only the moment between that
+  read and the signal. The command line, open files and sockets are read on
+  Linux and macOS. When the pid, the command line or the open files fail a
+  check, when the command line, open files or sockets cannot be read, or when
+  the process cannot be pinned, `--prepare-for-migration` leaves the process
+  running, says why, prints the `ps` and `kill` to run by hand, and exits `2`,
+  and a start and `--check-store` answer as before. A coordinator that
+  listens, or whose port answers or does not answer in time, is neither ended
+  nor named.
 
 ### Security
 
