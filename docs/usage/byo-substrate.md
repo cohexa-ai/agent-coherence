@@ -217,9 +217,10 @@ bucket. They are for **AWS S3 only**.
 - deletes of every kind (`DeleteObject`, `DeleteObjectVersion`, removing a
   delete marker, lifecycle expiration), so give writers no delete permission;
 - replication into the bucket;
-- another writer that sends a conditional header: refusing a write with no header
-  is not the same as admitting only coordinated writes;
-- another writer's create of a new key;
+- another writer that sends a conditional header, such as a create of a new key
+  with `If-None-Match`: refusing a write with no header is not the same as
+  admitting only coordinated writes. A create that sends neither header is
+  refused, as above;
 - whether a header's value is right: the policy checks that a header is present,
   not what it says;
 - a request for which S3 does not set `s3:ObjectCreationOperation`;
