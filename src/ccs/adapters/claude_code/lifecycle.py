@@ -324,7 +324,8 @@ def ensure_coordinator_handle(
     - :class:`sqlite3.Error` when SQLite cannot open ``state.db``, such as a
       file that is not a database.
     - :class:`OSError` when ``flock`` fails for a reason other than
-      contention, or when the bind or a pid-file write fails.
+      contention, when the bind or a pid-file write fails, or when a new
+      hook secret cannot be written, flushed to disk or closed.
     - :class:`ValueError` for a ``bind_host`` the coordinator refuses.
     - :class:`RuntimeError` when the hook secret cannot be read or a thread
       cannot start.
