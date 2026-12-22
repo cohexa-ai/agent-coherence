@@ -17,6 +17,7 @@ sleep.
 from __future__ import annotations
 
 import copy
+import pickle
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -1340,3 +1341,68 @@ def test_a_keyless_gate_sends_the_reads_it_always_sent(
         ] * 2
     finally:
         stop_coordinator(tmp_path)
+
+
+# --- The keyed answer's shape ------------------------------------------------
+
+
+def test_a_bare_stale_view_carries_no_begin_answer_and_no_key_state() -> None:
+    """Every ``StaleView`` reads the two keyed attributes, so a generic handler
+    never needs ``getattr``; only a keyed gate's hold sets them."""
+    exc = StaleView("peer committed a newer version")
+
+    assert exc.begin_outcome is None
+    assert exc.key_state is None
+
+
+def test_the_key_states_are_four_published_values() -> None:
+    from ccs.core.exceptions import (
+        KEY_STATE_FRESH,
+        KEY_STATE_NOT_CHECKED,
+        KEY_STATE_RECORDED,
+        KEY_STATE_UNKNOWN,
+        KEY_STATES,
+    )
+
+    assert (KEY_STATE_NOT_CHECKED, KEY_STATE_FRESH, KEY_STATE_RECORDED, KEY_STATE_UNKNOWN) == (
+        "not_checked",
+        "fresh",
+        "recorded",
+        "unknown",
+    )
+    assert KEY_STATES == {"not_checked", "fresh", "recorded", "unknown"}
+
+
+def test_effect_not_run_pickles_whole_except_its_cause() -> None:
+    """The key state, the begin's answer and the record cross a process
+    boundary with the error; the chained cause never does."""
+    from ccs.core.basis import EffectBasisMember
+    from ccs.core.exceptions import KEY_STATE_RECORDED, EffectNotRun
+    from ccs.core.types import EffectBeginRefused, EffectRecord
+
+    record = EffectRecord(
+        key="send-weekly-report",
+        payload_digest="a" * 64,
+        state="unknown",
+        owner=uuid4(),
+        basis=(EffectBasisMember("data/plan.md", 3),),
+        begun_at=1.0,
+    )
+    refused = EffectBeginRefused("effect_outcome_unknown", record, ())
+    exc = EffectNotRun("effect not run: data/plan.md (read the record)")
+    exc.key_state = KEY_STATE_RECORDED
+    exc.begin_outcome = refused
+    exc.record = record
+    exc.__cause__ = RuntimeError("the begin's own failure")
+
+    back = pickle.loads(pickle.dumps(exc))
+
+    assert type(back) is EffectNotRun
+    assert isinstance(back, CoherenceError)
+    assert (str(back), back.key_state, back.begin_outcome, back.record) == (
+        str(exc),
+        KEY_STATE_RECORDED,
+        refused,
+        record,
+    )
+    assert back.__cause__ is None
