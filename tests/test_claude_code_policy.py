@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sys
 import threading
 from pathlib import Path
 
@@ -30,6 +29,7 @@ from ccs.adapters.claude_code.policy import (
     POLICY_EXCERPT_CHARS,
     POLICY_PROBLEM_CHARS,
     TrackedArtifactPolicy,
+    load_policy_yaml,
     policy_bytes_too_large,
     policy_excerpt,
     policy_yaml_problem,
@@ -313,6 +313,32 @@ def test_a_policy_file_that_aliases_a_list_holding_itself_is_refused(root: Path)
     assert "not valid YAML" in reason
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "- &a [x.md]\n- &a y.md\n- *a\n",
+        "- &a y.md\n- &a [x.md]\n- *a\n",
+        "- &a {k: v}\n- {<<: *a}\n",
+    ],
+    ids=["list_then_string", "string_then_list", "merge_key"],
+)
+def test_an_alias_of_a_name_that_anchored_a_list_or_mapping_is_refused(body: str) -> None:
+    """An alias whose name anchored a list or mapping anywhere before it is
+    refused, whichever node the name anchored last, and a merge key's value
+    is an alias like any other."""
+    with pytest.raises(yaml.YAMLError, match="aliases a list or mapping"):
+        load_policy_yaml(body)
+
+
+def test_aliases_count_toward_the_text_bound_across_documents() -> None:
+    """A later document's aliases count as the text their names anchored in
+    an earlier one, so splitting a body into documents does not reset the
+    bound."""
+    body = f'- &s "{"x" * 1024}"\n---\n' + "- *s\n" * 64
+    with pytest.raises(yaml.YAMLError, match="aliases written out"):
+        load_policy_yaml(body)
+
+
 def test_a_policy_file_that_aliases_a_string_still_loads(root: Path) -> None:
     (root / ".coherence" / "tracked.yaml").write_text('- &doc "runbook.md"\n- *doc\n')
     policy = TrackedArtifactPolicy.load(root)
@@ -588,18 +614,59 @@ def test_a_non_string_entry_is_recorded_by_its_type_name(
     _assert_bounded_log(caplog.records)
 
 
-@pytest.mark.skipif(
-    not getattr(sys, "get_int_max_str_digits", lambda: 0)(),
-    reason="the interpreter converts an integer of any length to text",
-)
-def test_a_non_string_entry_is_never_converted_to_text(root: Path) -> None:
+class _Textless(int):
+    """An entry value that no conversion to text succeeds on."""
+
+    def __str__(self) -> str:
+        raise ValueError("no text form")
+
+    __repr__ = __str__
+
+    def __format__(self, spec: str) -> str:
+        raise ValueError("no text form")
+
+
+def test_a_non_string_entry_is_never_converted_to_text(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Recording a non-string entry never converts its value, so no value can
-    stop the policy loading: an integer past the interpreter's limit on
-    decimal digits is recorded by its type name like any other."""
-    _write_policy(root, f"- 0x{'f' * 4000}\n- runbook.md\n")
+    stop the policy loading: an entry whose value has no text form is
+    recorded by its type name like any other."""
+    construct_int = yaml.SafeLoader.yaml_constructors["tag:yaml.org,2002:int"]
+    monkeypatch.setitem(
+        yaml.SafeLoader.yaml_constructors,
+        "tag:yaml.org,2002:int",
+        lambda loader, node: _Textless(construct_int(loader, node)),
+    )
+    _write_policy(root, "- 7\n- runbook.md\n")
     policy = TrackedArtifactPolicy.load(root)
     assert policy.user_added_patterns == ("runbook.md",)
-    assert policy.rejected() == (("<int>", "non-string pattern (int)"),)
+    assert policy.rejected() == (("<_Textless>", "non-string pattern (_Textless)"),)
+
+
+def _float_constructor_overflows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make PyYAML's safe float constructor raise OverflowError, as it does
+    for a value it cannot represent as a float."""
+
+    def overflow(loader: yaml.SafeLoader, node: yaml.Node) -> float:
+        raise OverflowError("out of range")
+
+    monkeypatch.setitem(yaml.SafeLoader.yaml_constructors, "tag:yaml.org,2002:float", overflow)
+
+
+@pytest.mark.parametrize("file_name", ["tracked.yaml", "ignored.yaml", "strict_mode.yaml"])
+def test_a_policy_file_holding_a_value_the_float_constructor_cannot_build_loads_as_no_entries(
+    root: Path, monkeypatch: pytest.MonkeyPatch, file_name: str
+) -> None:
+    """A value the safe float constructor cannot build stops the file loading
+    as any other constructor failure does: the file loads as no entries and
+    counts as one rejected entry naming it, never as an exception out of the
+    loader or the quiet read the hook client makes."""
+    _float_constructor_overflows(monkeypatch)
+    (root / ".coherence" / file_name).write_text("- data/**\n- 1.5\n")
+    policy = TrackedArtifactPolicy.load(root)
+    [(pattern, reason)] = policy.rejected()
+    assert pattern == f".coherence/{file_name}"
+    assert "not valid YAML" in reason and "loads as no entries" in reason
+    assert TrackedArtifactPolicy.read_quietly(root).rejected() == policy.rejected()
 
 
 def test_rejected_entries_are_recorded_as_excerpts_and_logged_up_to_a_fixed_count(

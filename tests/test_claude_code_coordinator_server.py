@@ -1008,6 +1008,76 @@ def test_a_policy_route_refuses_a_file_whose_aliases_stand_for_too_much_text(
     assert s == 400, b
     assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
     assert "aliases written out" in b["error"], b
+    assert "unclosed quote" not in b["error"], b
+    assert policy_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("%TAG !e! tag:example.com,2000:\n---\n- a.md\n", "a %TAG directive is not allowed"),
+        ("[" * 65 + "]" * 65 + "\n", "collections nest deeper than 64 levels"),
+        ("- &a [x.md]\n- *a\n", "*a aliases a list or mapping"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "aliases written out, is longer than 65536"),
+    ],
+    ids=["tag_directive", "nesting", "collection_alias", "text_bound"],
+)
+def test_a_body_the_policy_pre_scan_refuses_is_not_blamed_on_the_parser(body: str, says: str) -> None:
+    """A body the policy pre-scan refuses parsed: the refusal names what it
+    holds, then how to rewrite it, with no guess at a parser error."""
+    from ccs.adapters.claude_code.coordinator_server import _read_policy_entries
+
+    with pytest.raises(ValueError) as raised:
+        _read_policy_entries(body, ".coherence/tracked.yaml")
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml is not valid YAML, so it loads as no entries"), message
+    assert f"{says}" in message and 'double-quoted string such as - "*.md"' in message, message
+    assert "unclosed quote" not in message and "more than one YAML document" not in message, message
+
+
+def test_the_policy_writer_refuses_new_entries_that_take_a_file_past_the_text_bound(tmp_path: Path) -> None:
+    """A file at the text bound loads, but no entry can be added to it: the
+    writer refuses the append for the text it would hold, naming the file,
+    and writes nothing."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 63)
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError) as raised:
+        _append_policy_yaml(policy_file, ["ok.md"])
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml would load as no entries with the new entries in it"), message
+    assert "aliases written out, is longer than 65536 characters" in message, message
+    assert "nothing was written" in message and "cannot take a new line" not in message, message
+    assert policy_file.read_bytes() == before
+
+
+def _float_constructor_overflows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make PyYAML's safe float constructor raise OverflowError, as it does
+    for a value it cannot represent as a float."""
+
+    def overflow(loader: yaml.SafeLoader, node: yaml.Node) -> float:
+        raise OverflowError("out of range")
+
+    monkeypatch.setitem(yaml.SafeLoader.yaml_constructors, "tag:yaml.org,2002:float", overflow)
+
+
+@pytest.mark.parametrize(("endpoint", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")])
+def test_a_policy_route_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, endpoint: str, file_name: str
+) -> None:
+    """A file the safe constructors cannot build is refused with HTTP 400
+    naming it, as any other file that loads as no entries is, and is left as
+    it was."""
+    _float_constructor_overflows(monkeypatch)
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    policy_file.write_text("- runbook.md\n- 1.5\n")
+    before = policy_file.read_bytes()
+    s, b = client.post(endpoint, {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} is not valid YAML, so it loads as no entries"), b
     assert policy_file.read_bytes() == before
 
 
@@ -4983,6 +5053,38 @@ def test_write_start_policy_refuses_a_merge_that_would_pass_the_size_cap(tmp_pat
     assert tracked.read_text() == '- "docs/**"\n'
     assert strict.read_text() == near_cap
     assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_writes_a_merge_of_exactly_the_size_cap(tmp_path: Path) -> None:
+    """A merge whose result is exactly the cap is written, and the loader
+    reads it whole: the start merge and the loader draw the same line."""
+    tracked, strict = _two_policy_files(tmp_path)
+    entries = [f"f{i:05d}.md" for i in range(5458)] + ["p" * 24 + ".md"]
+    strict.write_text("".join(f"- {entry}\n" for entry in entries))
+    write_start_policy(tmp_path, ("data/**",))
+
+    assert len(strict.read_bytes()) == 65536
+    assert yaml.safe_load(strict.read_bytes()) == ["data/**", *entries]
+    loaded = policy_module.TrackedArtifactPolicy.load(tmp_path)
+    assert loaded.rejected() == ()
+
+
+def test_write_start_policy_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start refuses a policy file the safe constructors cannot build as one
+    it cannot load, naming the file, and writes nothing."""
+    _float_constructor_overflows(monkeypatch)
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text("- docs/**\n- 1.5\n")
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml is not valid YAML"), text
+    assert tracked.read_text() == "- docs/**\n- 1.5\n"
+    assert strict.read_text() == '- "docs/**"\n'
 
 
 @pytest.mark.parametrize("planted", ["directory", "link_after_the_check"])

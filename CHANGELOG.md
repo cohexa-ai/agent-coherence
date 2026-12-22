@@ -74,11 +74,12 @@ a strict path whose tracked entry was in it at the next coordinator start.
   the garbage collector closed it, with a `ResourceWarning` for an unclosed
   socket at whatever later point that ran. The answer is now closed as the
   redirect is refused.
-- **A policy entry that is not a string no longer stops the policy loading.**
-  The Python coordinator recorded such an entry by converting its value to
-  text, and a value Python refuses to convert stopped the whole policy from
-  loading. It now records the entry by its type name, such as `<int>`, and
-  never converts it.
+- **No policy entry stops the policy loading, whatever its value.** An
+  entry that is not a string is recorded by its type name, such as `<int>`,
+  and never converted to text. A file holding a value PyYAML's safe
+  constructors cannot build loads as no entries and counts as one rejected
+  pattern naming it, as a file that is not valid YAML does; track and
+  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
 
 ### Security
 

@@ -1428,12 +1428,13 @@ def _glob_match(
 # over the core tags and malformed values with PyYAML 6.0: YAMLError for the
 # syntax; from the safe constructors, ValueError (``!!int x``, an impossible
 # date such as 2026-13-45), LookupError (an empty ``!!int`` or ``!!float``
-# raises IndexError, ``!!bool x`` raises KeyError) and AttributeError
-# (``!!timestamp x``); and RecursionError for deep nesting, which
-# load_policy_yaml keeps from being reached. Each means the file loads as no
-# entries; the loader and the policy writer share the tuple.
+# raises IndexError, ``!!bool x`` raises KeyError), AttributeError
+# (``!!timestamp x``) and ArithmeticError (the float constructor's
+# OverflowError); and RecursionError for deep nesting, which load_policy_yaml
+# keeps from being reached. Each means the file loads as no entries; the
+# loader and the policy writer share the tuple.
 POLICY_LOAD_ERRORS: tuple[type[Exception], ...] = (
-    yaml.YAMLError, ValueError, LookupError, AttributeError, RecursionError,
+    yaml.YAMLError, ValueError, LookupError, AttributeError, ArithmeticError, RecursionError,
 )
 
 # How deep a policy file's collections may nest. A policy file is a flat list.
@@ -1531,6 +1532,29 @@ def load_policy_yaml(data: str | bytes) -> object:
     holding itself); without one, the value is a tree no deeper than the
     events. An alias of a string still loads, and counts as the text it
     stands for."""
+    _scan_policy_events(data)
+    return yaml.safe_load(data)
+
+
+def policy_scan_problem(data: str | bytes) -> str | None:
+    """Where and why the pre-scan in :func:`load_policy_yaml` refuses
+    ``data``, as :func:`policy_yaml_problem` words it, or None when the scan
+    admits it or the parser stops first."""
+    try:
+        _scan_policy_events(data)
+    except PolicyScanRefusal as exc:
+        return policy_yaml_problem(exc)
+    except yaml.YAMLError:
+        return None
+    return None
+
+
+class PolicyScanRefusal(yaml.MarkedYAMLError):
+    """A policy body the pre-scan refuses before the composer starts: it
+    parses, but holds what a policy file may not."""
+
+
+def _scan_policy_events(data: str | bytes) -> None:
     loader = yaml.SafeLoader(data)
     try:
         scan = _PolicyEventScan()
@@ -1538,7 +1562,6 @@ def load_policy_yaml(data: str | bytes) -> object:
             scan.see(loader.get_event())
     finally:
         loader.dispose()
-    return yaml.safe_load(data)
 
 
 @dataclass
@@ -1583,8 +1606,8 @@ class _PolicyEventScan:
             )
 
 
-def _scan_refusal(problem: str, event: yaml.Event) -> yaml.MarkedYAMLError:
-    return yaml.MarkedYAMLError(problem=problem, problem_mark=event.start_mark)
+def _scan_refusal(problem: str, event: yaml.Event) -> PolicyScanRefusal:
+    return PolicyScanRefusal(problem=problem, problem_mark=event.start_mark)
 
 
 def policy_file_name(yaml_path: Path) -> str:

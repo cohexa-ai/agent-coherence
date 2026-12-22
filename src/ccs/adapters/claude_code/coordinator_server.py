@@ -121,10 +121,12 @@ from ccs.adapters.claude_code.policy import (
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
+    PolicyScanRefusal,
     TrackedArtifactPolicy,
     load_policy_yaml,
     policy_bytes_too_large,
     policy_file_name,
+    policy_scan_problem,
     policy_yaml_problem,
 )
 from ccs.adapters.claude_code.regular_file import (
@@ -11201,17 +11203,24 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
 
 
 def _invalid_policy_yaml_message(name: str, exc: Exception) -> str:
-    # PyYAML says "expected a single document in the stream" for a second ---,
-    # in the context, which (unlike the problem) never quotes the file.
-    if "single document" in (getattr(exc, "context", None) or ""):
-        cause = "The file holds more than one YAML document; remove the extra --- separators."
-    else:
-        cause = "An unclosed quote or bracket on an earlier line can cause this."
     return (
         f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
         f"The parser stopped{policy_yaml_problem(exc)}. "
-        f"{cause} {_POLICY_REWRITE_HINT}"
+        f"{_invalid_policy_yaml_cause(exc)}{_POLICY_REWRITE_HINT}"
     )
+
+
+def _invalid_policy_yaml_cause(exc: Exception) -> str:
+    """The sentence naming what likely stopped the parser, with a trailing
+    space, or none for a body the policy pre-scan refused: that body parsed,
+    and its problem names what it holds."""
+    if isinstance(exc, PolicyScanRefusal):
+        return ""
+    # PyYAML says "expected a single document in the stream" for a second ---,
+    # in the context, which (unlike the problem) never quotes the file.
+    if "single document" in (getattr(exc, "context", None) or ""):
+        return "The file holds more than one YAML document; remove the extra --- separators. "
+    return "An unclosed quote or bracket on an earlier line can cause this. "
 
 
 def _describe_yaml_value(value: object) -> str:
@@ -11270,11 +11279,19 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
 
 def _refuse_unless_appendable(new_content: str, name: str, expected: list[str]) -> None:
     """Raise ValueError, which the routes answer as HTTP 400, when
-    ``new_content`` is past the policy size cap or does not load back as
-    ``expected``. The cap first: past it, the round trip can refuse too, for
-    the text the entries hold, and only the cap says what to do."""
+    ``new_content`` is past the policy size cap, past what the policy
+    pre-scan admits, or does not load back as ``expected``. The cap first:
+    past it, the round trip can refuse too, for the text the entries hold, and
+    only the cap says what to do. Then the pre-scan, so a file the new entries
+    take past the text bound is refused for that, not for its shape."""
     if policy_bytes_too_large(new_content):
         raise ValueError(f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded")
+    problem = policy_scan_problem(new_content)
+    if problem is not None:
+        raise ValueError(
+            f"{name} would load as no entries with the new entries in it; nothing was written. "
+            f"The parser would stop{problem}. {_POLICY_REWRITE_HINT}"
+        )
     if _entries_or_none(new_content, name) != expected:
         raise ValueError(
             f"{name} cannot take a new line without breaking what it holds (such as a "
