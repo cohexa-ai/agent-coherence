@@ -11263,20 +11263,24 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
             f"written. {_POLICY_REWRITE_HINT}"
         ) from None
     new_content = existing.rstrip("\n") + "\n" + new_lines if existing else new_lines
-    # The cap first: past it, the round trip below can refuse too, for the
-    # text its entries hold, and only the cap says what to do.
+    _refuse_unless_appendable(new_content, name, current + truly_new)
+    _replace_policy_file(yaml_path, new_content)
+    return truly_new
+
+
+def _refuse_unless_appendable(new_content: str, name: str, expected: list[str]) -> None:
+    """Raise ValueError, which the routes answer as HTTP 400, when
+    ``new_content`` is past the policy size cap or does not load back as
+    ``expected``. The cap first: past it, the round trip can refuse too, for
+    the text the entries hold, and only the cap says what to do."""
     if policy_bytes_too_large(new_content):
-        raise ValueError(
-            f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
-        )
-    if _entries_or_none(new_content, name) != current + truly_new:
+        raise ValueError(f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded")
+    if _entries_or_none(new_content, name) != expected:
         raise ValueError(
             f"{name} cannot take a new line without breaking what it holds (such as a "
             '[ ... ] list, an indented list, a "..." end marker or a lone ~ or null); '
             f"nothing was written. {_POLICY_REWRITE_HINT}"
         )
-    _replace_policy_file(yaml_path, new_content)
-    return truly_new
 
 
 def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:

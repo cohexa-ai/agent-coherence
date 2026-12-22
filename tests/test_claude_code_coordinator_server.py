@@ -970,6 +970,19 @@ def test_a_policy_route_refuses_a_file_already_past_the_size_cap(
     assert policy_file.read_bytes() == before
 
 
+def test_a_policy_route_reads_a_file_of_exactly_the_size_cap(coordinator, client: _Client) -> None:
+    """A policy file of exactly the cap reads as any other: a path it
+    already holds is answered as present, and nothing is written."""
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    head = "- runbook.md\n"
+    before = (head + "#" * (65535 - len(head)) + "\n").encode()
+    assert len(before) == 65536
+    policy_file.write_bytes(before)
+    s, b = client.post("/policy/track", {"paths": ["runbook.md"]})
+    assert s == 200 and b["added"] == [], b
+    assert policy_file.read_bytes() == before
+
+
 def test_the_policy_writer_checks_the_size_cap_before_the_round_trip(tmp_path: Path) -> None:
     """A file whose entries and the new one together hold more text than the
     loader admits is refused for the size cap, which is what the user can act

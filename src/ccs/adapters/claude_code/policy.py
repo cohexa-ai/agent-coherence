@@ -1662,14 +1662,9 @@ def _load_yaml_patterns(
     if raw is None:
         return []
     if not isinstance(raw, list):
-        logger.warning(
-            "%s top-level must be a list of patterns; got %s. Ignoring.",
-            str(yaml_path),
-            type(raw).__name__,
-        )
-        rejected.append(
-            (name, f"top level is {type(raw).__name__}, not a list, so the file loads as no entries")
-        )
+        type_name = type(raw).__name__
+        logger.warning("%s top-level must be a list of patterns; got %s. Ignoring.", str(yaml_path), type_name)
+        rejected.append((name, f"top level is {type_name}, not a list, so the file loads as no entries"))
         return []
     return _surviving_patterns(raw, yaml_path, rejected)
 
