@@ -9981,7 +9981,7 @@ most 20 paths a request. Neither route names a session, so neither checks a
 | Answer | When |
 |---|---|
 | `200` `{"ok": true, "added": [...], "rejected": [...]}` from track, `{"ok": true, "removed": [...], "rejected": [...]}` from untrack | the request was taken. Each path the coordinator would not take is in `rejected` as `{"path", "reason"}` |
-| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below) or would grow past 64 KiB. Nothing is written |
+| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below), is already larger than 64 KiB or would grow past it. Nothing is written |
 | `409` `{"ok": false, "error": "...", "reason": "untrack_strict_path", "refused": [...], "rejected": [...]}` | untrack only: an entry, a path or a glob, covers a path the coordinator holds in strict mode. Each `refused` entry is `{"path", "strict_patterns"}`. Nothing is written, for any path in the request |
 
 The `409` is a deliberate refusal, not a failure. A strict path stays enforced
@@ -10006,6 +10006,19 @@ added line would break it: a `[ ... ]` list, an indented list, a `...` end marke
 or a lone `~`. Rewrite the file with one entry per line, each double-quoted, and
 retry.
 
+The Python coordinator reads a policy file only up to 64 KiB (65536 bytes). A
+track or untrack of a larger file answers HTTP 400, for `tracked.yaml`:
+
+```text
+.coherence/tracked.yaml is larger than 65536 bytes, so it loads as no entries; nothing was written. Remove entries until it is smaller, then retry.
+```
+
+An entry that would take the file past 64 KiB answers
+`policy YAML cap of 65536 bytes would be exceeded`, and one that would take
+its text past 65536 characters with each alias written out (see below)
+answers a refusal naming the file and that bound; nothing is written either
+way.
+
 A policy file that is a symbolic link is refused by the start itself, like any
 link in `.coherence` (see
 [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)).
@@ -10027,8 +10040,11 @@ A directory, FIFO, socket or device there answers HTTP 400 with
 
 A `CoherentVolume` or substrate session about to start the coordinator merges
 its managed globs into `tracked.yaml` and `strict_mode.yaml`, and treats a file
-that cannot be read, is not valid YAML or is not a list the same way the routes
-do: it names the file, writes neither one, and starts no coordinator. It reads
+that cannot be read, is larger than 64 KiB, is not valid YAML or is not a list
+the same way the routes do: it names the file, writes neither one, and starts no
+coordinator. It refuses the same way a merge that would take either file past
+64 KiB. The merge writes each character outside ASCII as an escape, so a file
+holding many of them takes more room once merged. It reads
 both files first, without a lock: when one cannot be loaded, or both already
 list the globs, it stops there, having locked and created nothing. Otherwise
 it locks `tracked.yaml.lock`, the lock the Python coordinator's track takes,
@@ -10046,7 +10062,8 @@ Every other problem the merge meets is one refusal, `PolicyFileRefused`, a
 `CoherenceError` from `ccs.core.exceptions` whose `reason` is
 `policy_file_refused`. Its `kind` says which step refused, collected in
 `POLICY_FILE_REFUSAL_KINDS`: `policy_file_unloadable` for a policy file it
-cannot load, with the routes' text; `policy_lock_not_regular` for a lock file
+cannot load, with the routes' text, or one the merge would take past 64 KiB;
+`policy_lock_not_regular` for a lock file
 that is not a regular file, such as a directory, with the routes' 400 text; and
 `policy_write_failed` when creating `.coherence` or a lock file, locking one, or
 writing a policy file fails, on a full or read-only disk, say. Its `path` is the
@@ -10079,10 +10096,24 @@ Node coordinator from the plugin release after 0.6.0: `/status` reports it in
 Policy line with `, N rejected`. If you see that, rewrite the files in
 `.coherence/` as above and restart the coordinator.
 
-The Python coordinator also refuses, as not valid YAML, a policy file whose
-lists or mappings nest more than 64 levels deep, or where an alias (`*name`)
-points to a list or mapping, before its parser runs. A policy file is a flat
-list, so a valid one never comes near either.
+The Python coordinator also reads a policy file only up to 64 KiB: a larger
+one loads as no entries and counts as one rejected pattern, with a WARNING
+naming the file and the cap. Before its parser builds anything, it refuses as
+not valid YAML a policy file whose lists or mappings nest more than 64 levels
+deep, where an alias (`*name`) points to a list or mapping, whose text is
+longer than 65536 characters with each alias of a string written out as the
+text it stands for, or that declares its own tag handle with a `%TAG`
+directive. A policy file is a flat list, so a valid one never comes near any
+of these; within 64 KiB, only aliases can take a file's text past 65536
+characters. An entry that is not a string counts as rejected by its type name,
+such as `<int>`, and a file holding a value PyYAML cannot build loads as no
+entries, like a file that is not valid YAML. The coordinator logs at most ten rejected entries of a file
+one by one, each as at most its first 200 characters and its length, then
+counts the rest in one line; the rejected count includes every one. A start
+loads the files as they are, so when `tracked.yaml` is the rejected file, a
+strict path whose tracked entry was in it is not strict after the next start.
+The plugin's Node coordinator does not apply the size cap or the text bound
+yet.
 
 **Escaping.** Every string these commands print from a coordinator answer
 (paths, session names, states, reclaim triggers, handoff statuses, counter

@@ -6,6 +6,20 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
+**Upgrade note:** the Python coordinator now reads a committed policy file
+(`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
+64 KiB (65536 bytes). A larger file loads as no entries and counts as one
+rejected pattern naming it. So does a file whose text is longer than 65536
+characters with each alias (`*name`) written out as the string it stands for,
+and one that declares its own tag handle with a `%TAG` directive. Track and
+untrack refuse such a file with HTTP 400, and a volume or session start
+refuses it, or a merge that would take a policy file past 64 KiB, with
+`PolicyFileRefused` (`kind` `policy_file_unloadable`), writing nothing. An
+entry that is not a string is now recorded by its type name, such as `<int>`.
+After upgrading, check the rejected count on the Policy line of
+`agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
+a strict path whose tracked entry was in it at the next coordinator start.
+
 ### Added
 
 - **`agent-coherence-action-lookback` counts past actions that fired after a
@@ -27,6 +41,32 @@ Alpha — APIs may change before `v1.0`.
   section describes the files, flags, report and reasons, and
   [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
   in for each action before a run.
+
+### Fixed
+
+- **No policy entry stops the policy loading, whatever its value.** An
+  entry that is not a string is recorded by its type name, such as `<int>`,
+  and never converted to text. A file holding a value PyYAML's safe
+  constructors cannot build loads as no entries and counts as one rejected
+  pattern naming it, as a file that is not valid YAML does; track and
+  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
+
+### Security
+
+- **A committed policy file is read with a size cap, and the text built from
+  it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
+  and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
+  track or untrack writes to one, and when a volume or session start merges
+  its globs. Before it builds any entry, it counts the characters a file's
+  text holds with each alias of a string written out, and refuses a file past
+  65536 characters as not valid YAML; it refuses a `%TAG` directive the same
+  way. A rejected entry is recorded and logged as at most its first 200
+  characters and its length, with each character that is not printable
+  escaped. A file's rejected entries are logged one by one up to ten and then
+  counted in one line, and the warnings for ignore entries that strict mode
+  overrides and for patterns that go through a link name at most ten each.
+  What a committed policy file says still decides the policy. The plugin's
+  Node coordinator does not apply these bounds yet.
 
 ## [0.17.1] - 2026-12-22
 
