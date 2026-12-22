@@ -117,11 +117,13 @@ from ccs.adapters.claude_code.door import (
 )
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
+    MAX_POLICY_YAML_BYTES,
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
     TrackedArtifactPolicy,
     load_policy_yaml,
+    policy_bytes_too_large,
     policy_file_name,
 )
 from ccs.adapters.claude_code.regular_file import (
@@ -431,9 +433,6 @@ _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.
 MAX_POLICY_PATHS_PER_REQUEST = 20
 """Cap on the number of paths /policy/track and /policy/untrack accept
 in one request body (security-lens P1)."""
-
-MAX_POLICY_YAML_BYTES = 64 * 1024
-"""Cap on the resulting tracked.yaml / ignored.yaml file size (security-lens P1)."""
 
 MAX_PATH_LEN = 1024
 """Cap on inbound path length to defend against memory/DoS and prose-injection
@@ -11280,7 +11279,7 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
             '[ ... ] list, an indented list, a "..." end marker or a lone ~ or null); '
             f"nothing was written. {_POLICY_REWRITE_HINT}"
         )
-    if len(new_content.encode("utf-8")) > MAX_POLICY_YAML_BYTES:
+    if policy_bytes_too_large(new_content):
         raise ValueError(
             f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
         )

@@ -18,10 +18,18 @@ import threading
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ccs.adapters.claude_code.policy import (
     DEFAULT_TRACKED_PATTERNS,
+    MAX_POLICY_YAML_BYTES,
+    POLICY_EXCERPT_CHARS,
+    POLICY_PROBLEM_CHARS,
     TrackedArtifactPolicy,
+    policy_bytes_too_large,
+    policy_excerpt,
+    policy_yaml_problem,
+    quoted_excerpt,
 )
 from tests.coherence_link_helpers import plant_link, release_fifo
 
@@ -428,3 +436,65 @@ def test_summary_user_added_patterns_empty_by_default(root: Path) -> None:
     policy = TrackedArtifactPolicy.load(root)
     summary = policy.summary(include_patterns=True)
     assert summary["user_added_patterns"] == []
+
+
+# --------------------------------------------------------------------
+# Bounded text from a policy file
+# --------------------------------------------------------------------
+
+#: The longest a quoted excerpt can be: every kept character written as an
+#: escape of at most ten characters, the quotes, and the length marker.
+MAX_QUOTED_EXCERPT = 10 * POLICY_EXCERPT_CHARS + 64
+
+
+def test_a_short_entry_is_recorded_whole() -> None:
+    assert policy_excerpt("runbook.md") == "runbook.md"
+    assert policy_excerpt("x" * POLICY_EXCERPT_CHARS) == "x" * POLICY_EXCERPT_CHARS
+
+
+def test_a_long_entry_is_recorded_as_its_head_and_its_length() -> None:
+    text = "ab" * 5000
+    assert policy_excerpt(text) == f"{text[:POLICY_EXCERPT_CHARS]}... (10000 characters in all)"
+
+
+@pytest.mark.parametrize("char", ["\n", "\x1b", "\x7f", "\x85", "\x9b", "\u2028", "\u202e", "\ud800"])
+def test_a_quoted_entry_escapes_every_character_that_is_not_printable(char: str) -> None:
+    """A log line quotes an entry so that nothing in it can break the line,
+    drive a terminal, reorder the text or fail the handler writing it."""
+    quoted = quoted_excerpt(f"a{char}b.md")
+    assert quoted.isprintable()
+    assert char not in quoted
+    assert quoted.startswith('"a') and quoted.endswith('b.md"')
+
+
+def test_a_quoted_entry_writes_each_escape_as_repr_does() -> None:
+    assert quoted_excerpt("é\n\x9b\u202e") == '"é\\n\\x9b\\u202e"'
+
+
+def test_a_quoted_entry_keeps_printable_text_as_written() -> None:
+    assert quoted_excerpt('café "x".md') == '"café \\"x\\".md"'
+
+
+def test_a_long_quoted_entry_is_its_quoted_head_and_its_length() -> None:
+    quoted = quoted_excerpt("\x1b" * 10_000)
+    assert quoted.endswith("... (10000 characters in all)")
+    assert quoted.isprintable()
+    assert len(quoted) <= MAX_QUOTED_EXCERPT
+
+
+def test_a_parser_problem_is_cut_and_keeps_where_the_parser_stopped() -> None:
+    mark = yaml.Mark("tracked.yaml", 0, 2, 4, None, None)
+    problem = policy_yaml_problem(yaml.MarkedYAMLError(problem="p" * 10_000, problem_mark=mark))
+    assert problem.startswith(" near line 3, column 5: ppp")
+    assert len(problem) <= POLICY_PROBLEM_CHARS + 32
+
+
+def test_a_constructor_error_is_named_by_its_type_and_first_line() -> None:
+    assert policy_yaml_problem(ValueError("bad value\nmore")) == ": ValueError: bad value"
+
+
+def test_the_policy_size_cap_admits_64_kib_and_refuses_one_byte_more() -> None:
+    assert MAX_POLICY_YAML_BYTES == 65536
+    assert not policy_bytes_too_large("x" * 65536)
+    assert policy_bytes_too_large("x" * 65537)
+    assert policy_bytes_too_large("é" * 32769)

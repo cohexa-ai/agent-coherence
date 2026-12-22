@@ -1320,7 +1320,20 @@ def _link_target_of(root: Path, link: str) -> _LinkTarget:
 
 
 def _quoted(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)
+    """``text`` in double quotes for a log line: JSON's quoting, then each
+    character :meth:`str.isprintable` rejects written as ``repr`` writes it,
+    without the quotes, as the console scripts print a coordinator answer.
+    JSON escapes only the C0 controls, so without this a line break, a
+    terminal control, a bidi control or a lone surrogate in an entry would
+    split, drive or reorder the line, or fail the handler writing it.
+    Printable text, non-ASCII letters included, stays as written."""
+    return _printable(json.dumps(text, ensure_ascii=False))
+
+
+def _printable(text: str) -> str:
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def _linked_pattern_message(subject: str, link: str, target: _LinkTarget) -> str:
@@ -1405,6 +1418,76 @@ POLICY_LOAD_ERRORS: tuple[type[Exception], ...] = (
 # interpreter's recursion limit, and any collection the cycle collector ran
 # there failed the finalizers it called (#696).
 MAX_POLICY_NESTING = 64
+
+#: The largest policy file, in bytes, the loader reads and the policy writers
+#: write. A larger file loads as no entries, and the writers refuse it.
+MAX_POLICY_YAML_BYTES = 64 * 1024
+
+#: The most characters a policy file's scalars may hold in all, each alias
+#: counted as the text it stands for. A file within the size cap passes this
+#: only through aliases, since no other YAML form yields more characters than
+#: the bytes it is written in.
+MAX_POLICY_TEXT_CHARS = 64 * 1024
+
+#: How many characters of a rejected entry are recorded and logged; a longer
+#: entry is recorded as its head and its full length.
+POLICY_EXCERPT_CHARS = 200
+
+#: How many characters of the parser's problem text a warning or a refusal
+#: quotes; longer than any problem the policy pre-scan raises itself.
+POLICY_PROBLEM_CHARS = 300
+
+#: How many rejected entries of one policy file are logged one by one per
+#: load; the rest are counted in one line.
+MAX_ENTRY_WARNINGS = 10
+
+
+def policy_bytes_too_large(text: str) -> bool:
+    """Whether ``text``, written as UTF-8, is past the policy size cap: the
+    same ``>`` the capped read applies, so a file of exactly the cap reads and
+    writes everywhere."""
+    return len(text.encode("utf-8")) > MAX_POLICY_YAML_BYTES
+
+
+def policy_excerpt(text: str) -> str:
+    """``text`` as a rejected entry records it: whole when it is at most
+    POLICY_EXCERPT_CHARS characters, else its head and its full length. The
+    head is cut before anything is built from it."""
+    if len(text) <= POLICY_EXCERPT_CHARS:
+        return text
+    return f"{text[:POLICY_EXCERPT_CHARS]}... ({len(text)} characters in all)"
+
+
+def quoted_excerpt(text: str) -> str:
+    """``text`` as a log line quotes it: :func:`_quoted` of at most
+    POLICY_EXCERPT_CHARS characters, then its full length when it was cut."""
+    if len(text) <= POLICY_EXCERPT_CHARS:
+        return _quoted(text)
+    return f"{_quoted(text[:POLICY_EXCERPT_CHARS])}... ({len(text)} characters in all)"
+
+
+def policy_yaml_problem(exc: Exception) -> str:
+    """Where and why a policy body did not load, as a warning or a refusal
+    says it: `` near line L, column C: <problem>``, or ``: <problem>`` when
+    the error has no mark. The problem is the parser's own, which quotes file
+    content with ``repr``, or a safe constructor's first line after its type
+    name; it is cut to POLICY_PROBLEM_CHARS characters, and anything not
+    printable is escaped."""
+    mark = getattr(exc, "problem_mark", None)
+    where = f" near line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+    return f"{where}: {_bounded_problem(exc)}"
+
+
+def _bounded_problem(exc: Exception) -> str:
+    problem = getattr(exc, "problem", None)
+    if problem is None:
+        first_line = (str(exc).splitlines() or [""])[0]
+        # A safe constructor's own error (KeyError 'x' for ``!!bool x``) reads
+        # as nothing without its type.
+        problem = first_line if isinstance(exc, yaml.YAMLError) else f"{type(exc).__name__}: {first_line}"
+    if len(problem) > POLICY_PROBLEM_CHARS:
+        problem = f"{problem[:POLICY_PROBLEM_CHARS]}..."
+    return _printable(problem)
 
 
 def load_policy_yaml(data: str | bytes) -> object:
