@@ -53,7 +53,7 @@ import stat
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Literal, NamedTuple, Sequence
+from typing import Callable, Iterable, Iterator, Literal, NamedTuple, Sequence, cast
 
 import yaml
 
@@ -1535,20 +1535,23 @@ def policy_file_name(yaml_path: Path) -> str:
 def _read_policy_file(yaml_path: Path, rejected: list[tuple[str, str]]) -> bytes | None:
     """The policy file's bytes, or None when it loads as no entries: silently
     when it is absent or not a regular file, and recorded in ``rejected`` when
-    it is a symlink or cannot be read.
+    it is a symlink, larger than MAX_POLICY_YAML_BYTES or cannot be read.
 
     Never read through a link (#498). A start refuses one, so a link met here
     was put there while the coordinator ran (a checkout, say), and a reload
     must not load the entries of the file it names."""
-    result = read_regular_file(yaml_path)
+    result = read_regular_file(yaml_path, max_bytes=MAX_POLICY_YAML_BYTES)
     if result.status is ReadStatus.READ:
         return result.data
     name = policy_file_name(yaml_path)
     if result.status is ReadStatus.LINK:
-        logger.warning("%s is a symlink; it loads as no entries", yaml_path)
+        logger.warning("%s is a symlink; it loads as no entries", str(yaml_path))
         rejected.append((name, "a symlink, so the file loads as no entries"))
+    elif result.status is ReadStatus.TOO_LARGE:
+        logger.warning("%s is larger than %d bytes; it loads as no entries", str(yaml_path), MAX_POLICY_YAML_BYTES)
+        rejected.append((name, f"larger than {MAX_POLICY_YAML_BYTES} bytes, so the file loads as no entries"))
     elif result.status is ReadStatus.UNREADABLE:
-        logger.warning("could not read %s; falling back to defaults: %s", yaml_path, result.error)
+        logger.warning("could not read %s; falling back to defaults: %s", str(yaml_path), str(result.error))
         rejected.append((name, "could not be read, so the file loads as no entries"))
     return None
 
@@ -1564,6 +1567,8 @@ def _load_yaml_patterns(
     Malformed YAML → empty list + WARNING (do not crash hooks).
     Non-list top-level → empty list + WARNING.
     Symlink → empty list + WARNING, its target unread (#498).
+    Larger than MAX_POLICY_YAML_BYTES → empty list + WARNING, the file
+    unread past the cap.
 
     A file that exists but loads as no entries is also recorded in
     ``rejected``, named by its ``.coherence/`` path, so ``/status`` reports a
@@ -1582,7 +1587,10 @@ def _load_yaml_patterns(
         # error here instead of an exception out of every hook.
         raw = load_policy_yaml(data)
     except POLICY_LOAD_ERRORS as exc:
-        logger.warning("malformed YAML at %s; falling back to defaults: %s", yaml_path, exc)
+        logger.warning(
+            "malformed YAML at %s; falling back to defaults. The parser stopped%s",
+            str(yaml_path), policy_yaml_problem(exc),
+        )
         rejected.append((name, "not valid YAML, so the file loads as no entries"))
         return []
 
@@ -1591,27 +1599,60 @@ def _load_yaml_patterns(
     if not isinstance(raw, list):
         logger.warning(
             "%s top-level must be a list of patterns; got %s. Ignoring.",
-            yaml_path,
+            str(yaml_path),
             type(raw).__name__,
         )
         rejected.append(
             (name, f"top level is {type(raw).__name__}, not a list, so the file loads as no entries")
         )
         return []
+    return _surviving_patterns(raw, yaml_path, rejected)
 
+
+class _Rejection(NamedTuple):
+    """A rejected entry as ``rejected`` records it, why, and as a log line
+    shows it."""
+
+    recorded: str
+    reason: str
+    shown: str
+
+
+def _surviving_patterns(items: list[object], yaml_path: Path, rejected: list[tuple[str, str]]) -> list[str]:
+    """The entries of ``items`` that are strings passing the path guard, in
+    file order. Every other entry is recorded in ``rejected``; the first
+    MAX_ENTRY_WARNINGS are logged one by one and the rest in one count, so a
+    load logs a fixed number of lines per file."""
     surviving: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            rejected.append((str(item), f"non-string pattern ({type(item).__name__})"))
-            logger.warning("rejecting non-string pattern in %s: %r", yaml_path, item)
+    refused = 0
+    for item in items:
+        rejection = _rejection_of(item)
+        if rejection is None:
+            surviving.append(cast(str, item))
             continue
-        reason = _validate_pattern(item)
-        if reason is not None:
-            rejected.append((item, reason))
-            logger.warning("rejecting pattern in %s (%s): %r", yaml_path, reason, item)
-            continue
-        surviving.append(item)
+        rejected.append((rejection.recorded, rejection.reason))
+        refused += 1
+        if refused <= MAX_ENTRY_WARNINGS:
+            logger.warning("rejecting pattern in %s (%s): %s", str(yaml_path), rejection.reason, rejection.shown)
+    if refused > MAX_ENTRY_WARNINGS:
+        logger.warning(
+            "rejecting %d more patterns in %s; /status counts every rejected pattern",
+            refused - MAX_ENTRY_WARNINGS, str(yaml_path),
+        )
     return surviving
+
+
+def _rejection_of(item: object) -> _Rejection | None:
+    """None for an entry the policy keeps. A non-string entry is described by
+    its type name and never converted, so no value can stop a load; a string
+    the path guard refuses is recorded as a bounded excerpt."""
+    if not isinstance(item, str):
+        type_name = type(item).__name__
+        return _Rejection(f"<{type_name}>", f"non-string pattern ({type_name})", f"<{type_name}>")
+    reason = _validate_pattern(item)
+    if reason is None:
+        return None
+    return _Rejection(policy_excerpt(item), reason, quoted_excerpt(item))
 
 
 def _validate_pattern(pattern: str) -> str | None:

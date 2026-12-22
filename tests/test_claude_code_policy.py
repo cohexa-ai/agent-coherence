@@ -13,7 +13,9 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 import threading
 from pathlib import Path
 
@@ -22,6 +24,7 @@ import yaml
 
 from ccs.adapters.claude_code.policy import (
     DEFAULT_TRACKED_PATTERNS,
+    MAX_ENTRY_WARNINGS,
     MAX_POLICY_YAML_BYTES,
     POLICY_EXCERPT_CHARS,
     POLICY_PROBLEM_CHARS,
@@ -395,8 +398,7 @@ def test_non_string_pattern_in_list_rejected(root: Path) -> None:
     policy = TrackedArtifactPolicy.load(root)
     # The bad entry is rejected; the good one survives.
     assert policy.is_tracked("runbook.md")
-    rejections = {p for p, _ in policy.rejected()}
-    assert "42" in rejections
+    assert policy.rejected() == (("<int>", "non-string pattern (int)"),)
 
 
 # --------------------------------------------------------------------
@@ -498,3 +500,140 @@ def test_the_policy_size_cap_admits_64_kib_and_refuses_one_byte_more() -> None:
     assert not policy_bytes_too_large("x" * 65536)
     assert policy_bytes_too_large("x" * 65537)
     assert policy_bytes_too_large("é" * 32769)
+
+
+#: The longest a load's log line can be: a few quoted excerpts, a policy
+#: file's path under the test's temporary directory, and fixed words.
+MAX_LOG_LINE = 4 * MAX_QUOTED_EXCERPT + 2000
+
+
+def _write_policy(root: Path, body: str, name: str = "tracked.yaml") -> Path:
+    target = root / ".coherence" / name
+    target.write_text(body, encoding="utf-8")
+    return target
+
+
+def _padded_to(body: str, size: int) -> str:
+    """``body`` followed by a YAML comment that makes it ``size`` bytes."""
+    return body + "#" * (size - len(body.encode("utf-8")) - 1) + "\n"
+
+
+def _assert_bounded_log(records: list[logging.LogRecord]) -> None:
+    for record in records:
+        assert all(isinstance(arg, (str, int)) for arg in record.args or ())
+        assert len(record.getMessage()) <= MAX_LOG_LINE
+
+
+def test_a_policy_file_over_the_size_cap_loads_as_no_entries(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A committed policy file larger than 64 KiB is not read: it loads as no
+    entries and is counted as one rejected entry naming the file."""
+    target = _write_policy(root, _padded_to("- runbook.md\n", MAX_POLICY_YAML_BYTES + 1))
+    assert target.stat().st_size == MAX_POLICY_YAML_BYTES + 1
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ()
+    assert policy.summary()["rejected_pattern_count"] == 1
+    assert policy.rejected() == (
+        (".coherence/tracked.yaml", "larger than 65536 bytes, so the file loads as no entries"),
+    )
+    assert f"{target.resolve()} is larger than 65536 bytes; it loads as no entries" in caplog.text
+
+
+def test_a_policy_file_of_exactly_the_size_cap_loads_every_entry(root: Path) -> None:
+    target = _write_policy(root, _padded_to("- runbook.md\n", MAX_POLICY_YAML_BYTES))
+    assert target.stat().st_size == MAX_POLICY_YAML_BYTES
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ("runbook.md",)
+    assert policy.rejected() == ()
+
+
+def test_a_policy_file_that_grows_past_the_size_cap_while_read_loads_as_no_entries(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read stops one byte past the cap whatever size the file had when
+    it was opened. The growth is stood in for by an ``fstat`` that reports
+    the size of the file's first line."""
+    _write_policy(root, _padded_to("- runbook.md\n", MAX_POLICY_YAML_BYTES + 1))
+    real_fstat = os.fstat
+
+    def fstat_before_growth(fd: int) -> os.stat_result:
+        fields = list(real_fstat(fd))
+        fields[6] = len("- runbook.md\n")  # st_size
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", fstat_before_growth)
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ()
+    [(_, reason)] = policy.rejected()
+    assert reason == "larger than 65536 bytes, so the file loads as no entries"
+
+
+def test_a_non_string_entry_is_recorded_by_its_type_name(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A list entry holding other entries is recorded as ``<list>``, however
+    much text its items hold, and the entries around it still load."""
+    item = "x" * 1000
+    aliases = ", ".join(["*s"] * 60)
+    _write_policy(root, f'- &s "{item}"\n- [{aliases}]\n- runbook.md\n')
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == (item, "runbook.md")
+    assert policy.rejected() == (("<list>", "non-string pattern (list)"),)
+    _assert_bounded_log(caplog.records)
+
+
+@pytest.mark.skipif(
+    not getattr(sys, "get_int_max_str_digits", lambda: 0)(),
+    reason="the interpreter converts an integer of any length to text",
+)
+def test_a_non_string_entry_is_never_converted_to_text(root: Path) -> None:
+    """Recording a non-string entry never converts its value, so no value can
+    stop the policy loading: an integer past the interpreter's limit on
+    decimal digits is recorded by its type name like any other."""
+    _write_policy(root, f"- 0x{'f' * 4000}\n- runbook.md\n")
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.user_added_patterns == ("runbook.md",)
+    assert policy.rejected() == (("<int>", "non-string pattern (int)"),)
+
+
+def test_rejected_entries_are_recorded_as_excerpts_and_logged_up_to_a_fixed_count(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each rejected entry is recorded as a bounded excerpt and still counted,
+    and a file's rejected entries are logged one by one only up to a fixed
+    count, then counted in one line."""
+    long_entry = "/" + "a" * 1999
+    _write_policy(root, f'- &r "{long_entry}"\n' + "- *r\n" * 30)
+    policy = TrackedArtifactPolicy.load(root)
+    excerpt = f"{long_entry[:POLICY_EXCERPT_CHARS]}... (2000 characters in all)"
+    assert policy.rejected() == ((excerpt, "absolute path"),) * 31
+    assert policy.summary()["rejected_pattern_count"] == 31
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == MAX_ENTRY_WARNINGS + 1
+    assert "21 more" in warnings[-1]
+    _assert_bounded_log(caplog.records)
+
+
+def test_a_rejected_entry_is_logged_on_one_line(root: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A rejected entry is logged with every character that is not printable
+    escaped, C1 and bidi controls included."""
+    _write_policy(root, '- "/runbook\\n.md"\n- "/a\\x1b[2Jb"\n- "/c\\x9bd"\n- "/e\\u202ef"\n')
+    TrackedArtifactPolicy.load(root)
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 4
+    assert all(message.isprintable() for message in messages)
+
+
+def test_a_malformed_policy_file_logs_a_bounded_parser_problem(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The warning for a file that is not valid YAML quotes where and why the
+    parser stopped, cut to a fixed length."""
+    _write_policy(root, f"- !{'t' * 60000} x\n")
+    policy = TrackedArtifactPolicy.load(root)
+    [(_, reason)] = policy.rejected()
+    assert "not valid YAML" in reason
+    [record] = [r for r in caplog.records if "malformed YAML" in r.getMessage()]
+    assert "near line 1" in record.getMessage()
+    _assert_bounded_log(caplog.records)
