@@ -821,6 +821,25 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
         BIND_CAUSE_BACKEND_MISMATCH,
     }
 )
+#: The class reason of :class:`SecretRotationRefused`: a rotation of the
+#: workspace's access key refused and changed nothing.
+SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
+#: The causes a :class:`SecretRotationRefused` carries. A closed set: a caller
+#: branches on ``cause``, never on the message.
+ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
+ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
+ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
+ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
+ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
+SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
+    {
+        ROTATION_CAUSE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NODE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NO_WORKSPACE_STATE,
+        ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+        ROTATION_CAUSE_UNSUPPORTED_PLATFORM,
+    }
+)
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -1847,6 +1866,32 @@ class BackendBindRefused(CoherenceError):
         self.detail = detail
 
     def __reduce__(self) -> tuple[type[BackendBindRefused], tuple[str, str]]:
+        return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationRefused(CoherenceError):
+    """A rotation of the workspace's access key refused. It changed neither
+    ``hook.secret`` nor what ``server.pid`` says; where no ``server.pid`` was
+    there, taking the workspace lock left an empty one, as a start does.
+
+    ``cause`` is one of :data:`SECRET_ROTATION_CAUSES`; constructing one with
+    any other value raises ``ValueError``. ``detail`` is the line an operator
+    reads: it names the process that serves the workspace and the step that
+    stops it, built from pids, ports and paths only, never from a key or a
+    file's contents. Branch on ``cause``, never on the message. Rebuilds from
+    its two fields, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_REFUSED_REASON
+
+    def __init__(self, cause: str, detail: str) -> None:
+        if cause not in SECRET_ROTATION_CAUSES:
+            raise ValueError(f"unknown secret rotation refusal cause: {cause!r}")
+        super().__init__(f"{self.reason} cause={cause}: {detail}")
+        self.cause = cause
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationRefused], tuple[str, str]]:
         return (type(self), (self.cause, self.detail))
 
 
