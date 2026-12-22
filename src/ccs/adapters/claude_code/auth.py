@@ -37,6 +37,7 @@ import stat
 import time
 from pathlib import Path
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code.regular_file import ReadStatus, open_regular, read_state_file
 from ccs.adapters.claude_code.state_dir import names_a_state_file, state_file_link_refusal
 
@@ -238,6 +239,13 @@ def ensure_secret(coordinator_root: Path) -> str:
     a ``hook.secret`` that is a symlink, or one in a ``.coherence`` that is
     (#498).
 
+    A new key is on stable storage before this returns: its file is flushed
+    to disk while it holds the whole key and before it is closed, then
+    ``.coherence`` is synced. If writing, flushing or closing the new file
+    fails, the file is removed and the ``OSError`` raised. If only the sync
+    of ``.coherence`` fails, a warning naming it is logged and the key is
+    still returned. A key already there is returned without a sync.
+
     R11 (Unit 6): the empty-file recovery branch is now a bounded
     O_EXCL retry loop instead of the prior O_TRUNC re-write. The
     O_TRUNC path could clobber a concurrent spawn's valid secret in
@@ -283,12 +291,28 @@ def ensure_secret(coordinator_root: Path) -> str:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(new_token + "\n")
+                f.flush()
+                # A racing start can read the key here and keep serving it
+                # after a failed flush removes the file, so its clients get
+                # 401 until it restarts. Starts through the library hold the
+                # workspace lock; only a start without it can race here.
+                file_sync.flush_to_disk(f.fileno())
         except BaseException:
             # This call created the file, so no other process is writing it.
             # Left empty, it would make every later start refuse it (#488).
             with contextlib.suppress(OSError):
                 os.unlink(secret_path)
             raise
+        try:
+            file_sync.sync_directory(coherence_dir)
+        except OSError as exc:
+            logger.warning(
+                "generated shared secret at %s, but syncing %s failed (%s); after a power loss the file "
+                "could be missing, and the next start would write a new key",
+                secret_path,
+                coherence_dir,
+                exc.strerror or exc,
+            )
         logger.info("generated shared secret at %s", secret_path)
         return new_token
 
@@ -578,13 +602,22 @@ def verify_bearer(authorization_header: str | None, expected_secret: str) -> boo
 
     Constant-time prevents timing oracles on the token bytes — relevant
     because the server's response time is observable from another process
-    on the same machine."""
+    on the same machine.
+
+    Both sides are compared as UTF-8 bytes: :func:`hmac.compare_digest`
+    raises on a ``str`` holding a non-ASCII character, on either side, which
+    would drop the request unanswered instead of refusing it. Encoding with
+    ``surrogatepass`` cannot fail, so a non-ASCII bearer or key is compared
+    like any other: refused unless it equals the key."""
     if not authorization_header:
         return False
     if not authorization_header.startswith(_BEARER_PREFIX):
         return False
     presented = authorization_header[len(_BEARER_PREFIX):]
-    return hmac.compare_digest(presented, expected_secret)
+    return hmac.compare_digest(
+        presented.encode("utf-8", errors="surrogatepass"),
+        expected_secret.encode("utf-8", errors="surrogatepass"),
+    )
 
 
 def _host_from_header(host_header: str) -> str:
