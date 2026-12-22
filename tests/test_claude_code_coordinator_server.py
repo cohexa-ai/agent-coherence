@@ -940,6 +940,73 @@ def test_a_policy_route_answers_400_past_the_size_cap(coordinator, client: _Clie
     assert policy_file.read_bytes() == before
 
 
+_OVER_CAP_TEXT = "is larger than 65536 bytes, so it loads as no entries; nothing was written."
+
+
+def _over_cap_policy_file(policy_file: Path, entry: str) -> bytes:
+    """Write ``policy_file`` holding ``entry``, padded with a comment to one
+    byte past the policy size cap. Returns the bytes written."""
+    head = f"- {entry}\n"
+    content = (head + "#" * (65536 - len(head)) + "\n").encode()
+    assert len(content) == 65537
+    policy_file.write_bytes(content)
+    return content
+
+
+@pytest.mark.parametrize(
+    ("route", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")]
+)
+def test_a_policy_route_refuses_a_file_already_past_the_size_cap(
+    coordinator, client: _Client, route: str, file_name: str
+) -> None:
+    """A policy file larger than the cap is not read, even when it already
+    holds the path: the route answers 400 naming the file, which stays as it
+    was."""
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    before = _over_cap_policy_file(policy_file, "runbook.md")
+    s, b = client.post(route, {"paths": ["runbook.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} {_OVER_CAP_TEXT}"), b
+    assert policy_file.read_bytes() == before
+
+
+def test_the_policy_writer_checks_the_size_cap_before_the_round_trip(tmp_path: Path) -> None:
+    """A file whose entries and the new one together hold more text than the
+    loader admits is refused for the size cap, which is what the user can act
+    on, not as a file that cannot take a new line."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- "{"a" * 65000}"\n')
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError, match="policy YAML cap of 65536 bytes would be exceeded"):
+        _append_policy_yaml(policy_file, ["b" * 600])
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_refuses_a_file_whose_aliases_stand_for_too_much_text(
+    coordinator, client: _Client
+) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64)
+    before = policy_file.read_bytes()
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert "aliases written out" in b["error"], b
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_quotes_a_bounded_parser_problem(coordinator, client: _Client) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f"- !{'t' * 60000} x\n")
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert len(b["error"]) <= 1000, len(b["error"])
+
+
 @pytest.mark.skipif(
     not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads a mode-000 file"
 )
@@ -4859,6 +4926,49 @@ def test_write_start_policy_refuses_a_file_it_cannot_load_with_the_merge_text(tm
     assert raised.value.reason == POLICY_FILE_REFUSED_REASON
     assert tracked.read_text() == "- *.md\n"
     assert strict.read_text() == '- "docs/**"\n'
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("- docs/**\n" + "#" * 65527 + "\n", "is larger than 65536 bytes"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "is not valid YAML"),
+    ],
+    ids=["over_the_size_cap", "aliases_past_the_text_bound"],
+)
+def test_write_start_policy_refuses_a_file_past_a_policy_bound(tmp_path: Path, body: str, says: str) -> None:
+    """A start refuses a ``tracked.yaml`` past the size cap or the text
+    bound as one it cannot load, naming the file, and writes nothing."""
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text(body)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml {says}"), text
+    assert tracked.read_text() == body
+    assert strict.read_text() == '- "docs/**"\n'
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_refuses_a_merge_that_would_pass_the_size_cap(tmp_path: Path) -> None:
+    """A start whose globs would take a policy file past the size cap
+    refuses before any file is written, naming the file."""
+    tracked, strict = _two_policy_files(tmp_path)
+    near_cap = "".join(f"- f{i:05d}.md\n" for i in range(5461))
+    assert len(near_cap) == 65532
+    strict.write_text(near_cap)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(strict))
+    assert text.startswith(f"{tmp_path}: .coherence/strict_mode.yaml would be larger than 65536 bytes"), text
+    assert "nothing was written" in text
+    assert tracked.read_text() == '- "docs/**"\n'
+    assert strict.read_text() == near_cap
     assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
 
 

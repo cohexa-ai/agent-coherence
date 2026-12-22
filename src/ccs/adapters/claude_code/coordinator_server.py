@@ -125,6 +125,7 @@ from ccs.adapters.claude_code.policy import (
     load_policy_yaml,
     policy_bytes_too_large,
     policy_file_name,
+    policy_yaml_problem,
 )
 from ccs.adapters.claude_code.regular_file import (
     LinkRefused,
@@ -11200,17 +11201,6 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
 
 
 def _invalid_policy_yaml_message(name: str, exc: Exception) -> str:
-    mark = getattr(exc, "problem_mark", None)
-    where = f" near line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-    # PyYAML quotes file content in its problem text with repr(), which escapes
-    # every control, format and separator character, so the line a client
-    # prints to a terminal reads as what it is.
-    problem = getattr(exc, "problem", None)
-    if problem is None:
-        first_line = (str(exc).splitlines() or [""])[0]
-        # A safe constructor's own error (KeyError 'x' for ``!!bool x``) reads
-        # as nothing without its type.
-        problem = first_line if isinstance(exc, yaml.YAMLError) else f"{type(exc).__name__}: {first_line}"
     # PyYAML says "expected a single document in the stream" for a second ---,
     # in the context, which (unlike the problem) never quotes the file.
     if "single document" in (getattr(exc, "context", None) or ""):
@@ -11219,7 +11209,7 @@ def _invalid_policy_yaml_message(name: str, exc: Exception) -> str:
         cause = "An unclosed quote or bracket on an earlier line can cause this."
     return (
         f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
-        f"The parser stopped{where}: {problem}. "
+        f"The parser stopped{policy_yaml_problem(exc)}. "
         f"{cause} {_POLICY_REWRITE_HINT}"
     )
 
@@ -11273,15 +11263,17 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
             f"written. {_POLICY_REWRITE_HINT}"
         ) from None
     new_content = existing.rstrip("\n") + "\n" + new_lines if existing else new_lines
+    # The cap first: past it, the round trip below can refuse too, for the
+    # text its entries hold, and only the cap says what to do.
+    if policy_bytes_too_large(new_content):
+        raise ValueError(
+            f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
+        )
     if _entries_or_none(new_content, name) != current + truly_new:
         raise ValueError(
             f"{name} cannot take a new line without breaking what it holds (such as a "
             '[ ... ] list, an indented list, a "..." end marker or a lone ~ or null); '
             f"nothing was written. {_POLICY_REWRITE_HINT}"
-        )
-    if policy_bytes_too_large(new_content):
-        raise ValueError(
-            f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
         )
     _replace_policy_file(yaml_path, new_content)
     return truly_new
@@ -11298,14 +11290,20 @@ def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:
     repository can commit this file as one: the rename after the read would
     replace the link with a regular file holding the entries of the file it
     names, opening a FIFO with no writer blocks forever, and a device such as
-    ``/dev/zero`` never reaches EOF."""
-    result = read_regular_file(yaml_path)
+    ``/dev/zero`` never reaches EOF. A file larger than MAX_POLICY_YAML_BYTES
+    is not read past the cap, as the loader reads it."""
+    result = read_regular_file(yaml_path, max_bytes=MAX_POLICY_YAML_BYTES)
     if result.status is ReadStatus.READ:
         return result.data
     if result.status is ReadStatus.ABSENT:
         return b""
     if result.status is ReadStatus.LINK:
         raise ValueError(policy_link_refusal(name))
+    if result.status is ReadStatus.TOO_LARGE:
+        raise ValueError(
+            f"{name} is larger than {MAX_POLICY_YAML_BYTES} bytes, so it loads as no entries; nothing "
+            "was written. Remove entries until it is smaller, then retry."
+        )
     exc = result.error
     # A directory keeps its errno text, so the wire text matches the Node coordinator's.
     if exc is not None and (
@@ -11378,8 +11376,10 @@ def _write_and_close(fd: int, data: bytes) -> None:
 
 class _PolicyFileUnloadable(ValueError):
     """The start's policy merge cannot load a policy file: it is a link,
-    unreadable, not a regular file, not valid YAML or not a list. A
-    ``ValueError`` carrying the routes' own text; ``path`` is the file's."""
+    unreadable, not a regular file, larger than MAX_POLICY_YAML_BYTES, not
+    valid YAML or not a list; or the merged file would be larger than that
+    cap. A ``ValueError`` carrying the routes' own text; ``path`` is the
+    file's."""
 
     kind = POLICY_FILE_UNLOADABLE_KIND
 
@@ -11431,8 +11431,9 @@ def merge_policy_globs(yaml_paths: Iterable[Path], globs: tuple[str, ...]) -> No
     left as it is.
 
     Raises a ``ValueError`` (:class:`_PolicyFileUnloadable`), before writing
-    any file, naming one that cannot be read, is not valid YAML or is not a
-    list, with the routes' own refusal (#305). Reading it as empty would
+    any file, naming one that cannot be read, is larger than
+    MAX_POLICY_YAML_BYTES, is not valid YAML or is not a list, with the
+    routes' own refusal (#305), or one the merge would take past that cap. Reading it as empty would
     replace every entry in it with only these globs, at the restart that would
     otherwise report it in ``rejected_pattern_count``.
 
@@ -11504,8 +11505,22 @@ def _policy_rewrites(yaml_paths: Sequence[Path], globs: tuple[str, ...]) -> list
         existing = _loadable_policy_entries(yaml_path)
         merged = sorted(set(existing) | set(globs))
         if merged != sorted(existing):
-            rewrites.append((yaml_path, yaml.safe_dump(merged, default_flow_style=False)))
+            rewrites.append((yaml_path, _merged_policy_text(yaml_path, merged)))
     return rewrites
+
+
+def _merged_policy_text(yaml_path: Path, merged: list[str]) -> str:
+    """``merged`` as the start merge writes it. Raises
+    :class:`_PolicyFileUnloadable` when that is past MAX_POLICY_YAML_BYTES,
+    which the loader would load as no entries."""
+    content = yaml.safe_dump(merged, default_flow_style=False)
+    if policy_bytes_too_large(content):
+        raise _PolicyFileUnloadable(
+            yaml_path,
+            f"{policy_file_name(yaml_path)} would be larger than {MAX_POLICY_YAML_BYTES} bytes with the "
+            "managed globs merged in; nothing was written. Remove entries until it is smaller, then retry.",
+        )
+    return content
 
 
 def _loadable_policy_entries(yaml_path: Path) -> list[str]:

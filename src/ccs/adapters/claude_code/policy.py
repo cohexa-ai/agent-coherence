@@ -1563,7 +1563,7 @@ class _PolicyEventScan:
                 self.anchored_chars[event.anchor] = len(event.value)
         elif isinstance(event, yaml.AliasEvent):
             if event.anchor in self.collection_anchors:
-                raise _scan_refusal(f"*{event.anchor} aliases a list or mapping", event)
+                raise _scan_refusal(f"*{policy_excerpt(event.anchor)} aliases a list or mapping", event)
             self._count(self.anchored_chars.get(event.anchor, 0), event)
         elif isinstance(event, yaml.DocumentStartEvent) and event.tags:
             # A declared handle stands for its prefix in every tag written

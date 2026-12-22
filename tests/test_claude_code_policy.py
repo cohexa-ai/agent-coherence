@@ -496,6 +496,10 @@ def test_a_constructor_error_is_named_by_its_type_and_first_line() -> None:
     assert policy_yaml_problem(ValueError("bad value\nmore")) == ": ValueError: bad value"
 
 
+def test_a_parser_problem_escapes_what_is_not_printable() -> None:
+    assert policy_yaml_problem(ValueError("a\x1bb\u202ec")) == ": ValueError: a\\x1bb\\u202ec"
+
+
 def test_the_policy_size_cap_admits_64_kib_and_refuses_one_byte_more() -> None:
     assert MAX_POLICY_YAML_BYTES == 65536
     assert not policy_bytes_too_large("x" * 65536)
@@ -616,6 +620,16 @@ def test_rejected_entries_are_recorded_as_excerpts_and_logged_up_to_a_fixed_coun
     _assert_bounded_log(caplog.records)
 
 
+def test_a_long_rejected_entry_is_logged_as_an_excerpt(root: Path, caplog: pytest.LogCaptureFixture) -> None:
+    long_entry = "/" + "a" * 20_000
+    _write_policy(root, f'- "{long_entry}"\n')
+    policy = TrackedArtifactPolicy.load(root)
+    assert policy.summary()["rejected_pattern_count"] == 1
+    [message] = [r.getMessage() for r in caplog.records]
+    assert "(20001 characters in all)" in message
+    _assert_bounded_log(caplog.records)
+
+
 def test_a_rejected_entry_is_logged_on_one_line(root: Path, caplog: pytest.LogCaptureFixture) -> None:
     """A rejected entry is logged with every character that is not printable
     escaped, C1 and bidi controls included."""
@@ -705,3 +719,15 @@ def test_a_policy_file_with_a_yaml_version_directive_still_loads(root: Path) -> 
     policy = TrackedArtifactPolicy.load(root)
     assert policy.user_added_patterns == ("runbook.md", "2026-01-01")
     assert policy.rejected() == ()
+
+
+def test_a_refusal_names_a_long_anchor_as_an_excerpt(root: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The refusal of an alias of a list names its anchor as an excerpt, so
+    the reason survives the cut of the parser's problem text."""
+    anchor = "a" * 5000
+    _write_policy(root, f"- &{anchor} [x.md]\n- *{anchor}\n")
+    policy = TrackedArtifactPolicy.load(root)
+    [(_, reason)] = policy.rejected()
+    assert "not valid YAML" in reason
+    assert "aliases a list or mapping" in caplog.text
+    _assert_bounded_log(caplog.records)
