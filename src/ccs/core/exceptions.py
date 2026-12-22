@@ -822,7 +822,7 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
     }
 )
 #: The class reason of :class:`SecretRotationRefused`: a rotation of the
-#: workspace's access key refused and changed nothing.
+#: workspace's access key refused and left the old key in place.
 SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
 #: The class reason of :class:`SecretRotationUnconfirmed`: a rotation put the
 #: new key in place but cannot tell whether a coordinator kept the old one.
@@ -1876,16 +1876,24 @@ class BackendBindRefused(CoherenceError):
 
 
 class SecretRotationRefused(CoherenceError):
-    """A rotation of the workspace's access key refused. It changed neither
-    ``hook.secret`` nor what ``server.pid`` says; where no ``server.pid`` was
-    there, taking the workspace lock left an empty one, as a start does.
+    """A rotation of the workspace's access key refused: ``hook.secret`` still
+    holds the old key. A refusal raised before the rotation writes leaves what
+    ``server.pid`` says as it was; where no ``server.pid`` was there, taking
+    the workspace lock left an empty one, as a start does. The refusal for a
+    ``server.pid`` replaced while the new key was written comes later: by then
+    the rotation has emptied the file it locked, removed the temporary key
+    files an earlier rotation left, and written its own, which it then tries
+    to remove.
 
     ``cause`` is one of :data:`SECRET_ROTATION_CAUSES`; constructing one with
     any other value raises ``ValueError``. ``detail`` is the line an operator
-    reads: it names the process that serves the workspace and the step that
-    stops it, built from pids, ports and paths only, never from a key or a
-    file's contents. Branch on ``cause``, never on the message. Rebuilds from
-    its two fields, so it pickles whole.
+    reads: where a coordinator serves, it names the step that stops it, with
+    its pid where ``server.pid`` gives one; otherwise it says what the
+    rotation could not do or check. It is built from paths, from pids and
+    ports read as numbers, and, where the lock or the read of ``server.pid``
+    failed, the operating system's error message; never from a key or a
+    file's text. Branch on ``cause``, never on the message. Rebuilds from its
+    two fields, so it pickles whole.
     """
 
     reason = SECRET_ROTATION_REFUSED_REASON
