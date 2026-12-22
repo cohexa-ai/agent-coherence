@@ -21,6 +21,37 @@ checkpoint taken earlier whose members include a `.coherence` below the root
 restores those members as `target_lost`, and `agent-coherence-workspace`
 refuses them at capture with exit `2`.
 
+### Added
+
+- **`rotate_secret` and `agent-coherence-coordinator --rotate-secret` replace
+  the workspace key.** `rotate_secret(root)`, in
+  `ccs.adapters.claude_code.secret_rotation`, writes a new random key to
+  `.coherence/hook.secret` while no coordinator serves the workspace, so the
+  next coordinator to start answers the old key with `401`. It writes through
+  a private temporary file at mode `0600`, whatever the umask, syncs it,
+  renames it into place and syncs the directory, under the workspace lock a
+  coordinator takes before it reads the key, and empties `server.pid`. It
+  never stops or signals a coordinator. While one serves, or when it cannot
+  tell whether one does, it raises `SecretRotationRefused` and changes
+  nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
+  `no_workspace_state`, `workspace_lock_unavailable` or
+  `unsupported_platform`, and its `detail` names the coordinator's pid and the
+  step that stops it. The command prints the key file's path and exits `0`,
+  or prints the refusal and exits `2`; no exit code changes. No message, log
+  line or exception carries a key. See
+  [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).
+
+### Changed
+
+- **The coordinator's `401` warning names the real cause.** It said the usual
+  cause was a missing `hook.secret`, but both hook clients refuse before they
+  send when the file is missing. It now says the request carried no key or a
+  key the coordinator does not hold, that the coordinator reads
+  `hook.secret` only when it starts, and what to do: restart the coordinator
+  when the file was replaced while it ran, or reopen a client that kept a key
+  from before a rotation. The `auth: 401` prefix, the 60-second dedupe and the
+  response body are unchanged.
+
 ### Fixed
 
 - **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
