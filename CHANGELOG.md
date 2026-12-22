@@ -6,21 +6,6 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
-**Upgrade note:** a path with a `.coherence` component at any depth, in any
-letter case or with trailing dots or spaces, is now coordinator state, and
-a hard-linked copy of a state file is refused. A `CoherentVolume` method
-raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
-yours named `.coherence` below the root, where it used to read and write it,
-and no longer creates such a directory; `is_managed()` raises it for such a
-name too, and `install()`'s open() shim now hands such a name to the real
-`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
-another name, made by a hard link, for a file in the workspace's
-`.coherence` raises `WorkspacePathRefused` with the new `kind`
-`state_file_link`; give the workspace its own copy instead of a link. A
-checkpoint taken earlier whose members include a `.coherence` below the root
-restores those members as `target_lost`, and `agent-coherence-workspace`
-refuses them at capture with exit `2`.
-
 ### Added
 
 - **`agent-coherence-action-lookback` counts past actions that fired after a
@@ -42,6 +27,70 @@ refuses them at capture with exit `2`.
   section describes the files, flags, report and reasons, and
   [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
   in for each action before a run.
+
+## [0.17.1] - 2026-12-22
+
+**A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**
+
+**Upgrade note:** the registry schema is unchanged (11), so a 0.17.0 store opens as it is and 0.17.0 still opens a store this release has written. From 0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/` before the first start. Plugin 0.8.0 stays the plugin to pair with this release. A path with a `.coherence` component at any depth, in any
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
+another name, made by a hard link, for a file in the workspace's
+`.coherence` raises `WorkspacePathRefused` with the new `kind`
+`state_file_link`; give the workspace its own copy instead of a link. A
+checkpoint taken earlier whose members include a `.coherence` below the root
+restores those members as `target_lost`, and `agent-coherence-workspace`
+refuses them at capture with exit `2`.
+
+### Added
+
+- **`rotate_secret` and `agent-coherence-coordinator --rotate-secret` replace
+  the workspace key.** `rotate_secret(root)`, in
+  `ccs.adapters.claude_code.secret_rotation`, writes a new random key to
+  `.coherence/hook.secret` while no coordinator serves the workspace, so the
+  next coordinator to start answers the old key with `401`. It writes through
+  a private temporary file at mode `0600`, whatever the umask, syncs it,
+  renames it into place and syncs the directory, under the workspace lock a
+  coordinator takes before it reads the key, and empties `server.pid`. It
+  never stops or signals a coordinator. While one serves, or when it cannot
+  tell whether one does, it raises `SecretRotationRefused` and changes
+  nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
+  `no_workspace_state`, `workspace_lock_unavailable` or
+  `unsupported_platform`; for a serving coordinator, its `detail` names the
+  pid and the step that stops it. When `server.pid` is replaced or removed
+  while it writes, it refuses before the rename, and after the rename it
+  raises `SecretRotationUnconfirmed`, which is not a refusal: the new key is in
+  place, but a coordinator that started meanwhile may still accept the old
+  key. With the
+  coordinator's state in Postgres, a coordinator whose `server.pid` was
+  removed while it ran is not seen. The Claude Code plugin's Node
+  coordinator runs without the workspace lock on a host that has neither
+  `perl` nor `flock(1)`; there a rotation sees it only through the pid in
+  `server.pid`, and one that starts while the rotation runs can keep
+  serving the old key while the rotation reports success, so stop every
+  coordinator for the workspace first ([details](docs/security.md#who-the-coordinator-can-tell-apart)). A
+  temporary key file left by a killed rotation is removed by the next one, and
+  a failed directory sync or a failed close of `server.pid` after the rename
+  is logged as a warning while the new key stays in place. The command prints
+  the key file's path and exits `0`, or prints the refusal or the unconfirmed
+  rotation and exits `2`; no exit code changes. No message, log line or exception carries a key. See
+  [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).
+
+### Changed
+
+- **The coordinator's `401` warning names the real cause.** It said the usual
+  cause was a missing `hook.secret`, but both hook clients refuse before they
+  send when the file is missing. It now says the request carried no key or a
+  key the coordinator does not hold, that the coordinator reads
+  `hook.secret` only when it starts, and what to do: restart the coordinator
+  when the file was replaced while it ran, or reopen a client that kept a key
+  from before a rotation. The `auth: 401` prefix, the 60-second dedupe and the
+  response body are unchanged.
 
 ### Fixed
 
@@ -724,8 +773,10 @@ refuses them at capture with exit `2`.
   other table changes. The coordinator migrates `.coherence/state.db`, and
   `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
   writer open, from version 10 or any earlier version, and there is no down
-  step: releases through 0.16.x refuse a store this release has opened, with
-  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  step: 0.16.0 and 0.16.1 refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`, and earlier releases
+  refuse it with a `SchemaVersionError` that carries no `reason`. Read-only
+  tools, such as
   `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's

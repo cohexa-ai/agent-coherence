@@ -821,6 +821,31 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
         BIND_CAUSE_BACKEND_MISMATCH,
     }
 )
+#: The class reason of :class:`SecretRotationRefused`: a rotation of the
+#: workspace's access key refused and changed nothing.
+SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
+#: The class reason of :class:`SecretRotationUnconfirmed`: a rotation put the
+#: new key in place but cannot tell whether a coordinator kept the old one.
+SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
+#: The causes a :class:`SecretRotationRefused` carries. A closed set: a caller
+#: branches on ``cause``, never on the message.
+ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
+ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
+ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
+#: The workspace lock could not be taken, ``server.pid`` was replaced while the
+#: rotation held it, or a check made under it could not tell whether a
+#: coordinator serves.
+ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
+ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
+SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
+    {
+        ROTATION_CAUSE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NODE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NO_WORKSPACE_STATE,
+        ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+        ROTATION_CAUSE_UNSUPPORTED_PLATFORM,
+    }
+)
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -1848,6 +1873,53 @@ class BackendBindRefused(CoherenceError):
 
     def __reduce__(self) -> tuple[type[BackendBindRefused], tuple[str, str]]:
         return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationRefused(CoherenceError):
+    """A rotation of the workspace's access key refused. It changed neither
+    ``hook.secret`` nor what ``server.pid`` says; where no ``server.pid`` was
+    there, taking the workspace lock left an empty one, as a start does.
+
+    ``cause`` is one of :data:`SECRET_ROTATION_CAUSES`; constructing one with
+    any other value raises ``ValueError``. ``detail`` is the line an operator
+    reads: it names the process that serves the workspace and the step that
+    stops it, built from pids, ports and paths only, never from a key or a
+    file's contents. Branch on ``cause``, never on the message. Rebuilds from
+    its two fields, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_REFUSED_REASON
+
+    def __init__(self, cause: str, detail: str) -> None:
+        if cause not in SECRET_ROTATION_CAUSES:
+            raise ValueError(f"unknown secret rotation refusal cause: {cause!r}")
+        super().__init__(f"{self.reason} cause={cause}: {detail}")
+        self.cause = cause
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationRefused], tuple[str, str]]:
+        return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationUnconfirmed(CoherenceError):
+    """A rotation renamed the new key over ``hook.secret``, but ``server.pid``
+    was replaced or removed while it ran, so it no longer held the workspace
+    lock a coordinator start takes: a coordinator that started meanwhile may
+    have read the old key and still accept it. Stop every coordinator for the
+    workspace, then start one; it reads the new key.
+
+    ``detail`` names the key file and ``server.pid`` and never carries a key.
+    Rebuilds from ``detail``, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_UNCONFIRMED_REASON
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"{self.reason}: {detail}")
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationUnconfirmed], tuple[str]]:
+        return (type(self), (self.detail,))
 
 
 class BackendIncomplete(BackendBindRefused):
