@@ -173,7 +173,11 @@ def _request_from_put_call(call: Mapping[str, Any]) -> _Request:
 
 
 def _binding_put_requests() -> list[_Request]:
-    """A create, an overwrite and a versioned restore put, run through the binding."""
+    """A create, an overwrite and both versioned restore puts, run through the binding.
+
+    A restore puts with ``If-Match`` over a live object and with
+    ``If-None-Match`` where the object is absent.
+    """
     client = LocalS3Client()
     client.create_bucket(_BUCKET, versioned=True)
     obj = CoherentObject(_BUCKET, client=client)
@@ -183,6 +187,8 @@ def _binding_put_requests() -> list[_Request]:
     current = obj.read_versioned("coh/x")
     restored = obj.cas_write_versioned("coh/x", expected_token=current.etag, new_bytes=b"v1")
     assert isinstance(restored, VersionedCasWritten)
+    recreated = obj.cas_write_versioned("coh/y", expected_token=CREATE_IF_ABSENT, new_bytes=b"v1")
+    assert isinstance(recreated, VersionedCasWritten)
     return [_request_from_put_call(call) for call in client.put_calls]
 
 
@@ -192,6 +198,7 @@ def test_the_writes_the_binding_makes_are_not_refused() -> None:
         ["s3:if-none-match"],
         ["s3:if-match"],
         ["s3:if-match"],
+        ["s3:if-none-match"],
     ]
     for request in requests:
         assert _refusing_sids(_policy(), request) == set(), request

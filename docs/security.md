@@ -1067,7 +1067,7 @@ operations the binding issues, no others:
 |---|---|---|
 | Capture + live comparand reads | `GetObject` (current version) | `s3:GetObject` |
 | Version-pinned reads (restore source, pin verification) | `GetObject` with a `VersionId` | `s3:GetObjectVersion` |
-| Restore writes | conditional `PutObject` (`If-Match`) | `s3:PutObject` |
+| Restore writes | conditional `PutObject` (`If-Match`, or `If-None-Match` where the object is absent) | `s3:PutObject` |
 | Checkpoint pins | `PutObjectLegalHold` / `GetObjectLegalHold` | `s3:PutObjectLegalHold`, `s3:GetObjectLegalHold` |
 | Delete legs (restoring an ABSENT fact) | `DeleteObject` (unconditional-latest) | `s3:DeleteObject` |
 
@@ -1078,10 +1078,12 @@ so `s3:DeleteObjectVersion` (true history destruction) is not needed and should
 stay denied; and it never lists bucket versions, so no list permission is
 needed. Only the principal that runs restores needs `s3:DeleteObject`, and only
 the delete leg uses it. An Allow cannot override an explicit Deny, so give that
-principal the emitted writer policy with only `s3:DeleteObject` removed from the
-`CoherenceDenyDestructive` statement's `Action` list: `s3:DeleteObjectVersion`,
-`s3:PutBucketPolicy` and `s3:DeleteBucketPolicy` stay denied. Every other writer
-keeps the full deny.
+principal the emitted writer policy, add the table's actions to its `Allow`, and
+remove only `s3:DeleteObject` from the `CoherenceDenyDestructive` statement's
+`Action` list: `s3:DeleteObjectVersion`, `s3:PutBucketPolicy` and
+`s3:DeleteBucketPolicy` stay denied. The bucket policy below does not cover
+deletes, so keep that principal's credentials to the job that runs restores.
+Every other writer keeps the full deny.
 
 **The conditional-write bucket policy.** `conditional_write_bucket_policy(...)`
 emits an owner-managed AWS S3 bucket policy that, on the covered keys, refuses a

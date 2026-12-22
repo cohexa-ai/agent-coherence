@@ -246,7 +246,9 @@ For a second prefix, give its statements their own Sids (Sids must be unique in 
 policy), or list both object ARNs in one statement's `Resource`. A policy change
 can take a short while to take effect.
 
-**Check it** on a throwaway key in the covered prefix:
+**Check it** on a throwaway key in the covered prefix. If the bucket policy also
+requires other headers on uploads, such as a server-side-encryption header, add
+them to both commands.
 
 ```bash
 aws s3api put-object --bucket my-bucket --key coherence/policy-check --body /dev/null
@@ -257,10 +259,14 @@ The first must fail with `AccessDenied`, naming an explicit deny in a
 resource-based policy. The second must succeed; remove the key afterwards with a
 principal that may delete. If the second fails:
 
-- with an explicit deny in a resource-based policy, a statement that requires
-  `If-Match` alone is in force, such as AWS's require-If-Match example or a
-  hand-edited copy of Sid `RequireIfMatchOnOverwrite`. Remove it. If only this
-  library's two statements remain and it still fails, report it;
+- with an explicit deny in a resource-based policy, another statement in the
+  bucket policy refuses the write. If it requires `If-Match` alone, such as
+  AWS's require-If-Match example, remove it. If it requires other headers, add
+  them to both commands and run the check again. If only this library's two
+  statements remain and it still fails, report it;
+- with `PreconditionFailed` (412), the key already exists, for example from a
+  run made before the policy took effect. Remove it with a principal that may
+  delete, or use another key, and run both commands again;
 - with a message that no identity-based policy allows the action, check that the
   writer IAM policy's `Resource` ends in `/*`.
 

@@ -21,8 +21,9 @@ After upgrading, check the rejected count on the Policy line of
 a strict path whose tracked entry was in it at the next coordinator start.
 The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
 you applied it, regenerate it with the same `prefix/*` your writer IAM policy
-uses, not the `"*"` default. On the covered keys it refuses every write that
-sends neither `If-Match` nor `If-None-Match`, among them AWS log deliveries
+uses, not the `"*"` default. On the covered keys it refuses every whole-object
+write (a put, a multipart completion or a copy) that sends neither `If-Match`
+nor `If-None-Match`, among them AWS log deliveries
 (CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
 Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
 refuses every browser-form upload, so move those writers out of the covered
@@ -30,7 +31,8 @@ keys first. Then merge it into the bucket policy as the
 [walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
 shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
 the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
-now also names `s3:DeleteBucketPolicy`.
+now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
+policy does not cover, such as deletes and replication.
 
 ### Added
 
