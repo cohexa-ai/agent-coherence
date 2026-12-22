@@ -513,8 +513,9 @@ What it does not cover:
 
 - A repository that commits **regular** files under `.coherence`. That is out
   of scope. The Python coordinator reads a committed policy file only up to
-  64 KiB and bounds the text it builds from one. What the file says still
-  decides the policy, so a repository you do not trust can still change what
+  64 KiB and bounds the text it builds from one; the Claude Code plugin's Node
+  coordinator does the same in plugin releases after 0.8.0. What the file says
+  still decides the policy, so a repository you do not trust can still change what
   is tracked, ignored or strict.
 - A link made after a start, while the coordinator runs. Making one takes a
   process running as your OS user, which the model above already trusts. The
