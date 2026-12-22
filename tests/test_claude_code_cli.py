@@ -1083,12 +1083,31 @@ def test_self_test_returns_3_when_no_coordinator_running(
 # ----------------------------------------------------------------------
 
 
+def test_prepare_for_migration_help_says_it_converts_no_store_and_names_no_runbook() -> None:
+    """The flag drains and stops the Python coordinator and converts no
+    store, and each coordinator refuses a store the other created, so the
+    help says that instead of telling operators to run it before moving a
+    workspace between the Python and Node coordinators, and names no
+    runbook (there is none)."""
+    action = next(
+        a for a in coherence_coordinator.build_parser()._actions
+        if "--prepare-for-migration" in a.option_strings
+    )
+    text = action.help.lower()
+
+    assert "converts no store" in text
+    assert "python coordinator" in text
+    assert "switching" not in text
+    assert "runbook" not in text
+    assert "--prepare-for-migration" in coherence_coordinator.build_parser().format_help()
+
+
 def test_prepare_for_migration_no_coordinator_running_is_noop(
     git_workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Idempotent: --prepare-for-migration on a workspace with no
     .coherence/server.pid is a no-op exit 0 so it's safe to script
-    as a pre-switch step that may not always find a live coordinator."""
+    as a drain step that may not always find a live coordinator."""
     rc = coherence_coordinator.main([
         "--root", str(git_workspace), "--prepare-for-migration",
     ])

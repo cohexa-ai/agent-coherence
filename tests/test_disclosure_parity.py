@@ -252,6 +252,13 @@ PINS: tuple[Pin, ...] = (
         doc="docs/guide.md",
         doc_phrase="goes without one only when its claim was answered `404`",
     ),
+    Pin(
+        name="node: no effect-outcome record, so the effect routes raise",
+        source="src/ccs/adapters/coherent_volume.py",
+        source_marker="The effect routes, which only the Python coordinator serves",
+        doc="docs/guide.md",
+        doc_phrase="**No effect-outcome record.** The Node coordinator does not serve",
+    ),
 )
 
 
