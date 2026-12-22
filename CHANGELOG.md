@@ -4,6 +4,41 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
+## [Unreleased]
+
+### Fixed
+
+- **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
+  that a 0.16.1 or earlier `--prepare-for-migration` left running.** Those
+  releases close the coordinator's port but leave its detached worker holding
+  the workspace lock, and `server.pid` still names its pid and port. On 0.17.0,
+  `--prepare-for-migration` then exited `2` with "could not reach coordinator"
+  and left the worker running. A start waited 10 seconds and exited `2` with
+  "detached worker did not become reachable within 10s", and `--check-store`
+  answered `live`, saying a start joins it. Now, once a command confirms the
+  worker as this workspace's coordinator (below), `--prepare-for-migration`
+  sends it `SIGTERM`, waits up to 15 seconds for the workspace lock to be free,
+  and then exits `0`. A start exits `2` at once and names the worker's pid and
+  port and the command that ends it. `--check-store` still answers `live` with
+  exit `15` and reason `coordinator_running`, and its message names the worker.
+  A worker is confirmed when `server.pid` names it with a port, the workspace
+  lock is held, the worker has `server.pid` open, as the lock holder does, and
+  its command line is the detached worker's for this workspace's directory.
+  It must also listen on no TCP socket, and a connection to the port
+  `server.pid` names must be refused, so a serving coordinator whose port line
+  was edited is never ended. Just before the signal the process is pinned and
+  checked again, so a process that takes its pid in between is not signalled:
+  on Linux through a pidfd (Linux 5.3 or later); on macOS by its start time,
+  read again just before `kill`, which leaves only the moment between that
+  read and the signal. The command line, open files and sockets are read on
+  Linux and macOS. When the pid, the command line or the open files fail a
+  check, when the command line, open files or sockets cannot be read, or when
+  the process cannot be pinned, `--prepare-for-migration` leaves the process
+  running, says why, prints the `ps` and `kill` to run by hand, and exits `2`,
+  and a start and `--check-store` answer as before. A coordinator that
+  listens, or whose port answers or does not answer in time, is neither ended
+  nor named.
+
 ## [0.17.0] - 2026-12-20
 
 **A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; on this package's coordinator, a plain write of a strict-mode file is refused rather than lost while another session's compare-and-swap commit of it is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
