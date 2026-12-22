@@ -118,9 +118,10 @@ def rotate_secret(coordinator_root: Path) -> None:
 
 
 def _close_pid_file(fd: int, pid_file: Path) -> None:
-    """Runs after the rename on success, and after a refusal otherwise, so a
-    failed close is logged rather than raised: raising would report a rotation
-    that happened as failed, or replace the refusal that explains why not."""
+    """Runs after the rename on success, and after a refusal or a failed write
+    otherwise, so a failed close is logged rather than raised: raising would
+    report a rotation that happened as failed, or replace the error that says
+    why it did not happen."""
     try:
         os.close(fd)
     except OSError as exc:
@@ -277,8 +278,12 @@ def _write_new_key(coherence_dir: Path) -> None:
             os.fchmod(fd, 0o600)
             _write_all(fd, payload)
             _flush_to_disk(fd)
-        finally:
-            os.close(fd)
+        except BaseException:
+            # The write's own error says why; a failed close must not replace it.
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        os.close(fd)
         os.replace(temporary, coherence_dir / SECRET_FILENAME)
     except BaseException:
         with contextlib.suppress(OSError):

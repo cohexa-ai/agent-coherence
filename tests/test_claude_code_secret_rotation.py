@@ -287,11 +287,44 @@ def test_a_failed_close_of_server_pid_after_the_rename_keeps_the_new_key_and_war
     assert str(keyed / ".coherence" / "server.pid") in messages[0]
 
 
-def test_a_failed_close_of_server_pid_keeps_the_refusal(keyed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failed_close_of_server_pid_keeps_the_refusal(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger="ccs")
     _fail_closing_server_pid(monkeypatch)
     monkeypatch.setattr(fcntl, "flock", _no_lock_support)
     refusal = _refused(keyed)
     assert refusal.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    messages = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(messages) == 1
+    assert str(keyed / ".coherence" / "server.pid") in messages[0]
+
+
+def test_a_failed_write_keeps_its_own_error_when_closing_the_temporary_file_fails(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _digests(keyed)["hook.secret"]
+    real_close = os.close
+    written: list[int] = []
+
+    def full_disk(fd: int, _payload: bytes) -> None:
+        written.append(fd)
+        raise OSError(errno.ENOSPC, "injected")
+
+    def failing_close(fd: int) -> None:
+        real_close(fd)
+        if fd in written:
+            written.remove(fd)
+            raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(secret_rotation, "_write_all", full_disk)
+    monkeypatch.setattr(os, "close", failing_close)
+    with pytest.raises(OSError) as raised:
+        rotate_secret(keyed)
+    assert written == [], "the temporary file's close did not run"
+    assert raised.value.errno == errno.ENOSPC
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
 
 
 def test_a_rotation_removes_a_temporary_key_file_an_interrupted_rotation_left(keyed: Path) -> None:

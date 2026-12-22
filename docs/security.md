@@ -827,10 +827,11 @@ temporary file left by a rotation that was killed is removed by the next one.
 Once the rename returns the new key is in place: a failed directory sync
 after it is logged as a warning, since a power loss could then bring the old
 key back, and rotating again once the volume is healthy settles it. A failed
-close of `server.pid` after it is logged as a warning too. It refuses,
-changing nothing, while a coordinator serves the workspace or when it cannot
-tell whether one does, when `.coherence` is a link or holds one, when the
-workspace has no `.coherence`, and on a platform without `flock`. No message, log line or exception carries a key.
+close of `server.pid` after the rename is logged as a warning too. A rotation
+refuses, changing nothing, while a coordinator serves the workspace or when it
+cannot tell whether one does, when `.coherence` is a link or holds one, when
+the workspace has no `.coherence`, and on a platform without `flock`. No
+message, log line or exception carries a key.
 
 ### Workspace backend pin
 
