@@ -71,8 +71,7 @@ def _first_table(section: str, heading: str) -> list[dict[str, str]]:
     A subsection that loses its heading or its table yields an empty list,
     which fails the comparison below rather than passing vacuously.
     """
-    assert f"\n{heading}\n" in section, f"the effect-outcome record section has no {heading!r}"
-    body = section.split(f"\n{heading}\n", 1)[1].split("\n### ", 1)[0]
+    body = _subsection(section, heading)
     header: list[str] | None = None
     rows: list[dict[str, str]] = []
     for line in body.splitlines():
@@ -154,8 +153,7 @@ def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire
 
 def _first_python_block(section: str, heading: str) -> str:
     """The first ```python block under ``heading`` in ``section``."""
-    assert f"\n{heading}\n" in section, f"the effect-outcome record section has no {heading!r}"
-    body = section.split(f"\n{heading}\n", 1)[1].split("\n### ", 1)[0]
+    body = _subsection(section, heading)
     assert "```python\n" in body, f"{heading!r} has no python example"
     return body.split("```python\n", 1)[1].split("\n```", 1)[0]
 
@@ -193,9 +191,9 @@ def test_the_owner_section_keeps_one_identity_to_one_process_at_a_time(guide: st
 _MCP_EFFECT_TOOLS_LEAD = "**Effect tools: `swg_effect_begin` and `swg_effect_settle`.**"
 
 
-def _paragraph_starting(guide: str, lead: str) -> str:
-    """The one paragraph of the guide that starts with ``lead``, normalized."""
-    (paragraph,) = [unit for unit in re.split(r"\n\s*\n", guide) if unit.startswith(lead)]
+def _paragraph_starting(text: str, lead: str) -> str:
+    """The one paragraph of ``text`` that starts with ``lead``, normalized."""
+    (paragraph,) = [unit for unit in re.split(r"\n\s*\n", text) if unit.startswith(lead)]
     return _normalized(paragraph)
 
 
