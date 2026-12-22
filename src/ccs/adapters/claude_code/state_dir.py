@@ -101,12 +101,19 @@ def refuse_state_file_link(root: Path, info: os.stat_result) -> None:
     is compared by device and inode without following the entry's link. No
     state directory admits the file. A state directory that cannot be opened
     or listed refuses it, since a state file could not be ruled out."""
-    try:
-        is_state_file = _names_a_state_file(Path(root), (info.st_dev, info.st_ino))
-    except OSError:
-        is_state_file = True
-    if is_state_file:
+    if names_a_state_file(root, info):
         raise WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND)
+
+
+def names_a_state_file(root: Path, info: os.stat_result) -> bool:
+    """Whether the file ``info`` describes is an entry directly inside
+    ``root``'s state directory, compared by device and inode. ``True`` also
+    when the state directory cannot be opened or listed, since a state file
+    could not be ruled out; ``False`` when there is no state directory."""
+    try:
+        return _names_a_state_file(Path(root), (info.st_dev, info.st_ino))
+    except OSError:
+        return True
 
 
 def _names_a_state_file(root: Path, identity: tuple[int, int]) -> bool:

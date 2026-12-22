@@ -38,7 +38,7 @@ import time
 from pathlib import Path
 
 from ccs.adapters.claude_code.regular_file import ReadStatus, open_regular, read_state_file
-from ccs.adapters.claude_code.state_dir import state_file_link_refusal
+from ccs.adapters.claude_code.state_dir import names_a_state_file, state_file_link_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -521,7 +521,7 @@ def store_caller_principal(coordinator_root: Path, identity_key: str, principal:
         with os.fdopen(fd, "w") as handle:
             handle.write(principal + "\n")
         os.replace(temporary, path)
-        _empty_if_still_named(replaced)
+        _empty_if_still_named(coordinator_root, replaced)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
@@ -544,15 +544,19 @@ def _open_replaced(path: Path) -> int | None:
         return None
 
 
-def _empty_if_still_named(fd: int | None) -> None:
+def _empty_if_still_named(coordinator_root: Path, fd: int | None) -> None:
     """Empty a replaced file that another name (a hard link) still holds, so
     the old value is not left readable there, when it is shown to be a
-    principal this writer stored. A file with no name left is freed when its
-    descriptor closes."""
+    principal this writer stored and no other entry of the state directory
+    names it: a nonce or a secret shares a principal's shape, so its name is
+    the only evidence. A file with no name left is freed when its descriptor
+    closes."""
     if fd is None:
         return
     info = os.fstat(fd)
-    if info.st_nlink > 0 and _holds_a_stored_principal(info, os.pread(fd, _PRINCIPAL_VALUE_LEN + 2, 0)):
+    if info.st_nlink == 0 or names_a_state_file(coordinator_root, info):
+        return
+    if _holds_a_stored_principal(info, os.pread(fd, _PRINCIPAL_VALUE_LEN + 2, 0)):
         os.ftruncate(fd, 0)
 
 

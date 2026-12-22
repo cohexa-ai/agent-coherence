@@ -18,7 +18,13 @@ from pathlib import Path
 
 import pytest
 
-from ccs.adapters.claude_code.auth import _holds_a_stored_principal, load_caller_principal, store_caller_principal
+from ccs.adapters.claude_code.auth import (
+    _holds_a_stored_principal,
+    ensure_mint_nonce,
+    ensure_secret,
+    load_caller_principal,
+    store_caller_principal,
+)
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 
 _KEY = "0" * 32
@@ -221,6 +227,53 @@ def test_a_replaced_private_principal_or_part_of_one_is_emptied(coordinator_root
     store_caller_principal(coordinator_root, _KEY, _NEW)
 
     assert other.read_bytes() == b""
+
+
+def _mint_nonce(root: Path) -> Path:
+    ensure_mint_nonce(root, _KEY)
+    [path] = (root / ".coherence").glob("*.nonce")
+    return path
+
+
+def _hook_secret(root: Path) -> Path:
+    ensure_secret(root)
+    [path] = (root / ".coherence").glob("*.secret")
+    return path
+
+
+@pytest.mark.parametrize("make_state_file", [_mint_nonce, _hook_secret], ids=["mint-nonce", "hook-secret"])
+def test_a_replaced_file_that_is_another_state_file_keeps_its_bytes(coordinator_root: Path, make_state_file) -> None:
+    """A replaced file is emptied only when no other entry of the state
+    directory names it: a state file that also has the principal's name keeps
+    its bytes, however much it looks like a principal."""
+    store_caller_principal(coordinator_root, _KEY, _OLD)
+    state_file = make_state_file(coordinator_root)
+    content = state_file.read_bytes()
+    path = _principal_path(coordinator_root)
+    path.unlink()
+    os.link(state_file, path)
+
+    store_caller_principal(coordinator_root, _KEY, _NEW)
+
+    assert state_file.read_bytes() == content
+    assert load_caller_principal(coordinator_root, _KEY) == _NEW
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory it cannot read")
+def test_a_replaced_file_keeps_its_bytes_when_the_state_directory_cannot_be_listed(coordinator_root: Path) -> None:
+    """When the state directory cannot be listed, another state file cannot be
+    ruled out, so the replaced file is left as it is."""
+    content = (_OLD + "\n").encode()
+    other = _name_as_principal(coordinator_root, content, 0o600)
+    state_dir = coordinator_root / ".coherence"
+    state_dir.chmod(0o300)
+    try:
+        store_caller_principal(coordinator_root, _KEY, _NEW)
+    finally:
+        state_dir.chmod(0o700)
+
+    assert other.read_bytes() == content
+    assert load_caller_principal(coordinator_root, _KEY) == _NEW
 
 
 def test_a_replaced_file_another_user_owns_is_not_a_stored_principal() -> None:

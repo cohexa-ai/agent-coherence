@@ -610,8 +610,10 @@ removed: a store closed cleanly empties its write-ahead log before SQLite
 removes it, and the caller-principal writer empties the file it replaces once
 the new one has the state directory's name. It empties only a file shown to be
 a principal it stored: the process's own file, closed to group and others,
-holding a principal value or the start of one. Any other file that took the
-principal's name keeps its bytes.
+holding a principal value or the start of one, and named by no other entry of
+the state directory. Any other file that took the principal's name keeps its
+bytes, a mint nonce or the hook secret among them, and so does every file
+when the state directory cannot be listed.
 
 Not covered:
 
