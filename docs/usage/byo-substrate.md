@@ -176,14 +176,98 @@ obj.commit("ws-42", expected_token=token, new_bytes=revise(data))
 
 ### Provision the bucket down to what the binding needs
 
-Two functions in `ccs.adapters.coherent_object` emit (never apply) verified policy shapes:
+Two functions in `ccs.adapters.coherent_object` emit (never apply) the policies.
+Print both for your bucket and prefix:
 
-- `least_privilege_iam_policy(...)` — a role policy scoped to the exact
-  key/prefix ARN with `s3:GetObject` + `s3:PutObject` only, and explicit denies
-  (no `s3:*`, no `s3:DeleteObject`).
-- `conditional_write_bucket_policy(...)` — an **owner-managed** bucket policy that
-  *requires* conditional writes (`Deny s3:PutObject` when `s3:if-match` is null),
-  so a writer that skips the `If-Match` guard is refused by the bucket itself.
+```bash
+python -c "import json; from ccs.adapters.coherent_object import s3_policy_docs; print(json.dumps(s3_policy_docs('my-bucket', 'coherence/*'), indent=2))"
+```
+
+- `least_privilege_iam_policy(...)` — a writer role policy scoped to the exact
+  key/prefix ARN with `s3:GetObject` + `s3:PutObject` only (no `s3:*`), and
+  explicit denies for `s3:DeleteObject`, `s3:DeleteObjectVersion`,
+  `s3:PutBucketPolicy` and `s3:DeleteBucketPolicy`.
+- `conditional_write_bucket_policy(...)` — an **owner-managed** bucket policy
+  with two Deny statements that bind every principal on the covered keys.
+  `CoherenceRequireConditionalWrite` refuses a whole-object write that sends
+  neither `If-Match` nor `If-None-Match`. `CoherenceRefuseFormUpload` refuses
+  browser-form (POST) uploads. The binding's own writes always send one of the
+  two headers, so they still succeed.
+
+These shapes follow AWS's documented condition keys and operators. The project's
+tests check them against a model of AWS's condition rules, not against a live
+bucket. They are for **AWS S3 only**.
+
+**What the bucket policy refuses** on the covered keys:
+
+- `PutObject` with neither header;
+- `CompleteMultipartUpload` with neither header. This follows from AWS's
+  documented condition keys; it has not been checked against a live bucket;
+- copies into the covered keys. AWS documents that a copy into keys under such a
+  policy fails with or without a header (403 without one, 501 with one);
+- so also `aws s3 cp` / `aws s3 sync`, console uploads and S3 Batch Operations
+  copies;
+- other writers that send no header, such as AWS log deliveries (CloudTrail, S3
+  server access logs, load-balancer logs), Terraform state, AWS Backup restores
+  and DataSync;
+- browser-form (POST) uploads, with or without a header.
+
+**What it does not cover:**
+
+- deletes of every kind (`DeleteObject`, `DeleteObjectVersion`, removing a
+  delete marker, lifecycle expiration), so give writers no delete permission;
+- replication into the bucket;
+- another writer that sends a conditional header: refusing a write with no header
+  is not the same as admitting only coordinated writes;
+- another writer's create of a new key;
+- whether a header's value is right: the policy checks that a header is present,
+  not what it says;
+- a request for which S3 does not set `s3:ObjectCreationOperation`;
+- principals allowed to change the bucket policy, and the account root: they can
+  remove it;
+- S3-compatible endpoints and S3 directory buckets.
+
+**Scope it to a prefix.** Pass `prefix/*` written out, the same value your writer
+IAM policy uses. `coherence/` without the `*`, or a value with a leading `/`,
+covers no key. Avoid the `"*"` default on a bucket other tools also write to: it
+refuses every writer listed above across the whole bucket.
+
+**Apply it by merging.** `put-bucket-policy` replaces the whole bucket policy, so
+applying the output on its own deletes every other statement (TLS-only denies,
+cross-account grants, log-delivery allows):
+
+1. `aws s3api get-bucket-policy --bucket my-bucket --query Policy --output text > policy.json`
+   (an error saying no policy exists means you start from an empty `Statement` list);
+2. add the two statements to its `Statement` list, and remove any statement
+   with Sid `RequireIfMatchOnOverwrite`, which earlier releases emitted;
+3. `aws s3api put-bucket-policy --bucket my-bucket --policy file://policy.json`.
+
+For a second prefix, give its statements their own Sids (Sids must be unique in a
+policy), or list both object ARNs in one statement's `Resource`. A policy change
+can take a short while to take effect.
+
+**Check it** on a throwaway key in the covered prefix:
+
+```bash
+aws s3api put-object --bucket my-bucket --key coherence/policy-check --body /dev/null
+aws s3api put-object --bucket my-bucket --key coherence/policy-check --body /dev/null --if-none-match '*'
+```
+
+The first must fail with `AccessDenied`, naming an explicit deny in a
+resource-based policy. The second must succeed; remove the key afterwards with a
+principal that may delete. If the second fails:
+
+- with an explicit deny in a resource-based policy, a statement that requires
+  `If-Match` alone is in force, such as AWS's require-If-Match example or a
+  hand-edited copy of Sid `RequireIfMatchOnOverwrite`. Remove it. If only this
+  library's two statements remain and it still fails, report it;
+- with a message that no identity-based policy allows the action, check that the
+  writer IAM policy's `Resource` ends in `/*`.
+
+**Multipart.** A refused `CompleteMultipartUpload` leaves its uploaded parts in
+the bucket, billed. Add an `AbortIncompleteMultipartUpload` lifecycle rule on the
+prefix. `put-bucket-lifecycle-configuration` also replaces the whole
+configuration, so merge the rule into the bucket's existing lifecycle rules.
 
 ---
 
