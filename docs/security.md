@@ -447,8 +447,10 @@ The rotation holds the workspace lock while it checks and writes, so no
 coordinator that takes the lock can start in between. On each side of the
 rename it checks that `server.pid` is still the file it locked: if that file
 was replaced or removed, a coordinator could have locked the new one and read
-the old key, so the rotation refuses before the rename, and after it raises
-`SecretRotationUnconfirmed` instead of reporting success. The plugin's Node
+the old key, so the rotation refuses before the rename. After the rename it
+raises `SecretRotationUnconfirmed` instead of reporting success: the new key
+is in place, but a coordinator that started meanwhile may still accept the old
+key, so stop every coordinator for the workspace, then start one. The plugin's Node
 coordinator runs without the lock on a host that has neither `perl` nor
 `flock(1)`; there the rotation sees it only through the pid in `server.pid`,
 and one that starts while the rotation runs can keep serving the old key. The

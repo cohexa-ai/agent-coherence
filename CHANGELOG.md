@@ -38,8 +38,9 @@ refuses them at capture with exit `2`.
   `unsupported_platform`; for a serving coordinator, its `detail` names the
   pid and the step that stops it. When `server.pid` is replaced or removed
   while it writes, it refuses before the rename, and after the rename it
-  raises `SecretRotationUnconfirmed`, with the new key in place, since a
-  coordinator that started meanwhile may still accept the old key. With the
+  raises `SecretRotationUnconfirmed`, which is not a refusal: the new key is in
+  place, but a coordinator that started meanwhile may still accept the old
+  key. With the
   coordinator's state in Postgres, a coordinator whose `server.pid` was
   removed while it ran is not seen. A
   temporary key file left by a killed rotation is removed by the next one, and

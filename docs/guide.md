@@ -3438,18 +3438,20 @@ from Python:
 
 ```python
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
-from ccs.core.exceptions import SecretRotationRefused
+from ccs.core.exceptions import SecretRotationRefused, SecretRotationUnconfirmed
 
 try:
     rotate_secret(root)
-except SecretRotationRefused as refused:
+except SecretRotationRefused as refused:  # the old key is still in place
     print(refused.cause, refused.detail)
+except SecretRotationUnconfirmed as unconfirmed:  # the new key is in place
+    print(unconfirmed.detail)
 ```
 
 `rotate_secret` writes a new random key at mode `0600` through a private
 temporary file and a rename, and empties `server.pid`. It never stops,
-restarts or signals a coordinator. It returns `None`, or raises with the old
-key in place:
+restarts or signals a coordinator. It returns `None` once the key is
+replaced. `SecretRotationRefused` leaves the old key in place:
 
 | `SecretRotationRefused.cause` | When |
 |---|---|
@@ -3471,7 +3473,8 @@ could lock the new file and read the old key: the rotation checks that
 the rename it refuses with `workspace_lock_unavailable`; after it, it raises
 `SecretRotationUnconfirmed` with the new key in place, since a coordinator
 that started meanwhile may still accept the old key: stop every coordinator
-for the workspace, then start one.
+for the workspace, then start one. It is not a `SecretRotationRefused`, and it
+carries `detail` but no `cause`.
 `agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
 could not confirm the rotation, on one line and exits `2`; outside a git
 repository it exits `1`. Neither the command nor
