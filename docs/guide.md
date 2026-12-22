@@ -625,7 +625,9 @@ To take that copy:
    `state.db`, and `workspace.db` if you used `agent-coherence-workspace`, with
    any `-wal` and `-shm` files beside them, and the coordinator's secret, so
    keep it as private as the original (see
-   [security.md](security.md#local-config-and-data-files)).
+   [security.md](security.md#local-config-and-data-files)). Restoring the copy
+   brings back the key it holds: if you rotated the key since, rotate it again
+   (see [Rotating the workspace key](#rotating-the-workspace-key)).
 4. Upgrade the package and the plugin. The next client that needs a
    coordinator starts a 0.15.0 one, which migrates the store.
 
@@ -3413,6 +3415,78 @@ warns once and stays detached, the `stale-write-guard-fs` server does not
 start, and `agent-coherence-coordinator` prints one line and exits `2`. To ask
 before a start migrates the store, call
 [`check_store`](#checking-a-store-before-a-coordinator-starts) first.
+
+### Rotating the workspace key
+
+Every request to the workspace's coordinator carries the key in
+`.coherence/hook.secret`, and a coordinator reads that key once, when it
+starts. To retire a key that may have leaked, or that a person or program
+should no longer hold, stop the coordinator, rotate, and start one again:
+
+```bash
+agent-coherence-coordinator --prepare-for-migration
+agent-coherence-coordinator --rotate-secret
+```
+
+```text
+rotate-secret: wrote a new key to /work/repo/.coherence/hook.secret; the next coordinator to start accepts only the new key (the next Claude Code session starts one, or run agent-coherence-coordinator)
+```
+
+The next coordinator to start reads the new key and answers the old one with
+`401`. `--quiet` prints nothing on success. A host calls the same operation
+from Python:
+
+```python
+from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.core.exceptions import SecretRotationRefused, SecretRotationUnconfirmed
+
+try:
+    rotate_secret(root)
+except SecretRotationRefused as refused:  # the old key is still in place
+    print(refused.cause, refused.detail)
+except SecretRotationUnconfirmed as unconfirmed:  # the new key is in place
+    print(unconfirmed.detail)
+```
+
+`rotate_secret` writes a new random key at mode `0600` through a private
+temporary file and a rename, and empties `server.pid`. It never stops,
+restarts or signals a coordinator. It returns `None` once the key is
+replaced. `SecretRotationRefused` leaves the old key in place:
+
+| `SecretRotationRefused.cause` | When |
+|---|---|
+| `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
+| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
+| `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
+
+For a serving coordinator, `detail` names its pid and the stop; branch on
+`cause`, never on the text. A `.coherence` that is a link, or holds one,
+raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
+key still in place. Once the new key is renamed into place the rotation has
+happened. After that, a failed directory sync or a failed close of
+`server.pid` is logged as a warning, not raised. A `server.pid` replaced or
+removed while the rotation runs no longer excludes a start, so a coordinator
+could lock the new file and read the old key: the rotation checks that
+`server.pid` is still the file it locked on each side of the rename. Before
+the rename it refuses with `workspace_lock_unavailable`; after it, it raises
+`SecretRotationUnconfirmed` with the new key in place, since a coordinator
+that started meanwhile may still accept the old key: stop every coordinator
+for the workspace, then start one. It is not a `SecretRotationRefused`, and it
+carries `detail` but no `cause`.
+`agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
+could not confirm the rotation, on one line and exits `2`; outside a git
+repository it exits `1`. Neither the command nor
+the function prints, logs or raises a key.
+
+The Claude Code hooks read the key on every call and the console scripts on
+every run, so they use the new key at once. A `CoherentVolume`, the MCP server
+and a substrate session read it when they attach: reopen them after the
+restart. A backup of `.coherence` holds the key it was taken with, so restoring
+one brings that key back; rotate again after the restore. See
+[security.md](security.md#who-the-coordinator-can-tell-apart) for the plugin's
+coordinator on a host without `perl` or `flock(1)`.
 
 ### `.coherence` must be a real directory
 
@@ -9810,7 +9884,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |

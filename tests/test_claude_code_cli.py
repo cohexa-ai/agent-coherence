@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import hashlib
 import http.server
 import json
 import os
@@ -32,6 +33,7 @@ import pytest
 
 from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code import stale_worker as stale_worker_module
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.backend_pin import BackendPin, pin_path, read_pin, write_pin
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
@@ -4535,6 +4537,174 @@ def test_the_check_store_exit_map_covers_every_outcome_and_avoids_1_and_2() -> N
     assert set(codes) == {outcome.value for outcome in StoreCheckOutcome}
     assert len(set(codes.values())) == len(codes)
     assert not set(codes.values()) & {1, 2}
+
+
+# --- rotating the workspace key ------------------------------------------------
+
+
+def _key_digest(workspace: Path) -> str:
+    """The key file's SHA-256: tests compare digests, never keys, so a failing
+    assertion cannot print a key."""
+    return hashlib.sha256((workspace / ".coherence" / "hook.secret").read_bytes()).hexdigest()
+
+
+def _carries_a_key(text: str, *keys: str | None) -> bool:
+    return any(key and key in text for key in keys)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_rotate_secret_writes_a_new_key_and_says_how_a_coordinator_starts_again(
+    quiet: bool, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
+
+    rc = coherence_coordinator.main(
+        ["--root", str(git_workspace), "--rotate-secret", *(["--quiet"] if quiet else [])]
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert _key_digest(git_workspace) != before
+    new_key = load_secret(git_workspace)
+    leaked = _carries_a_key(captured.out + captured.err, old_key, new_key)
+    assert not leaked, "a key appears in the command's output"
+    assert captured.err == ""
+    if quiet:
+        assert captured.out == ""
+        return
+    lines = captured.out.splitlines()
+    assert len(lines) == 1
+    assert str(git_workspace / ".coherence" / "hook.secret") in lines[0]
+    assert "Claude Code session" in lines[0]
+    assert "agent-coherence-coordinator" in lines[0]
+
+
+def test_rotate_secret_outside_a_git_repository_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_git = tmp_path / "no_git"
+    no_git.mkdir()
+    monkeypatch.chdir(no_git)
+    assert coherence_coordinator.main(["--rotate-secret"]) == 1
+    assert "not in a git repository" in capsys.readouterr().err
+    assert not (no_git / ".coherence").exists()
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_rotate_secret_refuses_a_workspace_no_coordinator_has_served(
+    quiet: bool, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = coherence_coordinator.main(
+        ["--root", str(git_workspace), "--rotate-secret", *(["--quiet"] if quiet else [])]
+    )
+    assert rc == 2
+    assert "cause=no_workspace_state" in capsys.readouterr().err
+    assert not (git_workspace / ".coherence").exists()
+
+
+def test_rotate_secret_that_cannot_write_exits_2_and_keeps_the_old_key(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
+
+    def refuse(*_args: object) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+    monkeypatch.undo()
+
+    captured = capsys.readouterr()
+    leaked = _carries_a_key(captured.out + captured.err, key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert "could not write a new key" in captured.err
+    assert captured.out == ""
+    assert _key_digest(git_workspace) == before
+
+
+def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_place(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = ensure_secret(git_workspace)
+    pid_file = git_workspace / ".coherence" / "server.pid"
+    real_replace = os.replace
+
+    def replace_pid_file_then_rename(source: object, target: object) -> None:
+        pid_file.unlink(missing_ok=True)
+        pid_file.write_text("")
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_pid_file_then_rename)
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+    monkeypatch.undo()
+
+    captured = capsys.readouterr()
+    new_key = (git_workspace / ".coherence" / "hook.secret").read_text().strip()
+    leaked = _carries_a_key(captured.out + captured.err, key, new_key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert "wrote a new key" in captured.err
+    assert "may still accept the old key" in captured.err
+    assert captured.out == ""
+
+
+def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(
+    git_workspace: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    ensure_secret(elsewhere)
+    (git_workspace / ".coherence").symlink_to(elsewhere / ".coherence")
+    before = _key_digest(elsewhere)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+
+    captured = capsys.readouterr()
+    # Checked first: a failing assert on the text below would print it.
+    leaked = _carries_a_key(captured.out + captured.err, load_secret(elsewhere))
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert ".coherence" in captured.err
+    assert "Traceback" not in captured.err
+    assert _key_digest(elsewhere) == before
+
+
+def test_rotate_secret_refuses_while_a_detached_coordinator_serves_and_names_its_stop(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace)
+    key = load_secret(workspace)
+    before = _key_digest(workspace)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--rotate-secret"])
+
+    captured = capsys.readouterr()
+    # Checked first: a failing assert on the text below would print it.
+    leaked = _carries_a_key(captured.out + captured.err, key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert f"pid {worker.pid}" in captured.err
+    assert f"ps -p {worker.pid} -o command=" in captured.err
+    assert "--prepare-for-migration" in captured.err
+    assert captured.out == ""
+    assert _key_digest(workspace) == before
+
+
+@pytest.mark.parametrize(
+    "mode_flag", ["--check-store", "--json", "--prepare-for-migration", "--no-detach", "--_daemonized"]
+)
+def test_rotate_secret_with_another_mode_is_a_usage_error(
+    mode_flag: str, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret", mode_flag])
+
+    assert excinfo.value.code == 2
+    assert f"--rotate-secret cannot be combined with {mode_flag}" in capsys.readouterr().err
+    assert not (git_workspace / ".coherence").exists()
 
 
 # --- one writer per store (#453) ------------------------------------------------

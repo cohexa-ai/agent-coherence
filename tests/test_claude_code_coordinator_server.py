@@ -6031,6 +6031,12 @@ def test_p1_6_repeated_401s_dedupe_warning_logs(
         f"expected exactly one 401 WARNING per dedupe window; got {len(auth_warnings)}: "
         f"{[r.getMessage() for r in auth_warnings]}"
     )
+    message = auth_warnings[0].getMessage()
+    assert "only when it starts" in message
+    assert "restart the coordinator" in message
+    assert "reopen that client" in message
+    assert "missing" not in message
+    assert "wrong-secret" not in message
 
 
 def test_p1_6_status_metrics_exposes_auth_401_counter(client: _Client) -> None:
