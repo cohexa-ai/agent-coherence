@@ -62,6 +62,23 @@ and ``store_registry_schema_version`` (the store's, or null), the reason and
 a message; without it one plain line is printed, which ``--quiet``
 suppresses.
 
+## Key rotation
+
+``--rotate-secret`` starts nothing. It replaces ``<root>/.coherence/hook.secret``
+with a new key while no coordinator serves the workspace
+(:func:`ccs.adapters.claude_code.secret_rotation.rotate_secret`), so the next
+coordinator to start accepts only the new key. While one serves, it refuses
+and names the coordinator and the step that stops it; it never stops one
+itself. It prints the key file's path, never a key.
+
+Exit codes (``--rotate-secret``):
+- 0: a new key was written
+- 1: not in a git repository (no coordinator root resolved)
+- 2: refused (a coordinator serves the workspace, no ``.coherence`` yet, the
+     workspace lock could not be taken, or a platform without ``flock``),
+     ``.coherence`` refused as above, the key could not be written, or a
+     usage error
+
 Exit codes (spawn mode):
 - 0: coordinator is up and reachable (port printed to stdout)
 - 1: not in a git repository (no coordinator root resolved)
@@ -125,6 +142,7 @@ from ccs.adapters.claude_code.lifecycle import (
 )
 from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
+from ccs.adapters.claude_code.secret_rotation import rotate_secret
 from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
@@ -146,6 +164,7 @@ from ccs.core.exceptions import (
     BackendBindRefused,
     CoherenceDirRefused,
     RedirectRefused,
+    SecretRotationRefused,
     TlsConfigError,
     TlsVerificationFailed,
 )
@@ -263,6 +282,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --check-store: print the answer as one JSON object.",
     )
     parser.add_argument(
+        "--rotate-secret",
+        action="store_true",
+        help=(
+            "Start nothing: replace .coherence/hook.secret with a new key while "
+            "no coordinator serves this workspace, so the next coordinator to "
+            "start accepts only the new key. While one serves, it refuses and "
+            "names the coordinator and how to stop it."
+        ),
+    )
+    parser.add_argument(
         "--_daemonized",
         action="store_true",
         help=argparse.SUPPRESS,  # hidden — internal detached-worker flag
@@ -278,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _reject_rotate_secret_misuse(parser, args)
     _reject_check_store_misuse(parser, args)
 
     root_arg = args.root if args.root is not None else find_coordinator_root()
@@ -293,6 +323,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # _ensure_coherence_dir (a check leaves the workspace as it found it).
     if args.check_store:
         return _run_check_store(root, as_json=args.json, quiet=args.quiet)
+    # Before the bind-host validation and every spawn path: a rotation binds
+    # and dials nothing, and must never start the coordinator it waits on.
+    if args.rotate_secret:
+        return _run_rotate_secret(root, quiet=args.quiet)
 
     # Validate here, not only in the forked child's server construction:
     # the parent dials this host directly for the reuse/spawn probes, and
@@ -462,6 +496,48 @@ def _reject_check_store_misuse(
     ):
         if given:
             parser.error(f"--check-store cannot be combined with {flag}")
+
+
+def _reject_rotate_secret_misuse(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Usage errors (exit 2) for ``--rotate-secret``: it starts and stops
+    nothing, so it never combines with a mode that does, nor with the store
+    check or its ``--json``."""
+    if not args.rotate_secret:
+        return
+    for flag, given in (
+        ("--check-store", args.check_store),
+        ("--json", args.json),
+        ("--prepare-for-migration", args.prepare_for_migration),
+        ("--no-detach", args.no_detach),
+        ("--_daemonized", args._daemonized),
+    ):
+        if given:
+            parser.error(f"--rotate-secret cannot be combined with {flag}")
+
+
+def _run_rotate_secret(root: Path, *, quiet: bool) -> int:
+    """Replace the workspace's key and say where it went, or print why the
+    rotation refused. Neither line carries a key; the paths in them come from
+    the workspace, so they are escaped."""
+    try:
+        rotate_secret(root)
+    except (SecretRotationRefused, CoherenceDirRefused) as exc:
+        err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
+        return 2
+    except OSError as exc:
+        err(f"agent-coherence-coordinator: could not write a new key: {escape_nonprintable(str(exc))}")
+        return 2
+    if not quiet:
+        key_file = escape_nonprintable(str(root / ".coherence" / "hook.secret"))
+        print(
+            f"rotate-secret: wrote a new key to {key_file}; the next coordinator to start "
+            "accepts only the new key (the next Claude Code session starts one, or run "
+            "agent-coherence-coordinator)",
+            flush=True,
+        )
+    return 0
 
 
 def _run_check_store(root: Path, *, as_json: bool, quiet: bool) -> int:
