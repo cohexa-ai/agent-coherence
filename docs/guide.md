@@ -6029,8 +6029,9 @@ import uuid
 from ccs.core.basis import EffectBasisMember
 from ccs.core.types import EffectBeginAdmitted
 
-# Derived from a name the caller keeps across its own restarts; never uuid4() per process.
-INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer")
+# One worker slot, used by one process at a time; each worker running at once
+# takes its own slot name. Kept across the worker's restarts; never uuid4() per process.
+INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer/slot-1")
 
 key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
 payload = json.dumps({"invoice": "0042", "amount": 1200, "currency": "EUR"}, sort_keys=True)
@@ -6280,16 +6281,39 @@ reconciler.
 
 While no reconciler is named, only the identity that began a key can settle
 it. Pass as `caller` an identity the caller can present again after its own
-restart: derive it from a name the caller keeps, such as
-`uuid.uuid5(namespace, name)`, or `session_to_agent_id(session_id)` (see
+restart: derive it from a name for one worker slot, such as
+`uuid.uuid5(namespace, name)` with a name like `invoicer/slot-1`, or
+`session_to_agent_id(session_id)` (see
 [Naming the successor](#naming-the-successor)) for a session id that outlives
 the restart, or read back one it stored. Never mint one per process with
 `uuid.uuid4()`. A caller that does cannot settle, after a crash, the keys its
-earlier process began. To settle the keys of a worker that died, name a
-reconciler (see [Naming a reconciler](#naming-a-reconciler)): it settles any
-key, whoever began it. Without one, since this release has no way to release
-them, those keys stay `unknown` for good. Only UUIDs are stored, and a settle
-compares them in constant time.
+earlier process began.
+
+**One identity that begins keys is used by one process at a time.** Two
+processes running at once under one identity settle each other's keys, and
+the record cannot tell them apart: one of them can settle `rejected`, after a
+lookup that found nothing yet, a key the other is still firing. A restarted
+worker takes the identity back only once the earlier process is known to have
+stopped, such as its supervisor seeing it exit: never a silence, a missed
+heartbeat or a timeout. So a slot name names one worker, not a role or a pool,
+and each worker that runs while another does takes its own slot name. The rule
+holds while a reconciler is named too.
+
+**When a job reaches a second worker** while the first is still running,
+paused or slow, as when a queue delivers the job again, the second worker
+begins under its own identity and the same key. The key names the effect,
+never the worker, so its begin is refused while the first worker's key is
+`unknown`.
+Every worker derives the key of each retry the same way too, from the effect
+and the retry's number, as in `billing/invoice-0042/charge/2`, never from the
+worker or at random, so two workers retrying one job reach one key.
+
+To settle the keys of a worker known to have stopped, name a reconciler (see
+[Naming a reconciler](#naming-a-reconciler)): it settles any key, whoever
+began it, as [Settling a key `rejected`](#settling-a-key-rejected) says.
+Without one, since this release has no way to release them, those keys stay
+`unknown` for good. Only UUIDs are stored, and a settle compares them in
+constant time.
 
 ### Naming a reconciler
 

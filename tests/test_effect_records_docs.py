@@ -160,6 +160,45 @@ def _first_python_block(section: str, heading: str) -> str:
     return body.split("```python\n", 1)[1].split("\n```", 1)[0]
 
 
+def _subsection(section: str, heading: str) -> str:
+    """The body under ``heading`` in ``section``, up to the next ``###`` heading."""
+    assert f"\n{heading}\n" in section, f"the effect-outcome record section has no {heading!r}"
+    return section.split(f"\n{heading}\n", 1)[1].split("\n### ", 1)[0]
+
+
+_OWNER_HEADING = "### The owner must outlive the caller's process"
+
+
+def test_the_owner_section_keeps_one_identity_to_one_process_at_a_time(guide: str) -> None:
+    """Two processes running at once under one identity settle each other's
+    keys, and the record cannot tell them apart. The owner section says so,
+    says when a restart may take the identity back, and says what a second
+    worker handed the same job does instead."""
+    owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
+    for words in (
+        "One identity that begins keys is used by one process at a time.",
+        "only once the earlier process is known to have stopped",
+        "never a silence, a missed heartbeat or a timeout",
+        "each worker that runs while another does takes its own slot name",
+        "The rule holds while a reconciler is named too.",
+        "the second worker begins under its own identity and the same key",
+        "from the effect and the retry's number",
+        "never from the worker or at random",
+        "To settle the keys of a worker known to have stopped",
+        "(#settling-a-key-rejected)",
+    ):
+        assert words in owner, words
+
+
+def test_the_headline_example_names_one_worker_slot(guide: str) -> None:
+    """The identity a reader copies from the example names one worker slot,
+    run by one process at a time, never a role a pool of workers would share."""
+    example = _first_python_block(_effect_section(guide), _EXAMPLE_HEADING)
+    (name,) = re.findall(r'uuid\.uuid5\(uuid\.NAMESPACE_URL, "([^"]+)"\)', example)
+    assert "slot" in name
+    assert "one process at a time" in _normalized(example)
+
+
 def test_the_headline_example_runs_and_records_each_input_with_its_registration(
     guide: str, tmp_path: Path
 ) -> None:
