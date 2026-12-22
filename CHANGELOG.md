@@ -19,6 +19,20 @@ entry that is not a string is now recorded by its type name, such as `<int>`.
 After upgrading, check the rejected count on the Policy line of
 `agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
 a strict path whose tracked entry was in it at the next coordinator start.
+The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
+you applied it, regenerate it with the same `prefix/*` your writer IAM policy
+uses, not the `"*"` default. On the covered keys it refuses every whole-object
+write (a put, a multipart completion or a copy) that sends neither `If-Match`
+nor `If-None-Match`, among them AWS log deliveries
+(CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
+Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
+refuses every browser-form upload, so move those writers out of the covered
+keys first. Then merge it into the bucket policy as the
+[walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
+the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
+now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
+policy does not cover, such as deletes and replication.
 
 ### Added
 
@@ -98,6 +112,19 @@ a strict path whose tracked entry was in it at the next coordinator start.
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
   Node coordinator does not apply these bounds yet.
+- **The S3 bucket policy the library emits requires a conditional write.**
+  `conditional_write_bucket_policy` emits two Deny statements over the covered
+  keys that bind every principal. One refuses a whole-object write
+  (PutObject, CompleteMultipartUpload, a copy's destination) that sends
+  neither `If-Match` nor `If-None-Match`, using `Bool` on
+  `s3:ObjectCreationOperation` and `Null` on both header keys; the binding's
+  own creates and overwrites still succeed. The other refuses browser-form
+  (POST) uploads. `least_privilege_iam_policy` also denies
+  `s3:DeleteBucketPolicy`. The shapes follow AWS's documented condition keys
+  and are checked against a model of AWS's condition rules, not a live
+  bucket, and they are for AWS S3 only. The
+  [walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  lists what the policy does not cover.
 
 ## [0.17.1] - 2026-12-22
 

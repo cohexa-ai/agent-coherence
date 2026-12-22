@@ -24,7 +24,6 @@ from ccs.adapters.coherent_object import (
     ReconcileVerdict,
     S3PutOutcome,
     classify_put_exception,
-    conditional_write_bucket_policy,
     least_privilege_iam_policy,
     s3_policy_docs,
 )
@@ -408,11 +407,12 @@ def test_changed_write_falls_through_to_cas_write() -> None:
 # --- least-privilege / bucket-policy doc helpers -------------------------------
 
 
-def test_policy_helpers_return_verified_shape() -> None:
-    docs = s3_policy_docs("my-bucket", "prefix/key")
+def test_policy_docs_carry_the_writer_and_bucket_policies() -> None:
+    # Each statement is pinned in tests/adapters/test_s3_bucket_policy.py; this
+    # checks only that the docs helper returns both policies.
+    docs = s3_policy_docs("my-bucket", "prefix/*")
+    assert set(docs) == {"writer_iam_policy", "bucket_policy"}
     blob = json.dumps(docs)
-    # The verified 2026-07 shape: conditional-write enforcement + multipart
-    # exemption + the writer's GetObject grant.
     assert "s3:if-match" in blob
     assert "s3:ObjectCreationOperation" in blob
     assert "s3:GetObject" in blob
@@ -424,14 +424,20 @@ def test_writer_iam_denies_delete_and_grants_get_put() -> None:
     allow = next(s for s in statements if s["Effect"] == "Allow")
     deny = next(s for s in statements if s["Effect"] == "Deny")
     assert set(allow["Action"]) == {"s3:GetObject", "s3:PutObject"}
-    assert "s3:DeleteObject" in deny["Action"]
+    assert deny["Action"] == [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+    ]
+    assert deny["Resource"] == ["arn:aws:s3:::b/k", "arn:aws:s3:::b"]
 
 
-def test_bucket_policy_denies_unconditional_put() -> None:
-    policy = conditional_write_bucket_policy("b")
-    stmt = policy["Statement"][0]
-    assert stmt["Effect"] == "Deny"
-    assert stmt["Condition"]["Null"] == {"s3:if-match": "true"}
+def test_descriptor_least_privilege_names_both_bucket_policy_actions() -> None:
+    obj, _ = _make()
+    text = obj.descriptor.least_privilege
+    assert "s3:PutBucketPolicy" in text
+    assert "s3:DeleteBucketPolicy" in text
 
 
 # --- integration (real S3 / S3-compatible; deselected by default) --------------
