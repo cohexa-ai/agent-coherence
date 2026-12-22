@@ -447,10 +447,13 @@ rotate again after the restore.
 
 The rotation holds the workspace lock while it checks and writes, so no
 coordinator that takes the lock can start in between. On each side of the
-rename it checks that `server.pid` is still the file it locked: if that file
-was replaced or removed, a coordinator could have locked the new one and read
-the old key, so the rotation refuses before the rename. After the rename it
-raises `SecretRotationUnconfirmed` instead of reporting success: the new key
+rename it checks that `server.pid` is still the file it locked, and still
+empty as the rotation left it. If that file was replaced or removed, a
+coordinator could have locked the new one and read the old key. If something
+wrote to it, a coordinator that runs without the lock has published in it
+and may have read the old key. Either way the rotation refuses before the
+rename. After the rename it raises `SecretRotationUnconfirmed` instead of
+reporting success, also when it cannot read `server.pid`: the new key
 is in place, but a coordinator that started meanwhile may still accept the old
 key, so stop every coordinator for the workspace, then start one. Off macOS
 the plugin's Node coordinator takes the lock through `perl`, or through
@@ -459,9 +462,14 @@ the lock when the helper answers that the file system cannot lock the file,
 or when neither helper answers, because both are missing or fail. A BusyBox
 `flock(1)` reports a file system that cannot lock as a lock another process
 holds, and the coordinator then exits instead. Where it runs without the
-lock, the rotation sees it only through the pid in
-`server.pid`, and one that starts while the rotation runs can keep serving the
-old key. The sign is a `backend=node` line in `server.pid` after the restart whose process
+lock, the rotation sees it only through `server.pid`. Lines it publishes
+there after the rotation checked that no coordinator serves are caught: the
+rotation reads `server.pid` again before emptying it and refuses if it
+changed, and it leaves an already empty file alone, so the checks around the
+rename still see a later write. Two cases are not caught. Lines that land
+between that read and the emptying of lines a stopped coordinator left are
+erased. One that read the old key and publishes only after the check that
+follows the rename can keep serving the old key. The sign is a `backend=node` line in `server.pid` after the restart whose process
 started before the rotation (`ps -p <pid> -o lstart=`): stop it as in step 1,
 and start again.
 
@@ -847,13 +855,13 @@ after it is logged as a warning, since a power loss could then bring the old
 key back, and rotating again once the volume is healthy settles it. A failed
 close of `server.pid` after the rename is logged as a warning too. A rotation
 refuses, keeping the old key, while a coordinator serves the workspace or when
-it cannot tell whether one does, when `server.pid` was replaced while it
-wrote, when `.coherence` is a link or not a directory or holds a link, FIFO,
+it cannot tell whether one does, when `server.pid` was replaced or written
+while it wrote, when `.coherence` is a link or not a directory or holds a link, FIFO,
 socket or device, when the workspace has no `.coherence`, and on a platform
 without `flock`. A refusal can still change `.coherence`. Taking the
 workspace lock creates an empty `server.pid` if there was none. When the
-rotation refuses because `server.pid` was replaced while it wrote, it has
-already emptied the file it locked and removed the temporary key files an
+rotation refuses because `server.pid` was replaced, written or unreadable
+while it wrote, it has already emptied the file it locked and removed the temporary key files an
 earlier rotation left. No message, log line or exception carries a key.
 
 ### Workspace backend pin

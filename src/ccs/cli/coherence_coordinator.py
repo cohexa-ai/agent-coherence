@@ -72,16 +72,17 @@ and names the step that stops it; it never stops one itself. It prints the
 key file's path, never a key.
 
 Exit codes (``--rotate-secret``):
-- 0: a new key was written, and ``server.pid`` was still the file the
+- 0: a new key was written, and ``server.pid`` was still the empty file the
      rotation locked
 - 1: not in a git repository (no coordinator root resolved)
 - 2: refused (a coordinator serves the workspace or the rotation cannot tell
      whether one does, no ``.coherence`` yet, the workspace lock could not be
-     taken, ``server.pid`` was replaced while the rotation held it, or a
-     platform without ``flock``), ``.coherence`` refused (a symlink or not a
-     directory, or holding a symlink, FIFO, socket or device), the key could
-     not be written, the new key was written but ``server.pid`` was replaced
-     meanwhile, so the rotation could not confirm that no coordinator kept the
+     taken, ``server.pid`` was replaced or written while the rotation held
+     it, or a platform without ``flock``), ``.coherence`` refused (a symlink
+     or not a directory, or holding a symlink, FIFO, socket or device), the
+     key could not be written, the new key was written but ``server.pid`` was
+     replaced, written or unreadable after the rename, so the rotation could
+     not confirm that no coordinator kept the
      old one (``SecretRotationUnconfirmed``; stop every coordinator for the
      workspace, then start one), or a usage error
 
