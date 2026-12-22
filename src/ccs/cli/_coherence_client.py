@@ -1347,9 +1347,14 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     there logs and tool results; and the stdlib's own parse raises a
     ``ValueError`` that quotes a malformed ``Location`` (a bracketed host
     that is not an address).
+
+    The refused answer is closed before the refusal is raised. Nothing reads
+    it, and left open it keeps its socket open for as long as anything holds
+    the refusal, to be reclaimed only by the garbage collector.
     """
 
     def _refuse(self, req, fp, code, msg, headers):  # noqa: ANN001, ANN202 - stdlib signature
+        fp.close()
         raise RedirectRefused(REDIRECT_LOCATION_WITHHELD, status=code)
 
     # All five codes, 308 included: each stdlib ``http_error_30x`` starts by
@@ -1361,8 +1366,9 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req, fp, code, msg, headers, newurl
     ):  # noqa: ANN001, ANN201 - matches the stdlib handler signature
         # Unreached while every code above refuses first; kept so a redirect
-        # path added later still refuses — by the status alone.
-        raise RedirectRefused(REDIRECT_LOCATION_WITHHELD, status=code)
+        # path added later still refuses — by the status alone, and with the
+        # answer closed.
+        self._refuse(req, fp, code, msg, headers)
 
 
 def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirector:
