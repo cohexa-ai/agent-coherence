@@ -116,7 +116,12 @@ with the text you will send and each input your decision read (the path,
 version, owner_generation and registration that swg_read returned). It answers
 state=unknown: fire the action once, then record its outcome with
 swg_effect_settle(key, settled_as, evidence), confirmed or rejected, with the
-text that showed it. A coordinator that names a reconciler refuses every
+text that showed it. Every caller of this server shares one owner for its
+effect keys. Settle rejected only when the action did not happen and cannot
+still happen: a timeout or a missing answer is not proof, and another caller of
+this server, or a call already sent, may still make it happen. When another
+caller of this server may hold the key, or you cannot tell, report the key
+instead of settling it. A coordinator that names a reconciler refuses every
 session's settle with effect_reconciler_only: its reconciler settles. Never
 begin under a new key to get past a refusal unless its next_step says so.
 
@@ -202,7 +207,10 @@ it again unless next_step says to. The recover verbs:
     and report the detail to your user or host.
 The effect tools' verbs, each with a next_step to follow:
   reconcile: do not fire, do not begin the key again and do not change it; an
-    earlier begin may have fired, so find out whether it did, then settle it.
+    earlier begin may have fired, so find out whether it did, then settle it,
+    rejected only if it did not happen and cannot still happen (another caller
+    of this server, or another attempt of this session, may hold the key and be
+    firing it now).
   effect_done: the effect under this key happened; do not fire it again.
   new_key: the effect under this key did not happen and the key is spent; a
     new attempt takes a new key.
@@ -495,7 +503,9 @@ _EFFECT_BEGIN_DESC = (
 )
 _EFFECT_SETTLE_DESC = (
     "Record the outcome of an effect a swg_effect_begin admitted: settled_as=confirmed if it "
-    "happened, rejected if it did not, and evidence, the text that showed it (a receipt, a "
+    "happened, rejected only if it did not happen and cannot still happen (another caller of "
+    "this server, or another attempt of this session, may hold the key and be firing it, and a "
+    "timeout is not proof), and evidence, the text that showed it (a receipt, a "
     "response), which is hashed here as UTF-8 and never stored or logged. Only the session that "
     "began the key settles it, and only while the coordinator names no reconciler: a "
     "coordinator that names one refuses every session's settle with effect_reconciler_only "
