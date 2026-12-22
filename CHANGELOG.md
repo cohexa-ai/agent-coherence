@@ -95,6 +95,13 @@ policy does not cover, such as deletes and replication.
     `SecretRotationUnconfirmed`. A return or a `SecretRotationUnconfirmed`
     says the key was replaced, and a `SecretRotationRefused` or a
     `CoherenceDirRefused` that it was not; any other exception says neither.
+- **`agent-coherence-coordinator --help` no longer sends you to a migration
+  runbook that does not exist.** The `--prepare-for-migration` help said to
+  run it before switching the coherence backend between Python and Node, and
+  named a v0.1.1 runbook. The flag converts no store: it drains and stops a
+  running Python coordinator, and a workspace stays on the coordinator that
+  created its store, since each refuses a store the other created. The help
+  now says what the flag does. The flag itself is unchanged.
 
 ### Security
 
