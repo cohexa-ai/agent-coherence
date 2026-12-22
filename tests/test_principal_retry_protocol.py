@@ -879,16 +879,20 @@ def test_a_warning_from_garbage_left_before_the_run_is_not_recorded_as_the_clien
         warnings.simplefilter("always")
         _LeftBehind()
         gc.collect()
-    assert [str(w.message) for w in control] == [_LEFT_BEHIND], "control: the garbage warns when reclaimed"
+    # The collector reclaims every test's garbage, so count only this one's.
+    reclaimed = [str(w.message) for w in control].count(_LEFT_BEHIND)
+    assert reclaimed == 1, "control: the garbage warns when reclaimed"
     driver = _CollectingVolumeDriver("strict")
     script = _script_for(driver, _CASES[0])
+    gc_was_enabled = gc.isenabled()
     gc.disable()
     try:
         _LeftBehind()
         with _scripted_coordinator(tmp_path, script):
             ran = _run(driver, script, tmp_path, fast_cfg)
     finally:
-        gc.enable()
+        if gc_was_enabled:
+            gc.enable()
 
     _assert_nothing_leaks(script, ran)
     _fail_if_escaped(ran)
