@@ -70,7 +70,8 @@ _TIMESTAMP = re.compile(
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _MICROSECOND = timedelta(microseconds=1)
-_LONGEST_SPAN = 60_000_000  # a time written to the minute
+_MINUTE_SPAN = 60_000_000
+_LONGEST_SPAN = _MINUTE_SPAN
 _start = attrgetter("start")
 
 
@@ -154,7 +155,6 @@ class _ChangeIndex:
             spans.sort()
 
     def applying(self, record_key: str) -> list[Span]:
-        """The rows that apply to an action on this record."""
         return self.shared if self.declared.is_global else self.by_key.get(record_key, [])
 
 
@@ -260,7 +260,7 @@ def read_time(cell: str) -> Span | str:
 def _precision(match: re.Match[str]) -> int:
     """Microseconds one unit of the time's last written digit covers; 7-9 fraction digits cut to one."""
     if match["seconds"] is None:
-        return 60_000_000
+        return _MINUTE_SPAN
     return 10 ** (6 - min(len(match["fraction"] or ""), 6))
 
 
@@ -323,7 +323,6 @@ def _index_changes(table: _Table, declared: list[Declared]) -> tuple[list[_Chang
 
 
 def _action_reason(action: _Action) -> str | None:
-    """Why the action has no usable interval, or None when it has one."""
     decided, fired = action.decided, action.fired
     if decided == BLANK:
         return "decided_at_missing"
@@ -339,7 +338,6 @@ def _action_reason(action: _Action) -> str | None:
 
 
 def _input_result(index: _ChangeIndex, action: _Action, history: _History | None) -> str:
-    """CHANGED, UNCHANGED, or the first reason this input is cannot tell for the action."""
     applying = index.applying(action.record_key)
     if _inside(applying, action.decided.end, action.fired.start):
         return CHANGED
