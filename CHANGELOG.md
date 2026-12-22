@@ -92,6 +92,13 @@ refuses them at capture with exit `2`.
   and a start and `--check-store` answer as before. A coordinator that
   listens, or whose port answers or does not answer in time, is neither ended
   nor named.
+- **A redirect the coordinator client refuses now closes its connection at
+  once.** The client refuses any redirect rather than follow it, but it left
+  the refused answer open, so its socket stayed open for as long as anything
+  kept the `RedirectRefused`. When the refusal sat in a reference cycle, only
+  the garbage collector closed it, with a `ResourceWarning` for an unclosed
+  socket at whatever later point that ran. The answer is now closed as the
+  redirect is refused.
 
 ### Security
 
