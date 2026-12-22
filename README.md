@@ -58,6 +58,8 @@ Protection covers participating tools on one machine and the inputs you track. A
 
 [What it guarantees](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/guide.md#what-it-guarantees) · [Coherent workspace](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/guide.md#coherent-workspace-coherentvolume) · [MCP tools](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/guide.md#stale-write-guard-fs-mcp-server) · [Limits](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/guide.md#limits-and-boundaries) · [Benchmarks](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/reproduce.md#real-workload-benchmarks) · [TLA+ models](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/formal/tla/README.md) · [Security](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/docs/security.md)
 
+**Design preview · Proposed service, not released.** Cohexa is exploring how refunds and credits made in different tools could share one approved limit ([example](https://agent-coherence.dev/use-cases/customer-compensation/?utm_source=oss_readme&utm_medium=readme&utm_campaign=agent-coherence-repo)).
+
 [Contribute](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/CONTRIBUTING.md) · [Discussions](https://github.com/cohexa-ai/agent-coherence/discussions) · [Changelog](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/CHANGELOG.md) · [Paper](https://arxiv.org/abs/2603.15183) · [Apache-2.0](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/LICENSE) · [Unicode data notice](https://github.com/cohexa-ai/agent-coherence/blob/v0.17.1/src/ccs/core/fold_data/LICENSE-UNICODE)
 
 <!-- MCP Registry: PyPI ownership tag for the stale-write-guard-fs server -->
