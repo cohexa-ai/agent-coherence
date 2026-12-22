@@ -111,7 +111,8 @@ def test_astral_text_is_utf_8_even_when_the_default_encoding_is_not(
     [
         pytest.param(42, id="not-a-string-or-list"),
         pytest.param({"a": 1}, id="dict"),
-        pytest.param(["a", 1], id="bare-segment-not-a-list"),
+        pytest.param([5], id="bare-segment-not-a-list"),
+        pytest.param([["ok", 1], None], id="null-segment-after-a-good-one"),
         pytest.param([["a"]], id="segment-too-short"),
         pytest.param([["a", 1, 1]], id="segment-too-long"),
         pytest.param([[1, 1]], id="text-not-a-string"),
