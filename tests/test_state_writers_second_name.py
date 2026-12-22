@@ -5,19 +5,20 @@
 another name (a hard link) for it.
 
 A store closed cleanly empties its write-ahead log before SQLite removes it,
-and the caller-principal writer empties the file it replaces once the state
-directory's name points at the new one.
+and the caller-principal writer empties the file it replaces, when that file is
+a principal it stored, once the state directory's name points at the new one.
 """
 
 from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 from pathlib import Path
 
 import pytest
 
-from ccs.adapters.claude_code.auth import load_caller_principal, store_caller_principal
+from ccs.adapters.claude_code.auth import _holds_a_stored_principal, load_caller_principal, store_caller_principal
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 
 _KEY = "0" * 32
@@ -161,8 +162,12 @@ def test_a_principal_with_one_name_is_replaced_and_leaves_nothing_behind(coordin
 
 
 def test_a_principal_name_that_is_a_link_empties_nothing_it_points_at(coordinator_root: Path) -> None:
+    """Even a private file shaped like a principal keeps its bytes when the
+    principal's name is a link to it: the replaced file is opened without
+    following a link."""
     outside = coordinator_root / "outside.txt"
     outside.write_bytes(b"keep")
+    outside.chmod(0o600)
     store_caller_principal(coordinator_root, _KEY, _OLD)
     path = _principal_path(coordinator_root)
     path.unlink()
@@ -173,6 +178,59 @@ def test_a_principal_name_that_is_a_link_empties_nothing_it_points_at(coordinato
     assert outside.read_bytes() == b"keep"
     assert not path.is_symlink()
     assert load_caller_principal(coordinator_root, _KEY) == _NEW
+
+
+def _name_as_principal(root: Path, content: bytes, mode: int) -> Path:
+    """Give the principal's name to a new file holding ``content`` at ``mode``,
+    as another name for it, and return that file's own name."""
+    store_caller_principal(root, _KEY, _OLD)
+    path = _principal_path(root)
+    path.unlink()
+    other = root / "other.txt"
+    other.write_bytes(content)
+    other.chmod(mode)
+    os.link(other, path)
+    return other
+
+
+@pytest.mark.parametrize(
+    ("content", "mode"),
+    [
+        (b"workspace notes\n", 0o600),
+        ((_OLD + "\n").encode(), 0o644),
+        (_OLD.encode() + b"\n" + b" " * 8 + b"notes\n", 0o600),
+    ],
+)
+def test_a_replaced_file_that_is_not_a_stored_principal_keeps_its_bytes(
+    coordinator_root: Path, content: bytes, mode: int
+) -> None:
+    """Only a file shown to be a principal the writer stored is emptied: the
+    process's own private file holding a principal value or part of one."""
+    other = _name_as_principal(coordinator_root, content, mode)
+
+    store_caller_principal(coordinator_root, _KEY, _NEW)
+
+    assert other.read_bytes() == content
+    assert load_caller_principal(coordinator_root, _KEY) == _NEW
+
+
+@pytest.mark.parametrize("content", [(_OLD + "\n").encode(), _OLD[:20].encode()])
+def test_a_replaced_private_principal_or_part_of_one_is_emptied(coordinator_root: Path, content: bytes) -> None:
+    other = _name_as_principal(coordinator_root, content, 0o600)
+
+    store_caller_principal(coordinator_root, _KEY, _NEW)
+
+    assert other.read_bytes() == b""
+
+
+def test_a_replaced_file_another_user_owns_is_not_a_stored_principal() -> None:
+    mode = stat.S_IFREG | 0o600
+    mine = os.stat_result((mode, 1, 1, 2, os.geteuid(), 0, 44, 0, 0, 0))
+    theirs = os.stat_result((mode, 1, 1, 2, os.geteuid() + 1, 0, 44, 0, 0, 0))
+    content = (_OLD + "\n").encode()
+
+    assert _holds_a_stored_principal(mine, content) is True
+    assert _holds_a_stored_principal(theirs, content) is False
 
 
 def test_a_first_principal_is_stored(coordinator_root: Path) -> None:

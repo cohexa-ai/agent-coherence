@@ -608,7 +608,10 @@ a file's path; a directory that may be searched but not listed answers
 Two state files leave no bytes on another name when they are replaced or
 removed: a store closed cleanly empties its write-ahead log before SQLite
 removes it, and the caller-principal writer empties the file it replaces once
-the new one has the state directory's name.
+the new one has the state directory's name. It empties only a file shown to be
+a principal it stored: the process's own file, closed to group and others,
+holding a principal value or the start of one. Any other file that took the
+principal's name keeps its bytes.
 
 Not covered:
 

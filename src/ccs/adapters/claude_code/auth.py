@@ -33,6 +33,7 @@ import ipaddress
 import logging
 import os
 import secrets
+import stat
 import time
 from pathlib import Path
 
@@ -531,24 +532,39 @@ def store_caller_principal(coordinator_root: Path, identity_key: str, principal:
 
 
 def _open_replaced(path: Path) -> int | None:
-    """The file a rename is about to replace, opened for writing without
+    """The file a rename is about to replace, opened to read and write without
     following a link; ``None`` when there is none to empty (absent, a link,
     or not a regular file). Without ``O_NOFOLLOW`` nothing is emptied, rather
     than write through a link that could only be checked before the open."""
     if not hasattr(os, "O_NOFOLLOW"):
         return None
     try:
-        return open_regular(path, os.O_WRONLY)
+        return open_regular(path, os.O_RDWR)
     except OSError:
         return None
 
 
 def _empty_if_still_named(fd: int | None) -> None:
     """Empty a replaced file that another name (a hard link) still holds, so
-    the old value is not left readable there. A file with no name left is
-    freed when its descriptor closes."""
-    if fd is not None and os.fstat(fd).st_nlink > 0:
+    the old value is not left readable there, when it is shown to be a
+    principal this writer stored. A file with no name left is freed when its
+    descriptor closes."""
+    if fd is None:
+        return
+    info = os.fstat(fd)
+    if info.st_nlink > 0 and _holds_a_stored_principal(info, os.pread(fd, _PRINCIPAL_VALUE_LEN + 2, 0)):
         os.ftruncate(fd, 0)
+
+
+def _holds_a_stored_principal(info: os.stat_result, content: bytes) -> bool:
+    """Whether a replaced file is one this writer stored: the process's own
+    file, closed to group and others, holding a principal value or the start
+    of one. Any other file that took the principal's name keeps its bytes."""
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        return False
+    if info.st_size > _PRINCIPAL_VALUE_LEN + 1:
+        return False
+    return set(content.decode("ascii", errors="replace").strip()) <= _PRINCIPAL_VALUE_ALPHABET
 
 
 def verify_bearer(authorization_header: str | None, expected_secret: str) -> bool:

@@ -43,11 +43,11 @@ refuses them at capture with exit `2`.
 - **The store's write-ahead log and a replaced caller principal leave
   nothing on a second name.** A store closed cleanly empties its write-ahead
   log before SQLite removes it, and the caller-principal writer empties the
-  file it replaces once the new one has its name. A store closed while
-  another connection reads it waits out its busy timeout and keeps its log;
-  the other state files the coordinator replaces by a rename keep their old
-  bytes on a second name made earlier.
-  See
+  file it replaces once the new one has its name, when that file is a
+  principal it stored (its own private file holding a principal value). A
+  store closed while another connection reads it waits out its busy timeout
+  and keeps its log; the other state files the coordinator replaces by a
+  rename keep their old bytes on a second name made earlier. See
   [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
 
 ## [0.17.0] - 2026-12-20
