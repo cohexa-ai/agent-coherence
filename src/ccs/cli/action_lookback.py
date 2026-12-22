@@ -421,13 +421,17 @@ def _report(args: argparse.Namespace) -> dict[str, object]:
     history = None if args.history_since is None else _History(args.history_since, args.history_until)
     tally = _tally(actions, indexes, history)
     record_keys = {action.record_key for action in actions}
+    inputs = [_input_section(position, index, tally, record_keys) for position, index in enumerate(indexes)]
+    if args.include_names:
+        inputs = [{**section, **_input_names(index, changed)}
+                  for section, index, changed in zip(inputs, indexes, tally.changed)]
     return {
         "format_version": FORMAT_VERSION,
         "actions": _actions_section(actions, tally),
         "history": None if history is None else {"since": _format(history.since), "until": _format(history.until)},
-        "inputs": [_input_section(position, index, tally, record_keys) for position, index in enumerate(indexes)],
+        "inputs": inputs,
         "change_rows_for_undeclared_inputs": undeclared,
-        "repeats": _repeats(action_table.rows, actions),
+        "repeats": _repeats(action_table.rows, actions, args.include_names),
     }
 
 
@@ -466,15 +470,26 @@ def _input_section(position: int, index: _ChangeIndex, tally: _Tally, record_key
     }
 
 
-def _repeats(rows: list[list[str]], actions: list[_Action]) -> dict[str, object]:
+def _input_names(index: _ChangeIndex, changed: list[_Action]) -> dict[str, object]:
+    pairs = sorted((action.operation_id, action.record_key) for action in changed)
+    return {
+        "name": index.declared.name,
+        "changed_actions": [{"operation_id": operation_id, "record_key": key} for operation_id, key in pairs],
+    }
+
+
+def _repeats(rows: list[list[str]], actions: list[_Action], include_names: bool) -> dict[str, object]:
     fires = Counter(action.operation_id for action in actions if action.operation_id)
     repeated = sorted(operation_id for operation_id, count in fires.items() if count > 1)
-    return {
+    section: dict[str, object] = {
         "operation_ids_fired_more_than_once": len(repeated),
         "extra_fires": sum(fires[operation_id] - 1 for operation_id in repeated),
         "rows_without_operation_id": sum(1 for action in actions if not action.operation_id),
         "identical_rows": len(rows) - len({tuple(row) for row in rows}),
     }
+    if include_names:
+        section["operation_ids"] = repeated
+    return section
 
 
 def _format(micros: int) -> str:

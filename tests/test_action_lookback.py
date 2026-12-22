@@ -12,6 +12,8 @@ to a boolean before asserting, so a failure message never prints what leaked.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -538,3 +540,84 @@ def test_a_time_cell_that_cannot_be_read_makes_the_action_cannot_tell(
                + _one_action("zq-acct-2", "2026-01-10T10:00:00Z", decided, "zq-op-2"))
     report = _lookback(tmp_path, capsys, actions, "", ["--input", "zq-limit"] + SPAN)
     assert report["actions"]["cannot_tell_by_reason"]["timestamp_unreadable"] == 2
+
+
+
+# --- names only on request, and nothing outside the standard library ---------------------------
+
+
+@pytest.mark.parametrize("span", [pytest.param(SPAN, id="span-declared"), pytest.param([], id="no-span")])
+def test_a_default_report_names_no_fixture_value(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], span: list[str],
+) -> None:
+    code, out, err = _run(capsys, _known_files(tmp_path) + KNOWN_FLAGS + span)
+    assert code == 0
+    _assert_no_fixture_value(out, err)
+
+
+def test_include_names_adds_input_names_changed_actions_and_repeated_ids_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = _report(capsys, _known_files(tmp_path) + KNOWN_FLAGS + SPAN + ["--include-names"])
+    named = [(entry.get("name"), entry.get("changed_actions")) for entry in report["inputs"]]
+    first_change = [{"operation_id": "zq-op-1", "record_key": "zq-acct-1"}]
+    names_match = named == [("zq-limit", first_change), ("zq-policy", first_change)]
+    assert names_match, "the inputs do not carry their declared names and changed actions"
+    ids_match = report["repeats"].get("operation_ids") == ["zq-op-1", "zq-op-2"]
+    assert ids_match, "the repeats do not list the repeated operation IDs"
+    text = json.dumps(report)
+    other_values = any(value in text for value in ("zq-sent", "zq-v-", "zq-other", "zq-acct-99"))
+    assert not other_values, "an outcome, a version or an uncounted name reached the report"
+    counts_only = {**report, "inputs": [{key: value for key, value in entry.items()
+                                         if key not in ("name", "changed_actions")} for entry in report["inputs"]],
+                   "repeats": {key: value for key, value in report["repeats"].items() if key != "operation_ids"}}
+    same_counts = counts_only == EXPECTED_WITH_SPAN
+    assert same_counts, "--include-names changed a count"
+
+
+def test_a_non_ascii_name_is_escaped_in_the_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = _clean_run(capsys, _files(
+        tmp_path, ACTIONS_HEADER + _one_action("zq-caf\u00e9", "2026-01-10T10:00:00Z", "2026-01-10T11:00:00Z"),
+        CHANGES_HEADER + _change("zq-limit", "zq-caf\u00e9", "2026-01-10T10:30:00Z"),
+    ) + ["--input", "zq-limit", "--include-names"] + SPAN)
+    escaped = "zq-caf\\u00e9" in out and out.isascii()
+    assert escaped, "the record key is not written as an ASCII escape"
+
+
+ISOLATED_RUN = r"""
+import json, os, sys
+
+WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+FORBIDDEN = ("socket.", "subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork",
+             "os.rename", "os.remove", "os.rmdir", "os.mkdir", "os.truncate", "os.link", "os.symlink", "shutil.")
+events = []
+
+def audit(event, args):
+    if event.startswith(FORBIDDEN):
+        events.append(event)
+    elif event == "open":
+        mode, flags = args[1], args[2]
+        writes = isinstance(flags, int) and flags & WRITE_FLAGS
+        if writes or (isinstance(mode, str) and set(mode) & set("wax+")):
+            events.append("open for writing")
+
+sys.addaudithook(audit)
+sys.path.insert(0, sys.argv[1])
+from ccs.cli import action_lookback
+code = action_lookback.main(sys.argv[2:])
+loaded = {name.partition(".")[0] for name in sys.modules}
+foreign = sorted(loaded - set(sys.stdlib_module_names) - {"ccs", "__main__"})
+print(json.dumps({"code": code, "events": events, "foreign": foreign}), file=sys.stderr)
+"""
+
+
+def test_a_run_imports_only_the_standard_library_and_opens_no_socket_or_file_for_writing(tmp_path: Path) -> None:
+    # A child process, because an audit hook cannot be removed once added; -S keeps site-packages off the path,
+    # so any import from outside the standard library fails.
+    argv = _known_files(tmp_path) + KNOWN_FLAGS + SPAN
+    result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", ISOLATED_RUN, str(REPO / "src"), *argv],
+                            capture_output=True, text=True, timeout=120, cwd=tmp_path)
+    assert result.returncode == 0
+    audit = json.loads(result.stderr.splitlines()[-1])
+    assert audit == {"code": 0, "events": [], "foreign": []}
+    assert json.loads(result.stdout) == EXPECTED_WITH_SPAN
