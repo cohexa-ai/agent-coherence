@@ -4539,9 +4539,10 @@ From Postgres back to SQLite:
 Effect-outcome records stay in the store that took them, and nothing copies
 them either way. After a switch, a key begun on the old store has no record on
 the new one, so a begin of a key whose effect may already have fired is
-admitted there. Before you switch, settle every key that is still `unknown`
-(see [Effect-outcome record](#effect-outcome-record)), and after it, begin no
-key the old store holds.
+admitted there. Before you switch, settle each key that is still `unknown`
+once the worker that began it is known to have stopped (see
+[Settling a key `rejected`](#settling-a-key-rejected)), and after it, begin
+no key the old store holds.
 
 With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
 MCP server and `SubstrateCoordinatorSession` refuse to join a running
@@ -6049,7 +6050,8 @@ if not isinstance(begun, EffectBeginAdmitted):
 if not begun.durable:
     raise RuntimeError("not firing: this registry forgets the key when the process ends")
 
-# A timeout or a crash from here on leaves the key unknown: reconcile, then settle.
+# A timeout or a crash from here on leaves the key unknown, and a call that timed out
+# may still land: reconcile, and settle as #settling-a-key-rejected in this guide says.
 charge = provider.charge(payload, idempotency_key=key)
 proof = json.dumps({"charge_id": charge.id, "status": charge.status}, sort_keys=True)
 store_proof(key, proof)  # your own record of the outcome; the library never sees it
@@ -6125,7 +6127,8 @@ record. Nothing was written, and the effect must not run on any refusal.
 `settled_at` (wall-clock epoch seconds). It stores `caller` as `settled_by`
 and `evidence_digest`, a SHA-256 you compute over your own proof of the
 outcome (see [Evidence](#evidence)). Both outcomes need one: for `rejected` it
-is the digest of your proof that the effect was not applied. Who may settle is
+is the digest of your proof that the effect was not applied and cannot still
+be (see [Settling a key `rejected`](#settling-a-key-rejected)). Who may settle is
 set by the coordinator: while it names a reconciler, only the reconciler may
 (see [Naming a reconciler](#naming-a-reconciler)); while it names none, only
 the key's owner may. Its refusals are checked in this order and write
@@ -6151,23 +6154,26 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (another attempt of the owner may hold the key) |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it. Settle the key only if you are the identity that began it, or the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (a paused or slow worker, or a call already sent, can still make it happen; see [Settling a key `rejected`](#settling-a-key-rejected)). A caller that did not begin the key leaves it to its owner, and acts as that identity only once the owner is known to have stopped (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
 | `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
-| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
-| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
+| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent. When the state is not the one you sent, do not settle again: another process settled the key and may have fired again under a new key, so reconcile by hand |
 | `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
 **A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
 owner, or by the reconciler while one is named. Nothing times it out, and this
 release has no call that lists or releases such keys. Reconcile it: learn from
-the provider whether the effect happened. If it did, settle `confirmed`. If it
-did not, settle `rejected`, and begin the next attempt under a new key.
+the provider whether the effect happened. If it did, settle `confirmed`.
+Settle `rejected` only if it did not happen and cannot still happen, as
+[Settling a key `rejected`](#settling-a-key-rejected) says, and only then
+begin the next attempt under a new key. When you cannot tell, leave the key
+`unknown` and do not fire the effect under this key or any other.
 
 ### The record over HTTP
 
@@ -6322,6 +6328,21 @@ Without one, since this release has no way to release them, those keys stay
 `unknown` for good. Only UUIDs are stored, and a settle compares them in
 constant time.
 
+### Settling a key `rejected`
+
+Settle a key `rejected` only when its effect did not happen and cannot still
+happen. A lookup that finds nothing is proof only when no process that may
+still fire the key is running and no call already sent can still land. A
+worker that is paused or slow, a job still in a queue and a provider that
+applies a call late can each still make the effect happen. A `rejected`
+settle is what lets the next attempt begin under a new key, so a wrong one
+fires the effect twice. The rule holds for the key's owner and for a
+reconciler alike.
+
+When you cannot tell, leave the key `unknown`, do not fire the effect under
+this key or any other, and escalate: report the key to someone who can find
+out.
+
 ### Naming a reconciler
 
 A workspace may name one identity as the settler of every key. While one is
@@ -6330,13 +6351,21 @@ whoever began it. Every other settle is refused `effect_reconciler_only`, the
 key's owner included, so an agent session can no longer mark its own effect
 `confirmed` or `rejected`. The reconciler, a process you run apart from the
 workers, looks each `unknown` key up with the provider and settles it,
-including the keys of workers that died before they settled. While none is
-named, each key's owner settles it.
+including the keys of workers known to have stopped before they settled. A
+key on its list may belong to a worker that is still running, paused or slow,
+so it settles `rejected` only as
+[Settling a key `rejected`](#settling-a-key-rejected) says: a key's
+`begun_at` age and a worker's silence are not evidence that the worker has
+stopped. While none is named, each key's owner settles it.
 
 That has a cost. While a reconciler is named, a worker cannot record its own
 success: every key it begins stays `unknown` until the reconciler settles it.
 No call lists the keys in `unknown`, so the reconciler needs its own list of
-the keys to look at, such as one each worker appends to before it begins.
+the keys to look at, such as one each worker appends to before it begins,
+naming the key and the worker. A worker may add a second entry for a key once
+it will never fire it, saying it never sent the call or that the provider
+declined it for good: that entry is evidence that this worker cannot still
+fire the key, which the reconciler weighs with its own lookup.
 
 **The coordinator reads the reconciler from `.coherence/effect-reconciler.json`
 at every start**, and from nowhere else. No environment variable, flag or
@@ -6486,7 +6515,8 @@ outcome, such as the provider's record of the charge, deployment or message,
 and pass `evidence_digest`, the SHA-256 you compute over it as 64 lowercase
 hex digits. For `rejected`, the proof is a positive answer that the effect was
 not applied, such as the provider reporting no charge under your key, never
-the absence of an answer. The store keeps the digest and the identity that
+the absence of an answer, and it is proof only once nothing can still fire the
+key (see [Settling a key `rejected`](#settling-a-key-rejected)). The store keeps the digest and the identity that
 settled (`settled_by`), never the proof, and never checks one against the
 other: keep the proof where you can produce it again, and its digest in the
 record tells you whether a proof you hold is the one the settle named. Keep
@@ -8857,7 +8887,7 @@ reads through it, and `stale_members` still lists the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
-| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another attempt of the same session may hold the key and be firing it); when a reconciler is named, or you cannot tell, report the key instead |
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
 | `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |

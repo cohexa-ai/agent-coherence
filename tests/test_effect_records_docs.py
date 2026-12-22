@@ -213,6 +213,81 @@ def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:
     assert "(#settling-a-key-rejected)" in tools
 
 
+_REJECTED_HEADING = "### Settling a key `rejected`"
+_RECONCILER_HEADING = "### Naming a reconciler"
+_EVIDENCE_HEADING = "### Evidence"
+_REJECTED_LINK = "(#settling-a-key-rejected)"
+_OWNER_LINK = "(#the-owner-must-outlive-the-callers-process)"
+
+
+def test_the_rejected_rule_is_stated_once_in_full(guide: str) -> None:
+    """A lookup that finds nothing proves nothing while a process that may
+    fire the key still runs, or a call already sent can still land. The guide
+    states that rule once, under its own heading, with the branch for a
+    caller who cannot tell."""
+    rule = _normalized(_subsection(_effect_section(guide), _REJECTED_HEADING))
+    for words in (
+        "only when its effect did not happen and cannot still happen",
+        "no process that may still fire the key is running and no call already sent can still land",
+        "A worker that is paused or slow, a job still in a queue and a provider that applies a call late",
+        "leave the key `unknown`, do not fire the effect under this key or any other, and escalate",
+    ):
+        assert words in rule, words
+
+
+def test_the_reconciler_settles_rejected_only_on_evidence_a_worker_stopped(guide: str) -> None:
+    """A key on the reconciler's list may belong to a worker that is still
+    running. The reconciler's section says what counts as evidence that the
+    worker can no longer fire it, and what does not."""
+    reconciler = _normalized(_subsection(_effect_section(guide), _RECONCILER_HEADING))
+    for words in (
+        "including the keys of workers known to have stopped before they settled",
+        "may belong to a worker that is still running, paused or slow",
+        "a key's `begun_at` age and a worker's silence are not evidence",
+        "that entry is evidence that this worker cannot still fire the key",
+        _REJECTED_LINK,
+    ):
+        assert words in reconciler, words
+    assert "workers that died" not in reconciler
+
+
+def test_every_refusal_that_sends_a_reader_to_settle_follows_both_rules(guide: str) -> None:
+    """The settle call, the refusal rows, the stuck-key advice, the evidence
+    rule, the store switch and the MCP row each tell a reader to settle a key.
+    None of them lets a caller settle as an owner that may still be running,
+    or settle `rejected` on a lookup alone."""
+    section = _effect_section(guide)
+    settle = _paragraph_starting(section, "**Settle.**")
+    assert "the effect was not applied and cannot still be" in settle and _REJECTED_LINK in settle
+    (unknown_row, mcp_unknown_row) = _rows_starting(guide, "| `effect_outcome_unknown` |")
+    assert _REJECTED_LINK in unknown_row and _OWNER_LINK in unknown_row
+    assert "a paused or slow worker, or a call already sent, can still make it happen" in unknown_row
+    assert "A caller that did not begin the key leaves it to its owner" in unknown_row
+    (not_owner_row,) = _rows_starting(guide, "| `effect_not_owner` | settle |")
+    assert "leave the key to its owner. Once the owner is known to have stopped" in not_owner_row
+    assert "settle with the identity that began the key" not in not_owner_row
+    (settled_row,) = _rows_starting(guide, "| `effect_already_settled` | settle |")
+    assert "When the state is not the one you sent, do not settle again" in settled_row
+    stuck = _paragraph_starting(section, "**A stuck `unknown` key.**")
+    assert "If it did not, settle `rejected`, and begin the next attempt under a new key" not in stuck
+    assert "Settle `rejected` only if it did not happen and cannot still happen" in stuck
+    evidence = _normalized(_subsection(section, _EVIDENCE_HEADING))
+    assert "it is proof only once nothing can still fire the key" in evidence
+    switch = _paragraph_starting(guide, "Effect-outcome records stay in the store that took them")
+    assert "settle each key that is still `unknown` once the worker that began it is known to have stopped" in switch
+    assert _REJECTED_LINK in switch
+    assert mcp_unknown_row.startswith("| `effect_outcome_unknown` | `reconcile` |")
+    assert "another caller of this server, or another attempt of the same session, may hold the key" in mcp_unknown_row
+
+
+def test_the_headline_example_sends_a_timed_out_call_to_the_rejected_rule(guide: str) -> None:
+    """A call that timed out may still land, so the example's comment on the
+    timeout points at the rule, not at a bare settle."""
+    example = _normalized(_first_python_block(_effect_section(guide), _EXAMPLE_HEADING))
+    assert "may still land" in example and "#settling-a-key-rejected" in example
+    assert "reconcile, then settle" not in example
+
+
 def test_the_headline_example_names_one_worker_slot(guide: str) -> None:
     """The identity a reader copies from the example names one worker slot,
     run by one process at a time, never a role a pool of workers would share."""
