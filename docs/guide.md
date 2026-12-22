@@ -6200,6 +6200,10 @@ begin or settle wrote nothing.
   that session, so a session claims one before its first call. A request
   without one is answered `400` with `reason` `caller_principal_absent`,
   whether or not the session has claimed one, before anything is read.
+  Every process or subagent that posts as one `session_id` is one owner, and
+  the record cannot tell them apart, so give each worker that begins keys
+  while another runs a session of its own (see
+  [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
 - **A basis path is looked up as a read names it.** Each member's `path` goes
   through the coordinator's request-name check, so a spelling that names the
   same tracked file finds its record. An untracked path is a `400`.
@@ -6275,7 +6279,10 @@ settle, and in both `on_error` modes it raises:
 
 Each volume is a session of its own, which ends with it. A key a volume began
 and did not settle before its process stopped is settled only by a named
-reconciler.
+reconciler. Every thread or task that calls one volume acts as that one
+owner, so any of them can settle a key another began. Give each worker that
+may begin keys while another runs its own `CoherentVolume` (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
 
 ### The owner must outlive the caller's process
 
@@ -8832,7 +8839,12 @@ another digest. A text holding a lone surrogate has no UTF-8 form and is
 refused `effect_input_invalid`. The owner of a key is the server's session,
 which ends with the server, so a key the server began and did not settle
 before it stopped is settled only by a named reconciler (see
-[Naming a reconciler](#naming-a-reconciler)).
+[Naming a reconciler](#naming-a-reconciler)). Every agent that calls one
+server's effect tools, a subagent included, shares that owner, and the record
+cannot tell them apart: run one server for each agent that begins keys while
+another does. When another caller of the server may hold a key, or the agent
+cannot tell, it reports the key rather than settle it (see
+[Settling a key `rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
 `durable`, and never `ok`: fire only after such an answer, and when the

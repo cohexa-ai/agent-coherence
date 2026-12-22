@@ -190,6 +190,29 @@ def test_the_owner_section_keeps_one_identity_to_one_process_at_a_time(guide: st
         assert words in owner, words
 
 
+_MCP_EFFECT_TOOLS_LEAD = "**Effect tools: `swg_effect_begin` and `swg_effect_settle`.**"
+
+
+def _paragraph_starting(guide: str, lead: str) -> str:
+    """The one paragraph of the guide that starts with ``lead``, normalized."""
+    (paragraph,) = [unit for unit in re.split(r"\n\s*\n", guide) if unit.startswith(lead)]
+    return _normalized(paragraph)
+
+
+def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:
+    """Over HTTP the owner is the session, in a volume it is the volume's
+    session, and through the MCP server it is the server's. Each place says
+    which callers that makes one owner, and what to run instead."""
+    section = _normalized(_effect_section(guide))
+    assert "Every process or subagent that posts as one `session_id` is one owner" in section
+    assert "Every thread or task that calls one volume acts as that one owner" in section
+    assert "Give each worker that may begin keys while another runs its own `CoherentVolume`" in section
+    tools = _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
+    assert "Every agent that calls one server's effect tools, a subagent included, shares that owner" in tools
+    assert "run one server for each agent that begins keys while another does" in tools
+    assert "(#settling-a-key-rejected)" in tools
+
+
 def test_the_headline_example_names_one_worker_slot(guide: str) -> None:
     """The identity a reader copies from the example names one worker slot,
     run by one process at a time, never a role a pool of workers would share."""
