@@ -10686,8 +10686,10 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 | `path` | `str \| os.PathLike[str]` | The workspace-relative managed artifact whose `(version, ownership generation)` pair gates the effect. |
 | `decide` | `Callable[[bytes], D]` | Keyword-only. Reads the captured bytes and returns a decision passed to `effect`. |
 | `effect` | `Callable[[D], R]` | Keyword-only. The escaping side effect; fired only if the input is unchanged at the re-read. |
+| `idempotency_key` | `str \| None` | Keyword-only. The key the effect's record is kept under (see [Keys](#keys) and [Input bounds](#input-bounds)). Pass it with `payload_digest`, or neither: one alone raises `ValueError`, and a value out of its bounds raises `EffectInputInvalid`, both before anything is read. |
+| `payload_digest` | `str \| None` | Keyword-only. The SHA-256 of the effect's payload as 64 lowercase hex digits; the payload never leaves the process. |
 
-Returns whatever `effect` returns. Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, or could not be confirmed.
+Returns whatever `effect` returns; with `idempotency_key`, the key's `EffectRecord` in state `unknown` instead ([below](#with-a-key)). Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, or could not be confirmed.
 
 Branch on `hold_cause` rather than the message. It carries one of the
 published hold reasons — the same vocabulary, with the same meanings and the
@@ -10707,7 +10709,119 @@ the surface that can answer that leg.
 
 **Scope.** Escaping effects only — a pure *write* effect uses `volume.write_cas_at(path, expected_version, content)` directly. The gate *orders* effects and never rolls one back, so for an escaping effect there is a residual re-read→fire window it narrows but cannot close. Single-host and cooperative (the caller opts in). Gating several mutually-consistent inputs at once is a coordinator-side operation, not this single-input wrapper.
 
-**A verdict, not a record.** Called as above, with only `decide` and `effect`, `gate()` is a pre-fire verdict: it records nothing about the effect or its outcome. If `effect` raises — a timeout from the service it calls, say — the exception propagates out of `gate()` and nothing notes that the effect may have started, so a later `gate()` that fires on the unchanged input is not evidence that the first effect did not happen. To be able to tell after a timeout or crash whether the effect already ran, keep its outcome in an [effect-outcome record](#effect-outcome-record), begun before the effect and settled after it.
+**A verdict, not a record.** Called as above, with only `decide` and `effect`, `gate()` is a pre-fire verdict: it records nothing about the effect or its outcome. If `effect` raises — a timeout from the service it calls, say — the exception propagates out of `gate()` and nothing notes that the effect may have started, so a later `gate()` that fires on the unchanged input is not evidence that the first effect did not happen. To be able to tell after a timeout or crash whether the effect already ran, keep its outcome in an [effect-outcome record](#effect-outcome-record), begun before the effect and settled after it: pass `idempotency_key` (below), or begin and settle one yourself.
+
+#### With a key
+
+Pass `idempotency_key` and `payload_digest` together, and `gate()` runs
+`effect` only under a record of the key begun before it. It returns that
+record, in state `unknown`, and never what `effect` returned:
+
+```python
+import hashlib
+
+from ccs.adapters import CoherentVolume, gate
+
+vol = CoherentVolume(workspace_root, managed=("billing/**",))
+
+record = gate(
+    vol,
+    "billing/invoice-0042.json",
+    decide=plan_charge,
+    effect=send_charge,
+    idempotency_key="billing/invoice-0042/charge",
+    payload_digest=hashlib.sha256(charge_payload).hexdigest(),
+)
+# record.state == "unknown": the charge may have happened. Find out from the
+# provider, then settle the key with the digest of its answer.
+vol.effect_settle(record.key, settled_as="confirmed", evidence_digest=receipt_digest)
+```
+
+The capture is one `read_with_version_generation(path, want_registration=True)`,
+and the record's one basis member is built from it, as in
+[From a `CoherentVolume`](#from-a-coherentvolume): the path, the version and
+ownership generation read, and the registration of the row read. When the
+fence lets the input through, `gate()` sends `volume.effect_begin` with that
+member and runs `effect` only when the begin admits a durable record. The
+record says `unknown` because the library never sees the effect's target:
+whether the effect happened is yours to find out and record with
+`effect_settle`, `confirmed` with the evidence that it did, `rejected` with
+the evidence that it did not. An exception from `effect` propagates as itself,
+and the record stays `unknown` until it is settled. `effect` must do its work
+when called: a coroutine or a generator it returns never ran, so `gate()`
+closes it and raises `TypeError`, and the record stays `unknown` until it is
+settled `rejected`.
+
+The key's owner is the volume's session. While no reconciler is named, that
+session settles the key; a key it began and did not settle before its process
+stopped is settled only by a [named reconciler](#naming-a-reconciler), so name
+one when a worker can stop between the begin and the settle. The reconciler
+settles `rejected` only when the effect did not happen and cannot still
+happen: a paused or slow worker is not a stopped one, and the library gives no
+way to tell them apart. An `unknown` key answers every later begin with the
+[`effect_outcome_unknown` refusal](#refusals-and-what-to-do), whatever the
+digest: never run the effect under a new key while it is `unknown`.
+
+When the fence lets the input through but the effect does not run, `gate()`
+raises `EffectNotRun` (in `ccs.core.exceptions`, a `CoherenceError`). Its
+`key_state` is one of `KEY_STATES` in `ccs.core.exceptions` and says what the
+key holds; `begin_outcome` is the begin's answer, and `record` the record that
+answer carries:
+
+| The begin | `key_state` | `begin_outcome` | What to do |
+|---|---|---|---|
+| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run: settle it `rejected` with a digest of that, by the named reconciler when one is named, then use a new key |
+| was refused `effect_basis_stale`: the input moved after the fence | `fresh` | the `EffectBeginRefused` | nothing was stored: reacquire, re-decide and gate again, with the same key |
+| was refused by the key's record (`effect_outcome_unknown`, `effect_already_confirmed`, `effect_key_rejected` or `effect_payload_mismatch`) | `recorded` | the `EffectBeginRefused` | an earlier attempt holds the key: follow that reason's row in [Refusals and what to do](#refusals-and-what-to-do) |
+| raised (its error is `__cause__`) | `unknown` | `None` | read the key with `get_effect_record` before using it again: no record means the key is fresh, and an `unknown` one is the `effect_outcome_unknown` row |
+
+A HOLD sends a begin only when the version or the ownership generation moved
+**forward** and the capture read reported a registration. The store then finds
+the basis stale, stores nothing, and answers by the key's record when the key
+has one. Every other HOLD sends nothing, since a begin could be admitted on a
+basis the store still backs. Either way the HOLD is raised and `effect` does
+not run, and the `StaleView` carries `key_state` and `begin_outcome`:
+
+| `key_state` on a HOLD | Meaning |
+|---|---|
+| `not_checked` | no begin was sent; the key is as it was before the call |
+| `fresh` | the begin stored nothing and the key has no record; the message is the HOLD's own |
+| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run (a store restored from an older copy can admit a held member): settle it `rejected`, then reacquire, re-decide and use a new key. When it is an `EffectBeginRefused`, follow that reason's row |
+| `unknown` | the begin raised, or its member could not be built; that error is `__cause__`. Read the key with `get_effect_record` before using it again |
+
+A `StaleView` that is not this gate's own HOLD, such as the capture read's
+refusal or one raised inside `decide`, carries `key_state` `None`, and no
+begin was sent. A split pair that the fence finds on its re-read is this
+gate's HOLD, with `key_state` `not_checked`. The Claude Code plugin's Node
+coordinator confirms no grant, so there a keyed call holds before any begin,
+with `key_state` `not_checked`.
+
+Never choose a settle from `key_state` alone: `recorded` covers a record this
+call began and one an earlier attempt holds, and `begin_outcome` tells them
+apart. Keep `exc.key_state` apart from `exc.record.state`: both can read
+`unknown`, the first about what this call learned of the key, the second the
+stored record's state. `key_state` `unknown` is conservative: it also covers a
+begin that stored nothing, such as a `CoordinatorUnreachable` raised before
+the request was sent, or a begin whose rows kept moving on a coordinator that
+keeps its state in Postgres, which reaches the volume as `CommitUnconfirmed`.
+When `__cause__` is `EffectRecordUnsupported`, the coordinator keeps no effect
+records and nothing was stored, and `get_effect_record` raises the same error.
+`begin_outcome` and `record` hold the key and its owner, so never log them as
+they are; the messages name only the path and the recovery. Both pickle with
+the error, while `__cause__` does not cross a process boundary. Any other
+exception, from the capture, from `decide` or from `effect`, means reading the
+key with `get_effect_record` before using it again.
+
+**What a key does not prove.** The library never observes the effect's
+target, so `confirmed` is the settler's evidence, and a `rejected` settle is
+not checked for truth either. The window between the fence's verdict and
+`effect` is the same as without a key. A refused begin stores nothing, and no
+decision is recorded for a HOLD other than the forward moves above. A store
+restored from an older copy can admit a held member's begin. A member without
+a registration is found by its path alone, so it cannot see its input deleted
+and registered again at the same path and version. The record routes of a
+coordinator that keeps its state in Postgres are not yet tested against a real
+server.
 
 ---
 
