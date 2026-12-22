@@ -90,6 +90,10 @@ agent-coherence-replay = "ccs.cli.coherence_replay:main"
 # fingerprints and anchored checkpoints, and answers pass / fail / cannot tell.
 # No network; signature checks need the `evidence` extra (exit 5 without it).
 agent-coherence-verify-evidence = "ccs.cli.verify_evidence:main"
+# Offline look-back over two CSV exports (fired actions, input changes): counts
+# the actions that fired after a declared input changed between decision and
+# fire. Standard library only, no network, writes nothing; JSON report.
+agent-coherence-action-lookback = "ccs.cli.action_lookback:main"
 # Workspace-Versioning operator CLI (WV R6): checkpoint / list / restore /
 # status over heterogeneous workspace members, driving an in-process
 # coordinator service (pin legs have no HTTP surface by design).
