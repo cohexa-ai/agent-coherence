@@ -267,10 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--prepare-for-migration",
         action="store_true",
         help=(
-            "Atomically release all EXCLUSIVE/MODIFIED grants and shut "
-            "down the coordinator for this workspace. RUN THIS before "
-            "switching the coherence backend between Python and Node — "
-            "see the v0.1.1 migration runbook."
+            "Drain and stop the Python coordinator serving this workspace: release "
+            "every write grant it holds, then wait until the workspace lock is free. "
+            "It converts no store, so a workspace stays on the coordinator that "
+            "created its store. Exits 0 also when no coordinator runs."
         ),
     )
     parser.add_argument(
@@ -364,11 +364,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args._daemonized:
         return _run_daemonized(root, bind_host=args.bind_host)
 
-    # Unit 8 (Decision 1): release-all-grants + shutdown for backend
-    # switch safety. Routed through the running coordinator so we
-    # invalidate every M/E grant from the same process that owns the
-    # SQLite registry (the operator's CLI invocation may not be that
-    # process when the coordinator was detached on a prior session).
+    # Routed through the running coordinator so we invalidate every M/E
+    # grant from the same process that owns the SQLite registry (the
+    # operator's CLI invocation may not be that process when the
+    # coordinator was detached on a prior session).
     if args.prepare_for_migration:
         return _run_prepare_for_migration(
             root, quiet=args.quiet, bind_host=args.bind_host
@@ -616,14 +615,14 @@ def _stale_worker_text(stale: StaleWorker) -> str:
 def _run_prepare_for_migration(
     root: Path, *, quiet: bool, bind_host: str = "127.0.0.1"
 ) -> int:
-    """Unit 8: backend-switch safety entry point.
+    """Drain and stop this workspace's Python coordinator; converts no store.
 
     Connects to the running coordinator, posts /admin/prepare-for-migration
     with the operator opt-in header, then polls the pid file + TCP probe
     until the port closes and the workspace lock is free, so a start can
     follow. Returns 0 on clean
     shutdown, 0 also when no coordinator was running (idempotent — safe
-    to script as a pre-switch step that may or may not find a live
+    to script as a drain step that may or may not find a live
     coordinator), 2 on any error reaching the coordinator.
 
     A coordinator that keeps the workspace lock with nothing listening on

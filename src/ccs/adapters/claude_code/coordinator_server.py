@@ -9321,9 +9321,8 @@ keeping them as separate constants documents intent."""
 def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /admin/prepare-for-migration — drain → release-all-grants → shutdown.
 
-    Unit 8 (Decision 1, locked 2026-05-18): operator runs
-    ``agent-coherence-coordinator --prepare-for-migration`` before
-    switching the Python/Node backend, and before rotating the shared key.
+    The operator runs ``agent-coherence-coordinator --prepare-for-migration``
+    to drain and stop this coordinator; it converts no store.
 
     ADV-001 (fix): the prior implementation invalidated grants
     synchronously then scheduled shutdown 100ms later. That race let a
