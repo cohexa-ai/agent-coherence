@@ -971,8 +971,7 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
 
 def _require_conditional_write(obj_arn: str) -> dict[str, Any]:
     # AWS types s3:ObjectCreationOperation as Boolean, so it takes the Bool
-    # operator. Both headers must be absent for the Deny to apply, so the
-    # binding's creates (If-None-Match) pass as well as its overwrites (If-Match).
+    # operator.
     return {
         "Sid": "CoherenceRequireConditionalWrite",
         "Effect": "Deny",
@@ -987,8 +986,6 @@ def _require_conditional_write(obj_arn: str) -> dict[str, Any]:
 
 
 def _refuse_form_upload(obj_arn: str) -> dict[str, Any]:
-    # The binding never uploads through a browser form (s3:authType POST), so
-    # the policy refuses those uploads outright.
     return {
         "Sid": "CoherenceRefuseFormUpload",
         "Effect": "Deny",
