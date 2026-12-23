@@ -2209,3 +2209,27 @@ def test_a_postgres_selected_spawner_refuses_to_join_a_sqlite_coordinator(
             assert "serves this workspace from SQLite" in str(refused.value)
     finally:
         stop_coordinator(tmp_path)
+
+
+def test_a_first_start_that_loses_the_pin_race_is_refused_and_keeps_the_winner_pin(
+    select_backend: Callable[[str], None],
+    postgres_stub: _Calls,
+    stand_in_disk: _Disk,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    winner = pin_for(tmp_path)
+    real_write_pin = coordinator_server.write_pin
+
+    def race(root: Path, pin: BackendPin) -> None:
+        write_pin(root, winner)
+        real_write_pin(root, pin)
+
+    monkeypatch.setattr(coordinator_server, "write_pin", race)
+    err = _refused_start(tmp_path, holds_workspace_lock=True)
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    _assert_pin_line(err, tmp_path, winner)
+    assert read_pin(tmp_path) == winner
+    leftovers = [entry.name for entry in pin_path(tmp_path).parent.iterdir() if entry.name.endswith(".tmp")]
+    assert leftovers == []

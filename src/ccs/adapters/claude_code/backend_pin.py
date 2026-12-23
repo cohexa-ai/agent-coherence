@@ -10,8 +10,8 @@ fixes its backend, its tenant and its store. It holds exactly six keys:
 and a random UUID's hex, minted by the first Postgres start), ``root`` (the
 workspace root as the disk spells it), ``host`` (the host stamp) and
 ``store`` (the bound store's incarnation id, 32 lowercase hex digits). It is
-written atomically at mode 0600, and only once a first Postgres start has
-passed every check. The writer refuses any pin its own reader would not read
+written atomically at mode 0600 without replacing an existing pin, and only
+once a first Postgres start has passed every check. The writer refuses any pin its own reader would not read
 back, so no pin that records no store is ever written.
 
 Within a format the pin is read exactly: a key named twice, a key missing or
@@ -46,6 +46,7 @@ remove it after draining; none suggests deleting a store.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -246,11 +247,14 @@ def _exactly_string_fields(fields: dict[str, object], keys: frozenset[str]) -> b
 
 
 def write_pin(coordinator_root: Path, pin: BackendPin) -> None:
-    """Write ``pin`` at mode 0600 through a private temporary file renamed
-    into place, so a reader sees no pin or the whole pin. Both the file and
-    the rename are synced: the pin is the workspace's only record of its
-    tenant. A pin :func:`read_pin` would not read back as itself raises
-    ``ValueError`` before anything is created."""
+    """Write ``pin`` at mode 0600 through a private temporary file published
+    into place without replacing an existing pin, so a reader sees no pin or
+    the whole pin, and two first starts cannot both pin the workspace. Both
+    the file and its directory are synced: the pin is the workspace's only
+    record of its tenant. A pin :func:`read_pin` would not read back as
+    itself raises ``ValueError`` before anything is created. A pin already at
+    the path raises :class:`BackendBindRefused` (``store_refused``) and is
+    left unchanged."""
     data = json.dumps(asdict(pin), sort_keys=True).encode() + b"\n"
     if _parse_pin(data) != pin:
         raise ValueError("refusing to write a backend pin this module would not read back")
@@ -264,12 +268,60 @@ def write_pin(coordinator_root: Path, pin: BackendPin) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        _publish_new_pin(temporary, path, data)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
     _sync_directory(path.parent)
+
+
+def _publish_new_pin(temporary: Path, path: Path, data: bytes) -> None:
+    """Make the finished ``temporary`` pin appear at ``path`` without replacing
+    a pin already there. A hard link is the no-clobber publish; on a file
+    system that refuses links, an exclusive create at the final name is the
+    fallback. An existing pin refuses the start: another first start pinned
+    the workspace first."""
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        raise _pin_already_written(path) from None
+    except OSError as error:
+        if error.errno not in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            raise
+        _create_new_pin(path, data)
+    with contextlib.suppress(OSError):
+        os.unlink(temporary)
+
+
+def _create_new_pin(path: Path, data: bytes) -> None:
+    """Fallback publish for a file system that refuses hard links: create the
+    final name exclusively, so an existing pin is never replaced."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        raise _pin_already_written(path) from None
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+def _pin_already_written(path: Path) -> BackendBindRefused:
+    return BackendBindRefused(BIND_CAUSE_STORE_REFUSED, _lost_first_start_refusal(path))
+
+
+def _lost_first_start_refusal(path: Path) -> str:
+    return (
+        f"{path} was written by another first Postgres start that pinned this workspace before this start; "
+        "this start bound another tenant and store and will not serve, so start again to serve from the "
+        f"pinned store, or remove {path} after draining if that start is gone"
+    )
 
 
 def _sync_directory(directory: Path) -> None:
