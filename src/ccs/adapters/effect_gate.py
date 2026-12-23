@@ -53,6 +53,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, AsyncGenerator, Callable, Iterator, NamedTuple, TypeVar
 
@@ -380,16 +381,33 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     returned, so the record stays ``unknown``, for the caller to settle by
     what the effect's target shows -- never ``rejected`` on this error alone.
     A scheduled task or future is not refused: its work is already on its
-    way. A cleanup that fails to close is the cause of the same refusal, so
-    the caller always gets the recovery this error carries.
+    way. A cleanup that fails to close, with an error or a
+    ``CancelledError``, is the cause of the same refusal, so the caller
+    always gets the recovery this error carries.
     """
     returned = effect(decision)
     try:
         lazy = _close_lazy(returned)
-    except Exception as close_error:  # the effect's own cleanup: any error
+    except BaseException as close_error:
+        if not _is_cleanup_failure(close_error):
+            raise
         raise _lazy_refusal(returned) from close_error
     if lazy:
         raise _lazy_refusal(returned)
+
+
+def _is_cleanup_failure(error: BaseException) -> bool:
+    """Whether ``error``, raised while closing what ``effect`` returned, is
+    the effect's own cleanup failing: any ``Exception``, or a
+    ``CancelledError``. ``gate()`` is a plain call that awaits nothing, so
+    no cancellation of the caller's task can reach it here; a
+    ``CancelledError`` comes from the cleanup itself, such as one that
+    awaits a cancelled future. ``KeyboardInterrupt`` and ``SystemExit``
+    propagate. ``asyncio`` is looked up, not imported: no ``CancelledError``
+    exists unless it was imported."""
+    asyncio = sys.modules.get("asyncio")
+    cancelled = asyncio is not None and isinstance(error, asyncio.CancelledError)
+    return isinstance(error, Exception) or cancelled
 
 
 def _lazy_refusal(returned: object) -> TypeError:

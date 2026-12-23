@@ -48,10 +48,11 @@ policy does not cover, such as deletes and replication.
   which stores nothing. With a key, `effect` must do its work when called: a
   coroutine, generator or async generator function is refused before
   anything is read; when a plain function returns one of those objects,
-  `gate()` closes it, so it never runs, raises `TypeError` and leaves the
-  key's record `unknown`. Without the keywords, `gate()` is unchanged. The
-  guide's [`gate()`](docs/guide.md#with-a-key) section describes the states
-  and what to do in each, and what a key does not prove.
+  `gate()` closes it, so an unstarted one never runs, raises `TypeError` and
+  leaves the key's record `unknown`. Without the keywords, `gate()` is
+  unchanged. The guide's [`gate()`](docs/guide.md#with-a-key) section
+  describes the states and what to do in each, and what a key does not
+  prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input

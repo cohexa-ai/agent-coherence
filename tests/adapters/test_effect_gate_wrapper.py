@@ -2084,6 +2084,20 @@ async def _cleanup_raises(ran: list[str]) -> AsyncIterator[None]:
         raise ValueError("cleanup failed")
 
 
+async def _cleanup_cancelled(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        raise asyncio.CancelledError  # as awaiting a cancelled future does
+
+
+def _cleanup_cancelled_sync(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        raise asyncio.CancelledError
+
+
 def _started_sync(stream: Iterator[None]) -> Iterator[None]:
     next(stream)
     return stream
@@ -2095,15 +2109,24 @@ def _started_sync(stream: Iterator[None]) -> Iterator[None]:
         (_ignores_generator_exit, _started_sync, RuntimeError),
         (_awaits_after_generator_exit, _started, RuntimeError),
         (_cleanup_raises, _started, ValueError),
+        (_cleanup_cancelled, _started, asyncio.CancelledError),
+        (_cleanup_cancelled_sync, _started_sync, asyncio.CancelledError),
     ],
-    ids=["generator-ignores-exit", "async-generator-ignores-exit", "cleanup-raises"],
+    ids=[
+        "generator-ignores-exit",
+        "async-generator-ignores-exit",
+        "cleanup-raises",
+        "async-cleanup-cancelled",
+        "generator-cleanup-cancelled",
+    ],
 )
 def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
     make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type
 ) -> None:
-    """A started generator whose cleanup cannot be ended here, or raises,
-    is still refused with ``TypeError`` and its recovery; the cleanup's own
-    error is the cause. The key was begun, so its record stays ``unknown``."""
+    """A started generator whose cleanup cannot be ended here, raises, or
+    raises ``CancelledError`` (a ``BaseException``), is still refused with
+    ``TypeError`` and its recovery; the cleanup's own error is the cause.
+    The key was begun, so its record stays ``unknown``."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     ran: list[str] = []
     kept: list[object] = []
@@ -2117,6 +2140,29 @@ def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
 
     assert isinstance(refused.value.__cause__, cause)
     assert (ran, len(stub.begins)) == ([], 1)
+
+
+def test_an_interrupt_in_a_returned_generators_cleanup_propagates_as_itself() -> None:
+    """Only the cleanup's own failures become the refusal's cause: a
+    ``KeyboardInterrupt`` raised while closing what the effect returned
+    reaches the caller as itself."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    kept: list[object] = []
+
+    async def interrupted() -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            raise KeyboardInterrupt
+
+    def send(decision: str) -> object:
+        kept.append(_started(interrupted()))
+        return kept[0]
+
+    with pytest.raises(KeyboardInterrupt):
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+
+    assert len(stub.begins) == 1
 
 
 def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(

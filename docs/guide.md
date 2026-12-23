@@ -10821,11 +10821,16 @@ and the record stays `unknown` until it is settled. `effect` must do its work
 when called. A coroutine, generator or async generator function is refused
 with `TypeError` before anything is read, so no key is begun. A plain
 function that returns a coroutine, a generator or an async generator was
-called after the begin: `gate()` closes what it returned, so it never runs,
-not even later from a reference the function kept, and raises `TypeError`.
-The function may have done work before it returned, so the record stays
-`unknown`: settle it by what the effect's target shows, as any other
-`unknown` record.
+called after the begin: `gate()` closes what it returned and raises
+`TypeError`. An object the function did not start never runs, not even later
+from a reference the function kept, and one it started ends its cleanup
+inside `gate()`. `gate()` can stop only what it can close, though: a generator
+another thread is still running, or one whose cleanup catches `GeneratorExit`
+and goes on, can run more of its code after `gate()` raised, and the
+`TypeError` then has the close's `RuntimeError` as its `__cause__`. Wait until
+that work has stopped before you settle. The function may have done work
+before it returned, so the record stays `unknown`: settle it by what the
+effect's target shows, as any other `unknown` record.
 
 The key's owner is the volume's session, which ends when the volume closes.
 While no reconciler is named, that session settles the key, so settle it
