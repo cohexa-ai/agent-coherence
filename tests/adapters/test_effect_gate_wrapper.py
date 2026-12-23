@@ -16,6 +16,8 @@ sleep.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import copy
 import functools
 import gc
@@ -26,8 +28,9 @@ import os
 import pickle
 import time
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -1811,7 +1814,7 @@ def test_a_non_durable_admission_does_not_run_the_effect() -> None:
     """The coordinator admitted the key but its record would not survive a
     restart (a Postgres server with fsync off, or a SQLite store kept in
     memory), so the effect does not run. The admission is the answer the
-    caller reads, so it can tell this record is its own to settle."""
+    caller reads, so it can tell this call began the record."""
     record = _stub_record(_KEY)
     admitted = EffectBeginAdmitted(record, durable=False)
     fired: list[str] = []
@@ -1976,6 +1979,190 @@ def test_an_effect_that_did_its_work_before_returning_a_generator_leaves_the_key
     assert (sent, len(stub.begins)) == (["charge"], 1)
     assert "may have done work" in str(raised.value)
     assert "without running" not in str(raised.value)
+
+
+async def _drain(stream: AsyncIterator[object]) -> None:
+    async for _ in stream:
+        pass
+
+
+def test_an_async_generator_an_effect_returned_and_kept_never_runs_after_the_gate_raised() -> None:
+    """What ``effect`` returned is closed before the gate raises, even when
+    the effect kept it, so it cannot run after the caller settled the key by
+    what the effect's target showed."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[AsyncIterator[None]] = []
+
+    async def deliver() -> AsyncIterator[None]:
+        ran.append("delivered")
+        yield
+
+    def send(decision: str) -> object:
+        kept.append(deliver())
+        return kept[0]
+
+    with pytest.raises(TypeError, match="may have done work") as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+    asyncio.run(_drain(kept[0]))
+
+    assert (ran, refused.value.__cause__) == ([], None)
+
+
+def _started(stream: AsyncIterator[None]) -> AsyncIterator[None]:
+    """``stream`` driven to its first ``yield``, as an effect could drive it."""
+    with contextlib.suppress(StopIteration):
+        stream.__anext__().send(None)  # type: ignore[attr-defined]
+    return stream
+
+
+def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_raises() -> None:
+    """One the effect drove to its first ``yield`` may await in its cleanup,
+    which needs an event loop the gate does not run: the await gets
+    ``GeneratorExit``, so the cleanup ends before the gate raises, on every
+    Python version, and none of it runs later."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[AsyncIterator[None]] = []
+
+    async def deliver() -> AsyncIterator[None]:
+        try:
+            ran.append("started")
+            yield
+        finally:
+            try:
+                await asyncio.sleep(0)
+            except GeneratorExit:
+                ran.append("cleanup stopped")
+                raise
+            ran.append("cleaned up")
+
+    def send(decision: str) -> object:
+        kept.append(_started(deliver()))
+        return kept[0]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="may have done work"):
+            gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+        ended = list(ran)
+        assert kept[0].ag_frame is None  # type: ignore[attr-defined]
+        with contextlib.suppress(RuntimeError):  # 3.10 and 3.11 still mark it running
+            asyncio.run(_drain(kept[0]))
+        kept.clear()
+        gc.collect()
+
+    assert ended == ran == ["started", "cleanup stopped"]
+    assert [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+
+def _ignores_generator_exit(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        try:
+            yield
+        except GeneratorExit:
+            ran.append("ran on")
+
+
+async def _awaits_after_generator_exit(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        try:
+            await asyncio.sleep(0)
+        except GeneratorExit:
+            await asyncio.sleep(0)
+            ran.append("ran on")
+
+
+async def _cleanup_raises(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        raise ValueError("cleanup failed")
+
+
+async def _cleanup_cancelled(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        raise asyncio.CancelledError  # as awaiting a cancelled future does
+
+
+def _cleanup_cancelled_sync(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        raise asyncio.CancelledError
+
+
+def _started_sync(stream: Iterator[None]) -> Iterator[None]:
+    next(stream)
+    return stream
+
+
+@pytest.mark.parametrize(
+    ("make", "start", "cause"),
+    [
+        (_ignores_generator_exit, _started_sync, RuntimeError),
+        (_awaits_after_generator_exit, _started, RuntimeError),
+        (_cleanup_raises, _started, ValueError),
+        (_cleanup_cancelled, _started, asyncio.CancelledError),
+        (_cleanup_cancelled_sync, _started_sync, asyncio.CancelledError),
+    ],
+    ids=[
+        "generator-ignores-exit",
+        "async-generator-ignores-exit",
+        "cleanup-raises",
+        "async-cleanup-cancelled",
+        "generator-cleanup-cancelled",
+    ],
+)
+def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type
+) -> None:
+    """A started generator whose cleanup cannot be ended here, raises, or
+    raises ``CancelledError`` (a ``BaseException``), is still refused with
+    ``TypeError`` and its recovery; the cleanup's own error is the cause.
+    The key was begun, so its record stays ``unknown``."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[object] = []
+
+    def send(decision: str) -> object:
+        kept.append(start(make(ran)))
+        return kept[0]
+
+    with pytest.raises(TypeError, match="record stays unknown") as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+
+    assert isinstance(refused.value.__cause__, cause)
+    assert (ran, len(stub.begins)) == ([], 1)
+
+
+def test_an_interrupt_in_a_returned_generators_cleanup_propagates_as_itself() -> None:
+    """Only the cleanup's own failures become the refusal's cause: a
+    ``KeyboardInterrupt`` raised while closing what the effect returned
+    reaches the caller as itself."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    kept: list[object] = []
+
+    async def interrupted() -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            raise KeyboardInterrupt
+
+    def send(decision: str) -> object:
+        kept.append(_started(interrupted()))
+        return kept[0]
+
+    with pytest.raises(KeyboardInterrupt):
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+
+    assert len(stub.begins) == 1
 
 
 def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
@@ -2368,7 +2555,9 @@ def test_a_keyed_hold_that_sends_no_begin_keeps_its_message_bytes() -> None:
 def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     """A store restored from an older copy can admit a held member's begin.
     The HOLD still wins: the effect does not run, and the admission is the
-    answer the caller reads, so it settles that record rejected."""
+    answer the caller reads, so it knows this call began the record; the
+    key is settled, by the named reconciler when one is named, only once the
+    effect's target shows what happened."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 6, 7)])
 
     exc = _held_stub(stub)
@@ -2377,6 +2566,52 @@ def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     assert type(exc.begin_outcome) is EffectBeginAdmitted
     assert exc.begin_outcome.record.key == _KEY  # type: ignore[attr-defined]
     assert len(stub.begins) == 1
+
+
+# What both rows say for an admission this call did not run under. The store
+# that admitted the key may have lost an earlier attempt that fired, so the
+# settle waits on the effect's target, as for any unknown key.
+_RECONCILE_AT_THE_TARGET = (
+    "this call did not run the effect",
+    "may have lost an earlier attempt under it",
+    "look for the effect at its target, whatever key it went under, before any settle",
+    "settle confirmed if it is there",
+    "rejected only if the target shows it did not happen and cannot still happen",
+    "when you cannot tell, leave the key unknown, do not run the effect, with a key or without one, "
+    "on this store or another, and report the key",
+    "the named reconciler settles it when one is named",
+)
+
+
+@pytest.mark.parametrize(
+    ("held", "then"),
+    [
+        (False, "only after a rejected settle, re-decide under a new key on a durable store: this one admits "
+         "every key without a durable record"),
+        (True, "only after a rejected settle, reacquire, re-decide and use a new key"),
+    ],
+    ids=["not-durable", "under-a-hold"],
+)
+def test_an_admission_the_effect_did_not_run_under_sends_the_caller_to_the_target_first(
+    held: bool, then: str
+) -> None:
+    """This call did not run the effect, but the store that admitted the key
+    may have lost an earlier attempt that fired. Neither message tells the
+    caller to settle ``rejected``, or to take a new key, before it has looked
+    for the effect at its target."""
+    admitted = EffectBeginAdmitted(_stub_record(_KEY), durable=held)
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=admitted)
+
+    with pytest.raises(CoherenceError) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    message = str(raised.value)
+    assert type(raised.value) is (StaleView if held else EffectNotRun)
+    for words in (*_RECONCILE_AT_THE_TARGET, then):
+        assert words in message, words
+    before_the_check = message[: message.index("look for the effect at its target")]
+    assert "rejected" not in before_the_check and "new key" not in before_the_check
+    assert "settle the record rejected" not in message
 
 
 @pytest.mark.parametrize(

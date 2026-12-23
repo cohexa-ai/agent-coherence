@@ -354,3 +354,65 @@ def test_the_headline_example_runs_and_records_each_input_with_its_registration(
         read.member.version,
         read.member.registration,
     )
+
+
+_WITH_A_KEY_HEADING = "#### With a key"
+_NOT_DURABLE_ROW = "| admitted a record that would not survive a coordinator restart"
+_HELD_RECORDED_ROW = "| `recorded` | the key has a record."
+_LOOK_AT_THE_TARGET = "look for the effect at its target, whatever key it went under, before any settle"
+
+
+def _with_a_key(guide: str) -> str:
+    """The API reference's keyed ``gate()`` subsection, up to the next heading."""
+    assert f"\n{_WITH_A_KEY_HEADING}\n" in guide, "the guide has no keyed gate() subsection"
+    body = guide.split(f"\n{_WITH_A_KEY_HEADING}\n", 1)[1]
+    return re.split(r"\n#{2,4} ", body, maxsplit=1)[0]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "then"),
+    [
+        (
+            _NOT_DURABLE_ROW,
+            "Only after a `rejected` settle, re-decide under a new key on a durable store: this one admits every "
+            "key without a durable record",
+        ),
+        (_HELD_RECORDED_ROW, "Only after a `rejected` settle, reacquire, re-decide and use a new key"),
+    ],
+    ids=["not-durable", "admitted-under-a-hold"],
+)
+def test_a_keyed_admission_the_effect_did_not_run_under_is_reconciled_at_the_target_first(
+    guide: str, prefix: str, then: str
+) -> None:
+    """A begin admitted without durability, or under a HOLD, is this call's
+    record, and the effect did not run. The store that admitted it may have
+    lost an earlier attempt that fired, so neither row sends a reader to
+    settle ``rejected``, or to a new key, before looking at the target."""
+    (row,) = _rows_starting(_with_a_key(guide), prefix)
+    for words in (
+        "the effect did not run",
+        "may have lost an earlier attempt under",
+        _LOOK_AT_THE_TARGET,
+        "settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen",
+        "when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, "
+        "on this store or another, and report the key",
+        "The named reconciler settles it when one is named",
+        _REJECTED_LINK,
+        then,
+    ):
+        assert words in row, words
+    before_the_check = row[: row.index(_LOOK_AT_THE_TARGET)]
+    assert "rejected" not in before_the_check and "new key" not in before_the_check
+    assert "settle it `rejected`" not in row and "settle it rejected" not in row
+
+
+def test_the_keyed_gate_subsection_tells_a_reader_to_branch_on_the_answer(guide: str) -> None:
+    """``recorded`` covers a record this call began and one an earlier
+    attempt holds, so the subsection says never to settle from ``key_state``
+    alone, gives the admit table a ``begin_outcome`` column, and names both
+    answer types in the HOLD's ``recorded`` row."""
+    subsection = _with_a_key(guide)
+    assert "Never choose a settle from `key_state` alone" in subsection
+    assert "| The begin | `key_state` | `begin_outcome` | What to do |" in subsection
+    (held_row,) = _rows_starting(subsection, _HELD_RECORDED_ROW)
+    assert "`EffectBeginAdmitted`" in held_row and "`EffectBeginRefused`" in held_row

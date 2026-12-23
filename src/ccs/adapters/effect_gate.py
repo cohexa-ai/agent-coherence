@@ -53,8 +53,9 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, AsyncGenerator, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -374,25 +375,80 @@ def _builds_lazily(target: object) -> bool:
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     """Run ``effect`` under its begun record, dropping what it returns.
 
-    A coroutine or a generator returned here never runs its body, so it is
-    closed, so it cannot run later and warns of nothing, and refused; an
-    unstarted async generator has nothing to close. The call itself ran and
-    may have done work before it returned, so the record stays ``unknown``,
-    for the caller to settle by what the effect's target shows -- never
-    ``rejected`` on this error alone. A scheduled task or future is not
-    refused: its work is already on its way.
+    A coroutine, a generator or an async generator returned here never runs
+    its body, so it is closed, so it cannot run later and warns of nothing,
+    and refused. The call itself ran and may have done work before it
+    returned, so the record stays ``unknown``, for the caller to settle by
+    what the effect's target shows -- never ``rejected`` on this error alone.
+    A scheduled task or future is not refused: its work is already on its
+    way. A cleanup that fails to close, with an error or a
+    ``CancelledError``, is the cause of the same refusal, so the caller
+    always gets the recovery this error carries.
     """
     returned = effect(decision)
-    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
-        returned.close()
-    elif not inspect.isasyncgen(returned):
-        return
-    raise TypeError(
+    try:
+        lazy = _close_lazy(returned)
+    except BaseException as close_error:
+        if not _is_cleanup_failure(close_error):
+            raise
+        raise _lazy_refusal(returned) from close_error
+    if lazy:
+        raise _lazy_refusal(returned)
+
+
+def _is_cleanup_failure(error: BaseException) -> bool:
+    """Whether ``error``, raised while closing what ``effect`` returned, is
+    the effect's own cleanup failing: any ``Exception``, or a
+    ``CancelledError``. ``gate()`` is a plain call that awaits nothing, so
+    no cancellation of the caller's task can reach it here; a
+    ``CancelledError`` comes from the cleanup itself, such as one that
+    awaits a cancelled future. ``KeyboardInterrupt`` and ``SystemExit``
+    propagate. ``asyncio`` is looked up, not imported: no ``CancelledError``
+    exists unless it was imported."""
+    asyncio = sys.modules.get("asyncio")
+    cancelled = asyncio is not None and isinstance(error, asyncio.CancelledError)
+    return isinstance(error, Exception) or cancelled
+
+
+def _lazy_refusal(returned: object) -> TypeError:
+    """The refusal of a lazy object ``effect`` returned, with its recovery."""
+    return TypeError(
         f"gate() with idempotency_key= drops what effect= returns, so effect= must "
         f"do its work when called; it returned {type(returned).__name__!r}, which "
         "is not run. effect= may have done work before it returned, so the key's "
         "record stays unknown: settle it by what the effect's target shows"
     )
+
+
+def _close_lazy(returned: object) -> bool:
+    """Close ``returned`` if it is a coroutine, a generator or an async
+    generator, so its body cannot run later; return whether it was one."""
+    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
+        returned.close()
+    elif inspect.isasyncgen(returned):
+        _close_async_generator(returned)
+    else:
+        return False
+    return True
+
+
+def _close_async_generator(stream: AsyncGenerator[object, None]) -> None:
+    """Close ``stream`` without an event loop, as ``generator.close()``
+    closes a generator. Unstarted, as a plain call returns it, its
+    ``aclose()`` ends at the first step and runs none of its body. One the
+    call itself started may await in its cleanup, which needs a loop: that
+    await gets ``GeneratorExit``, so the cleanup ends here on every Python
+    version and none of it runs later. A cleanup that catches
+    ``GeneratorExit`` and awaits again cannot be ended here: this raises
+    ``RuntimeError``, as ``generator.close()`` does for a generator that
+    ignores it."""
+    closing = stream.aclose()
+    try:
+        closing.send(None)
+        closing.throw(GeneratorExit)
+    except StopIteration:
+        return
+    raise RuntimeError("async generator ignored GeneratorExit")
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
@@ -618,6 +674,18 @@ _ADMITTED_NOT_DURABLE = "admitted, not durable"
 _ADMITTED_UNDER_HOLD = "admitted under a hold"
 _BEGIN_RAISED = "begin raised"
 _READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
+# This call did not run the effect, but that says nothing of the key's effect:
+# a store that admits the key may have lost an earlier attempt that fired. So
+# the settle waits on what the effect's target shows, as for any unknown key.
+_RECONCILE_AT_THE_TARGET = (
+    "may have lost an earlier attempt under it, so look for the effect at its "
+    "target, whatever key it went under, before any settle: settle confirmed "
+    "if it is there, rejected only if the target shows it did not happen and "
+    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "not run the effect, with a key or without one, on this store or another, "
+    "and report the key; the named reconciler settles it when one is named, "
+    "this volume otherwise"
+)
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
@@ -634,15 +702,17 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
     _ADMITTED_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        "the record would not survive a coordinator restart, so the effect did "
-        "not run: settle the record rejected with a digest of that, by the named "
-        "reconciler when one is named, then use a new key",
+        "this call did not run the effect, because the record would not survive "
+        "a coordinator restart; a store that admits the key "
+        f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
+        "under a new key on a durable store: this one admits every key without "
+        "a durable record",
     ),
     _ADMITTED_UNDER_HOLD: (
         KEY_STATE_RECORDED,
-        "the effect did not run: settle the record rejected with a digest of "
-        "that, by the named reconciler when one is named, then reacquire, "
-        "re-decide and use a new key",
+        "this call did not run the effect; a store that admits a held key, such "
+        f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
+        "after a rejected settle, reacquire, re-decide and use a new key",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,
