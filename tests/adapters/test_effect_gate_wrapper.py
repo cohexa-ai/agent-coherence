@@ -1921,10 +1921,21 @@ async def _send_async_generator(decision: str) -> AsyncIterator[None]:  # pragma
         _AsyncCallable(),
         _AsyncCallable().send,
         functools.partial(_send_async),
+        functools.partial(_AsyncCallable()),
+        functools.partial(functools.partial(_AsyncCallable())),
         _send_generator,
         _send_async_generator,
     ],
-    ids=["async-def", "async-call", "async-method", "partial", "generator", "async-generator"],
+    ids=[
+        "async-def",
+        "async-call",
+        "async-method",
+        "partial",
+        "partial-of-async-call",
+        "nested-partial",
+        "generator",
+        "async-generator",
+    ],
 )
 def test_a_keyed_coroutine_or_generator_function_is_refused_before_anything_is_read(
     effect: Callable[[str], object],

@@ -50,10 +50,11 @@ for fresh bytes, then re-decide and re-gate.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -339,13 +340,26 @@ def _refuse_lazy_effect(effect: Callable[[object], object]) -> None:
     coroutine or a generator: nothing would run under the key it begins. A
     plain function that returns one is caught after it ran, by
     :func:`_run_effect`."""
-    targets = (effect, getattr(type(effect), "__call__", None))
-    if any(_builds_lazily(target) for target in targets):
+    if any(_builds_lazily(target) for target in _call_targets(effect)):
         raise TypeError(
             "gate() with idempotency_key= drops what effect= returns, so effect= "
             "must do its work when called; it is a coroutine or generator "
             "function, whose call runs none of it. Nothing was read or begun"
         )
+
+
+def _call_targets(effect: object) -> Iterator[object]:
+    """Each object whose code runs when ``effect`` is called: the object and
+    its type's ``__call__``, through every ``functools.partial`` layer.
+    :mod:`inspect` unwraps a partial only down to a function or a bound
+    method, so a partial of an object with an ``async __call__`` looks like
+    a plain call to it."""
+    while True:
+        yield effect
+        yield getattr(type(effect), "__call__", None)
+        if not isinstance(effect, functools.partial):
+            return
+        effect = effect.func
 
 
 def _builds_lazily(target: object) -> bool:
