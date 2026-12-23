@@ -167,6 +167,22 @@ def test_identity_takes_no_session(capsys: pytest.CaptureFixture[str]) -> None:
     assert stopped.value.code == _EXIT_USAGE
 
 
+def test_the_settle_help_says_rejected_only_when_the_effect_cannot_still_happen(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The reconciler's operator reads ``--help``, not the guide: a key a
+    lookup found nothing for may still be fired by a worker that is running,
+    or by a call already sent, so the help names both."""
+    with pytest.raises(SystemExit) as stopped:
+        coherence_effect.settle_main(["--help"])
+
+    shown = " ".join(capsys.readouterr().out.split())
+    assert stopped.value.code == 0
+    assert "only when it did not happen and cannot still happen" in shown
+    assert "no worker that may fire it is still running" in shown
+    assert "no call already sent can still land" in shown
+
+
 def test_the_printed_identity_starts_a_coordinator_and_the_raw_session_refuses_it(
     git_workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
