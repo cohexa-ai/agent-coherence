@@ -16,6 +16,8 @@ sleep.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import copy
 import functools
 import gc
@@ -26,8 +28,9 @@ import os
 import pickle
 import time
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
@@ -1976,6 +1979,144 @@ def test_an_effect_that_did_its_work_before_returning_a_generator_leaves_the_key
     assert (sent, len(stub.begins)) == (["charge"], 1)
     assert "may have done work" in str(raised.value)
     assert "without running" not in str(raised.value)
+
+
+async def _drain(stream: AsyncIterator[object]) -> None:
+    async for _ in stream:
+        pass
+
+
+def test_an_async_generator_an_effect_returned_and_kept_never_runs_after_the_gate_raised() -> None:
+    """What ``effect`` returned is closed before the gate raises, even when
+    the effect kept it, so it cannot run after the caller settled the key by
+    what the effect's target showed."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[AsyncIterator[None]] = []
+
+    async def deliver() -> AsyncIterator[None]:
+        ran.append("delivered")
+        yield
+
+    def send(decision: str) -> object:
+        kept.append(deliver())
+        return kept[0]
+
+    with pytest.raises(TypeError, match="may have done work") as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+    asyncio.run(_drain(kept[0]))
+
+    assert (ran, refused.value.__cause__) == ([], None)
+
+
+def _started(stream: AsyncIterator[None]) -> AsyncIterator[None]:
+    """``stream`` driven to its first ``yield``, as an effect could drive it."""
+    with contextlib.suppress(StopIteration):
+        stream.__anext__().send(None)  # type: ignore[attr-defined]
+    return stream
+
+
+def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_raises() -> None:
+    """One the effect drove to its first ``yield`` may await in its cleanup,
+    which needs an event loop the gate does not run: the await gets
+    ``GeneratorExit``, so the cleanup ends before the gate raises, on every
+    Python version, and none of it runs later."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[AsyncIterator[None]] = []
+
+    async def deliver() -> AsyncIterator[None]:
+        try:
+            ran.append("started")
+            yield
+        finally:
+            try:
+                await asyncio.sleep(0)
+            except GeneratorExit:
+                ran.append("cleanup stopped")
+                raise
+            ran.append("cleaned up")
+
+    def send(decision: str) -> object:
+        kept.append(_started(deliver()))
+        return kept[0]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="may have done work"):
+            gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+        ended = list(ran)
+        assert kept[0].ag_frame is None  # type: ignore[attr-defined]
+        with contextlib.suppress(RuntimeError):  # 3.10 and 3.11 still mark it running
+            asyncio.run(_drain(kept[0]))
+        kept.clear()
+        gc.collect()
+
+    assert ended == ran == ["started", "cleanup stopped"]
+    assert [str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)] == []
+
+
+def _ignores_generator_exit(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        try:
+            yield
+        except GeneratorExit:
+            ran.append("ran on")
+
+
+async def _awaits_after_generator_exit(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        try:
+            await asyncio.sleep(0)
+        except GeneratorExit:
+            await asyncio.sleep(0)
+            ran.append("ran on")
+
+
+async def _cleanup_raises(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        raise ValueError("cleanup failed")
+
+
+def _started_sync(stream: Iterator[None]) -> Iterator[None]:
+    next(stream)
+    return stream
+
+
+@pytest.mark.parametrize(
+    ("make", "start", "cause"),
+    [
+        (_ignores_generator_exit, _started_sync, RuntimeError),
+        (_awaits_after_generator_exit, _started, RuntimeError),
+        (_cleanup_raises, _started, ValueError),
+    ],
+    ids=["generator-ignores-exit", "async-generator-ignores-exit", "cleanup-raises"],
+)
+def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type
+) -> None:
+    """A started generator whose cleanup cannot be ended here, or raises,
+    is still refused with ``TypeError`` and its recovery; the cleanup's own
+    error is the cause. The key was begun, so its record stays ``unknown``."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    ran: list[str] = []
+    kept: list[object] = []
+
+    def send(decision: str) -> object:
+        kept.append(start(make(ran)))
+        return kept[0]
+
+    with pytest.raises(TypeError, match="record stays unknown") as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
+
+    assert isinstance(refused.value.__cause__, cause)
+    assert (ran, len(stub.begins)) == ([], 1)
 
 
 def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(

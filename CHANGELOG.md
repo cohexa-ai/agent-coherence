@@ -45,7 +45,11 @@ policy does not cover, such as deletes and replication.
   the hold's `StaleView` says what the key holds in `key_state`, one of
   `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a
   begin only after a forward move of the version or the ownership generation,
-  which stores nothing. Without the keywords, `gate()` is unchanged. The
+  which stores nothing. With a key, `effect` must do its work when called: a
+  coroutine, generator or async generator function is refused before
+  anything is read; when a plain function returns one of those objects,
+  `gate()` closes it, so it never runs, raises `TypeError` and leaves the
+  key's record `unknown`. Without the keywords, `gate()` is unchanged. The
   guide's [`gate()`](docs/guide.md#with-a-key) section describes the states
   and what to do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a

@@ -54,7 +54,7 @@ import functools
 import inspect
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, AsyncGenerator, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -374,25 +374,63 @@ def _builds_lazily(target: object) -> bool:
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     """Run ``effect`` under its begun record, dropping what it returns.
 
-    A coroutine or a generator returned here never runs its body, so it is
-    closed, so it cannot run later and warns of nothing, and refused; an
-    unstarted async generator has nothing to close. The call itself ran and
-    may have done work before it returned, so the record stays ``unknown``,
-    for the caller to settle by what the effect's target shows -- never
-    ``rejected`` on this error alone. A scheduled task or future is not
-    refused: its work is already on its way.
+    A coroutine, a generator or an async generator returned here never runs
+    its body, so it is closed, so it cannot run later and warns of nothing,
+    and refused. The call itself ran and may have done work before it
+    returned, so the record stays ``unknown``, for the caller to settle by
+    what the effect's target shows -- never ``rejected`` on this error alone.
+    A scheduled task or future is not refused: its work is already on its
+    way. A cleanup that fails to close is the cause of the same refusal, so
+    the caller always gets the recovery this error carries.
     """
     returned = effect(decision)
-    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
-        returned.close()
-    elif not inspect.isasyncgen(returned):
-        return
-    raise TypeError(
+    try:
+        lazy = _close_lazy(returned)
+    except Exception as close_error:  # the effect's own cleanup: any error
+        raise _lazy_refusal(returned) from close_error
+    if lazy:
+        raise _lazy_refusal(returned)
+
+
+def _lazy_refusal(returned: object) -> TypeError:
+    """The refusal of a lazy object ``effect`` returned, with its recovery."""
+    return TypeError(
         f"gate() with idempotency_key= drops what effect= returns, so effect= must "
         f"do its work when called; it returned {type(returned).__name__!r}, which "
         "is not run. effect= may have done work before it returned, so the key's "
         "record stays unknown: settle it by what the effect's target shows"
     )
+
+
+def _close_lazy(returned: object) -> bool:
+    """Close ``returned`` if it is a coroutine, a generator or an async
+    generator, so its body cannot run later; return whether it was one."""
+    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
+        returned.close()
+    elif inspect.isasyncgen(returned):
+        _close_async_generator(returned)
+    else:
+        return False
+    return True
+
+
+def _close_async_generator(stream: AsyncGenerator[object, None]) -> None:
+    """Close ``stream`` without an event loop, as ``generator.close()``
+    closes a generator. Unstarted, as a plain call returns it, its
+    ``aclose()`` ends at the first step and runs none of its body. One the
+    call itself started may await in its cleanup, which needs a loop: that
+    await gets ``GeneratorExit``, so the cleanup ends here on every Python
+    version and none of it runs later. A cleanup that catches
+    ``GeneratorExit`` and awaits again cannot be ended here: this raises
+    ``RuntimeError``, as ``generator.close()`` does for a generator that
+    ignores it."""
+    closing = stream.aclose()
+    try:
+        closing.send(None)
+        closing.throw(GeneratorExit)
+    except StopIteration:
+        return
+    raise RuntimeError("async generator ignored GeneratorExit")
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
