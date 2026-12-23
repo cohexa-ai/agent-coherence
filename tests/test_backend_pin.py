@@ -12,6 +12,7 @@ no driver and no store.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import re
@@ -35,7 +36,7 @@ from ccs.adapters.claude_code.backend_pin import (
     stamp_of,
     write_pin,
 )
-from ccs.core.exceptions import BIND_CAUSE_PIN_UNREADABLE, BackendBindRefused
+from ccs.core.exceptions import BIND_CAUSE_PIN_UNREADABLE, BIND_CAUSE_STORE_REFUSED, BackendBindRefused
 from tests.workspace_pin_helpers import pin_for
 
 _TENANT = "ws-" + "0123456789abcdef" * 2
@@ -208,3 +209,32 @@ def test_a_machine_id_where_present_feeds_the_stamp(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(backend_pin, "MACHINE_ID_FILE", machine_id)
     assert host_stamp() == stamp_of(HostIdentity("4f1d0c2e9a7b4e1f8d3c6b5a49372819", socket.gethostname()))
     assert host_stamp() != stamp_of(HostIdentity("", socket.gethostname()))
+
+
+def test_write_pin_never_replaces_an_existing_pin(tmp_path: Path) -> None:
+    first = pin_for(tmp_path)
+    write_pin(tmp_path, first)
+    second = replace(pin_for(tmp_path), tenant="ws-" + "f" * 32)
+    with pytest.raises(BackendBindRefused) as info:
+        write_pin(tmp_path, second)
+    err = info.value
+    assert err.cause == BIND_CAUSE_STORE_REFUSED
+    assert read_pin(tmp_path) == first
+    assert str(pin_path(tmp_path)) in err.detail and "after draining" in err.detail
+    assert not any(word in err.detail.lower() for word in ("delete", "drop", "state.db"))
+    assert [entry.name for entry in pin_path(tmp_path).parent.iterdir()] == [PIN_FILE_NAME]
+
+
+def test_write_pin_publishes_without_hard_links(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def no_link(src: object, dst: object, **kwargs: object) -> None:
+        raise OSError(errno.EPERM, "hard links not supported")
+
+    monkeypatch.setattr(backend_pin.os, "link", no_link)
+    first = pin_for(tmp_path)
+    write_pin(tmp_path, first)
+    assert read_pin(tmp_path) == first
+    second = replace(first, tenant="ws-" + "f" * 32)
+    with pytest.raises(BackendBindRefused):
+        write_pin(tmp_path, second)
+    assert read_pin(tmp_path) == first
+    assert [entry.name for entry in pin_path(tmp_path).parent.iterdir()] == [PIN_FILE_NAME]

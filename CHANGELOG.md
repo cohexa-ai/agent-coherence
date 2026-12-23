@@ -79,6 +79,8 @@ policy does not cover, such as deletes and replication.
 
 ### Fixed
 
+- **A first Postgres start that loses the workspace pin race is refused instead of overwriting the winner's pin ([#800](https://github.com/cohexa-ai/agent-coherence/issues/800)).** Two first starts in one workspace could both write `.coherence/registry-backend.json` with `os.replace`, so the last write won and the other start kept serving from a store its pin no longer named. Now the pin is published without replacing an existing one, with an exclusive-create fallback for file systems without hard links, and the losing start is refused `store_refused` with the winner's pin left unchanged.
+
 - **No policy entry stops the policy loading, whatever its value.** An
   entry that is not a string is recorded by its type name, such as `<int>`,
   and never converted to text. A file holding a value PyYAML's safe

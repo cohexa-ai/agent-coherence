@@ -878,8 +878,9 @@ Postgres ([The workspace pin](guide.md#the-workspace-pin)).
 |---|---|---|---|
 | Backend pin | `<workspace>/.coherence/registry-backend.json` | `0600` | The pin's format, `postgres`, the workspace's tenant, the workspace root as the disk spells it, a host stamp (the SHA-256 of the machine id and the hostname, never either one) and the bound store's id. Never the URL, the user or the password |
 
-A start writes it through a private temporary file renamed into place, syncing
-both, so a reader finds no pin or the whole pin. It is never rewritten, and
+A start publishes it through a private temporary file without replacing an
+existing pin, syncing the file and its directory, so a reader finds no pin or
+the whole pin and a later first start that loses the race is refused. It is never rewritten, and
 nothing in the library removes it. A start reads it without following a
 link, and refuses one that is a link, not a regular file, or not exactly a
 pin it would write (`pin_unreadable`). The store's id is the one every
