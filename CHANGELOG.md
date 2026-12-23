@@ -49,10 +49,14 @@ policy does not cover, such as deletes and replication.
   coroutine, generator or async generator function is refused before
   anything is read; when a plain function returns one of those objects,
   `gate()` closes it, so an unstarted one never runs, raises `TypeError` and
-  leaves the key's record `unknown`. Without the keywords, `gate()` is
-  unchanged. The guide's [`gate()`](docs/guide.md#with-a-key) section
-  describes the states and what to do in each, and what a key does not
-  prove.
+  leaves the key's record `unknown`. When the call begins a record and does
+  not run the effect under it, as when the record is not durable, look for
+  the effect at its target, whatever key it went under, before settling the
+  key: the store that admitted the key may have lost an earlier attempt that
+  fired. Without the keywords,
+  `gate()` is unchanged. The guide's [`gate()`](docs/guide.md#with-a-key)
+  section describes the states and what to do in each, and what a key does
+  not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input

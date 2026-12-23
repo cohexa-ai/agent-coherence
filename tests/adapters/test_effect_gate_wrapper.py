@@ -1814,7 +1814,7 @@ def test_a_non_durable_admission_does_not_run_the_effect() -> None:
     """The coordinator admitted the key but its record would not survive a
     restart (a Postgres server with fsync off, or a SQLite store kept in
     memory), so the effect does not run. The admission is the answer the
-    caller reads, so it can tell this record is its own to settle."""
+    caller reads, so it can tell this call began the record."""
     record = _stub_record(_KEY)
     admitted = EffectBeginAdmitted(record, durable=False)
     fired: list[str] = []
@@ -2555,7 +2555,9 @@ def test_a_keyed_hold_that_sends_no_begin_keeps_its_message_bytes() -> None:
 def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     """A store restored from an older copy can admit a held member's begin.
     The HOLD still wins: the effect does not run, and the admission is the
-    answer the caller reads, so it settles that record rejected."""
+    answer the caller reads, so it knows this call began the record; the
+    key is settled, by the named reconciler when one is named, only once the
+    effect's target shows what happened."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 6, 7)])
 
     exc = _held_stub(stub)
@@ -2564,6 +2566,52 @@ def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     assert type(exc.begin_outcome) is EffectBeginAdmitted
     assert exc.begin_outcome.record.key == _KEY  # type: ignore[attr-defined]
     assert len(stub.begins) == 1
+
+
+# What both rows say for an admission this call did not run under. The store
+# that admitted the key may have lost an earlier attempt that fired, so the
+# settle waits on the effect's target, as for any unknown key.
+_RECONCILE_AT_THE_TARGET = (
+    "this call did not run the effect",
+    "may have lost an earlier attempt under it",
+    "look for the effect at its target, whatever key it went under, before any settle",
+    "settle confirmed if it is there",
+    "rejected only if the target shows it did not happen and cannot still happen",
+    "when you cannot tell, leave the key unknown, do not run the effect, with a key or without one, "
+    "on this store or another, and report the key",
+    "the named reconciler settles it when one is named",
+)
+
+
+@pytest.mark.parametrize(
+    ("held", "then"),
+    [
+        (False, "only after a rejected settle, re-decide under a new key on a durable store: this one admits "
+         "every key without a durable record"),
+        (True, "only after a rejected settle, reacquire, re-decide and use a new key"),
+    ],
+    ids=["not-durable", "under-a-hold"],
+)
+def test_an_admission_the_effect_did_not_run_under_sends_the_caller_to_the_target_first(
+    held: bool, then: str
+) -> None:
+    """This call did not run the effect, but the store that admitted the key
+    may have lost an earlier attempt that fired. Neither message tells the
+    caller to settle ``rejected``, or to take a new key, before it has looked
+    for the effect at its target."""
+    admitted = EffectBeginAdmitted(_stub_record(_KEY), durable=held)
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=admitted)
+
+    with pytest.raises(CoherenceError) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    message = str(raised.value)
+    assert type(raised.value) is (StaleView if held else EffectNotRun)
+    for words in (*_RECONCILE_AT_THE_TARGET, then):
+        assert words in message, words
+    before_the_check = message[: message.index("look for the effect at its target")]
+    assert "rejected" not in before_the_check and "new key" not in before_the_check
+    assert "settle the record rejected" not in message
 
 
 @pytest.mark.parametrize(

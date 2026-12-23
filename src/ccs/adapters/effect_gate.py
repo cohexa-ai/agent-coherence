@@ -674,6 +674,18 @@ _ADMITTED_NOT_DURABLE = "admitted, not durable"
 _ADMITTED_UNDER_HOLD = "admitted under a hold"
 _BEGIN_RAISED = "begin raised"
 _READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
+# This call did not run the effect, but that says nothing of the key's effect:
+# a store that admits the key may have lost an earlier attempt that fired. So
+# the settle waits on what the effect's target shows, as for any unknown key.
+_RECONCILE_AT_THE_TARGET = (
+    "may have lost an earlier attempt under it, so look for the effect at its "
+    "target, whatever key it went under, before any settle: settle confirmed "
+    "if it is there, rejected only if the target shows it did not happen and "
+    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "not run the effect, with a key or without one, on this store or another, "
+    "and report the key; the named reconciler settles it when one is named, "
+    "this volume otherwise"
+)
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
@@ -690,15 +702,17 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
     _ADMITTED_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        "the record would not survive a coordinator restart, so the effect did "
-        "not run: settle the record rejected with a digest of that, by the named "
-        "reconciler when one is named, then use a new key",
+        "this call did not run the effect, because the record would not survive "
+        "a coordinator restart; a store that admits the key "
+        f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
+        "under a new key on a durable store: this one admits every key without "
+        "a durable record",
     ),
     _ADMITTED_UNDER_HOLD: (
         KEY_STATE_RECORDED,
-        "the effect did not run: settle the record rejected with a digest of "
-        "that, by the named reconciler when one is named, then reacquire, "
-        "re-decide and use a new key",
+        "this call did not run the effect; a store that admits a held key, such "
+        f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
+        "after a rejected settle, reacquire, re-decide and use a new key",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,
