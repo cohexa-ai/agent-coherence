@@ -103,6 +103,26 @@ HOLD_REASONS: frozenset[str] = frozenset(
     }
 )
 
+# What a keyed ``gate()`` call that did not run its effect tells about the key
+# (``key_state`` on its ``StaleView`` hold or its ``EffectNotRun``). Not
+# reasons: a begin refusal's own reason rides ``begin_outcome.reason``, so these
+# never join a ``*_REASONS`` set. Matched by value, never by a message.
+#
+# - NOT_CHECKED: no begin was sent, so the key is as it was before the call.
+# - FRESH: begin found the basis stale and stored nothing; the key stays fresh.
+# - RECORDED: the key has a record. ``begin_outcome`` says whose: an admission
+#   means this call began it and the effect did not run; a refusal means an
+#   earlier attempt holds it.
+# - UNKNOWN: begin raised, so whether a record exists is unknown. Conservative:
+#   it also covers a begin that never left this process.
+KEY_STATE_NOT_CHECKED = "not_checked"
+KEY_STATE_FRESH = "fresh"
+KEY_STATE_RECORDED = "recorded"
+KEY_STATE_UNKNOWN = "unknown"
+KEY_STATES: frozenset[str] = frozenset(
+    {KEY_STATE_NOT_CHECKED, KEY_STATE_FRESH, KEY_STATE_RECORDED, KEY_STATE_UNKNOWN}
+)
+
 # Basis-check hold reasons. A basis check holds for the seven reasons below; the
 # fence's four are reused by value (one string, one meaning). Two of the basis
 # check's own say the member's path no longer names the thing that was read:
@@ -1580,6 +1600,36 @@ class StaleView(CoherenceError):
     #: instances AND when the coordinator never confirmed a generation.
     expected_generation: int | None = None
     current_generation: int | None = None
+    #: Set only on a hold raised by ``gate()`` with ``idempotency_key=``:
+    #: whether the key was checked and what it holds (a ``KEY_STATE_*`` value),
+    #: and the begin's answer when one was asked for (an
+    #: ``EffectBeginAdmitted`` or ``EffectBeginRefused``). ``None`` everywhere
+    #: else. Typed ``object`` because this module cannot import the outcome
+    #: types. The answer holds the key and its owner, so never log it as it is.
+    key_state: str | None = None
+    begin_outcome: object = None
+
+
+class EffectNotRun(CoherenceError):
+    """``gate()`` with ``idempotency_key=`` passed its fence but did not run the
+    effect, because the begin did not admit a durable record for the key.
+
+    ``key_state`` is a ``KEY_STATE_*`` value: ``fresh`` (the basis moved after
+    the read and nothing was stored), ``recorded`` (the key has a record) or
+    ``unknown`` (the begin raised; its exception is ``__cause__``).
+    ``begin_outcome`` is the begin's answer, ``None`` when it raised: an
+    ``EffectBeginAdmitted`` that was not durable, or an
+    ``EffectBeginRefused``. ``record`` is the record that answer carries, or
+    ``None``. Branch on ``key_state`` and the answer's type, never on the
+    message, which names only the path and the recovery.
+
+    The answer and the record hold the key and its owner, so never log them
+    as they are. The three attributes pickle with the error; ``__cause__``
+    does not cross a process boundary."""
+
+    key_state: str | None = None
+    begin_outcome: object = None
+    record: object = None
 
 
 class CommitLanding(StaleView):
