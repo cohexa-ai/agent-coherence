@@ -5907,10 +5907,10 @@ def _reported_registration(snapshot: Artifact | None) -> str | None:
     A row's registration is its id in canonical dashed form, on either store
     the coordinator keeps its state in: every row it registers gets a fresh
     one, so a path deleted and registered again reports a new registration.
-    ``None`` when no row snapshot
-    backs the version, or when the row records no content claim: the version
-    then vouches for no bytes, and only a commit of the file records some, so a
-    caller is told so rather than handed a token it would record."""
+    ``None`` when no row snapshot backs the version, or when the row records no
+    content claim: the version then vouches for no bytes, and only a commit of
+    the file records some, so a caller is told so rather than handed a token it
+    would record."""
     if snapshot is None or not coordinator_holds_content_claim(snapshot.content_hash):
         return None
     return row_registration(snapshot.id)
