@@ -150,6 +150,21 @@ policy does not cover, such as deletes and replication.
   The old text named a backend migration, but the same drain runs before a
   key rotation, and nothing restarts the coordinator by itself afterwards. The
   status and the refused routes are unchanged.
+- **The docs say when an effect identity may be shared and when a key may be
+  settled `rejected`.** The guide told callers to derive the owner from "a
+  name the caller keeps" and to settle a key `rejected` when the provider had
+  no record of the effect. A pool of workers could then share one owner, and
+  one worker could settle `rejected` a key another was still firing, so the
+  next attempt fired the effect a second time. The guide now says an identity
+  that begins keys is used by one process at a time, that a second worker
+  handed the same job uses its own identity and the same key, and that a key
+  is settled `rejected` only when its effect did not happen and cannot still
+  happen. That rule has its own
+  [subsection](docs/guide.md#settling-a-key-rejected), which the refusal
+  rows, the reconciler's section and the MCP section link to. The MCP
+  server's instructions and `swg_effect_settle` description, and the
+  `agent-coherence-effect-settle` help, say the same. The effect-outcome
+  record itself is unchanged.
 
 ### Security
 

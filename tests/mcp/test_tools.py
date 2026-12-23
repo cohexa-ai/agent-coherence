@@ -293,6 +293,27 @@ def test_the_instructions_gloss_check_key_and_begin_again_without_a_path_to_a_se
     assert "after a lost settle, an admitted begin means the record was lost: do not fire again" in instructions
 
 
+def test_the_effect_text_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
+    """Every caller of one server shares its owner, so a key this server
+    began may be another caller's, still firing. The instructions, the
+    ``reconcile`` gloss and the settle description each say that a key is
+    settled rejected only when its effect cannot still happen, and the
+    instructions say to report a key the agent cannot account for."""
+    instructions = _flat(INSTRUCTIONS)
+    effect_record = instructions[instructions.index("EFFECT RECORD:") : instructions.index("WRITE HOLDS")]
+    assert "Every caller of this server shares one owner for its effect keys" in effect_record
+    assert "a timeout or a missing answer is not proof" in effect_record
+    assert "report the key instead of settling it" in effect_record
+    verbs = instructions[instructions.index("The effect tools' verbs") :]
+    reconcile = verbs[verbs.index(" reconcile: ") : verbs.index(" effect_done: ")]
+    assert "rejected only if it did not happen and cannot still happen" in reconcile
+    assert "another caller of this server, or another attempt of this session" in reconcile
+    settle = _registered_descriptions()["swg_effect_settle"]
+    assert "rejected only if it did not happen and cannot still happen" in settle
+    assert "another caller of this server, or another attempt of this session" in settle
+    assert "rejected if it did not," not in settle
+
+
 #: FROZEN duplicates of what the registered ``swg_status`` description must
 #: name (never imported from the code under test): the session's
 #: ``principal_claim`` with its five values, and the two coordinator counters.
