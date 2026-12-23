@@ -36,6 +36,18 @@ policy does not cover, such as deletes and replication.
 
 ### Added
 
+- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the
+  key's record, never the effect's value.** With both, the effect runs only
+  under a record of the key begun before it with the read it was decided
+  from, and only when that record is durable; the call returns the record in
+  state `unknown`, for you to settle once you know the effect's outcome. When
+  the effect does not run, `EffectNotRun` (new in `ccs.core.exceptions`) or
+  the hold's `StaleView` says what the key holds in `key_state`, one of
+  `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a
+  begin only after a forward move of the version or the ownership generation,
+  which stores nothing. Without the keywords, `gate()` is unchanged. The
+  guide's [`gate()`](docs/guide.md#with-a-key) section describes the states
+  and what to do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input

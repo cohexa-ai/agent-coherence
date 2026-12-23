@@ -38,6 +38,11 @@ Honest scope:
 - **Single-artifact read-set.** Gating on several mutually-consistent inputs is
   the shipped in-process ``CoordinatorService.effect_gate`` (a coherent cut), not
   this wrapper.
+- **A record of the attempt, not of the effect.** With ``idempotency_key=`` the
+  effect runs only under a record of the key begun before it, and the call
+  returns that record ``unknown``. The library never observes the effect's
+  target: ``confirmed`` is the caller's evidence, and the re-validate -> fire
+  window is the same as without a key.
 
 The HOLD is *raised* (a drop-in guard). Recover with ``volume.reacquire(path)``
 for fresh bytes, then re-decide and re-gate.
@@ -45,10 +50,19 @@ for fresh bytes, then re-decide and re-gate.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import os
-from typing import TYPE_CHECKING, Callable, TypeVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
 
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
     HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_GENERATION_UNCONFIRMED,
     HOLD_GRANT_PREEMPTED,
@@ -58,15 +72,28 @@ from ccs.core.exceptions import (
     HOLD_SPLIT_PAIR,
     HOLD_VERSION_MOVED,
     HOLD_VERSION_UNCONFIRMED,
+    KEY_STATE_FRESH,
+    KEY_STATE_NOT_CHECKED,
+    KEY_STATE_RECORDED,
+    KEY_STATE_UNKNOWN,
     SPLIT_PAIR_REASON,
+    CoherenceError,
+    EffectNotRun,
     InvariantViolationError,
     StaleView,
 )
 from ccs.core.fence import classify_hold
-from ccs.core.types import FenceComparands
+from ccs.core.types import (
+    EffectBeginAdmitted,
+    EffectRecord,
+    FenceComparands,
+    check_effect_key,
+    check_payload_digest,
+)
 
 if TYPE_CHECKING:
     from ccs.adapters.coherent_volume import CoherentVolume
+    from ccs.core.effect_wire import BeginOutcome
 
 _Decision = TypeVar("_Decision")
 _Result = TypeVar("_Result")
@@ -78,7 +105,9 @@ def gate(
     *,
     decide: Callable[[bytes], _Decision],
     effect: Callable[[_Decision], _Result],
-) -> _Result:
+    idempotency_key: str | None = None,
+    payload_digest: str | None = None,
+) -> _Result | EffectRecord:
     """Fire ``effect`` only if ``path`` is unchanged from the version ``decide``
     saw AND the grant it was read under still stands; otherwise raise
     :class:`~ccs.core.exceptions.StaleView` before firing.
@@ -106,6 +135,20 @@ def gate(
        stale-status re-read HOLDs even with the pair unchanged.
     4. Otherwise fire ``effect(decision)`` and return its result.
 
+    With ``idempotency_key=`` and ``payload_digest=``, the effect runs under a
+    record of the key: the capture also asks for the registration of the row
+    it read, and step 4 first begins the key's record
+    (:meth:`CoherentVolume.effect_begin`) with that read as its one basis
+    member. ``effect`` runs only when the begin admits a durable record, and
+    the call returns that record, in state ``unknown``: the record says the
+    effect may have run, never that it did. Settle it with
+    :meth:`CoherentVolume.effect_settle` once the effect's own outcome is
+    known. A HOLD whose version or ownership generation moved forward, on a
+    read that reported a registration, also sends the begin: the store finds
+    that basis stale, so it stores nothing and answers by the key's record
+    when the key has one, and the HOLD says what the key holds
+    (``key_state``). Every other HOLD sends nothing.
+
     Escaping effects only, single-host, ordering-not-rollback. The
     re-validate -> fire window is unclosable for an escaping effect. For a write
     effect use ``volume.write_cas_at`` directly.
@@ -119,10 +162,19 @@ def gate(
         decide: ``(bytes) -> decision`` -- reads the captured bytes and returns a
             decision threaded to ``effect``.
         effect: ``(decision) -> result`` -- the escaping side effect, fired only
-            if the input is unchanged at the re-validate point.
+            if the input is unchanged at the re-validate point. With a key it
+            must do its work when called: its return value is dropped.
+        idempotency_key: the key the effect's record is kept under, 1 to 255
+            UTF-8 bytes with no NUL. Pass it with ``payload_digest``, or
+            neither.
+        payload_digest: the lowercase SHA-256 hex digest of the effect's
+            payload, computed by the caller; the payload never leaves this
+            process.
 
     Returns:
-        The value ``effect`` returned.
+        Without a key, the value ``effect`` returned. With one, the key's
+        :class:`~ccs.core.types.EffectRecord` in state ``unknown``, begun
+        before ``effect`` ran; never the value ``effect`` returned.
 
     Raises:
         StaleView: the input moved, vanished, or lost its grant between capture
@@ -136,18 +188,42 @@ def gate(
             for up to about a minute, the commit-landing bound; if it outlasts
             that, re-reading will not clear it: ``write()`` the bytes
             ``volume.reacquire(path)`` returned (or a merge of them) to record
-            them, then re-decide.
+            them, then re-decide. With a key, a HOLD this gate raised carries
+            ``key_state``, one of :data:`~ccs.core.exceptions.KEY_STATES`, and
+            ``begin_outcome``, the begin's answer when one was sent; a
+            ``StaleView`` from the capture read or from ``decide`` carries
+            ``key_state`` ``None``.
+        EffectNotRun: with a key, the fence passed but the begin did not admit
+            a durable record, so the effect did not run. Its ``key_state``
+            says what the key holds; ``begin_outcome`` and ``record`` are the
+            begin's answer and the record it carries.
+        ValueError: only one of ``idempotency_key`` and ``payload_digest`` was
+            passed. Nothing is read.
+        EffectInputInvalid: the key or the digest is out of its bounds.
+            Nothing is read.
+        TypeError: ``decide`` or ``effect`` is not callable. With a key, also
+            when ``effect`` is a coroutine or generator function (nothing is
+            read), or when it returned a coroutine or a generator, which is
+            not run: ``effect`` was called and may have done work first, so
+            the record stays ``unknown``, settled by what its target shows.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
             duck-typed stand-in must declare both flags. Not a ``StaleView``,
             because no re-read can clear it -- but still under
             ``CoherenceError``, so an existing handler catches it.
+
+    Any exception ``effect`` raises propagates as itself. With a key, the
+    record then stays ``unknown`` until it is settled.
     """
     if not callable(decide):
         raise TypeError("gate() requires a callable decide=")
     if not callable(effect):
         raise TypeError("gate() requires a callable effect=")
+    key = _effect_key(idempotency_key, payload_digest)
+    if key is not None:
+        _refuse_lazy_effect(effect)
+        return _gate_keyed(volume, path, _KeyedCall(key, decide, effect))
 
     data, expected_version, expected_generation = volume.read_with_version_generation(
         path
@@ -164,6 +240,213 @@ def gate(
     # unclosable for an escaping effect; the gate gates pre-fire and never rolls
     # back.
     return effect(decision)
+
+
+@dataclass(frozen=True)
+class _EffectKey:
+    key: str
+    payload_digest: str
+
+
+@dataclass(frozen=True)
+class _KeyedCall:
+    key: _EffectKey
+    decide: Callable[[bytes], object]
+    effect: Callable[[object], object]
+
+
+@dataclass(frozen=True)
+class _KeyedRead:
+    """The one read ``decide`` ran on, with the key it is begun under: the
+    basis member every begin of this call names."""
+
+    key: _EffectKey
+    path: str | os.PathLike[str]
+    version: int
+    generation: int | None
+    registration: str | None
+
+    def member(self) -> EffectBasisMember:
+        return EffectBasisMember(
+            os.fspath(self.path),
+            self.version,
+            owner_generation=self.generation,
+            registration=self.registration,
+        )
+
+    def begin(self, volume: "CoherentVolume", member: EffectBasisMember) -> "BeginOutcome":
+        return volume.effect_begin(
+            self.key.key, payload_digest=self.key.payload_digest, basis_members=[member]
+        )
+
+
+def _effect_key(idempotency_key: object, payload_digest: object) -> _EffectKey | None:
+    """The checked key of a call that passed one, ``None`` for a call that
+    passed neither. Checked before anything is read, so a refused call sends
+    no request and never runs ``decide``."""
+    if idempotency_key is None and payload_digest is None:
+        return None
+    if idempotency_key is None or payload_digest is None:
+        raise ValueError(
+            "gate() takes idempotency_key= and payload_digest= together: pass "
+            "both to record the effect under the key, or neither"
+        )
+    return _EffectKey(check_effect_key(idempotency_key), check_payload_digest(payload_digest))
+
+
+def _gate_keyed(
+    volume: "CoherentVolume", path: str | os.PathLike[str], call: _KeyedCall
+) -> EffectRecord:
+    """:func:`gate` with a key: the same capture, decision and fence, then
+    ``effect`` only under a durable record begun for the key."""
+    data, version, generation = volume.read_with_version_generation(
+        path, want_registration=True
+    )
+    # Copied now, before decide() runs: the next read_with_version_generation,
+    # whether decide() makes it or the fence does, replaces the field, and the
+    # begin must name the row THIS read was served from.
+    read = _KeyedRead(call.key, path, version, generation, volume.last_read_registration)
+    decision = call.decide(data)
+    verdict = _fence_verdict(volume, path, (version, generation))
+    if verdict.reason is not None:
+        raise _keyed_hold(volume, read, verdict)
+    record = _admit(volume, read)
+    _run_effect(call.effect, decision)
+    return record
+
+
+def _admit(volume: "CoherentVolume", read: _KeyedRead) -> EffectRecord:
+    """Begin the key's record for an input the fence let through; return it
+    when the begin admitted a durable one, else raise :class:`EffectNotRun`.
+
+    The member is built before the guard: only a malformed coordinator or a
+    stand-in reports a registration it cannot hold, and nothing has been sent
+    yet, so that bug surfaces as itself. The guard catches what
+    :meth:`CoherentVolume.effect_begin` documents, all of it a
+    ``CoherenceError``; anything else is a bug in the volume and propagates.
+    """
+    member = read.member()
+    try:
+        outcome = read.begin(volume, member)
+    except CoherenceError as exc:
+        raise _not_run(read.path, _BEGIN_RAISED, None) from exc
+    if isinstance(outcome, EffectBeginAdmitted) and outcome.durable:
+        return outcome.record
+    raise _not_run(read.path, _row_of(outcome, _ADMITTED_NOT_DURABLE), outcome)
+
+
+def _refuse_lazy_effect(effect: Callable[[object], object]) -> None:
+    """Refuse, before anything is read, an ``effect`` whose call only builds a
+    coroutine or a generator: nothing would run under the key it begins. A
+    plain function that returns one is caught after it ran, by
+    :func:`_run_effect`."""
+    if any(_builds_lazily(target) for target in _call_targets(effect)):
+        raise TypeError(
+            "gate() with idempotency_key= drops what effect= returns, so effect= "
+            "must do its work when called; it is a coroutine or generator "
+            "function, whose call runs none of it. Nothing was read or begun"
+        )
+
+
+def _call_targets(effect: object) -> Iterator[object]:
+    """Each object whose code runs when ``effect`` is called: the object and
+    its type's ``__call__``, through every ``functools.partial`` layer.
+    :mod:`inspect` unwraps a partial only down to a function or a bound
+    method, so a partial of an object with an ``async __call__`` looks like
+    a plain call to it."""
+    while True:
+        yield effect
+        yield getattr(type(effect), "__call__", None)
+        if not isinstance(effect, functools.partial):
+            return
+        effect = effect.func
+
+
+def _builds_lazily(target: object) -> bool:
+    """Whether calling ``target`` only builds a coroutine or a generator."""
+    return (
+        inspect.iscoroutinefunction(target)
+        or inspect.isgeneratorfunction(target)
+        or inspect.isasyncgenfunction(target)
+    )
+
+
+def _run_effect(effect: Callable[[object], object], decision: object) -> None:
+    """Run ``effect`` under its begun record, dropping what it returns.
+
+    A coroutine or a generator returned here never runs its body, so it is
+    closed, so it cannot run later and warns of nothing, and refused; an
+    unstarted async generator has nothing to close. The call itself ran and
+    may have done work before it returned, so the record stays ``unknown``,
+    for the caller to settle by what the effect's target shows -- never
+    ``rejected`` on this error alone. A scheduled task or future is not
+    refused: its work is already on its way.
+    """
+    returned = effect(decision)
+    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
+        returned.close()
+    elif not inspect.isasyncgen(returned):
+        return
+    raise TypeError(
+        f"gate() with idempotency_key= drops what effect= returns, so effect= must "
+        f"do its work when called; it returned {type(returned).__name__!r}, which "
+        "is not run. effect= may have done work before it returned, so the key's "
+        "record stays unknown: settle it by what the effect's target shows"
+    )
+
+
+def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
+    """Whether a HOLD may send the begin that learns what the key holds.
+
+    Only when the store is sure to find the basis stale -- a move it recorded
+    FORWARD in the version or the ownership generation, on the row this read
+    was served from -- since a stale basis stores nothing and the key is not
+    spent. Any other cause, a move backward, or a read with no registration
+    could leave a begin admitted under a HOLD, so none of them sends one.
+    """
+    comparands = verdict.comparands
+    if read.registration is None:
+        return False
+    if verdict.reason == HOLD_VERSION_MOVED:
+        return comparands.current_version is not None and (
+            comparands.current_version > comparands.expected_version
+        )
+    if verdict.reason != HOLD_GRANT_RECLAIMED:
+        return False
+    expected, current = comparands.expected_generation, comparands.current_generation
+    return expected is not None and current is not None and current > expected
+
+
+def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict") -> StaleView:
+    """This keyed call's HOLD, naming what the key holds.
+
+    The HOLD always wins: nothing the begin answers or raises runs ``effect``.
+    The member is built inside the guard for that reason, unlike on the admit
+    path, and the guard is broad because a HOLD must still be raised whatever
+    the begin did.
+    """
+    if not _hold_may_begin(read, verdict):
+        held = _held(read.path, verdict.comparands, verdict.reason)
+        held.key_state = KEY_STATE_NOT_CHECKED
+        return held
+    try:
+        outcome = read.begin(volume, read.member())
+        row = _row_of(outcome, _ADMITTED_UNDER_HOLD)
+    except Exception as exc:  # noqa: BLE001 - the HOLD wins over any failure of the begin
+        held = _held_in_row(read.path, verdict, _BEGIN_RAISED)
+        held.__cause__ = exc
+        return held
+    held = _held_in_row(read.path, verdict, row)
+    held.begin_outcome = outcome
+    return held
+
+
+def _row_of(outcome: "BeginOutcome", admitted_row: str) -> str:
+    """The key-state row of a begin's answer: its refusal reason, or
+    ``admitted_row`` for an admission this call could not run under."""
+    if isinstance(outcome, EffectBeginAdmitted):
+        return admitted_row
+    return outcome.reason
 
 
 # The human half of a HOLD, keyed by the typed reason ``ccs.core.fence``
@@ -277,28 +560,34 @@ def _held(
     decided, carrying the drift and the path.
 
     A formatter, not a decision: the branch table lives in ``ccs.core.fence``
-    so the coordinator route and this wrapper answer with one rule. The only
-    branch left here is the lookup miss, which fails LOUD — a missing entry
-    would otherwise let a newly minted reason reach a caller with no message
-    at all, or (worse, on a ``.get(...) or ""`` shape) an empty one that reads
-    like nothing is wrong.
+    so the coordinator route and this wrapper answer with one rule. It names
+    the reason's own recovery; :func:`_held_naming` builds the message.
     """
-    detail_of = _HOLD_DETAILS.get(reason)
+    recovery = _HOLD_RECOVERIES.get(reason, _REACQUIRE_AND_RE_DECIDE)
+    return _held_naming(path, _Verdict(comparands, reason), recovery)
+
+
+def _held_naming(
+    path: str | os.PathLike[str], verdict: "_Verdict", recovery: str
+) -> StaleView:
+    """The HOLD :func:`_held` formats, naming ``recovery``: the reason's own
+    for every HOLD that sent no begin, a key-state row's for one that did.
+
+    The only branch here is the lookup miss, which fails LOUD — a missing
+    entry would otherwise let a newly minted reason reach a caller with no
+    message at all, or (worse, on a ``.get(...) or ""`` shape) an empty one
+    that reads like nothing is wrong.
+    """
+    comparands, reason = verdict
+    detail_of = _HOLD_DETAILS.get(reason) if reason is not None else None
     if detail_of is None:
         raise AssertionError(
             f"internal: no HOLD message for reason {reason!r} -- "
             "ccs.core.fence.classify_hold returned a reason effect_gate cannot "
             "render; the vocabulary and its formatter have drifted"
         )
-    # A real CoherentVolume rejects a non-PathLike path before gate() runs, but
-    # volume is duck-typed at runtime -- never let fspath() mask the HOLD.
-    try:
-        target = os.fspath(path)
-    except TypeError:
-        target = str(path)
-    recovery = _HOLD_RECOVERIES.get(reason, _REACQUIRE_AND_RE_DECIDE)
     exc = StaleView(
-        f"effect held: {target} {detail_of(comparands)} since it was read at "
+        f"effect held: {_target(path)} {detail_of(comparands)} since it was read at "
         f"v{comparands.expected_version}; effect not fired ({recovery})"
     )
     exc.reason = _HOLD_INSTANCE_REASONS.get(reason, exc.reason)
@@ -307,6 +596,93 @@ def _held(
     exc.expected_generation = comparands.expected_generation
     exc.current_generation = comparands.current_generation
     exc.hold_cause = reason
+    return exc
+
+
+def _target(path: str | os.PathLike[str]) -> str:
+    """The path as a message names it."""
+    # A real CoherentVolume rejects a non-PathLike path before gate() runs, but
+    # volume is duck-typed at runtime -- never let fspath() mask the HOLD.
+    try:
+        return os.fspath(path)
+    except TypeError:
+        return str(path)
+
+
+# What a keyed call that did not run its effect tells about the key, by the
+# begin's refusal reason or by what happened to the begin. ONE table for the
+# HOLD and for EffectNotRun, so the two never disagree. The recovery names no
+# key, digest, owner or record: those ride the exception's attributes. A HOLD
+# that sent no begin has no row: it keeps its own recovery.
+_ADMITTED_NOT_DURABLE = "admitted, not durable"
+_ADMITTED_UNDER_HOLD = "admitted under a hold"
+_BEGIN_RAISED = "begin raised"
+_READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
+_KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
+    # Nothing was stored, so the key is as fresh as before the call, and the
+    # recovery is a plain HOLD's, byte for byte.
+    EFFECT_BASIS_STALE_REASON: (KEY_STATE_FRESH, _REACQUIRE_AND_RE_DECIDE),
+    EFFECT_OUTCOME_UNKNOWN_REASON: (
+        KEY_STATE_RECORDED,
+        "an earlier attempt may have run the effect: do not run it under this "
+        "key or a new one while the record is unknown; the named reconciler "
+        "settles it, or its owner when none is named, and rejected only when "
+        "the effect did not happen and cannot still happen",
+    ),
+    EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    _ADMITTED_NOT_DURABLE: (
+        KEY_STATE_RECORDED,
+        "the record would not survive a coordinator restart, so the effect did "
+        "not run: settle the record rejected with a digest of that, by the named "
+        "reconciler when one is named, then use a new key",
+    ),
+    _ADMITTED_UNDER_HOLD: (
+        KEY_STATE_RECORDED,
+        "the effect did not run: settle the record rejected with a digest of "
+        "that, by the named reconciler when one is named, then reacquire, "
+        "re-decide and use a new key",
+    ),
+    _BEGIN_RAISED: (
+        KEY_STATE_UNKNOWN,
+        "read the key's record with get_effect_record() before using the key "
+        "again: no record means the key is fresh, and an unknown one must not "
+        "be run again under any key",
+    ),
+}
+
+
+def _key_state_row(row: str) -> tuple[str, str]:
+    """``(key_state, recovery)`` for a row; a miss fails LOUD, like
+    :func:`_held`'s, rather than reaching a caller with no recovery."""
+    found = _KEY_STATE_ROWS.get(row)
+    if found is None:
+        raise AssertionError(
+            f"internal: no key state for the begin answer {row!r} -- the begin "
+            "refusal vocabulary and effect_gate's table have drifted"
+        )
+    return found
+
+
+def _held_in_row(path: str | os.PathLike[str], verdict: "_Verdict", row: str) -> StaleView:
+    """A HOLD that sent a begin: the HOLD's own detail, the row's recovery."""
+    key_state, recovery = _key_state_row(row)
+    held = _held_naming(path, verdict, recovery)
+    held.key_state = key_state
+    return held
+
+
+def _not_run(
+    path: str | os.PathLike[str], row: str, outcome: "BeginOutcome | None"
+) -> EffectNotRun:
+    """The :class:`EffectNotRun` for a begin that did not admit a durable
+    record, or that raised (``outcome`` ``None``)."""
+    key_state, recovery = _key_state_row(row)
+    exc = EffectNotRun(f"effect not run: {_target(path)} ({recovery})")
+    exc.key_state = key_state
+    exc.begin_outcome = outcome
+    exc.record = None if outcome is None else outcome.record
     return exc
 
 
@@ -390,6 +766,27 @@ def check_fence(
     inside the coherence hierarchy, so a caller that catches a HOLD catches
     this too rather than crashing on a bare ``AttributeError``.
     """
+    comparands, reason = _fence_verdict(volume, path, (expected_version, expected_generation))
+    if reason is not None:
+        raise _held(path, comparands, reason)
+
+
+class _Verdict(NamedTuple):
+    """The fence's answer: the comparands it compared, and the HOLD cause
+    :func:`classify_hold` named for them, ``None`` to proceed."""
+
+    comparands: FenceComparands
+    reason: str | None
+
+
+def _fence_verdict(
+    volume: "CoherentVolume",
+    path: str | os.PathLike[str],
+    expected: tuple[int, int | None],
+) -> _Verdict:
+    """:func:`check_fence`'s re-validate, answered rather than raised, so a
+    keyed :func:`gate` can read the direction of a move before it HOLDs."""
+    expected_version, expected_generation = expected
 
     # PRECONDITION, checked before the re-validate read rather than around it:
     # the third leg is built from answers only the volume can give, so a volume
@@ -469,7 +866,5 @@ def check_fence(
         # not a client-side guess.
         content_claim_present=True,
     )
-    reason = classify_hold(comparands)
-    if reason is not None:
-        raise _held(path, comparands, reason)
+    return _Verdict(comparands, classify_hold(comparands))
 

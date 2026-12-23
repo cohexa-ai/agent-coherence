@@ -16,27 +16,63 @@ sleep.
 
 from __future__ import annotations
 
+import copy
+import functools
+import gc
+import hashlib
+import inspect
+import json
+import os
+import pickle
 import time
+import warnings
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 import ccs.adapters.coherent_volume as coherent_volume_module
+import ccs.core.exceptions as exceptions_module
 from ccs.adapters.claude_code import lifecycle
+from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer, caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.effect_gate import check_fence, gate
 from ccs.cli._coherence_client import CoordinatorUnavailable, resolve_endpoint, resolve_remote_endpoint
 from ccs.cli._coherence_client import post as _cc_post
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_BEGIN_REFUSAL_REASONS,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
+    EFFECT_RECONCILER_ONLY_REASON,
+    HOLD_GENERATION_UNCONFIRMED,
     HOLD_GRANT_PREEMPTED,
     HOLD_GRANT_RECLAIMED,
+    HOLD_INPUT_VANISHED,
     HOLD_READ_DENIED,
+    HOLD_SPLIT_PAIR,
+    HOLD_VERSION_MOVED,
+    HOLD_VERSION_UNCONFIRMED,
+    KEY_STATE_FRESH,
+    KEY_STATE_NOT_CHECKED,
+    KEY_STATE_RECORDED,
+    KEY_STATE_UNKNOWN,
+    KEY_STATES,
+    CasIndeterminate,
     CoherenceDegradedWarning,
     CoherenceError,
+    CommitUnconfirmed,
+    EffectInputInvalid,
+    EffectNotRun,
     StaleView,
 )
+from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused, EffectRecord, EffectSettled, EffectSettleRefused
+from tests.pid_lock_helpers import write_coordinator_pid_file
 
 REL = "data/config.txt"
 
@@ -1240,3 +1276,1238 @@ def test_a_split_pair_hold_names_a_write_whose_commit_did_not_reach_the_coordina
     assert "a write whose commit did not reach the coordinator" in str(held), held
     assert "write()" in str(held), held
 
+
+
+# --- The call without idempotency_key= is pinned byte for byte ---------------
+
+
+def test_a_keyless_version_moved_hold_keeps_its_message_bytes() -> None:
+    """A hold raised without a key carries the same message it always has.
+
+    Prevents a keyed branch from leaking its recovery text into the call that
+    never asked for a record."""
+    with pytest.raises(StaleView) as exc:
+        gate(
+            _StubVolume([(b"cfg", 5, 7), (b"cfg", 6, 7)]),
+            "p",
+            decide=lambda d: "go",
+            effect=lambda x: x,
+        )
+
+    assert str(exc.value) == (
+        "effect held: p moved to v6 since it was read at v5; effect not fired "
+        "(reacquire and re-decide)"
+    )
+
+
+class _SplitOnVerifyStub(_StubVolume):
+    """The verify read (``observe=False``) is refused as a split pair, the way
+    a real volume records the coordinator's answer on ``_last_read_*``."""
+
+    _last_read_split: bool = False
+
+    def read_with_version_generation(
+        self, path: str, *, observe: bool = True
+    ) -> tuple[bytes, int, int | None]:
+        out = super().read_with_version_generation(path, observe=observe)
+        self._last_read_denied = self._last_read_split = not observe
+        return out
+
+
+def test_a_keyless_split_pair_hold_keeps_its_message_bytes() -> None:
+    """The split-pair hold names its own recovery, not the reacquire one, and
+    keeps the bytes it has without a key."""
+    with pytest.raises(StaleView) as exc:
+        gate(
+            _SplitOnVerifyStub([(b"cfg", 5, 7), (b"cfg", 5, 7)]),
+            "p",
+            decide=lambda d: "go",
+            effect=lambda x: x,
+        )
+
+    assert str(exc.value) == (
+        "effect held: p is not on disk as the coordinator records it (a peer's "
+        "write still landing, a change made outside the coordinator, a commit "
+        "whose disk write failed, or a write whose commit did not reach the "
+        "coordinator) since it was read at v5; effect not fired (a peer's write "
+        "still landing clears by itself, so re-gate for up to about a minute; "
+        "only a hold that outlasts that is a change the coordinator has not "
+        "recorded: then reacquire() and write() the bytes it returns, or your "
+        "merge of them, to record them, then read and re-decide)"
+    )
+
+
+def _wire(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
+    """Record the route and payload of every request the volumes send from here on."""
+    real_post = coherent_volume_module._coordinator_post
+    sent: list[tuple[str, dict]] = []
+
+    def recording(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        sent.append((path, copy.deepcopy(payload)))
+        return real_post(endpoint, path, payload, **kwargs)
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", recording)
+    return sent
+
+
+_PRE_READ = "/hooks/pre-read"
+
+
+def test_a_keyless_gate_sends_the_reads_it_always_sent(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a key, neither read asks for the registration: the capture and
+    the verify read send the request every version read sends.
+
+    Prevents the keyed capture's opt-in reaching a caller that never passed a
+    key, and every duck-typed volume that cannot take the keyword."""
+    _seed(tmp_path)
+    vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+    try:
+        vol.write(REL, b"config-v1")
+        sent = _wire(monkeypatch)
+
+        gate(vol, REL, decide=lambda d: "go", effect=lambda x: x)
+
+        reads = [payload for route, payload in sent if route == _PRE_READ]
+        assert [sorted(payload) for payload in reads] == [
+            ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"],
+        ] * 2
+    finally:
+        stop_coordinator(tmp_path)
+
+
+# --- The keyed answer's shape ------------------------------------------------
+
+
+def test_a_bare_stale_view_carries_no_begin_answer_and_no_key_state() -> None:
+    """Every ``StaleView`` reads the two keyed attributes, so a generic handler
+    never needs ``getattr``; only a keyed gate's hold sets them."""
+    exc = StaleView("peer committed a newer version")
+
+    assert exc.begin_outcome is None
+    assert exc.key_state is None
+
+
+def test_the_key_states_are_four_published_values() -> None:
+    assert (KEY_STATE_NOT_CHECKED, KEY_STATE_FRESH, KEY_STATE_RECORDED, KEY_STATE_UNKNOWN) == (
+        "not_checked",
+        "fresh",
+        "recorded",
+        "unknown",
+    )
+    assert KEY_STATES == {"not_checked", "fresh", "recorded", "unknown"}
+
+
+def test_no_key_state_reads_as_a_reason() -> None:
+    """A caller matches ``key_state`` by value, beside the reason a hold or a
+    begin refusal carries, so no key state may share a value with a reason."""
+    reasons = set().union(
+        *(values for name, values in vars(exceptions_module).items() if name.endswith("_REASONS"))
+    )
+
+    assert reasons
+    assert KEY_STATES.isdisjoint(reasons)
+
+
+def test_effect_not_run_pickles_whole_except_its_cause() -> None:
+    """The key state, the begin's answer and the record cross a process
+    boundary with the error; the chained cause never does."""
+    record = EffectRecord(
+        key="send-weekly-report",
+        payload_digest="a" * 64,
+        state="unknown",
+        owner=uuid4(),
+        basis=(EffectBasisMember("data/plan.md", 3),),
+        begun_at=1.0,
+    )
+    refused = EffectBeginRefused("effect_outcome_unknown", record, ())
+    exc = EffectNotRun("effect not run: data/plan.md (read the record)")
+    exc.key_state = KEY_STATE_RECORDED
+    exc.begin_outcome = refused
+    exc.record = record
+    exc.__cause__ = RuntimeError("the begin's own failure")
+
+    back = pickle.loads(pickle.dumps(exc))
+
+    assert type(back) is EffectNotRun
+    assert isinstance(back, CoherenceError)
+    assert (str(back), back.key_state, back.begin_outcome, back.record) == (
+        str(exc),
+        KEY_STATE_RECORDED,
+        refused,
+        record,
+    )
+    assert back.__cause__ is None
+
+
+# --- gate() with idempotency_key=: inputs, capture and the admit path --------
+
+_KEY = "send-weekly-report"
+_OTHER_KEY = "send-monthly-report"
+_OTHER = "data/other.txt"
+_UNCLAIMED = "data/unclaimed.txt"
+#: A registration a stub capture reports, in the coordinator's dashed form.
+_REGISTRATION = "3d1da7f0-93f8-4829-bafc-74e5d75d3769"
+_STUB_OWNER = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+#: The identity of the reconciler session a coordinator names, as the
+#: identity command derives it.
+_RECONCILER = str(caller_principal_identity("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+_PAYLOAD = _sha("the weekly report")
+_OTHER_PAYLOAD = _sha("another report")
+_EVIDENCE = _sha("the mail server's receipt")
+_KEYS = {"idempotency_key": _KEY, "payload_digest": _PAYLOAD}
+
+
+def _keyed_volume(tmp_path: Path, fast_cfg: LifecycleConfig) -> CoherentVolume:
+    """A volume on a spawned coordinator, with :data:`REL` written once."""
+    _seed(tmp_path)
+    vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+    vol.write(REL, b"config-v1")
+    return vol
+
+
+def _registration(tmp_path: Path, rel: str) -> str:
+    """The registration the spawned coordinator's registry records for ``rel``."""
+    coordinator = lifecycle._SPAWNED_REGISTRY[str(tmp_path.resolve())].coordinator
+    (row,) = coordinator.registry.basis_rows([], [rel])
+    return row.registration
+
+
+def _spy_begins(monkeypatch: pytest.MonkeyPatch, vol: CoherentVolume) -> list[list[EffectBasisMember]]:
+    """Record the members of every begin ``vol`` sends from here on."""
+    real_begin = vol.effect_begin
+    begins: list[list[EffectBasisMember]] = []
+
+    def spying(key: str, *, payload_digest: str, basis_members: Iterable[EffectBasisMember]) -> object:
+        members = list(basis_members)
+        begins.append(members)
+        return real_begin(key, payload_digest=payload_digest, basis_members=members)
+
+    monkeypatch.setattr(vol, "effect_begin", spying)
+    return begins
+
+
+def _shows_any(exc: BaseException, *secrets: object) -> bool:
+    """Whether the message or repr of ``exc`` shows any of ``secrets``."""
+    text = f"{exc}\n{exc!r}"
+    return any(str(secret) in text for secret in secrets)
+
+
+def _stub_record(key: str, members: Iterable[EffectBasisMember] = ()) -> EffectRecord:
+    return EffectRecord(
+        key=key,
+        payload_digest=_PAYLOAD,
+        state="unknown",
+        owner=_STUB_OWNER,
+        basis=tuple(members),
+        begun_at=1.0,
+    )
+
+
+class _KeyedStub(_StubVolume):
+    """A volume stand-in a keyed gate can drive: its capture takes
+    ``want_registration`` and reports ``registration``, its verify read can be
+    refused, split or served without a grant (``verify_flags``), and
+    ``effect_begin`` answers ``begin``: an outcome, an exception to raise, or
+    ``None`` for a durable admission of what it was sent."""
+
+    _last_read_split: bool = False
+    last_read_registration: str | None = None
+
+    def __init__(self, reads: list, begin: object = None, registration: str | None = _REGISTRATION) -> None:
+        super().__init__(reads)
+        self._begin = begin
+        self._registration = registration
+        self.verify_flags: frozenset[str] = frozenset()
+        self.begins: list[list[EffectBasisMember]] = []
+
+    def read_with_version_generation(
+        self, path: str, *, observe: bool = True, want_registration: bool = False
+    ) -> tuple[bytes, int, int | None]:
+        out = super().read_with_version_generation(path, observe=observe)
+        verifying = not observe
+        self._last_read_denied = verifying and bool(self.verify_flags & {"denied", "split"})
+        self._last_read_split = verifying and "split" in self.verify_flags
+        self._last_read_stale = verifying and "lapsed" in self.verify_flags
+        self.last_read_registration = self._registration if want_registration else None
+        return out
+
+    def effect_begin(
+        self, key: str, *, payload_digest: str, basis_members: Iterable[EffectBasisMember]
+    ) -> object:
+        members = list(basis_members)
+        self.begins.append(members)
+        if isinstance(self._begin, BaseException):
+            raise self._begin
+        if self._begin is None:
+            return EffectBeginAdmitted(_stub_record(key, members), durable=True)
+        return self._begin
+
+
+def test_a_keyed_gate_returns_the_unknown_record_and_never_the_effects_value(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The effect runs once, its value is dropped, and the caller gets the
+    record begun before it ran, which the caller then settles."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        fired: list[str] = []
+
+        def effect(decision: str) -> str:
+            fired.append(decision)
+            return "sent"
+
+        record = gate(vol, REL, decide=lambda d: "send", effect=effect, **_KEYS)
+
+        assert fired == ["send"]
+        assert type(record) is EffectRecord
+        assert (record.key, record.payload_digest, record.state) == (_KEY, _PAYLOAD, "unknown")
+        assert record == vol.get_effect_record(_KEY)
+        settled = vol.effect_settle(_KEY, settled_as="confirmed", evidence_digest=_EVIDENCE)
+        assert type(settled) is EffectSettled
+        assert vol.get_effect_record(_KEY).state == "confirmed"  # type: ignore[union-attr]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_gate_lets_the_effects_own_error_through_and_the_record_stays_unknown(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """An error raised inside ``effect`` reaches the caller as itself, as an
+    infra error does without a key, and the record stays ``unknown``: whether
+    the effect happened is for the caller to find out and settle."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        timed_out = TimeoutError("the mail server did not answer")
+
+        def effect(decision: str) -> str:
+            raise timed_out
+
+        with pytest.raises(TimeoutError) as raised:
+            gate(vol, REL, decide=lambda d: "send", effect=effect, **_KEYS)
+
+        assert raised.value is timed_out
+        assert vol.get_effect_record(_KEY).state == "unknown"  # type: ignore[union-attr]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_begin_names_the_read_the_decision_was_made_on(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One member: the gated path as a string, the version and owner
+    generation the capture read, and the registration of the row it read.
+    A ``pathlib.Path`` is accepted and named as its string."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _data, version, generation = vol.read_with_version_generation(REL)
+        begins = _spy_begins(monkeypatch, vol)
+
+        gate(vol, Path(REL), decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        assert begins == [
+            [EffectBasisMember(REL, version, owner_generation=generation, registration=_registration(tmp_path, REL))]
+        ]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_begin_keeps_the_targets_registration_when_decide_reads_another_path(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registration is copied straight after the capture, so a read
+    ``decide`` makes cannot replace it.
+
+    Prevents a member naming the row of whatever ``decide`` read last."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        vol.write(_OTHER, b"other-v1")
+        assert _registration(tmp_path, _OTHER) != _registration(tmp_path, REL), "control: two rows"
+        begins = _spy_begins(monkeypatch, vol)
+
+        def decide(data: bytes) -> str:
+            vol.read_with_version_generation(_OTHER, want_registration=True)
+            assert vol.last_read_registration == _registration(tmp_path, _OTHER), "control: the read reported it"
+            return "send"
+
+        gate(vol, REL, decide=decide, effect=lambda x: x, **_KEYS)
+
+        assert [member.registration for member in begins[0]] == [_registration(tmp_path, REL)]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_row_with_no_recorded_content_still_admits_with_no_registration(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file first seen through a shell read has a row with no recorded
+    content, so the coordinator reports no registration. The fence passes and
+    the begin is sent without one, found by its path."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        (tmp_path / _UNCLAIMED).write_bytes(b"u1")
+        seed = coherent_volume_module._coordinator_post(
+            resolve_endpoint(tmp_path), "/hooks/pre-bash",
+            {"session_id": str(uuid4()), "command": f"cat {_UNCLAIMED}"},
+        )
+        assert seed.get("status") == "fresh", seed
+        begins = _spy_begins(monkeypatch, vol)
+
+        record = gate(vol, _UNCLAIMED, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        assert [member.registration for member in begins[0]] == [None]
+        assert record.state == "unknown"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_key_still_unknown_refuses_every_later_keyed_gate_with_its_record(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A key recorded ``unknown`` answers ``effect_outcome_unknown`` whatever
+    the payload, the effect does not run, and the error names neither the key
+    nor its owner."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        first = gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+        fired: list[str] = []
+
+        for digest in (_PAYLOAD, _OTHER_PAYLOAD):
+            with pytest.raises(EffectNotRun) as raised:
+                gate(vol, REL, decide=lambda d: "send", effect=fired.append, idempotency_key=_KEY, payload_digest=digest)
+            exc = raised.value
+            assert exc.key_state == KEY_STATE_RECORDED
+            assert type(exc.begin_outcome) is EffectBeginRefused
+            assert exc.begin_outcome.reason == EFFECT_OUTCOME_UNKNOWN_REASON
+            assert exc.record == first
+            leaks = _shows_any(exc, _KEY, first.owner)
+            assert not leaks
+
+        assert fired == []
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_settled_key_refuses_a_keyed_gate_by_its_state_and_payload(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The same payload answers by the settled state; another payload is a
+    mismatch. Each refusal carries the stored record and runs nothing."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        for key, settled_as in ((_KEY, "confirmed"), (_OTHER_KEY, "rejected")):
+            gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, idempotency_key=key, payload_digest=_PAYLOAD)
+            vol.effect_settle(key, settled_as=settled_as, evidence_digest=_EVIDENCE)
+        fired: list[str] = []
+        cases = [
+            (_KEY, _PAYLOAD, EFFECT_ALREADY_CONFIRMED_REASON),
+            (_OTHER_KEY, _PAYLOAD, EFFECT_KEY_REJECTED_REASON),
+            (_KEY, _OTHER_PAYLOAD, EFFECT_PAYLOAD_MISMATCH_REASON),
+            (_OTHER_KEY, _OTHER_PAYLOAD, EFFECT_PAYLOAD_MISMATCH_REASON),
+        ]
+
+        for key, digest, reason in cases:
+            with pytest.raises(EffectNotRun) as raised:
+                gate(vol, REL, decide=lambda d: "send", effect=fired.append, idempotency_key=key, payload_digest=digest)
+            exc = raised.value
+            assert (exc.key_state, exc.begin_outcome.reason, exc.record.key) == (KEY_STATE_RECORDED, reason, key)  # type: ignore[union-attr]
+            leaks = _shows_any(exc, key, exc.record.owner)  # type: ignore[union-attr]
+            assert not leaks
+
+        assert fired == []
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_peer_commit_after_the_fence_leaves_the_key_fresh(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer commits between the fence's verify read and the begin: the
+    begin finds the basis stale and stores nothing, so the effect does not
+    run and the key stays fresh for the next attempt."""
+    vol_a = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        vol_b = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+        real_read = vol_a.read_with_version_generation
+
+        def verify_then_peer_commit(path: str | os.PathLike[str], **kwargs: bool) -> tuple[bytes, int, int | None]:
+            out = real_read(path, **kwargs)
+            if kwargs.get("observe") is False and os.fspath(path) == REL:
+                vol_b.write(REL, b"config-v2-peer")
+            return out
+
+        monkeypatch.setattr(vol_a, "read_with_version_generation", verify_then_peer_commit)
+        fired: list[str] = []
+
+        with pytest.raises(EffectNotRun) as raised:
+            gate(vol_a, REL, decide=lambda d: "send", effect=fired.append, **_KEYS)
+
+        exc = raised.value
+        assert fired == []
+        assert exc.key_state == KEY_STATE_FRESH
+        assert exc.begin_outcome.reason == EFFECT_BASIS_STALE_REASON  # type: ignore[union-attr]
+        assert exc.record is None
+        assert vol_a.get_effect_record(_KEY) is None
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_keyed_inputs_are_refused_before_anything_is_sent(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One keyword alone is a plain ``ValueError``; an out-of-bounds key or
+    digest, the empty string included, is ``EffectInputInvalid`` naming it.
+    Either way no request is sent and ``decide`` never runs."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        sent = _wire(monkeypatch)
+        decided: list[bytes] = []
+        cases: list[tuple[dict[str, str], type[ValueError], str | None]] = [
+            ({"idempotency_key": _KEY}, ValueError, None),
+            ({"payload_digest": _PAYLOAD}, ValueError, None),
+            ({"idempotency_key": "", "payload_digest": ""}, EffectInputInvalid, "key"),
+            ({"idempotency_key": "", "payload_digest": _PAYLOAD}, EffectInputInvalid, "key"),
+            ({"idempotency_key": "a\x00b", "payload_digest": _PAYLOAD}, EffectInputInvalid, "key"),
+            ({"idempotency_key": _KEY, "payload_digest": ""}, EffectInputInvalid, "payload_digest"),
+            ({"idempotency_key": _KEY, "payload_digest": _PAYLOAD.upper()}, EffectInputInvalid, "payload_digest"),
+        ]
+
+        for kwargs, error, input_name in cases:
+            with pytest.raises(ValueError) as raised:
+                gate(vol, REL, decide=decided.append, effect=lambda x: x, **kwargs)
+            assert type(raised.value) is error, kwargs
+            assert getattr(raised.value, "input_name", None) == input_name, kwargs
+
+        assert sent == []
+        assert decided == []
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_keyed_checks_run_callables_then_pairing_then_key_then_digest() -> None:
+    """Each check is reached only past the one before it, and none reads."""
+    stub = _KeyedStub([])
+
+    with pytest.raises(TypeError):
+        gate(stub, "p", decide=None, effect=lambda x: x, idempotency_key="")  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as one_keyword:
+        gate(stub, "p", decide=lambda d: d, effect=lambda x: x, idempotency_key="")
+    with pytest.raises(EffectInputInvalid) as both_bad:
+        gate(stub, "p", decide=lambda d: d, effect=lambda x: x, idempotency_key="", payload_digest="")
+
+    assert type(one_keyword.value) is ValueError
+    assert both_bad.value.input_name == "key"
+    assert (stub._i, stub.begins) == (0, [])
+
+
+def test_a_non_durable_admission_does_not_run_the_effect() -> None:
+    """The coordinator admitted the key but its record would not survive a
+    restart (a Postgres server with fsync off, or a SQLite store kept in
+    memory), so the effect does not run. The admission is the answer the
+    caller reads, so it can tell this record is its own to settle."""
+    record = _stub_record(_KEY)
+    admitted = EffectBeginAdmitted(record, durable=False)
+    fired: list[str] = []
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(
+            _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=admitted),
+            "p",
+            decide=lambda d: "send",
+            effect=fired.append,
+            **_KEYS,
+        )
+
+    assert fired == []
+    assert (raised.value.key_state, raised.value.begin_outcome, raised.value.record) == (
+        KEY_STATE_RECORDED,
+        admitted,
+        record,
+    )
+
+
+@pytest.mark.parametrize("reason", sorted(EFFECT_BEGIN_REFUSAL_REASONS))
+def test_every_begin_refusal_names_the_key_state_it_leaves(reason: str) -> None:
+    """A stale basis stored nothing, so the key is fresh; every other refusal
+    answers by a record the key already has."""
+    stale = reason == EFFECT_BASIS_STALE_REASON
+    record = None if stale else _stub_record(_KEY)
+    members = (EffectBasisMember("p", 5, owner_generation=7, registration=_REGISTRATION),) if stale else ()
+    refused = EffectBeginRefused(reason, record, members)
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(
+            _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=refused),
+            "p",
+            decide=lambda d: "send",
+            effect=lambda x: x,
+            **_KEYS,
+        )
+
+    expected = KEY_STATE_FRESH if reason == EFFECT_BASIS_STALE_REASON else KEY_STATE_RECORDED
+    assert (raised.value.key_state, raised.value.begin_outcome, raised.value.record) == (expected, refused, record)
+
+
+def test_a_begin_that_raises_after_a_passing_fence_does_not_run_the_effect() -> None:
+    """A lost begin answer leaves whether the key is recorded unknown: the
+    effect does not run and the begin's error is the cause. An error that is
+    not a coherence error is a bug in the volume, and reaches the caller as
+    itself."""
+    lost = CommitUnconfirmed("the begin's answer was lost")
+    fired: list[str] = []
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(_KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=lost), "p", decide=lambda d: "send", effect=fired.append, **_KEYS)
+    with pytest.raises(AttributeError):
+        gate(
+            _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=AttributeError("a stand-in without the verb")),
+            "p",
+            decide=lambda d: "send",
+            effect=fired.append,
+            **_KEYS,
+        )
+
+    assert fired == []
+    assert (raised.value.key_state, raised.value.begin_outcome, raised.value.record) == (KEY_STATE_UNKNOWN, None, None)
+    assert raised.value.__cause__ is lost
+
+
+def test_a_malformed_registration_on_the_admit_path_raises_before_any_begin() -> None:
+    """Only a malformed coordinator or a stand-in reports this. The member
+    cannot be built, so nothing is sent and the effect does not run."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], registration="not-a-uuid")
+    fired: list[str] = []
+
+    with pytest.raises(ValueError) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=fired.append, **_KEYS)
+
+    assert type(raised.value) is ValueError
+    assert (stub.begins, fired) == ([], [])
+
+
+async def _send_async(decision: str) -> None:  # pragma: no cover - never awaited
+    raise AssertionError("the coroutine's body must not run")
+
+
+class _AsyncCallable:
+    async def __call__(self, decision: str) -> None:  # pragma: no cover - never awaited
+        raise AssertionError("the coroutine's body must not run")
+
+    async def send(self, decision: str) -> None:  # pragma: no cover - never awaited
+        raise AssertionError("the coroutine's body must not run")
+
+
+def _send_generator(decision: str) -> Iterable[None]:  # pragma: no cover - never iterated
+    raise AssertionError("the generator's body must not run")
+    yield
+
+
+async def _send_async_generator(decision: str) -> AsyncIterator[None]:  # pragma: no cover - never iterated
+    raise AssertionError("the async generator's body must not run")
+    yield
+
+
+@pytest.mark.parametrize(
+    "effect",
+    [
+        _send_async,
+        _AsyncCallable(),
+        _AsyncCallable().send,
+        functools.partial(_send_async),
+        functools.partial(_AsyncCallable()),
+        functools.partial(functools.partial(_AsyncCallable())),
+        _send_generator,
+        _send_async_generator,
+    ],
+    ids=[
+        "async-def",
+        "async-call",
+        "async-method",
+        "partial",
+        "partial-of-async-call",
+        "nested-partial",
+        "generator",
+        "async-generator",
+    ],
+)
+def test_a_keyed_coroutine_or_generator_function_is_refused_before_anything_is_read(
+    effect: Callable[[str], object],
+) -> None:
+    """Calling it would only build a coroutine or a generator, so nothing
+    would run under the key. It is refused before the capture read: no key
+    is begun and ``decide`` never runs."""
+    stub = _KeyedStub([])
+    decided: list[bytes] = []
+
+    with pytest.raises(TypeError, match="coroutine or generator function"):
+        gate(stub, "p", decide=decided.append, effect=effect, **_KEYS)
+
+    assert (decided, stub.begins) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "lazy",
+    [lambda: (step for step in ["log"]), lambda: _send_async("log")],
+    ids=["generator", "coroutine"],
+)
+def test_an_effect_that_did_its_work_before_returning_a_generator_leaves_the_key_unknown(
+    lazy: Callable[[], object],
+) -> None:
+    """Only what ``effect`` returned is sure not to have run: the call did its
+    work first. The message says so, so no caller settles the key
+    ``rejected`` and sends the effect again under a new key."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    sent: list[str] = []
+
+    def charge(decision: str) -> object:
+        sent.append(decision)
+        return lazy()
+
+    with pytest.raises(TypeError) as raised:
+        gate(stub, "p", decide=lambda d: "charge", effect=charge, **_KEYS)
+
+    assert (sent, len(stub.begins)) == (["charge"], 1)
+    assert "may have done work" in str(raised.value)
+    assert "without running" not in str(raised.value)
+
+
+def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A plain function that returns a coroutine or a generator is called
+    after the begin, and the gate drops its value, so what it returned would
+    never run. It is closed, so it cannot run later and warns of nothing,
+    and the record stays ``unknown``: the call itself may have done work."""
+    shapes: dict[str, Callable[[str], object]] = {
+        "coroutine": lambda decision: _send_async(decision),
+        "generator": lambda decision: _send_generator(decision),
+        "async-generator": lambda decision: _send_async_generator(decision),
+    }
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for name, effect in shapes.items():
+                key = f"{_KEY}-{name}"
+                with pytest.raises(TypeError):
+                    gate(vol, REL, decide=lambda d: "send", effect=effect, idempotency_key=key, payload_digest=_PAYLOAD)
+                assert vol.get_effect_record(key).state == "unknown", name  # type: ignore[union-attr]
+            gc.collect()
+
+        assert [str(w.message) for w in caught if "never awaited" in str(w.message)] == []
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyless_effect_still_returns_its_coroutine() -> None:
+    """Without a key the gate returns what ``effect`` returned, as before."""
+    returned = gate(_StubVolume([(b"c", 5, 7), (b"c", 5, 7)]), "p", decide=lambda d: "send", effect=_send_async)
+
+    assert inspect.iscoroutine(returned)
+    returned.close()
+
+
+def _serve_naming_a_reconciler(root: Path) -> CoordinatorHTTPServer:
+    """A strict coordinator for ``data/**`` serving in this process, started
+    with ``.coherence/effect-reconciler.json`` naming :data:`_RECONCILER`."""
+    coherence = root / ".coherence"
+    coherence.mkdir(mode=0o700)
+    for name in ("tracked.yaml", "strict_mode.yaml"):
+        (coherence / name).write_text("- data/**\n")
+    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
+    server = CoordinatorHTTPServer(root, port=0, instance_id="keyed-gate-reconciler")
+    server.serve_in_thread()
+    write_coordinator_pid_file(coherence, server.port, pid=os.getpid())
+    return server
+
+
+def test_a_keyed_gates_record_is_settled_only_by_the_named_reconciler(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The record's owner is the volume's session, but while the coordinator
+    names a reconciler only it settles: the caller's own settle is refused and
+    the key stays unknown. The reconciler's settle of a killed worker's key is
+    proved end to end in ``tests/test_claude_code_e2e.py``."""
+    _seed(tmp_path)
+    server = _serve_naming_a_reconciler(tmp_path)
+    vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+    try:
+        vol.write(REL, b"config-v1")
+        record = gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        outcome = vol.effect_settle(record.key, settled_as="rejected", evidence_digest=_EVIDENCE)
+
+        assert type(outcome) is EffectSettleRefused
+        assert (outcome.reason, outcome.record.state) == (EFFECT_RECONCILER_ONLY_REASON, "unknown")  # type: ignore[union-attr]
+    finally:
+        vol.close()
+        server.shutdown()
+
+
+# --- gate() with idempotency_key=: the hold --------------------------------------
+
+_TASK = "task.txt"
+
+
+def _coordinator_of(root: Path) -> CoordinatorHTTPServer:
+    return lifecycle._SPAWNED_REGISTRY[str(root.resolve())].coordinator
+
+
+def _reclaim_every_grant(root: Path) -> None:
+    """A sweep reclaims the stalled grant this volume holds, as a far-future
+    tick makes it, so the version stays and the ownership generation moves."""
+    reclaimed = _coordinator_of(root).service.enforce_stable_grant_timeouts(
+        current_tick=int(time.time()) + 999_999,
+        heartbeat_timeout_ticks=1,
+        max_hold_ticks=999_999_999,
+    )
+    assert reclaimed == 1, "control: the sweep reclaimed this volume's grant"
+
+
+@pytest.fixture
+def remote_warn(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> Iterable[tuple[CoherentVolume, object]]:
+    """A volume on a remote coordinator that tracks :data:`_TASK` without
+    strict mode, holding it at v1; with the coordinator's endpoint."""
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    coord_root, root_w = tmp_path / "coord", tmp_path / "w"
+    coord_root.mkdir()
+    root_w.mkdir()
+    lifecycle.ensure_coordinator(coord_root, config=fast_cfg)
+    try:
+        endpoint = resolve_endpoint(coord_root)
+        _cc_post(endpoint, "/policy/track", {"paths": [_TASK]})
+        vol = CoherentVolume(
+            root_w,
+            on_error="strict",
+            on_stale_write="allow",
+            remote_endpoint=resolve_remote_endpoint("127.0.0.1", endpoint.port, endpoint.bearer),
+        )
+        (root_w / _TASK).write_bytes(b"task-v1")
+        vol.write(_TASK, b"task-v1")
+        yield vol, endpoint
+    finally:
+        stop_coordinator(coord_root)
+
+
+def _held_keyed(vol: CoherentVolume, path: str, decide: Callable[[bytes], object]) -> StaleView:
+    """The ``StaleView`` a keyed gate of ``path`` raises; its effect never runs."""
+    fired: list[object] = []
+    with pytest.raises(StaleView) as raised:
+        gate(vol, path, decide=decide, effect=fired.append, **_KEYS)
+    assert fired == []
+    return raised.value
+
+
+def _held_stub(stub: _KeyedStub) -> StaleView:
+    """The ``StaleView`` a keyed gate of the stub raises; its effect never runs."""
+    fired: list[object] = []
+    with pytest.raises(StaleView) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=fired.append, **_KEYS)
+    assert fired == []
+    return raised.value
+
+
+def test_a_keyed_hold_on_a_forward_version_leaves_the_key_fresh_and_its_message_unchanged(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer commits inside ``decide``: the begin finds the basis stale and
+    stores nothing, so the key is fresh, the message is the HOLD's without a
+    key, and the same key admits once the caller reacquires and re-decides."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        peer = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+        begins = _spy_begins(monkeypatch, vol)
+
+        exc = _held_keyed(vol, REL, lambda d: peer.write(REL, b"config-v2-peer"))
+
+        assert (exc.hold_cause, exc.key_state) == (HOLD_VERSION_MOVED, KEY_STATE_FRESH)
+        assert exc.begin_outcome.reason == EFFECT_BASIS_STALE_REASON  # type: ignore[attr-defined]
+        assert len(begins) == 1
+        assert vol.get_effect_record(_KEY) is None
+        assert str(exc) == (
+            f"effect held: {REL} moved to v{exc.current_version} since it was read at "
+            f"v{exc.expected_version}; effect not fired (reacquire and re-decide)"
+        )
+        vol.reacquire(REL)
+        record = gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+        assert record.state == "unknown"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_hold_on_a_reclaimed_grant_leaves_the_key_fresh(
+    tmp_path: Path, remote_warn: tuple[CoherentVolume, object]
+) -> None:
+    """A sweep reclaims this holder's grant inside ``decide``: the version
+    stays, the ownership generation moves forward, and the begin finds the
+    basis stale and stores nothing."""
+    vol, _endpoint = remote_warn
+
+    exc = _held_keyed(vol, _TASK, lambda d: _reclaim_every_grant(tmp_path / "coord"))
+
+    assert (exc.hold_cause, exc.key_state) == (HOLD_GRANT_RECLAIMED, KEY_STATE_FRESH)
+    assert exc.begin_outcome.reason == EFFECT_BASIS_STALE_REASON  # type: ignore[attr-defined]
+    assert vol.get_effect_record(_KEY) is None
+
+
+def _assert_not_checked(exc: StaleView, begins: list, vol: CoherentVolume) -> None:
+    assert (exc.key_state, exc.begin_outcome, begins) == (KEY_STATE_NOT_CHECKED, None, [])
+    assert vol.get_effect_record(_KEY) is None
+
+
+def test_a_keyed_hold_on_a_preempted_grant_sends_no_begin(
+    remote_warn: tuple[CoherentVolume, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Neither comparand moved, so a begin would find the basis unchanged and
+    admit the key under a HOLD: none is sent."""
+    vol, endpoint = remote_warn
+    begins = _spy_begins(monkeypatch, vol)
+
+    def decide(data: bytes) -> None:
+        answer = _cc_post(endpoint, "/hooks/pre-edit", {"session_id": str(uuid4()), "path": _TASK})
+        assert answer.get("ok") is True, f"control: the peer acquired: {answer}"
+
+    exc = _held_keyed(vol, _TASK, decide)
+
+    assert exc.hold_cause == HOLD_GRANT_PREEMPTED
+    _assert_not_checked(exc, begins, vol)
+
+
+def test_a_keyed_hold_on_unconfirmable_bytes_sends_no_begin(
+    tmp_path: Path, remote_warn: tuple[CoherentVolume, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer superseded the bytes on this volume's disk, so no ownership
+    generation is confirmed and no begin is sent."""
+    vol, endpoint = remote_warn
+    peer_root = tmp_path / "p"
+    peer_root.mkdir()
+    (peer_root / _TASK).write_bytes(b"task-v1")
+    peer = CoherentVolume(
+        peer_root,
+        on_error="strict",
+        on_stale_write="allow",
+        remote_endpoint=resolve_remote_endpoint("127.0.0.1", endpoint.port, endpoint.bearer),  # type: ignore[attr-defined]
+    )
+    peer.write(_TASK, b"task-v2")
+    begins = _spy_begins(monkeypatch, vol)
+
+    exc = _held_keyed(vol, _TASK, lambda d: "send")
+
+    assert exc.hold_cause == HOLD_GENERATION_UNCONFIRMED
+    _assert_not_checked(exc, begins, vol)
+
+
+def test_a_keyed_hold_on_a_strict_deny_sends_no_begin(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a strict volume a sweep reclaim reaches the re-read as a deny with
+    no generation: no begin is sent."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        begins = _spy_begins(monkeypatch, vol)
+
+        exc = _held_keyed(vol, REL, lambda d: _reclaim_every_grant(tmp_path))
+
+        assert exc.hold_cause == HOLD_READ_DENIED
+        _assert_not_checked(exc, begins, vol)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def _split_reader(tmp_path: Path, fast_cfg: LifecycleConfig) -> CoherentVolume:
+    """A volume that raises on a stale read, over :data:`REL` seeded on disk
+    and not yet read, so its first read holds the file by a read alone."""
+    _seed(tmp_path)
+    (tmp_path / REL).write_bytes(b"config-v1")
+    return CoherentVolume(
+        tmp_path, managed=("data/**",), on_error="strict", on_stale_read="raise", config=fast_cfg
+    )
+
+
+def test_a_keyed_hold_on_a_split_pair_sends_no_begin(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reader holds the file by a read, and the file is changed outside the
+    coordinator inside ``decide``; the fence's re-read finds it not on disk
+    as recorded. The HOLD is this gate's own, so it says the key was not
+    checked."""
+    vol = _split_reader(tmp_path, fast_cfg)
+    try:
+        begins = _spy_begins(monkeypatch, vol)
+
+        def decide(data: bytes) -> None:
+            assert vol.last_read_registration is not None, "control: the capture had one"
+            (tmp_path / REL).write_bytes(b"edited-outside-the-coordinator")
+
+        exc = _held_keyed(vol, REL, decide)
+
+        assert exc.hold_cause == HOLD_SPLIT_PAIR
+        assert (exc.key_state, exc.begin_outcome, begins) == (KEY_STATE_NOT_CHECKED, None, [])
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_hold_on_a_vanished_input_sends_no_begin(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        begins = _spy_begins(monkeypatch, vol)
+
+        exc = _held_keyed(vol, REL, lambda d: (tmp_path / REL).unlink())
+
+        assert exc.hold_cause == HOLD_INPUT_VANISHED
+        _assert_not_checked(exc, begins, vol)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_hold_on_a_backward_version_sends_no_begin(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The re-read reports a version below the one read. The store still
+    backs the read, so a begin would admit the key under a HOLD: none is
+    sent and no record exists after it."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        real_read = vol.read_with_version_generation
+
+        def one_version_back(path: str | os.PathLike[str], **kwargs: bool) -> tuple[bytes, int, int | None]:
+            data, version, generation = real_read(path, **kwargs)
+            moved_back = kwargs.get("observe") is False and os.fspath(path) == REL
+            return data, version - 1 if moved_back else version, generation
+
+        monkeypatch.setattr(vol, "read_with_version_generation", one_version_back)
+        begins = _spy_begins(monkeypatch, vol)
+
+        exc = _held_keyed(vol, REL, lambda d: "send")
+
+        assert exc.hold_cause == HOLD_VERSION_MOVED
+        assert exc.current_version == exc.expected_version - 1
+        _assert_not_checked(exc, begins, vol)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_hold_on_a_read_with_no_registration_sends_no_begin(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row read had no recorded content, so no registration came back;
+    a peer then commits. Without the registration the begin cannot name the
+    row read, so none is sent."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        (tmp_path / _UNCLAIMED).write_bytes(b"u1")
+        seed = coherent_volume_module._coordinator_post(
+            resolve_endpoint(tmp_path), "/hooks/pre-bash",
+            {"session_id": str(uuid4()), "command": f"cat {_UNCLAIMED}"},
+        )
+        assert seed.get("status") == "fresh", seed
+        peer = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+        begins = _spy_begins(monkeypatch, vol)
+
+        def decide(data: bytes) -> None:
+            assert vol.last_read_registration is None, "control: no registration reported"
+            peer.write(_UNCLAIMED, b"u2-peer")
+
+        exc = _held_keyed(vol, _UNCLAIMED, decide)
+
+        assert exc.hold_cause == HOLD_VERSION_MOVED
+        _assert_not_checked(exc, begins, vol)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("reads", "cause"),
+    [
+        ([(b"c", 5, 7), (b"c", 5, 6)], HOLD_GRANT_RECLAIMED),  # generation moved back
+        ([(b"c", 5, 7), (b"c", 4, 8)], HOLD_VERSION_MOVED),  # version back, generation up
+        ([(b"c", 5, 7), (b"c", 0, 7)], HOLD_VERSION_UNCONFIRMED),  # re-read unconfirmed
+        ([(b"c", 0, 7), (b"c", 0, 7)], HOLD_VERSION_UNCONFIRMED),  # capture unconfirmed
+    ],
+)
+def test_a_keyed_hold_with_no_forward_move_sends_no_begin(reads: list, cause: str) -> None:
+    """Only a forward move is sure to be stale at the store. A version 0
+    capture holds as it does without a key and never builds a member."""
+    stub = _KeyedStub(reads)
+
+    exc = _held_stub(stub)
+
+    assert (exc.hold_cause, exc.key_state, exc.begin_outcome, stub.begins) == (
+        cause,
+        KEY_STATE_NOT_CHECKED,
+        None,
+        [],
+    )
+
+
+def test_a_keyed_hold_that_sends_no_begin_keeps_its_message_bytes() -> None:
+    """A HOLD with no begin behind it names its own recovery, the split
+    pair's here, byte for byte as without a key."""
+    keyed = _KeyedStub([(b"cfg", 5, 7), (b"cfg", 5, 7)])
+    keyed.verify_flags = frozenset({"split"})
+    with pytest.raises(StaleView) as keyless:
+        gate(_SplitOnVerifyStub([(b"cfg", 5, 7), (b"cfg", 5, 7)]), "p", decide=lambda d: "go", effect=lambda x: x)
+
+    exc = _held_stub(keyed)
+
+    assert (exc.hold_cause, exc.key_state) == (HOLD_SPLIT_PAIR, KEY_STATE_NOT_CHECKED)
+    assert str(exc) == str(keyless.value)
+
+
+def test_a_begin_admitted_under_a_hold_still_holds() -> None:
+    """A store restored from an older copy can admit a held member's begin.
+    The HOLD still wins: the effect does not run, and the admission is the
+    answer the caller reads, so it settles that record rejected."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6, 7)])
+
+    exc = _held_stub(stub)
+
+    assert exc.key_state == KEY_STATE_RECORDED
+    assert type(exc.begin_outcome) is EffectBeginAdmitted
+    assert exc.begin_outcome.record.key == _KEY  # type: ignore[attr-defined]
+    assert len(stub.begins) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        CommitUnconfirmed("the begin's answer was lost"),
+        # Plumbing only: the volume never raises this one from a begin.
+        CasIndeterminate(uuid4(), "connection_lost"),
+    ],
+)
+def test_a_begin_that_raises_under_a_hold_still_holds_with_its_cause(failure: CoherenceError) -> None:
+    """A lost begin answer leaves the key's state unknown; the HOLD is
+    raised, chained to the begin's error."""
+    exc = _held_stub(_KeyedStub([(b"c", 5, 7), (b"c", 6, 7)], begin=failure))
+
+    assert (exc.key_state, exc.begin_outcome) == (KEY_STATE_UNKNOWN, None)
+    assert exc.__cause__ is failure
+
+
+def test_a_malformed_registration_under_a_hold_still_holds() -> None:
+    """Only a malformed coordinator or a stand-in reports this. The member
+    cannot be built, so no begin is sent, and the HOLD is raised with the
+    member's error as its cause."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6, 7)], registration="not-a-uuid")
+
+    exc = _held_stub(stub)
+
+    assert (exc.key_state, exc.begin_outcome, stub.begins) == (KEY_STATE_UNKNOWN, None, [])
+    assert type(exc.__cause__) is ValueError
+
+
+def test_a_keyed_hold_answers_by_another_owners_record_without_naming_it(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """Volume A recorded the key. Volume B's keyed gate holds on A's commit,
+    and the begin answers by A's record whatever the basis: the key is
+    recorded, and the HOLD's text names neither the key nor A."""
+    vol_a = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        vol_b = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
+        record_a = gate(vol_a, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        exc = _held_keyed(vol_b, REL, lambda d: vol_a.write(REL, b"config-v2"))
+
+        assert (exc.hold_cause, exc.key_state) == (HOLD_VERSION_MOVED, KEY_STATE_RECORDED)
+        assert exc.begin_outcome.reason == EFFECT_OUTCOME_UNKNOWN_REASON  # type: ignore[attr-defined]
+        assert exc.begin_outcome.record == record_a  # type: ignore[attr-defined]
+        leaks = _shows_any(exc, _KEY, record_a.owner)
+        assert not leaks
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_stale_view_that_is_not_the_gates_hold_carries_no_key_state(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The capture read's own refusal, and a ``StaleView`` raised inside
+    ``decide``, reach the caller as themselves: no begin, no key state."""
+    vol = _split_reader(tmp_path, fast_cfg)
+    try:
+        begins = _spy_begins(monkeypatch, vol)
+        from_decide = StaleView("a read inside decide was refused")
+
+        def decide(data: bytes) -> None:
+            raise from_decide
+
+        with pytest.raises(StaleView) as raised:
+            gate(vol, REL, decide=decide, effect=lambda x: x, **_KEYS)
+        assert raised.value is from_decide
+        (tmp_path / REL).write_bytes(b"edited-outside-the-coordinator")
+        with pytest.raises(StaleView) as refused:
+            gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        assert refused.value.hold_cause is None, "control: the capture read refused it"
+        assert (from_decide.key_state, refused.value.key_state, begins) == (None, None, [])
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_stale_view_raised_inside_a_keyed_effect_follows_an_admitted_begin() -> None:
+    """``effect`` runs under an admitted begin, so a ``StaleView`` it raises,
+    say from a write inside it that a peer's commit refused, is not this
+    gate's HOLD: it carries no key state, yet the key's record was begun and
+    stays ``unknown``."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    refused = StaleView("a write inside effect was refused")
+
+    def effect(decision: str) -> None:
+        raise refused
+
+    with pytest.raises(StaleView) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=effect, **_KEYS)
+
+    assert raised.value is refused
+    assert (refused.key_state, refused.begin_outcome, len(stub.begins)) == (None, None, 1)
+
+
+def _refused(reason: str) -> EffectBeginRefused:
+    """The refusal a store sends for ``reason``: a stale basis stores nothing,
+    and every other reason answers by the key's record."""
+    if reason == EFFECT_BASIS_STALE_REASON:
+        stale = EffectBasisMember("p", 5, owner_generation=7, registration=_REGISTRATION)
+        return EffectBeginRefused(reason, None, (stale,))
+    return EffectBeginRefused(reason, _stub_record(_KEY), ())
+
+
+_BEGIN_ANSWERS: dict[str, object] = {
+    "not-durable": EffectBeginAdmitted(_stub_record(_KEY), durable=False),
+    "durable": EffectBeginAdmitted(_stub_record(_KEY), durable=True),
+    "raised": CommitUnconfirmed("the begin's answer was lost"),
+    **{reason: _refused(reason) for reason in sorted(EFFECT_BEGIN_REFUSAL_REASONS)},
+}
+
+# A durable admission on the admit path runs the effect, so it raises nothing.
+_KEYED_FAILURES = [
+    *(pytest.param(answer, False, id=f"admit-{name}") for name, answer in _BEGIN_ANSWERS.items() if name != "durable"),
+    *(pytest.param(answer, True, id=f"hold-{name}") for name, answer in _BEGIN_ANSWERS.items()),
+]
+
+
+@pytest.mark.parametrize(("answer", "held"), _KEYED_FAILURES)
+def test_no_keyed_exception_shows_the_key_the_digest_or_the_owner(answer: object, held: bool) -> None:
+    """Whatever the begin answers, on the admit path or under a HOLD, the
+    message, the repr and the args name only the path and the recovery: the
+    key, the digest and the record's owner ride the attributes."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=answer)
+
+    with pytest.raises(CoherenceError) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    exc = raised.value
+    assert exc.key_state in KEY_STATES  # type: ignore[attr-defined]
+    assert all(type(arg) is str for arg in exc.args)
+    assert not _shows_any(exc, _KEY, _PAYLOAD, _STUB_OWNER)
