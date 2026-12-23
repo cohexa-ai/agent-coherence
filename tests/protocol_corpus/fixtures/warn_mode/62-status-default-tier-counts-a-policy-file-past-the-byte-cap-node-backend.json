@@ -1,0 +1,63 @@
+{
+  "name": "status-default-tier-counts-a-policy-file-past-the-byte-cap-node-backend",
+  "description": "The Node half of fixture 61. tracked.yaml is 65537 bytes, one past the 64 KiB read cap, so it loads as no entries; the Node coordinator's GET /status counts it as one rejected pattern, as the Python coordinator does.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": [
+        [
+          "- \"docs/**\"\n# ",
+          1
+        ],
+        [
+          "x",
+          65522
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "GET",
+    "path": "/status"
+  },
+  "ignore_keys": [
+    "tracked_artifacts",
+    "sessions",
+    "default_pattern_count",
+    "counts",
+    "version",
+    "fold_profile",
+    "fold_table_unicode"
+  ],
+  "expected": {
+    "status": 200,
+    "body": {
+      "backend": "node",
+      "counts": "<IGNORED>",
+      "coordinator_uptime_seconds": "<UPTIME>",
+      "fold_profile": "<IGNORED>",
+      "fold_table_unicode": "<IGNORED>",
+      "policy_summary": {
+        "coordinator_root": ".",
+        "default_pattern_count": "<IGNORED>",
+        "ignored_pattern_count": 0,
+        "rejected_pattern_count": 1,
+        "strict_mode_pattern_count": 0,
+        "user_added_pattern_count": 0
+      },
+      "pre_edit_if_unheld": true,
+      "schema_version": 5,
+      "sessions": "<IGNORED>",
+      "status": "ok",
+      "tracked_artifacts": "<IGNORED>",
+      "version": "<IGNORED>"
+    }
+  },
+  "_comment": "Copies fixture 33's envelope and changes only the setup: the file is past the read cap instead of holding an alias, and policy_summary is the same, one rejected entry and no user-added patterns. The rejected entry's reason never reaches the wire on either backend, so the corpus pins the count; the plugin's unit tests pin the reason text.",
+  "backends": [
+    "node"
+  ]
+}

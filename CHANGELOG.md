@@ -169,7 +169,7 @@ policy does not cover, such as deletes and replication.
   counted in one line, and the warnings for ignore entries that strict mode
   overrides and for patterns that go through a link name at most ten each.
   What a committed policy file says still decides the policy. The plugin's
-  Node coordinator does not apply these bounds yet.
+  Node coordinator applies the same bounds in plugin releases after 0.8.0.
 - **A key rotation no longer reports success while a coordinator without the
   workspace lock may have kept the old key.** Where the plugin's Node
   coordinator cannot take the workspace lock, it writes its lines into the

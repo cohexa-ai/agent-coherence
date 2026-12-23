@@ -1,0 +1,35 @@
+{
+  "name": "policy-untrack-of-a-path-in-a-strict-file-that-aliases-a-list",
+  "description": "strict_mode.yaml names data/** but also names an anchored list again through an alias, so it loads as no entries on both backends: data/** is not strict, and its untrack goes through.",
+  "setup": {
+    "tracked": [
+      "data/**"
+    ],
+    "files": {
+      ".coherence/strict_mode.yaml": "- \"data/**\"\n- &a [x]\n- *a\n"
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/untrack",
+    "body": {
+      "paths": [
+        "data/**"
+      ]
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "rejected": [],
+      "removed": [
+        "data/**"
+      ]
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}
