@@ -10748,14 +10748,19 @@ whether the effect happened is yours to find out and record with
 `effect_settle`, `confirmed` with the evidence that it did, `rejected` with
 the evidence that it did not. An exception from `effect` propagates as itself,
 and the record stays `unknown` until it is settled. `effect` must do its work
-when called: a coroutine or a generator it returns never ran, so `gate()`
-closes it and raises `TypeError`, and the record stays `unknown` until it is
-settled `rejected`.
+when called. A coroutine or generator function is refused with `TypeError`
+before anything is read, so no key is begun. A plain function that returns a
+coroutine or a generator was called after the begin: `gate()` closes what it
+returned, which never runs, and raises `TypeError`. The function may have
+done work before it returned, so the record stays `unknown`: settle it by
+what the effect's target shows, as any other `unknown` record.
 
-The key's owner is the volume's session. While no reconciler is named, that
-session settles the key; a key it began and did not settle before its process
-stopped is settled only by a [named reconciler](#naming-a-reconciler), so name
-one when a worker can stop between the begin and the settle. The reconciler
+The key's owner is the volume's session, which ends when the volume closes.
+While no reconciler is named, that session settles the key, so settle it
+before the volume that began it closes, inside its `with` block when it has
+one. A key it began and did not settle before the volume closed or its
+process stopped is settled only by a [named reconciler](#naming-a-reconciler),
+so name one when a worker can stop between the begin and the settle. The reconciler
 settles `rejected` only when the effect did not happen and cannot still
 happen: a paused or slow worker is not a stopped one, and the library gives no
 way to tell them apart. An `unknown` key answers every later begin with the
@@ -10789,18 +10794,22 @@ not run, and the `StaleView` carries `key_state` and `begin_outcome`:
 | `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run (a store restored from an older copy can admit a held member): settle it `rejected`, then reacquire, re-decide and use a new key. When it is an `EffectBeginRefused`, follow that reason's row |
 | `unknown` | the begin raised, or its member could not be built; that error is `__cause__`. Read the key with `get_effect_record` before using it again |
 
-A `StaleView` that is not this gate's own HOLD, such as the capture read's
-refusal or one raised inside `decide`, carries `key_state` `None`, and no
-begin was sent. A split pair that the fence finds on its re-read is this
+A `StaleView` raised by the capture read or inside `decide` is not this
+gate's HOLD: it carries `key_state` `None`, and no begin was sent. An
+exception raised inside `effect`, even a `StaleView` or a nested gate's
+`EffectNotRun`, comes after this call's begin was admitted: its record stays
+`unknown`, so settle it by what the effect's target shows. A split pair that the fence finds on its re-read is this
 gate's HOLD, with `key_state` `not_checked`. The Claude Code plugin's Node
 coordinator confirms no grant, so there a keyed call holds before any begin,
 with `key_state` `not_checked`.
 
 Never choose a settle from `key_state` alone: `recorded` covers a record this
 call began and one an earlier attempt holds, and `begin_outcome` tells them
-apart. Keep `exc.key_state` apart from `exc.record.state`: both can read
-`unknown`, the first about what this call learned of the key, the second the
-stored record's state. `key_state` `unknown` is conservative: it also covers a
+apart. Keep `exc.key_state` apart from the state of the record the begin
+answered with (`exc.record` on an `EffectNotRun`; on a HOLD, the `record` of
+`exc.begin_outcome`, which can be `None`): both can read `unknown`, the first
+about what this call learned of the key, the second the stored record's
+state. `key_state` `unknown` is conservative: it also covers a
 begin that stored nothing, such as a `CoordinatorUnreachable` raised before
 the request was sent, or a begin whose rows kept moving on a coordinator that
 keeps its state in Postgres, which reaches the volume as `CommitUnconfirmed`.

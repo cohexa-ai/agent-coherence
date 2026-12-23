@@ -84,7 +84,6 @@ from ccs.core.exceptions import (
 from ccs.core.fence import classify_hold
 from ccs.core.types import (
     EffectBeginAdmitted,
-    EffectBeginRefused,
     EffectRecord,
     FenceComparands,
     check_effect_key,
@@ -93,8 +92,7 @@ from ccs.core.types import (
 
 if TYPE_CHECKING:
     from ccs.adapters.coherent_volume import CoherentVolume
-
-    _BeginOutcome = EffectBeginAdmitted | EffectBeginRefused
+    from ccs.core.effect_wire import BeginOutcome
 
 _Decision = TypeVar("_Decision")
 _Result = TypeVar("_Result")
@@ -202,9 +200,11 @@ def gate(
             passed. Nothing is read.
         EffectInputInvalid: the key or the digest is out of its bounds.
             Nothing is read.
-        TypeError: ``decide`` or ``effect`` is not callable; or, with a key,
-            ``effect`` returned a coroutine or a generator, which never ran:
-            the record stays ``unknown``.
+        TypeError: ``decide`` or ``effect`` is not callable. With a key, also
+            when ``effect`` is a coroutine or generator function (nothing is
+            read), or when it returned a coroutine or a generator, which is
+            not run: ``effect`` was called and may have done work first, so
+            the record stays ``unknown``, settled by what its target shows.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
@@ -221,6 +221,7 @@ def gate(
         raise TypeError("gate() requires a callable effect=")
     key = _effect_key(idempotency_key, payload_digest)
     if key is not None:
+        _refuse_lazy_effect(effect)
         return _gate_keyed(volume, path, _KeyedCall(key, decide, effect))
 
     data, expected_version, expected_generation = volume.read_with_version_generation(
@@ -272,7 +273,7 @@ class _KeyedRead:
             registration=self.registration,
         )
 
-    def begin(self, volume: "CoherentVolume", member: EffectBasisMember) -> "_BeginOutcome":
+    def begin(self, volume: "CoherentVolume", member: EffectBasisMember) -> "BeginOutcome":
         return volume.effect_begin(
             self.key.key, payload_digest=self.key.payload_digest, basis_members=[member]
         )
@@ -333,14 +334,38 @@ def _admit(volume: "CoherentVolume", read: _KeyedRead) -> EffectRecord:
     raise _not_run(read.path, _row_of(outcome, _ADMITTED_NOT_DURABLE), outcome)
 
 
+def _refuse_lazy_effect(effect: Callable[[object], object]) -> None:
+    """Refuse, before anything is read, an ``effect`` whose call only builds a
+    coroutine or a generator: nothing would run under the key it begins. A
+    plain function that returns one is caught after it ran, by
+    :func:`_run_effect`."""
+    targets = (effect, getattr(type(effect), "__call__", None))
+    if any(_builds_lazily(target) for target in targets):
+        raise TypeError(
+            "gate() with idempotency_key= drops what effect= returns, so effect= "
+            "must do its work when called; it is a coroutine or generator "
+            "function, whose call runs none of it. Nothing was read or begun"
+        )
+
+
+def _builds_lazily(target: object) -> bool:
+    """Whether calling ``target`` only builds a coroutine or a generator."""
+    return (
+        inspect.iscoroutinefunction(target)
+        or inspect.isgeneratorfunction(target)
+        or inspect.isasyncgenfunction(target)
+    )
+
+
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     """Run ``effect`` under its begun record, dropping what it returns.
 
-    A coroutine or a generator returned here never ran its body, yet the
-    record reads as if the effect may have run, so a later ``confirmed``
-    settle could record an effect that never happened. Refuse it after
-    closing it, so it cannot run later and warns of nothing. An unstarted
-    async generator has nothing to close. A scheduled task or future is not
+    A coroutine or a generator returned here never runs its body, so it is
+    closed, so it cannot run later and warns of nothing, and refused; an
+    unstarted async generator has nothing to close. The call itself ran and
+    may have done work before it returned, so the record stays ``unknown``,
+    for the caller to settle by what the effect's target shows -- never
+    ``rejected`` on this error alone. A scheduled task or future is not
     refused: its work is already on its way.
     """
     returned = effect(decision)
@@ -350,8 +375,9 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
         return
     raise TypeError(
         f"gate() with idempotency_key= drops what effect= returns, so effect= must "
-        f"do its work when called; it returned {type(returned).__name__!r}, closed "
-        "without running, and the key's record stays unknown"
+        f"do its work when called; it returned {type(returned).__name__!r}, which "
+        "is not run. effect= may have done work before it returned, so the key's "
+        "record stays unknown: settle it by what the effect's target shows"
     )
 
 
@@ -401,7 +427,7 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
     return held
 
 
-def _row_of(outcome: "_BeginOutcome", admitted_row: str) -> str:
+def _row_of(outcome: "BeginOutcome", admitted_row: str) -> str:
     """The key-state row of a begin's answer: its refusal reason, or
     ``admitted_row`` for an admission this call could not run under."""
     if isinstance(outcome, EffectBeginAdmitted):
@@ -520,11 +546,8 @@ def _held(
     decided, carrying the drift and the path.
 
     A formatter, not a decision: the branch table lives in ``ccs.core.fence``
-    so the coordinator route and this wrapper answer with one rule. The only
-    branch left here is the lookup miss, which fails LOUD — a missing entry
-    would otherwise let a newly minted reason reach a caller with no message
-    at all, or (worse, on a ``.get(...) or ""`` shape) an empty one that reads
-    like nothing is wrong.
+    so the coordinator route and this wrapper answer with one rule. It names
+    the reason's own recovery; :func:`_held_naming` builds the message.
     """
     recovery = _HOLD_RECOVERIES.get(reason, _REACQUIRE_AND_RE_DECIDE)
     return _held_naming(path, _Verdict(comparands, reason), recovery)
@@ -534,7 +557,13 @@ def _held_naming(
     path: str | os.PathLike[str], verdict: "_Verdict", recovery: str
 ) -> StaleView:
     """The HOLD :func:`_held` formats, naming ``recovery``: the reason's own
-    for every HOLD that sent no begin, a key-state row's for one that did."""
+    for every HOLD that sent no begin, a key-state row's for one that did.
+
+    The only branch here is the lookup miss, which fails LOUD — a missing
+    entry would otherwise let a newly minted reason reach a caller with no
+    message at all, or (worse, on a ``.get(...) or ""`` shape) an empty one
+    that reads like nothing is wrong.
+    """
     comparands, reason = verdict
     detail_of = _HOLD_DETAILS.get(reason) if reason is not None else None
     if detail_of is None:
@@ -631,7 +660,7 @@ def _held_in_row(path: str | os.PathLike[str], verdict: "_Verdict", row: str) ->
 
 
 def _not_run(
-    path: str | os.PathLike[str], row: str, outcome: "_BeginOutcome | None"
+    path: str | os.PathLike[str], row: str, outcome: "BeginOutcome | None"
 ) -> EffectNotRun:
     """The :class:`EffectNotRun` for a begin that did not admit a durable
     record, or that raised (``outcome`` ``None``)."""

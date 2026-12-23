@@ -17,6 +17,7 @@ sleep.
 from __future__ import annotations
 
 import copy
+import functools
 import gc
 import hashlib
 import inspect
@@ -32,6 +33,7 @@ from uuid import UUID, uuid4
 import pytest
 
 import ccs.adapters.coherent_volume as coherent_volume_module
+import ccs.core.exceptions as exceptions_module
 from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer, caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
@@ -1397,6 +1399,17 @@ def test_the_key_states_are_four_published_values() -> None:
     assert KEY_STATES == {"not_checked", "fresh", "recorded", "unknown"}
 
 
+def test_no_key_state_reads_as_a_reason() -> None:
+    """A caller matches ``key_state`` by value, beside the reason a hold or a
+    begin refusal carries, so no key state may share a value with a reason."""
+    reasons = set().union(
+        *(values for name, values in vars(exceptions_module).items() if name.endswith("_REASONS"))
+    )
+
+    assert reasons
+    assert KEY_STATES.isdisjoint(reasons)
+
+
 def test_effect_not_run_pickles_whole_except_its_cause() -> None:
     """The key state, the begin's answer and the record cross a process
     boundary with the error; the chained cause never does."""
@@ -1887,6 +1900,9 @@ class _AsyncCallable:
     async def __call__(self, decision: str) -> None:  # pragma: no cover - never awaited
         raise AssertionError("the coroutine's body must not run")
 
+    async def send(self, decision: str) -> None:  # pragma: no cover - never awaited
+        raise AssertionError("the coroutine's body must not run")
+
 
 def _send_generator(decision: str) -> Iterable[None]:  # pragma: no cover - never iterated
     raise AssertionError("the generator's body must not run")
@@ -1898,19 +1914,70 @@ async def _send_async_generator(decision: str) -> AsyncIterator[None]:  # pragma
     yield
 
 
+@pytest.mark.parametrize(
+    "effect",
+    [
+        _send_async,
+        _AsyncCallable(),
+        _AsyncCallable().send,
+        functools.partial(_send_async),
+        _send_generator,
+        _send_async_generator,
+    ],
+    ids=["async-def", "async-call", "async-method", "partial", "generator", "async-generator"],
+)
+def test_a_keyed_coroutine_or_generator_function_is_refused_before_anything_is_read(
+    effect: Callable[[str], object],
+) -> None:
+    """Calling it would only build a coroutine or a generator, so nothing
+    would run under the key. It is refused before the capture read: no key
+    is begun and ``decide`` never runs."""
+    stub = _KeyedStub([])
+    decided: list[bytes] = []
+
+    with pytest.raises(TypeError, match="coroutine or generator function"):
+        gate(stub, "p", decide=decided.append, effect=effect, **_KEYS)
+
+    assert (decided, stub.begins) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "lazy",
+    [lambda: (step for step in ["log"]), lambda: _send_async("log")],
+    ids=["generator", "coroutine"],
+)
+def test_an_effect_that_did_its_work_before_returning_a_generator_leaves_the_key_unknown(
+    lazy: Callable[[], object],
+) -> None:
+    """Only what ``effect`` returned is sure not to have run: the call did its
+    work first. The message says so, so no caller settles the key
+    ``rejected`` and sends the effect again under a new key."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    sent: list[str] = []
+
+    def charge(decision: str) -> object:
+        sent.append(decision)
+        return lazy()
+
+    with pytest.raises(TypeError) as raised:
+        gate(stub, "p", decide=lambda d: "charge", effect=charge, **_KEYS)
+
+    assert (sent, len(stub.begins)) == (["charge"], 1)
+    assert "may have done work" in str(raised.value)
+    assert "without running" not in str(raised.value)
+
+
 def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
     tmp_path: Path, fast_cfg: LifecycleConfig
 ) -> None:
-    """The gate calls ``effect`` and drops its value, so a returned coroutine
-    or generator would never run its body while the record read as if the
-    effect had. It is closed, so it cannot run later and warns of nothing,
-    and the record stays ``unknown``."""
+    """A plain function that returns a coroutine or a generator is called
+    after the begin, and the gate drops its value, so what it returned would
+    never run. It is closed, so it cannot run later and warns of nothing,
+    and the record stays ``unknown``: the call itself may have done work."""
     shapes: dict[str, Callable[[str], object]] = {
-        "async-def": _send_async,
-        "async-call": _AsyncCallable(),
-        "wrapped": lambda decision: _send_async(decision),
-        "generator": _send_generator,
-        "async-generator": _send_async_generator,
+        "coroutine": lambda decision: _send_async(decision),
+        "generator": lambda decision: _send_generator(decision),
+        "async-generator": lambda decision: _send_async_generator(decision),
     }
     vol = _keyed_volume(tmp_path, fast_cfg)
     try:
@@ -2376,3 +2443,60 @@ def test_a_stale_view_that_is_not_the_gates_hold_carries_no_key_state(
         assert (from_decide.key_state, refused.value.key_state, begins) == (None, None, [])
     finally:
         stop_coordinator(tmp_path)
+
+
+def test_a_stale_view_raised_inside_a_keyed_effect_follows_an_admitted_begin() -> None:
+    """``effect`` runs under an admitted begin, so a ``StaleView`` it raises,
+    say from a write inside it that a peer's commit refused, is not this
+    gate's HOLD: it carries no key state, yet the key's record was begun and
+    stays ``unknown``."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    refused = StaleView("a write inside effect was refused")
+
+    def effect(decision: str) -> None:
+        raise refused
+
+    with pytest.raises(StaleView) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=effect, **_KEYS)
+
+    assert raised.value is refused
+    assert (refused.key_state, refused.begin_outcome, len(stub.begins)) == (None, None, 1)
+
+
+def _refused(reason: str) -> EffectBeginRefused:
+    """The refusal a store sends for ``reason``: a stale basis stores nothing,
+    and every other reason answers by the key's record."""
+    if reason == EFFECT_BASIS_STALE_REASON:
+        stale = EffectBasisMember("p", 5, owner_generation=7, registration=_REGISTRATION)
+        return EffectBeginRefused(reason, None, (stale,))
+    return EffectBeginRefused(reason, _stub_record(_KEY), ())
+
+
+_BEGIN_ANSWERS: dict[str, object] = {
+    "not-durable": EffectBeginAdmitted(_stub_record(_KEY), durable=False),
+    "durable": EffectBeginAdmitted(_stub_record(_KEY), durable=True),
+    "raised": CommitUnconfirmed("the begin's answer was lost"),
+    **{reason: _refused(reason) for reason in sorted(EFFECT_BEGIN_REFUSAL_REASONS)},
+}
+
+# A durable admission on the admit path runs the effect, so it raises nothing.
+_KEYED_FAILURES = [
+    *(pytest.param(answer, False, id=f"admit-{name}") for name, answer in _BEGIN_ANSWERS.items() if name != "durable"),
+    *(pytest.param(answer, True, id=f"hold-{name}") for name, answer in _BEGIN_ANSWERS.items()),
+]
+
+
+@pytest.mark.parametrize(("answer", "held"), _KEYED_FAILURES)
+def test_no_keyed_exception_shows_the_key_the_digest_or_the_owner(answer: object, held: bool) -> None:
+    """Whatever the begin answers, on the admit path or under a HOLD, the
+    message, the repr and the args name only the path and the recovery: the
+    key, the digest and the record's owner ride the attributes."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=answer)
+
+    with pytest.raises(CoherenceError) as raised:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    exc = raised.value
+    assert exc.key_state in KEY_STATES  # type: ignore[attr-defined]
+    assert all(type(arg) is str for arg in exc.args)
+    assert not _shows_any(exc, _KEY, _PAYLOAD, _STUB_OWNER)
