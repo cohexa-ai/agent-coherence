@@ -331,12 +331,21 @@ def store_is_held(coordinator_root: Path) -> bool:
     ``coordinator_root``'s ``.coherence/state.db`` (#453), as the check's own
     probe reads it. Creates nothing; a probe that fails, or no ``fcntl``,
     reads as not held."""
+    return store_writer_lock_held(coordinator_root) is True
+
+
+def store_writer_lock_held(coordinator_root: Path) -> bool | None:
+    """Whether a read-write handle holds the single-writer lock of
+    ``coordinator_root``'s ``.coherence/state.db``: True, False, or None when
+    the probe itself fails (the lock file is a link, not a regular file, or
+    unreadable), which says nothing either way. Creates nothing; with no
+    ``fcntl`` no lock can be held, so False."""
     if not _FCNTL_AVAILABLE:
         return False
     try:
         return _store_held(Path(coordinator_root) / ".coherence" / "state.db")
     except _CheckStopped:
-        return False
+        return None
 
 
 def workspace_lock_held(coordinator_root: Path) -> bool | None:

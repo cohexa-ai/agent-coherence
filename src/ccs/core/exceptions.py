@@ -821,6 +821,32 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
         BIND_CAUSE_BACKEND_MISMATCH,
     }
 )
+#: The class reason of :class:`SecretRotationRefused`: a rotation of the
+#: workspace's access key refused and left the old key in place.
+SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
+#: The class reason of :class:`SecretRotationUnconfirmed`: a rotation put the
+#: new key in place but cannot tell whether a coordinator kept the old one.
+SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
+#: The causes a :class:`SecretRotationRefused` carries. A closed set: a caller
+#: branches on ``cause``, never on the message.
+ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
+ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
+ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
+#: The workspace lock could not be taken; ``server.pid`` was replaced,
+#: emptied, or written with lines that do not name the plugin's Node
+#: coordinator while the rotation held it; or a check made under it could not
+#: tell whether a coordinator serves.
+ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
+ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
+SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
+    {
+        ROTATION_CAUSE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NODE_COORDINATOR_RUNNING,
+        ROTATION_CAUSE_NO_WORKSPACE_STATE,
+        ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+        ROTATION_CAUSE_UNSUPPORTED_PLATFORM,
+    }
+)
 #: The prefix of the reason in the coordinator's failure envelope, HTTP 200
 #: ``{"ok": false, "reason": "internal: <Type>"}``: what it answers when a
 #: route's work, or the caller-principal gate's store read, raised. The answer
@@ -1122,36 +1148,50 @@ class CoherenceDirRefused(CoherenceError):
 # ``kind in KINDS``, never by a substring of the message.
 WORKSPACE_PATH_REFUSED_REASON = "workspace_path_refused"
 WORKSPACE_STATE_KIND = "coordinator_state"
-"""The path, with its links followed, is in the workspace's coordinator state
-directory (``.coherence``), which holds the coordinator's own files and is
-never a workspace file."""
+"""The path, with its links followed, leads into a coordinator state
+directory: a component named ``.coherence`` at any depth, in any letter case,
+or the workspace's own state directory under another name. It holds a
+coordinator's own files and never a workspace file."""
 
 WORKSPACE_LINK_KIND = "link_on_path"
 """A directory or file on the path was a link when the volume opened it: one
 put there after the path was resolved through its links, or one that loops,
 which the resolve leaves in place. The volume follows neither."""
 
-WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset({WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND})
+WORKSPACE_STATE_FILE_LINK_KIND = "state_file_link"
+"""The file is another name, made by a hard link, for a file directly inside
+the workspace's coordinator state directory, or that could not be ruled out
+(the state directory could not be listed). Its bytes are a state file's."""
+
+WORKSPACE_PATH_REFUSAL_KINDS: frozenset[str] = frozenset(
+    {WORKSPACE_STATE_KIND, WORKSPACE_LINK_KIND, WORKSPACE_STATE_FILE_LINK_KIND}
+)
 
 _WORKSPACE_PATH_REFUSED_MESSAGES: dict[str, str] = {
     WORKSPACE_STATE_KIND: (
-        "the path leads into the coordinator's state directory (.coherence), which holds "
-        "no workspace file, so nothing in it was read or written"
+        "the path leads into a coordinator state directory (.coherence, at any depth), "
+        "which holds no workspace file, so nothing in it was read or written"
     ),
     WORKSPACE_LINK_KIND: (
         "a directory or file on the path is a link the volume does not follow (one put "
         "there after the path was resolved, or one that loops), so nothing was read or "
         "written through it; name the file by a path that does not change"
     ),
+    WORKSPACE_STATE_FILE_LINK_KIND: (
+        "the file is another name (a hard link) for a file in the coordinator's state "
+        "directory (.coherence), or that could not be ruled out, so it was neither read "
+        "nor written; give the workspace its own copy of the file instead of a link"
+    ),
 }
 
 
 class WorkspacePathRefused(CoherenceError):
     """A :class:`~ccs.adapters.coherent_volume.CoherentVolume` refused a path:
-    with its links followed it is in the coordinator's state directory, or a
-    link the volume does not follow was on it when the volume opened the file.
-    Nothing in the state directory, and nothing through the link, was read,
-    hashed, written or replaced.
+    with its links followed it is in a coordinator state directory, a link
+    the volume does not follow was on it when the volume opened the file, or
+    the file it opened is another name for a state file. Nothing in the state
+    directory, and nothing through the link, was read, hashed, written or
+    replaced.
 
     The message is fixed per ``kind`` (one of
     :data:`WORKSPACE_PATH_REFUSAL_KINDS`) and never contains the path, the
@@ -1834,6 +1874,64 @@ class BackendBindRefused(CoherenceError):
 
     def __reduce__(self) -> tuple[type[BackendBindRefused], tuple[str, str]]:
         return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationRefused(CoherenceError):
+    """A rotation of the workspace's access key refused: ``hook.secret`` still
+    holds the old key. A refusal raised before the rotation writes leaves what
+    ``server.pid`` says as it was; where no ``server.pid`` was there, taking
+    the workspace lock left an empty one, as a start does. The refusals made
+    just before the rename, for a ``server.pid`` replaced, written or
+    unreadable while the new key was written, come later: by then the
+    rotation has emptied the file it locked, removed the temporary key
+    files an earlier rotation left, and written its own, which it then tries
+    to remove.
+
+    ``cause`` is one of :data:`SECRET_ROTATION_CAUSES`; constructing one with
+    any other value raises ``ValueError``. ``detail`` is the line an operator
+    reads: where a coordinator serves, it names the step that stops it, with
+    its pid where ``server.pid`` gives one; otherwise it says what the
+    rotation could not do or check. It is built from paths, from pids and
+    ports read as numbers, and, where the lock or the read of ``server.pid``
+    failed, the operating system's error message; never from a key or a
+    file's text. Branch on ``cause``, never on the message. Rebuilds from its
+    two fields, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_REFUSED_REASON
+
+    def __init__(self, cause: str, detail: str) -> None:
+        if cause not in SECRET_ROTATION_CAUSES:
+            raise ValueError(f"unknown secret rotation refusal cause: {cause!r}")
+        super().__init__(f"{self.reason} cause={cause}: {detail}")
+        self.cause = cause
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationRefused], tuple[str, str]]:
+        return (type(self), (self.cause, self.detail))
+
+
+class SecretRotationUnconfirmed(CoherenceError):
+    """A rotation renamed the new key over ``hook.secret``, but its check after
+    the rename found ``server.pid`` replaced or removed, so the lock it held
+    no longer kept a coordinator from starting; or written, so a coordinator
+    that runs without the lock published in it; or could not read it. A
+    coordinator that started meanwhile may have read the old key and still
+    accept it. Stop every coordinator for the workspace, then start one; it
+    reads the new key.
+
+    ``detail`` names the key file and ``server.pid`` and never carries a key.
+    Rebuilds from ``detail``, so it pickles whole.
+    """
+
+    reason = SECRET_ROTATION_UNCONFIRMED_REASON
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"{self.reason}: {detail}")
+        self.detail = detail
+
+    def __reduce__(self) -> tuple[type[SecretRotationUnconfirmed], tuple[str]]:
+        return (type(self), (self.detail,))
 
 
 class BackendIncomplete(BackendBindRefused):

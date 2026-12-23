@@ -3175,8 +3175,8 @@ class CoherentVolume:
         either mode. ``False`` for a path Python cannot resolve, a link that
         loops on Python 3.11 and 3.12, whose write raises before it sends
         anything. A path outside the root raises
-        :class:`~ccs.core.exceptions.CoherenceError`, and one in the
-        coordinator's state directory
+        :class:`~ccs.core.exceptions.CoherenceError`, and one with a
+        ``.coherence`` component at any depth
         :class:`~ccs.core.exceptions.WorkspacePathRefused`, as every operation
         does.
         Sends nothing."""

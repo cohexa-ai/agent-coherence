@@ -19,32 +19,33 @@ full command-line toolset, and the API reference.
 ## Contents
 
 1. [Installation](#installation)
-2. [Upgrading from 0.16.1](#upgrading-from-0161)
-3. [Upgrading from 0.15.0](#upgrading-from-0150)
-4. [Upgrading from 0.14.1](#upgrading-from-0141)
-5. [Quick start](#quick-start)
-6. [Limits and boundaries](#limits-and-boundaries)
-7. [What it guarantees](#what-it-guarantees)
-8. [The surfaces in short](#the-surfaces-in-short)
-9. [Namespace convention](#namespace-convention)
-10. [Strategies](#strategies)
-11. [Observability](#observability)
-12. [State transitions log](#state-transitions-log)
-13. [Content audit log](#content-audit-log)
-14. [Crash recovery](#crash-recovery)
-15. [Version retention and read-at-version](#version-retention-and-read-at-version)
-16. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
-17. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
-18. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
-19. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
-20. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
-21. [Effect fence over HTTP](#effect-fence-over-http)
-22. [Basis check](#basis-check)
-23. [Effect-outcome record](#effect-outcome-record)
-24. [Caller principal](#caller-principal)
-25. [Targeted grant handoff](#targeted-grant-handoff)
-26. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
-27. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
+2. [Upgrading from 0.17.0](#upgrading-from-0170)
+3. [Upgrading from 0.16.1](#upgrading-from-0161)
+4. [Upgrading from 0.15.0](#upgrading-from-0150)
+5. [Upgrading from 0.14.1](#upgrading-from-0141)
+6. [Quick start](#quick-start)
+7. [Limits and boundaries](#limits-and-boundaries)
+8. [What it guarantees](#what-it-guarantees)
+9. [The surfaces in short](#the-surfaces-in-short)
+10. [Namespace convention](#namespace-convention)
+11. [Strategies](#strategies)
+12. [Observability](#observability)
+13. [State transitions log](#state-transitions-log)
+14. [Content audit log](#content-audit-log)
+15. [Crash recovery](#crash-recovery)
+16. [Version retention and read-at-version](#version-retention-and-read-at-version)
+17. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
+18. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
+19. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
+20. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
+21. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
+22. [Effect fence over HTTP](#effect-fence-over-http)
+23. [Basis check](#basis-check)
+24. [Effect-outcome record](#effect-outcome-record)
+25. [Caller principal](#caller-principal)
+26. [Targeted grant handoff](#targeted-grant-handoff)
+27. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
+28. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
     - [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)
 28. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
 29. [Inline benchmark mode](#inline-benchmark-mode)
@@ -106,6 +107,52 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 ---
 
+## Upgrading from 0.17.0
+
+This release keeps registry schema 11, so a 0.17.0 store opens as it is and
+needs no migration, and 0.17.0 still opens a store this release has written.
+Upgrade the coordinator and its clients together, as before. Plugin 0.8.0
+stays the plugin to pair with it. Coming from 0.16.1 or earlier, read
+[Upgrading from 0.16.1](#upgrading-from-0161) first and back up `.coherence/`.
+
+What a 0.17.0 user can notice:
+
+- **A `.coherence` at any depth is coordinator state.** A path with a
+  `.coherence` component below the root, in any letter case or with trailing
+  dots or spaces, raises `WorkspacePathRefused` (`kind` `coordinator_state`)
+  from a `CoherentVolume` method, where 0.17.0 read and wrote it, and the
+  volume no longer creates such a directory. The MCP path tools answer it
+  `invalid_path`. A checkpoint taken earlier whose members include such a
+  path restores them as `target_lost`, and `agent-coherence-workspace`
+  refuses them at capture with exit `2`. Rename a directory of yours that
+  carries the name.
+- **A hard-linked second name for a state file is refused.** A file the
+  volume or the MCP tools read that is another name, made by a hard link, for
+  a file directly inside the workspace's `.coherence` raises
+  `WorkspacePathRefused` with `kind` `state_file_link` before a byte is read.
+  An ordinary hard-linked workspace file reads and writes as before. Give the
+  workspace its own copy instead of a link.
+- **`--prepare-for-migration` ends a coordinator a 0.16.1 stop left behind.**
+  Once it confirms that the process `server.pid` names is this workspace's
+  detached worker, holding the lock with no port open, it sends it `SIGTERM`
+  and exits `0` when the lock is free. When it cannot confirm that, it leaves
+  the process running, prints the `ps` and `kill` to run by hand, and exits
+  `2`. A start in that state exits `2` at once and names the worker.
+- **The workspace key can be replaced.** `agent-coherence-coordinator
+  --rotate-secret`, or `rotate_secret(root)`, writes a new key to
+  `.coherence/hook.secret` while no coordinator serves the workspace; see
+  [Rotating the workspace key](#rotating-the-workspace-key). No existing
+  exit code changes.
+- **The coordinator's `401` warning has new wording.** It names a missing or
+  unknown key and says to restart the coordinator, or reopen a client that
+  kept a key from before a rotation. The `auth: 401` prefix is unchanged, so
+  match on that rather than on the rest of the line.
+
+The [CHANGELOG](../CHANGELOG.md) has every change, including the Security
+entries.
+
+---
+
 ## Upgrading from 0.16.1
 
 This release moves the workspace store to registry schema 11, which adds the
@@ -155,13 +202,54 @@ release cannot start there (`--check-store` answers `live`). After running
 it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
 names `ccs.cli.coherence_coordinator`, end that process with
 `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-upgrade. To go back, stop the coordinator the same way, put the copy in place
+upgrade. If you upgrade first, the `--prepare-for-migration` of 0.17.1 and later
+ends that process for you (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). To go back, stop the coordinator the same way, put the copy in place
 of `.coherence/` as a real directory, not a link to the copy, and reinstall
 the release you ran before.
 
 Putting the copy back forgets every effect-outcome record begun after it was
 taken, so a begin on one of those keys is admitted again. Reconcile those
 effects with their providers before any caller begins one of them again.
+
+### A coordinator a 0.16.1 stop left running
+
+The `--prepare-for-migration` of 0.16.1 and earlier closes the coordinator's
+port but leaves its detached worker running and holding the workspace lock,
+and `.coherence/server.pid` still names the worker's pid and port. If you
+upgrade without ending that worker, the commands of 0.17.1 and later find it.
+Once they confirm it as this workspace's coordinator, as described below:
+
+- `agent-coherence-coordinator --prepare-for-migration` sends it `SIGTERM`,
+  waits up to 15 seconds for the workspace lock to be free, and exits `0` once
+  it is, or `2` if it is not.
+- A start exits `2` at once, naming the worker's pid and port and the command
+  that ends it.
+- `--check-store` still answers `live`, exit `15`, reason
+  `coordinator_running`, and its message names the worker.
+
+A worker is confirmed when `server.pid` names it with a port, the workspace
+lock is held, and the worker has `server.pid` open, as the lock holder does.
+Its command line must be the detached worker's,
+`-m ccs.cli.coherence_coordinator --_daemonized --root` followed by this
+workspace's directory. Only then is it checked for listening: it must listen
+on no TCP socket, and a connection to the port `server.pid` names must be
+refused. So a coordinator that still serves is never ended, even when its port
+line in `server.pid` was edited to name a port nothing listens on.
+
+Just before the signal, `--prepare-for-migration` pins the process and runs
+every check again, so a process that takes the pid in between is not
+signalled. On Linux the signal goes through a pidfd, which needs Linux 5.3 or
+later. macOS has no pidfd: the process start time must match one read again
+just before `kill`, which leaves only the moment between that read and the
+signal.
+
+The command line, open files and sockets are read on Linux and macOS. When the
+pid, the command line or the open files fail a check, when the command line,
+open files or sockets cannot be read, or when the process cannot be pinned,
+`--prepare-for-migration` leaves the process running, says why, prints the
+`ps` and `kill` to run by hand, and exits `2`, and a start and `--check-store`
+answer as before. A coordinator that listens, or whose port answers or does
+not answer in time, is neither ended nor named.
 
 ### The Claude Code plugin
 
@@ -297,7 +385,9 @@ off by default.
   running it, if `ps -p "$(head -n 1 .coherence/server.pid)" -o command=`
   names `ccs.cli.coherence_coordinator`, end that process with
   `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy `.coherence/` and
-  upgrade.
+  upgrade. From 0.17.1 the command ends such a process itself, once it confirms
+  the process as this workspace's coordinator, and a start or `--check-store`
+  names it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 - `agent-coherence-replay` now checks versions won by compare-and-swap
   commits, so a trace that replayed clean, exit `0`, can now report a version
   regression or a stale read among them and exit `1`. A compare-and-swap that
@@ -572,7 +662,9 @@ To take that copy:
    `ps -p "$(head -n 1 .coherence/server.pid)" -o command=` names
    `ccs.cli.coherence_coordinator`, end that process with
    `kill "$(head -n 1 .coherence/server.pid)"`, and only then copy
-   `.coherence/` and upgrade. Do this before upgrading even if you skip the
+   `.coherence/` and upgrade. If you upgrade first, the
+   `--prepare-for-migration` of 0.17.1 and later ends that process for you (see
+   [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)). Do this before upgrading even if you skip the
    copy: a 0.14.1 coordinator left running keeps serving the upgraded clients
    until it exits.
 3. Copy the directory with its permissions, for example
@@ -580,7 +672,9 @@ To take that copy:
    `state.db`, and `workspace.db` if you used `agent-coherence-workspace`, with
    any `-wal` and `-shm` files beside them, and the coordinator's secret, so
    keep it as private as the original (see
-   [security.md](security.md#local-config-and-data-files)).
+   [security.md](security.md#local-config-and-data-files)). Restoring the copy
+   brings back the key it holds: if you rotated the key since, rotate it again
+   (see [Rotating the workspace key](#rotating-the-workspace-key)).
 4. Upgrade the package and the plugin. The next client that needs a
    coordinator starts a 0.15.0 one, which migrates the store.
 
@@ -613,7 +707,7 @@ migration: it is one-way.
 | `newer` | 12 | refuse it: a newer build wrote it |
 | `foreign` | 13 | refuse it: the Claude Code plugin's Node coordinator wrote it; a running Node coordinator that holds the workspace lock reads `live` instead |
 | `unusable` | 14 | fail on the store itself; `reason` says how |
-| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below) |
+| `live` | 15 | join the coordinator already serving the workspace, and migrate nothing while it runs: a Python coordinator, or the Claude Code plugin's Node coordinator from 0.7.0, which holds the same lock where it can take one; the check does not read the store (see below). When the lock holder is confirmed as this workspace's detached coordinator with nothing listening on its port, a start fails instead, and `message` names it |
 | `cannot_tell` | 16 | unknown: the check could not observe the answer; `reason` says why |
 | `coherence_dir_refused` | 17 | refuse the workspace before it looks for a running coordinator or opens the store: `.coherence` is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)), or `.coherence/effect-reconciler.json` cannot be read as one reconciler (see [Naming a reconciler](#naming-a-reconciler)); `message` is the text a start prints, naming the path |
 
@@ -630,7 +724,10 @@ keeps the store at its own schema until it exits, and the next start of this
 build then migrates the store without asking. To learn what that start will
 do, stop the coordinator with `agent-coherence-coordinator
 --prepare-for-migration` (see [Back up `.coherence/` first](#back-up-coherence-first))
-and check again.
+and check again. A detached coordinator of this workspace that holds the lock
+with nothing listening on its port, as the `--prepare-for-migration` of 0.16.1
+and earlier leaves one, makes a start fail rather than join it. The message then names its pid and
+port, and `--prepare-for-migration` ends it (see [A coordinator a 0.16.1 stop left running](#a-coordinator-a-0161-stop-left-running)).
 
 `reason` is `null` for `current`, `fresh` and `will_migrate`. Otherwise it is:
 
@@ -900,7 +997,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Recovery is the agent's.** Over MCP a refusal carries a `recover` verb and often a `next_step`, and in Python it is a typed exception ([MCP server](#stale-write-guard-fs-mcp-server)). The agent then re-reads, rebuilds its change and retries, and nothing here merges content or rebuilds a change for it. `CoherentVolume.write_cas` does retry inside the call, but each retry only runs your `make_content` again on the current bytes, so the rebuild is still your code ([details](#concurrent-writers-write_cas)).
 - **No verdict on the work.** It checks that what an agent read is still current. It does not judge whether the result is right or the task is done.
 - **Claude Code warns by default.** The Claude Code hooks deny a session whose copy of a file went stale only in strict mode, on the files you opt in ([details](#after-a-strict-mode-stale-deny)). By default, if the coordinator is overloaded or does not answer, the hook lets the call through, in strict mode too ([#223](https://github.com/Cohexa-ai/agent-coherence/issues/223)); for an Edit or Write sent to a running coordinator, this package's hook client (`agent-coherence-hook-client`) also tells the model the check did not run, and the plugin's Node hook client does not ([details](#when-a-claude-code-edit-gets-no-answer)). By default the hooks also do not settle two sessions editing one file at the same time: the later edit is admitted with a note ([details](#acquire-or-fail-on-pre-edit)).
-- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
+- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check, HTTP effect fence, effect-outcome record or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
@@ -1021,7 +1118,7 @@ RAG corpora and agent memory are **shared mutable state**, so the stale-read→w
 - [Workspace versioning & restore](#workspace-versioning--restore) — `WorkspaceVersioner`, checkpoint a mixed file + S3 workspace, name who may restore it, and bring it back with per-member honesty
 - [Foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator) — catch out-of-band edits (a human, a formatter, a script) at the read/write boundary, and count the ones in between offline ([foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back))
 - [MCP server](#mcp-server-stale-write-guard-fs) — `stale-write-guard-fs`, the same guarantee for any MCP client, no Python integration required
-- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`.
+- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`. `POST /hooks/effect-fence` and the record's routes are served by the Python coordinator only.
 - [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions) — read several artifacts as one consistent cut; no torn reads
 - [Atomic multi-file publish](#atomic-multi-file-publish) — `atomic_publish`, land a set of files all-or-nothing; never a torn pair
 - [Basis check](#basis-check-act-only-while-every-input-is-unchanged) — a check, review or approval records the version of every input it read; later, maybe from another process, `check_basis` answers at one instant whether all are unchanged and names every one that moved, and `commit_if_basis` writes one file only while they all are. In process, on `CoherentVolume` and over HTTP; served by the Python coordinator only
@@ -1231,13 +1328,17 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.17.0` released — an effect-outcome record, a basis check that writes one file only while every input is unchanged, and a plain write refused rather than lost while a compare-and-swap commit lands.** A caller that drives a payment, a deploy or a message records it under a key before it fires, so a retry after a timeout or a crash learns that the effect may already have fired instead of firing it again: in process, over HTTP, from `CoherentVolume` and over MCP (`swg_effect_begin`, `swg_effect_settle`). A basis check records the version and registration of every file a decision read, and optionally the hash of its bytes, and `commit_if_basis` writes one file only while all of them are unchanged. On this package's coordinator, a plain `write()` of a strict-mode file made while another session's compare-and-swap commit of it is still reaching disk raises `CommitLanding` and writes nothing; a `remote_endpoint` volume is not guarded. `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names (such a path raises `WorkspacePathRefused`), and `agent-coherence-verify-evidence` checks a signed evidence export offline.
+**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+
+This builds on 0.17.0:
+
+**`v0.17.0` — an effect-outcome record, a basis check that writes one file only while every input is unchanged, and a plain write refused rather than lost while a compare-and-swap commit lands.** A caller that drives a payment, a deploy or a message records it under a key before it fires, so a retry after a timeout or a crash learns that the effect may already have fired instead of firing it again: in process, over HTTP, from `CoherentVolume` and over MCP (`swg_effect_begin`, `swg_effect_settle`). A basis check records the version and registration of every file a decision read, and optionally the hash of its bytes, and `commit_if_basis` writes one file only while all of them are unchanged. On this package's coordinator, a plain `write()` of a strict-mode file made while another session's compare-and-swap commit of it is still reaching disk raises `CommitLanding` and writes nothing; a `remote_endpoint` volume is not guarded. `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names (such a path raises `WorkspacePathRefused`), and `agent-coherence-verify-evidence` checks a signed evidence export offline.
 
 A coordinator can also keep its state in a Postgres store you provision; that is experimental and off by default, takes one coordinator per workspace and per Postgres tenant, makes the one Postgres primary a single point of failure that nothing here replicates or fails over, and is refused for a workspace on a disk that folds file names (the macOS default) ([details](#keeping-coordinator-state-in-postgres)).
 
-This builds on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
+0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of this release migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with this release; pair it with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
+**Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of 0.17.0 or later migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
 See [CHANGELOG.md](../CHANGELOG.md) for the full version history and [releases](https://github.com/Cohexa-ai/agent-coherence/releases) for tagged artifacts. Alpha — APIs may change before `v1.0`.
 
@@ -2342,9 +2443,17 @@ It sends nothing and never raises.
 **The coordinator's state directory is never a workspace file.** Every
 `CoherentVolume` method that takes a path raises `WorkspacePathRefused` (from
 `ccs.core.exceptions`, a `CoherenceError` with `reason`
-`"workspace_path_refused"`) for a path that resolves into `.coherence`, in any
-letter case, before it sends anything, and so do `check_basis` and
-`commit_if_basis` for a basis member that names one. The volume also opens
+`"workspace_path_refused"`) for a path that resolves to a name with a
+`.coherence` component, at any depth, in any letter case and with any
+trailing dots or spaces (`kind` `"coordinator_state"`), before it sends anything, and
+so do `check_basis` and
+`commit_if_basis` for a basis member that names one. A `.coherence` below the
+root holds another coordinator's state, so a directory of yours with that
+name, at any depth, is refused too. A file the volume reads that is another
+name, made by a hard link, for a file directly inside `.coherence` is refused
+(`kind` `"state_file_link"`), and so is a hard-linked file when `.coherence`
+cannot be listed; an ordinary hard-linked file is read and written as before.
+The volume also opens
 every file from the root one directory at a time without following a link,
 so a link on the path that its resolve did not follow (one put there since,
 or one that loops) is refused (`kind` `"link_on_path"`), as is the state
@@ -2734,7 +2843,7 @@ the client sends nothing because the coordinator it attached to has exited or
 been replaced (see
 [A client sends nothing to a coordinator that exited](#a-client-sends-nothing-to-a-coordinator-that-exited)),
 for example after that coordinator shut down after `idle_shutdown_sec` with no
-requests. Nothing the caller does can release those grants, and a
+authenticated requests. Nothing the caller does can release those grants, and a
 coordinator's sweep takes them back; a coordinator started since, even on the
 same port, keeps them until its sweep, so a refuse-mode peer waits for it.
 `close()` still raises as above when the connect times out, the name does not
@@ -3107,6 +3216,33 @@ coordinator on its store, which refuses it.
   they land, as before. Do not mix plain and compare-and-swap writes on one
   file there (see
   [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
+- **No effect-outcome record.** The Node coordinator does not serve
+  `/hooks/effect-begin`, `/hooks/effect-settle` or `/hooks/effect-record`, and
+  does not read `.coherence/effect-reconciler.json`. So `effect_begin`,
+  `effect_settle` and `get_effect_record` raise `EffectRecordUnsupported` on
+  the route's `404`, under either `on_error`: nothing ran, nothing was
+  recorded, and a retry gets the same answer. The volume stays attached and is
+  not counted degraded, and the MCP server's effect tools answer
+  `effect_record_unsupported`. The record needs this package's coordinator,
+  0.17.0 or later (see [Effect-outcome record](#effect-outcome-record)). A
+  plugin workspace runs the coordinator its first session chose: on a machine
+  with a usable Node runtime that is the Node coordinator, unless the Python
+  one was selected first or has already created the store. To select it, run
+  `agent-coherence-coordinator --check-store` at the repository root (the
+  main checkout's root, for a linked worktree) and, only while it answers
+  `fresh`, write `python` to `.coherence/coordinator_backend` there; see
+  "Selecting the backend" in the plugin README's
+  [Architecture](https://github.com/Cohexa-ai/agent-coherence-plugin#architecture)
+  section. This package's coordinator refuses a store the Node coordinator
+  created, and no tool converts one.
+- **No HTTP effect fence.** The Node coordinator does not implement
+  `POST /hooks/effect-fence` and answers it `404`, which a caller must treat
+  as a hold (see
+  [Anything that is not a verdict is a hold](#anything-that-is-not-a-verdict-is-a-hold)).
+  `gate()` and `swg_gate` do not use that route, and neither confirms a grant
+  there: the Node coordinator reports no ownership generation, so `gate()`
+  holds, and `swg_gate`, given the `null` `owner_generation` that `swg_read`
+  returns there, answers `missing_comparand`.
 - **`gate()` always holds.** The Node coordinator reports no ownership
   generation, so `gate()` can never confirm the grant leg and holds every time
   (see **Fail-closed comparands** under
@@ -3220,7 +3356,9 @@ it never finds a coordinator started after the old one went away:
 
 A coordinator goes away when it is killed or crashes, when the session or
 process hosting it exits, or after `idle_shutdown_sec` (900 s by default) with
-no requests. During a graceful stop it answers `503` for a moment before it
+no authenticated requests. A request refused at the Host check (`403`) or for
+its key (`401`), such as one from a client still holding a key a rotation
+retired, does not keep it running. During a graceful stop it answers `503` for a moment before it
 stops listening. A commit in that moment raises `CommitUnconfirmed`, as on any
 `5xx`: re-read before retrying a compare-and-swap, and write the path again
 after a plain `write()`; any other request raises
@@ -3230,11 +3368,14 @@ nothing.
 `agent-coherence-coordinator --prepare-for-migration` stops the coordinator
 after a drain. Until the requests already under way finish, a few seconds at
 most, it refuses the commit of `write_cas`, `write_cas_at`, `atomic_publish`
-and `commit_if_basis` with `503` before any work runs. A strict commit raises
+and `commit_if_basis` with `503` before any work runs; the error reads
+`coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+A strict commit raises
 `CommitUnconfirmed`, as on any `5xx`, but here nothing landed, and a re-read
 shows the file as it was. A retry meets the same `503` until the drain ends;
 then the coordinator stops and the call raises `CoordinatorUnreachable`. So do
-not retry in a tight loop: wait for the migration to finish, then build a new
+not retry in a tight loop: wait until a coordinator serves the workspace again,
+after the migration or key rotation the stop was for, then build a new
 `CoherentVolume`. During the drain a plain `write()` is refused at its grant
 request, with `CoordinatorFailed`, and writes nothing.
 Reads, and the post-edit of a `write()` already under way, are still answered.
@@ -3347,7 +3488,7 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, `RuntimeError`
 when it cannot read the hook secret or start a thread, and
 `BackendBindRefused` when it cannot serve from the store its environment
 selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
@@ -3357,6 +3498,106 @@ warns once and stays detached, the `stale-write-guard-fs` server does not
 start, and `agent-coherence-coordinator` prints one line and exits `2`. To ask
 before a start migrates the store, call
 [`check_store`](#checking-a-store-before-a-coordinator-starts) first.
+
+### Rotating the workspace key
+
+Every request to the workspace's coordinator carries the key in
+`.coherence/hook.secret`, and a coordinator reads that key once, when it
+starts. To retire a key that may have leaked, or that a person or program
+should no longer hold, stop the coordinator, rotate, and start one again:
+
+```bash
+agent-coherence-coordinator --prepare-for-migration
+agent-coherence-coordinator --rotate-secret
+```
+
+```text
+rotate-secret: wrote a new key to /work/repo/.coherence/hook.secret; the next coordinator to start accepts only the new key (the next Claude Code session starts one, or run agent-coherence-coordinator)
+```
+
+The next coordinator to start reads the new key and answers the old one with
+`401`. `--quiet` prints nothing on success. A host calls the same operation
+from Python:
+
+```python
+from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.core.exceptions import SecretRotationRefused, SecretRotationUnconfirmed
+
+try:
+    rotate_secret(root)
+except SecretRotationRefused as refused:  # the old key is still in place
+    print(refused.cause, refused.detail)
+except SecretRotationUnconfirmed as unconfirmed:  # the new key is in place
+    print(unconfirmed.detail)
+```
+
+`rotate_secret` writes a new random key at mode `0600` through a private
+temporary file and a rename, and empties `server.pid`. It never stops,
+restarts or signals a coordinator. It returns `None` once the key is
+replaced. `SecretRotationRefused` leaves the old key in place:
+
+| `SecretRotationRefused.cause` | When |
+|---|---|
+| `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it, or wrote `server.pid` while the rotation held the lock: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
+| `workspace_lock_unavailable` | the workspace lock could not be taken; `server.pid` was replaced while the rotation locked it or wrote the new key; `server.pid` was emptied, or written with lines that do not name the plugin's Node coordinator, while the rotation held the lock; or a check under the lock could not tell whether a coordinator serves |
+| `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
+
+For a serving coordinator, `detail` names the step that stops it, with its
+pid where `server.pid` gives one; branch on `cause`, never on the text. A
+`.coherence` that is a link or not a directory, or that holds a link, FIFO,
+socket or device, raises `CoherenceDirRefused`, and a failed write raises
+`OSError` with the old key still in place. Once the new key is renamed into
+place the rotation has happened. After that, a failed directory sync or a
+failed close of `server.pid` is logged as a warning, not raised. A
+`server.pid` replaced or removed while the rotation runs no longer excludes
+a start, so a coordinator could lock the new file and read the old key. A
+coordinator that runs without the lock, as the plugin's Node coordinator can,
+writes its lines into the very file the rotation locked and emptied. So on
+each side of the rename the rotation checks that `server.pid` is still that
+file and still empty. Before the rename it refuses with the old key in
+place: with `node_coordinator_running` when the lines name the plugin's Node
+coordinator, otherwise with `workspace_lock_unavailable`, as it does when it
+cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
+with the new key in place, also when it cannot read the file, since a
+coordinator that started meanwhile may still accept the old key: stop every
+coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`.
+Before it empties `server.pid`, the rotation reads it again: lines a
+coordinator without the lock published since the rotation checked that no
+coordinator serves make it refuse rather than be erased, and an already empty
+file is left alone, so the checks around the rename still see a later write.
+Two writes by such a coordinator are not seen: one that lands between that read and the emptying of lines a stopped
+coordinator left, and one made only after the check that follows the
+rename.
+
+Code of yours that runs during a rotation can still raise out of it, before
+or after the rename: a signal handler (the one that raises
+`KeyboardInterrupt` among them), an audit hook, or your logging setup (a
+filter, a handler or a record factory) while the rotation logs a warning. So
+can a `MemoryError` or `RecursionError`. Once the rotation has opened
+`server.pid`, the warning about a failed close of it comes last, so an
+exception raised from it replaces the one the rotation was raising,
+`SecretRotationRefused` and `SecretRotationUnconfirmed` included. A `None`
+return or `SecretRotationUnconfirmed` says the key was replaced, and
+`SecretRotationRefused` or `CoherenceDirRefused` says it was not; any other
+exception says neither. After one, stop every coordinator for the workspace
+and rotate again.
+
+`agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
+could not confirm the rotation, on one line and exits `2`; outside a git
+repository it exits `1`. Neither the command nor
+the function prints, logs or raises a key.
+
+The Claude Code hooks read the key on every call and the console scripts on
+every run, so they use the new key at once. A `CoherentVolume`, the MCP server
+and a substrate session read it when they attach: reopen them after the
+restart. A backup of `.coherence` holds the key it was taken with, so restoring
+one brings that key back; rotate again after the restore. See
+[security.md](security.md#who-the-coordinator-can-tell-apart) for the plugin's
+coordinator off macOS, which can run without the workspace lock even where
+`perl` or `flock(1)` is installed.
 
 ### `.coherence` must be a real directory
 
@@ -3480,9 +3721,10 @@ holds the workspace lock, the `flock` every Python coordinator holds on
 | No file, or a file it cannot read | sends the request: it cannot tell, so an attached client keeps working (for a `backend=node` file, only while its pid runs) |
 | A link, or anything but a pid file (a directory, a file over 4096 bytes) | sends nothing |
 
-The plugin's Node coordinator writes `backend=node` in its pid file and runs
-without the lock where it cannot take one (no flock helper, or a file system
-that refuses it); for that file the client checks that the pid still runs, also
+The plugin's Node coordinator writes `backend=node` in its pid file and can
+run without the lock where it cannot take one (off macOS, when neither `perl`
+nor `flock(1)` takes it for it, or on a file system that refuses it); for that
+file the client checks that the pid still runs, also
 once the coordinator has removed the file at its stop. Where `fcntl` does not
 exist the lock cannot be probed, and the request goes.
 
@@ -3560,7 +3802,7 @@ check times out (see [When the registry is busy](#when-the-registry-is-busy)).
 |---|---|
 | The coordinator answered with a JSON object, a refusal included | that answer, as before |
 | The coordinator answered `200` with its failure envelope, `{"ok": false, "reason": "internal: <type>"}`: its handler raised before deciding, as when its store stayed locked past its wait | the advisory |
-| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping or draining for a migration (`503`) | the advisory |
+| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping, or draining before it stops (`503`) | the advisory |
 | The connection was reset or closed early, the answer was cut short, no answer came within the client's timeout, or the coordinator never accepted the connection | the advisory |
 | Nothing listens on the port (the connection is refused) | `{}` |
 | No coordinator is known, or one is shown gone, before anything is sent | `{}` |
@@ -4438,7 +4680,7 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 ### Least-privilege (provision the substrate down to what the binding needs)
 
 - **Postgres** — a dedicated, login-limited **non-owner** role granted only `SELECT, UPDATE` on the one table (no `ALTER` / `TRIGGER` / `DELETE` / re-grant, `NOSUPERUSER NOCREATEDB NOCREATEROLE`), plus an **owner-managed** `BEFORE INSERT/UPDATE` trigger that mints `version := OLD.version + 1` from the *stored* prior — so a client that supplies its own `NEW.version` cannot forge it. `CoherentRow.provisioning_sql(...)` emits (never executes) both.
-- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). The functions `conditional_write_bucket_policy(...)` and `least_privilege_iam_policy(...)` in `ccs.adapters.coherent_object` emit the verified shape.
+- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only (no `s3:*`) and explicit denies for object deletes and for replacing or removing the bucket policy, plus an **owner-managed** bucket policy that, on the covered keys, refuses a whole-object write sending neither `If-Match` nor `If-None-Match`, and any browser-form (POST) upload. The binding's own writes always send one of the two headers. The functions `least_privilege_iam_policy(...)` and `conditional_write_bucket_policy(...)` in `ccs.adapters.coherent_object` emit both (never apply them). The shapes follow AWS's documented condition keys and operators, and the project's tests check them against a model of AWS's condition rules, not a live bucket. AWS S3 only. Scope the bucket policy to a `prefix/*` and merge it into the bucket's existing policy: the [walkthrough](usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs) lists what it refuses and what it does not cover, and gives the apply steps and a two-command check.
 
 ### Honest scope
 
@@ -4573,7 +4815,7 @@ Exit codes:
 |---|---|
 | `0` | the verb succeeded (restore: concluded with no member in `conflict` / `target_lost` / `held_unconfirmed`) — never a claim that nothing was overwritten: a restore that put a member back over content committed after the capture also exits `0`, and says so per member in the report |
 | `1` | not in a git repository, or a validation error (no members, a `..` traversal in a member argument), or a typed contention error |
-| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a `.coherence/**` self-target; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
+| `2` | a typed refusal: another verb kept the store past the 30-second wait (`store_held`), a non-UTF-8 member, an unknown checkpoint id, a checkpoint bound to another receiver or already registered by another controller, a persist failure, or a member path that fails containment at access time — a workspace escape, a symlink component, a hardlinked regular file with a co-owner outside the root, a non-regular file (FIFO, socket, device), or a path with a `.coherence` component at any depth, in any letter case; or a `.coherence` that is a symbolic link or not a directory, or holds a link, FIFO, socket or device directly inside it, refused before anything in it is opened, with `reason` `coherence_dir_refused` (see [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)) |
 | `3` | the restore **concluded**, but at least one member ended in `conflict` / `target_lost` / `held_unconfirmed`, or the restore registration was refused — the per-member report on stdout is the truth; the exit code just tells you to read it |
 | `4` | opt-in, and only with `restore --exit-nonzero-on-discarded-content`: the restore concluded clean by the codes above, but at least one member's write discarded content the checkpoint did not hold, or the run holds no record of what that member's write overwrote. Without the flag the same run exits `0`, and both producers of `3` take precedence over it. It is evaluated after the engine returns, so it reports the writes and never prevents one |
 
@@ -5567,7 +5809,7 @@ The `400` answer is `{"error": "<text>"}`, naming what to fix:
 **Caller principal.** `/basis/check` is accept-class and `/basis/commit` is
 require-class, like `/hooks/post-edit-cas` (see
 [What is checked, and where](#what-is-checked-and-where)). `/basis/commit` is
-refused with `503` while the coordinator drains for a migration, as the other
+refused with `503` while the coordinator drains before it stops, as the other
 commit routes are; `/basis/check` is still answered.
 
 **Deadlines.** The service and registry locks are taken with a deadline half a
@@ -5977,7 +6219,8 @@ begin or settle wrote nothing.
   `effect_outcome_unknown`: the key stays `unknown` until it is settled.
 - **A registry that keeps no effect records** answers
   `{"ok": false, "reason": "effect_record_unsupported"}` on all three.
-- **During a migration drain** begin and settle are refused with `503`, and
+- **While the coordinator drains before it stops** begin and settle are
+  refused with `503`, and
   the record is still read.
 - **Size.** A begin's body may be up to 1 MiB, which 64 members at the longest
   path fit in; every other route keeps the usual limit.
@@ -7586,7 +7829,7 @@ refused because of it.
   coordinator. The Claude Code plugin's Node coordinator answers them `404`,
   keeps no transfer records and answers `session-stop` as before, and the
   [handoff commands](#handoff-commands) exit `4` against it. The routes
-  keep answering while the coordinator drains for a backend migration.
+  keep answering while the coordinator drains before it stops.
 - **One model with both the hooks and the MCP server is two sessions,** and a
   handoff fences only the one that gave it. See
   [From the MCP server](#from-the-mcp-server).
@@ -7916,7 +8159,7 @@ keeps none of them. A refuse-mode `CoherentVolume` types each answer for you; se
 | Node coordinator: another agent has held the path EXCLUSIVE or MODIFIED for 1800 s or more | the plain admit, with no collision warning: the coordinator reclaims that grant in the same decision (see **On the Node coordinator**) | none | proceed |
 | no other agent holds the path EXCLUSIVE or MODIFIED | the admit an ordinary `pre-edit` gets, but never with a collision warning: the decision displaced nobody, even when a holder let go just before it | as for an ordinary `pre-edit` | proceed |
 | Node coordinator: the grant is made, and only delivering the caller's queued notices finds the store busy | the admit, without the notices, which stay queued for the caller's next answer | none | proceed |
-| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping or draining for a migration), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
+| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping, or draining before it stops), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
 | a Claude Code hook client sends it, this package's or the plugin's Node hook client in plugin 0.8.0 and later, in a workspace whose `.coherence/hook_on_held` holds `refuse` | any row above | as in that row | lets the edit go ahead on an admit; passes the strict deny and the `handed_off` deny to Claude Code unchanged; turns `other_holder` into a deny naming the holder; denies on every other answer and on no answer, and sends no release (see [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)) |
 
 **When the path comes free.** The refusal carries no retry hint because none
@@ -8531,8 +8774,9 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
 blindly. The server validates every file URI — path traversal and any access to
-the coordinator's own state directory, named in any letter case or reached
-through a symbolic link, are rejected with `invalid_path` — and fails closed on IO
+a coordinator state directory, named in any letter case at any depth or reached
+through a symbolic link, and a file that is another name (a hard link) for a
+state file, are rejected with `invalid_path` — and fails closed on IO
 errors. The volume then applies the same `.coherence` rule to the path it
 resolves itself and opens that path without following a link. Every path tool
 but `swg_effect_begin` answers the volume's refusal as `invalid_path` too, with
@@ -9753,7 +9997,8 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
+| `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; step 0 of the evaluation runbook; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |
@@ -9798,7 +10043,7 @@ most 20 paths a request. Neither route names a session, so neither checks a
 | Answer | When |
 |---|---|
 | `200` `{"ok": true, "added": [...], "rejected": [...]}` from track, `{"ok": true, "removed": [...], "rejected": [...]}` from untrack | the request was taken. Each path the coordinator would not take is in `rejected` as `{"path", "reason"}` |
-| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below) or would grow past 64 KiB. Nothing is written |
+| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below), is already larger than 64 KiB or would grow past it. Nothing is written |
 | `409` `{"ok": false, "error": "...", "reason": "untrack_strict_path", "refused": [...], "rejected": [...]}` | untrack only: an entry, a path or a glob, covers a path the coordinator holds in strict mode. Each `refused` entry is `{"path", "strict_patterns"}`. Nothing is written, for any path in the request |
 
 The `409` is a deliberate refusal, not a failure. A strict path stays enforced
@@ -9823,6 +10068,21 @@ added line would break it: a `[ ... ]` list, an indented list, a `...` end marke
 or a lone `~`. Rewrite the file with one entry per line, each double-quoted, and
 retry.
 
+The Python coordinator reads a policy file only up to 64 KiB (65536 bytes),
+and so does the Claude Code plugin's Node coordinator in plugin releases after
+0.8.0. A track or untrack of a larger file answers HTTP 400, for
+`tracked.yaml`:
+
+```text
+.coherence/tracked.yaml is larger than 65536 bytes, so it loads as no entries; nothing was written. Remove entries until it is smaller, then retry.
+```
+
+An entry that would take the file past 64 KiB answers
+`policy YAML cap of 65536 bytes would be exceeded`, and one that would take
+its text past 65536 characters with each alias written out (see below)
+answers a refusal naming the file and that bound; nothing is written either
+way.
+
 A policy file that is a symbolic link is refused by the start itself, like any
 link in `.coherence` (see
 [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)).
@@ -9844,8 +10104,11 @@ A directory, FIFO, socket or device there answers HTTP 400 with
 
 A `CoherentVolume` or substrate session about to start the coordinator merges
 its managed globs into `tracked.yaml` and `strict_mode.yaml`, and treats a file
-that cannot be read, is not valid YAML or is not a list the same way the routes
-do: it names the file, writes neither one, and starts no coordinator. It reads
+that cannot be read, is larger than 64 KiB, is not valid YAML or is not a list
+the same way the routes do: it names the file, writes neither one, and starts no
+coordinator. It refuses the same way a merge that would take either file past
+64 KiB. The merge writes each character outside ASCII as an escape, so a file
+holding many of them takes more room once merged. It reads
 both files first, without a lock: when one cannot be loaded, or both already
 list the globs, it stops there, having locked and created nothing. Otherwise
 it locks `tracked.yaml.lock`, the lock the Python coordinator's track takes,
@@ -9863,7 +10126,8 @@ Every other problem the merge meets is one refusal, `PolicyFileRefused`, a
 `CoherenceError` from `ccs.core.exceptions` whose `reason` is
 `policy_file_refused`. Its `kind` says which step refused, collected in
 `POLICY_FILE_REFUSAL_KINDS`: `policy_file_unloadable` for a policy file it
-cannot load, with the routes' text; `policy_lock_not_regular` for a lock file
+cannot load, with the routes' text, or one the merge would take past 64 KiB;
+`policy_lock_not_regular` for a lock file
 that is not a regular file, such as a directory, with the routes' 400 text; and
 `policy_write_failed` when creating `.coherence` or a lock file, locking one, or
 writing a policy file fails, on a full or read-only disk, say. Its `path` is the
@@ -9896,10 +10160,24 @@ Node coordinator from the plugin release after 0.6.0: `/status` reports it in
 Policy line with `, N rejected`. If you see that, rewrite the files in
 `.coherence/` as above and restart the coordinator.
 
-The Python coordinator also refuses, as not valid YAML, a policy file whose
-lists or mappings nest more than 64 levels deep, or where an alias (`*name`)
-points to a list or mapping, before its parser runs. A policy file is a flat
-list, so a valid one never comes near either.
+The Python coordinator also reads a policy file only up to 64 KiB: a larger
+one loads as no entries and counts as one rejected pattern, with a WARNING
+naming the file and the cap. Before its parser builds anything, it refuses as
+not valid YAML a policy file whose lists or mappings nest more than 64 levels
+deep, where an alias (`*name`) points to a list or mapping, whose text is
+longer than 65536 characters with each alias of a string written out as the
+text it stands for, or that declares its own tag handle with a `%TAG`
+directive. A policy file is a flat list, so a valid one never comes near any
+of these; within 64 KiB, only aliases can take a file's text past 65536
+characters. An entry that is not a string counts as rejected by its type name,
+such as `<int>`, and a file holding a value PyYAML cannot build loads as no
+entries, like a file that is not valid YAML. The coordinator logs at most ten rejected entries of a file
+one by one, each as at most its first 200 characters and its length, then
+counts the rest in one line; the rejected count includes every one. A start
+loads the files as they are, so when `tracked.yaml` is the rejected file, a
+strict path whose tracked entry was in it is not strict after the next start.
+The Claude Code plugin's Node coordinator and Node hook client apply the same
+cap and the same four refusals in plugin releases after 0.8.0.
 
 **Escaping.** Every string these commands print from a coordinator answer
 (paths, session names, states, reclaim triggers, handoff statuses, counter
@@ -10090,6 +10368,186 @@ ccs-check-architecture
 ```
 
 Designed for CI gating; runs on every push. The companion script `tools/check_release_readiness.py` (also runs in CI as the release-workflow preflight) is maintainer-only and intentionally not exposed as a console script — it queries this repo's GitHub admin settings and has no end-user use case.
+
+### `agent-coherence-action-lookback`
+
+`agent-coherence-action-lookback` is step 0 of the evaluation runbook. From
+two exports you already have, it counts how often an action fired after an
+input it depended on changed between the decision and the fire. It reads the
+two CSV files, prints one JSON report of counts, and does nothing else: it
+uses only the Python standard library, opens no network connection and writes
+no file. Where the exports cannot answer, the report says "cannot tell" and
+counts the reason. Without a declared span, a missing change history makes
+the result "cannot tell", never "unchanged".
+
+```bash
+agent-coherence-action-lookback --actions actions.csv --changes changes.csv \
+    --input account_status --global-input routing_rules \
+    --history-since 2026-01-01T00:00:00Z --history-until 2026-02-01T00:00:00Z
+```
+
+Fill in an [action sheet](usage/action-sheet.md) for the action first: it
+records which inputs to declare, where each one's history lives, and what
+`decided_at` holds.
+
+**The two files.** Each is a UTF-8 CSV file with a header row, comma
+separated, with standard quoting; a byte-order mark is accepted. Header names
+match after trimming spaces, in any letter case. Other columns may be present
+and are not used.
+
+| File | Required columns | One row is |
+|---|---|---|
+| `--actions` | `operation_id`, `record_key`, `decided_at`, `fired_at` | one fired action |
+| `--changes` | `input`, `record_key`, `changed_at` | one change of one input |
+
+- `operation_id` identifies the operation. The same ID on more than one row
+  is a repeat.
+- `record_key` is the record the action acted on, or the record whose input
+  changed. Keys and operation IDs match exactly after trimming spaces; letter
+  case counts.
+- `decided_at` is when the action was decided or approved. Use one of the two
+  for every row, and note on the action sheet which one the export holds.
+- `fired_at` is when the action was sent to the system it acts on, before any
+  of its effects. A time taken when the call returned can put the action's
+  own write-back before it.
+- `input` is the input's name in the changes export. It matches a declared
+  name exactly after trimming spaces, with no case folding.
+- `changed_at` is when the change was made. Every change counts, including a
+  write that left the value as it was.
+
+**Timestamps.** A date, then `T` or one space, then a time to at least the
+minute, an optional fraction of up to 9 digits, and an offset: `Z`, `+HH`,
+`+HHMM` or `+HH:MM` (or the same with `-`). `2026-01-10T10:00:00Z`,
+`2026-01-10 05:00:00-0500` and `2026-01-10 10:00:00+00` are all accepted.
+Times compare as absolute instants, so rows may use different offsets. A time
+without an offset is "cannot tell" with a reason of its own; add the offset in
+the export's query. A written time stands for the whole minute, second or
+fraction it names: `10:00Z` covers 10:00:00 up to 10:01:00, and a fraction of
+7 to 9 digits is cut to microseconds.
+
+**Flags.**
+
+| Flag | Meaning |
+|---|---|
+| `--actions PATH`, `--changes PATH` | The two exports (required) |
+| `--input NAME` | Declare an input kept per record: a change counts for an action only when its row carries the action's record key. Repeatable |
+| `--global-input NAME` | Declare an input with one value for every record, such as a rule set: each of its rows applies to every action, and its record key is ignored. Repeatable. Declare an input global only when one value applies to every record: a per-record input declared global counts every keyed change against every action and inflates the count |
+| `--history-since TIME`, `--history-until TIME` | The span over which the changes file holds every change of every declared input, each read as the instant written. Give both or neither. Declare the span the change source actually kept, not the date range of the query |
+| `--include-names` | Add input names, operation IDs and record keys to the report. With this flag the report holds data from your exports, so keep it on your own systems and share a run without the flag |
+
+Declare at least one input, each name once. The report labels inputs
+`input_1`, `input_2`, … in the order their flags appear on the command line.
+Change rows of inputs you did not declare are counted and otherwise unused.
+
+**How an action is classified.** An action's interval runs from `decided_at`
+to `fired_at`. For each declared input, the input is:
+
+- *changed* when a change row that applies to the action lies wholly after
+  the decision and wholly before the fire. For a per-record input, the row
+  must carry the action's record key. A change inside the interval counts
+  even when no span is declared;
+- *cannot tell*, otherwise, when one of the input reasons below applies;
+- *unchanged* otherwise. Without a declared span that covers the whole
+  interval, an input is never "unchanged".
+
+A change inside the minute, second or fraction that `decided_at` or
+`fired_at` is written to is "cannot tell" (`change_at_boundary`): the exports
+cannot say which came first. An input the action itself writes counts as
+changed whenever the export logs that write before `fired_at`, so leave such
+an input undeclared, or export the time the action was sent.
+
+The action *fired after a declared input changed* when any declared input
+changed. Otherwise it is "cannot tell" when any declared input is "cannot
+tell", and otherwise *no declared input changed*.
+
+**The report.** Every count is present on every run. Times are UTC, written
+`YYYY-MM-DDTHH:MM:SSZ`, with `.ffffff` before the `Z` only when the
+microseconds are not zero.
+
+| Field | Meaning |
+|---|---|
+| `format_version` | `1` |
+| `actions.total` | Rows in the actions file |
+| `actions.with_interval` | Actions with a readable `decided_at` and `fired_at`, fired no earlier than decided |
+| `actions.fired_after_a_declared_input_changed` | Actions for which at least one declared input changed between decision and fire |
+| `actions.no_declared_input_changed` | Actions for which every declared input is unchanged |
+| `actions.cannot_tell`, `actions.cannot_tell_by_reason` | The remaining actions, by action reason |
+| `actions.first_fired_at`, `actions.last_fired_at` | The earliest and latest readable `fired_at`, or `null`: the window the export holds |
+| `history` | The declared span (`since`, `until`), or `null` |
+| `inputs[].label`, `inputs[].global` | `input_N`, and whether the input was declared with `--global-input` |
+| `inputs[].change_rows` | Change rows for this input |
+| `inputs[].change_rows_matching_no_action` | Change rows whose record key is on no row of the actions file; blank keys are not counted; `null` for a global input |
+| `inputs[].actions_with_a_change_row` | Actions with an interval whose record key has at least one row of this input, whatever its time; `null` for a global input |
+| `inputs[].changed`, `unchanged`, `cannot_tell`, `cannot_tell_by_reason` | This input's result for each action with an interval |
+| `change_rows_for_undeclared_inputs` | Change rows whose input was not declared |
+| `repeats.operation_ids_fired_more_than_once` | Operation IDs on more than one row, whatever the outcome |
+| `repeats.extra_fires` | Rows beyond the first for each of those IDs |
+| `repeats.rows_without_operation_id` | Rows with a blank operation ID, never counted as a repeat |
+| `repeats.identical_rows` | Rows identical in every column to an earlier row |
+
+With `--include-names`, each input also carries `name` and `changed_actions`
+(the `operation_id` and `record_key` of each action counted changed for it),
+and `repeats` carries `operation_ids`. Outcome and version values never
+appear. The report is JSON with every non-ASCII character escaped.
+
+While `actions.cannot_tell` is above 0,
+`fired_after_a_declared_input_changed` is the lowest the true count can be,
+and that count plus `cannot_tell` is the highest.
+
+**Before trusting "no declared input changed".** Check that the two exports
+join. For a per-record input, `actions_with_a_change_row` at 0 or near it
+means the record keys did not join; so does `change_rows` at 0 for an input,
+or a `change_rows_for_undeclared_inputs` above 0. The usual causes are an
+input name spelled differently, and record keys that differ in case, padding
+or leading zeros. Fix an export in its source query or in a plain text
+editor, never by saving it again from a spreadsheet, which strips leading
+zeros and rounds long IDs.
+
+**Reasons.** A change row "could apply" to an action when it carries the
+action's record key or a blank one, or belongs to a global input. The report
+counts only the first reason that applies, in this order.
+
+| Action reason | Meaning | Next step |
+|---|---|---|
+| `decided_at_missing` | `decided_at` is blank | Export the decision or approval time |
+| `fired_at_missing` | `fired_at` is blank | Export the time the action was sent |
+| `timestamp_without_offset` | An action time has no offset | Add the offset in the actions export's query |
+| `timestamp_unreadable` | An action time is not in the accepted form, or has no UTC time inside years 1-9999 | Check that the column holds the time |
+| `fired_before_decided` | `fired_at` is before `decided_at` | Check which column holds which time |
+| `input_cannot_tell` | No declared input changed, and at least one is "cannot tell" | Read that input's reasons |
+
+| Input reason | Meaning | Next step |
+|---|---|---|
+| `record_key_missing` | The input is per-record and the action has a blank record key | Export the record key |
+| `history_not_declared` | No span was declared | Pass `--history-since` and `--history-until` |
+| `history_starts_after_decision` | The span starts after the decision | Widen the changes export and the span |
+| `history_ends_before_fire` | The span ends before the fire | Widen the changes export and the span |
+| `change_time_without_offset` | A row that could apply has a `changed_at` without an offset | Add the offset in the changes export's query |
+| `change_time_unreadable` | A row that could apply has a blank or unreadable `changed_at` | Export the change time |
+| `change_key_missing` | The input is per-record, and a row with a blank record key falls in the action's interval or at either end | Export the record key of each change |
+| `change_at_boundary` | A change falls inside the minute, second or fraction `decided_at` or `fired_at` is written to | Check whether the action writes that input itself, or export finer times |
+
+**With no change export.** A changes file holding only its header row still
+gives exact repeat counts. Leave out `--history-since` and `--history-until`,
+and every action is "cannot tell". A declared span says the changes file holds
+every change in it, so over an empty changes file it counts every input
+"unchanged".
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The report was written, whatever the counts |
+| `1` | Internal error. stderr names only the error's type, and stdout is empty |
+| `2` | Usage error |
+| `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a field longer than the CSV field limit (131,072 characters), a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+
+**Limits.**
+
+- A retry under a new operation ID is not seen as a repeat.
+- A change between the agent's read and the decision is not seen: the
+  interval starts at `decided_at`.
+- Per-input counts are actions, not change events.
+- Timestamps are compared as written, so a clock difference between the two
+  source systems moves changes near either end of an interval.
 
 ---
 

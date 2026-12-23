@@ -117,12 +117,17 @@ from ccs.adapters.claude_code.door import (
 )
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
+    MAX_POLICY_YAML_BYTES,
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
+    PolicyScanRefusal,
     TrackedArtifactPolicy,
     load_policy_yaml,
+    policy_bytes_too_large,
     policy_file_name,
+    policy_scan_problem,
+    policy_yaml_problem,
 )
 from ccs.adapters.claude_code.regular_file import (
     LinkRefused,
@@ -431,9 +436,6 @@ _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.
 MAX_POLICY_PATHS_PER_REQUEST = 20
 """Cap on the number of paths /policy/track and /policy/untrack accept
 in one request body (security-lens P1)."""
-
-MAX_POLICY_YAML_BYTES = 64 * 1024
-"""Cap on the resulting tracked.yaml / ignored.yaml file size (security-lens P1)."""
 
 MAX_PATH_LEN = 1024
 """Cap on inbound path length to defend against memory/DoS and prose-injection
@@ -1362,7 +1364,7 @@ class CoordinatorHTTPServer:
         self._last_request_at = self._started_at
         self._shutting_down = False
         self._shutdown_sequence: Callable[[], object] | None = None
-        # ADV-001 (fix): "migration draining" is a halfway state between
+        # "draining" is a halfway state between
         # serving and shutting_down. While true, new pre-edit requests are
         # rejected (would mint an EXCLUSIVE that the agent can never
         # post-edit since shutdown is imminent). All other endpoints —
@@ -1401,15 +1403,16 @@ class CoordinatorHTTPServer:
         self._reliability_counter_lock = threading.Lock()
         self._watchdog_timeouts_total: int = 0
         self._watchdog_queue_overflows_total: int = 0
-        # P1 #6: silent 401 surface. If hook.secret is deleted out from
-        # under a running coordinator (operator misclick, accidental
-        # rm in .coherence), every subsequent hook request from any
-        # session 401s. The client treats 401 as "no coordinator
-        # available" and degrades silently — agents lose the coherence
-        # layer with zero operator signal. Counter + WARNING log
-        # surface the symptom; 60s dedupe avoids spamming the log when
-        # a real burst hits. ``self._last_401_warn_at`` is the
-        # monotonic timestamp of the last warning emission.
+        # Silent 401 surface. Both hook clients refuse before they send
+        # when hook.secret is missing, so a 401 from one means it holds a
+        # key this coordinator does not hold: the file was replaced
+        # while the coordinator ran (it reads the file once, at start),
+        # or a client kept a key from before a rotation. Every request
+        # from that client 401s and the client degrades silently, so the
+        # counter + WARNING log are the only operator signal. 60s dedupe
+        # avoids spamming the log in a burst.
+        # ``self._last_401_warn_at`` is the monotonic timestamp of the
+        # last warning emission.
         self._auth_401_total: int = 0
         self._last_401_warn_at: float = 0.0
         self._auth_401_warn_lock = threading.Lock()
@@ -1971,8 +1974,8 @@ class CoordinatorHTTPServer:
 
     @property
     def last_request_at(self) -> float:
-        """Monotonic reference point of the most recent request (or server
-        start if none yet). NOT a wall-clock timestamp — do not emit on the
+        """Monotonic reference point of the most recent request that passed
+        the Host and bearer checks (or server start if none yet). NOT a wall-clock timestamp — do not emit on the
         wire or convert to ISO (finding L5).
 
         P3 ce-review fix #39 (kieran-python): the idle-shutdown loop in
@@ -1983,7 +1986,8 @@ class CoordinatorHTTPServer:
 
     @property
     def idle_seconds(self) -> float:
-        """Monotonic seconds since the most recent request (NTP-/suspend-safe)."""
+        """Monotonic seconds since the most recent request that passed the
+        Host and bearer checks (NTP-/suspend-safe)."""
         return time.monotonic() - self._last_request_at
 
     @property
@@ -2321,16 +2325,13 @@ class CoordinatorHTTPServer:
             self._watchdog_late_aborts_total += 1
 
     def record_401(self) -> None:
-        """P1 #6: bump ``auth_401_total`` and (deduped to once per 60s)
-        emit a WARNING log explaining the most common cause — operator
-        deleted ``hook.secret`` while the coordinator was running, so
-        every hook request from every session now 401s and the client
-        treats it as a coordinator-unavailable degrade. Without this
-        signal an operator sees no symptom except "coherence stopped
-        working" with no log line to point at. We deliberately do NOT
-        shut down the coordinator on 401 — the secret may be restored,
-        or this may be a single bad request rather than a system
-        misconfig."""
+        """Bump ``auth_401_total`` and (deduped to once per 60s) emit a
+        WARNING log saying a request carried no key or a key this
+        coordinator does not hold. The coordinator reads ``hook.secret``
+        only when it starts, so the fix is a restart (file replaced while it
+        ran) or reopening the client (it kept a key from before a rotation).
+        Neither key nor the bearer is logged. We deliberately do NOT shut down the
+        coordinator on 401 — it may be a single bad request."""
         self._auth_401_total += 1
         now = time.monotonic()
         with self._auth_401_warn_lock:
@@ -2338,10 +2339,12 @@ class CoordinatorHTTPServer:
                 return
             self._last_401_warn_at = now
         logger.warning(
-            "auth: 401 on request — bearer mismatch or hook.secret missing. "
-            "If this is the first 401 after a healthy period, check that "
-            "%s/.coherence/hook.secret exists and matches the client's "
-            "bearer. Subsequent 401s within 60s suppressed; total: %d.",
+            "auth: 401 on request — it carried no key or a key this "
+            "coordinator does not hold. The coordinator reads %s/.coherence/hook.secret "
+            "only when it starts: if the file was replaced while it ran, "
+            "restart the coordinator; if a client kept a key from before a "
+            "rotation, reopen that client. Subsequent 401s within 60s "
+            "suppressed; total: %d.",
             self.coordinator_root,
             self._auth_401_total,
         )
@@ -2755,8 +2758,6 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                 self._json(503, {"error": "coordinator shutting down"})
                 return
             try:
-                coordinator.mark_request()
-
                 # Auth + Host check on every endpoint
                 if not verify_host(self.headers.get("Host"), coordinator.host_allowlist):
                     self._json(403, {"error": "host header not allowlisted"})
@@ -2768,6 +2769,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     coordinator.record_401()
                     self._json(401, {"error": "missing or invalid bearer token"})
                     return
+                coordinator.mark_request()
 
                 # Route. R12 (Unit 6): query string is intentionally
                 # separated from the route key so /status?detail=full
@@ -2784,7 +2786,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     if handler is None:
                         self._json(404, {"error": f"unknown route {method} {route_path}"})
                         return
-                    # ADV-001: while the coordinator is draining for migration,
+                    # While the coordinator drains before it stops,
                     # reject NEW write-initiation requests (pre-edit) with a
                     # structured error the agent can see. Existing in-flight
                     # pre-edit→post-edit chains are allowed to complete (the
@@ -2795,13 +2797,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     # the migration handler, and the agent's matching
                     # post-edit hits a dead coordinator (silent failure).
                     if coordinator.migration_draining and (method, route_path) in _MIGRATION_REJECTED_ROUTES:
-                        self._json(503, {
-                            "error": (
-                                "coordinator is draining for backend migration; "
-                                "this write was rejected. Retry after the migration "
-                                "completes and the coordinator restarts."
-                            ),
-                        })
+                        self._json(503, {"error": DRAIN_REFUSAL_ERROR})
                         return
                     # KTD-J (Unit 8): bump the per-endpoint counter BEFORE
                     # invoking the handler so timeouts/exceptions still
@@ -4264,7 +4260,7 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Require-class, like ``/hooks/post-edit-cas``: the commit is attributed to
     the agent the caller-principal gate admits, and it has no untracked fast
-    path (an untracked target holds). Refused during a migration drain."""
+    path (an untracked target holds). Refused while the coordinator drains before it stops."""
     body = req._read_json()
     if body is None:
         return
@@ -4655,7 +4651,7 @@ def _handle_effect_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     in. A refused input is HTTP 400 ``{"error", "reason":
     "effect_input_invalid", "input"}``. An answer that may have landed is
     ``{"ok": false, "degraded": true, "reason": "commit_unconfirmed",
-    "held_by"}``. Registers no session. Refused during a migration drain."""
+    "held_by"}``. Registers no session. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_BEGIN)
 
 
@@ -4667,7 +4663,7 @@ def _handle_effect_settle(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     ``{"ok": true, "record"}`` or ``{"ok": false, "reason", "record"}``.
     While a reconciler is named only it settles; while none is, only the
     identity that began the key. 400 and the degraded answer as for
-    :func:`_handle_effect_begin`. Refused during a migration drain."""
+    :func:`_handle_effect_begin`. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_SETTLE)
 
 
@@ -4677,7 +4673,7 @@ def _handle_effect_record(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     Request: ``{session_id, agent_id?, key}``. Answers, HTTP 200: ``{"ok":
     true, "record"}``, or ``{"ok": false, "reason": "effect_not_found",
     "record": null}`` for a key never begun; cut short, ``{"ok": false,
-    "degraded": true}``. Writes nothing and serves during a migration drain."""
+    "degraded": true}``. Writes nothing and serves while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_RECORD)
 
 
@@ -9305,6 +9301,11 @@ def _parse_detail_query(query: str) -> str:
     return "minimal"
 
 
+DRAIN_REFUSAL_ERROR = (
+    "coordinator is stopping; it refused this request and recorded nothing. "
+    "Retry once a coordinator serves this workspace again."
+)
+
 MIGRATION_DRAIN_TIMEOUT_SEC = 5.0
 """ADV-001: how long the migration handler waits for in-flight non-pre-edit
 handlers (post-edit, pre-read, etc.) to complete before invalidating
@@ -9316,9 +9317,8 @@ keeping them as separate constants documents intent."""
 def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /admin/prepare-for-migration — drain → release-all-grants → shutdown.
 
-    Unit 8 (Decision 1, locked 2026-05-18): operator runs
-    ``agent-coherence-coordinator --prepare-for-migration`` before
-    switching the Python/Node backend.
+    The operator runs ``agent-coherence-coordinator --prepare-for-migration``
+    to drain and stop this coordinator; it converts no store.
 
     ADV-001 (fix): the prior implementation invalidated grants
     synchronously then scheduled shutdown 100ms later. That race let a
@@ -9329,8 +9329,8 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
     New sequence:
 
     1. Flip ``coordinator._migration_draining = True``. Dispatcher
-       starts rejecting NEW pre-edit requests with HTTP 503 + a
-       structured "migration in progress" error visible to the model.
+       starts rejecting NEW write initiations (``_MIGRATION_REJECTED_ROUTES``)
+       with HTTP 503 and ``DRAIN_REFUSAL_ERROR``.
        Other endpoints (post-edit, pre-read, session-stop, /status,
        policy mutations) continue to serve so in-flight chains can
        finish naturally.
@@ -9534,13 +9534,13 @@ _ROUTES: dict[tuple[str, str], Callable] = {
     ("POST", "/handoff/withdraw"): _handle_handoff_withdraw,
     # The basis check and the commit under a basis. Registered HERE so they
     # ride the one dispatcher seam. The check initiates no write and serves
-    # during a migration drain; the commit is a version-bumping write and is
+    # while the coordinator drains before it stops; the commit is a version-bumping write and is
     # refused then. Python-only: the Node backend answers them 404.
     _BASIS_CHECK_ROUTE: _handle_basis_check,
     _BASIS_COMMIT_ROUTE: _handle_basis_commit,
     # The effect-outcome record: begin, settle and read a key. Registered HERE
     # so they ride the one dispatcher seam. Begin and settle write and are
-    # refused during a migration drain; the read serves. Python-only: the
+    # refused while the coordinator drains before it stops; the read serves. Python-only: the
     # Node backend answers them 404.
     _EFFECT_BEGIN_ROUTE: _handle_effect_begin,
     _EFFECT_SETTLE_ROUTE: _handle_effect_settle,
@@ -11201,28 +11201,24 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
 
 
 def _invalid_policy_yaml_message(name: str, exc: Exception) -> str:
-    mark = getattr(exc, "problem_mark", None)
-    where = f" near line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-    # PyYAML quotes file content in its problem text with repr(), which escapes
-    # every control, format and separator character, so the line a client
-    # prints to a terminal reads as what it is.
-    problem = getattr(exc, "problem", None)
-    if problem is None:
-        first_line = (str(exc).splitlines() or [""])[0]
-        # A safe constructor's own error (KeyError 'x' for ``!!bool x``) reads
-        # as nothing without its type.
-        problem = first_line if isinstance(exc, yaml.YAMLError) else f"{type(exc).__name__}: {first_line}"
+    return (
+        f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
+        f"The parser stopped{policy_yaml_problem(exc)}. "
+        f"{_invalid_policy_yaml_cause(exc)}{_POLICY_REWRITE_HINT}"
+    )
+
+
+def _invalid_policy_yaml_cause(exc: Exception) -> str:
+    """The sentence naming what likely stopped the parser, with a trailing
+    space, or none for a body the policy pre-scan refused: that body parsed,
+    and its problem names what it holds."""
+    if isinstance(exc, PolicyScanRefusal):
+        return ""
     # PyYAML says "expected a single document in the stream" for a second ---,
     # in the context, which (unlike the problem) never quotes the file.
     if "single document" in (getattr(exc, "context", None) or ""):
-        cause = "The file holds more than one YAML document; remove the extra --- separators."
-    else:
-        cause = "An unclosed quote or bracket on an earlier line can cause this."
-    return (
-        f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
-        f"The parser stopped{where}: {problem}. "
-        f"{cause} {_POLICY_REWRITE_HINT}"
-    )
+        return "The file holds more than one YAML document; remove the extra --- separators. "
+    return "An unclosed quote or bracket on an earlier line can cause this. "
 
 
 def _describe_yaml_value(value: object) -> str:
@@ -11274,18 +11270,32 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
             f"written. {_POLICY_REWRITE_HINT}"
         ) from None
     new_content = existing.rstrip("\n") + "\n" + new_lines if existing else new_lines
-    if _entries_or_none(new_content, name) != current + truly_new:
+    _refuse_unless_appendable(new_content, name, current + truly_new)
+    _replace_policy_file(yaml_path, new_content)
+    return truly_new
+
+
+def _refuse_unless_appendable(new_content: str, name: str, expected: list[str]) -> None:
+    """Raise ValueError, which the routes answer as HTTP 400, when
+    ``new_content`` is past the policy size cap, past what the policy
+    pre-scan admits, or does not load back as ``expected``. The cap first:
+    past it, the round trip can refuse too, for the text the entries hold, and
+    only the cap says what to do. Then the pre-scan, so a file the new entries
+    take past the text bound is refused for that, not for its shape."""
+    if policy_bytes_too_large(new_content):
+        raise ValueError(f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded")
+    problem = policy_scan_problem(new_content)
+    if problem is not None:
+        raise ValueError(
+            f"{name} would load as no entries with the new entries in it; nothing was written. "
+            f"The parser would stop{problem}. {_POLICY_REWRITE_HINT}"
+        )
+    if _entries_or_none(new_content, name) != expected:
         raise ValueError(
             f"{name} cannot take a new line without breaking what it holds (such as a "
             '[ ... ] list, an indented list, a "..." end marker or a lone ~ or null); '
             f"nothing was written. {_POLICY_REWRITE_HINT}"
         )
-    if len(new_content.encode("utf-8")) > MAX_POLICY_YAML_BYTES:
-        raise ValueError(
-            f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
-        )
-    _replace_policy_file(yaml_path, new_content)
-    return truly_new
 
 
 def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:
@@ -11299,14 +11309,20 @@ def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:
     repository can commit this file as one: the rename after the read would
     replace the link with a regular file holding the entries of the file it
     names, opening a FIFO with no writer blocks forever, and a device such as
-    ``/dev/zero`` never reaches EOF."""
-    result = read_regular_file(yaml_path)
+    ``/dev/zero`` never reaches EOF. A file larger than MAX_POLICY_YAML_BYTES
+    is not read past the cap, as the loader reads it."""
+    result = read_regular_file(yaml_path, max_bytes=MAX_POLICY_YAML_BYTES)
     if result.status is ReadStatus.READ:
         return result.data
     if result.status is ReadStatus.ABSENT:
         return b""
     if result.status is ReadStatus.LINK:
         raise ValueError(policy_link_refusal(name))
+    if result.status is ReadStatus.TOO_LARGE:
+        raise ValueError(
+            f"{name} is larger than {MAX_POLICY_YAML_BYTES} bytes, so it loads as no entries; nothing "
+            "was written. Remove entries until it is smaller, then retry."
+        )
     exc = result.error
     # A directory keeps its errno text, so the wire text matches the Node coordinator's.
     if exc is not None and (
@@ -11379,8 +11395,10 @@ def _write_and_close(fd: int, data: bytes) -> None:
 
 class _PolicyFileUnloadable(ValueError):
     """The start's policy merge cannot load a policy file: it is a link,
-    unreadable, not a regular file, not valid YAML or not a list. A
-    ``ValueError`` carrying the routes' own text; ``path`` is the file's."""
+    unreadable, not a regular file, larger than MAX_POLICY_YAML_BYTES, not
+    valid YAML or not a list; or the merged file would be larger than that
+    cap. A ``ValueError`` carrying the routes' own text; ``path`` is the
+    file's."""
 
     kind = POLICY_FILE_UNLOADABLE_KIND
 
@@ -11432,10 +11450,11 @@ def merge_policy_globs(yaml_paths: Iterable[Path], globs: tuple[str, ...]) -> No
     left as it is.
 
     Raises a ``ValueError`` (:class:`_PolicyFileUnloadable`), before writing
-    any file, naming one that cannot be read, is not valid YAML or is not a
-    list, with the routes' own refusal (#305). Reading it as empty would
-    replace every entry in it with only these globs, at the restart that would
-    otherwise report it in ``rejected_pattern_count``.
+    any file, naming one that cannot be read, is larger than
+    MAX_POLICY_YAML_BYTES, is not valid YAML or is not a list, with the
+    routes' own refusal (#305), or one the merge would take past that cap.
+    Reading it as empty would replace every entry in it with only these globs,
+    at the restart that would otherwise report it in ``rejected_pattern_count``.
 
     Two phases (#499). A read without a lock refuses, or returns when no file
     needs a change, taking no lock and creating no file. Otherwise the merge
@@ -11505,8 +11524,22 @@ def _policy_rewrites(yaml_paths: Sequence[Path], globs: tuple[str, ...]) -> list
         existing = _loadable_policy_entries(yaml_path)
         merged = sorted(set(existing) | set(globs))
         if merged != sorted(existing):
-            rewrites.append((yaml_path, yaml.safe_dump(merged, default_flow_style=False)))
+            rewrites.append((yaml_path, _merged_policy_text(yaml_path, merged)))
     return rewrites
+
+
+def _merged_policy_text(yaml_path: Path, merged: list[str]) -> str:
+    """``merged`` as the start merge writes it. Raises
+    :class:`_PolicyFileUnloadable` when that is past MAX_POLICY_YAML_BYTES,
+    which the loader would load as no entries."""
+    content = yaml.safe_dump(merged, default_flow_style=False)
+    if policy_bytes_too_large(content):
+        raise _PolicyFileUnloadable(
+            yaml_path,
+            f"{policy_file_name(yaml_path)} would be larger than {MAX_POLICY_YAML_BYTES} bytes with the "
+            "managed globs merged in; nothing was written. Remove entries until it is smaller, then retry.",
+        )
+    return content
 
 
 def _loadable_policy_entries(yaml_path: Path) -> list[str]:

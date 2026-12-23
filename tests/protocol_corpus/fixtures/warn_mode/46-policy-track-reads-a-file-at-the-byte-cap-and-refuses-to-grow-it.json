@@ -1,0 +1,41 @@
+{
+  "name": "policy-track-reads-a-file-at-the-byte-cap-and-refuses-to-grow-it",
+  "description": "tracked.yaml is exactly 65536 bytes, so it reads, and the new entry would take it past the cap. Both backends answer 400 with the cap text and write nothing. Paired with the next row, one byte larger.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": [
+        [
+          "- \"docs/**\"\n# ",
+          1
+        ],
+        [
+          "x",
+          65521
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/track",
+    "body": {
+      "paths": [
+        "ok.md"
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": "policy YAML cap of 65536 bytes would be exceeded"
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

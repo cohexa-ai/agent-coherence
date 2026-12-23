@@ -24,7 +24,7 @@ import ccs.adapters.claude_code.workspace_files as workspace_files
 import ccs.mcp.server as server_module
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.core.exceptions import WORKSPACE_LINK_KIND, WorkspacePathRefused
+from ccs.core.exceptions import WORKSPACE_LINK_KIND, WORKSPACE_STATE_FILE_LINK_KIND, WorkspacePathRefused
 from ccs.mcp.server import (
     EffectBasisInput,
     EffectBeginCall,
@@ -250,3 +250,63 @@ def test_a_write_to_a_path_that_resolves_to_the_root_answers_io_error(root: Path
 
     assert result.structuredContent["reason"] == "io_error"
     assert sorted(os.listdir(root)) == [".coherence", "data"]
+
+
+# --- another name for a state file --------------------------------------------
+
+
+def _link_state_file(root: Path) -> None:
+    """Make the tools' path another name for the state file ``probe.txt``."""
+    (root / _PATH).unlink()
+    os.link(root / ".coherence" / "probe.txt", root / _PATH)
+
+
+@pytest.mark.parametrize("tool", sorted(_TOOLS))
+def test_another_name_for_a_state_file_answers_invalid_path(root: Path, vol: CoherentVolume, tool: str) -> None:
+    config = _config(root)
+    read = _do_read(vol, config, _PATH).structuredContent
+    _link_state_file(root)
+
+    result = _TOOLS[tool](vol, config, read)
+
+    _assert_invalid_path(result, root)
+    assert result.structuredContent["detail"] == str(WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND))
+    assert _state_unchanged(root)
+
+
+def test_a_transfer_naming_another_name_for_a_state_file_answers_invalid_path(
+    root: Path, vol: CoherentVolume
+) -> None:
+    config = _config(root)
+    _do_write(vol, config, _PATH, "mine")
+    _link_state_file(root)
+
+    result = _do_transfer(vol, config, [_PATH], "a" * 32)
+
+    _assert_invalid_path(result, root)
+    assert _state_unchanged(root)
+
+
+@pytest.mark.parametrize("tool", ["swg_read", "swg_write", "swg_write_cas"])
+def test_another_name_made_after_the_check_is_the_volume_refusal(
+    root: Path, vol: CoherentVolume, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    config = _config(root)
+    read = _do_read(vol, config, _PATH).structuredContent
+    real = server_module.validate_uri
+    fired: list[bool] = []
+
+    def check_then_link(*args: object, **kwargs: object) -> object:
+        out = real(*args, **kwargs)
+        if not fired:
+            fired.append(True)
+            _link_state_file(root)
+        return out
+
+    monkeypatch.setattr(server_module, "validate_uri", check_then_link)
+
+    result = _TOOLS[tool](vol, config, read)
+
+    _assert_invalid_path(result, root)
+    assert result.structuredContent["detail"] == str(WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND))
+    assert _state_unchanged(root)

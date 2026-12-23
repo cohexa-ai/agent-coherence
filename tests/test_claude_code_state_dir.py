@@ -29,13 +29,16 @@ from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.state_dir as state_dir
 from ccs.adapters.claude_code.state_dir import (
     check_coherence_dir,
     dir_link_refusal,
     entry_link_refusal,
+    is_state_name,
     lock_link_refusal,
     not_a_directory_refusal,
     policy_link_refusal,
+    refuse_state_file_link,
     special_entry_refusal,
 )
 from ccs.core.exceptions import (
@@ -43,8 +46,10 @@ from ccs.core.exceptions import (
     COHERENCE_LINK_KIND,
     COHERENCE_NOT_A_DIRECTORY_KIND,
     COHERENCE_SPECIAL_ENTRY_KIND,
+    WORKSPACE_STATE_FILE_LINK_KIND,
     CoherenceDirRefused,
     CoordinatorUnreachable,
+    WorkspacePathRefused,
 )
 from tests.coherence_link_helpers import release_fifo
 
@@ -499,3 +504,177 @@ def test_each_refusal_text_is_the_shared_literal() -> None:
     assert lock_link_refusal(".coherence/tracked.yaml") == (
         ".coherence/tracked.yaml.lock is a symlink; nothing was written. Remove the link."
     )
+
+
+# --- the state-name rule ------------------------------------------------------
+
+# The 16 code points HFS+ drops from a name when it compares two names.
+_HFS_IGNORABLES = [*range(0x200C, 0x2010), *range(0x202A, 0x202F), *range(0x206A, 0x2070), 0xFEFF]
+
+
+@pytest.mark.parametrize(
+    "name", ["data/.coherence/x", "data/.Coherence/x", "a/b/.COHERENCE/x", "a/.coherence", ".coherence"]
+)
+def test_any_component_named_coherence_is_state_in_any_letter_case(name: str) -> None:
+    assert is_state_name(name) is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".coherence-notes", "x.coherence", ".coherence2", "coherence", ".coherence-old/x", "a/.coherenc/x",
+        "a/.coh\u00e9rence/x", "a/.\uff43oherence/x", "a/.coh\u200aerence/x", "a/.coh\ufff9erence/x", "",
+    ],
+)
+def test_a_name_that_only_resembles_the_state_directory_is_not_state(name: str) -> None:
+    """Near misses stay ordinary at any depth: an accented or full-width letter
+    is a different name on every supported disk, and a visible or
+    non-ignorable format character is not dropped from a name."""
+    assert is_state_name(name) is False
+
+
+@pytest.mark.parametrize("code_point", [*_HFS_IGNORABLES, 0x200B, 0x00AD, 0x2060, 0xFE0F], ids=hex)
+def test_a_state_name_with_an_ignorable_character_inside_is_still_state(code_point: int) -> None:
+    """A disk that drops default-ignorable characters when it compares names
+    opens ``.coherence`` for a name that carries one, so the rule drops them
+    too."""
+    ignorable = chr(code_point)
+
+    assert is_state_name(f"a/.coh{ignorable}erence/x") is True
+    assert is_state_name(f"{ignorable}.COHERENCE{ignorable}") is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a/.coherence./x", ".coherence..", "a/.COHERENCE./x", ".coh\u200berence.", "a/.coherence.\u200b/x",
+        ".coherence ", ".coherence. ", ".coherence .", "a/.COHERENCE /x", ".coherence \u200b",
+    ],
+)
+def test_a_state_name_with_trailing_dots_or_spaces_is_still_state(name: str) -> None:
+    """A disk that drops trailing dots when it compares names opens
+    ``.coherence`` for ``.coherence.``, so the rule drops a trailing run of
+    dots and spaces."""
+    assert is_state_name(name) is True
+
+
+def test_the_ignorable_table_is_the_full_default_ignorable_set() -> None:
+    """Every code point the table holds makes a state name, and the table is
+    the Unicode 15.1 ``Default_Ignorable_Code_Point`` set: sorted, disjoint
+    ranges totalling the 4,174 code points ``DerivedCoreProperties.txt`` lists."""
+    ranges = state_dir._DEFAULT_IGNORABLE_RANGES
+    code_points = [cp for low, high in ranges for cp in range(low, high + 1)]
+
+    assert all(low <= high for low, high in ranges)
+    assert all(ranges[i][1] < ranges[i + 1][0] for i in range(len(ranges) - 1))
+    assert len(code_points) == 4174
+    assert set(_HFS_IGNORABLES) <= set(code_points)
+    assert all(is_state_name(f".coherence{chr(cp)}") for cp in code_points)
+
+
+# --- a second name for a state file -------------------------------------------
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    """A workspace with a state file and an ordinary file of its own."""
+    root = tmp_path.resolve()
+    (root / ".coherence").mkdir()
+    (root / ".coherence" / "probe.txt").write_bytes(b"state")
+    (root / "data").mkdir()
+    (root / "data" / "a.md").write_bytes(b"workspace")
+    return root
+
+
+def _assert_link_refused(root: Path, name: str) -> None:
+    with pytest.raises(WorkspacePathRefused) as refused:
+        refuse_state_file_link(root, os.stat(root / name))
+
+    assert refused.value.kind == WORKSPACE_STATE_FILE_LINK_KIND
+    assert refused.value.__context__ is None
+    text = str(refused.value)
+    assert str(root) not in text and "probe" not in text and name not in text
+
+
+def test_a_second_name_for_a_state_file_is_refused(workspace: Path) -> None:
+    os.link(workspace / ".coherence" / "probe.txt", workspace / "data" / "t.md")
+
+    _assert_link_refused(workspace, "data/t.md")
+
+
+def test_an_ordinary_hard_linked_pair_is_admitted(workspace: Path) -> None:
+    os.link(workspace / "data" / "a.md", workspace / "data" / "b.md")
+
+    refuse_state_file_link(workspace, os.stat(workspace / "data" / "b.md"))
+
+
+@pytest.mark.parametrize("shape", ["absent", "file"])
+def test_a_workspace_with_no_state_directory_admits_every_file(workspace: Path, shape: str) -> None:
+    os.link(workspace / ".coherence" / "probe.txt", workspace / "data" / "t.md")
+    os.rename(workspace / ".coherence", workspace / "moved")
+    if shape == "file":
+        (workspace / ".coherence").write_bytes(b"not a directory")
+
+    refuse_state_file_link(workspace, os.stat(workspace / "data" / "t.md"))
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EMFILE], ids=["EACCES", "EMFILE"])
+def test_a_state_directory_that_cannot_be_listed_refuses(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """When it cannot be shown that the file is not a state file, it is
+    refused, and the refusal carries no trace of the failed listing."""
+
+    def unlistable(*_args: object, **_kwargs: object) -> object:
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(state_dir.os, "scandir", unlistable)
+
+    _assert_link_refused(workspace, "data/a.md")
+
+
+def test_a_state_directory_that_cannot_be_opened_refuses(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_open = os.open
+
+    def no_state_directory(path: object, *args: object, **kwargs: object) -> int:
+        if Path(str(path)).name == ".coherence":
+            raise PermissionError(errno.EACCES, "denied")
+        return real_open(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(state_dir.os, "open", no_state_directory)
+
+    _assert_link_refused(workspace, "data/a.md")
+
+
+def test_a_linked_state_directory_is_compared_through_its_link(workspace: Path) -> None:
+    os.rename(workspace / ".coherence", workspace / "real-state")
+    os.symlink("real-state", workspace / ".coherence")
+    os.link(workspace / "real-state" / "probe.txt", workspace / "data" / "t.md")
+
+    _assert_link_refused(workspace, "data/t.md")
+
+
+def test_a_link_inside_the_state_directory_is_not_followed(workspace: Path) -> None:
+    os.symlink("../data/a.md", workspace / ".coherence" / "points-out")
+
+    refuse_state_file_link(workspace, os.stat(workspace / "data" / "a.md"))
+
+
+def test_a_second_name_for_a_file_below_a_state_subdirectory_is_admitted(workspace: Path) -> None:
+    """Only the entries directly inside the state directory are compared;
+    a coordinator keeps none of its files deeper."""
+    (workspace / ".coherence" / "sub").mkdir()
+    (workspace / ".coherence" / "sub" / "deep.txt").write_bytes(b"deep")
+    os.link(workspace / ".coherence" / "sub" / "deep.txt", workspace / "data" / "t.md")
+
+    refuse_state_file_link(workspace, os.stat(workspace / "data" / "t.md"))
+
+
+def test_a_second_name_whose_state_name_was_replaced_is_admitted_as_a_known_limit(workspace: Path) -> None:
+    """Once the state file's own name points at a new file, the old file has
+    only its workspace name, which nothing ties to the state directory."""
+    os.link(workspace / ".coherence" / "probe.txt", workspace / "data" / "t.md")
+    (workspace / ".coherence" / "probe.new").write_bytes(b"new state")
+    os.replace(workspace / ".coherence" / "probe.new", workspace / ".coherence" / "probe.txt")
+
+    refuse_state_file_link(workspace, os.stat(workspace / "data" / "t.md"))

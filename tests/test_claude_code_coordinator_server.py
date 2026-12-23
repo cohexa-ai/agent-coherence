@@ -17,7 +17,9 @@ import json
 import logging
 import os
 import pickle
+import re
 import sqlite3
+import stat
 import statistics
 import sys
 import threading
@@ -32,8 +34,9 @@ from urllib import request as urlrequest
 import pytest
 import yaml
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code import policy as policy_module
-from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret, verify_bearer
 from ccs.adapters.claude_code.coordinator_server import (
     _SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
     MAX_POLICY_PATHS_PER_REQUEST,
@@ -205,6 +208,140 @@ def test_localhost_host_accepted(coordinator) -> None:
     )
     with urlrequest.urlopen(req, timeout=5) as resp:
         assert resp.status == 200
+
+
+_UNAUTHORIZED_BODY = {"error": "missing or invalid bearer token"}
+
+#: A key-shaped test value for the direct ``verify_bearer`` checks: never a
+#: real ``hook.secret``, and never put in an assertion message.
+_TEST_KEY = _hash("bearer-check-test-key")
+
+
+def test_non_ascii_bearer_gets_the_counted_401(coordinator, client: _Client) -> None:
+    """``http.client`` sends a ``str`` header as latin-1, so this bearer arrives
+    as a non-ASCII ``str``. It must get the usual 401 and be counted, not drop
+    the connection unanswered."""
+    before = coordinator._auth_401_total
+    status, body = client.get("/status", headers_override={"Authorization": "Bearer " + "\u00e9" * 64})
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_right_key_with_a_non_ascii_suffix_gets_the_counted_401(
+    coordinator, client: _Client,
+) -> None:
+    """The real key followed by one non-ASCII character is a wrong bearer like
+    any other: answered 401 and counted."""
+    before = coordinator._auth_401_total
+    status, body = client.get(
+        "/status", headers_override={"Authorization": client.headers["Authorization"] + "\u00e9"},
+    )
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_verify_bearer_refuses_a_latin1_bearer_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\u00e9" * 64, _TEST_KEY)
+    assert is_accepted is False, "a non-ASCII bearer must be refused"
+
+
+def test_verify_bearer_refuses_against_a_non_ascii_key_without_raising() -> None:
+    """A hand-edited ``hook.secret`` holding a non-ASCII value must not make
+    the check raise for an ASCII bearer: the request still gets its 401."""
+    is_accepted = verify_bearer("Bearer " + _TEST_KEY, "\u00e9" * 64)
+    assert is_accepted is False, "an ASCII bearer must not match a non-ASCII key"
+
+
+def test_verify_bearer_compares_a_non_ascii_key_like_any_other() -> None:
+    """A non-ASCII key is not refused outright: the exact key matches, and a
+    bearer one character off does not."""
+    non_ascii_key = "\u00e9" * 63 + "a"
+    accepts_exact = verify_bearer("Bearer " + non_ascii_key, non_ascii_key)
+    accepts_near = verify_bearer("Bearer " + "\u00e9" * 63 + "b", non_ascii_key)
+    assert accepts_exact is True, "the exact non-ASCII key must be accepted"
+    assert accepts_near is False, "a bearer one character off must be refused"
+
+
+def test_verify_bearer_refuses_a_lone_surrogate_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\ud800" * 64, _TEST_KEY)
+    assert is_accepted is False, "a bearer holding a lone surrogate must be refused"
+
+
+def test_verify_bearer_accepts_only_the_exact_key() -> None:
+    accepts_exact = verify_bearer("Bearer " + _TEST_KEY, _TEST_KEY)
+    accepts_wrong = verify_bearer("Bearer " + _hash("another-test-key"), _TEST_KEY)
+    assert accepts_exact is True, "the exact key must be accepted"
+    assert accepts_wrong is False, "a wrong ASCII key must be refused"
+
+
+# ----------------------------------------------------------------------
+# Idle timer: only a request that passes the Host and bearer checks
+# refreshes it
+# ----------------------------------------------------------------------
+
+
+def _send_and_see_idle_timer_move(
+    coordinator, send: Callable[[], tuple[int, dict]],
+) -> tuple[int, bool]:
+    """Send one request; return its status and whether ``last_request_at``
+    moved. The short sleep first keeps the clock's resolution from hiding a
+    move."""
+    before = coordinator.last_request_at
+    time.sleep(0.05)
+    status, _ = send()
+    return status, coordinator.last_request_at != before
+
+
+def _client_with_authorization(coordinator, authorization: Optional[str]) -> _Client:
+    """A client whose Authorization header is ``authorization``, or absent."""
+    sender = _Client("127.0.0.1", coordinator.port, "")
+    if authorization is None:
+        del sender.headers["Authorization"]
+    else:
+        sender.headers["Authorization"] = authorization
+    return sender
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(None, id="no-bearer"),
+        pytest.param("Bearer not-the-secret", id="wrong-ascii-bearer"),
+        pytest.param("Bearer " + "\u00e9" * 64, id="non-ascii-bearer"),
+    ],
+)
+def test_a_401_leaves_the_idle_timer_alone(coordinator, authorization: Optional[str]) -> None:
+    sender = _client_with_authorization(coordinator, authorization)
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: sender.get("/status"))
+    assert status == 401
+    assert timer_moved is False, "a request refused at the bearer check refreshed the idle timer"
+
+
+def test_a_403_for_a_bad_host_leaves_the_idle_timer_alone(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator,
+        lambda: client.get("/status", headers_override={"Host": "attacker.example.com"}),
+    )
+    assert status == 403
+    assert timer_moved is False, "a request refused at the Host check refreshed the idle timer"
+
+
+def test_an_authenticated_request_refreshes_the_idle_timer(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: client.get("/status"))
+    assert status == 200
+    assert timer_moved is True, "an authenticated request did not refresh the idle timer"
+
+
+def test_an_authenticated_unknown_route_refreshes_the_idle_timer(
+    coordinator, client: _Client,
+) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator, lambda: client.get("/no-such-route"),
+    )
+    assert status == 404
+    assert timer_moved is True, "an authenticated 404 did not refresh the idle timer"
 
 
 # ----------------------------------------------------------------------
@@ -938,6 +1075,156 @@ def test_a_policy_route_answers_400_past_the_size_cap(coordinator, client: _Clie
     s, b = client.post("/policy/track", {"paths": ["ok.md"]})
     assert s == 400 and b == {"error": "policy YAML cap of 65536 bytes would be exceeded"}, b
     assert policy_file.read_bytes() == before
+
+
+_OVER_CAP_TEXT = "is larger than 65536 bytes, so it loads as no entries; nothing was written."
+
+
+def _over_cap_policy_file(policy_file: Path, entry: str) -> bytes:
+    """Write ``policy_file`` holding ``entry``, padded with a comment to one
+    byte past the policy size cap. Returns the bytes written."""
+    head = f"- {entry}\n"
+    content = (head + "#" * (65536 - len(head)) + "\n").encode()
+    assert len(content) == 65537
+    policy_file.write_bytes(content)
+    return content
+
+
+@pytest.mark.parametrize(
+    ("route", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")]
+)
+def test_a_policy_route_refuses_a_file_already_past_the_size_cap(
+    coordinator, client: _Client, route: str, file_name: str
+) -> None:
+    """A policy file larger than the cap is not read, even when it already
+    holds the path: the route answers 400 naming the file, which stays as it
+    was."""
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    before = _over_cap_policy_file(policy_file, "runbook.md")
+    s, b = client.post(route, {"paths": ["runbook.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} {_OVER_CAP_TEXT}"), b
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_reads_a_file_of_exactly_the_size_cap(coordinator, client: _Client) -> None:
+    """A policy file of exactly the cap reads as any other: a path it
+    already holds is answered as present, and nothing is written."""
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    head = "- runbook.md\n"
+    before = (head + "#" * (65535 - len(head)) + "\n").encode()
+    assert len(before) == 65536
+    policy_file.write_bytes(before)
+    s, b = client.post("/policy/track", {"paths": ["runbook.md"]})
+    assert s == 200 and b["added"] == [], b
+    assert policy_file.read_bytes() == before
+
+
+def test_the_policy_writer_checks_the_size_cap_before_the_round_trip(tmp_path: Path) -> None:
+    """A file whose entries and the new one together hold more text than the
+    loader admits is refused for the size cap, which is what the user can act
+    on, not as a file that cannot take a new line."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- "{"a" * 65000}"\n')
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError, match="policy YAML cap of 65536 bytes would be exceeded"):
+        _append_policy_yaml(policy_file, ["b" * 600])
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_refuses_a_file_whose_aliases_stand_for_too_much_text(
+    coordinator, client: _Client
+) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64)
+    before = policy_file.read_bytes()
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert "aliases written out" in b["error"], b
+    assert "unclosed quote" not in b["error"], b
+    assert policy_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("%TAG !e! tag:example.com,2000:\n---\n- a.md\n", "a %TAG directive is not allowed"),
+        ("[" * 65 + "]" * 65 + "\n", "collections nest deeper than 64 levels"),
+        ("- &a [x.md]\n- *a\n", "*a aliases a list or mapping"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "aliases written out, is longer than 65536"),
+    ],
+    ids=["tag_directive", "nesting", "collection_alias", "text_bound"],
+)
+def test_a_body_the_policy_pre_scan_refuses_is_not_blamed_on_the_parser(body: str, says: str) -> None:
+    """A body the policy pre-scan refuses parsed: the refusal names what it
+    holds, then how to rewrite it, with no guess at a parser error."""
+    from ccs.adapters.claude_code.coordinator_server import _read_policy_entries
+
+    with pytest.raises(ValueError) as raised:
+        _read_policy_entries(body, ".coherence/tracked.yaml")
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml is not valid YAML, so it loads as no entries"), message
+    assert f"{says}" in message and 'double-quoted string such as - "*.md"' in message, message
+    assert "unclosed quote" not in message and "more than one YAML document" not in message, message
+
+
+def test_the_policy_writer_refuses_new_entries_that_take_a_file_past_the_text_bound(tmp_path: Path) -> None:
+    """A file at the text bound loads, but no entry can be added to it: the
+    writer refuses the append for the text it would hold, naming the file,
+    and writes nothing."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 63)
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError) as raised:
+        _append_policy_yaml(policy_file, ["ok.md"])
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml would load as no entries with the new entries in it"), message
+    assert "aliases written out, is longer than 65536 characters" in message, message
+    assert "nothing was written" in message and "cannot take a new line" not in message, message
+    assert policy_file.read_bytes() == before
+
+
+def _float_constructor_overflows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make PyYAML's safe float constructor raise OverflowError, as it does
+    for a value it cannot represent as a float."""
+
+    def overflow(loader: yaml.SafeLoader, node: yaml.Node) -> float:
+        raise OverflowError("out of range")
+
+    monkeypatch.setitem(yaml.SafeLoader.yaml_constructors, "tag:yaml.org,2002:float", overflow)
+
+
+@pytest.mark.parametrize(("endpoint", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")])
+def test_a_policy_route_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, endpoint: str, file_name: str
+) -> None:
+    """A file the safe constructors cannot build is refused with HTTP 400
+    naming it, as any other file that loads as no entries is, and is left as
+    it was."""
+    _float_constructor_overflows(monkeypatch)
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    policy_file.write_text("- runbook.md\n- 1.5\n")
+    before = policy_file.read_bytes()
+    s, b = client.post(endpoint, {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} is not valid YAML, so it loads as no entries"), b
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_quotes_a_bounded_parser_problem(coordinator, client: _Client) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f"- !{'t' * 60000} x\n")
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert len(b["error"]) <= 1000, len(b["error"])
 
 
 @pytest.mark.skipif(
@@ -4862,6 +5149,81 @@ def test_write_start_policy_refuses_a_file_it_cannot_load_with_the_merge_text(tm
     assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
 
 
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("- docs/**\n" + "#" * 65527 + "\n", "is larger than 65536 bytes"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "is not valid YAML"),
+    ],
+    ids=["over_the_size_cap", "aliases_past_the_text_bound"],
+)
+def test_write_start_policy_refuses_a_file_past_a_policy_bound(tmp_path: Path, body: str, says: str) -> None:
+    """A start refuses a ``tracked.yaml`` past the size cap or the text
+    bound as one it cannot load, naming the file, and writes nothing."""
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text(body)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml {says}"), text
+    assert tracked.read_text() == body
+    assert strict.read_text() == '- "docs/**"\n'
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_refuses_a_merge_that_would_pass_the_size_cap(tmp_path: Path) -> None:
+    """A start whose globs would take a policy file past the size cap
+    refuses before any file is written, naming the file."""
+    tracked, strict = _two_policy_files(tmp_path)
+    near_cap = "".join(f"- f{i:05d}.md\n" for i in range(5461))
+    assert len(near_cap) == 65532
+    strict.write_text(near_cap)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(strict))
+    assert text.startswith(f"{tmp_path}: .coherence/strict_mode.yaml would be larger than 65536 bytes"), text
+    assert "nothing was written" in text
+    assert tracked.read_text() == '- "docs/**"\n'
+    assert strict.read_text() == near_cap
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_writes_a_merge_of_exactly_the_size_cap(tmp_path: Path) -> None:
+    """A merge whose result is exactly the cap is written, and the loader
+    reads it whole: the start merge and the loader draw the same line."""
+    tracked, strict = _two_policy_files(tmp_path)
+    entries = [f"f{i:05d}.md" for i in range(5458)] + ["p" * 24 + ".md"]
+    strict.write_text("".join(f"- {entry}\n" for entry in entries))
+    write_start_policy(tmp_path, ("data/**",))
+
+    assert len(strict.read_bytes()) == 65536
+    assert yaml.safe_load(strict.read_bytes()) == ["data/**", *entries]
+    loaded = policy_module.TrackedArtifactPolicy.load(tmp_path)
+    assert loaded.rejected() == ()
+
+
+def test_write_start_policy_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start refuses a policy file the safe constructors cannot build as one
+    it cannot load, naming the file, and writes nothing."""
+    _float_constructor_overflows(monkeypatch)
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text("- docs/**\n- 1.5\n")
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml is not valid YAML"), text
+    assert tracked.read_text() == "- docs/**\n- 1.5\n"
+    assert strict.read_text() == '- "docs/**"\n'
+
+
 @pytest.mark.parametrize("planted", ["directory", "link_after_the_check"])
 def test_write_start_policy_refuses_a_lock_file_that_is_not_regular(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planted: str,
@@ -5360,6 +5722,188 @@ def test_ensure_secret_never_reads_the_secret_of_a_linked_coherence(tmp_path: Pa
 
 
 # ----------------------------------------------------------------------
+# The first key reaches stable storage before ensure_secret returns
+# ----------------------------------------------------------------------
+
+_KEY_LINE = re.compile(rb"[0-9a-f]{64}\n")
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+class _RecordsItsClose:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret`` and records its close."""
+
+    def __init__(self, inner: Any, events: list[tuple[object, ...]]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_RecordsItsClose":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._inner.closed:
+            self._inner.close()
+            self._events.append(("close", "file"))
+
+
+def _record_first_key_syncs(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[tuple[object, ...]]:
+    """Record, keyed by inode, each disk flush of ``hook.secret`` (with whether
+    the file then held a whole key line) or of ``.coherence``, and the close of
+    the file ``ensure_secret`` writes the key through."""
+    coherence_dir = root / ".coherence"
+    secret_path = coherence_dir / "hook.secret"
+    events: list[tuple[object, ...]] = []
+    real_flush, real_fdopen = file_sync.flush_to_disk, os.fdopen
+
+    def recording_flush(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == _inode(coherence_dir):
+            events.append(("flush", "directory"))
+        elif secret_path.exists() and (info.st_dev, info.st_ino) == _inode(secret_path):
+            with open(secret_path, "rb") as reader:
+                same_file = os.fstat(reader.fileno()).st_ino == info.st_ino
+                content = reader.read()
+            events.append(("flush", "file", len(content), same_file and _KEY_LINE.fullmatch(content) is not None))
+        real_flush(fd)
+
+    def recording_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        opened = real_fdopen(fd, *args, **kwargs)
+        if secret_path.exists() and os.fstat(fd).st_ino == secret_path.stat().st_ino:
+            return _RecordsItsClose(opened, events)
+        return opened
+
+    monkeypatch.setattr(file_sync, "flush_to_disk", recording_flush)
+    monkeypatch.setattr(os, "fdopen", recording_fdopen)
+    return events
+
+
+def test_ensure_secret_flushes_a_whole_new_key_before_closing_it_then_syncs_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first key flushed to disk once, while the file holds all 65 bytes
+    and is still open, and ``.coherence`` synced after it.
+
+    Prevents a power loss soon after a first start leaving an empty or missing
+    ``hook.secret``, which every later start refuses or replaces."""
+    events = _record_first_key_syncs(monkeypatch, tmp_path)
+    token = ensure_secret(tmp_path)
+    written = (tmp_path / ".coherence" / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert written, "hook.secret does not hold the returned key"
+    assert events == [("flush", "file", 65, True), ("close", "file"), ("flush", "directory")]
+
+
+def test_ensure_secret_syncs_nothing_for_a_key_already_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = ensure_secret(tmp_path)
+    synced: list[str] = []
+    monkeypatch.setattr(file_sync, "flush_to_disk", lambda fd: synced.append("flush"))
+    monkeypatch.setattr(file_sync, "sync_directory", lambda directory: synced.append("directory"))
+    same = ensure_secret(tmp_path) == first
+    assert same, "a second call returned a different key"
+    assert synced == []
+
+
+def test_ensure_secret_removes_a_new_key_whose_flush_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prevents a start that reports a failure leaving behind a key that was
+    never put on stable storage; the next call writes a fresh one."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+
+    def failing_flush(fd: int) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as flush_patch:
+        flush_patch.setattr(file_sync, "flush_to_disk", failing_flush)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+class _CloseRaisesAfterClosing:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret``: its close
+    closes the file, then raises as a close that fails to write back would."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_CloseRaisesAfterClosing":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._inner.close()
+        raise OSError(errno.EIO, "injected")
+
+
+def test_ensure_secret_removes_a_new_key_whose_close_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that fails after the key was flushed still removes the file and
+    raises, as the docs say for a failed write, flush or close."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+    real_fdopen = os.fdopen
+
+    def fdopen_whose_close_fails(fd: int, *args: Any, **kwargs: Any) -> Any:
+        return _CloseRaisesAfterClosing(real_fdopen(fd, *args, **kwargs))
+
+    with monkeypatch.context() as close_patch:
+        close_patch.setattr(os, "fdopen", fdopen_whose_close_fails)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+def test_ensure_secret_keeps_and_returns_a_new_key_when_the_directory_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The key is readable once its file is closed, and a retry would take the
+    path that syncs nothing, so a failed sync of ``.coherence`` is a warning
+    that names it, not an error."""
+    caplog.set_level(logging.DEBUG, logger="ccs")
+    coherence_dir = tmp_path / ".coherence"
+
+    def failing_sync(directory: Path) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(file_sync, "sync_directory", failing_sync)
+    token = ensure_secret(tmp_path)
+    kept = (coherence_dir / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert kept, "hook.secret does not hold the returned key"
+    leaked = any(token in record.getMessage() for record in caplog.records)
+    assert not leaked, "a log record carries the key"
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    # The key file's path starts with the directory's, so look past it.
+    names_the_directory = str(coherence_dir) in warnings[0].replace(str(coherence_dir / "hook.secret"), "")
+    assert names_the_directory, "the warning does not name .coherence"
+    assert "injected" in warnings[0]
+
+
+# ----------------------------------------------------------------------
 # R12 (Unit 6) — /status three-tier disclosure
 # ----------------------------------------------------------------------
 
@@ -5506,8 +6050,12 @@ def test_adv001_pre_edit_rejected_during_migration_drain(
             {"session_id": _sid("adv001-A"), "path": "plan.md"},
         )
         assert status == 503
-        assert "migration" in body.get("error", "").lower()
-        assert "draining" in body.get("error", "").lower()
+        # Typed out, not imported: the text is what a client shows.
+        assert body.get("error") == (
+            "coordinator is stopping; it refused this request and recorded nothing. "
+            "Retry once a coordinator serves this workspace again."
+        )
+        assert "migration" not in body.get("error", "").lower()
     finally:
         coordinator._migration_draining = False
 
@@ -5806,6 +6354,12 @@ def test_p1_6_repeated_401s_dedupe_warning_logs(
         f"expected exactly one 401 WARNING per dedupe window; got {len(auth_warnings)}: "
         f"{[r.getMessage() for r in auth_warnings]}"
     )
+    message = auth_warnings[0].getMessage()
+    assert "only when it starts" in message
+    assert "restart the coordinator" in message
+    assert "reopen that client" in message
+    assert "missing" not in message
+    assert "wrong-secret" not in message
 
 
 def test_p1_6_status_metrics_exposes_auth_401_counter(client: _Client) -> None:

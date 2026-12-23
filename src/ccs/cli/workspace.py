@@ -83,6 +83,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ccs.adapters.claude_code.lifecycle import _ensure_coherence_dir
 from ccs.adapters.claude_code.resolver import find_coordinator_root
+from ccs.adapters.claude_code.state_dir import STATE_DIR_NAME, is_state_name
 from ccs.adapters.workspace import (
     BinaryFileMemberRefused,
     CheckpointPersistFailed,
@@ -210,9 +211,8 @@ _DISCARDED_POST_CAPTURE_OBSERVATIONS = frozenset(_DISCARDED_CONTENT_FLAGS)
 #: any realistic interleave without risking a livelock.
 _OBSERVE_ATTEMPTS = 3
 
-#: The coordinator's own state directory — never a workspace member (mirrors
-#: ``ccs.mcp.uri._COHERENCE_DIR``; matched case-insensitively there and here).
-_COHERENCE_DIR = ".coherence"
+_STATE_KEY_REASON = "targets coordinator state (.coherence, at any depth), which is never a workspace member"
+_STATE_RESOLVED_REASON = "resolves into coordinator state (.coherence, at any depth)"
 
 #: Envelope-local refusal slug for :class:`MemberPathRefused` — the
 #: ``coherence_replay`` ``argument_error`` precedent, NOT a core wire constant
@@ -273,11 +273,12 @@ def _validated_member_path(root: Path, path: str) -> Path:
     Runs on EVERY ``read_with_version`` AND ``write_cas_at`` call — ``restore``
     replays PERSISTED member_paths that never re-pass the CLI-arg pre-check
     (``normalize_workspace_path``), so validating at parse time alone leaves
-    the replay surface open. Mirrors ``ccs.mcp.uri``:
+    the replay surface open. Shares the state-name rule with ``ccs.mcp.uri``:
 
     - string-level: refuse empty/backslash, absolute, ``..`` traversal, and any
-      path whose first normalized component is ``.coherence`` (the SQLite
-      state, hook secret and pidfile are coordinator state, not members);
+      path with a component that names a state directory (``.coherence``, at
+      any depth, in any letter case: the SQLite state, hook secret and pidfile
+      are coordinator state, not members);
     - refuse EVERY symlink component INCLUDING the leaf — resolve-then-check
       alone leaves a swap-after-check TOCTOU window; refusing symlinks outright
       narrows the residual to the same stated same-uid window the MCP guard
@@ -299,12 +300,8 @@ def _validated_member_path(root: Path, path: str) -> Path:
     parts = pure.parts
     if any(part == ".." for part in parts):
         raise MemberPathRefused(path, "'..' traversal")
-    if parts and parts[0].lower() == _COHERENCE_DIR:
-        raise MemberPathRefused(
-            path,
-            "targets coordinator state (.coherence/**), which is never a "
-            "workspace member",
-        )
+    if is_state_name(pure.as_posix()):
+        raise MemberPathRefused(path, _STATE_KEY_REASON)
     candidate = root
     for part in parts:
         candidate = candidate / part
@@ -321,10 +318,7 @@ def _validated_member_path(root: Path, path: str) -> Path:
         raise MemberPathRefused(
             path, "escapes the workspace root (traversal or symlink)"
         )
-    if _is_within(target_real, os.path.join(root_real, _COHERENCE_DIR)):
-        raise MemberPathRefused(
-            path, "resolves into coordinator state (.coherence/**)"
-        )
+    _refuse_resolved_state(path, root_real, target_real)
     # HARDLINK defense: a regular-file member with a second directory entry
     # (``st_nlink > 1``) has an external co-owner. A hard link's
     # ``is_symlink()`` is False and ``realpath()`` resolves to this in-tree
@@ -348,6 +342,16 @@ def _validated_member_path(root: Path, path: str) -> Path:
     _refuse_non_regular_stat(leaf_stat, path)
     _refuse_hardlinked_stat(leaf_stat, path)
     return candidate
+
+
+def _refuse_resolved_state(path: str, root_real: str, target_real: str) -> None:
+    """Refuse a member that resolves into the root's state directory under
+    any name, or whose resolved name relative to the real root has a
+    component naming a state directory."""
+    resolved_rel = Path(target_real).relative_to(root_real).as_posix()
+    in_root_state = _is_within(target_real, os.path.join(root_real, STATE_DIR_NAME))
+    if in_root_state or is_state_name(resolved_rel):
+        raise MemberPathRefused(path, _STATE_RESOLVED_REASON)
 
 
 #: Chunk size for the O_NOFOLLOW-guarded member read.
@@ -951,7 +955,7 @@ def _live_coordinator_pid(root: Path) -> int | None:
     be legitimately absent while idle (``_rewrite_pidfile_drop_port``), so
     liveness is pid-parses AND process-alive (signal 0) — never port-present.
     """
-    pid_file = root / _COHERENCE_DIR / "server.pid"
+    pid_file = root / STATE_DIR_NAME / "server.pid"
     try:
         first_line = pid_file.read_text(encoding="utf-8").splitlines()[0]
         pid = int(first_line.strip())
@@ -1029,7 +1033,7 @@ class _Stack:
         coherence_dir = _ensure_coherence_dir(root)
         if coherence_dir is None:
             raise CoherenceError(
-                f"cannot create {root / _COHERENCE_DIR} — the workspace "
+                f"cannot create {root / STATE_DIR_NAME} — the workspace "
                 "registry needs a writable .coherence directory (read-only "
                 "workspace?)"
             )

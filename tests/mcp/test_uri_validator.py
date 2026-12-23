@@ -9,11 +9,17 @@ real symlink escapes (file + dir), with a within-root symlink allowed.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.state_dir as state_dir
+from ccs.core.exceptions import WORKSPACE_STATE_FILE_LINK_KIND, WorkspacePathRefused
 from ccs.mcp.uri import UriValidationError, resolve_link_key, validate_uri
+
+_RESOLVED_STATE_TEXT = "path resolves into coordinator state (.coherence/**) via a symlink"
+_KEY_STATE_TEXT = "path targets coordinator state (.coherence/**) and is not a user artifact"
 
 # --- happy + canonicalisation ------------------------------------------------
 
@@ -98,6 +104,29 @@ def test_overlong_uri_rejected(tmp_path: Path) -> None:
 def test_coherence_state_paths_rejected(tmp_path: Path, uri: str) -> None:
     with pytest.raises(UriValidationError):
         validate_uri(uri, root=tmp_path)
+
+
+@pytest.mark.parametrize("uri", ["data/.coherence/x", "data/.Coherence/hook.secret", "a/b/.COHERENCE", "a/.coherence"])
+def test_a_state_directory_below_the_root_is_refused_in_any_letter_case(tmp_path: Path, uri: str) -> None:
+    """A ``.coherence`` at any depth may hold another coordinator's state, so
+    every component is held to the rule, not only the first."""
+    with pytest.raises(UriValidationError) as refused:
+        validate_uri(uri, root=tmp_path)
+
+    assert str(refused.value) == _KEY_STATE_TEXT
+
+
+def test_a_link_to_a_state_directory_below_the_root_is_refused(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "data").mkdir(parents=True)
+    (ws / "sub" / ".CoHerence").mkdir(parents=True)
+    (ws / "sub" / ".CoHerence" / "hook.secret").write_text("secret")
+    (ws / "data" / "lnk").symlink_to("../sub/.CoHerence", target_is_directory=True)
+
+    with pytest.raises(UriValidationError) as refused:
+        validate_uri("data/lnk/hook.secret", root=ws)
+
+    assert str(refused.value) == _RESOLVED_STATE_TEXT
 
 
 # --- symlink escapes (real filesystem) ---------------------------------------
@@ -236,24 +265,25 @@ def test_symlink_to_coherence_dir_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("state_exists", [True, False], ids=["state-present", "state-not-yet-made"])
 @pytest.mark.parametrize(
-    ("link", "target", "uri"),
+    ("link", "target", "uri", "refusal"),
     [
-        ("data/upper.md", "../.COHERENCE/hook.secret", "data/upper.md"),
-        ("data/mixed.md", "../.Coherence/tracked.yaml", "data/mixed.md"),
-        ("state", ".COHERENCE", "state/hook.secret"),
-        ("self", ".", "self/.COHERENCE/hook.secret"),
-        ("up", "..", "up/ws/.Coherence/hook.secret"),
-        ("data/abs.md", "{ws}/.Coherence/hook.secret", "data/abs.md"),
+        ("data/upper.md", "../.COHERENCE/hook.secret", "data/upper.md", _RESOLVED_STATE_TEXT),
+        ("data/mixed.md", "../.Coherence/tracked.yaml", "data/mixed.md", _RESOLVED_STATE_TEXT),
+        ("state", ".COHERENCE", "state/hook.secret", _RESOLVED_STATE_TEXT),
+        ("self", ".", "self/.COHERENCE/hook.secret", _KEY_STATE_TEXT),
+        ("up", "..", "up/ws/.Coherence/hook.secret", _KEY_STATE_TEXT),
+        ("data/abs.md", "{ws}/.Coherence/hook.secret", "data/abs.md", _RESOLVED_STATE_TEXT),
     ],
     ids=["file-upper", "file-mixed", "directory", "link-to-root", "link-above-root", "absolute"],
 )
 def test_a_link_into_coordinator_state_is_refused_in_any_letter_case(
-    tmp_path: Path, state_exists: bool, link: str, target: str, uri: str
+    tmp_path: Path, state_exists: bool, link: str, target: str, uri: str, refusal: str
 ) -> None:
     """A key naming ``.coherence`` is refused in any letter case, because a
     case-insensitive disk maps every spelling to the one directory; the name a
     link resolves to is held to the same rule. Before the directory exists, a
-    write through such a link would create it."""
+    write through such a link would create it. A key that itself carries the
+    state name, at any depth, is refused before its links are resolved."""
     ws = tmp_path / "ws"
     (ws / "data").mkdir(parents=True)
     if state_exists:
@@ -264,15 +294,68 @@ def test_a_link_into_coordinator_state_is_refused_in_any_letter_case(
     with pytest.raises(UriValidationError) as refused:
         validate_uri(uri, root=ws)
 
-    assert str(refused.value) == "path resolves into coordinator state (.coherence/**) via a symlink"
+    assert str(refused.value) == refusal
 
 
 @pytest.mark.parametrize("target", ["../.coherence-notes/plan.md", "../coherence/plan.md", "../notes/.COHERENCE.md"])
 def test_a_link_to_a_name_that_only_resembles_coordinator_state_is_allowed(tmp_path: Path, target: str) -> None:
-    """Only a first component that is ``.coherence`` in some letter case is
-    state; a neighbour with a similar name is an ordinary workspace file."""
+    """Only a component that is ``.coherence`` in some letter case is state; a
+    neighbour with a similar name is an ordinary workspace file."""
     ws = tmp_path / "ws"
     (ws / "data").mkdir(parents=True)
     (ws / "data" / "alias.md").symlink_to(target)
 
     assert validate_uri("data/alias.md", root=ws) == "data/alias.md"
+
+
+# --- another name for a state file --------------------------------------------
+
+
+@pytest.fixture
+def linked_workspace(tmp_path: Path) -> Path:
+    """A workspace with one state file and one ordinary file."""
+    (tmp_path / ".coherence").mkdir()
+    (tmp_path / ".coherence" / "hook.secret").write_bytes(b"state")
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "a.md").write_bytes(b"workspace")
+    return tmp_path
+
+
+_STATE_FILE_LINK_TEXT = str(WorkspacePathRefused(WORKSPACE_STATE_FILE_LINK_KIND))
+
+
+@pytest.mark.parametrize("uri", ["data/t.md", "data/lnk"])
+def test_another_name_for_a_state_file_is_refused_with_the_volume_text(linked_workspace: Path, uri: str) -> None:
+    """Named directly, or through a link that leads to it."""
+    os.link(linked_workspace / ".coherence" / "hook.secret", linked_workspace / "data" / "t.md")
+    os.symlink("t.md", linked_workspace / "data" / "lnk")
+
+    with pytest.raises(UriValidationError) as refused:
+        validate_uri(uri, root=linked_workspace)
+
+    assert str(refused.value) == _STATE_FILE_LINK_TEXT
+    assert refused.value.__context__ is None
+
+
+def test_an_ordinary_hard_linked_file_or_a_missing_one_is_a_key(linked_workspace: Path) -> None:
+    os.link(linked_workspace / "data" / "a.md", linked_workspace / "data" / "b.md")
+
+    assert validate_uri("data/b.md", root=linked_workspace) == "data/b.md"
+    assert validate_uri("data/new.md", root=linked_workspace) == "data/new.md"
+
+
+def test_a_file_with_one_name_is_never_compared(linked_workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_listing(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("the state directory was listed")
+
+    monkeypatch.setattr(state_dir.os, "scandir", no_listing)
+
+    assert validate_uri("data/a.md", root=linked_workspace) == "data/a.md"
+
+
+def test_a_resolved_link_key_is_checked_for_another_name_too(linked_workspace: Path) -> None:
+    os.link(linked_workspace / ".coherence" / "hook.secret", linked_workspace / "data" / "t.md")
+    os.symlink("t.md", linked_workspace / "data" / "lnk")
+
+    with pytest.raises(UriValidationError, match="hard link"):
+        resolve_link_key("data/lnk", root=linked_workspace)

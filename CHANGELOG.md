@@ -4,6 +4,325 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
+## [Unreleased]
+
+**Upgrade note:** the Python coordinator now reads a committed policy file
+(`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
+64 KiB (65536 bytes). A larger file loads as no entries and counts as one
+rejected pattern naming it. So does a file whose text is longer than 65536
+characters with each alias (`*name`) written out as the string it stands for,
+and one that declares its own tag handle with a `%TAG` directive. Track and
+untrack refuse such a file with HTTP 400, and a volume or session start
+refuses it, or a merge that would take a policy file past 64 KiB, with
+`PolicyFileRefused` (`kind` `policy_file_unloadable`), writing nothing. An
+entry that is not a string is now recorded by its type name, such as `<int>`.
+After upgrading, check the rejected count on the Policy line of
+`agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
+a strict path whose tracked entry was in it at the next coordinator start.
+The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
+you applied it, regenerate it with the same `prefix/*` your writer IAM policy
+uses, not the `"*"` default. On the covered keys it refuses every whole-object
+write (a put, a multipart completion or a copy) that sends neither `If-Match`
+nor `If-None-Match`, among them AWS log deliveries
+(CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
+Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
+refuses every browser-form upload, so move those writers out of the covered
+keys first. Then merge it into the bucket policy as the
+[walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
+the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
+now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
+policy does not cover, such as deletes and replication.
+
+### Added
+
+- **`agent-coherence-action-lookback` counts past actions that fired after a
+  declared input changed between decision and fire.** It is step 0 of the
+  evaluation runbook. It reads two CSV exports, fired actions and input
+  changes, and prints one JSON report of counts: actions that fired after a
+  declared input changed, by input; actions with no declared input changed;
+  "cannot tell" by reason wherever a timestamp or the change history cannot
+  answer; and repeats on one operation ID. You declare the inputs (`--input`,
+  `--global-input`) and the span the changes export covers
+  (`--history-since`, `--history-until`); without a span, a missing change
+  history makes the result "cannot tell", never "unchanged". The report names
+  no operation ID, record key or input name unless you pass `--include-names`.
+  The command uses only the standard library, opens no network connection and
+  writes no file. It exits `0` when the report was written, whatever the
+  counts, `1` on an internal error, `2` on a usage error and `4` when an input
+  file cannot be read. The guide's
+  [`agent-coherence-action-lookback`](docs/guide.md#agent-coherence-action-lookback)
+  section describes the files, flags, report and reasons, and
+  [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
+  in for each action before a run.
+
+### Fixed
+
+- **No policy entry stops the policy loading, whatever its value.** An
+  entry that is not a string is recorded by its type name, such as `<int>`,
+  and never converted to text. A file holding a value PyYAML's safe
+  constructors cannot build loads as no entries and counts as one rejected
+  pattern naming it, as a file that is not valid YAML does; track and
+  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
+- **The key rotation docs no longer claim more than the rotation does.** The
+  0.17.1 notes, `docs/security.md` and the `SecretRotationRefused` docstrings
+  said a refused rotation changes nothing. A refusal keeps the old key but can
+  still change `.coherence`. Taking the workspace lock creates an empty
+  `server.pid` if there was none. When the rotation refuses because
+  `server.pid` was replaced while it wrote the new key, it has already emptied
+  the file it locked and removed the temporary key files an earlier rotation
+  left. The rotation itself is unchanged. `agent-coherence-coordinator --help`
+  now gives the exit codes of `--rotate-secret`: `0` when the new key is
+  written and confirmed; `2` when it refuses, cannot write the key, or wrote
+  the new key but could not confirm that no coordinator kept the old one; `1`
+  when no `--root` is given and no git repository is found. The docs now also
+  say that:
+  - a failure before the rename tries to remove any temporary file it wrote,
+    and the next rotation that passes its checks removes the ones earlier
+    rotations left;
+  - `CoherenceDirRefused` also covers a `.coherence` that is not a directory,
+    or that holds a FIFO, socket or device, not only a link;
+  - off macOS, the plugin's Node coordinator can run without the workspace
+    lock even where `perl` or `flock(1)` is installed, when the helper it
+    uses cannot lock the file or fails;
+  - a refusal names the step that stops a serving coordinator, with its pid
+    only where `server.pid` gives one, and its `detail` can carry the
+    operating system's error message;
+  - code the host runs during a rotation, such as a signal handler, an audit
+    hook or the logging setup, can raise out of it before or after the
+    rename. An exception raised from the warning about a failed close of
+    `server.pid`, which comes last, replaces a `SecretRotationRefused` or a
+    `SecretRotationUnconfirmed`. A return or a `SecretRotationUnconfirmed`
+    says the key was replaced, and a `SecretRotationRefused` or a
+    `CoherenceDirRefused` that it was not; any other exception says neither.
+- **`agent-coherence-coordinator --help` no longer sends you to a migration
+  runbook that does not exist.** The `--prepare-for-migration` help said to
+  run it before switching the coherence backend between Python and Node, and
+  named a v0.1.1 runbook. The flag converts no store: it drains and stops a
+  running Python coordinator, and a workspace stays on the coordinator that
+  created its store, since each refuses a store the other created. The help
+  now says what the flag does. The flag itself is unchanged.
+- **The guide names the effect features the plugin's Node coordinator does
+  not serve.** Its section on a volume on the Node coordinator, its limits
+  list and its map of the surfaces now say that the Node coordinator has no
+  effect-outcome record and no HTTP effect fence: only this package's
+  coordinator serves `POST /hooks/effect-fence`, and the record from 0.17.0.
+  The section also says how a plugin workspace selects this package's
+  coordinator before its first session, and that neither `gate()` nor
+  `swg_gate` can confirm a grant on the Node coordinator.
+- **A bearer with a non-ASCII character gets `401`.** The coordinator
+  compared the presented key as text with `hmac.compare_digest`, which raises
+  on a non-ASCII character, so such a request got no answer: the connection
+  closed, `auth_401_total` did not count it and the server printed a
+  traceback. Both sides are now compared as UTF-8 bytes, so the request gets
+  the usual `401` and is counted. A `hook.secret` edited to hold a non-ASCII
+  character no longer breaks every request: a bearer that is not exactly that
+  key gets `401`.
+- **Refused requests no longer keep an idle coordinator running.** A request
+  refused at the Host check (`403`) or for a missing or wrong key (`401`),
+  such as one from a client still holding a key a rotation retired, refreshed
+  the idle timer, so it kept the coordinator from stopping after
+  `idle_shutdown_sec`. Only a request that passes both checks counts as
+  activity now, including one answered `404`.
+- **The first `hook.secret` is synced to disk.** A first start wrote the key
+  without syncing the file or `.coherence`, so a power loss soon after could
+  leave the file empty or missing, and every later start refuses an empty one.
+  A Python coordinator's first start now flushes the key to disk while the
+  file holds all of it (`F_FULLFSYNC` on macOS, falling back to `fsync`;
+  `fsync` elsewhere), then syncs `.coherence`, as a rotation does. If that
+  flush fails, the file is removed and the `OSError` is raised; if only the
+  sync of `.coherence` fails, a warning names it and the key is kept.
+- **The drain refusal names no reason.** While `--prepare-for-migration`
+  drains a coordinator, it refuses new write initiations with `503` and the
+  error `coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+  The old text named a backend migration, but the same drain runs before a
+  key rotation, and nothing restarts the coordinator by itself afterwards. The
+  status and the refused routes are unchanged.
+
+### Security
+
+- **A committed policy file is read with a size cap, and the text built from
+  it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
+  and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
+  track or untrack writes to one, and when a volume or session start merges
+  its globs. Before it builds any entry, it counts the characters a file's
+  text holds with each alias of a string written out, and refuses a file past
+  65536 characters as not valid YAML; it refuses a `%TAG` directive the same
+  way. A rejected entry is recorded and logged as at most its first 200
+  characters and its length, with each character that is not printable
+  escaped. A file's rejected entries are logged one by one up to ten and then
+  counted in one line, and the warnings for ignore entries that strict mode
+  overrides and for patterns that go through a link name at most ten each.
+  What a committed policy file says still decides the policy. The plugin's
+  Node coordinator applies the same bounds in plugin releases after 0.8.0.
+- **A key rotation no longer reports success while a coordinator without the
+  workspace lock may have kept the old key.** Where the plugin's Node
+  coordinator cannot take the workspace lock, it writes its lines into the
+  same `server.pid` the rotation locked and emptied, so the check that
+  `server.pid` is still the file the rotation locked passed. The rotation now
+  also reads `server.pid` through its lock on each side of the rename:
+  - Before the rename, lines there make it refuse with the old key in place:
+    `node_coordinator_running` when they name the plugin's Node coordinator,
+    `workspace_lock_unavailable` otherwise, and when the file cannot be read.
+  - After the rename, lines there, or a failed read, raise
+    `SecretRotationUnconfirmed`, with the new key in place;
+    `agent-coherence-coordinator --rotate-secret` exits `2`.
+
+  Before emptying `server.pid` the rotation also reads it again: lines such
+  a coordinator published since the rotation checked that no coordinator
+  serves make it refuse rather than be erased, and an already empty file is
+  left alone, so the checks around the rename still see a later write. Still
+  not seen: lines that land between that read and the emptying of lines a
+  stopped coordinator left, and lines published only after the check that
+  follows the rename. The `rotate_secret` docstring now names every refusal by
+  its cause.
+- **The S3 bucket policy the library emits requires a conditional write.**
+  `conditional_write_bucket_policy` emits two Deny statements over the covered
+  keys that bind every principal. One refuses a whole-object write
+  (PutObject, CompleteMultipartUpload, a copy's destination) that sends
+  neither `If-Match` nor `If-None-Match`, using `Bool` on
+  `s3:ObjectCreationOperation` and `Null` on both header keys; the binding's
+  own creates and overwrites still succeed. The other refuses browser-form
+  (POST) uploads. `least_privilege_iam_policy` also denies
+  `s3:DeleteBucketPolicy`. The shapes follow AWS's documented condition keys
+  and are checked against a model of AWS's condition rules, not a live
+  bucket, and they are for AWS S3 only. The
+  [walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  lists what the policy does not cover.
+
+## [0.17.1] - 2026-12-22
+
+**A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**
+
+**Upgrade note:** the registry schema is unchanged (11), so a 0.17.0 store opens as it is and 0.17.0 still opens a store this release has written. From 0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/` before the first start. Plugin 0.8.0 stays the plugin to pair with this release. A path with a `.coherence` component at any depth, in any
+letter case or with trailing dots or spaces, is now coordinator state, and
+a hard-linked copy of a state file is refused. A `CoherentVolume` method
+raises `WorkspacePathRefused` (`kind` `coordinator_state`) for a directory of
+yours named `.coherence` below the root, where it used to read and write it,
+and no longer creates such a directory; `is_managed()` raises it for such a
+name too, and `install()`'s open() shim now hands such a name to the real
+`open`. The MCP path tools answer it `invalid_path`. A file the volume or the MCP tools read that is
+another name, made by a hard link, for a file in the workspace's
+`.coherence` raises `WorkspacePathRefused` with the new `kind`
+`state_file_link`; give the workspace its own copy instead of a link. A
+checkpoint taken earlier whose members include a `.coherence` below the root
+restores those members as `target_lost`, and `agent-coherence-workspace`
+refuses them at capture with exit `2`.
+
+### Added
+
+- **`rotate_secret` and `agent-coherence-coordinator --rotate-secret` replace
+  the workspace key.** `rotate_secret(root)`, in
+  `ccs.adapters.claude_code.secret_rotation`, writes a new random key to
+  `.coherence/hook.secret` while no coordinator serves the workspace, so the
+  next coordinator to start answers the old key with `401`. It writes through
+  a private temporary file at mode `0600`, whatever the umask, syncs it,
+  renames it into place and syncs the directory, under the workspace lock a
+  coordinator takes before it reads the key, and empties `server.pid`. It
+  never stops or signals a coordinator. While one serves, or when it cannot
+  tell whether one does, it raises `SecretRotationRefused` and changes
+  nothing; its `cause` is `coordinator_running`, `node_coordinator_running`,
+  `no_workspace_state`, `workspace_lock_unavailable` or
+  `unsupported_platform`; for a serving coordinator, its `detail` names the
+  pid and the step that stops it. When `server.pid` is replaced or removed
+  while it writes, it refuses before the rename, and after the rename it
+  raises `SecretRotationUnconfirmed`, which is not a refusal: the new key is in
+  place, but a coordinator that started meanwhile may still accept the old
+  key. With the
+  coordinator's state in Postgres, a coordinator whose `server.pid` was
+  removed while it ran is not seen. The Claude Code plugin's Node
+  coordinator runs without the workspace lock on a host that has neither
+  `perl` nor `flock(1)`; there a rotation sees it only through the pid in
+  `server.pid`, and one that starts while the rotation runs can keep
+  serving the old key while the rotation reports success, so stop every
+  coordinator for the workspace first ([details](docs/security.md#who-the-coordinator-can-tell-apart)). A
+  temporary key file left by a killed rotation is removed by the next one, and
+  a failed directory sync or a failed close of `server.pid` after the rename
+  is logged as a warning while the new key stays in place. The command prints
+  the key file's path and exits `0`, or prints the refusal or the unconfirmed
+  rotation and exits `2`; no exit code changes. No message, log line or exception carries a key. See
+  [Rotating the workspace key](docs/guide.md#rotating-the-workspace-key).
+
+### Changed
+
+- **The coordinator's `401` warning names the real cause.** It said the usual
+  cause was a missing `hook.secret`, but both hook clients refuse before they
+  send when the file is missing. It now says the request carried no key or a
+  key the coordinator does not hold, that the coordinator reads
+  `hook.secret` only when it starts, and what to do: restart the coordinator
+  when the file was replaced while it ran, or reopen a client that kept a key
+  from before a rotation. The `auth: 401` prefix, the 60-second dedupe and the
+  response body are unchanged.
+
+### Fixed
+
+- **`agent-coherence-coordinator --prepare-for-migration` ends a coordinator
+  that a 0.16.1 or earlier `--prepare-for-migration` left running.** Those
+  releases close the coordinator's port but leave its detached worker holding
+  the workspace lock, and `server.pid` still names its pid and port. On 0.17.0,
+  `--prepare-for-migration` then exited `2` with "could not reach coordinator"
+  and left the worker running. A start waited 10 seconds and exited `2` with
+  "detached worker did not become reachable within 10s", and `--check-store`
+  answered `live`, saying a start joins it. Now, once a command confirms the
+  worker as this workspace's coordinator (below), `--prepare-for-migration`
+  sends it `SIGTERM`, waits up to 15 seconds for the workspace lock to be free,
+  and then exits `0`. A start exits `2` at once and names the worker's pid and
+  port and the command that ends it. `--check-store` still answers `live` with
+  exit `15` and reason `coordinator_running`, and its message names the worker.
+  A worker is confirmed when `server.pid` names it with a port, the workspace
+  lock is held, the worker has `server.pid` open, as the lock holder does, and
+  its command line is the detached worker's for this workspace's directory.
+  It must also listen on no TCP socket, and a connection to the port
+  `server.pid` names must be refused, so a serving coordinator whose port line
+  was edited is never ended. Just before the signal the process is pinned and
+  checked again, so a process that takes its pid in between is not signalled:
+  on Linux through a pidfd (Linux 5.3 or later); on macOS by its start time,
+  read again just before `kill`, which leaves only the moment between that
+  read and the signal. The command line, open files and sockets are read on
+  Linux and macOS. When the pid, the command line or the open files fail a
+  check, when the command line, open files or sockets cannot be read, or when
+  the process cannot be pinned, `--prepare-for-migration` leaves the process
+  running, says why, prints the `ps` and `kill` to run by hand, and exits `2`,
+  and a start and `--check-store` answer as before. A coordinator that
+  listens, or whose port answers or does not answer in time, is neither ended
+  nor named.
+- **A redirect the coordinator client refuses now closes its connection at
+  once.** The client refuses any redirect rather than follow it, but it left
+  the refused answer open, so its socket stayed open for as long as anything
+  kept the `RedirectRefused`. When the refusal sat in a reference cycle, only
+  the garbage collector closed it, with a `ResourceWarning` for an unclosed
+  socket at whatever later point that ran. The answer is now closed as the
+  redirect is refused.
+
+### Security
+
+- **A `.coherence` at any depth is coordinator state.** The state-name rule
+  the volume, its basis and effect members, the MCP path check and the
+  checkpoint member check share now looks at every path component, not only
+  the first, in any letter case, once the trailing dots and spaces and the
+  Unicode default-ignorable characters some disks drop when they compare
+  names are left out. A `.coherence` below the root holds another
+  coordinator's state, and one reached through a link is the root's own.
+- **Another name for a state file is refused at the file the volume opens.**
+  A regular file a read, hash or read-before-write opens is compared by
+  device and inode with the entries directly inside the root's `.coherence`,
+  listed after the open, unless the file is shown to have had a single name,
+  the one the walk opened. A match is refused (`kind` `state_file_link`)
+  before a byte is read, and so is a hard-linked file when `.coherence` cannot
+  be opened or listed. The MCP path check makes the same comparison first, so
+  `swg_release` and `swg_transfer` refuse it too. An ordinary hard-linked
+  workspace file is read and written as before, and the checkpoint CLI still
+  refuses every hard-linked member.
+- **The store's write-ahead log and a replaced caller principal leave
+  nothing on a second name.** A store closed cleanly empties its write-ahead
+  log before SQLite removes it, and the caller-principal writer empties the
+  file it replaces once the new one has its name, when that file is a
+  principal it stored (its own private file holding a principal value, and
+  no other state file). A store closed while another connection reads it waits out its busy timeout
+  and keeps its log; the other state files the coordinator replaces by a
+  rename keep their old bytes on a second name made earlier. See
+  [Coordinator state through a `CoherentVolume`](docs/security.md#coordinator-state-through-a-coherentvolume).
+
 ## [0.17.0] - 2026-12-20
 
 **A caller can record a side effect under a key before it fires, so a retry after a timeout or a crash learns the effect may already have fired; a basis check commits one file only while every file it was decided from is unchanged, by version, registration and, where a member names one, content hash; on this package's coordinator, a plain write of a strict-mode file is refused rather than lost while another session's compare-and-swap commit of it is still reaching disk; a coordinator can keep its state in a Postgres store you provision, an experimental option for one workspace on one machine; `CoherentVolume` never reads or writes a path into the coordinator's state directory that a caller names; an offline verifier checks signed evidence exports; and the registry schema moves to 11, so back up `.coherence/` first.**
@@ -616,8 +935,10 @@ Alpha — APIs may change before `v1.0`.
   other table changes. The coordinator migrates `.coherence/state.db`, and
   `agent-coherence-workspace` its `.coherence/workspace.db`, on their next
   writer open, from version 10 or any earlier version, and there is no down
-  step: releases through 0.16.x refuse a store this release has opened, with
-  `SchemaVersionError` and `reason` `schema_newer`. Read-only tools, such as
+  step: 0.16.0 and 0.16.1 refuse a store this release has opened, with
+  `SchemaVersionError` and `reason` `schema_newer`, and earlier releases
+  refuse it with a `SchemaVersionError` that carries no `reason`. Read-only
+  tools, such as
   `agent-coherence-replay resolve`, never migrate, so they refuse a version-10
   store with `schema_older` until a writer of this release opens it. Back up
   `.coherence/` before the first start of this release; the guide's

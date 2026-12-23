@@ -62,6 +62,30 @@ and ``store_registry_schema_version`` (the store's, or null), the reason and
 a message; without it one plain line is printed, which ``--quiet``
 suppresses.
 
+## Key rotation
+
+``--rotate-secret`` starts nothing. It replaces ``<root>/.coherence/hook.secret``
+with a new key while no coordinator serves the workspace
+(:func:`ccs.adapters.claude_code.secret_rotation.rotate_secret`), so the next
+coordinator to start accepts only the new key. While one serves, it refuses
+and names the step that stops it; it never stops one itself. It prints the
+key file's path, never a key.
+
+Exit codes (``--rotate-secret``):
+- 0: a new key was written, and ``server.pid`` was still the empty file the
+     rotation locked
+- 1: not in a git repository (no coordinator root resolved)
+- 2: refused (a coordinator serves the workspace or the rotation cannot tell
+     whether one does, no ``.coherence`` yet, the workspace lock could not be
+     taken, ``server.pid`` was replaced or written while the rotation held
+     it, or a platform without ``flock``), ``.coherence`` refused (a symlink
+     or not a directory, or holding a symlink, FIFO, socket or device), the
+     key could not be written, the new key was written but ``server.pid`` was
+     replaced, written or unreadable after the rename, so the rotation could
+     not confirm that no coordinator kept the
+     old one (``SecretRotationUnconfirmed``; stop every coordinator for the
+     workspace, then start one), or a usage error
+
 Exit codes (spawn mode):
 - 0: coordinator is up and reachable (port printed to stdout)
 - 1: not in a git repository (no coordinator root resolved)
@@ -69,7 +93,9 @@ Exit codes (spawn mode):
      port never appeared in the file, or detached child crashed),
      ``.coherence`` is a symlink or not a directory, or holds a symlink
      (or a FIFO, socket or device), the start was refused on its registry
-     backend, or a usage error
+     backend, a coordinator of this workspace holds the workspace lock with
+     nothing listening on its port (the message names its pid), or a usage
+     error
 
 Exit codes (``--check-store``; 1 and 2 as above, 3-9 left to spawn mode):
 - 0: current — a start opens the store unchanged
@@ -79,7 +105,9 @@ Exit codes (``--check-store``; 1 and 2 as above, 3-9 left to spawn mode):
 - 13: foreign — the Node coordinator's ledger wrote it; a start refuses it
 - 14: unusable — a start fails on the store itself
 - 15: live — a coordinator is running; a start joins it, migrating nothing
-  while it runs (the store is not read, so its schema is unknown)
+  while it runs (the store is not read, so its schema is unknown). When that
+  coordinator has nothing listening on its port, a start fails instead, and
+  the message names its pid and port
 - 16: cannot_tell — the check could not observe the answer
 - 17: coherence_dir_refused — ``.coherence`` is a symlink or not a
   directory, or holds a symlink (or a FIFO, socket or device); a start
@@ -95,6 +123,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import subprocess
 import sys
 import time
@@ -120,8 +149,11 @@ from ccs.adapters.claude_code.lifecycle import (
 )
 from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
+from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
+    StoreCheck,
     StoreCheckOutcome,
     check_store,
     store_is_held,
@@ -139,6 +171,8 @@ from ccs.core.exceptions import (
     BackendBindRefused,
     CoherenceDirRefused,
     RedirectRefused,
+    SecretRotationRefused,
+    SecretRotationUnconfirmed,
     TlsConfigError,
     TlsVerificationFailed,
 )
@@ -233,10 +267,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--prepare-for-migration",
         action="store_true",
         help=(
-            "Atomically release all EXCLUSIVE/MODIFIED grants and shut "
-            "down the coordinator for this workspace. RUN THIS before "
-            "switching the coherence backend between Python and Node — "
-            "see the v0.1.1 migration runbook."
+            "Drain and stop the Python coordinator serving this workspace: release "
+            "every write grant it holds, then wait until the workspace lock is free. "
+            "It converts no store, so a workspace stays on the coordinator that "
+            "created its store. Exits 0 also when no coordinator runs."
         ),
     )
     parser.add_argument(
@@ -256,6 +290,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --check-store: print the answer as one JSON object.",
     )
     parser.add_argument(
+        "--rotate-secret",
+        action="store_true",
+        help=(
+            "Start nothing: replace .coherence/hook.secret with a new key while "
+            "no coordinator serves this workspace, so the next coordinator to "
+            "start accepts only the new key. While one serves, it refuses and "
+            "says how to stop it. Exits 0 when the new key is written and "
+            "confirmed; 2 when it refuses, cannot write the key, or wrote the "
+            "new key but could not confirm that no coordinator kept the old one; "
+            "1 when no --root is given and no git repository is found."
+        ),
+    )
+    parser.add_argument(
         "--_daemonized",
         action="store_true",
         help=argparse.SUPPRESS,  # hidden — internal detached-worker flag
@@ -271,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _reject_rotate_secret_misuse(parser, args)
     _reject_check_store_misuse(parser, args)
 
     root_arg = args.root if args.root is not None else find_coordinator_root()
@@ -279,11 +327,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     root = Path(root_arg).resolve()
 
-    # #345: before the bind-host validation, because the check binds and dials
-    # nothing, and before any spawn path, because it must never run
+    # #345: before the bind-host validation, because the check binds nothing
+    # and dials no host the flag names (only the port of a lock holder it has
+    # confirmed as this workspace's coordinator, on that coordinator's own
+    # host), and before any spawn path, because it must never run
     # _ensure_coherence_dir (a check leaves the workspace as it found it).
     if args.check_store:
         return _run_check_store(root, as_json=args.json, quiet=args.quiet)
+    # Before the bind-host validation and every spawn path: a rotation binds
+    # and dials nothing, and must never start the coordinator it waits on.
+    if args.rotate_secret:
+        return _run_rotate_secret(root, quiet=args.quiet)
 
     # Validate here, not only in the forked child's server construction:
     # the parent dials this host directly for the reuse/spawn probes, and
@@ -310,11 +364,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args._daemonized:
         return _run_daemonized(root, bind_host=args.bind_host)
 
-    # Unit 8 (Decision 1): release-all-grants + shutdown for backend
-    # switch safety. Routed through the running coordinator so we
-    # invalidate every M/E grant from the same process that owns the
-    # SQLite registry (the operator's CLI invocation may not be that
-    # process when the coordinator was detached on a prior session).
+    # Routed through the running coordinator so we invalidate every M/E
+    # grant from the same process that owns the SQLite registry (the
+    # operator's CLI invocation may not be that process when the
+    # coordinator was detached on a prior session).
     if args.prepare_for_migration:
         return _run_prepare_for_migration(
             root, quiet=args.quiet, bind_host=args.bind_host
@@ -340,6 +393,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     existing_port = running_coordinator_port(pid_file, LifecycleConfig(), bind_host=args.bind_host)
     if existing_port is not None:
         return _report_port(_Start(root, args.bind_host, args.quiet), existing_port)
+    # A worker spawned beside it would lose the lock and join a port nothing
+    # listens on, so the start would only time out.
+    stale = find_stale_worker(root)
+    if stale is not None and stale.confirmed:
+        err(
+            f"agent-coherence-coordinator: {_stale_worker_text(stale)}. No coordinator "
+            f"can start here until it ends; end it with: agent-coherence-coordinator "
+            f"--root {escape_nonprintable(shlex.quote(str(root)))} --prepare-for-migration"
+        )
+        return 2
 
     # No live coordinator, so this invocation starts one: its start checks run
     # here, where their refusal reaches the user.
@@ -445,11 +508,56 @@ def _reject_check_store_misuse(
             parser.error(f"--check-store cannot be combined with {flag}")
 
 
+def _reject_rotate_secret_misuse(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Usage errors (exit 2) for ``--rotate-secret``: it starts and stops
+    nothing, so it never combines with a mode that does, nor with the store
+    check or its ``--json``."""
+    if not args.rotate_secret:
+        return
+    for flag, given in (
+        ("--check-store", args.check_store),
+        ("--json", args.json),
+        ("--prepare-for-migration", args.prepare_for_migration),
+        ("--no-detach", args.no_detach),
+        ("--_daemonized", args._daemonized),
+    ):
+        if given:
+            parser.error(f"--rotate-secret cannot be combined with {flag}")
+
+
+def _run_rotate_secret(root: Path, *, quiet: bool) -> int:
+    """Replace the workspace's key and say where it went, or print why the
+    rotation refused or could not confirm that no coordinator kept the old
+    key. No line carries a key; the paths in them come from the workspace, so
+    they are escaped."""
+    try:
+        rotate_secret(root)
+    except (SecretRotationRefused, SecretRotationUnconfirmed, CoherenceDirRefused) as exc:
+        err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
+        return 2
+    except OSError as exc:
+        err(f"agent-coherence-coordinator: could not write a new key: {escape_nonprintable(str(exc))}")
+        return 2
+    if not quiet:
+        key_file = escape_nonprintable(str(root / ".coherence" / "hook.secret"))
+        print(
+            f"rotate-secret: wrote a new key to {key_file}; the next coordinator to start "
+            "accepts only the new key (the next Claude Code session starts one, or run "
+            "agent-coherence-coordinator)",
+            flush=True,
+        )
+    return 0
+
+
 def _run_check_store(root: Path, *, as_json: bool, quiet: bool) -> int:
     """#345: answer what a start would do to the store, and exit with the
     outcome's code. ``--json`` always prints its one object (a host parses
     it); the plain line obeys ``--quiet``."""
     result = check_store(root)
+    if result.outcome is StoreCheckOutcome.LIVE:
+        result = _naming_a_stale_worker(result, root)
     exit_code = _CHECK_STORE_EXIT_CODES[result.outcome]
     if as_json:
         # Two schema-version keys, never a bare ``schema_version``: the
@@ -479,18 +587,48 @@ def _run_check_store(root: Path, *, as_json: bool, quiet: bool) -> int:
     return exit_code
 
 
+def _naming_a_stale_worker(result: StoreCheck, root: Path) -> StoreCheck:
+    """``live`` with its message naming the lock holder when that is this
+    workspace's coordinator and nothing listens on its port."""
+    stale = find_stale_worker(root)
+    if stale is None or not stale.confirmed:
+        return result
+    return dataclasses.replace(
+        result,
+        message=(
+            f"{_stale_worker_text(stale)}. A start fails while it runs, and "
+            "--prepare-for-migration ends it. The store was not read: check "
+            "again once it has ended to learn what a start would do"
+        ),
+    )
+
+
+def _stale_worker_text(stale: StaleWorker) -> str:
+    return (
+        f"pid {stale.pid}, a coordinator for this workspace, holds the workspace "
+        f"lock, but nothing listens on its port {stale.port}. The "
+        "--prepare-for-migration of agent-coherence 0.16.1 or earlier leaves a "
+        "coordinator in this state"
+    )
+
+
 def _run_prepare_for_migration(
     root: Path, *, quiet: bool, bind_host: str = "127.0.0.1"
 ) -> int:
-    """Unit 8: backend-switch safety entry point.
+    """Drain and stop this workspace's Python coordinator; converts no store.
 
     Connects to the running coordinator, posts /admin/prepare-for-migration
     with the operator opt-in header, then polls the pid file + TCP probe
     until the port closes and the workspace lock is free, so a start can
     follow. Returns 0 on clean
     shutdown, 0 also when no coordinator was running (idempotent — safe
-    to script as a pre-switch step that may or may not find a live
+    to script as a drain step that may or may not find a live
     coordinator), 2 on any error reaching the coordinator.
+
+    A coordinator that keeps the workspace lock with nothing listening on
+    its port, as 0.16.1 and earlier stop, is sent SIGTERM once
+    :func:`find_stale_worker` confirms it as this workspace's; any other
+    lock holder is left running and named, with the manual step.
     """
     import urllib.error as _urlerr
 
@@ -517,7 +655,7 @@ def _run_prepare_for_migration(
         # via HTTP; idempotent no-op. A pid file with no port can also be a
         # stop still under way, or one stuck after dropping its port, so the
         # lock decides whether this is clean.
-        if not _workspace_lock_released(root):
+        if not _workspace_lock_released(root, quiet=quiet):
             return 2
         if not quiet:
             print(
@@ -544,10 +682,15 @@ def _run_prepare_for_migration(
         err(f"agent-coherence-coordinator: prepare-for-migration HTTP {exc.code}")
         return 2
     except (CoordinatorUnavailable, InsecureTransportRefused) as exc:
+        stale = find_stale_worker(root) if isinstance(exc, CoordinatorUnavailable) else None
+        if stale is not None and stale.confirmed:
+            return 0 if _end_stale_worker(root, stale, quiet=quiet) else 2
         # Documented contract: 2 on any error reaching the coordinator.
         # Without this, a refused connection escapes as a traceback (exit 1,
         # colliding with the not-a-git-repo code) and grants stay live.
         err(f"agent-coherence-coordinator: prepare-for-migration: {exc}")
+        if stale is not None:
+            _refuse_stale_worker(root, stale)
         return 2
 
     if not resp.get("ok"):
@@ -574,7 +717,7 @@ def _run_prepare_for_migration(
         )
         return 2
 
-    if not _workspace_lock_released(root):
+    if not _workspace_lock_released(root, quiet=quiet):
         return 2
 
     if not quiet:
@@ -594,7 +737,7 @@ def _run_prepare_for_migration(
 _LOCK_RELEASE_TIMEOUT_SEC = 15.0
 
 
-def _workspace_lock_released(root: Path) -> bool:
+def _workspace_lock_released(root: Path, *, quiet: bool) -> bool:
     """Whether the workspace lock was confirmed free within
     :data:`_LOCK_RELEASE_TIMEOUT_SEC`; when not, says why on stderr. A closed
     port does not show it: a coordinator can stop serving and keep the lock,
@@ -603,6 +746,16 @@ def _workspace_lock_released(root: Path) -> bool:
     held = _workspace_lock_after_wait(root)
     if held is False:
         return True
+    stale = find_stale_worker(root) if held else None
+    if stale is not None and stale.confirmed:
+        return _end_stale_worker(root, stale, quiet=quiet)
+    _report_lock_still_held(held)
+    if stale is not None:
+        _refuse_stale_worker(root, stale)
+    return False
+
+
+def _report_lock_still_held(held: bool | None) -> None:
     cause = (
         "still holds the workspace lock" if held
         else "left a workspace lock that could not be checked"
@@ -612,7 +765,46 @@ def _workspace_lock_released(root: Path) -> bool:
         f"{cause} after {_LOCK_RELEASE_TIMEOUT_SEC:.0f}s, so no coordinator "
         "can be confirmed to start here yet"
     )
-    return False
+
+
+def _end_stale_worker(root: Path, stale: StaleWorker, *, quiet: bool) -> bool:
+    """Send SIGTERM to a coordinator :func:`find_stale_worker` confirmed, and
+    whether the workspace lock was free within :data:`_LOCK_RELEASE_TIMEOUT_SEC`.
+
+    SIGTERM is enough: the coordinator installs no handler for it, so the
+    process ends and the kernel frees its lock. Its store is already closed,
+    and SQLite keeps every committed write across the end of a process.
+    :func:`end_stale_worker` pins the process and checks it again before the
+    signal, so a process that took its pid in between is left alone."""
+    refusal = end_stale_worker(root, stale.pid)
+    if refusal is not None:
+        _refuse_stale_worker(root, dataclasses.replace(stale, refusal=refusal))
+        return False
+    held = _workspace_lock_after_wait(root)
+    if held is not False:
+        _report_lock_still_held(held)
+        return False
+    if not quiet:
+        print(
+            f"prepare-for-migration: ended pid {stale.pid}, a coordinator for this "
+            f"workspace that held the workspace lock with nothing listening on its "
+            f"port {stale.port}; the workspace lock is free.",
+            flush=True,
+        )
+    return True
+
+
+def _refuse_stale_worker(root: Path, stale: StaleWorker) -> None:
+    pid = stale.pid
+    worker = f"-m ccs.cli.coherence_coordinator --_daemonized --root {root}"
+    err(
+        escape_nonprintable(
+            f"agent-coherence-coordinator: prepare-for-migration: server.pid names "
+            f"pid {pid} with port {stale.port} while the workspace lock is held; not "
+            f"ending it: {stale.refusal}. If `ps -p {pid} -o command=` shows {worker}, "
+            f"end it with `kill {pid}` and run this command again."
+        )
+    )
 
 
 def _workspace_lock_after_wait(root: Path) -> bool | None:
@@ -628,9 +820,8 @@ def _workspace_lock_after_wait(root: Path) -> bool | None:
 
 def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
     """Internal worker — called via ``--_daemonized``. Run the coordinator
-    and block indefinitely. Exits on SIGTERM (sent by stop_coordinator)
-    or natural idle-shutdown (lifecycle's idle loop also detaches via
-    ``return`` in its loop, leaving the main thread to block here)."""
+    and block until its stop sequence ends: stop_coordinator, the
+    idle shutdown or a migration request."""
     try:
         port = ensure_coordinator(root, bind_host=bind_host)
     except (CoherenceDirRefused, StoreHeldError) as exc:

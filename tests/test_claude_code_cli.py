@@ -11,22 +11,29 @@ control-flow / output-rendering paths.
 
 from __future__ import annotations
 
+import dataclasses
+import errno
+import hashlib
 import http.server
 import json
 import os
 import secrets
+import signal
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pytest
 
 from ccs.adapters.claude_code import lifecycle
+from ccs.adapters.claude_code import stale_worker as stale_worker_module
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.backend_pin import BackendPin, pin_path, read_pin, write_pin
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
@@ -1076,12 +1083,31 @@ def test_self_test_returns_3_when_no_coordinator_running(
 # ----------------------------------------------------------------------
 
 
+def test_prepare_for_migration_help_says_it_converts_no_store_and_names_no_runbook() -> None:
+    """The flag drains and stops the Python coordinator and converts no
+    store, and each coordinator refuses a store the other created, so the
+    help says that instead of telling operators to run it before moving a
+    workspace between the Python and Node coordinators, and names no
+    runbook (there is none)."""
+    action = next(
+        a for a in coherence_coordinator.build_parser()._actions
+        if "--prepare-for-migration" in a.option_strings
+    )
+    text = action.help.lower()
+
+    assert "converts no store" in text
+    assert "python coordinator" in text
+    assert "switching" not in text
+    assert "runbook" not in text
+    assert "--prepare-for-migration" in coherence_coordinator.build_parser().format_help()
+
+
 def test_prepare_for_migration_no_coordinator_running_is_noop(
     git_workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Idempotent: --prepare-for-migration on a workspace with no
     .coherence/server.pid is a no-op exit 0 so it's safe to script
-    as a pre-switch step that may not always find a live coordinator."""
+    as a drain step that may not always find a live coordinator."""
     rc = coherence_coordinator.main([
         "--root", str(git_workspace), "--prepare-for-migration",
     ])
@@ -1239,6 +1265,708 @@ def _assert_stopped_so_a_start_can_follow(workspace: Path) -> None:
     port = ensure_coordinator(workspace, config=LifecycleConfig(idle_shutdown_sec=0, sweep_interval_sec=0))
     assert port > 0
     assert get(resolve_endpoint(workspace), "/status").get("ok") is not False
+
+
+# ----------------------------------------------------------------------
+# A coordinator that kept the workspace lock after its port closed, as the
+# --prepare-for-migration of 0.16.1 and earlier leaves one. Every such process
+# is a child this test starts and reaps; the shim stops a real coordinator as
+# those releases did, and the stand-ins each fail one identity check.
+# ----------------------------------------------------------------------
+
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+_WORKER_ARGS = ("-m", "ccs.cli.coherence_coordinator", "--_daemonized", "--root")
+_SHIM = """\
+import fcntl
+import os
+import signal
+import time
+from pathlib import Path
+
+from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
+
+# Stop on the migration request as 0.16.1 and earlier did: the port closes and
+# the worker keeps the workspace lock.
+CoordinatorHTTPServer.install_shutdown_sequence = lambda self, sequence: None
+if os.environ.get("SHIM_IGNORE_TERM"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.environ.get("SHIM_HOLD"):
+    fd = os.open(os.environ["SHIM_HOLD"], os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\\n{os.environ['SHIM_PORT']}\\n".encode())
+Path(os.environ["SHIM_READY"]).touch()
+if os.environ.get("SHIM_SLEEP"):
+    time.sleep(600)
+    os._exit(0)
+"""
+
+
+@pytest.fixture
+def start_child(tmp_path: Path):
+    """Start a Python child with the shim; at teardown kill each child still
+    running and reap every one. Only these children are ever signalled."""
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "sitecustomize.py").write_text(_SHIM, encoding="utf-8")
+    children: list[subprocess.Popen[bytes]] = []
+
+    def start(args: Sequence[str], **shim_env: str) -> subprocess.Popen[bytes]:
+        ready = tmp_path / f"child-{len(children)}.ready"
+        env = {key: value for key, value in os.environ.items() if key != "CCS_REGISTRY_URL"}
+        env.update(PYTHONPATH=os.pathsep.join([str(shim), str(_SRC_DIR)]), SHIM_READY=str(ready), **shim_env)
+        child = subprocess.Popen(
+            [sys.executable, *args], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        children.append(child)
+        _wait_for(lambda: ready.exists() or child.poll() is not None, "the child to start")
+        assert child.poll() is None, f"the child exited at start with {child.returncode}"
+        return child
+
+    yield start
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+
+
+def _wait_for(condition: Any, what: str, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, f"timed out waiting for {what}"
+        time.sleep(0.05)
+
+
+def _port_refuses(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1.0)
+        try:
+            sock.connect(("127.0.0.1", port))
+        except ConnectionRefusedError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _closed_port() -> int:
+    """A loopback port nothing listens on."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _new_workspace(tmp_path: Path, *, secret: bool = False) -> Path:
+    workspace = tmp_path / "ws"
+    (workspace / ".coherence").mkdir(parents=True)
+    if secret:
+        (workspace / ".coherence" / "hook.secret").write_text("test-token\n", encoding="utf-8")
+    return workspace.resolve()
+
+
+def _start_worker(start_child: Any, workspace: Path, *args: str, **shim_env: str) -> subprocess.Popen[bytes]:
+    """A real detached-worker coordinator for ``workspace``, once it serves."""
+    worker = start_child([*_WORKER_ARGS, str(workspace), *args], **shim_env)
+    pid_file = workspace / ".coherence" / "server.pid"
+    _wait_for(
+        lambda: (port := read_port_from_file(pid_file)) is not None and not _port_refuses(port),
+        "the coordinator to serve",
+    )
+    return worker
+
+
+def _stop_as_older_releases_did(workspace: Path) -> int:
+    """Send the migration request; once the port refuses connections while
+    the workspace lock stays held, return the port."""
+    pid_file = workspace / ".coherence" / "server.pid"
+    port = read_port_from_file(pid_file)
+    assert port is not None
+    post(
+        resolve_endpoint(workspace), "/admin/prepare-for-migration", {},
+        extra_headers={"Coherence-Local-Operator": "true"},
+    )
+    _wait_for(lambda: _port_refuses(port), "the port to close")
+    assert check_store(workspace).outcome is StoreCheckOutcome.LIVE, "the workspace lock was freed"
+    return port
+
+
+@pytest.fixture
+def stale_worker(tmp_path: Path, start_child: Any) -> tuple[Path, subprocess.Popen[bytes], int]:
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+    return workspace, worker, _stop_as_older_releases_did(workspace)
+
+
+@pytest.mark.parametrize("bind_args", [("--bind-host", "127.0.0.1"), ()], ids=["bind-host", "no-bind-host"])
+def test_prepare_for_migration_ends_a_coordinator_that_kept_the_lock_after_its_port_closed(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str], bind_args: tuple[str, ...],
+) -> None:
+    """Prevents the upgrade wedge: a coordinator stopped by the
+    --prepare-for-migration of 0.16.1 or earlier keeps the workspace lock with
+    its port closed, this command could not reach it, and no start could
+    follow. Releases up to 0.10.0 started the worker with no --bind-host."""
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, *bind_args)
+    port = _stop_as_older_releases_did(workspace)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured
+    assert f"ended pid {worker.pid}" in captured.out
+    assert f"port {port}" in captured.out
+    assert worker.wait(timeout=10) == -signal.SIGTERM
+    assert check_store(workspace).outcome is not StoreCheckOutcome.LIVE
+
+
+def test_prepare_for_migration_ends_a_coordinator_that_keeps_the_lock_when_the_request_closes_its_port(
+    tmp_path: Path, start_child: Any, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents this command, run against a serving coordinator of 0.16.1 or
+    earlier, from giving up on the lock its own request left held."""
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+    monkeypatch.setattr(coherence_coordinator, "_LOCK_RELEASE_TIMEOUT_SEC", 1.0)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 0, captured
+    assert "released 0 grant(s)" in captured.out
+    assert f"ended pid {worker.pid}" in captured.out
+    assert worker.wait(timeout=10) == -signal.SIGTERM
+
+
+def test_start_names_a_coordinator_that_kept_the_lock_after_its_port_closed(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a start from waiting out its port window and saying only that
+    its worker did not become reachable, when the workspace lock is held by a
+    coordinator whose port is closed."""
+    workspace, worker, port = stale_worker
+
+    def no_spawn(*args: object, **kwargs: object) -> None:
+        pytest.fail("a start spawned a worker while another held the workspace lock")
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", no_spawn)
+
+    rc = coherence_coordinator.main(["--root", str(workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert f"pid {worker.pid}" in captured.err
+    assert f"port {port}" in captured.err
+    assert "0.16.1 or earlier" in captured.err
+    assert "--prepare-for-migration" in captured.err
+    assert worker.poll() is None, "a start names the coordinator and leaves it running"
+
+
+def test_check_store_names_a_coordinator_that_kept_the_lock_after_its_port_closed(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents check-store from saying a start joins a coordinator whose port
+    is closed. The outcome, its exit code and its reason stay those of live."""
+    workspace, worker, port = stale_worker
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--check-store", "--json"])
+
+    answer = json.loads(capsys.readouterr().out)
+    assert rc == 15
+    assert (answer["outcome"], answer["reason"]) == ("live", "coordinator_running")
+    assert f"pid {worker.pid}" in answer["message"]
+    assert f"port {port}" in answer["message"]
+    assert "0.16.1 or earlier" in answer["message"]
+    assert "a start joins it" not in answer["message"]
+    assert worker.poll() is None
+
+
+def test_check_store_does_not_name_a_serving_coordinator(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a coordinator whose port answers from being reported as one
+    left behind with its port closed."""
+    workspace = _new_workspace(tmp_path)
+    _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--check-store"])
+
+    out = capsys.readouterr().out
+    assert rc == 15
+    assert "a start joins it" in out
+    assert "0.16.1" not in out
+
+
+def test_prepare_for_migration_does_not_end_a_lock_holder_that_is_not_a_coordinator(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents ending a process whose command line is not the detached
+    coordinator's, even when it holds the workspace lock that server.pid
+    names it for."""
+    workspace = _new_workspace(tmp_path, secret=True)
+    pid_file = workspace / ".coherence" / "server.pid"
+    holder = start_child(
+        ["-c", "import time; time.sleep(600)"], SHIM_HOLD=str(pid_file), SHIM_PORT=str(_closed_port()),
+    )
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "its command line is not a detached coordinator's" in captured.err
+    assert f"kill {holder.pid}" in captured.err
+    assert holder.poll() is None
+
+
+def test_prepare_for_migration_does_not_end_the_coordinator_of_another_workspace(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents ending another workspace's coordinator, whose root path
+    starts with this workspace's, when it holds this workspace's lock."""
+    workspace = _new_workspace(tmp_path, secret=True)
+    other = Path(f"{workspace}-other")
+    other.mkdir()
+    holder = start_child(
+        [*_WORKER_ARGS, str(other), "--bind-host", "127.0.0.1"],
+        SHIM_HOLD=str(workspace / ".coherence" / "server.pid"), SHIM_PORT=str(_closed_port()), SHIM_SLEEP="1",
+    )
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "is not this workspace" in captured.err
+    assert holder.poll() is None
+
+
+def test_prepare_for_migration_does_not_end_a_coordinator_that_does_not_hold_the_lock(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents ending a process server.pid names when another process holds
+    the workspace lock, even with this workspace's coordinator command line."""
+    workspace = _new_workspace(tmp_path, secret=True)
+    sleeper = start_child([*_WORKER_ARGS, str(workspace), "--bind-host", "127.0.0.1"], SHIM_SLEEP="1")
+    write_coordinator_pid_file(workspace / ".coherence", _closed_port(), pid=sleeper.pid)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "it does not have" in captured.err
+    assert sleeper.poll() is None
+
+
+def test_prepare_for_migration_fails_when_the_ended_coordinator_keeps_the_lock(
+    tmp_path: Path, start_child: Any, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents reporting a stop before the workspace lock is free: this
+    coordinator ignores SIGTERM."""
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1", SHIM_IGNORE_TERM="1")
+    _stop_as_older_releases_did(workspace)
+    monkeypatch.setattr(coherence_coordinator, "_LOCK_RELEASE_TIMEOUT_SEC", 0.5)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "still holds the workspace lock" in captured.err
+    assert "ended pid" not in captured.out
+    assert worker.poll() is None
+
+
+def test_prepare_for_migration_does_not_end_a_worker_named_by_a_pid_out_of_range(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a server.pid pid beyond the pid range from being checked as
+    the process it wraps to on macOS and then passed to os.kill unwrapped."""
+    workspace, worker, port = stale_worker
+    out_of_range = 2**32 + worker.pid
+    # Rewritten in place, so the worker keeps its lock on the file.
+    with (workspace / ".coherence" / "server.pid").open("r+", encoding="utf-8") as pid_file:
+        pid_file.write(f"{out_of_range}\n{port}\n")
+        pid_file.truncate()
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert f"pid {out_of_range} is not a process id" in captured.err
+    assert worker.poll() is None
+
+
+@pytest.mark.parametrize(
+    "pid_of, reason",
+    [
+        (lambda: 1, "belongs to the system"),
+        (os.getpid, "it is this process"),
+        (os.getppid, "started this command"),
+        (lambda: 2**32 + os.getpid(), "is not a process id"),
+    ],
+    ids=["pid-1", "own-pid", "parent-pid", "out-of-range"],
+)
+def test_a_stale_coordinator_check_refuses_a_reserved_pid(
+    tmp_path: Path, pid_of: Any, reason: str,
+) -> None:
+    """Prevents a server.pid that names pid 1, this process, its parent or a
+    number beyond the pid range from reaching a signal."""
+    from ccs.adapters.claude_code.stale_worker import find_stale_worker
+
+    workspace = _new_workspace(tmp_path)
+    write_coordinator_pid_file(workspace / ".coherence", _closed_port(), pid=pid_of())
+
+    found = find_stale_worker(workspace)
+
+    assert found is not None and found.refusal is not None
+    assert reason in found.refusal
+
+
+def _point_pid_file_at(workspace: Path, port: int) -> None:
+    """Rewrite the port line of server.pid in place, so its coordinator keeps
+    the lock it holds on that open file."""
+    with (workspace / ".coherence" / "server.pid").open("r+", encoding="utf-8") as pid_file:
+        lines = pid_file.read().splitlines()
+        lines[1] = str(port)
+        pid_file.seek(0)
+        pid_file.write("\n".join(lines) + "\n")
+        pid_file.truncate()
+
+
+@pytest.fixture
+def serving_worker_named_with_a_closed_port(
+    tmp_path: Path, start_child: Any,
+) -> tuple[Path, subprocess.Popen[bytes], int]:
+    """A real coordinator that serves on its port while server.pid names a
+    port nothing listens on. Returns the workspace, the worker and the port
+    it serves on."""
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+    pid_file = workspace / ".coherence" / "server.pid"
+    serving = read_port_from_file(pid_file)
+    assert serving is not None
+    inode = pid_file.stat().st_ino
+    closed = _closed_port()
+    _point_pid_file_at(workspace, closed)
+    # Without these, the test passes for the wrong reason: a port that times
+    # out is no evidence, and a file replaced by a new inode frees the lock.
+    assert pid_file.stat().st_ino == inode
+    assert _port_refuses(closed)
+    assert not _port_refuses(serving)
+    assert check_store(workspace).outcome is StoreCheckOutcome.LIVE
+    return workspace, worker, serving
+
+
+def test_prepare_for_migration_does_not_end_a_serving_coordinator_whose_pid_file_names_a_closed_port(
+    serving_worker_named_with_a_closed_port: tuple[Path, subprocess.Popen[bytes], int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents ending a coordinator that still serves because server.pid
+    names a port nothing listens on: the coordinator listens on another."""
+    workspace, worker, serving = serving_worker_named_with_a_closed_port
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "ended pid" not in captured.out
+    assert "nothing listens" not in captured.err
+    with pytest.raises(subprocess.TimeoutExpired):
+        worker.wait(timeout=0.5)
+    assert not _port_refuses(serving)
+
+
+def test_start_does_not_name_a_serving_coordinator_whose_pid_file_names_a_closed_port(
+    serving_worker_named_with_a_closed_port: tuple[Path, subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a start from naming a serving coordinator as one left with
+    its port closed, and from sending the user to end it."""
+    workspace, worker, _serving = serving_worker_named_with_a_closed_port
+
+    def no_spawn(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.EAGAIN, "spawn stubbed by the test")
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", no_spawn)
+
+    rc = coherence_coordinator.main(["--root", str(workspace)])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "could not spawn detached worker" in captured.err and "spawn stubbed by the test" in captured.err
+    assert "0.16.1 or earlier" not in captured.err
+    assert f"pid {worker.pid}" not in captured.err
+    assert worker.poll() is None
+
+
+def test_check_store_does_not_name_a_serving_coordinator_whose_pid_file_names_a_closed_port(
+    serving_worker_named_with_a_closed_port: tuple[Path, subprocess.Popen[bytes], int],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents check-store from telling the user to end a serving
+    coordinator because server.pid names a port nothing listens on."""
+    workspace, worker, _serving = serving_worker_named_with_a_closed_port
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--check-store", "--json"])
+
+    answer = json.loads(capsys.readouterr().out)
+    assert rc == 15
+    assert answer["outcome"] == "live"
+    assert "0.16.1" not in answer["message"]
+    assert f"pid {worker.pid}" not in answer["message"]
+    assert worker.poll() is None
+
+
+# Whether a process listens on TCP, read from the kernel.
+
+_LISTEN_THEN_READY = """\
+import socket, sys, time
+from pathlib import Path
+host, listen, ready = sys.argv[1], sys.argv[2] == "listen", Path(sys.argv[3])
+family = socket.AF_INET6 if ":" in host else socket.AF_INET
+tcp = socket.socket(family, socket.SOCK_STREAM)
+tcp.bind((host, 0))
+if listen:
+    tcp.listen()
+udp = socket.socket(family, socket.SOCK_DGRAM)
+udp.bind((host, 0))
+ready.write_text(str(tcp.getsockname()[1]))
+time.sleep(600)
+"""
+
+_HAS_LISTENING_READER = sys.platform == "darwin" or sys.platform.startswith("linux")
+
+
+def _ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+def _start_socket_child(start_child: Any, tmp_path: Path, host: str, *, listen: bool) -> subprocess.Popen[bytes]:
+    ready = tmp_path / f"socket-child-{uuid.uuid4().hex}.port"
+    child = start_child(["-c", _LISTEN_THEN_READY, host, "listen" if listen else "bound", str(ready)])
+    _wait_for(lambda: ready.exists() or child.poll() is not None, "the socket child to bind")
+    assert child.poll() is None
+    return child
+
+
+@pytest.mark.skipif(not _HAS_LISTENING_READER, reason="no socket reader on this platform")
+@pytest.mark.parametrize(
+    "host",
+    ["127.0.0.1", pytest.param("::1", marks=pytest.mark.skipif(not _ipv6_loopback(), reason="no IPv6 loopback"))],
+    ids=["ipv4", "ipv6"],
+)
+def test_the_listening_reader_tells_a_listening_process_from_one_that_only_binds(
+    tmp_path: Path, start_child: Any, host: str,
+) -> None:
+    """Prevents a coordinator that serves from being read as not listening,
+    and a process with only a bound TCP socket from being read as listening."""
+    listening = _start_socket_child(start_child, tmp_path, host, listen=True)
+    bound_only = _start_socket_child(start_child, tmp_path, host, listen=False)
+
+    assert stale_worker_module._LISTENING(listening.pid) is True
+    assert stale_worker_module._LISTENING(bound_only.pid) is False
+
+
+@pytest.mark.skipif(not _HAS_LISTENING_READER, reason="no socket reader on this platform")
+def test_the_listening_reader_raises_for_a_process_that_ended(start_child: Any) -> None:
+    """Prevents a pid with no process from reading as one that does not
+    listen, which find_stale_worker would take as stale."""
+    child = start_child(["-c", "import time; time.sleep(600)"])
+    child.kill()
+    child.wait(timeout=30)
+
+    with pytest.raises(OSError):
+        stale_worker_module._LISTENING(child.pid)
+
+
+def test_a_coordinator_whose_sockets_cannot_be_listed_is_not_ended(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a socket listing the kernel refuses from reading as a
+    coordinator that listens on nothing."""
+    workspace, worker, _port = stale_worker
+
+    def refused(pid: int) -> bool:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(stale_worker_module, "_LISTENING", refused)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "its sockets cannot be listed (Operation not permitted)" in captured.err
+    assert f"kill {worker.pid}" in captured.err
+    assert worker.poll() is None
+
+
+# A process pin keeps the signal on the process that was checked.
+
+_SLEEP = ["-c", "import time; time.sleep(600)"]
+
+
+def test_a_process_pin_does_not_signal_a_process_that_took_the_pinned_pid(start_child: Any) -> None:
+    """Prevents the SIGTERM meant for a confirmed coordinator from reaching
+    another process that has its pid by the time the signal is sent. The
+    kernel hands out no chosen pid, so the second child is paired with the
+    first's pin as if it had the first's pid."""
+    first = start_child(_SLEEP)
+    with stale_worker_module._pinned(first.pid) as pin:
+        first.kill()
+        first.wait(timeout=30)
+        second = start_child(_SLEEP)
+        took_the_pid = dataclasses.replace(pin, pid=second.pid)
+
+        assert stale_worker_module._signal_through(took_the_pid, signal.SIGTERM) is False
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        second.wait(timeout=0.5)
+
+
+def test_a_process_pin_of_a_process_that_ended_sends_no_signal(start_child: Any) -> None:
+    """Prevents a pin from reporting a signal sent to a process that has
+    ended, or from raising for it."""
+    child = start_child(_SLEEP)
+    with stale_worker_module._pinned(child.pid) as pin:
+        child.kill()
+        child.wait(timeout=30)
+
+        assert stale_worker_module._signal_through(pin, signal.SIGTERM) is False
+
+
+def test_a_process_pin_signals_the_process_it_pinned(start_child: Any) -> None:
+    """Prevents a pin that never delivers: the process it pinned, still
+    running, gets the signal."""
+    child = start_child(_SLEEP)
+    with stale_worker_module._pinned(child.pid) as pin:
+        assert stale_worker_module._signal_through(pin, signal.SIGTERM) is True
+
+    assert child.wait(timeout=10) == -signal.SIGTERM
+
+
+def test_ending_a_stale_coordinator_checks_it_again_before_the_signal(
+    tmp_path: Path, start_child: Any,
+) -> None:
+    """Prevents a signal sent on the strength of an earlier check: the
+    coordinator named here serves on the port server.pid names."""
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+
+    refusal = stale_worker_module.end_stale_worker(workspace, worker.pid)
+
+    assert refusal is not None
+    with pytest.raises(subprocess.TimeoutExpired):
+        worker.wait(timeout=0.5)
+
+
+def test_ending_a_stale_coordinator_signals_only_the_pid_it_was_asked_to_end(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], start_child: Any,
+) -> None:
+    """Prevents the signal from reaching another pid than the one confirmed:
+    server.pid names the stale coordinator, and the caller asks to end a
+    different process."""
+    workspace, worker, _port = stale_worker
+    other = start_child(_SLEEP)
+
+    refusal = stale_worker_module.end_stale_worker(workspace, other.pid)
+
+    assert refusal is not None
+    with pytest.raises(subprocess.TimeoutExpired):
+        other.wait(timeout=0.5)
+    assert worker.poll() is None
+
+
+@pytest.mark.parametrize(
+    "pid_of, reason",
+    [(lambda: 1, "belongs to the system"), (lambda: 2**32 + os.getpid(), "is not a process id")],
+    ids=["pid-1", "out-of-range"],
+)
+def test_ending_a_stale_coordinator_refuses_a_reserved_pid_before_pinning_it(
+    tmp_path: Path, pid_of: Any, reason: str,
+) -> None:
+    """Prevents a pin of pid 1, or of a number beyond the pid range, which
+    macOS reads as the process it wraps to and reports as ended."""
+    workspace = _new_workspace(tmp_path)
+
+    refusal = stale_worker_module.end_stale_worker(workspace, pid_of())
+
+    assert refusal is not None and reason in refusal
+
+
+def test_ending_a_stale_coordinator_pins_it_before_checking_it_again(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevents a pin taken after the check, which leaves the pid free to
+    change hands between the check and the pin."""
+    workspace, worker, _port = stale_worker
+    events: list[str] = []
+    real = (stale_worker_module._pinned, stale_worker_module._COMMAND_LINE, stale_worker_module._signal_through)
+
+    def pinned(pid: int) -> Any:
+        events.append("pin")
+        return real[0](pid)
+
+    def command_line(pid: int) -> list[str]:
+        events.append("check")
+        return real[1](pid)
+
+    def signal_through(pin: Any, signum: int) -> bool:
+        events.append("signal")
+        return real[2](pin, signum)
+
+    monkeypatch.setattr(stale_worker_module, "_pinned", pinned)
+    monkeypatch.setattr(stale_worker_module, "_COMMAND_LINE", command_line)
+    monkeypatch.setattr(stale_worker_module, "_signal_through", signal_through)
+
+    assert stale_worker_module.end_stale_worker(workspace, worker.pid) is None
+
+    assert events == ["pin", "check", "signal"], events
+    assert worker.wait(timeout=10) == -signal.SIGTERM
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the macOS pin is the process start time")
+def test_a_process_pin_does_not_signal_a_process_that_started_a_microsecond_later(start_child: Any) -> None:
+    """Prevents a start-time pin compared to the second only, which two
+    processes started in the same second with one pid would both match."""
+    child = start_child(_SLEEP)
+    with stale_worker_module._pinned(child.pid) as pin:
+        seconds, micros = pin.handle
+        later = dataclasses.replace(pin, handle=(seconds, micros + 1))
+
+        assert stale_worker_module._signal_through(later, signal.SIGTERM) is False
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        child.wait(timeout=0.5)
+
+
+def test_a_coordinator_that_cannot_be_pinned_is_not_ended(
+    stale_worker: tuple[Path, subprocess.Popen[bytes], int], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Prevents a fallback to a signal by pid alone when the kernel refuses a
+    pin, as a Linux older than 5.3 or a seccomp filter refuses pidfd_open."""
+    workspace, worker, _port = stale_worker
+
+    def refused(pid: int) -> object:
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    monkeypatch.setattr(stale_worker_module, "_PIN_OPEN", refused)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    captured = capsys.readouterr()
+    assert rc == 2, captured
+    assert "cannot be pinned (Function not implemented)" in captured.err
+    assert f"kill {worker.pid}" in captured.err
+    assert worker.poll() is None
 
 
 # ----------------------------------------------------------------------
@@ -3828,6 +4556,180 @@ def test_the_check_store_exit_map_covers_every_outcome_and_avoids_1_and_2() -> N
     assert set(codes) == {outcome.value for outcome in StoreCheckOutcome}
     assert len(set(codes.values())) == len(codes)
     assert not set(codes.values()) & {1, 2}
+
+
+# --- rotating the workspace key ------------------------------------------------
+
+
+def _key_digest(workspace: Path) -> str:
+    """The key file's SHA-256: tests compare digests, never keys, so a failing
+    assertion cannot print a key."""
+    return hashlib.sha256((workspace / ".coherence" / "hook.secret").read_bytes()).hexdigest()
+
+
+def _carries_a_key(text: str, *keys: str | None) -> bool:
+    return any(key and key in text for key in keys)
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_rotate_secret_writes_a_new_key_and_says_how_a_coordinator_starts_again(
+    quiet: bool, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
+
+    rc = coherence_coordinator.main(
+        ["--root", str(git_workspace), "--rotate-secret", *(["--quiet"] if quiet else [])]
+    )
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert _key_digest(git_workspace) != before
+    new_key = load_secret(git_workspace)
+    leaked = _carries_a_key(captured.out + captured.err, old_key, new_key)
+    assert not leaked, "a key appears in the command's output"
+    assert captured.err == ""
+    if quiet:
+        assert captured.out == ""
+        return
+    lines = captured.out.splitlines()
+    assert len(lines) == 1
+    assert str(git_workspace / ".coherence" / "hook.secret") in lines[0]
+    assert "Claude Code session" in lines[0]
+    assert "agent-coherence-coordinator" in lines[0]
+
+
+def test_rotate_secret_outside_a_git_repository_exits_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_git = tmp_path / "no_git"
+    no_git.mkdir()
+    monkeypatch.chdir(no_git)
+    assert coherence_coordinator.main(["--rotate-secret"]) == 1
+    assert "not in a git repository" in capsys.readouterr().err
+    assert not (no_git / ".coherence").exists()
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_rotate_secret_refuses_a_workspace_no_coordinator_has_served(
+    quiet: bool, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rc = coherence_coordinator.main(
+        ["--root", str(git_workspace), "--rotate-secret", *(["--quiet"] if quiet else [])]
+    )
+    assert rc == 2
+    assert "cause=no_workspace_state" in capsys.readouterr().err
+    assert not (git_workspace / ".coherence").exists()
+
+
+def test_rotate_secret_that_cannot_write_exits_2_and_keeps_the_old_key(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
+
+    def refuse(*_args: object) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+    monkeypatch.undo()
+
+    captured = capsys.readouterr()
+    leaked = _carries_a_key(captured.out + captured.err, key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert "could not write a new key" in captured.err
+    assert captured.out == ""
+    assert _key_digest(git_workspace) == before
+
+
+def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_place(
+    git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # SecretRotationUnconfirmed is not a refusal, but the command exits 2 for
+    # it as for one: exit 0 would say that no coordinator kept the old key.
+    key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
+    pid_file = git_workspace / ".coherence" / "server.pid"
+    real_replace = os.replace
+
+    def replace_pid_file_then_rename(source: object, target: object) -> None:
+        pid_file.unlink(missing_ok=True)
+        pid_file.write_text("")
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_pid_file_then_rename)
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+    monkeypatch.undo()
+
+    captured = capsys.readouterr()
+    new_key = (git_workspace / ".coherence" / "hook.secret").read_text().strip()
+    leaked = _carries_a_key(captured.out + captured.err, key, new_key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert captured.out == ""
+    assert captured.err.startswith("agent-coherence-coordinator: secret_rotation_unconfirmed: ")
+    assert len(captured.err.splitlines()) == 1
+    assert "wrote a new key" in captured.err
+    assert "may still accept the old key" in captured.err
+    assert _key_digest(git_workspace) != before, "the new key is not in place"
+
+
+def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(
+    git_workspace: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    ensure_secret(elsewhere)
+    (git_workspace / ".coherence").symlink_to(elsewhere / ".coherence")
+    before = _key_digest(elsewhere)
+
+    rc = coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret"])
+
+    captured = capsys.readouterr()
+    # Checked first: a failing assert on the text below would print it.
+    leaked = _carries_a_key(captured.out + captured.err, load_secret(elsewhere))
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert ".coherence" in captured.err
+    assert "Traceback" not in captured.err
+    assert _key_digest(elsewhere) == before
+
+
+def test_rotate_secret_refuses_while_a_detached_coordinator_serves_and_names_its_stop(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace = _new_workspace(tmp_path)
+    worker = _start_worker(start_child, workspace)
+    key = load_secret(workspace)
+    before = _key_digest(workspace)
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--rotate-secret"])
+
+    captured = capsys.readouterr()
+    # Checked first: a failing assert on the text below would print it.
+    leaked = _carries_a_key(captured.out + captured.err, key)
+    assert not leaked, "a key appears in the command's output"
+    assert rc == 2
+    assert f"pid {worker.pid}" in captured.err
+    assert f"ps -p {worker.pid} -o command=" in captured.err
+    assert "--prepare-for-migration" in captured.err
+    assert captured.out == ""
+    assert _key_digest(workspace) == before
+
+
+@pytest.mark.parametrize(
+    "mode_flag", ["--check-store", "--json", "--prepare-for-migration", "--no-detach", "--_daemonized"]
+)
+def test_rotate_secret_with_another_mode_is_a_usage_error(
+    mode_flag: str, git_workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        coherence_coordinator.main(["--root", str(git_workspace), "--rotate-secret", mode_flag])
+
+    assert excinfo.value.code == 2
+    assert f"--rotate-secret cannot be combined with {mode_flag}" in capsys.readouterr().err
+    assert not (git_workspace / ".coherence").exists()
 
 
 # --- one writer per store (#453) ------------------------------------------------

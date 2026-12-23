@@ -957,6 +957,7 @@ def test_a_degraded_mint_reads_as_failure_and_carries_no_principal(
 
 from ccs.adapters.claude_code.coordinator_server import (  # noqa: E402
     _MIGRATION_REJECTED_ROUTES,
+    DRAIN_REFUSAL_ERROR,
 )
 
 #: FROZEN duplicate of the four handoff routes and their attempt counters.
@@ -1052,7 +1053,7 @@ def test_basis_route_is_registered_counted_and_refused_draining_only_when_it_wri
     finally:
         coordinator._migration_draining = False
     if refused_draining:
-        assert status == 503 and "draining" in answer["error"], answer
+        assert status == 503 and answer["error"] == DRAIN_REFUSAL_ERROR, answer
         assert coordinator.endpoint_counters_snapshot()[counter] == before + 1
     else:
         assert status == 200 and answer["answer"] == "hold", answer

@@ -33,11 +33,13 @@ import ipaddress
 import logging
 import os
 import secrets
+import stat
 import time
 from pathlib import Path
 
-from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
-from ccs.adapters.claude_code.state_dir import state_file_link_refusal
+from ccs.adapters.claude_code import file_sync
+from ccs.adapters.claude_code.regular_file import ReadStatus, open_regular, read_state_file
+from ccs.adapters.claude_code.state_dir import names_a_state_file, state_file_link_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +239,13 @@ def ensure_secret(coordinator_root: Path) -> str:
     a ``hook.secret`` that is a symlink, or one in a ``.coherence`` that is
     (#498).
 
+    A new key is on stable storage before this returns: its file is flushed
+    to disk while it holds the whole key and before it is closed, then
+    ``.coherence`` is synced. If writing, flushing or closing the new file
+    fails, the file is removed and the ``OSError`` raised. If only the sync
+    of ``.coherence`` fails, a warning naming it is logged and the key is
+    still returned. A key already there is returned without a sync.
+
     R11 (Unit 6): the empty-file recovery branch is now a bounded
     O_EXCL retry loop instead of the prior O_TRUNC re-write. The
     O_TRUNC path could clobber a concurrent spawn's valid secret in
@@ -282,12 +291,28 @@ def ensure_secret(coordinator_root: Path) -> str:
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(new_token + "\n")
+                f.flush()
+                # A racing start can read the key here and keep serving it
+                # after a failed flush removes the file, so its clients get
+                # 401 until it restarts. Starts through the library hold the
+                # workspace lock; only a start without it can race here.
+                file_sync.flush_to_disk(f.fileno())
         except BaseException:
             # This call created the file, so no other process is writing it.
             # Left empty, it would make every later start refuse it (#488).
             with contextlib.suppress(OSError):
                 os.unlink(secret_path)
             raise
+        try:
+            file_sync.sync_directory(coherence_dir)
+        except OSError as exc:
+            logger.warning(
+                "generated shared secret at %s, but syncing %s failed (%s); after a power loss the file "
+                "could be missing, and the next start would write a new key",
+                secret_path,
+                coherence_dir,
+                exc.strerror or exc,
+            )
         logger.info("generated shared secret at %s", secret_path)
         return new_token
 
@@ -515,14 +540,59 @@ def store_caller_principal(coordinator_root: Path, identity_key: str, principal:
     path = _principal_file(coordinator_root, identity_key, ".principal")
     temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
     fd = os.open(str(temporary), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    replaced = _open_replaced(path)
     try:
         with os.fdopen(fd, "w") as handle:
             handle.write(principal + "\n")
         os.replace(temporary, path)
+        _empty_if_still_named(coordinator_root, replaced)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
+    finally:
+        if replaced is not None:
+            os.close(replaced)
+
+
+def _open_replaced(path: Path) -> int | None:
+    """The file a rename is about to replace, opened to read and write without
+    following a link; ``None`` when there is none to empty (absent, a link,
+    or not a regular file). Without ``O_NOFOLLOW`` nothing is emptied, rather
+    than write through a link that could only be checked before the open."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        return None
+    try:
+        return open_regular(path, os.O_RDWR)
+    except OSError:
+        return None
+
+
+def _empty_if_still_named(coordinator_root: Path, fd: int | None) -> None:
+    """Empty a replaced file that another name (a hard link) still holds, so
+    the old value is not left readable there, when it is shown to be a
+    principal this writer stored and no other entry of the state directory
+    names it: a nonce or a secret shares a principal's shape, so its name is
+    the only evidence. A file with no name left is freed when its descriptor
+    closes."""
+    if fd is None:
+        return
+    info = os.fstat(fd)
+    if info.st_nlink == 0 or names_a_state_file(coordinator_root, info):
+        return
+    if _holds_a_stored_principal(info, os.pread(fd, _PRINCIPAL_VALUE_LEN + 2, 0)):
+        os.ftruncate(fd, 0)
+
+
+def _holds_a_stored_principal(info: os.stat_result, content: bytes) -> bool:
+    """Whether a replaced file is one this writer stored: the process's own
+    file, closed to group and others, holding a principal value or the start
+    of one. Any other file that took the principal's name keeps its bytes."""
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        return False
+    if info.st_size > _PRINCIPAL_VALUE_LEN + 1:
+        return False
+    return set(content.decode("ascii", errors="replace").strip()) <= _PRINCIPAL_VALUE_ALPHABET
 
 
 def verify_bearer(authorization_header: str | None, expected_secret: str) -> bool:
@@ -532,13 +602,22 @@ def verify_bearer(authorization_header: str | None, expected_secret: str) -> boo
 
     Constant-time prevents timing oracles on the token bytes — relevant
     because the server's response time is observable from another process
-    on the same machine."""
+    on the same machine.
+
+    Both sides are compared as UTF-8 bytes: :func:`hmac.compare_digest`
+    raises on a ``str`` holding a non-ASCII character, on either side, which
+    would drop the request unanswered instead of refusing it. Encoding with
+    ``surrogatepass`` cannot fail, so a non-ASCII bearer or key is compared
+    like any other: refused unless it equals the key."""
     if not authorization_header:
         return False
     if not authorization_header.startswith(_BEARER_PREFIX):
         return False
     presented = authorization_header[len(_BEARER_PREFIX):]
-    return hmac.compare_digest(presented, expected_secret)
+    return hmac.compare_digest(
+        presented.encode("utf-8", errors="surrogatepass"),
+        expected_secret.encode("utf-8", errors="surrogatepass"),
+    )
 
 
 def _host_from_header(host_header: str) -> str:

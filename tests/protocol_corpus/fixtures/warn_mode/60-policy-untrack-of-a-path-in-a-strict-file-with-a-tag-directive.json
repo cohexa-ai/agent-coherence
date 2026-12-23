@@ -1,0 +1,35 @@
+{
+  "name": "policy-untrack-of-a-path-in-a-strict-file-with-a-tag-directive",
+  "description": "strict_mode.yaml names data/** but declares a tag handle with a %TAG directive, so it loads as no entries on both backends: data/** is not strict, and its untrack goes through.",
+  "setup": {
+    "tracked": [
+      "data/**"
+    ],
+    "files": {
+      ".coherence/strict_mode.yaml": "%TAG !e! tag:example.com,2000:\n---\n- \"data/**\"\n"
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/untrack",
+    "body": {
+      "paths": [
+        "data/**"
+      ]
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "rejected": [],
+      "removed": [
+        "data/**"
+      ]
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}
