@@ -10871,6 +10871,9 @@ one did. It says the second when:
 - a coroutine or generator it was awaiting did not end. Python closes an
   awaited one only once, so one the effect also kept a reference to is still
   suspended if its cleanup stops again;
+- it was stopped in an `asend(value)` or an `anext(it, default)` whose value or
+  default is itself a coroutine or a generator, so `gate()` cannot tell which
+  one was running;
 - an error its cleanup raised keeps a frame that `gate()` cannot place. On
   Python 3.11 that is any cleanup that fails inside a coroutine it awaited,
   such as an `async with` exit, even when all of it ended.

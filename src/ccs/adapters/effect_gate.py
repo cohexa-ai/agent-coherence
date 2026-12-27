@@ -61,7 +61,7 @@ import sys
 import types
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, AsyncIterator, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -406,12 +406,43 @@ _AWAITED_ATTRIBUTES: dict[type, str] = {
 }
 """What each native lazy type is suspended in, keyed on its exact type."""
 
+
+def _native_step_types() -> dict[type, bool]:
+    """The types of the steps CPython hands out: ``asend()``, ``aclose()`` or
+    ``athrow()``, ``anext()`` with a default, and ``coroutine.__await__()``.
+    Each maps to whether it can drive an object that is not native, which
+    only ``anext()`` can. They have no public name, so they are read off
+    steps made here. The async generator hooks are set aside meanwhile: this
+    runs at import, which can be inside a running event loop."""
+
+    async def stream() -> AsyncIterator[None]:
+        yield
+
+    async def work() -> None:
+        pass
+
+    hooks = sys.get_asyncgen_hooks()
+    sys.set_asyncgen_hooks(None, None)
+    try:
+        unused, coroutine = stream(), work()
+        following = anext(unused, None)
+        steps = (unused.asend(None), unused.aclose(), following, coroutine.__await__())  # type: ignore[attr-defined]
+        for step in steps:
+            step.close()
+        return {type(step): step is following for step in steps}
+    finally:
+        sys.set_asyncgen_hooks(*hooks)
+
+
+_STEP_TYPES = _native_step_types()
+
 _SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 """The code flags of a frame that can be suspended and resumed later."""
 
 _ExitSteps = Iterator[Callable[[], object]]
 _Witness = Callable[[], object]
-"""Answers one native object, or ``None`` once it is gone."""
+"""Answers one native object, or ``None`` once it is gone. In a list of them,
+``None`` stands for one the gate could not read."""
 
 
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
@@ -472,11 +503,31 @@ def _close_lazy(
 
 
 def _suspended_chain(returned: object) -> Iterator[object]:
-    """``returned``, then each native object it is suspended in."""
+    """``returned``, if it is native, then each native object it is suspended
+    in, through the steps that drive them. A last ``None`` says that the
+    chain goes on and cannot be read: a step showed two objects it could
+    drive, or none where it must drive one."""
     step = returned
-    while (awaited := _AWAITED_ATTRIBUTES.get(type(step))) is not None:
-        yield step
-        step = getattr(step, awaited)
+    while True:
+        if type(step) in _AWAITED_ATTRIBUTES:
+            yield step
+            step = getattr(step, _AWAITED_ATTRIBUTES[type(step)])
+        elif type(step) in _STEP_TYPES:
+            driven = _driven_by(step)
+            if len(driven) != 1:
+                if driven or not _STEP_TYPES[type(step)]:
+                    yield None
+                return
+            (step,) = driven
+        else:
+            return
+
+
+def _driven_by(step: object) -> list[object]:
+    """The native objects and steps ``step`` refers to. The one it drives is
+    among them, and a value or a default it carries can be too. The types
+    have no attribute for it, so this asks the garbage collector."""
+    return [each for each in gc.get_referents(step) if type(each) in _FRAME_ATTRIBUTES or type(each) in _STEP_TYPES]
 
 
 def _frame_of(step: object) -> types.FrameType | None:
@@ -488,20 +539,27 @@ def _frames_to_close(returned: object) -> dict[types.FrameType, bool | None]:
     the close, as frames that run under it. One that has a caller now is
     executing: it called the gate, or another thread runs it, and what it
     called did not run under the close."""
-    frames = [_frame_of(step) for step in _suspended_chain(returned)]
+    frames = [_frame_of(step) for step in _suspended_chain(returned) if step is not None]
     return {frame: True for frame in frames if frame is not None and frame.f_back is None}
 
 
-def _witnesses_of(returned: object) -> list[_Witness]:
-    """What the verdict reads each object of the chain through. Weak
-    references, so that an inner object only a closed frame held ends inside
-    the gate."""
-    return [weakref.ref(step) for step in _suspended_chain(returned)]
+def _witnesses_of(returned: object) -> list[_Witness | None]:
+    return [None if step is None else _witness_of(step) for step in _suspended_chain(returned)]
 
 
-def _suspended_frames(witnesses: list[_Witness]) -> list[types.FrameType]:
+def _witness_of(step: object) -> _Witness:
+    """What the verdict reads ``step`` through: a weak reference, so that an
+    inner object only a closed frame held ends inside the gate. But an event
+    loop takes over an async generator nothing refers to any more, once its
+    weak references are dead, and may end it later. So while a hook that
+    does that is set, an async generator is held until the verdict."""
+    taken_over = type(step) is types.AsyncGeneratorType and sys.get_asyncgen_hooks().finalizer is not None
+    return (lambda: step) if taken_over else weakref.ref(step)
+
+
+def _suspended_frames(witnesses: list[_Witness | None]) -> list[types.FrameType]:
     """The frames of those objects that did not end."""
-    steps = [witness() for witness in witnesses]
+    steps = [witness() for witness in witnesses if witness is not None]
     return [frame for step in steps if step is not None and (frame := _frame_of(step)) is not None]
 
 
@@ -687,7 +745,7 @@ def _async_generator_exits(stream: object) -> _ExitSteps:
     return itertools.chain((first,), itertools.repeat(functools.partial(closing.throw, GeneratorExit)))
 
 
-def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness]) -> bool:
+def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness | None]) -> bool:
     """End ``returned`` with up to :data:`_EXIT_DELIVERIES` of ``exits``.
 
     A cleanup that suspends again gets the next ``GeneratorExit`` there, so
@@ -741,7 +799,7 @@ def _suspension_point(returned: object) -> tuple[object, ...]:
     return tuple(
         (frame.f_code, frame.f_lasti, _held_by(step))
         for step in _suspended_chain(returned)
-        if (frame := _frame_of(step)) is not None
+        if step is not None and (frame := _frame_of(step)) is not None
     )
 
 
@@ -753,17 +811,18 @@ def _held_by(step: object) -> tuple[int, ...]:
     return tuple(id(held) for held in gc.get_referents(step) if id(held) not in left_out)
 
 
-def _may_still_run(exited: bool, witnesses: list[_Witness]) -> bool:
+def _may_still_run(exited: bool, witnesses: list[_Witness | None]) -> bool:
     """Whether part of what ``effect`` returned may still run after the
     close. A native coroutine, generator or async generator has ended once
     its frame is gone (its running flag is no witness: it stays set after a
     good close on some Python versions). CPython closes an awaited one only
     once, so one whose cleanup stops again outlives the object that awaited
-    it when someone else keeps it: each one is asked. With no native object
-    to ask, only a delivery that ``exited`` the object ended it."""
+    it when someone else keeps it: each one is asked, and one that could not
+    be read may still run. With no native object at all, only a delivery
+    that ``exited`` the object ended it."""
     if not witnesses:
         return not exited
-    return bool(_suspended_frames(witnesses))
+    return None in witnesses or bool(_suspended_frames(witnesses))
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:

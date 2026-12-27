@@ -47,7 +47,13 @@ from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer, caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.adapters.effect_gate import _chained_errors, check_fence, gate
+from ccs.adapters.effect_gate import (
+    _chained_errors,
+    _native_step_types,
+    _suspended_chain,
+    check_fence,
+    gate,
+)
 from ccs.cli._coherence_client import CoordinatorUnavailable, resolve_endpoint, resolve_remote_endpoint
 from ccs.cli._coherence_client import post as _cc_post
 from ccs.core.basis import EffectBasisMember
@@ -3878,16 +3884,290 @@ async def _returns_on_exit(ran: list[str]) -> None:
 
 
 def test_an_await_step_of_a_coroutine_that_swallows_exit_is_refused() -> None:
-    """The step ends in ``StopIteration``, which an object that is not a
-    native coroutine also raises while what it steps runs on, so the gate
-    cannot tell it ended and says it may still run."""
+    """The step ends in ``StopIteration``, which a step also raises while
+    what it drives runs on. The gate reads the coroutine it drives, which
+    ended."""
     ran: list[str] = []
     kept = _started_coroutine(_returns_on_exit(ran))
 
     refused = _refusal_of(kept.__await__())
 
     assert (refused.__cause__, kept.cr_frame, ran) == (None, None, ["returned"])  # type: ignore[attr-defined]
-    assert str(refused) == _may_still_run_text("coroutine_wrapper")
+    assert str(refused) == _closed_text("coroutine_wrapper")
+
+
+async def _stream_that_awaits(stops_in_cleanup: int) -> AsyncIterator[None]:
+    try:
+        await _pause()
+        yield
+    finally:
+        for _ in range(stops_in_cleanup):
+            await _pause()
+
+
+async def _stream_that_refuses_to_end() -> AsyncIterator[None]:
+    while True:
+        with contextlib.suppress(GeneratorExit):
+            yield
+
+
+def _stepped_once(step: Any) -> Any:
+    with contextlib.suppress(StopIteration):
+        step.send(None)
+    return step
+
+
+@pytest.mark.parametrize(
+    ("make", "step_of", "ends"),
+    [
+        (lambda: _started(_suspends_in_async_cleanup(0)), lambda s: s.aclose(), True),
+        (lambda: _started(_suspends_in_async_cleanup(2)), lambda s: s.aclose(), True),
+        (lambda: _started(_suspends_in_async_cleanup(2)), lambda s: _stepped_once(s.aclose()), True),
+        (lambda: _suspends_in_async_cleanup(0), lambda s: s.aclose(), True),
+        (lambda: _started(_stream_that_refuses_to_end()), lambda s: s.aclose(), False),
+        (lambda: _started(_suspends_in_async_cleanup(0)), lambda s: s.athrow(GeneratorExit), True),
+        (lambda: _started(_stream_that_refuses_to_end()), lambda s: s.athrow(GeneratorExit), False),
+        (lambda: _started(_suspends_in_async_cleanup(0)), lambda s: s.asend(None), True),
+        (lambda: _started(_stream_that_refuses_to_end()), lambda s: s.asend(None), False),
+        (lambda: _started(_suspends_in_async_cleanup(0)), lambda s: anext(s, None), True),
+    ],
+    ids=[
+        "aclose",
+        "aclose-that-stops",
+        "aclose-already-stepped",
+        "aclose-never-started",
+        "aclose-refused",
+        "athrow",
+        "athrow-refused",
+        "asend",
+        "asend-refused",
+        "anext-default",
+    ],
+)
+def test_a_returned_step_is_judged_by_the_async_generator_it_drives(
+    make: Callable[[], Any], step_of: Callable[[Any], Any], ends: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``aclose()``, ``athrow()``, ``asend()`` and ``anext()`` end one step at
+    a time, and how a step ends does not say whether its async generator
+    did. The gate reads the async generator."""
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    stream = make()
+    step = step_of(stream)
+
+    text = str(_refusal_of(step))
+
+    assert (_frame_of(stream) is None) == ends
+    assert text == (_closed_text if ends else _may_still_run_text)(type(step).__name__)
+    del stream, step
+    gc.collect()  # its last report comes while the hook above is in place
+
+
+async def _iterates(stream: AsyncIterator[object]) -> None:
+    async for _ in stream:
+        pass  # pragma: no cover - the stream never yields
+
+
+class _HandsOnItsStep:
+    """An awaitable whose ``__await__`` is another coroutine's own."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self._coroutine.__await__()
+
+
+@pytest.mark.parametrize(
+    ("make", "awaiting"),
+    [
+        (lambda: _stream_that_awaits(0), _iterates),
+        (lambda: _stream_that_awaits(1), _iterates),
+        (lambda: _started(_suspends_in_async_cleanup(1)), lambda s: _awaits(s.aclose())),
+        (lambda: _stream_that_awaits(0), lambda s: _awaits(anext(s, None))),
+        (lambda: _stream_that_awaits(1), lambda s: _awaits(anext(s, None))),
+        (lambda: _inner_that_ignores_exit([]), lambda c: _awaits(_HandsOnItsStep(c))),
+    ],
+    ids=["async-for", "async-for-that-stops", "aclose", "anext", "anext-that-stops", "coroutine-await"],
+)
+def test_an_object_kept_behind_a_step_makes_the_refusal_say_whether_it_ended(
+    make: Callable[[], Any], awaiting: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``async for``, ``await stream.aclose()`` and a class that hands on
+    a coroutine's own ``__await__()`` all wait on a step, not on the object
+    itself. Python 3.13 ends some of these that 3.11 and 3.12 leave
+    suspended, so the text is compared with the kept object's frame."""
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    kept = make()
+
+    text = str(_refusal_of(_started_coroutine(awaiting(kept))))
+
+    ended = _frame_of(kept) is None
+    assert text == (_closed_text if ended else _may_still_run_text)("coroutine")
+    assert not (ended and sys.version_info < (3, 13))
+    del kept
+    gc.collect()  # its last report comes while the hook above is in place
+
+
+@pytest.mark.parametrize("step_of", [lambda s, value: s.asend(value), anext], ids=["asend", "anext"])
+def test_a_step_that_could_drive_either_of_two_objects_is_said_to_be_uncertain(
+    step_of: Callable[[Any, Any], Any],
+) -> None:
+    """The value sent, or the default, can be a coroutine itself. Python does
+    not say which of the two a step drives, so the gate cannot either."""
+    value = _coroutine_that_records([])
+    step = step_of(_started(_suspends_in_async_cleanup(0)), value)
+
+    refused = _refusal_of(step)
+    value.close()
+
+    assert str(refused) == _may_still_run_text(type(step).__name__)
+
+
+class _CountsUp:
+    """An async iterator with no native object behind its ``__anext__()``."""
+
+    def __aiter__(self) -> Any:  # pragma: no cover - only anext() is called
+        return self
+
+    def __anext__(self) -> Any:
+        return _EndsOnExit()
+
+
+class _EndsOnExit:
+    def __await__(self) -> Any:
+        return self
+
+    def __iter__(self) -> Any:  # pragma: no cover - await takes the iterator itself
+        return self
+
+    def __next__(self) -> None:  # pragma: no cover - never stepped
+        return None
+
+    def throw(self, *args: Any) -> None:
+        raise GeneratorExit
+
+
+def test_an_anext_over_an_iterator_that_is_not_native_is_judged_by_how_it_ended() -> None:
+    step = anext(_CountsUp(), None)
+
+    assert str(_refusal_of(step)) == _closed_text(type(step).__name__)
+
+
+_STEP_TYPE_NAMES = ["async_generator_asend", "async_generator_athrow", "anext_awaitable", "coroutine_wrapper"]
+
+
+def _step_of_type(name: str) -> tuple[Any, Any]:
+    """A step of the native type ``name``, with the one object it drives."""
+    if name == "coroutine_wrapper":
+        coroutine = _coroutine_that_records([])
+        return coroutine.__await__(), coroutine
+    stream: Any = _suspends_in_async_cleanup(0)
+    steps = {
+        "async_generator_asend": lambda: stream.asend(None),
+        "async_generator_athrow": stream.aclose,
+        "anext_awaitable": lambda: anext(stream, None),
+    }
+    return steps[name](), stream
+
+
+@pytest.mark.parametrize("name", _STEP_TYPE_NAMES)
+def test_python_shows_the_one_object_each_native_step_drives(name: str) -> None:
+    """What the gate relies on for a step has no public attribute. A Python
+    version that hides it fails here."""
+    step, driven = _step_of_type(name)
+
+    assert type(step).__name__ == name
+    assert list(_suspended_chain(step)) == [driven]
+    step.close()
+
+
+@pytest.mark.parametrize("name", _STEP_TYPE_NAMES)
+def test_a_step_that_shows_nothing_it_drives_is_said_to_be_uncertain(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only ``anext()`` can drive an object that is not native; for any other
+    step, finding nothing means this Python version hides it."""
+    step, _ = _step_of_type(name)
+    monkeypatch.setattr(gc, "get_referents", lambda *objects: [])
+
+    assert list(_suspended_chain(step)) == ([] if name == "anext_awaitable" else [None])
+    step.close()
+
+
+def test_finding_the_step_types_leaves_a_running_loops_hooks_and_the_log_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The module finds the types when it is imported, which can be inside a
+    running event loop: its hooks must see nothing of that, and nothing
+    unawaited may be reported."""
+    seen: list[object] = []
+    reported: list[object] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(report.exc_value))
+    hooks = sys.get_asyncgen_hooks()
+    sys.set_asyncgen_hooks(firstiter=seen.append, finalizer=seen.append)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            found = _native_step_types()
+            gc.collect()
+        after = tuple(sys.get_asyncgen_hooks())
+    finally:
+        sys.set_asyncgen_hooks(*hooks)
+
+    assert (seen, reported, after) == ([], [], (seen.append, seen.append))
+    assert {step.__name__ for step in found} == set(_STEP_TYPE_NAMES)
+
+
+def test_a_stream_no_loop_takes_over_ends_inside_the_gate() -> None:
+    """With no event loop, an async generator nothing refers to any more ends
+    as a coroutine does, when the object that iterated it ends."""
+    ran: list[str] = []
+
+    async def stream() -> AsyncIterator[None]:
+        try:
+            await _pause()
+            yield
+        finally:
+            ran.append("stream cleanup")
+
+    refused = _refusal_of(_started_coroutine(_iterates(stream())))
+
+    assert (ran, str(refused)) == (["stream cleanup"], _closed_text("coroutine"))
+
+
+@pytest.mark.parametrize("stops_in_cleanup", [0, 1])
+def test_a_stream_the_loop_closes_after_the_refusal_is_said_to_be_possibly_running(
+    stops_in_cleanup: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An event loop takes over an async generator nothing refers to any
+    more. On Python 3.11, when ``main()`` returns right after the refusal,
+    ``asyncio.run()`` then ends it, so its cleanup runs after the caller has
+    settled. The gate holds such a one until it has judged it."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def stream() -> AsyncIterator[None]:
+        try:
+            await asyncio.get_running_loop().create_future()
+            yield
+        finally:
+            for _ in range(stops_in_cleanup):
+                await asyncio.sleep(0)
+            ran.append("sent")
+
+    async def main() -> tuple[str, list[str]]:
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: None)
+        text = str(_refusal_of(_started_coroutine(_iterates(stream()))))
+        return text, list(ran)
+
+    text, inside = asyncio.run(main())
+
+    if sys.version_info >= (3, 13) and stops_in_cleanup == 0:
+        assert (text, inside, ran) == (_closed_text("coroutine"), ["sent"], ["sent"])
+    else:
+        assert (text, inside) == (_may_still_run_text("coroutine"), [])
+    if sys.version_info < (3, 12) and stops_in_cleanup == 0:
+        assert ran == ["sent"]
 
 
 class _CoroutineSpoof:
