@@ -330,7 +330,8 @@ def _no_more(args: argparse.Namespace) -> dict[str, Any]:
 _SETTLE = _Verb(
     "settle",
     "Settle an effect's key, as the workspace's reconciler, with the outcome found in the outside "
-    "system: --rejected only when it did not happen and cannot still happen.",
+    "system: --rejected only when it did not happen and cannot still happen. When you cannot "
+    "tell, do not settle it.",
     _settle_request,
     "not settled",
     _settled,

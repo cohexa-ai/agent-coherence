@@ -134,6 +134,20 @@ def _rows_starting(guide: str, prefix: str) -> list[str]:
     return [line for line in guide.splitlines() if line.startswith(prefix)]
 
 
+#: FROZEN: what the MCP row says to do after a lost settle, whole.
+_LOST_SETTLE_RULE = (
+    "After a lost settle, these rules come before that answer's own row. A deny that carries `state` "
+    "`confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If they "
+    "match, the outcome is recorded. If they differ, do not settle again, do not fire under any key, and "
+    "report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: settle again "
+    "with the outcome you sent, but report the key instead when that outcome is `rejected` and another caller "
+    "of this server may hold the key. A begin that is admitted, or refused `effect_basis_stale`, means the "
+    "key's record was lost: whichever outcome you sent, do not fire it again or begin the key again or under "
+    "a new key; settle an admitted key with the outcome you know, and report the key. A second "
+    "`commit_unconfirmed` stops: report the key."
+)
+
+
 def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire(guide: str) -> None:
     """A record lost since its begin answers not-found for an effect that may
     have run, and an ``effect_outcome_unknown`` answer is the key's record,
@@ -145,7 +159,7 @@ def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire
         assert words in mcp_row, words
     (lost_answer,) = _rows_starting(guide, "| `commit_unconfirmed` | `begin_again` |")
     assert "it never means the effect did not fire" in lost_answer
-    assert "After a lost settle the effect already fired" in lost_answer
+    assert _LOST_SETTLE_RULE in lost_answer
     section = _normalized(_effect_section(guide))
     assert "so it never means the effect did not fire. After a lost settle, read the key" in section
     assert "never means the effect did not run. After a lost settle, read the key with `get_effect_record`" in section
@@ -350,6 +364,12 @@ def test_every_refusal_that_sends_a_reader_to_settle_follows_both_rules(guide: s
     assert _REJECTED_LINK in switch
     assert mcp_unknown_row.startswith("| `effect_outcome_unknown` | `reconcile` |")
     assert "another caller of this server, or another attempt of the same session, may hold the key" in mcp_unknown_row
+    assert mcp_unknown_row.endswith(
+        "when another caller of this server may hold the key, a reconciler is named, or you cannot tell, "
+        "report the key instead |"
+    )
+    (mcp_settled_row,) = _rows_starting(guide, "| `effect_already_settled` | `check_state` |")
+    assert "if it is not the outcome you sent, do not settle again, and report the key" in mcp_settled_row
 
 
 def test_the_headline_example_sends_a_timed_out_call_to_the_rejected_rule(guide: str) -> None:

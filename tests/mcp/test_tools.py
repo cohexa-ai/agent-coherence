@@ -281,7 +281,10 @@ def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_
 
     assert "the effect may have fired, so do not fire it again or begin it under any key" in settle
     assert "follow that answer's own next step (recover=begin_again)" in begin
-    assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
+    assert (
+        "so do not fire: follow its next_step over the begin's own, since a begin of the key that is then "
+        "admitted means its record was lost (recover=begin_again)"
+    ) in settle
 
 
 def test_the_effect_text_never_fires_twice_after_a_lost_settle() -> None:
@@ -728,7 +731,8 @@ _EARLY_RULES = (
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
     ("swg_effect_begin", "report the key if you cannot tell (recover=reconcile)"),
     ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
-    ("swg_effect_settle", "do not settle it; report the key"),
+    ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
+    ("swg_effect_settle", "if it is not the outcome you sent, report the key (recover=check_state)"),
     ("swg_transfer", "write a path you handed off by no route"),
     ("swg_transfer", "do not transfer again"),
     ("swg_status", "null means cannot tell, never that nothing is held"),
@@ -784,6 +788,9 @@ def test_the_begin_description_says_what_to_do_with_an_outcome_unknown_key() -> 
     assert "rejected only if it did not happen and cannot still happen" in clause
     assert "another caller of this server, or another attempt of this session" in clause
     assert "report the key if you cannot tell" in clause
+    assert (
+        "(recover=reconcile), or when another caller of this server may hold it, instead of settling it;"
+    ) in begin
 
 
 #: FROZEN: how to name an effect's key, whole, and its retry's.
@@ -888,7 +895,9 @@ def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner
 
     assert before.startswith(owner), before
     assert "since every caller of one server process is one agent to the coordinator" in before
-    assert "or you cannot tell, do not settle it; report the key" in before
+    assert before.endswith(
+        "or you cannot tell, do not settle it; report the key, and do not fire the effect under it or any other."
+    ), before
 
 
 #: FROZEN: how to recover a null expected_generation, whole. The refusal's own

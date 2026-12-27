@@ -173,7 +173,10 @@ def test_begin_records_the_utf8_digest_of_the_payload_and_answers_key_state_dura
 
 
 #: FROZEN: what an admitted begin tells the agent to do, by ``durable``.
-_BEGUN_DURABLE = "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+_BEGUN_DURABLE = (
+    "recorded the key as unknown: fire the effect once now, unless you already fired it under this key or "
+    "already sent a settle for this key, then record its outcome with swg_effect_settle"
+)
 _BEGUN_NOT_DURABLE = (
     "recorded the key as unknown, but this record would not survive a coordinator "
     "restart (durable=false): do not fire the effect. A store that admits the key "
@@ -452,6 +455,107 @@ def test_a_lost_begin_or_settle_answer_says_do_not_fire_and_begin_the_same_key_a
     assert (body["reason"], body["recover"]) == ("commit_unconfirmed", _BEGIN_AGAIN)
     assert body["next_step"].startswith("Do not fire the effect")
     assert "Call swg_effect_begin" in body["next_step"] and "same key" in body["next_step"]
+
+
+def _settle_lands_and_its_answer_is_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pass each settle to the coordinator, then answer an HTTP 500 in place
+    of what it said, as when a connection drops after the write."""
+    real_post = coherent_volume_module._coordinator_post
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, copy.deepcopy(payload), **kwargs)
+        if path != "/hooks/effect-settle":
+            return answer
+        raise urllib.error.HTTPError(path, 500, "scripted", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [("abc", "effect_key_rejected"), ("abc, reworded", "effect_payload_mismatch")],
+    ids=["same-payload", "reworded-payload"],
+)
+def test_after_a_lost_settle_the_probe_shows_the_outcome_another_caller_of_the_server_settled(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, payload: str, reason: str
+) -> None:
+    """One caller of the server fires, a second settles the same key
+    ``rejected`` (the server takes it: its callers share one owner), and the
+    first one's ``confirmed`` settle loses its answer. The begin sent next
+    carries ``state=rejected``, reworded payload or not. An agent that read
+    any settled state as its own would begin the retry key and fire a second
+    time, so the next step has it compare the two outcomes."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    assert _settle(vol, "rejected", "the other caller found nothing yet").isError is False
+    _settle_lands_and_its_answer_is_lost(monkeypatch)
+
+    lost = _settle(vol, "confirmed", "receipt 42")
+    probe = _begin(vol, workspace, payload)
+
+    assert lost.structuredContent["reason"] == "commit_unconfirmed"
+    assert "If they differ, another caller of this server" in lost.structuredContent["next_step"]
+    assert _answer(probe) == (reason, "rejected")
+
+
+def test_a_settle_that_never_lands_keeps_the_probe_at_outcome_unknown(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every settle fails before it is written (scripted), and each probe
+    begin answers ``effect_outcome_unknown``, which on its own says to settle
+    again. Nothing in the answers ends that round, so the step stops an agent
+    whose earlier settle of the key was lost too."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    _http_500(monkeypatch, "/hooks/effect-settle")
+
+    rounds = [(_answer(_settle(vol))[0], _answer(_begin(vol, workspace))) for _ in range(3)]
+
+    assert rounds == [("commit_unconfirmed", ("effect_outcome_unknown", "unknown"))] * 3
+    assert "If an earlier settle of this key also answered commit_unconfirmed, stop here" in (
+        _settle(vol).structuredContent["next_step"]
+    )
+
+
+def test_another_sessions_settle_is_refused_while_a_retry_key_would_be_admitted(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A second session finds nothing at the target and settles the first
+    one's key ``rejected``: ``effect_not_owner``, and the key stays unknown.
+    The retry key is unused, so its begin is admitted while the first session
+    may still be firing. That is why the outcome-unknown step ties the retry
+    key to a settle that answered ``state=rejected``."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+
+    refused = _settle(other, "rejected", "nothing at the target")
+    retried = _begin(other, workspace, key=f"{KEY}/2")
+
+    assert _answer(refused) == ("effect_not_owner", "unknown")
+    assert _answer(retried) == (None, "unknown")
+    assert vol.get_effect_record(KEY).state == "unknown"
+
+
+def test_after_a_lost_settle_a_key_with_no_record_is_admitted_or_refused_stale(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record that is gone, as after a restart on a store kept in memory
+    (here: a key this coordinator never recorded, whose settle answer is
+    lost). The begin sent next is refused ``effect_basis_stale`` when an input
+    moved and admitted otherwise; neither says the effect may have fired, so
+    the lost-settle step does."""
+    vol = _vol(workspace, fast_cfg)
+    old_basis = _basis_from_read(vol, workspace)
+    _http_500(monkeypatch, "/hooks/effect-settle")
+    lost = _settle(vol)
+    assert _do_write(vol, _config(workspace), PLAN, "plan v2").isError is False
+
+    stale = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", old_basis))
+    admitted = _begin(vol, workspace)
+
+    assert "or refused effect_basis_stale, the key's record was lost" in lost.structuredContent["next_step"]
+    assert (_answer(stale), _answer(admitted)) == (("effect_basis_stale", None), (None, "unknown"))
+    assert "already sent a settle for this key" in admitted.content[0].text
 
 
 # --- inputs ------------------------------------------------------------------

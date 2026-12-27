@@ -1052,15 +1052,21 @@ def cas_exhausted_result(detail: str) -> CallToolResult:
 
 EFFECT_RECONCILE_RECOVER = "reconcile"
 EFFECT_OUTCOME_UNKNOWN_NEXT_STEP = (
-    "Do not fire the effect, do not begin this key again, and do not change the key: an "
-    "earlier begin of this key may have fired, and its outcome is unknown until the key is "
-    "settled. Find out from the outside system whether that effect happened. If this session "
-    "began the key, record what you found with swg_effect_settle: confirmed if it happened, "
-    "rejected only if it did not happen and cannot still happen (another attempt of this "
-    "session may hold the key and be firing it now), with the text that showed it. A "
-    "coordinator that names a reconciler refuses that settle with effect_reconciler_only; "
-    "then, or if you cannot tell whether it happened or may still happen, stop and report the "
-    "key to your user or host."
+    "Do not fire the effect, do not begin this key again, and do not change the key: an earlier "
+    "begin of this key may have fired, and its outcome is unknown until the key is settled. That "
+    "you have not fired it does not show that nobody has: another caller of this server, or "
+    "another attempt of this session, may hold the key and be firing it now. Find out from the "
+    "outside system whether that effect happened. When another caller of this server may hold the "
+    "key, do not settle it, although this server would accept that settle: report the key "
+    "instead. Otherwise record what you found with swg_effect_settle: confirmed if it happened, "
+    "rejected only if it did not happen and cannot still happen, with the text that showed it. "
+    "Only once that settle answers state=rejected, if the step should still happen, begin it "
+    "under its next retry key: the effect's first key plus /2 for the first retry, then /3. That "
+    "settle is refused with effect_not_owner when another session began the key, which may be "
+    "firing it now, and with effect_reconciler_only when the coordinator names a reconciler; "
+    "then, or if you cannot tell whether it happened or may still happen, stop and report the key "
+    "to your user or host, say whether you fired it, and do not fire the effect under this key or "
+    "any other."
 )
 EFFECT_DONE_RECOVER = "effect_done"
 EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
@@ -1162,11 +1168,17 @@ EFFECT_REFUSALS: dict[str, _Terminal] = {
 # hands the agent to that refusal's own row and never reads it as proof. A
 # probe begin that is admitted is fired on only when it answers durable=true,
 # and the step states that rule itself, so it holds whatever the begin's own
-# texts say. After
-# a lost settle the effect already fired, so a probe begin that is admitted (or
-# refused stale, which only a key with no record can be) means the record was
-# lost, and the settle step says not to fire again. A second lost answer stops,
-# as a coordinator fault does, rather than looping.
+# texts say.
+#
+# After a lost settle the same begin is a probe. A settled state it carries may
+# be another caller's, since every caller of one server shares its owner, so the
+# settle step has the agent compare it with the outcome it sent. A probe that is
+# admitted (or refused stale, which only a key with no record can be) means the
+# record was lost, and the step says not to fire.
+#
+# A second lost answer stops, as a coordinator fault does. The settle step also
+# stops an agent whose earlier settle of the key was lost: settles that keep
+# failing leave every probe at effect_outcome_unknown.
 EFFECT_BEGIN_AGAIN_RECOVER = "begin_again"
 EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
     "begin": (
@@ -1185,14 +1197,23 @@ EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
     ),
     "settle": (
         "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
-        "answer cannot tell. Call swg_effect_begin with the same key and payload. If the key is "
-        "still recorded, that begin answers its record: effect_already_confirmed or "
-        "effect_key_rejected if a settle landed, or effect_outcome_unknown if none did, and then "
-        "settle the key again. If that begin is admitted instead, or refused "
-        "effect_basis_stale, the key's record was lost after your effect fired: do not fire it "
-        "again, and do not begin the key again or under a new key. Settle an admitted key with "
-        "the outcome you already know, and report the key to your user or host. If that begin "
-        "answers commit_unconfirmed again, do not fire and do not call it again: report the key."
+        "answer cannot tell. If an earlier settle of this key also answered commit_unconfirmed, "
+        "stop here: do not begin or settle the key again, and report the key and the outcome you "
+        "sent to your user or host. Call swg_effect_begin with the same key, payload and basis, and "
+        "follow these rules over that answer's own next step or text. If it is refused with state "
+        "confirmed or rejected, a settle landed: compare that state with the outcome you sent. If "
+        "they match, your outcome is recorded: a confirmed step is done, and a rejected one, if it "
+        "should still happen, is begun under its next retry key: the effect's first key plus /2 for "
+        "the first retry, then /3. If they differ, another caller of this server or a reconciler "
+        "may have settled the key: do not settle again, do not fire under this key or any other, "
+        "and report the key and both outcomes to your user or host. If it is refused "
+        "effect_outcome_unknown, no settle has landed yet: settle the key again with the outcome "
+        "you sent, but if that outcome is rejected and another caller of this server may hold the "
+        "key, report the key instead. If that begin is admitted instead, or refused "
+        "effect_basis_stale, the key's record was lost: whichever outcome you sent, do not fire it "
+        "again, and do not begin the key again or under a new key. Settle an admitted key with the "
+        "outcome you already know, and report the key to your user or host. If that begin answers "
+        "commit_unconfirmed again, do not fire and do not call it again: report the key."
     ),
 }
 

@@ -431,7 +431,8 @@ _EFFECT_BEGIN_DESC = (
     "key may have fired, so do not fire, do not begin again and do not change the key: find "
     "out whether it happened, then settle it, rejected only if it did not happen and cannot "
     "still happen (another caller of this server, or another attempt of this session, may hold "
-    "the key and be firing it now), and report the key if you cannot tell (recover=reconcile); "
+    "the key and be firing it now), and report the key if you cannot tell (recover=reconcile), "
+    "or when another caller of this server may hold it, instead of settling it; "
     "effect_already_confirmed, it happened (recover=effect_done); "
     "effect_key_rejected, it did not happen and the key is spent; a retry's key is the effect's "
     "first key plus /2, then /3 (recover=new_key); "
@@ -451,19 +452,20 @@ _EFFECT_SETTLE_DESC = (
     "response), which is hashed here as UTF-8 and never stored or logged. Every caller of this "
     "server shares one owner for its effect keys, since every caller of one server process is "
     "one agent to the coordinator: when another caller of this server may hold the key, or you "
-    "cannot tell, do not settle it; report the key. Only the session that began the key "
-    "settles it, and only while the coordinator names no reconciler: a "
-    "coordinator that names one refuses every session's settle with effect_reconciler_only "
-    "(recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
+    "cannot tell, do not settle it; report the key, and do not fire the effect under it or any "
+    "other. Only the session that began the key settles it, and only while the coordinator "
+    "names no reconciler: a coordinator that names one refuses every session's settle with "
+    "effect_reconciler_only (recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
     "changes nothing: effect_not_found, no record under the key; if it is the key your begin "
     "admitted, the record was lost and the effect may have fired, so do not fire it again or "
     "begin it under any key, and report the key (recover=check_key); "
     "effect_not_owner, another session began it (recover=stop_and_report); "
-    "effect_already_settled, whose state the answer carries (recover=check_state); "
+    "effect_already_settled, whose state the answer carries: if it is not the outcome you sent, "
+    "report the key (recover=check_state); "
     "effect_input_invalid (recover=fix_input); effect_record_unsupported "
-    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire again: "
-    "a begin of the key that is then admitted means its record was lost after the effect "
-    "fired (recover=begin_again)." + _SCOPE_CLAUSE
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
+    "follow its next_step over the begin's own, since a begin of the key that is then admitted "
+    "means its record was lost (recover=begin_again)." + _SCOPE_CLAUSE
 )
 
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"
@@ -1046,7 +1048,11 @@ def _begun_text(durable: bool) -> str:
     fired, so the agent does not fire under it: it looks at the target first.
     No new key is offered, since this coordinator answers every begin so."""
     if durable:
-        return "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+        return (
+            "recorded the key as unknown: fire the effect once now, unless you already fired it "
+            "under this key or already sent a settle for this key, then record its outcome with "
+            "swg_effect_settle"
+        )
     return (
         "recorded the key as unknown, but this record would not survive a coordinator "
         "restart (durable=false): do not fire the effect. A store that admits the key "
