@@ -10830,10 +10830,11 @@ and the record stays `unknown` until it is settled.
 generator function is refused with `TypeError` before anything is read, so no
 key is begun. A plain function that returns a coroutine, a generator, an async
 generator or another awaitable was called after the begin: `gate()` ends what
-it returned and raises `TypeError`. An object nothing has started runs none of
-its body, not even later from a reference the function kept. One that was
-started gets `GeneratorExit` at each point its cleanup stops, up to eight
-times in all, so its cleanup ends inside `gate()` but need not complete.
+it returned where it can and raises `TypeError`. A coroutine, generator or
+async generator nothing has started runs none of its body, not even later from
+a reference the function kept. One that was started gets `GeneratorExit` at
+each point its cleanup stops, up to eight times in all, so its cleanup ends
+inside `gate()` but need not complete.
 `gate()` can end only what it can close: an object another thread or task is
 running or that has a step in flight, one whose cleanup still catches
 `GeneratorExit` after the eighth, or an awaitable with only `__await__` may
