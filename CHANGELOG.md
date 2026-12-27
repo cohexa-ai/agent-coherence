@@ -247,7 +247,9 @@ policy does not cover, such as deletes and replication.
   now says that the key names the effect, never the agent or the attempt, that
   every retry starts from that key, and that only once the effect's latest key
   is settled `rejected` does a retry take a new one: the first key plus `/2`,
-  then `/3` in its place. An agent that fired and then meets
+  then `/3` in its place. A retry key, or a key the agent was given, that is
+  over the 255-byte limit is reported and never shortened, since the coordinator
+  admits the shorter key as another effect. An agent that fired and then meets
   `effect_key_rejected` stops until it finds, or is told, that the effect did
   not happen and cannot still happen: another caller of the same server may have
   settled the key too early. The steps after `effect_outcome_unknown` and

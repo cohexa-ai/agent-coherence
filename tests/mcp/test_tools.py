@@ -812,6 +812,11 @@ _RETRY_KEY_CLAUSE = (
     "effect's latest key is settled rejected does a retry take a new one, the first key plus /2, "
     "then /3 in its place;"
 )
+_KEY_TOO_LONG_CLAUSE = (
+    "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
+    "is a retry key or one you were given, do not change it, whatever the next_step says: report "
+    "it (recover=fix_input);"
+)
 
 
 def test_the_effect_texts_name_a_key_after_its_effect_and_never_let_the_agent_choose_one() -> None:
@@ -821,12 +826,14 @@ def test_the_effect_texts_name_a_key_after_its_effect_and_never_let_the_agent_ch
     may name the effect in other words, how its retry is spelled, and that a
     retry takes the next spelling only once the latest key is settled
     ``rejected``: the coordinator admits any of them while an earlier one is
-    still unknown. Neither it nor the instructions calls the key the agent's
-    choice."""
+    still unknown. A key over the bound is reported, not shortened: two agents
+    would shorten it to two keys. Neither the description nor the instructions
+    calls the key the agent's choice."""
     begin = _flat(_registered_descriptions()["swg_effect_begin"])
 
     assert {_KEY_NAMING_RULE, _RETRY_START_RULE} <= set(_sentences(begin))
     assert _RETRY_KEY_CLAUSE in begin
+    assert _KEY_TOO_LONG_CLAUSE in begin
     assert "swg_effect_begin records it under a key naming it." in _flat(INSTRUCTIONS)
     assert "you choose" not in begin and "you choose" not in _flat(INSTRUCTIONS)
 

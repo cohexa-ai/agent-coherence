@@ -32,7 +32,7 @@ from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import EFFECT_REASONS
 from ccs.core.hashing import compute_content_hash
-from ccs.core.types import EFFECT_STATE_CONFIRMED, EffectRecord
+from ccs.core.types import EFFECT_KEY_MAX_BYTES, EFFECT_STATE_CONFIRMED, EffectRecord
 
 _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 
@@ -262,6 +262,20 @@ _KEY_NAMING_SENTENCE = (
     "agent or the attempt, so that every agent given the same step uses the same key. Every retry starts from "
     "that key too: pass it on with the step."
 )
+#: FROZEN: the MCP row for an input outside its bounds, whole.
+_INPUT_INVALID_ROW = (
+    "| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats "
+    "its value. When it names `key` and that key is a retry key or one you were given, report it and do not "
+    "shorten it: the shorter key is another key, so its begin is admitted |"
+)
+#: FROZEN: the same refusal's row in the table for library and HTTP callers, whole.
+_LIBRARY_INPUT_INVALID_ROW = (
+    "| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see "
+    "[Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that "
+    "input, but when it is a `key` and that key is a retry key or one you were given, report it and do not shorten "
+    "it: the shorter key is another key, so its begin is admitted and the effect can fire twice (see [The owner "
+    "must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |"
+)
 #: FROZEN: the MCP row for a settle that a named reconciler alone may make, whole.
 _RECONCILER_ONLY_ROW = (
     "| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: "
@@ -273,7 +287,8 @@ _KEY_REJECTED_ROW = (
     "fired it and have not found, or been told by your user or host, that it did not happen and cannot still "
     "happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the "
     "key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, "
-    "then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |"
+    "then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). "
+    "Report a retry key that would be over 255 bytes, never shorten it |"
 )
 
 
@@ -293,6 +308,13 @@ def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: 
         "is settled `rejected` does a retry take a new key, so the number never follows a queue's delivery count "
         "or a worker's own attempts: a job delivered again starts from the effect's first key."
     ) in owner
+    assert (
+        "Choose a new effect's first key of at most 250 bytes, so that its retry keys fit the 255-byte limit. "
+        "Never shorten a key already in use: the shorter key is another key, so its begin is admitted and the "
+        "effect can fire twice. A retry key that does not fit is refused `effect_input_invalid`: report it, and "
+        "do not shorten it either."
+    ) in owner
+    assert len("k" * 250 + "/9999") == EFFECT_KEY_MAX_BYTES
     assert _KEY_NAMING_SENTENCE in tools
     assert (
         "Only once the effect's latest key is settled `rejected` does a retry take a new one: the effect's "
@@ -300,6 +322,8 @@ def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: 
     ) in tools
     assert row == _KEY_REJECTED_ROW
     assert _rows_starting(guide, "| `effect_reconciler_only` | `stop_and_report` |") == [_RECONCILER_ONLY_ROW]
+    assert _rows_starting(guide, "| `effect_input_invalid` | `fix_input` |") == [_INPUT_INVALID_ROW]
+    assert _rows_starting(guide, "| `effect_input_invalid` | raised by") == [_LIBRARY_INPUT_INVALID_ROW]
     assert _OWNER_LINK in tools and _OWNER_LINK in row
 
 

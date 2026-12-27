@@ -326,6 +326,43 @@ def test_after_a_rejected_settle_two_agents_that_derive_the_retry_key_get_one_ad
     assert retries == [(None, "unknown"), ("effect_outcome_unknown", "unknown")]
 
 
+def test_a_retry_key_over_the_bound_is_refused_and_two_shortened_forms_of_it_are_both_admitted(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A first key of 254 bytes fits and its ``/2`` does not. Two sessions
+    that each shorten that retry key their own way are both admitted, so the
+    effect would fire twice. The texts say to report the key instead, and
+    name the refusal by the ``input`` this answer carries."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    first_key = "k" * 254
+    assert _begin(vol, workspace, key=first_key).isError is False
+    assert _settle(vol, "rejected", "the provider has no such message", key=first_key).isError is False
+
+    refused = _begin(vol, workspace, key=f"{first_key}/2").structuredContent
+    one = _answer(_begin(vol, workspace, key=f"{first_key[:-1]}/2"))
+    another = _answer(_begin(other, workspace, key=f"{first_key[:-2]}/2"))
+
+    assert (refused["reason"], refused["input"]) == ("effect_input_invalid", "key")
+    assert (one, another) == ((None, "unknown"), (None, "unknown"))
+
+
+def test_a_key_in_use_answers_from_its_record_and_a_shortened_one_is_admitted_as_new(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """An agent handed a key begins that key. One that cut it to leave room
+    for a retry number would fire an effect already recorded as done."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    handed_over = "k" * 253
+    assert _begin(vol, workspace, key=handed_over).isError is False
+    assert _settle(vol, key=handed_over).isError is False
+
+    unchanged = _answer(_begin(other, workspace, key=handed_over))
+    shortened = _answer(_begin(other, workspace, key=handed_over[:250]))
+
+    assert unchanged == ("effect_already_confirmed", "confirmed")
+    assert shortened == (None, "unknown")
+
+
 def test_a_stale_basis_is_refused_with_each_stale_member_as_the_agent_passed_it(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:
