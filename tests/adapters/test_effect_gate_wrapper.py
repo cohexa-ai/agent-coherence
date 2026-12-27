@@ -2465,6 +2465,56 @@ def test_a_cleanup_that_moves_to_its_next_item_after_each_exit_ends_inside_the_g
     assert str(refused) == _closed_text("coroutine")
 
 
+def test_a_cleanup_that_makes_its_next_item_on_each_pass_ends_inside_the_gate() -> None:
+    """Python gives a new object the identity of one just freed, so the item
+    of each pass looks like the last one's unless the gate keeps that."""
+    done: list[int] = []
+
+    def body() -> Iterator[None]:
+        left = [3, 2, 1]
+        with contextlib.suppress(GeneratorExit):
+            yield
+        while left:
+            item = [left.pop()]
+            try:
+                yield
+            except GeneratorExit:
+                done.append(item[0])
+            del item
+
+    refused = _refusal_of(_started_sync(body()))
+
+    assert (done, str(refused)) == ([1, 2, 3], _closed_text("generator"))
+
+
+def test_a_cleanup_whose_progress_is_inside_an_object_it_holds_is_stopped_and_said_to_be_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A documented limit of the stop: the gate compares which objects the
+    cleanup holds, not what is in them, so a loop that empties a list looks
+    like one that sends the same request again. The text says that some of
+    it may still be running, which is so."""
+    items = [3, 2, 1]
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    def body(left: list[int]) -> Iterator[None]:
+        with contextlib.suppress(GeneratorExit):
+            yield
+        while left:
+            try:
+                yield
+            except GeneratorExit:
+                left.pop()
+
+    kept = _started_sync(body(items))
+    refused = _refusal_of(kept)
+
+    assert items == [3, 2]
+    assert str(refused) == _may_still_run_text("generator")
+    del kept, refused
+    gc.collect()  # its last report comes while the hook above is in place
+
+
 def test_a_cleanup_that_counts_its_retries_repeats_its_work_eight_times_inside_the_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3445,6 +3495,27 @@ def test_dropping_the_refusal_drops_what_the_effect_kept_at_once(
         assert made() is None
     finally:
         gc.enable()
+
+
+def test_what_a_cleanup_that_never_ends_held_is_released_with_the_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate reads the frame of what it closes. A frame something still
+    refers to keeps its variables when its object goes, so the gate lets go
+    of it too, whoever keeps the refusal."""
+    released: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    class Held:
+        def __del__(self) -> None:
+            released.append("released")
+
+    def body(held: Held) -> Iterator[None]:
+        while True:
+            with contextlib.suppress(GeneratorExit):
+                yield
+
+    refused = _refusal_of_effect(lambda decision: _started_sync(body(Held())))
+
+    assert (released, str(refused)) == (["released"], _may_still_run_text("generator"))
 
 
 async def _fails_in_an_awaited_helper(ran: list[str]) -> None:

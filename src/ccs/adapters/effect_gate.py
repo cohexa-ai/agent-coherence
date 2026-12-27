@@ -774,14 +774,14 @@ def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness
     so that one propagates. An object still suspended after the last
     delivery, or back where it was after an earlier one
     (:func:`_suspension_point`), ignored ``GeneratorExit``: this raises
-    ``RuntimeError``, as
-    ``generator.close()`` does, and the object may still run. With no steps
-    at all, nothing was ended. What ``returned`` awaits is added to
-    ``witnesses`` after each delivery, since its cleanup can await an object
-    someone else keeps.
+    ``RuntimeError``, as ``generator.close()`` does, and the object may still
+    run. With no steps at all, nothing was ended. What ``returned`` awaits is
+    added to ``witnesses`` after each delivery, since its cleanup can await
+    an object someone else keeps.
     """
     delivered = 0
-    seen = {_suspension_point(returned)}
+    kept: list[object] = []
+    seen = {_suspension_point(returned, kept)}
     for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
         delivered += 1
         try:
@@ -795,7 +795,7 @@ def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness
         except StopIteration:
             return False
         witnesses.extend(_witnesses_of(returned))
-        point = _suspension_point(returned)
+        point = _suspension_point(returned, kept)
         if point and point in seen:
             break
         seen.add(point)
@@ -804,27 +804,32 @@ def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness
     return False
 
 
-def _suspension_point(returned: object) -> tuple[object, ...]:
+def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...]:
     """Where ``returned`` and each object it is suspended in stopped, and
-    what each holds there; empty with no native object to read. Back at one
-    of these, a cleanup has made no progress, and another ``GeneratorExit``
-    would only repeat its work. What it holds counts because a loop that
-    closes one connection after another stops at the same place each time. A
-    retry loop that changes a variable on each pass looks like that one, so
-    only the bound stops it."""
-    return tuple(
-        (frame.f_code, frame.f_lasti, _held_by(step))
-        for step in _suspended_chain(returned)
-        if step is not None and (frame := _frame_of(step)) is not None
-    )
+    which objects each holds there; empty with no native object to read. Back
+    at one of these, a cleanup made no progress the gate can see, and another
+    ``GeneratorExit`` would most likely repeat its work. What it holds counts
+    because a loop that closes one connection after another stops at the same
+    place each time. A retry loop that assigns a variable on each pass looks
+    like that one, so only the bound stops it; a loop that makes progress
+    inside one object, such as a list it empties, is stopped here. The held
+    objects are added to ``kept``: Python can give a new object the identity
+    of one that is gone."""
+    stops = []
+    for step in _suspended_chain(returned):
+        if step is not None and (frame := _frame_of(step)) is not None:
+            held = _held_by(step)
+            kept.extend(held)
+            stops.append((frame.f_code, frame.f_lasti, *map(id, held)))
+    return tuple(stops)
 
 
-def _held_by(step: object) -> tuple[int, ...]:
-    """The identity of each object ``step`` refers to, its local variables
-    among them, without what it awaits and its frame: a loop that awaits a
-    new coroutine on each pass has a new one of both."""
+def _held_by(step: object) -> list[object]:
+    """Each object ``step`` refers to, its local variables among them,
+    without what it awaits and its frame: a loop that awaits a new coroutine
+    on each pass has a new one of both."""
     left_out = {id(getattr(step, _AWAITED_ATTRIBUTES[type(step)])), id(_frame_of(step))}
-    return tuple(id(held) for held in gc.get_referents(step) if id(held) not in left_out)
+    return [held for held in gc.get_referents(step) if id(held) not in left_out]
 
 
 def _may_still_run(exited: bool, witnesses: list[_Witness | None]) -> bool:

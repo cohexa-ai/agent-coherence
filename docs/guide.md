@@ -10856,9 +10856,10 @@ async generator nothing has started runs none of its body, not even later from
 a reference the function kept. One that was started gets `GeneratorExit` at
 each point its cleanup stops, up to eight times in all, so its cleanup ends
 inside `gate()` but need not complete. A cleanup that catches it and retries
-in a loop repeats its work there. `gate()` stops once a pass changes
-nothing, but a loop whose passes differ, such as one that counts its
-attempts, gets all eight.
+in a loop repeats its work there. `gate()` stops once a pass leaves the
+cleanup's variables holding the same objects, even when it changed what is in
+one, such as a list it empties. A loop that assigns a variable on each pass,
+such as one that counts its attempts, gets all eight.
 
 The `TypeError` says that `gate()` closed the object, or that some of it may
 still be running, with the error that stopped the close as its `__cause__` if
@@ -10868,7 +10869,7 @@ itself. It says the second when:
 
 - another thread or task is running the object, or it has a step in flight;
 - its cleanup keeps catching `GeneratorExit`: it stopped where it had stopped
-  before with nothing changed, or it caught the eighth;
+  before, its variables holding the same objects, or it caught the eighth;
 - it has only `__await__`, so there is nothing `gate()` can close;
 - a coroutine or generator it was awaiting did not end. Python closes an
   awaited one only once, so one the effect also kept a reference to is still
@@ -10896,9 +10897,9 @@ on either way. So can what `gate()` does not see, whichever text you get:
   an `async for` or an `async with` over a `contextlib.asynccontextmanager`.
   An event loop can close such a one later, and its cleanup then runs in
   full;
-- one the cleanup started and put anywhere but a function's own local
-  variable, such as an error's arguments, a list, a reference cycle or a
-  variable an inner function uses too;
+- one the cleanup started and put anywhere but a local variable of its own
+  calls, such as an error's arguments, a list, a reference cycle, a variable
+  an inner function uses too, or a call another thread made;
 - one reached through an object that is neither a coroutine nor a generator,
   such as `map` or a wrapper class with its own iterator.
 
