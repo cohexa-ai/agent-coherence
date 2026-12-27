@@ -3436,6 +3436,22 @@ def test_an_asend_whose_async_generator_yields_on_is_refused_and_runs_on() -> No
     assert str(refused) == _may_still_run_text("async_generator_asend")
 
 
+async def _catches_exit_and_returns() -> AsyncIterator[None]:
+    with contextlib.suppress(GeneratorExit):
+        yield
+
+
+def test_an_asend_whose_async_generator_returns_on_exit_is_refused_as_ended() -> None:
+    """The step raises ``StopAsyncIteration``: the async generator ended, so
+    there is no cause and the text is the closed one."""
+    stream = _started(_catches_exit_and_returns())
+
+    refused = _refusal_of(stream.asend(None))  # type: ignore[attr-defined]
+
+    assert (refused.__cause__, _frame_of(stream)) == (None, None)
+    assert str(refused) == _closed_text("async_generator_asend")
+
+
 async def _returns_on_exit(ran: list[str]) -> None:
     try:
         await _pause()
@@ -3547,6 +3563,40 @@ def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
     assert isinstance(refused.value.__cause__, cause)
     assert (ran, len(stub.begins)) == ([], 1)
     assert str(refused.value) == _closed_text(kind)
+
+
+async def _cleanup_runs_out() -> None:
+    try:
+        await _pause()
+    finally:
+        raise StopAsyncIteration("the cleanup's own")
+
+
+def _sync_cleanup_runs_out() -> Iterator[None]:
+    try:
+        yield
+    finally:
+        raise StopAsyncIteration("the cleanup's own")
+
+
+@pytest.mark.parametrize(
+    ("make", "start"),
+    [(_cleanup_runs_out, _started_coroutine), (_sync_cleanup_runs_out, _started_sync)],
+    ids=["coroutine", "generator"],
+)
+def test_a_cleanup_that_raises_stop_async_iteration_is_refused_with_it_as_the_cause(
+    make: Callable[[], Any], start: Callable[[Any], Any]
+) -> None:
+    """A step such as ``asend()`` raises ``StopAsyncIteration`` when its async
+    generator ends. From a coroutine or a generator it is the cleanup's own
+    failure, as an ``anext()`` past the end raises, so it is the cause."""
+    lazy = start(make())
+    kind = type(lazy).__name__
+
+    refused = _refusal_of(lazy)
+
+    assert (type(refused.__cause__), str(refused.__cause__)) == (StopAsyncIteration, "the cleanup's own")
+    assert str(refused) == _closed_text(kind)
 
 
 def _sync_cleanup_raises(ran: list[str]) -> Iterator[None]:

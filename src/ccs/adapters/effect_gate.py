@@ -676,9 +676,11 @@ def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
     A cleanup that suspends again gets the next ``GeneratorExit`` there, so
     it ends, without completing, inside this call; work it handed to a task,
     a thread or an executor runs on. Return whether a delivery raised
-    ``GeneratorExit`` or ``StopAsyncIteration``, rather than
-    ``StopIteration``, which a step such as ``asend()`` raises while the
-    async generator it steps runs on. An object still suspended after the
+    ``GeneratorExit``, or ``StopAsyncIteration`` from a step such as
+    ``asend()``, rather than ``StopIteration``, which such a step raises
+    while the async generator it steps runs on. A native coroutine or
+    generator raises ``StopAsyncIteration`` only as its cleanup's own error,
+    so that one propagates. An object still suspended after the
     last delivery ignored ``GeneratorExit``: this raises ``RuntimeError``, as
     ``generator.close()`` does, and the object may still run. With no steps
     at all, nothing was ended.
@@ -688,7 +690,11 @@ def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
         delivered += 1
         try:
             deliver()
-        except (GeneratorExit, StopAsyncIteration):
+        except GeneratorExit:
+            return True
+        except StopAsyncIteration:
+            if type(returned) in _FRAME_ATTRIBUTES:
+                raise
             return True
         except StopIteration:
             return False
