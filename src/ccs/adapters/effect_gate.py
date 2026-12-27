@@ -701,14 +701,21 @@ def _clear(frames: list[types.FrameType]) -> None:
     read again. That is the dict the call returned, so one that something
     besides its frame refers to is left as it is: the program may read it
     later. The variables of another of ``frames`` do not count, so all of
-    them are cleared first."""
+    them are cleared first. Nor does the copy of another one, so this goes on
+    for as long as emptying one frees the next."""
     for frame in frames:
         with contextlib.suppress(RuntimeError):  # still executing
             frame.clear()
-    for frame in frames:
-        copied = next((each for each in gc.get_referents(frame) if type(each) is dict), None)
-        if copied is not None and sys.getrefcount(copied) == _ONE_HOLDER:
+    left = frames
+    while ready := [frame for frame in left if _alone_holds_its_copy(frame)]:
+        for frame in ready:
             frame.f_locals  # noqa: B018
+        left = [frame for frame in left if frame not in ready]
+
+
+def _alone_holds_its_copy(frame: types.FrameType) -> bool:
+    copied = next((each for each in gc.get_referents(frame) if type(each) is dict), None)
+    return copied is not None and sys.getrefcount(copied) == _ONE_HOLDER
 
 
 def _clear_frames_of_the_close(

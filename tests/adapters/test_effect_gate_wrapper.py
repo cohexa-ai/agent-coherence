@@ -3638,10 +3638,16 @@ def _fails_with(variables: dict[str, Any]) -> None:
     raise ValueError(f"cleanup failed with {len(variables)} variables")
 
 
-def test_what_a_failed_call_got_from_locals_ends_inside_the_gate() -> None:
+def _fails_with_its_own_too(variables: dict[str, Any]) -> None:
+    count = len(variables)  # noqa: F841 - formatted below
+    raise ValueError("cleanup failed with {count} variables".format(**locals()))
+
+
+@pytest.mark.parametrize("fails_with", [_fails_with, _fails_with_its_own_too])
+def test_what_a_failed_call_got_from_locals_ends_inside_the_gate(fails_with: Callable[[dict[str, Any]], None]) -> None:
     """Before Python 3.13 the dict ``locals()`` returned is the frame's own
-    copy. Only the failed call refers to it, and that call ran under the
-    close too, so the gate empties the copy."""
+    copy. Only the failed call refers to it, itself or through a copy of its
+    own, and that call ran under the close too, so the gate empties both."""
     ran: list[str] = []
 
     async def body() -> None:
@@ -3649,7 +3655,7 @@ def test_what_a_failed_call_got_from_locals_ends_inside_the_gate() -> None:
             await _pause()
         finally:
             worker = _started_coroutine(_coroutine_that_cleans_up_once(ran))  # noqa: F841 - only held
-            _fails_with(locals())
+            fails_with(locals())
 
     refused = _refusal_of(_started_coroutine(body()))
 
