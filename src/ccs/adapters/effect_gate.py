@@ -489,7 +489,8 @@ def _close_lazy(
     under this close are cleared (:func:`_clear_frames_of_the_close`), which
     ends what they hold here rather than when the caller drops the error. A
     close that raised nothing leaves them alone, since only other code can
-    still hold them. The close is a function of its own because its frame
+    still hold them, except the frame of a helper Python dropped as it ran
+    (:meth:`_Watched._read`). The close is a function of its own because its frame
     marks what ran under it: an error the ``effect`` call raised earlier ran
     under :func:`_run_effect` too.
     """
@@ -601,7 +602,10 @@ class _Watched:
     shows what a helper was awaiting when it was dropped. But a frame keeps
     its variables, and a stream or a coroutine in one would end late in the
     same way. The frame of an object that holds another one is not kept, and
-    whether that object ended can then not be told once it is gone.
+    whether that object ended can then not be told once it is gone. Any other
+    variable does go late, after the caller's cleanup, when something still
+    refers to a helper that ended or when Python dropped it in the middle of
+    its cleanup: without those frames, far more objects would go unseen.
     """
 
     def __init__(self, returned: object) -> None:
@@ -609,33 +613,41 @@ class _Watched:
         self._dropped: list[types.FrameType] = []
         self._lost_one = False
         self._native = _is_native(returned)
-        self._watch(returned)
+        self._watch(returned, set())
         # By identity, so that none of them is kept, and with its code, since
         # Python gives the identity of one that went to a new one.
         frames = [_frame_of(step) for step in _suspended_chain(returned) if step is not None]
         self._to_close = {id(frame): frame.f_code for frame in frames if frame is not None}
 
-    def _watch(self, held: object) -> None:
-        """Watch ``held`` and each native object it is suspended in."""
+    def _watch(self, held: object, passed: set[weakref.ref[object]]) -> None:
+        """Watch ``held`` and each native object it is suspended in, up to
+        the first one already ``passed`` in this round: the rest was too."""
         for step in _suspended_chain(held):
             if step is None:
                 self._lost_one = True
-            elif (frame := _frame_of(step)) is None:
-                self._open.pop(weakref.ref(step), None)
+                continue
+            seen_as = weakref.ref(step)
+            if seen_as in passed:
+                return
+            passed.add(seen_as)
+            if (frame := _frame_of(step)) is None:
+                self._open.pop(seen_as, None)
             else:
                 self._open[weakref.ref(step, self._note_gone)] = None if _holds_another(step) else frame
 
     def _note_gone(self, reference: weakref.ref[object]) -> None:
         """Called by Python as an object goes. The frame of one that ended is
         let go of here, and its variables with it. One that did not end runs
-        the rest of its cleanup next."""
+        the rest of its cleanup next. Another thread can be the one that
+        dropped it, so it leaves ``_open`` only once the rest is noted."""
         if reference not in self._open:  # it ended, and look_again() had asked
             return
-        frame = self._open.pop(reference)
+        frame = self._open[reference]
         if frame is None:
             self._lost_one = True
         elif not _has_ended(frame):
             self._dropped.append(frame)
+        del self._open[reference]
 
     def look_again(self) -> None:
         """Follow what the last delivery set off. An object still open can
@@ -644,8 +656,9 @@ class _Watched:
         cleanup that awaits a new object each time has no end, so the rounds
         are bounded."""
         for _ in range(_EXIT_DELIVERIES):
+            passed: set[weakref.ref[object]] = set()
             for reference in list(self._open):
-                self._watch(reference())
+                self._watch(reference(), passed)
             dropped, self._dropped = self._dropped, []
             if not dropped:
                 return
@@ -665,7 +678,7 @@ class _Watched:
             return
         held = gc.get_referents(frame)
         for each in filter(_is_native, held):
-            self._watch(each)
+            self._watch(each, set())
         if _is_native(held[-1]):
             _clear(frame)
 
@@ -683,19 +696,28 @@ class _Watched:
         object that awaited it when someone else keeps it: each one is
         asked, and one that could not be read may still run. With no native
         object at all, only a delivery that ``exited`` the object ended it."""
-        return self._lost_one or bool(self._open) if self._native else not exited
+        return bool(self._open or self._dropped or self._lost_one) if self._native else not exited
 
     def clear(self) -> None:
         self._open.clear()
         self._dropped.clear()
 
 
+_ONE_HOLDER = 3
+"""What ``sys.getrefcount`` answers for a variable's object that one other
+holder refers to: that holder, the variable and the call's own argument."""
+
+
 def _clear(frame: types.FrameType) -> None:
+    """Clear ``frame``. A ``locals()`` call left a copy of its variables,
+    which Python 3.11 and 3.12 empty only when ``f_locals`` is read again.
+    That is the dict the call returned, so one that something besides the
+    frame refers to is left as it is: the program may read it later."""
     with contextlib.suppress(RuntimeError):  # still executing
         frame.clear()
-        # A locals() call left a copy of them, which 3.11 and 3.12 drop only
-        # when f_locals is read again.
-        frame.f_locals  # noqa: B018
+        copied = next((each for each in gc.get_referents(frame) if type(each) is dict), None)
+        if copied is not None and sys.getrefcount(copied) == _ONE_HOLDER:
+            frame.f_locals  # noqa: B018
 
 
 def _clear_frames_of_the_close(
@@ -840,7 +862,8 @@ _LAZY_MAY_STILL_RUN = (
     "close it, so the key's record stays unknown: before any settle, make sure "
     "it cannot run (join the thread or await the task that runs it, leave the "
     "handler that caught this error, drop every reference to it, to what it "
-    "awaited and to this error, and call gc.collect() until it returns 0), "
+    "awaited and to this error, then several times over call gc.collect() and "
+    "let a running event loop end what it took over), "
     f"then settle it by what the effect's target shows, {_REJECTED_ONLY_IF}, "
     "while the volume that began the key is open or through the named reconciler"
 )
@@ -951,38 +974,54 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
     because a loop that closes one connection after another stops at the same
     place each time. A retry loop that puts a new object in a variable on
     each pass, or waits inside a ``with`` block it entered on that pass (whose
-    exit is a new object), looks like that one, so only the bound stops it; a
-    loop that makes progress inside one object, such as a list it empties, is
-    stopped here. What stands for each held object is added to ``kept``:
-    Python can give a new object the identity of one that is gone."""
+    exit is a new object), looks like that one, so only the bound stops it. A
+    loop whose progress is inside an object, such as a pool it empties, is
+    stopped here."""
     stops = []
     for step in _suspended_chain(returned):
         if step is not None and (frame := _frame_of(step)) is not None:
-            held = _held_by(step)
-            kept.extend(held)
-            stops.append((frame.f_code, frame.f_lasti, *map(id, held)))
+            identities = [_identity_of(each, kept) for each in _held_by(step)]
+            stops.append((frame.f_code, frame.f_lasti, *identities))
     return tuple(stops)
 
 
-def _held_by(step: object) -> list[object]:
-    """What stands for each object ``step`` refers to, its local variables
-    among them: a weak reference, always the same one for the same object,
-    so that a cleanup that drops a variable and waits for what that releases
-    is not kept waiting. An object Python makes no weak reference to stands
-    for itself, such as a list, except a step, such as ``asend()``: what it
-    drives does. Left out are what ``step`` awaits and its frame: a loop that
-    awaits a new coroutine on each pass has a new one of both."""
+def _held_by(step: object) -> Iterator[object]:
+    """Each object ``step`` refers to, its local variables among them, with
+    what a step such as ``asend()`` drives in place of the step. Left out are
+    what ``step`` awaits and its frame: a loop that awaits a new coroutine on
+    each pass has a new one of both."""
     left_out = {id(_awaited_by(step)), id(_frame_of(step))}
     held = [each for each in _variables_of(step) if id(each) not in left_out]
-    behind = [gc.get_referents(each) if _is_step(each) else [each] for each in held]
-    return [_stand_in(each) for each in itertools.chain.from_iterable(behind)]
+    return itertools.chain.from_iterable(gc.get_referents(each) if _is_step(each) else [each] for each in held)
 
 
-def _stand_in(held: object) -> object:
-    try:
-        return weakref.ref(held)
-    except TypeError:
-        return held
+_PLAIN_TYPES = (int, float, complex, str, bytes, bool, types.NoneType)
+"""Types whose objects refer to nothing, now or later."""
+
+
+def _identity_of(held: object, kept: list[object]) -> int:
+    """A number that stays the same for as long as a cleanup holds ``held``,
+    and that no other object it holds later gets.
+
+    Python gives a new object the identity of one that is gone, so what the
+    number belongs to goes into ``kept``. That is never ``held`` itself: the
+    cleanup may drop it and wait for what that releases, which can be behind
+    an ``enumerate()`` or in a list. It is a weak reference, always the same
+    one for the same object. An object that takes none, such as a list, gets
+    a new number each time, as if the cleanup had made progress. A plain
+    value leads to nothing, so it is kept. An error is not, and its number
+    can come back: a retry loop that only handles a new error on each pass
+    made no progress."""
+    if issubclass(type(held), BaseException):
+        return id(held)
+    stands_for_it = held
+    if not any(type(held) is plain for plain in _PLAIN_TYPES):
+        try:
+            stands_for_it = weakref.ref(held)
+        except TypeError:
+            stands_for_it = object()
+    kept.append(stands_for_it)
+    return id(stands_for_it)
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
