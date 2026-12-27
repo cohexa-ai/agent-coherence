@@ -2767,6 +2767,20 @@ def _cleanup_raises_from_a_thread_that_held_one(ran: list[str], kept: list[Any])
     return _cleanup_puts_one_in(put, ran)
 
 
+def _cleanup_fails_in_a_function_that_uses_one(ran: list[str], kept: list[Any]) -> object:
+    def put(held: object) -> None:
+        def attempt() -> None:
+            raise ValueError(f"cleanup failed with {held!r} open")
+
+        try:
+            attempt()
+        except ValueError as failure:
+            kept.append(failure)
+            raise
+
+    return _cleanup_puts_one_in(put, ran)
+
+
 def _run_what_is_left(kept: list[Any]) -> None:
     """Step what an effect kept, or drop the error it kept."""
     left = kept.pop()
@@ -2787,6 +2801,7 @@ def _run_what_is_left(kept: list[Any]) -> None:
         _cleanup_stashes_one,
         _cleanup_raises_with_one_in_its_args,
         _cleanup_raises_from_a_thread_that_held_one,
+        _cleanup_fails_in_a_function_that_uses_one,
     ],
 )
 def test_what_the_gate_does_not_see_can_run_after_a_refusal_that_says_closed(

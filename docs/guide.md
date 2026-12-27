@@ -10896,8 +10896,9 @@ on either way. So can what `gate()` does not see, whichever text you get:
   an `async for` or an `async with` over a `contextlib.asynccontextmanager`.
   An event loop can close such a one later, and its cleanup then runs in
   full;
-- one the cleanup started and put anywhere but a function's local variable,
-  such as an error's arguments, a list or a reference cycle;
+- one the cleanup started and put anywhere but a function's own local
+  variable, such as an error's arguments, a list, a reference cycle or a
+  variable an inner function uses too;
 - one reached through an object that is neither a coroutine nor a generator,
   such as `map` or a wrapper class with its own iterator.
 
