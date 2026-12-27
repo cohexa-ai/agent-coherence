@@ -10484,7 +10484,9 @@ records which inputs to declare, where each one's history lives, and what
 `decided_at` holds.
 
 **The two files.** Each is a UTF-8 CSV file with a header row, comma
-separated, with standard quoting; a byte-order mark is accepted. Header names
+separated, with standard quoting; a byte-order mark is accepted. Empty lines
+are skipped, before the header row as between rows; a line holding only
+spaces is a row, so as a first line it is read as the header. Header names
 match after trimming spaces, in any letter case. Other columns may be present
 and are not used.
 
@@ -10629,9 +10631,12 @@ every change in it, so over an empty changes file it counts every input
 | Exit code | Meaning |
 |---|---|
 | `0` | The report was written, whatever the counts |
-| `1` | Internal error. stderr names only the error's type, and stdout is empty |
-| `2` | Usage error |
+| `1` | Internal error. stderr names only the error's type, and stdout is empty. Also `1` when stdout cannot take the report, because it is closed or its reader left: stderr then says `cannot write the report to stdout` |
+| `2` | Usage error. stderr names flags only, never a value or an argument the command does not take |
 | `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a field longer than the CSV field limit (131,072 characters), a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+
+On POSIX systems Ctrl-C prints `interrupted` to stderr and ends the command
+by SIGINT, as Python ends on an uncaught interrupt, so a shell reports `130`.
 
 **Limits.**
 

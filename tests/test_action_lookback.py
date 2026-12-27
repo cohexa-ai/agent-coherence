@@ -11,9 +11,13 @@ to a boolean before asserting, so a failure message never prints what leaked.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -79,6 +83,13 @@ def _assert_stderr(err: str, expected: str) -> None:
                   "--history-until", "2026-02-01T00:00:00Z"], id="since-with-no-utc-form"),
     pytest.param(["--input", "zq-limit", "--history-since", "2026-01-01T00:00:00",
                   "--history-until", "2026-02-01T00:00:00Z"], id="since-without-offset"),
+    pytest.param(["--input", "zq-limit", "zq-stray"], id="stray-value"),
+    pytest.param(["zq-first", "--input", "zq-limit"], id="stray-value-first"),
+    pytest.param(["--input", "zq-limit", "--", "zq-stray"], id="stray-value-after-double-dash"),
+    pytest.param(["--input", "zq-limit", "--include-names=zq-yes"], id="value-for-a-flag-that-takes-none"),
+    pytest.param(["--input", "zq-limit", "--zq-flag=zq-value"], id="unknown-flag-with-a-value"),
+    pytest.param(["--inp=zq-limit"], id="abbreviated-flag-with-a-value"),
+    pytest.param(["--input", "zq-limit", "-zq-x"], id="unknown-short-flag"),
 ])
 def test_usage_errors_exit_2_with_nothing_on_stdout(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str],
@@ -90,6 +101,35 @@ def test_usage_errors_exit_2_with_nothing_on_stdout(
     _assert_no_fixture_value(err)
 
 
+@pytest.mark.parametrize(("extra", "reason"), [
+    pytest.param(["--input", "zq-limit", "zq-stray"], "unrecognized arguments", id="stray-value"),
+    pytest.param(["--input", "zq-limit", "--zq-flag=zq-value"], "unrecognized arguments", id="unknown-flag"),
+    pytest.param(["--input", "zq-limit", "--include-names=zq-yes"], "argument --include-names: invalid value",
+                 id="value-for-a-flag-that-takes-none"),
+    pytest.param([], "declare at least one input with --input or --global-input", id="own-message"),
+    pytest.param(["--input"], "argument --input: expected one argument", id="flag-without-its-value"),
+    pytest.param(["--input", "zq-limit", "--history-since", "soon", "--history-until", "2026-02-01T00:00:00Z"],
+                 "argument --history-since: not a time with an offset, such as 2026-01-01T00:00:00Z",
+                 id="span-flag-type-error"),
+])
+def test_a_usage_error_names_flags_but_never_a_typed_value(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: list[str], reason: str,
+) -> None:
+    code, out, err = _run(capsys, _files(tmp_path) + extra)
+    assert code == 2
+    assert out == ""
+    matches = err.splitlines()[-1] == f"{PROG}: error: {reason}"
+    assert matches, f"the usage error is not {reason!r}"
+
+
+def test_a_missing_required_flag_is_named(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = _run(capsys, ["--input", "zq-limit"])
+    assert code == 2
+    assert out == ""
+    matches = err.splitlines()[-1] == f"{PROG}: error: the following arguments are required: --actions, --changes"
+    assert matches, "the usage error does not name the missing flags"
+
+
 def test_span_flags_accept_every_offset_form(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     span = ["--history-since", "2026-01-01 00:00:00-05", "--history-until", "2026-02-01T00:00+0000"]
     code, out, err = _run(capsys, _files(tmp_path) + ["--input", "zq-limit"] + span)
@@ -99,7 +139,7 @@ def test_span_flags_accept_every_offset_form(tmp_path: Path, capsys: pytest.Capt
 
 def test_the_console_script_is_declared() -> None:
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["scripts"][PROG] == "ccs.cli.action_lookback:main"
+    assert project["scripts"][PROG] == "ccs.cli.action_lookback:console_main"
 
 
 # --- unreadable input files ---------------------------------------------------------------------
@@ -174,6 +214,50 @@ def test_a_trailing_blank_line_is_skipped(tmp_path: Path, capsys: pytest.Capture
     assert padded == plain
 
 
+@pytest.mark.parametrize("role", ["actions", "changes"])
+@pytest.mark.parametrize(("lead", "bom"), [
+    pytest.param("\n", False, id="blank-line"),
+    pytest.param("\r\n", False, id="crlf-blank-line"),
+    pytest.param("\n\n", False, id="two-blank-lines"),
+    pytest.param("\n", True, id="blank-line-after-a-byte-order-mark"),
+])
+def test_blank_lines_before_the_header_are_skipped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], role: str, lead: str, bom: bool,
+) -> None:
+    flags = ["--input", "zq-limit"] + SPAN
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "padded").mkdir()
+    code, plain, _ = _run(capsys, _files(tmp_path / "plain") + flags)
+    assert code == 0
+    padded_files = _files(tmp_path / "padded")
+    original = SMALL_ACTIONS if role == "actions" else SMALL_CHANGES
+    _write(tmp_path / "padded" / f"{role}.csv", lead + original, bom=bom)
+    code, padded, err = _run(capsys, padded_files + flags)
+    assert code == 0
+    assert err == ""
+    assert padded == plain
+
+
+def test_a_bad_row_after_a_leading_blank_line_names_its_own_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    actions = "\n" + SMALL_ACTIONS + "zq-op-2,zq-acct-2,2026-01-11T10:00:00Z\n"
+    code, out, err = _run(capsys, _files(tmp_path, actions) + ["--input", "zq-limit"])
+    assert code == 4
+    assert out == ""
+    _assert_stderr(err, "actions file: has a row with the wrong number of fields at line 4")
+
+
+def test_a_first_line_of_spaces_is_a_row_and_is_read_as_the_header(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Only a line with no characters is blank: a line of spaces is a row, as it is between rows.
+    code, out, err = _run(capsys, _files(tmp_path, "   \n" + SMALL_ACTIONS) + ["--input", "zq-limit"])
+    assert code == 4
+    assert out == ""
+    _assert_stderr(err, "actions file: has no operation_id column")
+
+
 def test_blank_header_cells_name_columns_that_are_not_used(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     actions = ("operation_id,record_key,decided_at,fired_at,,\n"
                "zq-op-1,zq-acct-1,2026-01-10T10:00:00Z,2026-01-10T11:00:00Z,,\n")
@@ -198,6 +282,102 @@ def test_an_internal_error_exits_1_naming_only_the_error_type(
     assert is_empty, "stdout is not empty"
     _assert_no_fixture_value(err)
     _assert_stderr(err, "internal error (RuntimeError)")
+
+
+# --- closed streams and Ctrl-C, in a child process ----------------------------------------------
+
+# A closed stdout, a reader that left and an interrupt act at interpreter exit, which an in-process call to
+# ``main`` never reaches. The child runs the function pyproject declares for the command.
+CONSOLE_RUN = r"""
+import importlib, sys
+sys.path.insert(0, sys.argv.pop(1))
+module, _, name = sys.argv.pop(1).partition(":")
+sys.exit(getattr(importlib.import_module(module), name)())
+"""
+POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="closes descriptors with a POSIX shell and sends SIGINT")
+
+
+def _console_argv(argv: list[str]) -> list[str]:
+    entry = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"][PROG]
+    return [sys.executable, "-I", "-S", "-B", "-c", CONSOLE_RUN, str(REPO / "src"), entry, *argv]
+
+
+def _with_closed(fd: int, argv: list[str]) -> list[str]:
+    return ["/bin/sh", "-c", f'exec "$@" {fd}>&-', "sh", *argv]
+
+
+@POSIX_ONLY
+def test_a_closed_stdout_exits_1_with_one_fixed_line(tmp_path: Path) -> None:
+    argv = _console_argv(_files(tmp_path) + ["--input", "zq-limit"])
+    result = subprocess.run(_with_closed(1, argv), stderr=subprocess.PIPE, text=True, timeout=120)
+    assert result.returncode == 1
+    _assert_stderr(result.stderr, "cannot write the report to stdout")
+
+
+@POSIX_ONLY
+def test_a_reader_that_left_before_the_report_exits_1_with_one_fixed_line(tmp_path: Path) -> None:
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        child = subprocess.Popen(_console_argv(_files(tmp_path) + ["--input", "zq-limit"]), stdout=write_end,
+                                 stderr=subprocess.PIPE, text=True)
+    finally:
+        os.close(write_end)
+    try:
+        _, err = child.communicate(timeout=120)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    assert child.returncode == 1
+    _assert_stderr(err, "cannot write the report to stdout")
+
+
+@POSIX_ONLY
+def test_a_closed_stderr_keeps_stdout_empty_when_a_file_cannot_be_read(tmp_path: Path) -> None:
+    actions = SMALL_ACTIONS + "zq-op-2,zq-acct-2,2026-01-11T10:00:00Z\n"
+    argv = _console_argv(_files(tmp_path, actions) + ["--input", "zq-limit"])
+    result = subprocess.run(_with_closed(2, argv), stdout=subprocess.PIPE, text=True, timeout=120)
+    assert result.returncode == 4
+    is_empty = result.stdout == ""
+    assert is_empty, "stdout is not empty"
+
+
+def _open_once_read(fifo: Path, child: subprocess.Popen[str]) -> int:
+    """Open ``fifo`` to write once ``child`` holds it open to read: from then on the child is inside the run."""
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:  # ENXIO: no reader yet
+            if exc.errno != errno.ENXIO or child.poll() is not None or time.monotonic() > deadline:
+                raise
+        time.sleep(0.01)
+
+
+@POSIX_ONLY
+def test_ctrl_c_prints_one_line_and_ends_the_run_by_sigint(tmp_path: Path) -> None:
+    # The actions file is a FIFO nothing writes to, so the child waits inside its read until the signal.
+    fifo = tmp_path / "actions.csv"
+    os.mkfifo(fifo)
+    changes = _write(tmp_path / "changes.csv", SMALL_CHANGES)
+    argv = _console_argv(["--actions", str(fifo), "--changes", str(changes), "--input", "zq-limit"])
+    child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        writer = _open_once_read(fifo, child)
+        try:
+            child.send_signal(signal.SIGINT)
+            out, err = child.communicate(timeout=120)
+        finally:
+            os.close(writer)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    # Ended by the signal, as an uncaught interrupt ends Python: a shell reports 130.
+    assert child.returncode == -signal.SIGINT
+    assert out == ""
+    _assert_stderr(err, "interrupted")
 
 
 # --- the known-answer fixture -------------------------------------------------------------------
