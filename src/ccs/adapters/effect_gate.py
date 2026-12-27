@@ -468,8 +468,6 @@ _LAZY_MAY_STILL_RUN = (
 
 
 def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
-    """The refusal of a lazy object ``effect`` returned, with its recovery:
-    one text when the gate ended it, another when it may still run."""
     tail = _LAZY_MAY_STILL_RUN if may_still_run else _LAZY_CLOSED
     return TypeError(_LAZY_RETURNED.format(kind=type(returned).__name__) + tail)
 
@@ -508,7 +506,6 @@ def _no_exits(awaitable: object) -> _ExitSteps:
 
 
 def _thrown_exits(stepper: object) -> _ExitSteps:
-    """``GeneratorExit`` thrown where ``stepper`` is suspended, each time."""
     return itertools.repeat(functools.partial(stepper.throw, GeneratorExit))  # type: ignore[attr-defined]
 
 
