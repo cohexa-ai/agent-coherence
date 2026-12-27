@@ -47,16 +47,19 @@ policy does not cover, such as deletes and replication.
   begin only after a forward move of the version or the ownership generation,
   which stores nothing. With a key, `effect` must do its work when called: a
   coroutine, generator or async generator function is refused before
-  anything is read; when a plain function returns one of those objects,
-  `gate()` closes it, so an unstarted one never runs, raises `TypeError` and
-  leaves the key's record `unknown`. When the call begins a record and does
-  not run the effect under it, as when the record is not durable, look for
-  the effect at its target, whatever key it went under, before settling the
-  key: the store that admitted the key may have lost an earlier attempt that
-  fired. Without the keywords,
-  `gate()` is unchanged. The guide's [`gate()`](docs/guide.md#with-a-key)
-  section describes the states and what to do in each, and what a key does
-  not prove.
+  anything is read; when a plain function returns one of those objects or
+  another awaitable that is not a future or a task, `gate()` raises
+  `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
+  generator or async generator first, so one nothing started never runs. One
+  `gate()` cannot end, such as an awaitable with only `__await__` or one
+  another thread or task is running, may still run after it raised, and the
+  `TypeError` says so: make sure it cannot run before you settle the key.
+  When the call begins a record and does not run the effect under it, as when
+  the record is not durable, look for the effect at its target, whatever key
+  it went under, before settling the key: the store that admitted the key may
+  have lost an earlier attempt that fired. Without the keywords, `gate()` is
+  unchanged. The guide's [`gate()`](docs/guide.md#with-a-key) section
+  describes the states and what to do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input
@@ -79,6 +82,13 @@ policy does not cover, such as deletes and replication.
 
 ### Fixed
 
+- **`swg_effect_begin` no longer tells an agent to fire on a record that
+  would not survive a restart.** Its answer for a `durable: false` admission
+  said to fire the effect once now. It now says not to fire, to look for the
+  effect at its target first, to settle the key or report it, and after a
+  `rejected` settle to tell the user or host the effect was not fired. A
+  coordinator on the in-memory registry or a SQLite store kept in memory
+  answers `durable: false` to every begin.
 - **No policy entry stops the policy loading, whatever its value.** An
   entry that is not a string is recorded by its type name, such as `<int>`,
   and never converted to text. A file holding a value PyYAML's safe

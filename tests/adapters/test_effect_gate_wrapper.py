@@ -17,6 +17,7 @@ sleep.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import copy
 import functools
@@ -26,11 +27,15 @@ import inspect
 import json
 import os
 import pickle
+import sys
+import threading
 import time
+import types
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -1949,10 +1954,24 @@ def test_a_keyed_coroutine_or_generator_function_is_refused_before_anything_is_r
     stub = _KeyedStub([])
     decided: list[bytes] = []
 
-    with pytest.raises(TypeError, match="coroutine or generator function"):
+    with pytest.raises(TypeError, match="coroutine, generator or async generator function"):
         gate(stub, "p", decide=decided.append, effect=effect, **_KEYS)
 
     assert (decided, stub.begins) == ([], [])
+
+
+def test_an_async_generator_function_is_refused_with_the_whole_message() -> None:
+    async def deliver(decision: str) -> AsyncIterator[None]:  # pragma: no cover - never called
+        yield
+
+    with pytest.raises(TypeError) as refused:
+        gate(_KeyedStub([]), "p", decide=lambda d: "send", effect=deliver, **_KEYS)
+
+    assert str(refused.value) == (
+        "gate() with idempotency_key= drops what effect= returns, so effect= "
+        "must do its work when called; it is a coroutine, generator or async "
+        "generator function, whose call runs none of it. Nothing was read or begun"
+    )
 
 
 @pytest.mark.parametrize(
@@ -2019,8 +2038,8 @@ def _started(stream: AsyncIterator[None]) -> AsyncIterator[None]:
 def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_raises() -> None:
     """One the effect drove to its first ``yield`` may await in its cleanup,
     which needs an event loop the gate does not run: the await gets
-    ``GeneratorExit``, so the cleanup ends before the gate raises, on every
-    Python version, and none of it runs later."""
+    ``GeneratorExit``, so the cleanup ends before the gate raises, on each
+    Python version checked (3.11 to 3.13), and none of it runs later."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     ran: list[str] = []
     kept: list[AsyncIterator[None]] = []
@@ -2041,12 +2060,14 @@ def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_
         kept.append(_started(deliver()))
         return kept[0]
 
+    gc.collect()  # so no earlier test's garbage can warn inside the window
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with pytest.raises(TypeError, match="may have done work"):
+        with pytest.raises(TypeError, match="may have done work") as refused:
             gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
         ended = list(ran)
         assert kept[0].ag_frame is None  # type: ignore[attr-defined]
+        assert str(refused.value) == _closed_text("async_generator")
         with contextlib.suppress(RuntimeError):  # 3.10 and 3.11 still mark it running
             asyncio.run(_drain(kept[0]))
         kept.clear()
@@ -2103,30 +2124,889 @@ def _started_sync(stream: Iterator[None]) -> Iterator[None]:
     return stream
 
 
-@pytest.mark.parametrize(
-    ("make", "start", "cause"),
+@types.coroutine
+def _pause() -> Iterator[None]:
+    """Suspend once without an event loop, as an await of real I/O does."""
+    yield
+
+
+def _started_coroutine(coroutine: Coroutine[Any, Any, None]) -> Coroutine[Any, Any, None]:
+    """``coroutine`` driven to its first suspension, as an effect could drive it."""
+    coroutine.send(None)
+    return coroutine
+
+
+def _frame_of(lazy: object) -> object:
+    """The frame of a coroutine, generator or async generator; ``None`` once it ended."""
+    for attribute in ("cr_frame", "gi_frame", "ag_frame"):
+        if hasattr(lazy, attribute):
+            return getattr(lazy, attribute)
+    raise AssertionError(f"{lazy!r} has no frame")
+
+
+def _closed_text(kind: str) -> str:
+    """The refusal of a lazy object the gate closed, frozen here so that no
+    change to the source's wording passes unseen."""
+    return (
+        "gate() with idempotency_key= drops what effect= returns, so effect= must "
+        f"do its work when called; it returned '{kind}', which gate() closed. "
+        "effect= may have done work before it returned or while gate() closed "
+        "it, and work it handed to a task, a thread or an executor may still be "
+        "running, so the key's record stays unknown: settle it by what the "
+        "effect's target shows once that work can have finished, rejected only "
+        "if the target shows it did not happen and cannot still happen"
+    )
+
+
+def _may_still_run_text(kind: str) -> str:
+    """The refusal of a lazy object the gate could not end, frozen here."""
+    return (
+        "gate() with idempotency_key= drops what effect= returns, so effect= must "
+        f"do its work when called; it returned '{kind}', which gate() could not "
+        "close, so it may still be running. effect= may have done work before it "
+        "returned or while gate() tried to close it, so the key's record stays "
+        "unknown: before any settle, make sure it cannot run (join the thread or "
+        "await the task that runs it, leave the handler that caught this error, "
+        "and drop every reference to it and to this error), then settle it by "
+        "what the effect's target shows, rejected only if the target shows it "
+        "did not happen and cannot still happen, while the volume that began the "
+        "key is open or through the named reconciler"
+    )
+
+
+def _refusal_of(lazy: object) -> TypeError:
+    """The ``TypeError`` a keyed gate raises when ``effect`` returns
+    ``lazy``, after exactly one begin."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    with pytest.raises(TypeError) as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda d: lazy, **_KEYS)
+    assert len(stub.begins) == 1
+    return refused.value
+
+
+def test_an_unstarted_coroutine_is_refused_with_the_closed_text() -> None:
+    ran: list[str] = []
+
+    refused = _refusal_of(_coroutine_that_records(ran))
+
+    assert (str(refused), refused.__cause__, ran) == (_closed_text("coroutine"), None, [])
+
+
+def test_a_coroutine_the_effect_started_ends_its_awaiting_cleanup_inside_the_gate() -> None:
+    """A coroutine the effect drove to an ``await`` may await again in its
+    cleanup. The gate delivers ``GeneratorExit`` there too, so the cleanup
+    ends inside the gate and the kept coroutine cannot run any of it later."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        finally:
+            await _pause()
+            ran.append("cleaned up")
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+
+    assert (kept.cr_frame, ran) == (None, [])  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        kept.send(None)
+    assert ran == []
+
+
+def test_a_cleanup_that_awaits_twice_ends_at_its_first_await() -> None:
+    """The second ``GeneratorExit`` lands at the cleanup's first ``await``:
+    the cleanup ends there, it does not complete, and nothing after that
+    ``await`` runs, inside the gate or later."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        finally:
+            await _pause()
+            ran.append("between")
+            await _pause()
+            ran.append("after")
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+    gc.collect()
+
+    assert (kept.cr_frame, ran) == (None, [])  # type: ignore[attr-defined]
+
+
+def test_nested_cleanups_of_a_started_coroutine_each_end_inside_the_gate() -> None:
+    """Each nested cleanup that awaits gets its own ``GeneratorExit``."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            try:
+                await _pause()
+            finally:
+                ran.append("inner cleanup")
+                await _pause()
+        finally:
+            ran.append("outer cleanup")
+            await _pause()
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+
+    assert (kept.cr_frame, ran) == (None, ["inner cleanup", "outer cleanup"])  # type: ignore[attr-defined]
+
+
+async def _suspends_in_cleanup(times: int) -> None:
+    try:
+        await _pause()
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                await _pause()
+
+
+async def _suspends_in_async_cleanup(times: int) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                await _pause()
+
+
+def _suspends_in_sync_cleanup(times: int) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                yield
+
+
+_CLEANUPS_THAT_SUSPEND = pytest.mark.parametrize(
+    ("make", "start"),
     [
-        (_ignores_generator_exit, _started_sync, RuntimeError),
-        (_awaits_after_generator_exit, _started, RuntimeError),
-        (_cleanup_raises, _started, ValueError),
-        (_cleanup_cancelled, _started, asyncio.CancelledError),
-        (_cleanup_cancelled_sync, _started_sync, asyncio.CancelledError),
+        (_suspends_in_cleanup, _started_coroutine),
+        (_suspends_in_async_cleanup, _started),
+        (_suspends_in_sync_cleanup, _started_sync),
     ],
-    ids=[
-        "generator-ignores-exit",
-        "async-generator-ignores-exit",
-        "cleanup-raises",
-        "async-cleanup-cancelled",
-        "generator-cleanup-cancelled",
+    ids=["coroutine", "async-generator", "generator"],
+)
+
+
+@_CLEANUPS_THAT_SUSPEND
+def test_a_cleanup_that_suspends_seven_more_times_ends_inside_the_gate(
+    make: Callable[[int], Any], start: Callable[[Any], Any]
+) -> None:
+    """The gate delivers ``GeneratorExit`` up to eight times: one where the
+    object is suspended, then one at each later suspension of its cleanup."""
+    kept = start(make(7))
+
+    refused = _refusal_of(kept)
+
+    assert (_frame_of(kept), refused.__cause__) == (None, None)
+    assert str(refused) == _closed_text(type(kept).__name__)
+
+
+@_CLEANUPS_THAT_SUSPEND
+def test_a_cleanup_that_suspends_eight_more_times_is_refused_as_ignoring_generator_exit(
+    make: Callable[[int], Any], start: Callable[[Any], Any]
+) -> None:
+    """Past the eighth delivery the gate stops, as ``generator.close()``
+    does for a generator that ignores ``GeneratorExit``: the object is left
+    suspended, and the refusal's cause names its type."""
+    kept = start(make(8))
+
+    refused = _refusal_of(kept)
+
+    assert _frame_of(kept) is not None
+    assert type(refused.__cause__) is RuntimeError
+    assert str(refused.__cause__) == f"{type(kept).__name__} ignored GeneratorExit"
+    assert str(refused) == _may_still_run_text(type(kept).__name__)
+
+
+def test_a_cleanup_that_catches_generator_exit_and_returns_is_ended_with_no_cause() -> None:
+    """A cleanup may end by returning; that ends the object as well."""
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        except GeneratorExit:
+            return
+
+    kept = _started_coroutine(deliver())
+
+    refused = _refusal_of(kept)
+
+    assert (kept.cr_frame, refused.__cause__) == (None, None)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("make", "start", "ran_inside"),
+    [(_ignores_generator_exit, _started_sync, ["ran on"]), (_awaits_after_generator_exit, _started, [])],
+    ids=["generator", "async-generator"],
+)
+def test_a_cleanup_that_catches_generator_exit_once_is_ended_inside_the_gate(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], ran_inside: list[str]
+) -> None:
+    """A cleanup that catches the first ``GeneratorExit`` and suspends again
+    gets the next one there, so it ends inside the gate, with no cause, and
+    nothing of it runs later."""
+    ran: list[str] = []
+    kept = start(make(ran))
+
+    refused = _refusal_of(kept)
+    inside = list(ran)
+    gc.collect()
+
+    assert (_frame_of(kept), refused.__cause__, inside, ran) == (None, None, ran_inside, ran_inside)
+
+
+def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPython closes an awaited inner coroutine only once. When its cleanup
+    awaits again, the outer frame ends and the inner is finalized when its
+    last reference goes. The close's error keeps the outer frame's locals,
+    so the gate clears that error's frames: the inner's last cleanup runs
+    inside the gate, nothing runs after the caller drops the error, and the
+    finalizer's report is an unraisable exception, not an error."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    async def inner() -> None:
+        try:
+            try:
+                await _pause()
+            finally:
+                await _pause()
+        finally:
+            ran.append("inner cleanup")
+            await _pause()
+            ran.append("inner cleanup tail")
+
+    async def outer() -> None:
+        awaited = inner()
+        await awaited
+
+    kept = _started_coroutine(outer())
+    refused = _refusal_of(kept)
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    assert str(refused) == _closed_text("coroutine")  # the frame decides, not the cause
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], RuntimeError)
+    assert (kept.cr_frame, ran, reported) == (None, ["inner cleanup"], ["coroutine ignored GeneratorExit"])  # type: ignore[attr-defined]
+
+
+async def _inner_that_ignores_exit(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("inner cleanup")
+        await _pause()
+        ran.append("inner cleanup tail")
+
+
+def _give_up(held: object) -> None:
+    raise ValueError("cleanup failed")
+
+
+async def _held_by_a_plain_call(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+
+
+async def _held_by_an_awaited_coroutine(ran: list[str]) -> None:
+    async def awaited() -> None:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        try:
+            await _pause()
+        finally:
+            raise ValueError(f"cleanup failed with {held!r} open")
+
+    await awaited()
+
+
+@pytest.mark.parametrize(
+    "outer_of",
+    [_held_by_a_plain_call, _held_by_an_awaited_coroutine],
+    ids=["plain-call", "awaited-coroutine"],
+)
+def test_an_inner_coroutine_only_the_close_errors_frames_held_ends_inside_the_gate(
+    outer_of: Callable[[list[str]], Coroutine[Any, Any, None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The close error's frames are cleared, a plain call's and those of the
+    coroutines the effect's object was suspended in: an inner coroutine only
+    such a frame still held runs its last cleanup inside the gate, not when
+    the caller drops the error."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    refused = _refusal_of(_started_coroutine(outer_of(ran)))
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], ValueError)
+    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+
+
+async def _wrapped_as_a_cause(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError as failure:
+            wrapped = failure
+        raise RuntimeError("cleanup failed") from wrapped
+
+
+async def _wrapped_while_handling(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError:
+            raise RuntimeError("cleanup failed")  # the error it handled is its context
+
+
+async def _wrapped_in_a_group(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError as failure:
+            wrapped = failure
+        raise ExceptionGroup("cleanup failed", [wrapped])
+
+
+@pytest.mark.parametrize(
+    ("outer_of", "raised"),
+    [
+        (_wrapped_as_a_cause, RuntimeError),
+        (_wrapped_while_handling, RuntimeError),
+        (_wrapped_in_a_group, ExceptionGroup),
     ],
+    ids=["as-a-cause", "while-handling", "in-a-group"],
+)
+def test_an_inner_coroutine_an_error_the_cleanup_wrapped_held_ends_inside_the_gate(
+    outer_of: Callable[[list[str]], Coroutine[Any, Any, None]],
+    raised: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The frames of an error the cleanup raised from, raised while handling,
+    or grouped are cleared too: an inner coroutine only such a frame held
+    runs its last cleanup inside the gate, not when the caller drops the
+    refusal."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    refused = _refusal_of(_started_coroutine(outer_of(ran)))
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], raised)
+    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+
+
+async def _raises_from(saved: BaseException) -> None:
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from saved
+
+
+def _raise_with_a_local() -> None:
+    kept = "the caller's"
+    raise LookupError(kept)
+
+
+def test_a_cleanup_failure_leaves_the_frames_of_the_error_the_caller_is_handling() -> None:
+    """Only errors the close raised are cleared: the error the caller was
+    handling when it called the gate keeps its frames, though the cleanup
+    raised from an error whose context it is."""
+    try:
+        _raise_with_a_local()
+    except LookupError as handled:
+        try:
+            raise KeyError("saved")
+        except KeyError as failure:
+            saved = failure
+        refused = _refusal_of(_started_coroutine(_raises_from(saved)))
+        assert handled.__traceback__ is not None and handled.__traceback__.tb_next is not None
+        frame = handled.__traceback__.tb_next.tb_frame
+
+        assert (type(refused.__cause__), frame.f_locals) == (RuntimeError, {"kept": "the caller's"})
+
+
+async def _raises_errors_that_cause_each_other() -> None:
+    try:
+        await _pause()
+    finally:
+        first, second = ValueError("first"), ValueError("second")
+        first.__cause__, second.__cause__ = second, first
+        raise first
+
+
+def test_a_cleanup_error_whose_causes_form_a_cycle_is_refused() -> None:
+    """Each chained error's frames are cleared once, so a chain that loops
+    back on itself still ends in the refusal."""
+    refused = _refusal_of(_started_coroutine(_raises_errors_that_cause_each_other()))
+
+    assert (str(refused), str(refused.__cause__)) == (_closed_text("coroutine"), "first")
+
+
+def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() -> None:
+    """The gate reads the frames of what it closes, and drops them inside
+    the call: what the closed coroutine's frame held is released there, not
+    when the caller drops the error."""
+    released: list[str] = []
+
+    class Held:
+        def __del__(self) -> None:
+            released.append("released")
+
+    async def body() -> None:
+        held = Held()
+        await _pause()
+        released.append(f"never reached with {held!r}")
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = list(released)
+    del refused
+    gc.collect()
+
+    assert (inside, released) == (["released"], ["released"])
+
+def _generator_worker(saved: list[BaseException], ran: list[str]) -> Iterator[None]:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            yield
+    finally:
+        ran.append("worker cleanup")
+
+
+async def _coroutine_worker(saved: list[BaseException], ran: list[str]) -> None:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            await _pause()
+    finally:
+        ran.append("worker cleanup")
+
+
+async def _async_generator_worker(saved: list[BaseException], ran: list[str]) -> AsyncIterator[None]:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            yield
+    finally:
+        ran.append("worker cleanup")
+
+
+def _step_worker(worker: object) -> None:
+    """One more step of a worker that must still be suspended, not closed."""
+    if isinstance(worker, types.AsyncGeneratorType):
+        with pytest.raises(StopIteration):
+            worker.__anext__().send(None)
+    elif isinstance(worker, types.GeneratorType):
+        next(worker)
+    else:
+        worker.send(None)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "worker_of",
+    [_generator_worker, _coroutine_worker, _async_generator_worker],
+    ids=["generator", "coroutine", "async-generator"],
+)
+def test_a_cleanup_that_raises_an_error_a_suspended_worker_kept_leaves_that_worker_running(
+    worker_of: Callable[[list[BaseException], list[str]], object],
+) -> None:
+    """An error the cleanup raises can carry the frame of a generator or
+    coroutine still suspended elsewhere, where it was first raised. The gate
+    clears only its own frames of that kind, so the worker is not closed."""
+    saved: list[BaseException] = []
+    ran: list[str] = []
+    worker = worker_of(saved, ran)
+    _step_worker(worker)
+
+    async def effect_body() -> None:
+        try:
+            await _pause()
+        finally:
+            raise saved[0]
+
+    refused = _refusal_of(_started_coroutine(effect_body()))
+    _step_worker(worker)
+
+    assert (str(refused), refused.__cause__, ran) == (_closed_text("coroutine"), saved[0], [])
+
+
+def test_work_a_started_coroutine_handed_to_a_task_runs_after_the_gate_raised() -> None:
+    """The gate ends the coroutine it was given, not work that coroutine
+    handed to a task before it was closed: that task still runs."""
+    ran: list[str] = []
+
+    async def work() -> None:
+        ran.append("task ran")
+
+    async def deliver(tasks: list[asyncio.Task[None]]) -> None:
+        tasks.append(asyncio.get_running_loop().create_task(work()))
+        await _pause()
+
+    async def main() -> tuple[object, list[str]]:
+        tasks: list[asyncio.Task[None]] = []
+        kept = _started_coroutine(deliver(tasks))
+        _refusal_of(kept)
+        ended = (kept.cr_frame, list(ran))  # type: ignore[attr-defined]
+        await tasks[0]
+        return ended
+
+    assert asyncio.run(main()) == (None, [])
+    assert ran == ["task ran"]
+
+
+class _ClassRaises:
+    """A value whose ``__class__`` raises, so any type check on it does."""
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:  # type: ignore[override]
+        raise ValueError("no class")
+
+
+def test_a_returned_value_whose_type_check_raises_propagates_as_itself() -> None:
+    """Only the close of a lazy object is guarded: an error from telling what
+    ``effect`` returned reaches the caller as itself, after the one begin."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+    with pytest.raises(ValueError, match="no class"):
+        gate(stub, "p", decide=lambda d: "send", effect=lambda d: _ClassRaises(), **_KEYS)
+
+    assert len(stub.begins) == 1
+
+
+def test_a_generator_another_thread_is_running_is_refused_with_the_closes_error() -> None:
+    """A generator another thread is executing cannot be closed; the close's
+    ``ValueError`` is the cause, and the body runs on once that thread does."""
+    started, release = threading.Event(), threading.Event()
+    ran: list[str] = []
+
+    def body() -> Iterator[None]:
+        started.set()
+        release.wait(5)
+        ran.append("ran on")
+        yield
+
+    kept = body()
+    runner = threading.Thread(target=next, args=(kept,))
+    runner.start()
+    started.wait(5)
+    refused = _refusal_of(kept)
+    alive = kept.gi_frame is not None  # type: ignore[attr-defined]
+    release.set()
+    runner.join(5)
+
+    assert (type(refused.__cause__), alive, ran) == (ValueError, True, ["ran on"])
+    assert str(refused) == _may_still_run_text("generator")
+
+
+def test_an_async_generator_a_task_is_iterating_is_refused_with_the_closes_error() -> None:
+    """An async generator a task on the same loop is iterating has a step in
+    flight; ``aclose()`` raises ``RuntimeError``, which is the cause, and the
+    body runs on when the task resumes."""
+    ran: list[str] = []
+
+    async def main() -> tuple[type, bool]:
+        release = asyncio.Event()
+
+        async def body() -> AsyncIterator[None]:
+            await release.wait()
+            ran.append("ran on")
+            yield
+
+        kept = body()
+
+        async def consume() -> None:
+            async for _ in kept:
+                pass
+
+        task = asyncio.get_running_loop().create_task(consume())
+        await asyncio.sleep(0)
+        refused = _refusal_of(kept)
+        alive = kept.ag_frame is not None  # type: ignore[attr-defined]
+        release.set()
+        await task
+        return type(refused.__cause__), alive, str(refused)
+
+    assert asyncio.run(main()) == (RuntimeError, True, _may_still_run_text("async_generator"))
+    assert ran == ["ran on"]
+
+
+def test_an_async_generator_with_a_step_left_in_flight_is_refused_with_the_closes_error() -> None:
+    """The effect started a step and returned the async generator with that
+    step suspended; the close raises ``RuntimeError``, and the kept step runs
+    the body on."""
+    ran: list[str] = []
+
+    async def body() -> AsyncIterator[None]:
+        await _pause()
+        ran.append("ran on")
+        yield
+
+    kept = body()
+    step = kept.__anext__()
+    step.send(None)  # type: ignore[attr-defined]
+    refused = _refusal_of(kept)
+    alive = kept.ag_frame is not None  # type: ignore[attr-defined]
+    with pytest.raises(StopIteration):
+        step.send(None)  # type: ignore[attr-defined]
+
+    assert (type(refused.__cause__), alive, ran) == (RuntimeError, True, ["ran on"])
+    assert str(refused) == _may_still_run_text("async_generator")
+
+
+async def _body_that_records(ran: list[str]) -> AsyncIterator[None]:
+    ran.append("ran")
+    yield
+
+
+async def _coroutine_that_records(ran: list[str]) -> None:
+    ran.append("ran")
+
+
+def _step_of_a_kept_object(shape: str, ran: list[str]) -> tuple[object, object]:
+    """A non-native lazy awaitable of ``shape``, with the native object it steps."""
+    if shape == "coroutine-await":
+        coroutine = _coroutine_that_records(ran)
+        return coroutine.__await__(), coroutine
+    stream = _body_that_records(ran)
+    steps = {"anext": stream.__anext__, "asend": lambda: stream.asend(None), "athrow": lambda: stream.athrow(ValueError)}
+    return steps[shape](), stream
+
+
+async def _run_kept(kept: object) -> None:
+    """Await ``kept`` as a caller holding it could, ignoring how it ends."""
+    with contextlib.suppress(BaseException):
+        if inspect.isasyncgen(kept):
+            await _drain(kept)  # type: ignore[arg-type]
+        else:
+            await kept  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("shape", ["coroutine-await", "anext", "asend", "athrow"])
+def test_a_step_of_a_kept_coroutine_or_async_generator_is_refused_and_ended(shape: str) -> None:
+    """``coro.__await__()``, ``__anext__()``, ``asend()`` and ``athrow()``
+    step a coroutine or an async generator the effect may have kept. The
+    gate ends them as it ends the object itself, so awaiting the kept
+    object later runs none of its body."""
+    ran: list[str] = []
+    step, kept = _step_of_a_kept_object(shape, ran)
+
+    refused = _refusal_of(step)
+    asyncio.run(_run_kept(kept))
+
+    assert (refused.__cause__, ran) == (None, [])
+    assert str(refused) == _closed_text(type(step).__name__)
+
+
+class _PassesCallsOn:
+    """The whole coroutine protocol, each call passed on to a coroutine."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self._coroutine.__await__()
+
+    def send(self, value: object) -> object:
+        return self._coroutine.send(value)
+
+    def throw(self, *args: Any) -> object:
+        return self._coroutine.throw(*args)
+
+    def close(self) -> None:
+        self._coroutine.close()
+
+
+def test_a_coroutine_protocol_wrapper_is_refused_and_ended() -> None:
+    ran: list[str] = []
+    kept = _coroutine_that_records(ran)
+
+    refused = _refusal_of(_PassesCallsOn(kept))
+    asyncio.run(_run_kept(kept))
+
+    assert (refused.__cause__, ran) == (None, [])
+    assert str(refused) == _closed_text("_PassesCallsOn")
+
+
+class _AwaitOnly:
+    """An awaitable with only ``__await__``: nothing here can step it."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self._coroutine.__await__()
+
+
+def test_an_awaitable_with_only_await_is_refused_without_being_ended() -> None:
+    """The gate cannot end it, so it refuses it with no cause, and the body
+    runs if the caller awaits it later: the limit the refusal names."""
+    ran: list[str] = []
+    wrapper = _AwaitOnly(_coroutine_that_records(ran))
+
+    refused = _refusal_of(wrapper)
+    asyncio.run(_run_kept(wrapper))
+
+    assert (refused.__cause__, ran) == (None, ["ran"])
+    assert str(refused) == _may_still_run_text("_AwaitOnly")
+
+
+async def _catches_exit_and_yields(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    except GeneratorExit:
+        ran.append("caught")
+    yield
+    ran.append("ran on")
+
+
+def test_an_asend_whose_async_generator_yields_on_is_refused_and_runs_on() -> None:
+    """``GeneratorExit`` thrown through ``asend()`` lands in the async
+    generator, which catches it and yields again: the step ends, the async
+    generator does not, and draining it later runs the rest."""
+    ran: list[str] = []
+    stream = _started(_catches_exit_and_yields(ran))
+
+    refused = _refusal_of(stream.asend(None))  # type: ignore[attr-defined]
+    inside = list(ran)
+    asyncio.run(_drain(stream))
+
+    assert (refused.__cause__, inside, ran) == (None, ["caught"], ["caught", "ran on"])
+    assert str(refused) == _may_still_run_text("async_generator_asend")
+
+
+async def _returns_on_exit(ran: list[str]) -> None:
+    try:
+        await _pause()
+    except GeneratorExit:
+        ran.append("returned")
+
+
+def test_an_await_step_of_a_coroutine_that_swallows_exit_is_refused() -> None:
+    """The step ends in ``StopIteration``, which an object that is not a
+    native coroutine also raises while what it steps runs on, so the gate
+    cannot tell it ended and says it may still run."""
+    ran: list[str] = []
+    kept = _started_coroutine(_returns_on_exit(ran))
+
+    refused = _refusal_of(kept.__await__())
+
+    assert (refused.__cause__, kept.cr_frame, ran) == (None, None, ["returned"])  # type: ignore[attr-defined]
+    assert str(refused) == _may_still_run_text("coroutine_wrapper")
+
+
+class _CoroutineSpoof:
+    """Claims to be a native coroutine with no frame, and ignores every exit."""
+
+    cr_frame = None
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:  # type: ignore[override]
+        return types.CoroutineType
+
+    def __await__(self) -> Any:  # pragma: no cover - never awaited
+        yield
+
+    def send(self, value: object) -> None:  # pragma: no cover - never sent
+        return None
+
+    def throw(self, *args: Any) -> None:
+        return None
+
+    def close(self) -> None:  # pragma: no cover - never closed
+        return None
+
+
+def test_an_object_that_claims_to_be_a_coroutine_is_judged_by_its_own_type() -> None:
+    """A look-alike's frame attribute proves nothing; it ignores every
+    ``GeneratorExit``, so the gate stops at its bound."""
+    refused = _refusal_of(_CoroutineSpoof())
+
+    assert type(refused.__cause__) is RuntimeError
+    assert str(refused.__cause__) == "_CoroutineSpoof ignored GeneratorExit"
+    assert str(refused) == _may_still_run_text("_CoroutineSpoof")
+
+
+def _scheduled_work() -> dict[str, Callable[[asyncio.AbstractEventLoop], object]]:
+    return {
+        "future": lambda loop: loop.create_future(),
+        "task": lambda loop: loop.create_task(asyncio.sleep(0)),
+        "wrapped-future": lambda loop: asyncio.wrap_future(concurrent.futures.Future(), loop=loop),
+        "concurrent-future": lambda loop: concurrent.futures.Future(),
+        "mock": lambda loop: MagicMock(),
+    }
+
+
+@pytest.mark.parametrize("shape", list(_scheduled_work()))
+def test_a_future_a_task_or_a_plain_value_is_not_refused(shape: str) -> None:
+    """A future or a task already carries work on its way, and a value
+    that is not awaitable is not lazy: the gate returns the record."""
+    loop = asyncio.new_event_loop()
+    try:
+        returned = _scheduled_work()[shape](loop)
+        stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+        record = gate(stub, "p", decide=lambda d: "send", effect=lambda d: returned, **_KEYS)
+
+        assert (type(record), record.state, len(stub.begins)) == (EffectRecord, "unknown", 1)
+        if isinstance(returned, asyncio.Task):
+            loop.run_until_complete(returned)
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize(
+    ("make", "start", "cause", "kind"),
+    [
+        (_cleanup_raises, _started, ValueError, "async_generator"),
+        (_cleanup_cancelled, _started, asyncio.CancelledError, "async_generator"),
+        (_cleanup_cancelled_sync, _started_sync, asyncio.CancelledError, "generator"),
+    ],
+    ids=["cleanup-raises", "async-cleanup-cancelled", "generator-cleanup-cancelled"],
 )
 def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
-    make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type, kind: str
 ) -> None:
-    """A started generator whose cleanup cannot be ended here, raises, or
-    raises ``CancelledError`` (a ``BaseException``), is still refused with
-    ``TypeError`` and its recovery; the cleanup's own error is the cause.
-    The key was begun, so its record stays ``unknown``."""
+    """A started generator whose cleanup raises, or raises ``CancelledError``
+    (a ``BaseException``), is still refused with ``TypeError`` and its
+    recovery; the cleanup's own error is the cause. Its frame ended, so the
+    text is the closed one. The key was begun, so its record stays
+    ``unknown``."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     ran: list[str] = []
     kept: list[object] = []
@@ -2140,29 +3020,64 @@ def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
 
     assert isinstance(refused.value.__cause__, cause)
     assert (ran, len(stub.begins)) == ([], 1)
+    assert str(refused.value) == _closed_text(kind)
 
 
-def test_an_interrupt_in_a_returned_generators_cleanup_propagates_as_itself() -> None:
-    """Only the cleanup's own failures become the refusal's cause: a
-    ``KeyboardInterrupt`` raised while closing what the effect returned
-    reaches the caller as itself."""
+def _sync_cleanup_raises(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        raise ValueError("cleanup failed")
+
+
+def test_a_cleanup_failure_is_refused_in_a_program_that_never_imported_asyncio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate looks ``asyncio`` up rather than importing it, so a program
+    with no ``asyncio`` still gets the refusal, chained to the cleanup's
+    error, and still has no ``asyncio`` after."""
+    monkeypatch.setitem(sys.modules, "asyncio", None)
+
+    refused = _refusal_of(_started_sync(_sync_cleanup_raises([])))
+
+    assert (type(refused.__cause__), str(refused)) == (ValueError, _closed_text("generator"))
+    assert sys.modules["asyncio"] is None
+
+
+class _Cancelled(BaseException):
+    """A ``BaseException`` that is neither an interrupt nor ``CancelledError``."""
+
+
+@pytest.mark.parametrize(
+    "interrupt",
+    [KeyboardInterrupt, lambda: SystemExit(1), _Cancelled],
+    ids=["keyboard-interrupt", "system-exit", "other-base-exception"],
+)
+def test_an_interrupt_in_a_returned_generators_cleanup_propagates_as_itself(
+    interrupt: Callable[[], BaseException],
+) -> None:
+    """Only the cleanup's own failures, an ``Exception`` or a
+    ``CancelledError``, become the refusal's cause: any other
+    ``BaseException`` raised while closing what the effect returned reaches
+    the caller as itself."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     kept: list[object] = []
+    raised = interrupt()
 
     async def interrupted() -> AsyncIterator[None]:
         try:
             yield
         finally:
-            raise KeyboardInterrupt
+            raise raised
 
     def send(decision: str) -> object:
         kept.append(_started(interrupted()))
         return kept[0]
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(BaseException) as propagated:
         gate(stub, "p", decide=lambda d: "send", effect=send, **_KEYS)
 
-    assert len(stub.begins) == 1
+    assert (propagated.value, len(stub.begins)) == (raised, 1)
 
 
 def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
@@ -2179,6 +3094,7 @@ def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
     }
     vol = _keyed_volume(tmp_path, fast_cfg)
     try:
+        gc.collect()  # so no earlier test's garbage can warn inside the window
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             for name, effect in shapes.items():
@@ -2568,50 +3484,78 @@ def test_a_begin_admitted_under_a_hold_still_holds() -> None:
     assert len(stub.begins) == 1
 
 
-# What both rows say for an admission this call did not run under. The store
-# that admitted the key may have lost an earlier attempt that fired, so the
-# settle waits on the effect's target, as for any unknown key.
-_RECONCILE_AT_THE_TARGET = (
-    "this call did not run the effect",
-    "may have lost an earlier attempt under it",
-    "look for the effect at its target, whatever key it went under, before any settle",
-    "settle confirmed if it is there",
-    "rejected only if the target shows it did not happen and cannot still happen",
-    "when you cannot tell, leave the key unknown, do not run the effect, with a key or without one, "
-    "on this store or another, and report the key",
-    "the named reconciler settles it when one is named",
+# The words every admission row shares, frozen here rather than read from the
+# source, so a change inside them fails each pin below. The store that admitted
+# the key may have lost an earlier attempt that fired, so the settle waits on
+# the effect's target, as for any unknown key.
+_LOOK_AT_THE_TARGET_FIRST = (
+    "may have lost an earlier attempt under it, so look for the effect at its "
+    "target, whatever key it went under, before any settle: settle confirmed "
+    "if it is there, rejected only if the target shows it did not happen and "
+    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "not run the effect, with a key or without one, on this store or another, "
+    "and report the key; the named reconciler settles it when one is named, "
+    "this volume otherwise"
 )
+_HELD_AT_V5 = "effect held: p moved to v6 since it was read at v5; effect not fired ("
+_HELD_MEMBER_ADMITTED = (
+    "this call did not run the effect; a store that admits a held member, such "
+    f"as one restored from an older copy, {_LOOK_AT_THE_TARGET_FIRST}; only "
+    "after a rejected settle, reacquire, re-decide and use a new key"
+)
+_NON_DURABLE_TAIL = " on a durable store: every admission here is non-durable"
 
 
 @pytest.mark.parametrize(
-    ("held", "then"),
+    ("durable", "held", "expected"),
     [
-        (False, "only after a rejected settle, re-decide under a new key on a durable store: this one admits "
-         "every key without a durable record"),
-        (True, "only after a rejected settle, reacquire, re-decide and use a new key"),
+        (
+            False,
+            False,
+            "effect not run: p (this call did not run the effect, because the record "
+            "would not survive a coordinator restart; a store that admits the key "
+            f"{_LOOK_AT_THE_TARGET_FIRST}; only after a rejected settle, re-decide "
+            f"under a new key{_NON_DURABLE_TAIL})",
+        ),
+        (True, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED})"),
+        (False, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED}{_NON_DURABLE_TAIL})"),
     ],
-    ids=["not-durable", "under-a-hold"],
+    ids=["not-durable", "under-a-hold", "under-a-hold-not-durable"],
 )
 def test_an_admission_the_effect_did_not_run_under_sends_the_caller_to_the_target_first(
-    held: bool, then: str
+    durable: bool, held: bool, expected: str
 ) -> None:
     """This call did not run the effect, but the store that admitted the key
-    may have lost an earlier attempt that fired. Neither message tells the
-    caller to settle ``rejected``, or to take a new key, before it has looked
-    for the effect at its target."""
-    admitted = EffectBeginAdmitted(_stub_record(_KEY), durable=held)
+    may have lost an earlier attempt that fired, so each message sends the
+    caller to the effect's target before any settle, and to a new key only
+    after a rejected one: on a durable store when this one admitted it
+    without a durable record. Pinned whole, so no settle can be added."""
+    admitted = EffectBeginAdmitted(_stub_record(_KEY), durable=durable)
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=admitted)
 
     with pytest.raises(CoherenceError) as raised:
         gate(stub, "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
 
-    message = str(raised.value)
     assert type(raised.value) is (StaleView if held else EffectNotRun)
-    for words in (*_RECONCILE_AT_THE_TARGET, then):
-        assert words in message, words
-    before_the_check = message[: message.index("look for the effect at its target")]
-    assert "rejected" not in before_the_check and "new key" not in before_the_check
-    assert "settle the record rejected" not in message
+    assert str(raised.value) == expected
+    assert (raised.value.key_state, raised.value.begin_outcome) == (KEY_STATE_RECORDED, admitted)
+
+
+def test_an_outcome_unknown_refusal_names_who_settles_the_key() -> None:
+    """An earlier attempt holds the key, so its session settles it when no
+    reconciler is named, never this volume."""
+    refused = EffectBeginRefused(EFFECT_OUTCOME_UNKNOWN_REASON, _stub_record(_KEY), ())
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(_KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=refused), "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    assert str(raised.value) == (
+        "effect not run: p (an earlier attempt may have run the effect: do not run "
+        "it under this key or a new one while the record is unknown; the named "
+        "reconciler settles it when one is named, the session that began it "
+        "otherwise, and settles it rejected only when the effect did not happen "
+        "and cannot still happen)"
+    )
 
 
 @pytest.mark.parametrize(

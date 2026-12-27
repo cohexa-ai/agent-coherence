@@ -1091,10 +1091,23 @@ def _effect_refusal(tool: str, key: str, outcome: EffectBeginRefused | EffectSet
 
 
 def _begun_text(durable: bool) -> str:
-    text = "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+    """What an admitted begin tells the agent to do next. A record that would
+    not survive a coordinator restart may have lost an earlier attempt that
+    fired, so the agent does not fire under it: it looks at the target first.
+    No new key is offered, since this coordinator answers every begin so."""
     if durable:
-        return text
-    return text + "; this record does not survive a coordinator restart (durable=false)"
+        return "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+    return (
+        "recorded the key as unknown, but this record would not survive a coordinator "
+        "restart (durable=false): do not fire the effect. A store that admits the key "
+        "may have lost an earlier attempt under it, so look for the effect at its "
+        "target first, whatever key it went under: settle it confirmed with "
+        "swg_effect_settle if it is there, rejected only if the target shows it did "
+        "not happen and cannot still happen, and when you cannot tell, leave the key "
+        "unknown and report it to your user or host. After a rejected settle, tell "
+        "your user or host the effect was not fired: beginning it again on this "
+        "coordinator gives the same durable=false answer"
+    )
 
 
 def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: EffectBeginCall) -> CallToolResult:

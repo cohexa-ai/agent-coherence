@@ -8881,8 +8881,15 @@ cannot tell, it reports the key rather than settle it (see
 [Settling a key `rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
-`durable`, and never `ok`: fire only after such an answer, and when the
-effect must not happen twice, only when `durable` is `true`. Every other
+`durable`, and never `ok`: fire only after such an answer, and only when
+`durable` is `true`. On `durable` `false` do not fire: the record would not
+survive a coordinator restart, so a store that admits the key may have lost
+an earlier attempt under it. Look for the effect at its target first,
+whatever key it went under: settle `confirmed` if it is there, `rejected`
+only if the target shows it did not happen and cannot still happen, and when
+you cannot tell, leave the key `unknown` and report it to your user or host.
+After a `rejected` settle, tell them the effect was not fired: beginning it
+again on that coordinator answers `durable` `false` again. Every other
 answer is a typed deny that says not to fire, carrying `key`, `state` when
 the key has a record, and on `effect_basis_stale` the `stale_members` as
 passed. A settle answers `key` and the settled `state`. A basis path that is
@@ -10817,20 +10824,39 @@ record says `unknown` because the library never sees the effect's target:
 whether the effect happened is yours to find out and record with
 `effect_settle`, `confirmed` with the evidence that it did, `rejected` with
 the evidence that it did not. An exception from `effect` propagates as itself,
-and the record stays `unknown` until it is settled. `effect` must do its work
-when called. A coroutine, generator or async generator function is refused
-with `TypeError` before anything is read, so no key is begun. A plain
-function that returns a coroutine, a generator or an async generator was
-called after the begin: `gate()` closes what it returned and raises
-`TypeError`. An object the function did not start never runs, not even later
-from a reference the function kept, and one it started ends its cleanup
-inside `gate()`. `gate()` can stop only what it can close, though: a generator
-another thread is still running, or one whose cleanup catches `GeneratorExit`
-and goes on, can run more of its code after `gate()` raised, and the
-`TypeError` then has the close's `RuntimeError` as its `__cause__`. Wait until
-that work has stopped before you settle. The function may have done work
-before it returned, so the record stays `unknown`: settle it by what the
-effect's target shows, as any other `unknown` record.
+and the record stays `unknown` until it is settled.
+
+`effect` must do its work when called. A coroutine, generator or async
+generator function is refused with `TypeError` before anything is read, so no
+key is begun. A plain function that returns a coroutine, a generator, an async
+generator or another awaitable was called after the begin: `gate()` ends what
+it returned where it can and raises `TypeError`. A coroutine, generator or
+async generator nothing has started runs none of its body, not even later from
+a reference the function kept. One that was started gets `GeneratorExit` at
+each point its cleanup stops, up to eight times in all, so its cleanup ends
+inside `gate()` but need not complete.
+`gate()` can end only what it can close: an object another thread or task is
+running or that has a step in flight, one whose cleanup still catches
+`GeneratorExit` after the eighth, or an awaitable with only `__await__` may
+run more after `gate()` raised. The `TypeError` then says it may still be
+running, with the error that stopped the close as its `__cause__` if one did.
+When nothing else runs such an object, the code that handles its next
+`GeneratorExit` runs when its last reference goes, which can be when the
+caller drops the error, or later. So before you settle, make sure it cannot
+run: join the thread or await the task that runs it, leave the handler that
+caught the error, and drop every reference to the object and to the error.
+Work the object or its cleanup handed to a task, a thread or an executor runs
+on either way, and so can an inner coroutine the effect awaited and also kept
+a reference to. A future or a task, anything `asyncio.isfuture` accepts, is
+not refused, since its work is already on its way; any other awaitable
+handle, such as another framework's future, is refused as one that may still
+be running. A lazy object that is not awaitable, such as an iterator that is
+not a generator, is not seen, and a task that was driving a coroutine the
+function returned fails or stays pending once `gate()` ends it. The function,
+and the object while `gate()` ended it, may have done work, so the record
+stays `unknown`: settle it by what the effect's target shows, as any other
+`unknown` record, `rejected` only if the target shows it did not happen and
+cannot still happen.
 
 The key's owner is the volume's session, which ends when the volume closes.
 While no reconciler is named, that session settles the key, so settle it
@@ -10852,7 +10878,7 @@ answer carries:
 
 | The begin | `key_state` | `begin_outcome` | What to do |
 |---|---|---|---|
-| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that admits the key may have lost an earlier attempt under it, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named. Only after a `rejected` settle, re-decide under a new key on a durable store: this one admits every key without a durable record |
+| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that admits the key may have lost an earlier attempt under it, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, re-decide under a new key on a durable store: every admission here is non-durable |
 | was refused `effect_basis_stale`: the input moved after the fence | `fresh` | the `EffectBeginRefused` | nothing was stored: reacquire, re-decide and gate again, with the same key |
 | was refused by the key's record (`effect_outcome_unknown`, `effect_already_confirmed`, `effect_key_rejected` or `effect_payload_mismatch`) | `recorded` | the `EffectBeginRefused` | an earlier attempt holds the key: follow that reason's row in [Refusals and what to do](#refusals-and-what-to-do) |
 | raised (its error is `__cause__`) | `unknown` | `None` | read the key with `get_effect_record` before using it again: no record means the key is fresh, and an `unknown` one is the `effect_outcome_unknown` row |
@@ -10868,7 +10894,7 @@ not run, and the `StaleView` carries `key_state` and `begin_outcome`:
 |---|---|
 | `not_checked` | no begin was sent; the key is as it was before the call |
 | `fresh` | the begin stored nothing and the key has no record; the message is the HOLD's own |
-| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run. A store that admits a held member, such as one restored from an older copy, may have lost an earlier attempt under the key, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named. Only after a `rejected` settle, reacquire, re-decide and use a new key. When it is an `EffectBeginRefused`, follow that reason's row |
+| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run. A store that admits a held member, such as one restored from an older copy, may have lost an earlier attempt under the key, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, reacquire, re-decide and use a new key; when the admission's `durable` is false, use it on a durable store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow that reason's row |
 | `unknown` | the begin raised, or its member could not be built; that error is `__cause__`. Read the key with `get_effect_record` before using it again |
 
 A `StaleView` raised by the capture read or inside `decide` is not this
