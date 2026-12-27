@@ -237,7 +237,6 @@ def console_main() -> int:
 def _write_stdout(text: str) -> None:
     stream = sys.stdout
     if stream is None:
-        # Descriptor 1 was closed before the run started, and print() would drop the text without an error.
         raise _Unwritable
     try:
         stream.write(text)

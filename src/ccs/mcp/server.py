@@ -195,7 +195,7 @@ _READ_DESC = (
     "content at the current version, the read is DENIED with reason=stale_view "
     "and no version. A peer's commit still reaching disk clears on its own: "
     "wait about a second and swg_read again, for up to about a minute, with no "
-    "swg_reacquire, whatever the refusal says. If it "
+    "swg_reacquire, whatever recover and detail say. If it "
     "stays denied past that, the bytes on disk were never recorded (an "
     "out-of-band edit, a commit whose disk write failed, or a write whose commit "
     "did not reach the coordinator); reading again does not clear it: swg_reacquire, "
@@ -444,8 +444,8 @@ _EFFECT_BEGIN_DESC = (
     "a coordinator restart, and a restart may have lost an earlier attempt under this key, so "
     "do not fire: look for the effect at its target, whatever key it went under, then settle "
     "confirmed if it is there, rejected only if it did not happen and cannot still happen, and "
-    "report the key if you cannot tell. After rejected, begin the first key again only once your "
-    "user or host says the store is fixed. If a begin times out or gets no answer, do not fire and "
+    "report the key if you cannot tell. If so rejected, begin no key until your user or host says "
+    "the store is fixed, then the first. If a begin times out or gets no answer, do not fire and "
     "do not change the key: send it again unchanged, once; if that gets none too, report the "
     "key. Never fire on an error. Only commit_unconfirmed may have recorded the key; follow a "
     "refusal's next_step or, with none, its recover verb: effect_outcome_unknown, an earlier "
@@ -465,7 +465,7 @@ _EFFECT_BEGIN_DESC = (
     "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
     "is a retry key or one you were given, do not change it, whatever the next_step says: report "
     "it (recover=fix_input). A basis takes 1 to 64 inputs, each file once, with the version "
-    "swg_read returned; a path that is a link inside the workspace names the file it links to. "
+    "swg_read returned; a link inside the workspace names the file it links to. "
     "With no input of your own, swg_read the managed file the step depends on and pass that; if "
     "there is none, report it and ask which managed file to pass, since an empty basis is refused. An "
     "input read at version 0 is not managed: no begin accepts it and no swg_gate confirms it, so "
@@ -475,9 +475,10 @@ _EFFECT_BEGIN_DESC = (
     "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
     "begin again with the same key and follow that answer's own next step "
     "(recover=begin_again). "
-    "Even with durable=true, report the keys and do not fire a retry key unless you know that the "
-    "key before it was settled rejected, nor an effect you fired before, or began before with "
-    "durable=false, unless you know that it did not and cannot still happen." + _SCOPE_CLAUSE
+    "Even with durable=true, report the keys and do not fire a retry key unless you know the key "
+    "before it was settled rejected, nor an effect you fired before (for this date or release if it "
+    "recurs) or began with durable=false, unless you know it did not and cannot still happen."
+    + _SCOPE_CLAUSE
 )
 _EFFECT_SETTLE_DESC = (
     "Record the outcome of an effect a swg_effect_begin admitted: settled_as=confirmed if it "

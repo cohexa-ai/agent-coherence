@@ -1160,18 +1160,18 @@ _WHOLE_SENTENCES = (
     ),
     (
         "swg_effect_begin",
-        "After rejected, begin the first key again only once your user or host says the store is fixed.",
+        "If so rejected, begin no key until your user or host says the store is fixed, then the first.",
     ),
     (
         "swg_effect_begin",
-        "Even with durable=true, report the keys and do not fire a retry key unless you know that the "
-        "key before it was settled rejected, nor an effect you fired before, or began before with "
-        "durable=false, unless you know that it did not and cannot still happen.",
+        "Even with durable=true, report the keys and do not fire a retry key unless you know the key "
+        "before it was settled rejected, nor an effect you fired before (for this date or release if it "
+        "recurs) or began with durable=false, unless you know it did not and cannot still happen.",
     ),
     (
         "swg_effect_begin",
-        "A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a path that "
-        "is a link inside the workspace names the file it links to.",
+        "A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a link "
+        "inside the workspace names the file it links to.",
     ),
     (
         "swg_effect_begin",
@@ -1209,7 +1209,7 @@ def test_no_text_calls_every_retryable_false_a_stop_or_sends_a_refused_read_to_r
     assert "stops on retryable=false" not in descriptions["swg_write_cas"]
     assert "swg_reacquire, then swg_read again" not in descriptions["swg_read"]
     waiting, lasting = descriptions["swg_read"].split("If it stays denied past that,", 1)
-    assert "with no swg_reacquire, whatever the refusal says" in waiting
+    assert "with no swg_reacquire, whatever recover and detail say" in waiting
     assert "swg_reacquire, swg_write what it returns" in lasting
 
 

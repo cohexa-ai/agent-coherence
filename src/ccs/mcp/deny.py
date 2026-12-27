@@ -64,7 +64,6 @@ from mcp.types import CallToolResult, TextContent
 
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
-    CAS_EXHAUSTED_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
@@ -315,9 +314,9 @@ CAS_OTHER_HOLDER_NEXT_STEP = (
     "minutes. Do not resend every few seconds: too many of these answers in a row end in "
     "cas_exhausted, which stops you. Poll swg_status, which does not count, waiting longer each "
     "time, until swg_status, with held not null, no longer shows the file the detail names, in any "
-    "spelling, held_by another_agent. Then send this call again. If 30 minutes pass first, or your own bound on the "
-    "wait runs out, stop and report to your user or host that another agent holds the path, or "
-    "that swg_status cannot tell."
+    "spelling, held_by another_agent. Then send this call again. If 30 minutes pass first, or your "
+    "own bound on the wait runs out, stop and report to your user or host that another agent holds "
+    "the path, or that swg_status cannot tell."
 )
 
 # The shared row of a commit whose answer was lost. Every tool that commits
@@ -740,8 +739,7 @@ def handoff_deny_result(exc: BaseException, verb: str) -> CallToolResult:
 # Each swg_write row here after which a write grant may still stand closes with
 # this, except the row for a coordinator that is gone, which no release can
 # reach: that row says the grant stands until the coordinator takes it back.
-# The caller-principal refusals keep the answers every tool gives, and io_error
-# has a step of its own per tool.
+# The caller-principal refusals keep the answers every tool gives.
 # It is safe on each row that carries it: a release of a path with no recorded
 # grant sends nothing (measured).
 WRITE_RELEASE_SENTENCE = (
@@ -1012,9 +1010,9 @@ WRITE_IO_ERROR_NEXT_STEP = (
 REACQUIRE_IO_ERROR_NEXT_STEP = (
     "The file could not be read (the detail names the error), and every hold this session had is "
     "dropped. Do not write the path by any route until a swg_reacquire of it succeeds, or answers "
-    "file_not_found because they removed the file: nothing may "
-    "refuse that write, and it can erase another agent's change. Report the detail to your user or "
-    "host, and call swg_reacquire again once they have fixed it."
+    "file_not_found because they removed the file: nothing may refuse that write, and it can erase "
+    "another agent's change. Report the detail to your user or host, and call swg_reacquire again "
+    "once they have fixed it."
 )
 
 # A swg_read that returned no content. Its shared row says to reacquire, which
@@ -1025,8 +1023,8 @@ READ_STALE_VIEW_NEXT_STEP = (
     "write the path yet, and do not call swg_reacquire yet, which drops every hold this session "
     "has. Wait about a second and swg_read again, for up to about a minute. If it is still refused "
     "then, call swg_reacquire, swg_write what it returns, or your change merged into it, and "
-    "swg_read again. If the next_step that sent you here names stale_view or "
-    "swg_status, follow that one instead."
+    "swg_read again. If the next_step that sent you here names stale_view or swg_status, follow "
+    "that one instead."
 )
 
 
@@ -1187,7 +1185,7 @@ def cas_exhausted_result(detail: str) -> CallToolResult:
     is false so a cooperating agent stops. The no-livelock bound is scoped to
     cooperating agents — a fresh session or one that ignores ``retryable:false``
     resets it (coordinator-side fencing → v1.1)."""
-    return _result(_Terminal(CAS_EXHAUSTED_REASON, "stop", False, CAS_EXHAUSTED_NEXT_STEP), detail)
+    return _result(_TERMINALS[CasRetriesExhausted], detail)
 
 
 # --- the effect tools' rows -----------------------------------------------------
@@ -1397,11 +1395,12 @@ EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
         "key, report the key instead. If that begin is admitted instead, or refused "
         "effect_basis_stale, the key's record was lost: whichever outcome you sent, do not fire it "
         "again, and do not begin the key again or under a new key. Settle an admitted key with the "
-        "outcome you already know, and report the key to your user or host. Only if the begin "
-        "that admitted the key before your settle answered durable=false, and the effect did not "
-        "happen and cannot still happen, may you begin it again, from its first key, once they say "
-        "that the store is fixed. If that begin answers "
-        "commit_unconfirmed again, do not fire and do not call it again: report the key."
+        "outcome you already know, and report the key to your user or host. If that begin answers "
+        "commit_unconfirmed again, do not fire and do not call it again: report the key. One rule "
+        "comes before these, for a rejected outcome that is recorded, or whose key's record was "
+        "lost, when the begin that admitted the key before your settle answered durable=false: "
+        "begin no key, a retry key included, until your user or host says that the store is fixed, "
+        "and then begin the effect's first key."
     ),
 }
 

@@ -1479,10 +1479,11 @@ _UNCONFIRMED_SETTLE_STEP = (
     "that begin is admitted instead, or refused effect_basis_stale, the key's record was lost: "
     "whichever outcome you sent, do not fire it again, and do not begin the key again or under a "
     "new key. Settle an admitted key with the outcome you already know, and report the key to "
-    "your user or host. Only if the begin that admitted the key before your settle answered "
-    "durable=false, and the effect did not happen and cannot still happen, may you begin it again, "
-    "from its first key, once they say that the store is fixed. If that begin answers "
-    "commit_unconfirmed again, do not fire and do not call it again: report the key."
+    "your user or host. If that begin answers commit_unconfirmed again, do not fire and do not "
+    "call it again: report the key. One rule comes before these, for a rejected outcome that is "
+    "recorded, or whose key's record was lost, when the begin that admitted the key before your "
+    "settle answered durable=false: begin no key, a retry key included, until your user or host "
+    "says that the store is fixed, and then begin the effect's first key."
 )
 
 

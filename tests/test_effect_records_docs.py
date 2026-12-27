@@ -144,8 +144,10 @@ _LOST_SETTLE_RULE = (
     "and another caller of this server may hold the key. A begin that is admitted, or refused "
     "`effect_basis_stale`, means the key's record was lost: whichever outcome you sent, do not fire it "
     "again or begin the key again or under a new key; settle an admitted key with the outcome you know, "
-    "and report the key; the one exception is the one `effect_not_found` gives for a begin that answered "
-    "`durable: false`. A second `commit_unconfirmed` stops: report the key."
+    "and report the key. One rule comes before these, for a `rejected` outcome that is recorded, or whose "
+    "key's record was lost, when the begin before your settle answered `durable: false`: begin no key, a "
+    "retry key included, until your user or host says the store is fixed, and then begin the first key. A "
+    "second `commit_unconfirmed` stops: report the key."
 )
 
 
@@ -250,7 +252,8 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "next retry key. When you could not tell, do not begin it again, on a fixed store either, until "
         "they say that it did not happen and cannot still happen. Even an admitted begin with `durable` "
         "`true` is not fired when you already fired the effect under that key or sent a settle for it, "
-        "since its record was lost, nor in three more cases: it is a retry key, and you do not know that "
+        "since its record was lost (a `rejected` one sent after `durable` `false` no longer counts once "
+        "they say that the store is fixed), nor in three more cases: it is a retry key, and you do not know that "
         "the key before it was settled `rejected`; you fired the effect before, for the same date or "
         "release if it recurs, under another key or with no key, and have neither found nor been told "
         "that it did not happen and cannot still happen; or an earlier begin of it answered `durable` "

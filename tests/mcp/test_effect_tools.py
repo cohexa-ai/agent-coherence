@@ -338,6 +338,29 @@ def test_after_a_rejected_settle_two_agents_that_derive_the_retry_key_get_one_ad
     assert retries == [(None, "unknown"), ("effect_outcome_unknown", "unknown")]
 
 
+@pytest.mark.parametrize(
+    "key_after_the_fix, second_agent",
+    [
+        (KEY, ("effect_outcome_unknown", "unknown")),
+        (f"{KEY}/2", (None, "unknown")),
+    ],
+    ids=["the-first-key", "a-retry-key"],
+)
+def test_on_a_store_that_lost_its_records_only_the_first_key_gives_two_agents_one_admission(
+    workspace: Path, fast_cfg: LifecycleConfig, key_after_the_fix: str, second_agent: tuple[str | None, str]
+) -> None:
+    """The store here has no record, like one replaced after a begin answered
+    ``durable: false``. An agent that settled the first key ``rejected`` on the
+    old store begins again, and a second agent begins the same effect under its
+    first key. Only the first key tells the second one to stop; a retry key
+    leaves both admitted, so the step would fire twice."""
+    first, second = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+
+    assert _answer(_begin(first, workspace, key=key_after_the_fix)) == (None, "unknown")
+
+    assert _answer(_begin(second, workspace)) == second_agent
+
+
 def test_a_retry_key_over_the_bound_is_refused_and_two_shortened_forms_of_it_are_both_admitted(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:
