@@ -604,8 +604,6 @@ def _handoff_answers(every: list[BaseException]) -> dict[str, list[CallToolResul
     return answers
 
 
-#: Each effect tool and the reasons it returns as a value: a begin's refusal
-#: and a settle's refusal each refuse any reason outside their own set.
 _EFFECT_VALUE_REASONS = {"begin": EFFECT_BEGIN_REFUSAL_REASONS, "settle": EFFECT_SETTLE_REFUSAL_REASONS}
 
 
@@ -668,8 +666,7 @@ def _functions_with_client_errors() -> set[str]:
     return {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and _client_error_calls(node)}
 
 
-#: FROZEN: the tools each input-error function answers for. The handoff verb
-#: function serves three tools.
+#: FROZEN: the tools each input-error function answers for.
 _INPUT_ERROR_TOOLS = {
     "_do_read": ("swg_read",),
     "_do_gate": ("swg_gate",),
