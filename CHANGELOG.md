@@ -174,6 +174,26 @@ policy does not cover, such as deletes and replication.
   server's instructions and `swg_effect_settle` description, and the
   `agent-coherence-effect-settle` help, say the same. The effect-outcome
   record itself is unchanged.
+- **The MCP server's rules reach the model under Claude Code's default cut.**
+  The server's instructions ran to 9,763 characters. Claude Code's
+  documentation says it cuts server instructions, and the description of each
+  tool that loads upfront, at 4,096 characters (2,048 before Claude Code
+  2.1.296), and the model sees only the text before the cut. At 4,096 the model
+  lost the handoff rules, every recover-verb explanation, and the scope and
+  trust limits; at 2,048 it lost the rule that every caller of the server
+  shares one owner for its effect keys and the rule on when to settle a key
+  `rejected`. The instructions now fit in 4,096 characters and put the
+  `stale_view` recovery, the `swg_gate` rule and the effect-record rules in the
+  first 2,048. Each verb only one tool returns is explained in that tool's
+  description: `swg_gate` says how to recover a call missing a comparand,
+  `swg_write` says to read again while another session's compare-and-swap
+  commit lands, and `swg_effect_begin` and `swg_effect_settle` say every caller
+  of the server shares one owner. The effect-begin text fires only when the
+  begin's record is durable and the agent has not fired it yet; for a record
+  that is not durable it says not to fire and to look for the effect at its
+  target before settling. Tests read the registered server and check both
+  limits. Tool names, parameters, results, refusal reasons and recover verbs
+  are unchanged.
 
 ### Security
 
