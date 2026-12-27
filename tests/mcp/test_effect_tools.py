@@ -30,6 +30,8 @@ import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code.coordinator_server import caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.cli import coherence_effect
+from ccs.core.exceptions import EFFECT_REASONS
 from ccs.mcp.server import (
     EffectBasisInput,
     EffectBeginCall,
@@ -60,7 +62,8 @@ _CHECK_KEY = "check_key"
 _FIX_INPUT = "fix_input"
 #: The reconciler session the coordinator is started naming, and its identity
 #: as the coordinator derives it.
-_RECONCILER = str(caller_principal_identity("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+_RECONCILER_SESSION = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+_RECONCILER = str(caller_principal_identity(_RECONCILER_SESSION))
 
 
 @pytest.fixture
@@ -106,8 +109,20 @@ def _begin(vol: CoherentVolume, root: Path, payload: str = "abc", key: str = KEY
     return _do_effect_begin(vol, _config(root), EffectBeginCall(key, payload, _basis_from_read(vol, root)))
 
 
-def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42"):
-    return _do_effect_settle(vol, EffectSettleCall(KEY, settled_as, evidence))
+def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42", key: str = KEY):
+    return _do_effect_settle(vol, EffectSettleCall(key, settled_as, evidence))
+
+
+def _name_reconciler(root: Path) -> None:
+    """Name :data:`_RECONCILER` in the workspace before its coordinator starts."""
+    coherence = root / ".coherence"
+    coherence.mkdir(mode=0o700)
+    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
+
+
+def _answer(result) -> tuple[str | None, str | None]:
+    """The refusal's reason, None when admitted, and the record's state."""
+    return result.structuredContent.get("reason"), result.structuredContent.get("state")
 
 
 def _http_500(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
@@ -168,7 +183,10 @@ def test_begin_records_the_utf8_digest_of_the_payload_and_answers_key_state_dura
 
 
 #: FROZEN: what an admitted begin tells the agent to do, by ``durable``.
-_BEGUN_DURABLE = "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+_BEGUN_DURABLE = (
+    "recorded the key as unknown: fire the effect once now, unless you already fired it under this key or "
+    "already sent a settle for this key, then record its outcome with swg_effect_settle"
+)
 _BEGUN_NOT_DURABLE = (
     "recorded the key as unknown, but this record would not survive a coordinator "
     "restart (durable=false): do not fire the effect. A store that admits the key "
@@ -291,6 +309,60 @@ def test_a_payload_mismatch_carries_the_state_and_says_no_key_may_repeat_that_st
     assert step.index("must not fire under any key") < step.index("takes a new key")
 
 
+def test_after_a_rejected_settle_two_agents_that_derive_the_retry_key_get_one_admission(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A key settled ``rejected`` stays spent. Two sessions that both spell the
+    retry as the first key plus ``/2`` meet on one key: the first begin is
+    admitted, the second refused. Two spellings would admit both."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    assert _settle(vol, "rejected", "the provider has no such message").isError is False
+
+    spent = [_answer(_begin(session, workspace)) for session in (vol, other)]
+    retries = [_answer(_begin(session, workspace, key=f"{KEY}/2")) for session in (vol, other)]
+
+    assert spent == [("effect_key_rejected", "rejected")] * 2
+    assert retries == [(None, "unknown"), ("effect_outcome_unknown", "unknown")]
+
+
+def test_a_retry_key_over_the_bound_is_refused_and_two_shortened_forms_of_it_are_both_admitted(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A first key of 254 bytes fits and its ``/2`` does not. Two sessions
+    that each shorten that retry key their own way are both admitted, so the
+    effect would fire twice. The texts say to report the key instead, and
+    name the refusal by the ``input`` this answer carries."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    first_key = "k" * 254
+    assert _begin(vol, workspace, key=first_key).isError is False
+    assert _settle(vol, "rejected", "the provider has no such message", key=first_key).isError is False
+
+    refused = _begin(vol, workspace, key=f"{first_key}/2").structuredContent
+    one = _answer(_begin(vol, workspace, key=f"{first_key[:-1]}/2"))
+    another = _answer(_begin(other, workspace, key=f"{first_key[:-2]}/2"))
+
+    assert (refused["reason"], refused["input"]) == ("effect_input_invalid", "key")
+    assert (one, another) == ((None, "unknown"), (None, "unknown"))
+
+
+def test_a_key_in_use_answers_from_its_record_and_a_shortened_one_is_admitted_as_new(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """An agent handed a key begins that key. One that cut it to leave room
+    for a retry number would fire an effect already recorded as done."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    handed_over = "k" * 253
+    assert _begin(vol, workspace, key=handed_over).isError is False
+    assert _settle(vol, key=handed_over).isError is False
+
+    unchanged = _answer(_begin(other, workspace, key=handed_over))
+    shortened = _answer(_begin(other, workspace, key=handed_over[:250]))
+
+    assert unchanged == ("effect_already_confirmed", "confirmed")
+    assert shortened == (None, "unknown")
+
+
 def test_a_stale_basis_is_refused_with_each_stale_member_as_the_agent_passed_it(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:
@@ -395,9 +467,7 @@ def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_on
     """The coordinator starts naming a reconciler. The agent's begin is
     admitted, and its own settle is refused ``effect_reconciler_only``, a stop
     with the record's state: the tool stays listed and refuses, never settles."""
-    coherence = workspace / ".coherence"
-    coherence.mkdir(mode=0o700)
-    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
+    _name_reconciler(workspace)
     vol = _vol(workspace, fast_cfg)
     assert _begin(vol, workspace).isError is False
 
@@ -408,6 +478,36 @@ def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_on
     assert (body["reason"], body["recover"], body["retryable"]) == ("effect_reconciler_only", _STOP, False)
     assert body["state"] == "unknown"
     assert vol.get_effect_record(KEY).state == "unknown"
+
+
+def test_a_reconcilers_rejected_settle_releases_the_agent_that_fired_once_it_is_told(
+    workspace: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The agent fired and its own settle is refused, so it never records a
+    failure itself; the reconciler settles the key ``rejected``. The begin sent
+    next, once the agent is told that the key is settled, carries the
+    reconciler's outcome, and its step stops the agent only until it is told
+    that the effect did not happen. Without those two the allowed retry, which
+    the coordinator admits, would never be sent."""
+    _name_reconciler(workspace)
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    refused = _settle(vol)
+    assert _answer(refused) == ("effect_reconciler_only", "unknown")
+    assert "do not begin the key again until you are told that it is settled" in refused.structuredContent["next_step"]
+
+    settled = coherence_effect.settle_main(
+        ["--root", str(workspace), "--session", _RECONCILER_SESSION, "--rejected", "--evidence-digest", "e" * 64, KEY]
+    )
+    assert settled == 0, capsys.readouterr().err
+    rejected = _begin(vol, workspace)
+    retried = _begin(vol, workspace, key=f"{KEY}/2")
+
+    assert _answer(rejected) == ("effect_key_rejected", "rejected")
+    assert "have not found, or been told by your user or host, that it did not happen" in (
+        rejected.structuredContent["next_step"]
+    )
+    assert _answer(retried) == (None, "unknown")
 
 
 @pytest.mark.parametrize("tool", ["begin", "settle"])
@@ -430,6 +530,214 @@ def test_a_lost_begin_or_settle_answer_says_do_not_fire_and_begin_the_same_key_a
     assert (body["reason"], body["recover"]) == ("commit_unconfirmed", _BEGIN_AGAIN)
     assert body["next_step"].startswith("Do not fire the effect")
     assert "Call swg_effect_begin" in body["next_step"] and "same key" in body["next_step"]
+
+
+def _lose_answers_after_landing(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """Pass each request to ``route`` to the coordinator, then answer an HTTP
+    500 in place of what it said, as when a connection drops after the write."""
+    real_post = coherent_volume_module._coordinator_post
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, copy.deepcopy(payload), **kwargs)
+        if path != route:
+            return answer
+        raise urllib.error.HTTPError(path, 500, "scripted", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [("abc", "effect_key_rejected"), ("abc, reworded", "effect_payload_mismatch")],
+    ids=["same-payload", "reworded-payload"],
+)
+def test_after_a_lost_settle_the_probe_shows_the_outcome_another_caller_of_the_server_settled(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, payload: str, reason: str
+) -> None:
+    """One caller of the server fires, a second settles the same key
+    ``rejected`` (the server takes it: its callers share one owner), and the
+    first one's ``confirmed`` settle loses its answer. The begin sent next
+    carries ``state=rejected``, reworded payload or not. An agent that read
+    any settled state as its own would begin the retry key and fire a second
+    time, so the next step has it compare the two outcomes."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    assert _settle(vol, "rejected", "the other caller found nothing yet").isError is False
+    _lose_answers_after_landing(monkeypatch, "/hooks/effect-settle")
+
+    lost = _settle(vol, "confirmed", "receipt 42")
+    probe = _begin(vol, workspace, payload)
+
+    assert lost.structuredContent["reason"] == "commit_unconfirmed"
+    assert "If they differ, another caller of this server" in lost.structuredContent["next_step"]
+    assert _answer(probe) == (reason, "rejected")
+
+
+@pytest.mark.parametrize("tool", ["begin", "settle"])
+def test_only_a_lost_answer_may_hide_a_record_and_the_same_call_again_answers_from_it(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """The coordinator writes the record and its answer is lost: the tool
+    answers ``commit_unconfirmed`` with the record written. The identical call
+    sent again answers from that record and writes nothing more, which is why
+    a call that got no answer at all is sent again unchanged. Under another
+    key it would be a second record of one effect."""
+    vol = _vol(workspace, fast_cfg)
+    if tool == "settle":
+        assert _begin(vol, workspace).isError is False
+
+    def call():
+        return _begin(vol, workspace) if tool == "begin" else _settle(vol)
+
+    with monkeypatch.context() as lossy:
+        _lose_answers_after_landing(lossy, f"/hooks/effect-{tool}")
+        lost = call()
+    landed = vol.get_effect_record(KEY)
+    again = call()
+
+    state, reason = {
+        "begin": ("unknown", "effect_outcome_unknown"),
+        "settle": ("confirmed", "effect_already_settled"),
+    }[tool]
+    assert _answer(lost)[0] == "commit_unconfirmed"
+    assert landed.state == state
+    assert _answer(again) == (reason, state)
+    assert vol.get_effect_record(KEY) == landed
+
+
+def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each effect reason the two tools answer, a bad path, a refused caller
+    and no coordinator, met with an unsettled, a confirmed and a rejected key
+    stored: no record changes and none is added. The descriptions say that
+    only ``commit_unconfirmed`` may have recorded anything, and an agent
+    resends or reports on the strength of it. ``effect_record_unsupported`` is
+    scripted; the refused caller presents another session's principal."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    keys = {"open": None, "done": "confirmed", "undone": "rejected"}
+    for key, outcome in keys.items():
+        assert _begin(vol, workspace, key=key).isError is False
+        assert outcome is None or _settle(vol, outcome, key=key).isError is False
+    moved = _basis_from_read(vol, workspace)
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+
+    def begin_with(basis: list[EffectBasisInput]):
+        return _do_effect_begin(vol, config, EffectBeginCall("new", "abc", basis))
+
+    def unsupported(call):
+        with monkeypatch.context() as scripted:
+            scripted.setattr(
+                coherent_volume_module, "_coordinator_post",
+                lambda *_args, **_kwargs: {"ok": False, "reason": "effect_record_unsupported"},
+            )
+            return call()
+
+    def unattached(call):
+        with monkeypatch.context() as detached:
+            detached.setattr(vol, "_endpoint", None)
+            return call()
+
+    def foreign(call):
+        with monkeypatch.context() as other_caller:
+            other_caller.setattr(vol, "_claim_outcome", vol._claim_outcome)
+            other_caller.setattr(vol, "_principal", "X" * 43)
+            other_caller.setattr(vol, "_mint_nonce", "Z" * 43)
+            return call()
+
+    current = _basis_from_read(vol, workspace)
+    calls = {
+        "effect_outcome_unknown": lambda: _begin(vol, workspace, key="open"),
+        "effect_already_confirmed": lambda: _begin(vol, workspace, key="done"),
+        "effect_key_rejected": lambda: _begin(vol, workspace, key="undone"),
+        "effect_payload_mismatch": lambda: _begin(vol, workspace, "abd", key="done"),
+        "effect_basis_stale": lambda: begin_with(moved),
+        "effect_input_invalid": lambda: begin_with([EffectBasisInput(PLAN, 0)]),
+        "invalid_path": lambda: begin_with([EffectBasisInput("../x.md", 1)]),
+        "effect_record_unsupported": lambda: unsupported(lambda: begin_with(current)),
+        "coordinator_unavailable": lambda: unattached(lambda: begin_with(current)),
+        "caller_principal_foreign": lambda: foreign(lambda: begin_with(current)),
+        "effect_not_found": lambda: _settle(vol, key="new"),
+        "effect_not_owner": lambda: _settle(other, key="open"),
+        "effect_already_settled": lambda: _settle(vol, "rejected", key="done"),
+        "effect_input_invalid (settle)": lambda: _settle(vol, "done", key="open"),
+        "effect_record_unsupported (settle)": lambda: unsupported(lambda: _settle(vol, key="open")),
+        "coordinator_unavailable (settle)": lambda: unattached(lambda: _settle(vol, key="open")),
+        "caller_principal_foreign (settle)": lambda: foreign(lambda: _settle(vol, key="open")),
+    }
+    stored = {key: vol.get_effect_record(key) for key in (*keys, "new")}
+    assert [record and record.state for record in stored.values()] == ["unknown", "confirmed", "rejected", None]
+
+    for case, call in calls.items():
+        refused = call()
+        assert refused.isError is True, case
+        assert _answer(refused)[0] == case.split(" ")[0], case
+        assert {key: vol.get_effect_record(key) for key in stored} == stored, case
+    reached = {case.split(" ")[0] for case in calls}
+    # A coordinator that names a reconciler refuses every settle; its own test
+    # reads the record after it.
+    assert EFFECT_REASONS - reached == {"effect_reconciler_only"}
+
+
+def test_a_settle_that_never_lands_keeps_the_probe_at_outcome_unknown(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every settle fails before it is written (scripted), and each probe
+    begin answers ``effect_outcome_unknown``, which on its own says to settle
+    again. Nothing in the answers ends that round, so the step stops an agent
+    whose earlier settle of the key was lost too."""
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    _http_500(monkeypatch, "/hooks/effect-settle")
+
+    rounds = [(_answer(_settle(vol))[0], _answer(_begin(vol, workspace))) for _ in range(3)]
+
+    assert rounds == [("commit_unconfirmed", ("effect_outcome_unknown", "unknown"))] * 3
+    assert "If an earlier settle of this key also answered commit_unconfirmed, stop here" in (
+        _settle(vol).structuredContent["next_step"]
+    )
+
+
+def test_another_sessions_settle_is_refused_while_a_retry_key_would_be_admitted(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A second session finds nothing at the target and settles the first
+    one's key ``rejected``: ``effect_not_owner``, and the key stays unknown.
+    The retry key is unused, so its begin is admitted while the first session
+    may still be firing. That is why the outcome-unknown step ties the retry
+    key to a settle that answered ``state=rejected``."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+
+    refused = _settle(other, "rejected", "nothing at the target")
+    retried = _begin(other, workspace, key=f"{KEY}/2")
+
+    assert _answer(refused) == ("effect_not_owner", "unknown")
+    assert _answer(retried) == (None, "unknown")
+    assert vol.get_effect_record(KEY).state == "unknown"
+
+
+def test_after_a_lost_settle_a_key_with_no_record_is_admitted_or_refused_stale(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record that is gone, as after a restart on a store kept in memory
+    (here: a key this coordinator never recorded, whose settle answer is
+    lost). The begin sent next is refused ``effect_basis_stale`` when an input
+    moved and admitted otherwise; neither says the effect may have fired, so
+    the lost-settle step does."""
+    vol = _vol(workspace, fast_cfg)
+    old_basis = _basis_from_read(vol, workspace)
+    _http_500(monkeypatch, "/hooks/effect-settle")
+    lost = _settle(vol)
+    assert _do_write(vol, _config(workspace), PLAN, "plan v2").isError is False
+
+    stale = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", old_basis))
+    admitted = _begin(vol, workspace)
+
+    assert "or refused effect_basis_stale, the key's record was lost" in lost.structuredContent["next_step"]
+    assert (_answer(stale), _answer(admitted)) == (("effect_basis_stale", None), (None, "unknown"))
+    assert "already sent a settle for this key" in admitted.content[0].text
 
 
 # --- inputs ------------------------------------------------------------------

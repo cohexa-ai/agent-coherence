@@ -6163,7 +6163,7 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
 | `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent. When the state is not the one you sent, do not settle again: another process settled the key and may have fired again under a new key, so reconcile by hand |
-| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
+| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input, but when it is a `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted and the effect can fire twice (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
 **A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
@@ -6318,8 +6318,18 @@ begins under its own identity and the same key. The key names the effect,
 never the worker, so its begin is refused while the first worker's key is
 `unknown`.
 Every worker derives the key of each retry the same way too, from the effect
-and the retry's number, as in `billing/invoice-0042/charge/2`, never from the
-worker or at random, so two workers retrying one job reach one key.
+and the retry's number, never from the worker or at random, so two workers
+retrying one job reach one key. The effect's first key carries no retry
+number, the first retry adds `/2`, as in `billing/invoice-0042/charge/2`, and
+the next adds `/3` in its place. Only once the effect's latest key is settled
+`rejected` does a retry take a new key, so the number never follows a queue's
+delivery count or a worker's own attempts: a job delivered again starts from
+the effect's first key.
+Choose a new effect's first key of at most 250 bytes, so that its retry keys
+fit the 255-byte limit. Never shorten a key already in use: the shorter key is
+another key, so its begin is admitted and the effect can fire twice. A retry
+key that does not fit is refused `effect_input_invalid`: report it, and do not
+shorten it either.
 
 A worker restarted under its slot identity settles the keys its earlier
 process began, once that process is known to have stopped. To settle the keys
@@ -8864,52 +8874,64 @@ keep.
 
 **Effect tools: `swg_effect_begin` and `swg_effect_settle`.** They keep an
 [effect-outcome record](#effect-outcome-record) for an action the agent
-dispatches: begin before it, settle once its outcome is known. Both are
-listed on every server, whether or not the workspace names a reconciler. The
-server hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256,
-so the agent never computes a digest; it never stores, sends or logs either
-text. Send the same `payload` text each time for one effect: another text is
-another digest. A text holding a lone surrogate has no UTF-8 form and is
-refused `effect_input_invalid`. The owner of a key is the server's session,
-which ends with the server, so a key the server began and did not settle
-before it stopped is settled only by a named reconciler (see
-[Naming a reconciler](#naming-a-reconciler)). Every agent that calls one
-server's effect tools, a subagent included, shares that owner, and the record
-cannot tell them apart: run one server for each agent that begins keys while
-another does. When another caller of the server may hold a key, or the agent
-cannot tell, it reports the key rather than settle it (see
-[Settling a key `rejected`](#settling-a-key-rejected)).
+dispatches: begin before it, settle once its outcome is known. Both are listed
+on every server, whether or not the workspace names a reconciler. The server
+hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256, so the
+agent never computes a digest; it never stores, sends or logs either text.
+Send the same `payload` text each time for one effect: another text is another
+digest. A text holding a lone surrogate has no UTF-8 form and is refused
+`effect_input_invalid`. The key names this one effect, with the date or
+release it is for if the effect recurs, never the agent or the attempt, so
+that every agent given the same step uses the same key. Every retry starts
+from that key too: pass it on with the step. Only once the effect's latest key
+is settled `rejected` does a retry take a new one: the effect's first key plus
+`/2` for the first retry, and `/3` in its place for the next (see [The owner
+must outlive the caller's
+process](#the-owner-must-outlive-the-callers-process)). A begin or settle that
+gets no answer at all, as when the host's timeout ends the call, is sent again
+unchanged, once, never under another key; if that gets no answer either,
+report the key. The owner of a key is the server's session, which ends with
+the server, so a key the server began and did not settle before it stopped is
+settled only by a named reconciler (see [Naming a
+reconciler](#naming-a-reconciler)). Every agent that calls one server's effect
+tools, a subagent included, shares that owner, and the record cannot tell them
+apart: run one server for each agent that begins keys while another does. When
+another caller of the server may hold a key, or the agent cannot tell, it
+reports the key rather than settle it (see [Settling a key
+`rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
 `durable`, and never `ok`: fire only after such an answer, and only when
 `durable` is `true`. On `durable` `false` do not fire: the record would not
-survive a coordinator restart, so a store that admits the key may have lost
-an earlier attempt under it. Look for the effect at its target first,
-whatever key it went under: settle `confirmed` if it is there, `rejected`
-only if the target shows it did not happen and cannot still happen, and when
-you cannot tell, leave the key `unknown` and report it to your user or host.
-After a `rejected` settle, tell them the effect was not fired: beginning it
-again on that coordinator answers `durable` `false` again. Every other
-answer is a typed deny that says not to fire, carrying `key`, `state` when
-the key has a record, and on `effect_basis_stale` the `stale_members` as
-passed. A settle answers `key` and the settled `state`. A basis path that is
-a link inside the workspace names the file it links to, the one `swg_read`
-reads through it, and `stale_members` still lists the path as you passed it.
+survive a coordinator restart, so a store that admits the key may have lost an
+earlier attempt under it. Look for the effect at its target first, whatever
+key it went under: settle `confirmed` if it is there, `rejected` only if the
+target shows it did not happen and cannot still happen, and when you cannot
+tell, leave the key `unknown` and report it to your user or host. After a
+`rejected` settle, tell them the effect was not fired: beginning it again on
+that coordinator answers `durable` `false` again. Fire on no other answer,
+whether or not it says so. A begin refused because of the key's record, or
+because an input moved, carries `key`, `state` when the key has a record, and
+on `effect_basis_stale` the `stale_members` as passed; any other deny may
+carry none of these, and no next step. A settle answers `key` and the settled
+`state`. A basis path that is a link inside the workspace names the file it
+links to, the one `swg_read` reads through it, and `stale_members` still lists
+the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
-| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when a reconciler is named, or you cannot tell, report the key instead |
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again until you are told that it is settled, and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when another caller of this server may hold the key, a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
-| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
+| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and have not found, or been told by your user or host, that it did not happen and cannot still happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). Report a retry key that would be over 255 bytes, never shorten it |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
 | `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
 | `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |
 | `effect_not_owner` | `stop_and_report` | another session began the key |
-| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key |
-| `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries |
-| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value |
+| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: report the key, and begin it again only once you are told that it is settled |
+| `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries: if it is not the outcome you sent, do not settle again, and report the key |
+| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value. When it names `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted |
 | `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |
-| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key and payload. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle the effect already fired: a begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost, so do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
+| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key, payload and basis. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle, these rules come before that answer's own row. A deny that carries `state` `confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If they match, the outcome is recorded. If they differ, do not settle again, do not fire under any key, and report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: settle again with the outcome you sent, but report the key instead when that outcome is `rejected` and another caller of this server may hold the key. A begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost: whichever outcome you sent, do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
 
 **Refuse mode: `SWG_ON_HELD=refuse`.** By default `swg_write` takes a file from
 whoever holds it, and the holder finds out at its next write. Start the server

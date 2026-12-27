@@ -179,6 +179,7 @@ def test_the_settle_help_says_rejected_only_when_the_effect_cannot_still_happen(
     shown = " ".join(capsys.readouterr().out.split())
     assert stopped.value.code == 0
     assert "only when it did not happen and cannot still happen" in shown
+    assert "When you cannot tell, do not settle it." in shown
     assert "no worker that may fire it is still running" in shown
     assert "no call already sent can still land" in shown
 

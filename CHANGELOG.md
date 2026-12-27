@@ -204,8 +204,9 @@ policy does not cover, such as deletes and replication.
   `stale_view` recovery, the `swg_gate` rule and the effect-record rules in the
   first 2,048. Each verb only one tool returns is explained in that tool's
   description: `swg_gate` says how to recover a call whose
-  `expected_generation` is `null` (read again, then reacquire and read, and
-  report it if the generation is still `null`); `swg_write` says to read again
+  `expected_generation` is `null` (pass the number if the read had one; if it
+  had none, reacquire, read and decide again, and report it if the generation
+  is still `null`); `swg_write` says to read again
   while another session's compare-and-swap commit lands; and `swg_effect_begin`
   and `swg_effect_settle` say every caller of the server shares one owner. The
   instructions and the `swg_effect_begin` description say to fire an effect
@@ -230,6 +231,44 @@ policy does not cover, such as deletes and replication.
   they already were between rows; a file whose first line was empty was
   refused for a missing required column. No exit code was added, and the
   report is unchanged.
+- **`swg_gate` no longer tells an agent to restart a coordinator that works.**
+  A call whose `expected_generation` is `null` was refused with a detail that
+  said the coordinator does not report generations and should be restarted.
+  A peer's commit that makes the agent's view invalid gives a `null` too, and a
+  reacquire clears that one. The detail and the tool's description now state one
+  recovery: if the read the agent decided from returned a number, pass it; if
+  it returned `null`, or its values are lost, reacquire, read every file the
+  decision used, decide again and gate each with the new values; if the
+  generation is still `null`, do not take the action and report it. Every file
+  is read again because a reacquire of one ends the read grant on the others.
+  The refusal's `reason`, `recover` and `retryable` are unchanged.
+- **The MCP effect tools say how to name a key, and what a lost settle or a
+  missing answer means.** Some of the text an agent followed could lead to a
+  second firing. It was told to choose the key, and to retry a `rejected` effect
+  under "a new key", so two agents given one step could use two keys. The text
+  now says that the key names the effect, never the agent or the attempt, that
+  every retry starts from that key, and that only once the effect's latest key
+  is settled `rejected` does a retry take a new one: the first key plus `/2`,
+  then `/3` in its place. A retry key, or a key the agent was given, that is
+  over the 255-byte limit is reported and never shortened, since the coordinator
+  admits the shorter key as another effect. An agent that fired and then meets
+  `effect_key_rejected` stops until it finds, or is told, that the effect did
+  not happen and cannot still happen: another caller of the same server may have
+  settled the key too early. The steps after `effect_outcome_unknown` and
+  `effect_reconciler_only` now say when the agent may begin the key again. The
+  next step after `effect_outcome_unknown` did not say that another caller of
+  the same server may be firing the key, nor that the server would accept a
+  settle from the wrong caller; now it does, and it says to report the key when
+  the agent cannot tell. After a settle whose answer was lost, the agent is told
+  to compare the recorded state with the outcome it sent, to report the key when
+  they differ, and to stop when a second settle is lost. An admitted begin that
+  answers `durable: true` says to fire unless the agent already fired the effect
+  or sent a settle for its key. A begin or settle that gets no answer at all is
+  sent again unchanged, once. The `swg_effect_begin` and `swg_effect_settle`
+  descriptions said that no refusal records anything; they now say that
+  `commit_unconfirmed` may have. The guide and the
+  `agent-coherence-effect-settle` help agree. Tool names, parameters, results,
+  refusal reasons and recover verbs are unchanged.
 
 ### Security
 

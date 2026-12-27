@@ -104,7 +104,7 @@ deny do not take the action: swg_reacquire, re-read, re-decide. Its verdict
 holds only as of that call.
 
 EFFECT RECORD: before an irreversible action that must not happen twice,
-swg_effect_begin records it under a key you choose. Fire it only when a begin
+swg_effect_begin records it under a key naming it. Fire it only when a begin
 succeeds with state=unknown and durable=true and you have not fired it yet;
 then settle it with swg_effect_settle. On durable=false, look for the effect at
 its target before you settle. Every caller of this server shares one owner for
@@ -203,10 +203,13 @@ _GATE_DESC = (
     "comparands from your earlier swg_read — expected_version AND "
     "expected_generation (its owner_generation); both are required. "
     "expected_generation=null is refused with reason=missing_comparand, "
-    "recover=reread: swg_read again and pass both comparands it returns. If that "
-    "read returns owner_generation=null again, swg_reacquire, then swg_read and "
-    "re-decide from those bytes. If owner_generation is still null, the "
-    "coordinator cannot confirm the grant: do not take the action; report it. "
+    "recover=reread: if the swg_read you decided from returned a number as "
+    "owner_generation, call swg_gate again with both. If it returned "
+    "owner_generation=null, or you no longer have its values, swg_reacquire, then "
+    "swg_read every file you decided from (a reacquire of one ends the grant on the "
+    "others), re-decide from those bytes, and gate each file with both comparands "
+    "its read returned. If owner_generation is still null, the coordinator cannot "
+    "confirm the grant: do not take the action; report it. "
     "Call this "
     "immediately BEFORE any irreversible external action you decided from that "
     "read (sending a webhook, opening a PR, running a deploy, posting a "
@@ -409,9 +412,11 @@ _WITHDRAW_DESC = (
 
 _EFFECT_BEGIN_DESC = (
     "Record an irreversible external effect (a webhook, a deploy, a posted message) under a "
-    "key you choose, BEFORE you fire it, so that it fires at most once under that key. Every "
-    "caller of this server shares one owner for its effect keys. Pass payload, the exact text "
-    "you will send, which is hashed here as UTF-8 and never stored or "
+    "key, BEFORE you fire it, so that it fires at most once under that key. The key names this "
+    "one effect (billing/invoice-0042/charge), with the date or release it is for if it recurs, "
+    "never you or the attempt. Every retry starts from this key: pass it on with the step, or ask "
+    "for it. Every caller of this server shares one owner for its effect keys. Pass payload, "
+    "the exact text you will send, which is hashed here as UTF-8 and never stored or "
     "logged, and basis, each input your decision read as swg_read returned it: path and "
     "version, and owner_generation and registration when that read returned them; a path "
     "that is a link inside the workspace names the file it links to, as swg_read reads it. Answers "
@@ -421,17 +426,25 @@ _EFFECT_BEGIN_DESC = (
     "a coordinator restart, and a restart may have lost an earlier attempt under this key, so "
     "do not fire: look for the effect at its target, whatever key it went under, then settle "
     "confirmed if it is there, rejected only if it did not happen and cannot still happen, and "
-    "report the key if you cannot tell. Every refusal is an error result with reason, recover "
-    "and next_step, and nothing was recorded: effect_outcome_unknown, an earlier begin of this "
-    "key may have fired, so do not fire, do not begin again and do not change the key: find "
-    "out whether it happened, then settle it, rejected only if it did not happen and cannot "
-    "still happen (another caller of this server, or another attempt of this session, may hold "
-    "the key and be firing it now), and report the key if you cannot tell (recover=reconcile); "
+    "report the key if you cannot tell. If a begin times out or gets no answer, do not fire and "
+    "do not change the key: send it again unchanged, once; if that gets none too, report the "
+    "key. Never fire on an error. Only commit_unconfirmed may have recorded the key; follow a "
+    "refusal's next_step or, with none, its recover verb: effect_outcome_unknown, an earlier "
+    "begin of this key may have fired, so do not fire, do not begin again and do not change the "
+    "key: find out whether it happened; if you cannot tell, or it may still happen (another "
+    "attempt of this session may be firing it), or another caller of this server may hold the key, "
+    "report the key and do not settle it; otherwise settle it, rejected only if it did not happen "
+    "(recover=reconcile); "
     "effect_already_confirmed, it happened (recover=effect_done); "
-    "effect_key_rejected, it did not happen and the key is spent (recover=new_key); "
+    "effect_key_rejected, it did not happen and the key is spent (recover=new_key): only once the "
+    "effect's latest key is settled rejected does a retry take a new one, the first key plus /2, "
+    "then /3 in its place; "
     "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
     "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
-    "each (recover=reread_and_decide); effect_input_invalid (recover=fix_input); "
+    "each (recover=reread_and_decide); "
+    "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
+    "is a retry key or one you were given, do not change it, whatever the next_step says: report "
+    "it (recover=fix_input); "
     "effect_record_unsupported, this coordinator keeps no effect records "
     "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
     "begin again with the same key and follow that answer's own next step "
@@ -445,19 +458,23 @@ _EFFECT_SETTLE_DESC = (
     "response), which is hashed here as UTF-8 and never stored or logged. Every caller of this "
     "server shares one owner for its effect keys, since every caller of one server process is "
     "one agent to the coordinator: when another caller of this server may hold the key, or you "
-    "cannot tell, do not settle it; report the key. Only the session that began the key "
-    "settles it, and only while the coordinator names no reconciler: a "
-    "coordinator that names one refuses every session's settle with effect_reconciler_only "
-    "(recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
-    "changes nothing: effect_not_found, no record under the key; if it is the key your begin "
+    "cannot tell, do not settle it; report the key, and do not fire the effect under it or any "
+    "other. Only the session that began the key settles it, and only while the coordinator "
+    "names no reconciler: a coordinator that names one refuses every session's settle with "
+    "effect_reconciler_only (recover=stop_and_report), and its reconciler settles. Answers "
+    "{key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
+    "that gets none too, report the key. Only commit_unconfirmed may have recorded the outcome; "
+    "follow a refusal's next_step or, with none, its recover verb: "
+    "effect_not_found, no record under the key; if it is the key your begin "
     "admitted, the record was lost and the effect may have fired, so do not fire it again or "
     "begin it under any key, and report the key (recover=check_key); "
     "effect_not_owner, another session began it (recover=stop_and_report); "
-    "effect_already_settled, whose state the answer carries (recover=check_state); "
+    "effect_already_settled, whose state the answer carries: if it is not the outcome you sent, "
+    "report the key (recover=check_state); "
     "effect_input_invalid (recover=fix_input); effect_record_unsupported "
-    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire again: "
-    "a begin of the key that is then admitted means its record was lost after the effect "
-    "fired (recover=begin_again)." + _SCOPE_CLAUSE
+    "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
+    "follow its next_step over the begin's own, since a begin of the key that is then admitted "
+    "means its record was lost (recover=begin_again)." + _SCOPE_CLAUSE
 )
 
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"
@@ -577,8 +594,8 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     # the version answers "is this value still current", the generation answers
     # "is the grant it was read under still standing". Both are what swg_gate
     # re-checks before an irreversible external action. ``null`` means the
-    # coordinator could not confirm one (older daemon, deny, or degraded) — a
-    # later swg_gate HOLDs on it rather than firing blind.
+    # coordinator did not confirm one for this read; swg_gate refuses it with
+    # missing_comparand.
     structured = {
         "content": text,
         "version": version,
@@ -638,19 +655,22 @@ def _do_gate(
             f"coordinator unattached; cannot verify {path} before an effect"
         )
     if expected_generation is None:
-        # Distinct from a coherence deny: the agent supplied no authority
-        # comparand, so there is nothing to verify. Returning the retryable
-        # stale_view deny here would send a cooperating agent into an
-        # unbounded reacquire loop that can never clear, since re-reading
-        # cannot supply a comparand it failed to carry. Name the real problem.
+        # An explicit null (the schema refuses an omitted argument), so there is
+        # nothing to verify. A stale_view deny here would name no end: on a
+        # coordinator that reports no generations a reacquire never clears it.
+        # The detail names the read the agent decided from because this check
+        # cannot see which read a pair came from: a newer read's pair proceeds.
         return _client_error_result(
             "missing_comparand",
             "reread",
-            "swg_gate needs the owner_generation from your swg_read alongside "
-            "expected_version; call swg_read and pass BOTH comparands back. "
-            "If that read returned owner_generation=null, this coordinator "
-            "does not report generations — restart it on a current version "
-            "(re-reading will not help).",
+            "swg_gate needs both comparands of the swg_read you decided from: its "
+            "version and its owner_generation. If that read returned a number as "
+            "owner_generation, call swg_gate again with both. If it returned "
+            "owner_generation=null, or you no longer have its values, swg_reacquire, "
+            "then swg_read every file you decided from (a reacquire of one ends the "
+            "grant on the others), re-decide from those bytes, and gate each file with "
+            "both comparands its read returned. If owner_generation is still null, the "
+            "coordinator cannot confirm the grant: do not take the action; report it.",
         )
     try:
         check_fence(
@@ -1035,7 +1055,11 @@ def _begun_text(durable: bool) -> str:
     fired, so the agent does not fire under it: it looks at the target first.
     No new key is offered, since this coordinator answers every begin so."""
     if durable:
-        return "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+        return (
+            "recorded the key as unknown: fire the effect once now, unless you already fired it "
+            "under this key or already sent a settle for this key, then record its outcome with "
+            "swg_effect_settle"
+        )
     return (
         "recorded the key as unknown, but this record would not survive a coordinator "
         "restart (durable=false): do not fire the effect. A store that admits the key "
