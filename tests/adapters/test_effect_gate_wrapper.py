@@ -5122,6 +5122,27 @@ def test_dropping_an_interrupt_drops_what_the_cleanup_held_at_once() -> None:
         gc.enable()
 
 
+def test_an_interrupt_does_not_keep_a_value_the_cleanup_let_go() -> None:
+    """The gate notes each plain value the cleanup holds where it stops. The
+    traceback of an interrupt keeps the gate's frames, but not such a value,
+    which can be a large buffer."""
+    page = os.urandom(32)
+    holders = sys.getrefcount(page)
+
+    def body(buffer: bytes) -> Iterator[None]:
+        try:
+            yield
+        finally:
+            del buffer
+            raise KeyboardInterrupt
+
+    lazy = _started_sync(body(page))
+    with pytest.raises(KeyboardInterrupt) as interrupted:
+        _refusal_of_effect(lambda decision: lazy)
+
+    assert (interrupted.type, sys.getrefcount(page)) == (KeyboardInterrupt, holders)
+
+
 async def _fails_in_an_awaited_helper(ran: list[str]) -> None:
     async def helper() -> None:
         held = _started_coroutine(_inner_that_ignores_exit(ran))

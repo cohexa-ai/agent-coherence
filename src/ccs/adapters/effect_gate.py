@@ -918,24 +918,27 @@ def _deliver_exits(returned: object, exits: _ExitSteps, watched: _Watched) -> bo
     ends_in_its_own_errors = type(next(_suspended_chain(returned), None)) in (types.CoroutineType, types.GeneratorType)
     delivered = 0
     kept: list[object] = []
-    seen = {_suspension_point(returned, kept)}
-    for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
-        delivered += 1
-        try:
-            deliver()
-        except GeneratorExit:
-            return True
-        except StopAsyncIteration:
-            if ends_in_its_own_errors:
-                raise
-            return True
-        except StopIteration:
-            return False
-        watched.look_again(returned)
-        point = _suspension_point(returned, kept)
-        if point and point in seen:
-            break
-        seen.add(point)
+    try:
+        seen = {_suspension_point(returned, kept)}
+        for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
+            delivered += 1
+            try:
+                deliver()
+            except GeneratorExit:
+                return True
+            except StopAsyncIteration:
+                if ends_in_its_own_errors:
+                    raise
+                return True
+            except StopIteration:
+                return False
+            watched.look_again(returned)
+            point = _suspension_point(returned, kept)
+            if point and point in seen:
+                break
+            seen.add(point)
+    finally:
+        kept.clear()  # an interrupt's traceback keeps this frame
     if delivered:
         raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
     return False
