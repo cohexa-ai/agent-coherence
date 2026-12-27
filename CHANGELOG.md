@@ -185,13 +185,15 @@ policy does not cover, such as deletes and replication.
   `rejected`. The instructions now fit in 4,096 characters and put the
   `stale_view` recovery, the `swg_gate` rule and the effect-record rules in the
   first 2,048. Each verb only one tool returns is explained in that tool's
-  description: `swg_gate` says how to recover a call missing a comparand,
-  `swg_write` says to read again while another session's compare-and-swap
-  commit lands, and `swg_effect_begin` and `swg_effect_settle` say every caller
-  of the server shares one owner. The instructions and the `swg_effect_begin`
-  description say to fire an effect only when the begin's record is durable
-  and the agent has not fired it yet; for a record that is not durable they
-  say not to fire and to look for the effect at its target before settling.
+  description: `swg_gate` says how to recover a call whose
+  `expected_generation` is `null` (read again, then reacquire and read, and
+  report it if the generation is still `null`); `swg_write` says to read again
+  while another session's compare-and-swap commit lands; and `swg_effect_begin`
+  and `swg_effect_settle` say every caller of the server shares one owner. The
+  instructions and the `swg_effect_begin` description say to fire an effect
+  only when the begin's record is durable and the agent has not fired it yet;
+  for a record that is not durable they say not to fire and to look for the
+  effect at its target before settling.
   Tests read the registered server and check both limits. Tool names,
   parameters, results, refusal reasons and recover verbs are unchanged.
 

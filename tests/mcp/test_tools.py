@@ -720,6 +720,7 @@ _EARLY_RULES = (
     ("swg_write", "until that commit lands swg_read answers stale_view"),
     ("swg_write", "commit_preempted, a mid-write preempt"),
     ("swg_gate", "do NOT take the action"),
+    ("swg_gate", "cannot confirm the grant: do not take the action"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
@@ -825,12 +826,46 @@ def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner
 
 
 def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
-    """A gate call missing a comparand is an input error, which carries no
-    next_step, so the gate description is the only place the agent learns the
-    recovery: read again and pass both comparands."""
-    gate = _flat(_registered_descriptions()["swg_gate"])
+    """A gate call whose expected_generation is null is an input error, which
+    carries no next_step, so the gate description is the only place the agent
+    learns the recovery: read again and pass both comparands. A read can return
+    null again, and reading again does not clear a view a peer's commit made
+    invalid while reacquiring does, so the description says to reacquire
+    before it says to stop. Without that the agent loops on reads, or stops
+    and reports a coordinator that is working."""
+    descriptions = _registered_descriptions()
+    gate = _flat(descriptions["swg_gate"])
 
-    assert "recover=reread: swg_read again and pass both comparands it returns" in gate
+    assert (
+        "expected_generation=null is refused with reason=missing_comparand, "
+        "recover=reread: swg_read again and pass both comparands it returns"
+    ) in gate
+    assert (
+        "If that read returns owner_generation=null again, swg_reacquire, then "
+        "swg_read and re-decide from those bytes"
+    ) in gate
+    assert (
+        "If owner_generation is still null, the coordinator cannot confirm the "
+        "grant: do not take the action; report it"
+    ) in gate
+    assert "does not report generations" not in _flat(descriptions["swg_read"])
+    assert (
+        "owner_generation=null means the coordinator did not confirm the grant for "
+        "this read; swg_gate refuses it and says how to recover"
+    ) in _flat(descriptions["swg_read"])
+
+
+def test_the_gate_requires_both_comparands_before_it_runs() -> None:
+    """The gate description says both comparands are required. An omitted
+    argument is refused by the tool's input schema before the gate runs, so it
+    never answers recover=reread, and the description must not say it does."""
+    tools = {tool.name: tool for tool in asyncio.run(build_server().list_tools())}
+    required = set(tools["swg_gate"].inputSchema["required"])
+    gate = _flat(tools["swg_gate"].description)
+
+    assert {"expected_version", "expected_generation"} <= required
+    assert "both are required" in gate
+    assert gate.count("recover=reread") == 1, "only the expected_generation=null sentence"
 
 
 def test_the_status_description_says_how_to_tell_your_own_holds() -> None:

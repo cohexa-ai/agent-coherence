@@ -26,7 +26,7 @@ from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import post as _cc_post
 from ccs.cli._coherence_client import resolve_endpoint, resolve_remote_endpoint
-from ccs.mcp.server import _do_gate, _do_read
+from ccs.mcp.server import _do_gate, _do_reacquire, _do_read
 from ccs.mcp.session import SessionConfig
 
 REL = "data/shared.txt"
@@ -191,6 +191,43 @@ def test_gate_refuses_a_missing_authority_comparand_as_an_agent_error(
         assert res.isError is True, "no comparand must never mean 'proceed'"
         assert res.structuredContent["reason"] == "missing_comparand"
         assert res.structuredContent["recover"] == "reread"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_null_generation_after_a_peer_commit_survives_a_reread_and_clears_on_reacquire(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The swg_gate description tells an agent whose read came back with
+    owner_generation=null twice to swg_reacquire and read again before it
+    gives up. This is the case that needs it: a peer's commit leaves this
+    session's view invalid, so every read succeeds with a null generation on
+    a coordinator that does report generations. Reading again does not clear
+    it, and reacquiring does. Without the reacquire step the agent stops and
+    reports a coordinator that is working."""
+    _seed(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        cfg = _config(tmp_path)
+        _comparand(_do_read(vol, cfg, REL))
+        _vol(tmp_path, fast_cfg).write(REL, b"peer-moved-it")
+
+        first = _do_read(vol, cfg, REL)
+        assert first.isError is False
+        version, generation = _comparand(first)
+        assert generation is None, "a view a peer commit made invalid reports no generation"
+        refused = _do_gate(vol, cfg, REL, version, generation)
+        assert refused.structuredContent["reason"] == "missing_comparand"
+
+        reread = _do_read(vol, cfg, REL)
+        assert reread.isError is False
+        assert _comparand(reread)[1] is None, "reading again does not clear it"
+
+        assert _do_reacquire(vol, cfg, REL).isError is False
+        version, generation = _comparand(_do_read(vol, cfg, REL))
+        assert isinstance(generation, int), "reacquiring clears it"
+        cleared = _do_gate(vol, cfg, REL, version, generation)
+        assert cleared.structuredContent["decision"] == "proceed"
     finally:
         stop_coordinator(tmp_path)
 

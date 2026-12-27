@@ -9058,8 +9058,10 @@ write, or predates the keys (through 0.15.0). Over HTTP only
 carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
 the `owner_generation` that `swg_read` returns for `swg_gate`: a `null` there
-means the coordinator does not report generations at all. `swg_gate`'s
-`stale_view` hold is unchanged.
+means the coordinator did not confirm the grant for that read. It may report
+no generations at all, or a peer's commit may have left this session's view
+invalid, which reading again does not clear and `swg_reacquire` does.
+`swg_gate`'s `stale_view` hold is unchanged.
 
 **A session the coordinator refuses.** The server claims a
 [caller principal](#caller-principal) for its session at start. When a later
