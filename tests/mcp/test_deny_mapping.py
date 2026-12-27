@@ -55,8 +55,11 @@ from ccs.mcp.deny import (
     deny_result,
     effect_deny_result,
     effect_refusal_result,
+    effect_unavailable_result,
+    effect_unmanaged_input_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
+    read_deny_result,
     write_deny_result,
 )
 
@@ -792,11 +795,28 @@ def test_the_other_holder_terminal_passes_only_a_string_holder(holder):
     json.dumps(sc)
 
 
+def _assert_in_order(text: str, phrases: tuple[str, ...]) -> None:
+    """Every phrase is in ``text``, each after the one before it."""
+    at = 0
+    for phrase in phrases:
+        found = text.find(phrase, at)
+        assert found >= 0, (phrase, text)
+        at = found + len(phrase)
+
+
 def test_a_commits_other_holder_keeps_its_own_row():
     """The same reason on the commit route is a lost race the tool re-derives from,
-    so it carries none of the pre-edit row's words or holder."""
+    so it carries none of the pre-edit row's words or holder. Its own step says
+    to poll ``swg_status``: each resend counts toward ``cas_exhausted``, and a
+    hold can outlast that count by far."""
     sc = deny_result(CasVersionConflict("data/f.txt", 1, 1, reason="other_holder")).structuredContent
-    assert "next_step" not in sc
+    assert (sc["recover"], sc["retryable"]) == ("wait_and_retry", True)
+    _assert_in_order(sc["next_step"], (
+        "Nothing was written", "Do not resend every few seconds", "cas_exhausted", "Poll swg_status, which does not count",
+        "with held not null", "the file the detail names, in any spelling", "Then send this call again", "If 30 minutes pass first",
+        "report to your user or host",
+    ))
+    assert "swg_reacquire" not in sc["next_step"]
     assert "holder_agent_id" not in sc
 
 
@@ -852,6 +872,9 @@ _WRITE_ROWS = {
     ),
     "unrecognized": (CoherenceError("plain prose"), "refuse", "internal_error", "none", False, False),
     "giver": (GiverFenced("data/x", _SUCCESSOR, 3), "refuse", _GIVER_REASON, _GIVER_RECOVER, False, False),
+    "commit-preempted": (
+        CommitPreempted("lost its grant"), "displace", "commit_preempted", "reacquire_and_reconcile", False, False,
+    ),
     "commit-landing": (
         CommitLanding("data/x", 3, 42), "refuse", "commit_landing", "read_then_merge", False, False,
     ),
@@ -890,16 +913,18 @@ def test_every_swg_write_row_names_tools_and_the_release_where_a_grant_may_stand
 
 def test_swg_write_rows_leave_the_shared_rows_as_they_were():
     """The other tools keep the shared table: a commit that may have landed
-    stays ``read_then_retry`` with no next step there (``swg_write_cas`` adds
-    its own, below), a stale view stays bare for ``swg_read``, and the
-    coordinator-failed and unreachable rows keep their words, whatever
-    attribute the exception carries, since only ``write()`` sets them."""
+    stays ``read_then_retry`` there, with a step that reads before it writes
+    (``swg_write_cas`` has its own, below), a stale view stays bare
+    (``swg_read`` adds its own), and the coordinator-failed and unreachable
+    rows keep their words, whatever attribute the exception carries, since
+    only ``write()`` sets them."""
     unconfirmed = deny_result(CommitUnconfirmed("p")).structuredContent
     stale = deny_result(StaleView("p")).structuredContent
     own = deny_result(CoordinatorFailed("p", needs_reacquire=True)).structuredContent
     answered = deny_result(CoordinatorUnreachable("p", answered=True)).structuredContent
 
-    assert (unconfirmed["recover"], "next_step" in unconfirmed) == ("read_then_retry", False)
+    assert unconfirmed["recover"] == "read_then_retry"
+    _assert_in_order(unconfirmed["next_step"], ("Do not send the same call again", "swg_read", "only if it is absent"))
     assert "next_step" not in stale
     assert own["recover"] == "stop_and_report" and "once more" in own["next_step"]
     assert "restart" in answered["next_step"]
@@ -1206,6 +1231,17 @@ def test_every_handoff_refusal_carries_its_recover_verb_and_a_fixed_next_step(re
         )
 
 
+#: FROZEN (never read off the code under test): the step of a failure no row knows.
+_INTERNAL_ERROR_STEP = (
+    "This call failed in a way this server has no recovery for. If it was a swg_read, which changes "
+    "nothing, send it once more after a few seconds. If it was any other call, or that fails too, stop: "
+    "unless the detail says that nothing ran, nothing confirms what the call did, so do not send it "
+    "again, do not write the path by any other route, and take no external action that depended on it, "
+    "until your user or host tells you to go on. Report the detail to them. If the detail of a handoff "
+    "tool says that nothing ran, the path is as it was, and you may go on with your own writes of it."
+)
+
+
 @pytest.mark.parametrize("reason", ["handoff_made_up", None])
 def test_a_refusal_reason_outside_the_vocabulary_fails_closed(reason: str | None) -> None:
     """An unvetted reason never reaches the top level: it answers
@@ -1216,7 +1252,7 @@ def test_a_refusal_reason_outside_the_vocabulary_fails_closed(reason: str | None
 
     for result in (verb, transfer):
         assert (result.structuredContent["reason"], result.structuredContent["recover"]) == ("internal_error", "none")
-        assert "next_step" not in result.structuredContent
+        assert result.structuredContent["next_step"] == _INTERNAL_ERROR_STEP
     [grant] = transfer.structuredContent["grants"]
     assert (grant["reason"], grant["recover"], grant["retryable"]) == (reason, "none", False)
 
@@ -1443,8 +1479,10 @@ _UNCONFIRMED_SETTLE_STEP = (
     "that begin is admitted instead, or refused effect_basis_stale, the key's record was lost: "
     "whichever outcome you sent, do not fire it again, and do not begin the key again or under a "
     "new key. Settle an admitted key with the outcome you already know, and report the key to "
-    "your user or host. If that begin answers commit_unconfirmed again, do not fire and do not "
-    "call it again: report the key."
+    "your user or host. Only if the begin that admitted the key before your settle answered "
+    "durable=false, and the effect did not happen and cannot still happen, may you begin it again, "
+    "from its first key, once they say that the store is fixed. If that begin answers "
+    "commit_unconfirmed again, do not fire and do not call it again: report the key."
 )
 
 
@@ -1599,20 +1637,50 @@ def _unconfirmed_begin_step() -> str:
     return effect_deny_result(CommitUnconfirmed("may have landed"), "begin").structuredContent["next_step"]
 
 
-@pytest.mark.parametrize("verb", ["begin", "settle"])
-def test_the_input_invalid_and_lost_begin_next_steps_are_these_exact_texts(verb: str) -> None:
+#: FROZEN (never read off the code under test): a settle's own step for the
+#: same row. The effect has fired by then, so the begin's last sentence, which
+#: says when to fire, does not fit it.
+_SETTLE_INPUT_INVALID_STEP = (
+    "This settle recorded nothing: the input this answer names is outside its bounds. Do not fire the "
+    "effect again. Fix that input and send the settle again: settled_as is confirmed if the effect "
+    "happened, or rejected only if it did not happen and cannot still happen, and key is the exact key "
+    "your swg_effect_begin admitted. If you cannot tell whether it happened, do not settle it: report "
+    "the key to your user or host."
+)
+#: FROZEN (never read off the code under test): a begin's step for a basis
+#: input at version 0.
+_UNMANAGED_INPUT_STEP = (
+    "Do not fire the effect: nothing was recorded. An input at version 0 is not managed, so the "
+    "coordinator does not check it and no begin accepts it. Do not change its version, and do not leave "
+    "it out on your own: report it to your user or host, and send the begin again without it only if "
+    "they say so. An empty basis is refused, so if it is your only input, ask them which managed file to "
+    "swg_read and pass instead."
+)
+
+
+def test_the_input_invalid_and_lost_begin_next_steps_are_these_exact_texts() -> None:
     row = effect_refusal_result("effect_input_invalid", "d", {}).structuredContent["next_step"]
 
-    assert (_input_invalid_step(verb), row) == (_INPUT_INVALID_STEP, _INPUT_INVALID_STEP)
+    assert (_input_invalid_step("begin"), row) == (_INPUT_INVALID_STEP, _INPUT_INVALID_STEP)
+    assert _input_invalid_step("settle") == _SETTLE_INPUT_INVALID_STEP
     assert _unconfirmed_begin_step() == _UNCONFIRMED_BEGIN_STEP
 
 
-@pytest.mark.parametrize("verb", ["begin", "settle"])
-def test_the_input_invalid_step_fires_only_on_a_durable_begin(verb: str) -> None:
+def test_an_unmanaged_input_keeps_the_input_row_and_gets_its_own_step() -> None:
+    """The row's own step says to fix the input and send the call again. A
+    reader who obeys it changes the version or drops the input, and the begin
+    is then admitted on a decision nobody checked."""
+    body = effect_unmanaged_input_result("basis member 0").structuredContent
+
+    assert (body["reason"], body["recover"], body["retryable"]) == ("effect_input_invalid", "fix_input", False)
+    assert (body["input"], body["next_step"]) == ("basis", _UNMANAGED_INPUT_STEP)
+
+
+def test_the_input_invalid_step_fires_only_on_a_durable_begin() -> None:
     """A coordinator whose records do not survive a restart answers every
     begin ``durable=false``. A step that let the agent fire on any begin
     answering state unknown would fire under a record a restart may lose."""
-    step = _input_invalid_step(verb)
+    step = _input_invalid_step("begin")
 
     assert "Fire the effect only when a begin answers state unknown and durable=true" in step
     assert "and you have not fired it yet" in step
@@ -1634,3 +1702,128 @@ def test_no_effect_row_tells_the_agent_to_fire(reason: str) -> None:
     step = effect_refusal_result(reason, "d", {}).structuredContent["next_step"]
 
     assert step.startswith(("Do not fire", "Nothing changed", "Nothing was recorded")), step
+
+
+#: FROZEN: how the step of any refusal a begin or settle shares with the other
+#: tools opens. Such a refusal's own row says nothing of the effect.
+_EFFECT_LEADS = {
+    "begin": "Do not fire the effect: this swg_effect_begin was not admitted. Do not change the key",
+    "settle": "Do not fire the effect again, and do not take its outcome as recorded. Name the key",
+}
+_SHARED_REFUSALS = {
+    "coordinator-gone": CoordinatorUnreachable("gone"),
+    "coordinator-failed": CoordinatorFailed("failed"),
+    "principal-settled": _principal_refusal("caller_principal_foreign"),
+    "principal-unsettled": _unsettled_principal_refusal("caller_principal_absent"),
+    "path-refused": WorkspacePathRefused(sorted(_WORKSPACE_KINDS)[0]),
+    "unrecognized": CoherenceError("plain prose"),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_EFFECT_LEADS))
+@pytest.mark.parametrize("exc", _SHARED_REFUSALS.values(), ids=_SHARED_REFUSALS.keys())
+def test_a_shared_refusal_tells_an_effect_tool_not_to_fire_and_other_tools_what_it_told_them(
+    exc: CoherenceError, verb: str
+) -> None:
+    """The flags and detail stay the shared row's, the step opens with the
+    effect, and the row's own step, when it has one, follows it whole. A
+    coordinator that never answered must not leave an agent that knows only
+    this answer free to fire."""
+    shared = deny_result(exc).structuredContent
+    result = effect_deny_result(exc, verb)
+    body = result.structuredContent
+
+    assert {**body, "next_step": None} == {**shared, "next_step": None}
+    assert body["next_step"].startswith(_EFFECT_LEADS[verb])
+    assert body["next_step"].endswith(shared.get("next_step", ""))
+    assert [item.text for item in result.content] == [str(exc), body["next_step"]]
+    assert "effect" not in shared.get("next_step", "")
+
+
+@pytest.mark.parametrize("verb", sorted(_EFFECT_LEADS))
+def test_an_unattached_server_tells_an_effect_tool_not_to_fire(verb: str) -> None:
+    shared = coordinator_unavailable_result("d").structuredContent
+    body = effect_unavailable_result("d", verb).structuredContent
+
+    assert {**body, "next_step": None} == {**shared, "next_step": None}
+    _assert_in_order(body["next_step"], (_EFFECT_LEADS[verb], f"send the same {verb} again later", "report it"))
+
+
+def test_a_restarted_session_is_not_offered_as_a_way_to_settle() -> None:
+    """Only the session that began a key settles it, so the begin's "only a
+    new server session can" would be false of a settle."""
+    settled = _principal_refusal("caller_principal_claimed")
+
+    assert "only a new server session can" in effect_deny_result(settled, "begin").structuredContent["next_step"]
+    assert "a new one cannot either" in effect_deny_result(settled, "settle").structuredContent["next_step"]
+
+
+#: FROZEN: the acts each step orders, in the order it orders them.
+_STEPS_IN_ORDER = {
+    "a preempted write reports the loss before it records": (
+        deny_result(CommitPreempted("p")),
+        ("Do not send this write again yet", "swg_reacquire", "look for your change", "If your change is not in it",
+         "If your change is in it, even beside newer changes", "may be lost", "then swg_write"),
+    ),
+    "a wedged compare-and-swap waits, then reacquires and writes": (
+        deny_result(ViewWedged("p")),
+        ("Nothing was written", "swg_read it, again for up to about a minute", "swg_write_cas at the version",
+         "still refused", "call swg_reacquire", "swg_write that once",
+         "answers view_wedged again, do not swg_write: start again from the swg_read", "stop and report"),
+    ),
+    "too many conflicts stop every route": (
+        deny.cas_exhausted_result("p"),
+        ("Stop: nothing was written", "Do not send it again", "swg_write included", "Report", "start from a new swg_read"),
+    ),
+    "a refused read waits before it reacquires": (
+        read_deny_result(StaleView("p")),
+        ("No content was returned", "Do not write the path yet", "do not call swg_reacquire yet", "swg_read again",
+         "still refused", "call swg_reacquire", "swg_write what it returns"),
+    ),
+}
+
+
+@pytest.mark.parametrize("result, phrases", _STEPS_IN_ORDER.values(), ids=_STEPS_IN_ORDER.keys())
+def test_each_step_orders_its_acts_so_that_no_change_is_lost_unseen(result, phrases) -> None:
+    """A step whose acts change places loses an update: a write before the
+    read it must build on, or a record made before the loss is reported."""
+    _assert_in_order(result.structuredContent["next_step"], phrases)
+
+
+def _steps_that_send_to_a_read() -> dict[str, str]:
+    """Every next step of the deny module that names ``swg_read``, by a name for it."""
+    named = {name: value for name, value in vars(deny).items() if name.endswith("_NEXT_STEP")}
+    for table in ("HANDOFF_REFUSALS", "HANDOFF_UNCONFIRMED_NEXT_STEPS", "EFFECT_REFUSALS"):
+        for key, value in getattr(deny, table).items():
+            named[f"{table} {key}"] = value if isinstance(value, str) else value.next_step
+    return {name: step for name, step in named.items() if step and "swg_read" in step}
+
+
+def test_a_refused_read_yields_only_to_the_steps_that_say_what_to_do_about_it() -> None:
+    """The refused read's own step says which sender goes before it by two
+    words, so each step with one of them has to end well on a refused read:
+    it says what ``stale_view`` means there, or it takes its answer from
+    ``swg_status``. The other senders only say to read, and yielding to one of
+    those reads forever. The step's own swg_write would complete a handoff its
+    agent was declining."""
+    assert "names stale_view or swg_status, follow that one instead" in deny.READ_STALE_VIEW_NEXT_STEP
+    winners = {
+        name for name, step in _steps_that_send_to_a_read().items() if "stale_view" in step or "swg_status" in step
+    }
+
+    assert winners - {"READ_STALE_VIEW_NEXT_STEP"} == {
+        "COMMIT_LANDING_NEXT_STEP", "WRITE_CAS_UNCONFIRMED_NEXT_STEP", "WRITE_CAS_IO_ERROR_NEXT_STEP",
+        "HANDOFF_REFUSALS handoff_not_held",
+        *(f"HANDOFF_UNCONFIRMED_NEXT_STEPS {verb}" for verb in ("transfer", "accept", "decline", "withdraw")),
+    }
+
+
+def test_only_an_exact_stale_view_gets_the_reads_own_step() -> None:
+    """Every other refusal of ``swg_read`` answers as the shared table does."""
+
+    class _Narrower(StaleView):
+        pass
+
+    for exc in (_Narrower("p"), CoordinatorUnreachable("p"), GiverFenced("data/x", _SUCCESSOR, 3)):
+        assert read_deny_result(exc).structuredContent == deny_result(exc).structuredContent
+    assert "next_step" not in deny_result(StaleView("p")).structuredContent

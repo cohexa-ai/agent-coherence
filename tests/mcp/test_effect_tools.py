@@ -44,6 +44,7 @@ from ccs.mcp.server import (
     build_server,
 )
 from ccs.mcp.session import SessionConfig
+from tests.mcp._stdio_harness import ToolAnswer, stdio_servers
 
 PLAN = "data/plan.md"
 KEY = "post-weekly-summary"
@@ -156,6 +157,7 @@ def test_the_two_effect_tools_take_exactly_these_inputs() -> None:
     assert set(member["required"]) == {"path", "version"}
     assert member["additionalProperties"] is False
     assert set(settle["properties"]) == set(settle["required"]) == {"key", "settled_as", "evidence"}
+    assert settle["properties"]["settled_as"]["enum"] == ["confirmed", "rejected"]
 
 
 # --- the texts are hashed as UTF-8 and go nowhere else ----------------------
@@ -184,19 +186,29 @@ def test_begin_records_the_utf8_digest_of_the_payload_and_answers_key_state_dura
 
 #: FROZEN: what an admitted begin tells the agent to do, by ``durable``.
 _BEGUN_DURABLE = (
-    "recorded the key as unknown: fire the effect once now, unless you already fired it under this key or "
-    "already sent a settle for this key, then record its outcome with swg_effect_settle"
+    "recorded the key as unknown: fire the effect once now, unless you already fired it under this key "
+    "or already sent a settle for this key (a rejected one sent after durable=false no longer counts "
+    "once your user or host says that the store is fixed), then record its outcome with "
+    "swg_effect_settle. Three more cases forbid firing: in any of them, report the keys to your user or "
+    "host instead. This is a retry key (/2, /3 and so on), and you do not know that the key before it "
+    "was settled rejected (you know it when you settled it, its begin answered effect_key_rejected, or "
+    "they told you). You fired this effect before, for this same date or release if it recurs, under "
+    "another key or with no key, and you have neither found nor been told by them that it did not happen "
+    "and cannot still happen. An earlier begin of it answered durable=false, and you still cannot tell "
+    "whether it happened"
 )
 _BEGUN_NOT_DURABLE = (
-    "recorded the key as unknown, but this record would not survive a coordinator "
-    "restart (durable=false): do not fire the effect. A store that admits the key "
-    "may have lost an earlier attempt under it, so look for the effect at its "
-    "target first, whatever key it went under: settle it confirmed with "
-    "swg_effect_settle if it is there, rejected only if the target shows it did "
-    "not happen and cannot still happen, and when you cannot tell, leave the key "
-    "unknown and report it to your user or host. After a rejected settle, tell "
-    "your user or host the effect was not fired: beginning it again on this "
-    "coordinator gives the same durable=false answer"
+    "recorded the key as unknown, but this record would not survive a coordinator restart "
+    "(durable=false): do not fire the effect. A store that admits the key may have lost an earlier "
+    "attempt under it, so look for the effect at its target first, whatever key it went under: settle it "
+    "confirmed with swg_effect_settle if it is there, rejected only if the target shows it did not "
+    "happen and cannot still happen, and when you cannot tell, leave the key unknown, report it to your "
+    "user or host, and do not begin the effect again, on a fixed store either, until they say that it "
+    "did not happen and cannot still happen. After a rejected settle, stop: tell your user or host that "
+    "the effect was not fired and that this coordinator's store does not keep effect records across a "
+    "restart. Begin it again only when they say that the store is fixed, and then from the effect's "
+    "first key, even one you settled: the fixed store may have lost these records, and only "
+    "effect_key_rejected moves you on to the next retry key"
 )
 
 
@@ -784,7 +796,112 @@ def test_a_basis_path_outside_the_workspace_is_the_invalid_path_answer_every_too
     refused = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", [EffectBasisInput("../x.md", 1)]))
 
     assert (refused.structuredContent["reason"], refused.structuredContent["recover"]) == ("invalid_path", "fix_path")
+    assert refused.structuredContent["next_step"].startswith("Do not fire the effect: this swg_effect_begin was not")
     assert vol.get_effect_record(KEY) is None
+
+
+async def _settle_over_stdio(root: Path, logs: Path, settled_as: str) -> ToolAnswer:
+    """A host begins a key and settles it with ``settled_as``."""
+    async with stdio_servers(root, logs) as start:
+        server = await start("host")
+        read = (await server.call("swg_read", path=PLAN)).structured
+        member = {"path": PLAN, "version": read["version"], "owner_generation": read["owner_generation"]}
+        begun = await server.call("swg_effect_begin", key=KEY, payload="abc", basis=[member])
+        assert begun.is_error is False, begun
+        return await server.call("swg_effect_settle", key=KEY, settled_as=settled_as, evidence="receipt")
+
+
+def test_a_host_that_sends_an_outcome_outside_the_enum_gets_the_typed_refusal(
+    tmp_path: Path, workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The schema publishes the two outcomes, and any other string still
+    reaches the settle, which answers with a reason and a step and does not
+    repeat it. A framework that checked the enum itself would answer an agent
+    in untyped text with no word about firing again."""
+    vol = _vol(workspace, fast_cfg)
+
+    answer = asyncio.run(_settle_over_stdio(workspace, tmp_path, "done-for-now"))
+
+    body = answer.structured
+    assert (body["reason"], body["recover"], body["input"]) == ("effect_input_invalid", _FIX_INPUT, "settled_as")
+    assert "Do not fire the effect again" in body["next_step"]
+    assert "done-for-now" not in json.dumps(body) + " ".join(answer.texts)
+    assert vol.get_effect_record(KEY).state == "unknown"
+
+
+def _members(vol: CoherentVolume, root: Path, count: int) -> list[EffectBasisInput]:
+    """``count`` inputs, each a file of its own that the server has read."""
+    members = []
+    for number in range(count):
+        path = f"data/input-{number}.md"
+        (root / path).write_text("v1")
+        members.append(EffectBasisInput(path, _do_read(vol, _config(root), path).structuredContent["version"]))
+    return members
+
+
+@pytest.mark.parametrize("count, admitted", [(0, False), (1, True), (64, True), (65, False)])
+def test_a_basis_takes_one_to_sixty_four_inputs(
+    workspace: Path, fast_cfg: LifecycleConfig, count: int, admitted: bool
+) -> None:
+    """The bound the begin description gives, at each edge."""
+    vol = _vol(workspace, fast_cfg)
+
+    begun = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", _members(vol, workspace, count)))
+
+    assert begun.isError is not admitted
+    assert begun.structuredContent.get("input") == (None if admitted else "basis")
+    assert (vol.get_effect_record(KEY) is not None) is admitted
+
+
+def test_a_basis_takes_each_file_once(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    vol = _vol(workspace, fast_cfg)
+    twice = _members(vol, workspace, 1) * 2
+
+    refused = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", twice))
+
+    assert _answer(refused) == ("effect_input_invalid", None)
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_an_input_the_agent_read_at_version_zero_is_reported_never_repaired(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """``swg_read`` gives a file that is not managed version 0. No version
+    makes the begin accept it, and a begin without it is admitted, so the
+    answer forbids both. An input with another bad value keeps the step that
+    says to fix it."""
+    (workspace / "notes.md").write_text("n1")
+    vol, config = _vol(workspace, fast_cfg), _config(workspace)
+    version = _do_read(vol, config, "notes.md").structuredContent["version"]
+    managed = _basis_from_read(vol, workspace)
+
+    def begin(basis: list[EffectBasisInput]) -> dict:
+        return _do_effect_begin(vol, config, EffectBeginCall(KEY, "abc", basis)).structuredContent
+
+    refused = begin([*managed, EffectBasisInput("notes.md", version)])
+    repaired = begin([*managed, EffectBasisInput("notes.md", 1)])
+    negative = begin([EffectBasisInput(PLAN, -1)])
+
+    assert version == 0
+    assert (refused["reason"], refused["recover"], refused["input"]) == ("effect_input_invalid", _FIX_INPUT, "basis")
+    assert "Do not change its version, and do not leave it out on your own" in refused["next_step"]
+    assert "basis member 1 is at version 0" in refused["detail"]
+    assert repaired["reason"] == "effect_input_invalid"
+    assert "Fix that input" in negative["next_step"]
+    assert vol.get_effect_record(KEY) is None
+    assert begin(managed)["state"] == "unknown", "a begin without the input is admitted"
+
+
+def test_an_unattached_server_answers_a_begin_with_do_not_fire(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    vol = _vol(workspace, fast_cfg)
+    basis = _basis_from_read(vol, workspace)
+    vol._endpoint = None
+
+    refused = _do_effect_begin(vol, _config(workspace), EffectBeginCall(KEY, "abc", basis)).structuredContent
+
+    assert (refused["reason"], refused["recover"]) == ("coordinator_unavailable", "retry_later")
+    assert refused["next_step"].startswith("Do not fire the effect: this swg_effect_begin was not admitted.")
+    assert "send the same begin again later" in refused["next_step"]
 
 
 # --- swg_read gives what a basis needs ---------------------------------------
