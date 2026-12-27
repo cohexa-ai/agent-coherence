@@ -504,20 +504,23 @@ def _close_lazy(
                 raise
             close_error = error
             unplaced = _clear_frames_of_the_close(error, placed, watched)
-        watched.look_again()
         return unplaced or watched.may_still_run(exited), close_error
     finally:  # an error's or an interrupt's traceback keeps this frame
         placed.clear()
-        watched.clear()
         del returned, close_error
+
+
+_RUNNING = object()
+"""In place of what an object awaits while something runs it."""
 
 
 def _suspended_chain(returned: object) -> Iterator[object]:
     """``returned``, if it is native, then each native object it is suspended
     in, through the steps that drive them. A last ``None`` says that the
-    chain goes on and cannot be read: a step showed two objects it could
-    drive, or none where it must drive one, or the chain came back to an
-    object it had passed, so a step showed the wrong one."""
+    chain goes on and cannot be read: another thread is running the last one,
+    a step showed two objects it could drive, or none where it must drive
+    one, or the chain came back to an object it had passed, so a step showed
+    the wrong one."""
     step, passed = returned, set()
     while _is_native(step):
         if id(step) in passed:
@@ -527,6 +530,8 @@ def _suspended_chain(returned: object) -> Iterator[object]:
             passed.add(id(step))
             yield step
             step = _awaited_by(step)
+            if step is _RUNNING:
+                yield None
             continue
         driven = _driven_by(step)
         if len(driven) != 1:
@@ -559,7 +564,16 @@ def _frame_of(step: object) -> types.FrameType | None:
 
 
 def _awaited_by(step: object) -> object:
-    return getattr(step, _AWAITED_ATTRIBUTES[type(step)])
+    """What ``step`` is suspended in, ``None`` for nothing, or :data:`_RUNNING`.
+
+    What a running object awaits can be going as it is read, and that crashes
+    Python 3.11. Only a running one has a caller. Python lets another thread
+    in between two calls, so the test and the read are one expression with no
+    call between them: nothing can start the object after the test."""
+    awaited, frame = _AWAITED_ATTRIBUTES[type(step)], _frame_of(step)
+    if frame is None:
+        return None
+    return getattr(step, awaited) if frame.f_back is None else _RUNNING
 
 
 def _variables_of(step: object) -> list[object]:
@@ -570,105 +584,47 @@ def _variables_of(step: object) -> list[object]:
     return [each for each in held if type(each) is not types.CellType] + gc.get_referents(*cells)
 
 
-def _holds_another(step: object) -> bool:
-    """Whether ``step`` refers to a native object besides what it awaits. An
-    ``async for`` refers to its stream once more than the variable does."""
-    awaited = _awaited_by(step)
-    expected = [awaited, *(_driven_by(awaited) if _is_step(awaited) else ())]
-    for each in filter(_is_native, _variables_of(step)):
-        at = next((index for index, one in enumerate(expected) if one is each), None)
-        if at is None:
-            return True
-        del expected[at]
-    return False
-
-
 def _has_ended(frame: types.FrameType) -> bool:
     """Whether ``frame`` finished. One that can still run belongs to what runs
     it, and shows the garbage collector nothing, not even its code."""
     return any(each is frame.f_code for each in gc.get_referents(frame))
 
 
-def _had_ended(frame: types.FrameType) -> bool:
-    """Whether the object of ``frame``, which is going now, had ended. Python
-    3.13 can end one that waits at a ``yield`` without its frame showing it.
-    That version clears such a frame, and refuses one that can still run,
-    which an older version would end."""
-    if _has_ended(frame) or sys.version_info < (3, 13):
-        return _has_ended(frame)
-    try:
-        frame.clear()
-    except RuntimeError:
-        return False
-    return True
-
-
 class _Watched:
-    """The coroutines, generators and async generators of one close that have
-    not ended.
+    """The coroutines, generators and async generators of one close, to be
+    asked once it is over which of them have not ended.
 
-    The gate keeps none of them alive. Python drops a helper once what
-    awaited it moves on, and the rest of the helper's cleanup runs there,
-    before its caller's. Held here, it would run after its caller's, which
-    may have closed what it needs, or may wait for what it releases. So each
-    one is watched through a weak reference. Its frame stays with that, to
-    show as the object goes whether it had ended, and goes with it. One that
-    had not ended runs the rest of its cleanup then, unseen, so it may still
-    run: a program or an event loop can keep what that cleanup awaited.
+    The gate keeps none of them alive, nor the frame of one. Python drops a
+    helper once what awaited it moves on, and the rest of the helper's
+    cleanup runs there, before its caller's. Held here, it would run after
+    its caller's, which may have closed what it needs, or may wait for what
+    it releases. So each one is watched through a weak reference.
 
-    A frame keeps its variables, and a stream or a coroutine in one would end
-    late in the same way. The frame of an object that holds another one is
-    not kept, and whether that object ended can then not be told once it is
-    gone. Any other variable does go late, after the caller's cleanup, when
-    something still refers to a helper that ended: without those frames, any
-    helper that ended as it should would go unseen.
+    A coroutine or a generator that is gone when it is asked can run no
+    more: it had ended, or Python ended it as it went. What the last of its
+    cleanup awaited then is not seen. An async generator can outlive its
+    reference, since an event loop takes over one that is dropped before it
+    ended, so one that is gone may still run.
     """
 
     def __init__(self, returned: object) -> None:
-        self._open: dict[weakref.ref[object], types.FrameType | None] = {}
+        self._met: dict[weakref.ref[object], bool] = {}
         self._lost_one = False
-        self._native = _is_native(returned)
-        self._watch(returned, set())
+        self.look_again(returned)
+        self._native = bool(self._met)
         # By identity, so that none of them is kept, and with its code, since
         # Python gives the identity of one that went to a new one.
         frames = [_frame_of(step) for step in _suspended_chain(returned) if step is not None]
         self._to_close = {id(frame): frame.f_code for frame in frames if frame is not None}
 
-    def _watch(self, held: object, passed: set[weakref.ref[object]]) -> None:
-        """Watch ``held`` and each native object it is suspended in, up to
-        the first one already ``passed`` in this round: the rest was too."""
-        for step in _suspended_chain(held):
+    def look_again(self, returned: object) -> None:
+        """Watch each native object ``returned`` is suspended in now: a
+        cleanup can await another one after each delivery."""
+        for step in _suspended_chain(returned):
             if step is None:
                 self._lost_one = True
-                continue
-            seen_as = weakref.ref(step)
-            if seen_as in passed:
-                return
-            passed.add(seen_as)
-            if (frame := _frame_of(step)) is None:
-                self._open.pop(seen_as, None)
             else:
-                self._open[weakref.ref(step, self._note_gone)] = None if _holds_another(step) else frame
-
-    def _note_gone(self, reference: weakref.ref[object]) -> None:
-        """Called by Python as an object goes. Its frame is let go of here,
-        and its variables with it. Another thread can be the one that dropped
-        it, so it leaves ``_open`` only once the rest is noted, and the close
-        can be over by then."""
-        try:
-            frame = self._open[reference]
-        except KeyError:  # look_again() saw that it ended, or the close is over
-            return
-        if frame is None or not _had_ended(frame):
-            self._lost_one = True
-        self._open.pop(reference, None)
-
-    def look_again(self) -> None:
-        """Follow what the last delivery set off: an object still open can
-        await another one now."""
-        passed: set[weakref.ref[object]] = set()
-        for reference in list(self._open):
-            self._watch(reference(), passed)
+                self._met[weakref.ref(step)] = type(step) is types.AsyncGeneratorType
 
     def is_to_close(self, frame: types.FrameType) -> bool:
         """Whether ``frame`` is one that the object to close, or what it was
@@ -682,12 +638,11 @@ class _Watched:
         after a good close on some Python versions). CPython closes an
         awaited one only once, so one whose cleanup stops again outlives the
         object that awaited it when someone else keeps it: each one is
-        asked, and one that could not be read may still run. With no native
-        object at all, only a delivery that ``exited`` the object ended it."""
-        return bool(self._open or self._lost_one) if self._native else not exited
-
-    def clear(self) -> None:
-        self._open.clear()
+        asked, and one that could not be read may still run. With none to
+        ask, as in an ``anext()`` over an iterator of the program's own, only
+        a delivery that ``exited`` the object ended it."""
+        left = any(is_stream if (step := met()) is None else _frame_of(step) for met, is_stream in self._met.items())
+        return bool(left or self._lost_one) or not (self._native or exited)
 
 
 _ONE_HOLDER = 3
@@ -743,7 +698,6 @@ def _clear_frames_of_the_close(
             return unplaced
         _clear(fresh)
         done.update(fresh)
-        watched.look_again()
 
 
 def _with_callers(frame: types.FrameType, known: Container[types.FrameType]) -> list[types.FrameType]:
@@ -937,27 +891,24 @@ def _deliver_exits(returned: object, exits: _ExitSteps, watched: _Watched) -> bo
     ends_in_its_own_errors = type(next(_suspended_chain(returned), None)) in (types.CoroutineType, types.GeneratorType)
     delivered = 0
     kept: list[object] = []
-    try:
-        seen = {_suspension_point(returned, kept)}
-        for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
-            delivered += 1
-            try:
-                deliver()
-            except GeneratorExit:
-                return True
-            except StopAsyncIteration:
-                if ends_in_its_own_errors:
-                    raise
-                return True
-            except StopIteration:
-                return False
-            watched.look_again()
-            point = _suspension_point(returned, kept)
-            if point and point in seen:
-                break
-            seen.add(point)
-    finally:
-        kept.clear()  # an exit among them keeps this frame
+    seen = {_suspension_point(returned, kept)}
+    for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
+        delivered += 1
+        try:
+            deliver()
+        except GeneratorExit:
+            return True
+        except StopAsyncIteration:
+            if ends_in_its_own_errors:
+                raise
+            return True
+        except StopIteration:
+            return False
+        watched.look_again(returned)
+        point = _suspension_point(returned, kept)
+        if point and point in seen:
+            break
+        seen.add(point)
     if delivered:
         raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
     return False
@@ -973,7 +924,8 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
     each pass, or waits inside a ``with`` block it entered on that pass (whose
     exit is a new object), looks like that one, so only the bound stops it. A
     loop whose progress is inside an object, such as a pool it empties, or
-    whose new object is an error (:func:`_identity_of`), is stopped here."""
+    whose new object is an error that does not keep the one before
+    (:func:`_identity_of`), is stopped here."""
     stops = []
     for step in _suspended_chain(returned):
         if step is not None and (frame := _frame_of(step)) is not None:

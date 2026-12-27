@@ -28,6 +28,7 @@ import itertools
 import json
 import os
 import pickle
+import subprocess
 import sys
 import threading
 import time
@@ -2416,6 +2417,18 @@ async def _resends_after_assigning_the_same_value(sent: _Sent) -> None:
                 sent.times += state == "sending"
 
 
+async def _resends_with_a_step_of_a_stream_in_hand(sent: _Sent) -> None:
+    following = _suspends_in_async_cleanup(0).asend(None)  # type: ignore[attr-defined]  # noqa: F841 - only held
+    try:
+        await _pause()
+    finally:
+        while True:
+            try:
+                await _pause()
+            except GeneratorExit:
+                sent.add()
+
+
 async def _resends_after_leaving_a_with_block(sent: _Sent) -> None:
     try:
         await _pause()
@@ -2439,6 +2452,7 @@ async def _resends_after_leaving_a_with_block(sent: _Sent) -> None:
         (_resends_through_a_new_coroutine, _started_coroutine),
         (_resends_after_assigning_the_same_value, _started_coroutine),
         (_resends_after_leaving_a_with_block, _started_coroutine),
+        (_resends_with_a_step_of_a_stream_in_hand, _started_coroutine),
     ],
     ids=[
         "coroutine",
@@ -2448,8 +2462,10 @@ async def _resends_after_leaving_a_with_block(sent: _Sent) -> None:
         "new-coroutine-each-pass",
         "same-value-each-pass",
         "with-block-left-each-pass",
+        "step-of-a-stream",
     ],
 )
+@pytest.mark.filterwarnings("ignore:coroutine method 'asend':RuntimeWarning")
 def test_a_cleanup_that_loops_on_every_exit_is_stopped_after_one_pass(
     make: Callable[[_Sent], Any], start: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2491,12 +2507,12 @@ def test_a_cleanup_that_keeps_its_last_error_is_stopped_before_the_eighth_pass(
 
     kept = _started_coroutine(body())
     refused = _refusal_of(kept)
-    passes = sent.times
-    del kept
+    passes, text = sent.times, str(refused)
+    del kept, refused
     gc.collect()  # its last report comes while the hook above is in place
 
     assert 1 <= passes < 7
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert text == _may_still_run_text("coroutine")
 
 
 def test_a_cleanup_that_moves_to_its_next_stop_after_each_exit_ends_inside_the_gate() -> None:
@@ -2642,20 +2658,20 @@ def test_a_cleanup_that_retries_with_a_list_in_hand_repeats_its_work_eight_times
     gc.collect()  # its last report comes while the hook above is in place
 
 
-def test_a_cleanup_that_empties_a_list_inside_a_with_block_ends_inside_the_gate() -> None:
+def test_a_cleanup_that_empties_a_pool_inside_a_with_block_ends_inside_the_gate() -> None:
     """Each ``with`` block puts a new object on the frame, so the same loop
     reads as progress on every pass and gets up to eight deliveries."""
-    items = [6, 5, 4, 3, 2, 1]
+    pool = _Pool([6, 5, 4, 3, 2, 1])
 
-    def body(left: list[int]) -> Iterator[None]:
-        while left:
+    def body(left: _Pool) -> Iterator[None]:
+        while left.connections:
             with contextlib.suppress(GeneratorExit):
                 yield
-            left.pop()
+            left.connections.pop()
 
-    refused = _refusal_of(_started_sync(body(items)))
+    refused = _refusal_of(_started_sync(body(pool)))
 
-    assert (items, str(refused)) == ([], _closed_text("generator"))
+    assert (pool.connections, str(refused)) == ([], _closed_text("generator"))
 
 
 def test_a_cleanup_that_retries_inside_a_with_block_repeats_its_work_eight_times_inside_the_gate(
@@ -2663,19 +2679,19 @@ def test_a_cleanup_that_retries_inside_a_with_block_repeats_its_work_eight_times
 ) -> None:
     """The other side of that: a retry loop that assigns nothing but uses
     ``contextlib.suppress`` is stopped only by the bound."""
-    ran: list[str] = []
+    sent = _Sent()
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
     async def body() -> None:
         while True:
             with contextlib.suppress(GeneratorExit):
                 await _pause()
-            ran.append("sent")
+            sent.add()
 
     refused = _refusal_of(_started_coroutine(body()))
-    inside = list(ran)
+    inside = sent.times
 
-    assert inside == ["sent"] * 8
+    assert inside == 8
     assert str(refused) == _may_still_run_text("coroutine")
     del refused
     gc.collect()  # its last report comes while the hook above is in place
@@ -2686,7 +2702,7 @@ def test_a_cleanup_that_counts_its_retries_repeats_its_work_eight_times_inside_t
 ) -> None:
     """The documented limit: a loop that changes a variable on each pass
     looks like progress, so it gets every one of the eight."""
-    ran: list[int] = []
+    sent = _Sent()
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
     async def body() -> None:
@@ -2696,12 +2712,12 @@ def test_a_cleanup_that_counts_its_retries_repeats_its_work_eight_times_inside_t
                 await _pause()
             except GeneratorExit:
                 attempts += 1
-                ran.append(attempts)
+                sent.add()
 
     refused = _refusal_of(_started_coroutine(body()))
-    inside = list(ran)
+    inside = sent.times
 
-    assert inside == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert inside == 8
     assert str(refused) == _may_still_run_text("coroutine")
     del refused
     gc.collect()  # its last report comes while the hook above is in place
@@ -2807,8 +2823,8 @@ def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate
     last reference goes. The close's error keeps the outer frame's locals,
     so the gate clears that error's frames: the inner's last cleanup runs
     inside the gate, nothing runs after the caller drops the error, and the
-    finalizer's report is an unraisable exception, not an error. The gate
-    does not see that cleanup run, so it does not call the inner closed."""
+    finalizer's report is an unraisable exception, not an error. So nothing
+    is left of the inner, and the text says closed."""
     ran: list[str] = []
     reported: list[BaseException] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(report.exc_value))
@@ -2832,7 +2848,7 @@ def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate
     refused = _refusal_of(kept)
     inside = (list(ran), list(reported))
     assert type(refused.__cause__) is RuntimeError
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert str(refused) == _closed_text("coroutine")
     del refused
     gc.collect()
 
@@ -2936,7 +2952,7 @@ def test_an_inner_coroutine_whose_outer_swallows_its_error_ends_inside_the_gate(
     refused = _refusal_of(_started_coroutine(outer()))
 
     assert (refused.__cause__, ran) == (None, ["inner cleanup"])
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert str(refused) == _closed_text("coroutine")
 
 
 def _awaits_what_its_function_closes_over(ran: list[str]) -> Coroutine[Any, Any, None]:
@@ -2953,14 +2969,14 @@ def test_an_inner_coroutine_only_the_outer_function_closes_over_ends_inside_the_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A finished frame still refers to its function, and that to what it
-    closes over. So the gate keeps no frame that leads to another coroutine."""
+    closes over. The gate keeps no frame, so that goes with the coroutine."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
     refused = _refusal_of(_started_coroutine(_awaits_what_its_function_closes_over(ran)))
 
     assert (refused.__cause__, ran) == (None, ["inner cleanup"])
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert str(refused) == _closed_text("coroutine")
 
 
 def test_a_stored_coroutine_the_cleanup_awaits_that_did_not_end_makes_the_refusal_say_so() -> None:
@@ -3007,86 +3023,30 @@ async def _uses_a_connection_that_waits_to_close(ran: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("body", "text_of"),
+    "body",
     [
-        (_uses_a_connection_that_waits_to_close, _closed_text),
-        (lambda ran: _lets_the_error_out(_uses_a_connection_that_waits_to_close(ran)), _may_still_run_text),
+        _uses_a_connection_that_waits_to_close,
+        lambda ran: _lets_the_error_out(_uses_a_connection_that_waits_to_close(ran)),
+        lambda ran: _swallows_the_error(_uses_a_connection_that_waits_to_close(ran)),
     ],
-    ids=["in-the-object", "in-a-helper"],
+    ids=["in-the-object", "in-a-helper", "in-a-helper-whose-error-is-swallowed"],
 )
-def test_an_async_with_whose_exit_waits_reads_as_closed_only_in_the_object_itself(
-    body: Callable[[list[str]], Any], text_of: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+def test_an_async_with_whose_exit_waits_reads_as_closed(
+    body: Callable[[list[str]], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The gate gives the object itself an exit at each stop. Python gives a
-    helper one, and drops it when it stops again: it ends, out of sight."""
+    helper one, and ends it as it drops it when it stops again."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
     refused = _refusal_of(_started_coroutine(body(ran)))
 
-    assert (str(refused), ran) == (text_of("coroutine"), [])
-
-
-@pytest.mark.parametrize("awaiting", [_lets_the_error_out, _swallows_the_error])
-def test_a_stored_coroutine_a_helpers_cleanup_awaits_that_did_not_end_makes_the_refusal_say_so(
-    awaiting: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One ``GeneratorExit`` can end the returned object and drop the helper
-    it was awaiting, so nothing leads to what the helper's cleanup awaited
-    any more. This helper's function closes over it, so the gate kept no
-    frame of the helper, and cannot tell whether all of it ended."""
-    ran: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    closing = _inner_that_ignores_exit(ran)
-
-    async def helper() -> None:
-        try:
-            await _pause()
-        finally:
-            await closing
-
-    refused = _refusal_of(_started_coroutine(awaiting(helper())))
-    inside = list(ran)
-    _step(closing)
-
-    assert (inside, ran[1:]) == (["inner cleanup"], ["inner cleanup tail"])
-    assert str(refused) == _may_still_run_text("coroutine")
-
-
-def test_a_stored_coroutine_a_helper_reaches_through_an_attribute_makes_the_refusal_say_so(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The helper's variables show only the client, not the coroutine its
-    cleanup awaited there. But Python dropped the helper before it had
-    ended, and that is enough to say so."""
-    ran: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    client = types.SimpleNamespace(closing=_inner_that_ignores_exit(ran))
-
-    async def helper(client: Any) -> None:
-        try:
-            await _pause()
-        finally:
-            await client.closing
-
-    refused = _refusal_of(_started_coroutine(_lets_the_error_out(helper(client))))
-    inside = list(ran)
-    _step(client.closing)
-
-    assert (inside, ran[1:]) == (["inner cleanup"], ["inner cleanup tail"])
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert (str(refused), ran) == (_closed_text("coroutine"), [])
 
 
 async def _awaits_in_its_cleanup(last_of: Callable[[], Coroutine[Any, Any, None]]) -> None:
     try:
         await _pause()
-    finally:
-        await last_of()
-
-
-async def _stops_twice_then_awaits(last_of: Callable[[], Coroutine[Any, Any, None]]) -> None:
-    try:
-        await _awaits_in_its_cleanup(_pause)  # type: ignore[arg-type]
     finally:
         await last_of()
 
@@ -3111,57 +3071,36 @@ async def _is_dropped_as_it_stops_again(last_of: Callable[[], Coroutine[Any, Any
         await last_of()
 
 
-def test_a_coroutine_a_dropped_helper_was_awaiting_ends_at_a_collection_and_the_refusal_says_so(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Python drops a helper still suspended in its cleanup, and the exit it
-    was handling keeps its frame in a reference cycle, and in it what the
-    helper was awaiting. The gate kept nothing of the helper to look at, so
-    it says that some of it may still be running."""
-    ran: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    last_of = functools.partial(_coroutine_that_cleans_up_once, ran)
-    lazy = _started_coroutine(_swallows_the_error(_is_dropped_as_it_stops_again(last_of)))
-
-    gc.disable()
-    try:
-        refused = _refusal_of(lazy)
-        inside = list(ran)
-        gc.collect()
-    finally:
-        gc.enable()
-
-    assert (refused.__cause__, inside, ran) == (None, [], ["inner cleanup"])
-    assert str(refused) == _may_still_run_text("coroutine")
-
-
-def test_a_dropped_helper_that_holds_another_coroutine_is_said_to_be_possibly_running(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The helper was dropped in the middle of its cleanup, and so was the
-    one it held, so the last cleanup runs when a garbage collection finds it.
-    One collection uncovers the next, so the refusal says to collect several
-    times."""
-    ran: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    last_of = functools.partial(_coroutine_that_cleans_up_once, ran)
+def _holds_one_that_waits_again(last_of: Callable[[], Coroutine[Any, Any, None]]) -> Coroutine[Any, Any, None]:
     held = _awaits_in_its_cleanup(functools.partial(_awaits_in_its_cleanup, last_of))
-    lazy = _started_coroutine(_swallows_the_error(_stops_twice_then_awaits_what_it_holds(held)))
-    del held
+    return _stops_twice_then_awaits_what_it_holds(held)
+
+
+@pytest.mark.parametrize("helper_of", [_is_dropped_as_it_stops_again, _holds_one_that_waits_again])
+def test_what_a_dropped_helper_was_awaiting_can_end_at_a_later_garbage_collection_unseen(
+    helper_of: Callable[[Any], Coroutine[Any, Any, None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A documented limit, the same as when closed by hand. Python drops a
+    helper still suspended in its cleanup, and the exit it was handling keeps
+    its frame in a reference cycle, and in it what the helper was awaiting.
+    One collection can uncover the next."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    last_of = functools.partial(_coroutine_that_cleans_up_once, ran)
+    lazy = _started_coroutine(_swallows_the_error(helper_of(last_of)))
 
     gc.disable()
     try:
         refused = _refusal_of_effect(functools.partial(lambda kept, decision: kept.pop(), [lazy]))
         del lazy
-        gc.collect()
-        after_one = list(ran)
+        inside = list(ran)
         while gc.collect():
             pass
     finally:
         gc.enable()
 
-    assert (after_one, ran) == ([], ["inner cleanup"])
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert (refused.__cause__, inside, ran) == (None, [], ["inner cleanup"])
+    assert str(refused) == _closed_text("coroutine")
 
 
 async def _waits_again_then_awaits(last_of: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -3174,49 +3113,25 @@ async def _waits_again_then_awaits(last_of: Callable[[], Coroutine[Any, Any, Non
         await last_of()
 
 
-async def _swallows_the_error_with_the_helper_in_a_list(helper: Coroutine[Any, Any, None]) -> None:
-    held = [helper]
-    del helper
-    try:
-        await held[0]
-    except RuntimeError:
-        await _pause()
-
-
-@pytest.mark.parametrize("awaiting", [_swallows_the_error, _swallows_the_error_with_the_helper_in_a_list])
-def test_a_stored_coroutine_a_helper_awaits_only_while_it_is_dropped_makes_the_refusal_say_so(
-    awaiting: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("awaiting", [_lets_the_error_out, _swallows_the_error])
+@pytest.mark.parametrize("helper_of", [_awaits_in_its_cleanup, _waits_again_then_awaits])
+def test_a_stored_coroutine_only_a_dropped_helpers_cleanup_awaited_is_not_seen(
+    helper_of: Callable[[Any], Any], awaiting: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Dropping a helper runs the rest of its cleanup, which can await a
-    coroutine that other code keeps. No look at the chain shows it: the gate
-    knows only that the helper had not ended."""
-    ran: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    stored = _coroutine_that_cleans_up_once(ran)
-
-    refused = _refusal_of(_started_coroutine(awaiting(_waits_again_then_awaits(lambda: stored))))
-    inside = list(ran)
-    stored.close()
-
-    assert (inside, ran) == ([], ["inner cleanup"])
-    assert str(refused) == _may_still_run_text("coroutine")
-
-
-def test_a_stored_coroutine_a_finished_call_awaited_as_python_dropped_a_helper_makes_the_refusal_say_so(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The call that awaited it has ended, so nothing leads to it any more."""
+    """A documented limit. One ``GeneratorExit`` can end the returned object
+    and drop the helper it was awaiting, so nothing leads to what the
+    helper's cleanup awaited any more. Seeing it would take holding on to the
+    helper, whose cleanup would then run after its caller's."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
     stored = _inner_that_ignores_exit(ran)
-    between = functools.partial(_swallows_the_error, stored)
 
-    refused = _refusal_of(_started_coroutine(_swallows_the_error(_awaits_in_its_cleanup(between))))
-    inside = list(ran)
+    refused = _refusal_of(_started_coroutine(awaiting(helper_of(lambda: stored))))
+    before, suspended = list(ran), _frame_of(stored) is not None
     _step(stored)
 
-    assert (inside, ran[1:]) == (["inner cleanup"], ["inner cleanup tail"])
-    assert str(refused) == _may_still_run_text("coroutine")
+    assert (suspended, ran[len(before) :] != []) == (True, True)
+    assert str(refused) == _closed_text("coroutine")
 
 
 async def _helper_stream(ran: list[str]) -> AsyncIterator[None]:
@@ -3258,8 +3173,8 @@ async def _iterates_a_relayed_stream(ran: list[str]) -> None:
 @pytest.mark.parametrize(
     ("helper", "text_of"),
     [
-        (_stops_twice, _may_still_run_text),
-        (_iterates_a_stream, _closed_text if sys.version_info >= (3, 13) else _may_still_run_text),
+        (_stops_twice, _closed_text),
+        (_iterates_a_stream, _may_still_run_text),
         (_iterates_a_stream_in_a_variable, _may_still_run_text),
         (_iterates_a_relayed_stream, _may_still_run_text),
     ],
@@ -3270,9 +3185,9 @@ def test_a_helper_ends_before_the_cleanup_of_what_awaited_it_as_when_closed_by_h
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A transaction rolls back before its connection closes. A gate that
-    kept the helper, or its frame when a variable there holds the stream,
-    would turn the two around. It says closed only of a helper that had
-    ended when Python dropped it, which before Python 3.13 no stream has."""
+    kept the helper would turn the two around. A stream that is gone may have
+    been taken over by an event loop, so the text says that it may still run,
+    though none was here."""
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
     async def caller(ran: list[str]) -> None:
@@ -3289,6 +3204,64 @@ def test_a_helper_ends_before_the_cleanup_of_what_awaited_it_as_when_closed_by_h
 
     assert (in_the_gate, by_hand) == (["helper", "caller"], ["helper", "caller"])
     assert str(refused) == text_of("coroutine")
+
+
+async def _reads_a_row(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("inner")
+
+
+async def _cleans_up_as_inner(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("inner")
+
+
+def _scans_as_inner(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("inner")
+
+
+@pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (_reads_a_row, lambda stream: stream.__anext__().send(None)),
+        (_cleans_up_as_inner, lambda coroutine: coroutine.send(None)),
+        (_scans_as_inner, next),
+    ],
+)
+def test_what_an_ended_helper_held_ends_before_the_callers_cleanup_though_a_variable_keeps_the_helper(
+    make: Callable[[list[str]], Any], start: Callable[[Any], object]
+) -> None:
+    """A helper that ended lets go of its variables, though one of the
+    caller's still refers to it. A gate that kept the helper's frame would
+    keep them, and the cleanup of what they hold would run after the
+    caller's."""
+
+    async def helper(ran: list[str]) -> None:
+        held = make(ran)
+        with contextlib.suppress(StopIteration):  # a stream hands over its first row
+            start(held)
+        await _pause()
+
+    async def caller(ran: list[str]) -> None:
+        work = helper(ran)
+        try:
+            await work
+        finally:
+            ran.append("caller")
+
+    by_hand: list[str] = []
+    _started_coroutine(caller(by_hand)).close()
+    in_the_gate: list[str] = []
+    _refusal_of(_started_coroutine(caller(in_the_gate)))
+
+    assert (in_the_gate, by_hand) == (["inner", "caller"], ["inner", "caller"])
 
 
 class _Unlocks:
@@ -3429,22 +3402,98 @@ async def _awaits_a_helper_in_a_variable(lock: threading.Lock, cleanup: Callable
         cleanup()
 
 
-def test_a_lock_in_a_helpers_variable_is_free_only_after_the_callers_cleanup_when_a_variable_keeps_the_helper() -> None:
-    """A documented limit: the gate keeps the variables of a helper that
-    ended for as long as something refers to the helper.
-    ``coroutine.close()`` frees the lock before it runs the caller's cleanup."""
-    lock = threading.Lock()
-    was_locked: list[bool] = []
+async def _awaits_a_helper_in_a_variable_as_it_cleans_up(lock: threading.Lock, cleanup: Callable[[], None]) -> None:
+    try:
+        await _pause()
+    finally:
+        await _awaits_a_helper_in_a_variable(lock, cleanup)
 
-    def note() -> None:
-        was_locked.append(lock.locked())
 
-    _started_coroutine(_awaits_a_helper_in_a_variable(lock, note)).close()
-    refused = _refusal_of(_started_coroutine(_awaits_a_helper_in_a_variable(lock, note)))
+async def _cleans_up_through_a_helper_the_program_keeps(lock: threading.Lock, cleanup: Callable[[], None]) -> None:
+    kept = _locks_through_a_variable(lock)
+    cleanup.__dict__["kept"] = kept
 
-    assert was_locked == [False, True]
-    assert not lock.locked()
-    assert str(refused) == _closed_text("coroutine")
+    async def closes() -> None:
+        await kept
+
+    try:
+        try:
+            await _pause()
+        finally:
+            await closes()
+    finally:
+        cleanup()
+
+
+async def _iterates_a_stream_over_a_helper_the_program_keeps(
+    lock: threading.Lock, cleanup: Callable[[], None]
+) -> None:
+    kept = _locks_through_a_variable(lock)
+    cleanup.__dict__["kept"] = kept
+
+    async def rows() -> AsyncIterator[None]:
+        await kept
+        yield  # pragma: no cover - never reached
+
+    try:
+        async for _ in rows():
+            pass  # pragma: no cover - the stream never yields
+    finally:
+        cleanup()
+
+
+async def _iterates_a_stream_that_locks_from_a_variable(lock: threading.Lock, cleanup: Callable[[], None]) -> None:
+    async def rows() -> AsyncIterator[None]:
+        held = _Unlocks(lock)
+        await _pause()
+        yield  # pragma: no cover - never reached
+        del held  # pragma: no cover - never resumed
+
+    stream = rows()
+    try:
+        async for _ in stream:
+            pass  # pragma: no cover - the stream never yields
+    finally:
+        cleanup()
+
+
+def _exit_by_hand(coroutine: Coroutine[Any, Any, None]) -> None:
+    with contextlib.suppress(GeneratorExit):
+        for _ in range(8):
+            coroutine.throw(GeneratorExit)
+
+
+@pytest.mark.parametrize(
+    ("caller", "is_free"),
+    [
+        (_awaits_a_helper_in_a_variable, True),
+        (_awaits_a_helper_in_a_variable_as_it_cleans_up, True),
+        (_cleans_up_through_a_helper_the_program_keeps, True),
+        (_iterates_a_stream_over_a_helper_the_program_keeps, True),
+        # Before 3.13 Python ends a stream only when its last reference goes.
+        (_iterates_a_stream_that_locks_from_a_variable, sys.version_info >= (3, 13)),
+    ],
+)
+def test_a_lock_a_helper_held_is_as_free_in_the_callers_cleanup_as_when_ended_by_hand(
+    caller: Callable[[threading.Lock, Callable[[], None]], Coroutine[Any, Any, None]], is_free: bool
+) -> None:
+    """Something still refers to the helper here when the caller's cleanup
+    wants what its variable held, such as the lock on a file. A gate that
+    kept the helper's frame would have the cleanup wait for ever."""
+    taken: list[bool] = []
+
+    def end(ending: Callable[[Coroutine[Any, Any, None]], object]) -> None:
+        lock = threading.Lock()
+
+        def cleanup() -> None:
+            taken.append(lock.acquire(timeout=1))
+
+        ending(_started_coroutine(caller(lock, cleanup)))
+
+    end(_exit_by_hand)
+    end(_refusal_of)
+
+    assert taken == [is_free, is_free]
 
 
 async def _cleanup_raises_at_once() -> None:
@@ -3576,62 +3625,119 @@ def test_a_copy_of_its_variables_a_cleanup_saved_still_holds_them(
     assert kept[0].get("order") == "order-7"
 
 
-class _PausesOnce:
-    """An awaitable that is no coroutine and no generator."""
+_PROBE = """
+import asyncio, functools, sys, threading, time, types
+import ccs.adapters.effect_gate as effect_gate
+sys.unraisablehook = lambda report: None
 
-    def __await__(self) -> Any:
-        return iter([None])
+@types.coroutine
+def pause():
+    yield
 
-
-async def _awaits_no_other_lazy_object() -> None:
+def refuse(lazy):
     try:
-        await _PausesOnce()
-    finally:
-        await _PausesOnce()
+        effect_gate._run_effect(lambda decision: lazy.pop(), None)
+    except TypeError as refused:
+        print("may still run" if "before any settle, make sure" in str(refused) else "closed", flush=True)
+"""
 
+_DROPS_ONE_NOBODY_STARTED = """
+class Feed:
+    def __aiter__(self):
+        return self
 
-@pytest.mark.parametrize("make", [_awaits_no_other_lazy_object, lambda: _awaits_in_its_cleanup(_pause)])
-def test_a_worker_that_goes_while_the_gate_judges_is_never_unseen(
-    make: Callable[[], Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Another thread can drop a worker as the gate judges. Python tells the
-    watch just before the rest of the worker's cleanup runs, there, so at
-    each step of that the watch must show it as open or lost."""
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
-    worker = _started_coroutine(make())
-    watched = effect_gate_module._Watched(worker)
-    answers: list[bool] = []
+    def __anext__(self):
+        return asyncio.get_running_loop().create_future()
 
-    def trace(frame: types.FrameType, event: str, value: object) -> Any:
-        if frame.f_code is not effect_gate_module._Watched._note_gone.__code__:
-            return None
-        answers.append(watched.may_still_run(True))
-        return trace
+async def last_page():
+    pass
 
-    tracing = sys.gettrace()
-    sys.settrace(trace)
+async def reads():
+    await anext(Feed(), last_page())
+
+async def main():
+    lazy = [reads()]
+    lazy[0].send(None)
+    refuse(lazy)
+
+asyncio.run(main())
+"""
+
+_IS_ENDED_BY_ANOTHER_THREAD = """
+flushing = threading.Event()
+
+async def goodbye():
     try:
-        del worker
+        try:
+            await pause()
+        finally:
+            await pause()
     finally:
-        sys.settrace(tracing)
+        flushing.set()
+        time.sleep(0.3)
 
-    assert len(answers) > 3
-    assert all(answers)
+async def helper():
+    try:
+        await pause()
+    finally:
+        await goodbye()
+
+def close(kept):
+    try:
+        kept.close()
+    except RuntimeError:
+        pass
+
+async def caller(kept):
+    try:
+        await kept
+    finally:
+        threading.Thread(target=close, args=(kept,)).start()
+        flushing.wait(5)
+
+lazy = [caller(helper())]
+lazy[0].send(None)
+refuse(lazy)
+"""
 
 
-def test_a_worker_that_goes_as_the_close_ends_reports_no_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The gate can be done, and have let go of its watch, while the thread
-    that dropped a worker is still telling it so."""
-    worker = _started_coroutine(_awaits_no_other_lazy_object())
-    watched = effect_gate_module._Watched(worker)
-    had_ended = effect_gate_module._had_ended
-    reported: list[object] = []
-    monkeypatch.setattr(effect_gate_module, "_had_ended", lambda frame: watched.clear() or had_ended(frame))
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(type(report.exc_value)))
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [(_DROPS_ONE_NOBODY_STARTED, "closed"), (_IS_ENDED_BY_ANOTHER_THREAD, "may still run")],
+    ids=["drops-one-nobody-started", "is-ended-by-another-thread"],
+)
+def test_a_close_does_not_crash_python(body: str, said: str) -> None:
+    """Clearing the frame of an object as it goes crashes Python 3.13 when
+    nothing had started the object. Reading what a running one awaits crashes
+    Python 3.11. A crash ends the process, so each runs in one of its own."""
+    package = Path(effect_gate_module.__file__).parents[2]
+    ran = subprocess.run(
+        [sys.executable, "-W", "ignore", "-c", _PROBE + body],
+        env={**os.environ, "PYTHONPATH": str(package)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
 
-    del worker
+    assert (ran.returncode, ran.stdout.split("\n")[0], ran.stderr) == (0, said, "")
 
-    assert (reported, watched._open) == ([RuntimeError], {})  # the worker's own: it ignored the exit
+
+def test_the_chain_ends_unread_at_an_object_that_is_running() -> None:
+    """What a running object awaits is not read."""
+    chains: list[list[object]] = []
+
+    async def body(itself: list[Any]) -> None:
+        chains.append(list(_suspended_chain(itself[0])))
+        await _pause()
+        chains.append(list(_suspended_chain(itself[0])))
+
+    running: list[Any] = []
+    running.append(body(running))
+    running[0].send(None)
+    with contextlib.suppress(StopIteration):
+        running[0].send(None)
+
+    assert chains == [[running[0], None]] * 2
 
 
 def _fails_with(variables: dict[str, Any]) -> None:
@@ -3887,8 +3993,7 @@ def test_nested_context_managers_a_loop_closes_later_can_run_after_the_refusal(
 ) -> None:
     """The same limit under a loop: an ``async with`` holds its context
     manager's async generator between two items, so the loop closes the
-    outer ones later, and what they do on exit runs then. The innermost had
-    not ended when Python dropped it, so the text says so."""
+    outer ones later, and what they do on exit runs then."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
@@ -3914,7 +4019,7 @@ def test_nested_context_managers_a_loop_closes_later_can_run_after_the_refusal(
 
     text, inside = asyncio.run(main())
 
-    assert (text, inside) == (_may_still_run_text("coroutine"), [])
+    assert (text, inside) == (_closed_text("coroutine"), [])
     assert ran != []
 
 
@@ -5335,10 +5440,36 @@ class _EndsOnExit:
         return None
 
 
-def test_an_anext_over_an_iterator_that_is_not_native_is_judged_by_how_it_ended() -> None:
+class _IgnoresExit(_EndsOnExit):
+    def throw(self, *args: Any) -> None:
+        return None
+
+
+class _FinishesOnExit(_EndsOnExit):
+    """Its iterator has no more items, so ``anext()`` hands over the default."""
+
+    def throw(self, *args: Any) -> None:
+        raise StopAsyncIteration
+
+
+@pytest.mark.parametrize(
+    ("awaited", "text_of"),
+    [
+        (_EndsOnExit, _closed_text),
+        (_IgnoresExit, _may_still_run_text),
+        (_FinishesOnExit, _may_still_run_text),
+    ],
+)
+def test_an_anext_over_an_iterator_that_is_not_native_is_judged_by_how_it_ended(
+    awaited: Callable[[], object], text_of: Callable[[str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python's own ``anext()`` step has no frame, and here nothing behind it
+    has one either, so only a step that let the ``GeneratorExit`` through is
+    known to have ended."""
+    monkeypatch.setattr(_CountsUp, "__anext__", lambda self: awaited())
     step = anext(_CountsUp(), None)
 
-    assert str(_refusal_of(step)) == _closed_text(type(step).__name__)
+    assert str(_refusal_of(step)) == text_of(type(step).__name__)
 
 
 _STEP_TYPE_NAMES = ["async_generator_asend", "async_generator_athrow", "anext_awaitable", "coroutine_wrapper"]
@@ -5409,7 +5540,8 @@ def test_finding_the_step_types_leaves_a_running_loops_hooks_and_the_log_alone(
 def test_a_stream_the_object_iterated_ends_inside_the_gate_with_no_loop() -> None:
     """Python 3.13 ends the async generator with the object that iterated it.
     Before that it ends when its last reference goes. The gate holds none, so
-    that is inside the close as well, though the gate does not see it end."""
+    that is inside the close as well. The gate does not see it end, and with
+    a loop it might not have, so the text says that it may still run."""
     ran: list[str] = []
 
     async def stream() -> AsyncIterator[None]:
@@ -5422,7 +5554,7 @@ def test_a_stream_the_object_iterated_ends_inside_the_gate_with_no_loop() -> Non
     refused = _refusal_of(_started_coroutine(_iterates(stream())))
 
     assert ran == ["stream cleanup"]
-    assert str(refused) == (_closed_text if sys.version_info >= (3, 13) else _may_still_run_text)("coroutine")
+    assert str(refused) == _may_still_run_text("coroutine")
 
 
 def test_streams_that_wait_for_one_another_are_each_read_once_after_a_delivery(
@@ -5534,7 +5666,7 @@ def test_a_stream_the_loop_closes_after_the_refusal_is_said_to_be_possibly_runni
     """An event loop takes over an async generator nothing refers to any
     more. On Python 3.11, when ``main()`` returns right after the refusal,
     ``asyncio.run()`` then ends it, so its cleanup runs after the caller has
-    settled. Its frame says that it can still run."""
+    settled. Python 3.13 can end it inside the close, but does not say so."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
@@ -5554,10 +5686,8 @@ def test_a_stream_the_loop_closes_after_the_refusal_is_said_to_be_possibly_runni
 
     text, inside = asyncio.run(main())
 
-    if sys.version_info >= (3, 13) and stops_in_cleanup == 0:
-        assert (text, inside, ran) == (_closed_text("coroutine"), ["sent"], ["sent"])
-    else:
-        assert (text, inside) == (_may_still_run_text("coroutine"), [])
+    ended_inside = sys.version_info >= (3, 13) and stops_in_cleanup == 0
+    assert (text, inside) == (_may_still_run_text("coroutine"), ["sent"] if ended_inside else [])
     if sys.version_info < (3, 12) and stops_in_cleanup == 0:
         assert ran == ["sent"]
 
