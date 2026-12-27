@@ -54,9 +54,9 @@ policy does not cover, such as deletes and replication.
   the cleanup of a started one gets `GeneratorExit` up to eight times. The
   `TypeError` says whether `gate()` closed the object or some of it may still
   be running, as with an awaitable that has only `__await__`, an object
-  another thread is running, or a coroutine it awaited that the function also
-  kept. If it may, make sure it cannot run before you settle the key. The
-  guide lists what `gate()` does not see.
+  another thread is running, or a coroutine it was awaiting that the function
+  also kept and whose cleanup had to wait. If it may, make sure it cannot run
+  before you settle the key. The guide lists what `gate()` does not see.
   When the call begins a record and does not run the effect under it, as when
   the record is not durable, look for the effect at its target, whatever key
   it went under, before settling the key: the store that admitted the key may
