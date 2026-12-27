@@ -244,20 +244,27 @@ policy does not cover, such as deletes and replication.
   missing answer means.** Some of the text an agent followed could lead to a
   second firing. It was told to choose the key, and to retry a `rejected` effect
   under "a new key", so two agents given one step could use two keys. The text
-  now says that the key names the effect, never the agent or the attempt, and
-  that the first retry takes the effect's first key plus `/2`, then `/3`. The
+  now says that the key names the effect, never the agent or the attempt, that
+  every retry starts from that key, and that only once the effect's latest key
+  is settled `rejected` does a retry take a new one: the first key plus `/2`,
+  then `/3` in its place. An agent that fired and then meets
+  `effect_key_rejected` stops until it finds, or is told, that the effect did
+  not happen and cannot still happen: another caller of the same server may have
+  settled the key too early. The steps after `effect_outcome_unknown` and
+  `effect_reconciler_only` now say when the agent may begin the key again. The
   next step after `effect_outcome_unknown` did not say that another caller of
   the same server may be firing the key, nor that the server would accept a
   settle from the wrong caller; now it does, and it says to report the key when
   the agent cannot tell. After a settle whose answer was lost, the agent is told
   to compare the recorded state with the outcome it sent, to report the key when
-  they differ, and to stop when a second settle is lost. An admitted begin says
-  to fire unless the agent already fired the effect or sent a settle for its
-  key. A begin or settle that gets no answer at all is sent again unchanged,
-  once. The `swg_effect_begin` and `swg_effect_settle` descriptions said that no
-  refusal records anything; they now say that `commit_unconfirmed` may have. The
-  guide and the `agent-coherence-effect-settle` help agree. Tool names,
-  parameters, results, refusal reasons and recover verbs are unchanged.
+  they differ, and to stop when a second settle is lost. An admitted begin that
+  answers `durable: true` says to fire unless the agent already fired the effect
+  or sent a settle for its key. A begin or settle that gets no answer at all is
+  sent again unchanged, once. The `swg_effect_begin` and `swg_effect_settle`
+  descriptions said that no refusal records anything; they now say that
+  `commit_unconfirmed` may have. The guide and the
+  `agent-coherence-effect-settle` help agree. Tool names, parameters, results,
+  refusal reasons and recover verbs are unchanged.
 
 ### Security
 

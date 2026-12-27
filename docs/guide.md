@@ -6321,7 +6321,10 @@ Every worker derives the key of each retry the same way too, from the effect
 and the retry's number, never from the worker or at random, so two workers
 retrying one job reach one key. The effect's first key carries no retry
 number, the first retry adds `/2`, as in `billing/invoice-0042/charge/2`, and
-the next adds `/3` in its place.
+the next adds `/3` in its place. Only once the effect's latest key is settled
+`rejected` does a retry take a new key, so the number never follows a queue's
+delivery count or a worker's own attempts: a job delivered again starts from
+the effect's first key.
 
 A worker restarted under its slot identity settles the keys its earlier
 process began, once that process is known to have stopped. To settle the keys
@@ -8874,9 +8877,11 @@ Send the same `payload` text each time for one effect: another text is another
 digest. A text holding a lone surrogate has no UTF-8 form and is refused
 `effect_input_invalid`. The key names this one effect, with the date or
 release it is for if the effect recurs, never the agent or the attempt, so
-that every agent given the same step uses the same key. Once a key is settled
-`rejected`, the first retry takes the effect's first key plus `/2`, and the
-next one `/3` in its place (see [The owner must outlive the caller's
+that every agent given the same step uses the same key. Every retry starts
+from that key too: pass it on with the step. Only once the effect's latest key
+is settled `rejected` does a retry take a new one: the effect's first key plus
+`/2` for the first retry, and `/3` in its place for the next (see [The owner
+must outlive the caller's
 process](#the-owner-must-outlive-the-callers-process)). A begin or settle that
 gets no answer at all, as when the host's timeout ends the call, is sent again
 unchanged, once, never under another key; if that gets no answer either,
@@ -8910,14 +8915,14 @@ the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
-| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when another caller of this server may hold the key, a reconciler is named, or you cannot tell, report the key instead |
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again until you are told that it is settled, and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when another caller of this server may hold the key, a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
-| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and did not find that it failed, the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and have not found, or been told by your user or host, that it did not happen and cannot still happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
 | `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
 | `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |
 | `effect_not_owner` | `stop_and_report` | another session began the key |
-| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key |
+| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: report the key, and begin it again only once you are told that it is settled |
 | `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries: if it is not the outcome you sent, do not settle again, and report the key |
 | `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value |
 | `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |

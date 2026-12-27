@@ -1468,8 +1468,9 @@ def test_a_second_lost_answer_stops_instead_of_retrying_again(verb: str) -> None
 
 #: FROZEN (never read off the code under test): the effect_outcome_unknown next step.
 _OUTCOME_UNKNOWN_STEP = (
-    "Do not fire the effect, do not begin this key again, and do not change the key: an earlier "
-    "begin of this key may have fired, and its outcome is unknown until the key is settled. That "
+    "Do not fire the effect, do not begin this key again until you are told that it is settled, "
+    "and do not change the key: an earlier begin of this key may have fired, and its outcome is "
+    "unknown until the key is settled. That "
     "you have not fired it does not show that nobody has: another caller of this server, or "
     "another attempt of this session, may hold the key and be firing it now. Find out from the "
     "outside system whether that effect happened. When another caller of this server may hold the "
@@ -1509,7 +1510,8 @@ def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_st
 #: FROZEN (never read off the code under test): the effect_key_rejected next step.
 _KEY_REJECTED_STEP = (
     "Do not fire the effect under this key: its record says that effect did not happen (state "
-    "rejected), and the key stays spent. If you fired it and did not find that it failed, that "
+    "rejected), and the key stays spent. If you fired it and have not found, or been told by your "
+    "user or host, that it did not happen and cannot still happen (a timeout is not proof), that "
     "record may be wrong: do not fire it again under any key, and report the key to your user or "
     "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
     "key: the effect's first key plus /2 for the first retry, then /3, as in "
@@ -1522,11 +1524,32 @@ _KEY_REJECTED_STEP = (
 def test_the_key_rejected_step_gives_the_retry_key_and_stops_an_agent_that_fired() -> None:
     """A retry key two agents spell differently is two keys, and the effect
     fires twice, so the step spells it out. An agent that fired and meets a
-    ``rejected`` it did not write must not retry at all: another caller of
-    this server may have settled the key too early."""
+    ``rejected`` it did not write must not retry on that record alone: another
+    caller of this server may have settled the key too early. Being told that
+    the effect did not happen releases it, as when a reconciler settled the
+    key; a call that timed out does not, since its effect may still land."""
     step = effect_refusal_result("effect_key_rejected", "d", {}).structuredContent["next_step"]
 
     assert step == _KEY_REJECTED_STEP
+
+
+#: FROZEN (never read off the code under test): the effect_reconciler_only next step.
+_RECONCILER_ONLY_STEP = (
+    "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
+    "keys, the ones this session began included. Do not fire the effect again, and do not begin "
+    "the key again until you are told that it is settled; report the key, and what you know of its "
+    "outcome, to your user or host so that the reconciler settles it."
+)
+
+
+def test_the_reconciler_only_step_lets_the_agent_read_the_key_once_it_is_settled() -> None:
+    """Beginning a settled key again is how an agent learns its outcome, and
+    so whether a retry key is due. A ban with no end leaves it to stop for good
+    or to begin the retry key unasked, which the coordinator admits even after
+    a ``confirmed`` settle."""
+    step = effect_refusal_result("effect_reconciler_only", "d", {}).structuredContent["next_step"]
+
+    assert step == _RECONCILER_ONLY_STEP
 
 
 def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:

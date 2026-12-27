@@ -30,6 +30,7 @@ import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code.coordinator_server import caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.cli import coherence_effect
 from ccs.core.exceptions import EFFECT_REASONS
 from ccs.mcp.server import (
     EffectBasisInput,
@@ -61,7 +62,8 @@ _CHECK_KEY = "check_key"
 _FIX_INPUT = "fix_input"
 #: The reconciler session the coordinator is started naming, and its identity
 #: as the coordinator derives it.
-_RECONCILER = str(caller_principal_identity("cccccccc-cccc-4ccc-8ccc-cccccccccccc"))
+_RECONCILER_SESSION = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+_RECONCILER = str(caller_principal_identity(_RECONCILER_SESSION))
 
 
 @pytest.fixture
@@ -109,6 +111,13 @@ def _begin(vol: CoherentVolume, root: Path, payload: str = "abc", key: str = KEY
 
 def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42", key: str = KEY):
     return _do_effect_settle(vol, EffectSettleCall(key, settled_as, evidence))
+
+
+def _name_reconciler(root: Path) -> None:
+    """Name :data:`_RECONCILER` in the workspace before its coordinator starts."""
+    coherence = root / ".coherence"
+    coherence.mkdir(mode=0o700)
+    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
 
 
 def _answer(result) -> tuple[str | None, str | None]:
@@ -421,9 +430,7 @@ def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_on
     """The coordinator starts naming a reconciler. The agent's begin is
     admitted, and its own settle is refused ``effect_reconciler_only``, a stop
     with the record's state: the tool stays listed and refuses, never settles."""
-    coherence = workspace / ".coherence"
-    coherence.mkdir(mode=0o700)
-    (coherence / "effect-reconciler.json").write_text(json.dumps({"format": 1, "reconciler": _RECONCILER}))
+    _name_reconciler(workspace)
     vol = _vol(workspace, fast_cfg)
     assert _begin(vol, workspace).isError is False
 
@@ -434,6 +441,36 @@ def test_with_a_reconciler_named_the_settle_tool_answers_the_typed_reconciler_on
     assert (body["reason"], body["recover"], body["retryable"]) == ("effect_reconciler_only", _STOP, False)
     assert body["state"] == "unknown"
     assert vol.get_effect_record(KEY).state == "unknown"
+
+
+def test_a_reconcilers_rejected_settle_releases_the_agent_that_fired_once_it_is_told(
+    workspace: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The agent fired and its own settle is refused, so it never records a
+    failure itself; the reconciler settles the key ``rejected``. The begin sent
+    next, once the agent is told that the key is settled, carries the
+    reconciler's outcome, and its step stops the agent only until it is told
+    that the effect did not happen. Without those two the allowed retry, which
+    the coordinator admits, would never be sent."""
+    _name_reconciler(workspace)
+    vol = _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    refused = _settle(vol)
+    assert _answer(refused) == ("effect_reconciler_only", "unknown")
+    assert "do not begin the key again until you are told that it is settled" in refused.structuredContent["next_step"]
+
+    settled = coherence_effect.settle_main(
+        ["--root", str(workspace), "--session", _RECONCILER_SESSION, "--rejected", "--evidence-digest", "e" * 64, KEY]
+    )
+    assert settled == 0, capsys.readouterr().err
+    rejected = _begin(vol, workspace)
+    retried = _begin(vol, workspace, key=f"{KEY}/2")
+
+    assert _answer(rejected) == ("effect_key_rejected", "rejected")
+    assert "have not found, or been told by your user or host, that it did not happen" in (
+        rejected.structuredContent["next_step"]
+    )
+    assert _answer(retried) == (None, "unknown")
 
 
 @pytest.mark.parametrize("tool", ["begin", "settle"])
@@ -534,11 +571,12 @@ def test_only_a_lost_answer_may_hide_a_record_and_the_same_call_again_answers_fr
 def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
     workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each refusal the two tools answer, bar ``commit_unconfirmed``, met with
-    an unsettled, a confirmed and a rejected key stored: no record changes and
-    none is added. The descriptions say that only ``commit_unconfirmed`` may
-    have recorded anything, and an agent resends or reports on the strength
-    of it. ``effect_record_unsupported`` is scripted."""
+    """Each effect reason the two tools answer, a bad path, a refused caller
+    and no coordinator, met with an unsettled, a confirmed and a rejected key
+    stored: no record changes and none is added. The descriptions say that
+    only ``commit_unconfirmed`` may have recorded anything, and an agent
+    resends or reports on the strength of it. ``effect_record_unsupported`` is
+    scripted; the refused caller presents another session's principal."""
     vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
     config = _config(workspace)
     keys = {"open": None, "done": "confirmed", "undone": "rejected"}
@@ -564,6 +602,13 @@ def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
             detached.setattr(vol, "_endpoint", None)
             return call()
 
+    def foreign(call):
+        with monkeypatch.context() as other_caller:
+            other_caller.setattr(vol, "_claim_outcome", vol._claim_outcome)
+            other_caller.setattr(vol, "_principal", "X" * 43)
+            other_caller.setattr(vol, "_mint_nonce", "Z" * 43)
+            return call()
+
     current = _basis_from_read(vol, workspace)
     calls = {
         "effect_outcome_unknown": lambda: _begin(vol, workspace, key="open"),
@@ -575,12 +620,14 @@ def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
         "invalid_path": lambda: begin_with([EffectBasisInput("../x.md", 1)]),
         "effect_record_unsupported": lambda: unsupported(lambda: begin_with(current)),
         "coordinator_unavailable": lambda: unattached(lambda: begin_with(current)),
+        "caller_principal_foreign": lambda: foreign(lambda: begin_with(current)),
         "effect_not_found": lambda: _settle(vol, key="new"),
         "effect_not_owner": lambda: _settle(other, key="open"),
         "effect_already_settled": lambda: _settle(vol, "rejected", key="done"),
         "effect_input_invalid (settle)": lambda: _settle(vol, "done", key="open"),
         "effect_record_unsupported (settle)": lambda: unsupported(lambda: _settle(vol, key="open")),
         "coordinator_unavailable (settle)": lambda: unattached(lambda: _settle(vol, key="open")),
+        "caller_principal_foreign (settle)": lambda: foreign(lambda: _settle(vol, key="open")),
     }
     stored = {key: vol.get_effect_record(key) for key in (*keys, "new")}
     assert [record and record.state for record in stored.values()] == ["unknown", "confirmed", "rejected", None]

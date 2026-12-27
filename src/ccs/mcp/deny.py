@@ -1052,8 +1052,9 @@ def cas_exhausted_result(detail: str) -> CallToolResult:
 
 EFFECT_RECONCILE_RECOVER = "reconcile"
 EFFECT_OUTCOME_UNKNOWN_NEXT_STEP = (
-    "Do not fire the effect, do not begin this key again, and do not change the key: an earlier "
-    "begin of this key may have fired, and its outcome is unknown until the key is settled. That "
+    "Do not fire the effect, do not begin this key again until you are told that it is settled, "
+    "and do not change the key: an earlier begin of this key may have fired, and its outcome is "
+    "unknown until the key is settled. That "
     "you have not fired it does not show that nobody has: another caller of this server, or "
     "another attempt of this session, may hold the key and be firing it now. Find out from the "
     "outside system whether that effect happened. When another caller of this server may hold the "
@@ -1076,7 +1077,8 @@ EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
 EFFECT_NEW_KEY_RECOVER = "new_key"
 EFFECT_KEY_REJECTED_NEXT_STEP = (
     "Do not fire the effect under this key: its record says that effect did not happen (state "
-    "rejected), and the key stays spent. If you fired it and did not find that it failed, that "
+    "rejected), and the key stays spent. If you fired it and have not found, or been told by your "
+    "user or host, that it did not happen and cannot still happen (a timeout is not proof), that "
     "record may be wrong: do not fire it again under any key, and report the key to your user or "
     "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
     "key: the effect's first key plus /2 for the first retry, then /3, as in "
@@ -1119,9 +1121,9 @@ EFFECT_NOT_OWNER_NEXT_STEP = (
 )
 EFFECT_RECONCILER_ONLY_NEXT_STEP = (
     "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
-    "keys, the ones this session began included. Do not fire the effect again and do not begin "
-    "the key again; report the key, and what you know of its outcome, to your user or host so "
-    "that the reconciler settles it."
+    "keys, the ones this session began included. Do not fire the effect again, and do not begin "
+    "the key again until you are told that it is settled; report the key, and what you know of its "
+    "outcome, to your user or host so that the reconciler settles it."
 )
 EFFECT_CHECK_STATE_RECOVER = "check_state"
 EFFECT_ALREADY_SETTLED_NEXT_STEP = (
@@ -1172,9 +1174,11 @@ EFFECT_REFUSALS: dict[str, _Terminal] = {
 #
 # After a lost settle the same begin is a probe. A settled state it carries may
 # be another caller's, since every caller of one server shares its owner, so the
-# settle step has the agent compare it with the outcome it sent. A probe that is
-# admitted (or refused stale, which only a key with no record can be) means the
-# record was lost, and the step says not to fire.
+# settle step has the agent compare it with the outcome it sent. Only a rejected
+# outcome is held back while another caller may hold the key: a confirmed one is
+# true whoever holds it. A probe that is admitted (or refused stale, which only a
+# key with no record can be) means the record was lost, and the step says not to
+# fire.
 #
 # A second lost answer stops, as a coordinator fault does. The settle step also
 # stops an agent whose earlier settle of the key was lost: settles that keep

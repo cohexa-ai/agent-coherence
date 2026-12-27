@@ -725,13 +725,16 @@ _EARLY_RULES = (
     ("swg_gate", "do NOT take the action"),
     ("swg_gate", "cannot confirm the grant: do not take the action"),
     ("swg_gate", "re-decide from those bytes, and gate each file with both comparands its read returned"),
-    ("swg_effect_begin", "never you or the attempt, so that any agent given the same step uses the same key"),
+    ("swg_effect_begin", "never you or the attempt. Every retry starts from this key"),
+    ("swg_effect_begin", "pass it on with the step, or ask for it"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
     ("swg_effect_begin", "send it again unchanged, once; if that gets none too, report the key"),
     ("swg_effect_begin", "Never fire on an error"),
-    ("swg_effect_begin", "report the key if you cannot tell (recover=reconcile)"),
+    ("swg_effect_begin", "another caller of this server may hold the key, report the key and do not settle it"),
+    ("swg_effect_begin", "or it may still happen (another attempt of this session may be firing it)"),
+    ("swg_effect_begin", "do not settle it; otherwise settle it, rejected only if it did not happen"),
     ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
     ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
     ("swg_effect_settle", "send it again unchanged, once; if that gets none too, report the key"),
@@ -779,43 +782,50 @@ def test_the_write_description_says_to_wait_through_stale_view_after_commit_land
 
 def test_the_begin_description_says_what_to_do_with_an_outcome_unknown_key() -> None:
     """effect_outcome_unknown: an earlier begin may have fired. The begin
-    description says to find out, settle rejected only when the effect did not
-    happen and cannot still happen, and report the key when the agent cannot
-    tell. Prevents a reconcile read as "settle it rejected and fire again"."""
+    description says to find out, to report the key and not settle it when the
+    agent cannot tell, the effect may still happen or another caller may hold
+    the key, and only otherwise to settle. Each reason to report comes before
+    the settle: one left behind it sent an agent whose effect may still happen
+    to a settle with no true outcome. Prevents a reconcile read as "settle it
+    rejected and fire again"."""
     begin = _flat(_registered_descriptions()["swg_effect_begin"])
     start, end = "effect_outcome_unknown", "(recover=reconcile)"
     assert start in begin and end in begin
 
     clause = begin[begin.index(start) : begin.index(end)]
 
-    assert "rejected only if it did not happen and cannot still happen" in clause
-    assert "another caller of this server, or another attempt of this session" in clause
-    assert "report the key if you cannot tell" in clause
     assert (
-        "(recover=reconcile), or when another caller of this server may hold it, instead of settling it;"
-    ) in begin
+        "if you cannot tell, or it may still happen (another attempt of this session may be firing it), "
+        "or another caller of this server may hold the key, report the key and do not settle it; "
+        "otherwise settle it, rejected only if it did not happen"
+    ) in clause
 
 
 #: FROZEN: how to name an effect's key, whole, and its retry's.
 _KEY_NAMING_RULE = (
     "The key names this one effect (billing/invoice-0042/charge), with the date or release it is "
-    "for if it recurs, never you or the attempt, so that any agent given the same step uses the "
-    "same key."
+    "for if it recurs, never you or the attempt."
 )
+_RETRY_START_RULE = "Every retry starts from this key: pass it on with the step, or ask for it."
 _RETRY_KEY_CLAUSE = (
-    "effect_key_rejected, it did not happen and the key is spent; a retry's key is the effect's "
-    "first key plus /2, then /3 (recover=new_key);"
+    "effect_key_rejected, it did not happen and the key is spent (recover=new_key): only once the "
+    "effect's latest key is settled rejected does a retry take a new one, the first key plus /2, "
+    "then /3 in its place;"
 )
 
 
 def test_the_effect_texts_name_a_key_after_its_effect_and_never_let_the_agent_choose_one() -> None:
     """A key is refused a second firing only when every agent given the step
-    reaches the same key. The begin description says what the key names and
-    how its retry is spelled, and neither it nor the instructions calls the
-    key the agent's choice."""
+    reaches the same key. The begin description says what the key names, that
+    a retry starts from that key, handed on or asked for since a second agent
+    may name the effect in other words, how its retry is spelled, and that a
+    retry takes the next spelling only once the latest key is settled
+    ``rejected``: the coordinator admits any of them while an earlier one is
+    still unknown. Neither it nor the instructions calls the key the agent's
+    choice."""
     begin = _flat(_registered_descriptions()["swg_effect_begin"])
 
-    assert _KEY_NAMING_RULE in _sentences(begin)
+    assert {_KEY_NAMING_RULE, _RETRY_START_RULE} <= set(_sentences(begin))
     assert _RETRY_KEY_CLAUSE in begin
     assert "swg_effect_begin records it under a key naming it." in _flat(INSTRUCTIONS)
     assert "you choose" not in begin and "you choose" not in _flat(INSTRUCTIONS)

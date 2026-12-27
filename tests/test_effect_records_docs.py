@@ -259,7 +259,21 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
 
 _KEY_NAMING_SENTENCE = (
     "The key names this one effect, with the date or release it is for if the effect recurs, never the "
-    "agent or the attempt, so that every agent given the same step uses the same key."
+    "agent or the attempt, so that every agent given the same step uses the same key. Every retry starts from "
+    "that key too: pass it on with the step."
+)
+#: FROZEN: the MCP row for a settle that a named reconciler alone may make, whole.
+_RECONCILER_ONLY_ROW = (
+    "| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: "
+    "report the key, and begin it again only once you are told that it is settled |"
+)
+#: FROZEN: the MCP row for a key settled ``rejected``, whole.
+_KEY_REJECTED_ROW = (
+    "| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you "
+    "fired it and have not found, or been told by your user or host, that it did not happen and cannot still "
+    "happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the "
+    "key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, "
+    "then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |"
 )
 
 
@@ -267,22 +281,25 @@ def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: 
     """The first key carries no retry number and the first retry takes ``/2``.
     The owner section, the MCP paragraph and the MCP row each say so: one
     that said ``/1``, or left the number out, would give two workers retrying
-    one job two keys, and both would fire."""
+    one job two keys, and both would fire. So would a number taken from a
+    delivery count: ``/2`` is admitted while the first key is ``unknown``."""
     owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
     tools = _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
     (row,) = _rows_starting(guide, "| `effect_key_rejected` | `new_key` |")
 
     assert (
         "The effect's first key carries no retry number, the first retry adds `/2`, as in "
-        "`billing/invoice-0042/charge/2`, and the next adds `/3` in its place."
+        "`billing/invoice-0042/charge/2`, and the next adds `/3` in its place. Only once the effect's latest key "
+        "is settled `rejected` does a retry take a new key, so the number never follows a queue's delivery count "
+        "or a worker's own attempts: a job delivered again starts from the effect's first key."
     ) in owner
     assert _KEY_NAMING_SENTENCE in tools
     assert (
-        "Once a key is settled `rejected`, the first retry takes the effect's first key plus `/2`, and the "
-        "next one `/3` in its place"
+        "Only once the effect's latest key is settled `rejected` does a retry take a new one: the effect's "
+        "first key plus `/2` for the first retry, and `/3` in its place for the next"
     ) in tools
-    assert "the effect's first key plus `/2` for the first retry, then `/3`" in row
-    assert "do not fire it again under any key, and report the key" in row
+    assert row == _KEY_REJECTED_ROW
+    assert _rows_starting(guide, "| `effect_reconciler_only` | `stop_and_report` |") == [_RECONCILER_ONLY_ROW]
     assert _OWNER_LINK in tools and _OWNER_LINK in row
 
 
@@ -374,6 +391,7 @@ def test_every_refusal_that_sends_a_reader_to_settle_follows_both_rules(guide: s
     assert "settle each key that is still `unknown` once the worker that began it is known to have stopped" in switch
     assert _REJECTED_LINK in switch
     assert mcp_unknown_row.startswith("| `effect_outcome_unknown` | `reconcile` |")
+    assert "do not begin the key again until you are told that it is settled, and do not change" in mcp_unknown_row
     assert "another caller of this server, or another attempt of the same session, may hold the key" in mcp_unknown_row
     assert mcp_unknown_row.endswith(
         "when another caller of this server may hold the key, a reconciler is named, or you cannot tell, "
