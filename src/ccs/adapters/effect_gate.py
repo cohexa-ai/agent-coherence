@@ -56,7 +56,6 @@ import inspect
 import itertools
 import os
 import sys
-import traceback
 import types
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
@@ -394,6 +393,16 @@ _FRAME_ATTRIBUTES: dict[type, str] = {
 """The frame of each native lazy type, keyed on its exact type: ``None`` once
 the object ended. A look-alike's own attribute proves nothing."""
 
+_AWAITED_ATTRIBUTES: dict[type, str] = {
+    types.CoroutineType: "cr_await",
+    types.GeneratorType: "gi_yieldfrom",
+    types.AsyncGeneratorType: "ag_await",
+}
+"""What each native lazy type is suspended in, keyed on its exact type."""
+
+_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+"""The code flags of a frame that can be suspended and resumed later."""
+
 _ExitSteps = Iterator[Callable[[], object]]
 
 
@@ -410,22 +419,57 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     told apart before the close, so an error from that check reaches the
     caller as itself. A close that fails with an ``Exception`` or a
     ``CancelledError`` is the cause of the same refusal; its frames are
-    cleared first, so an inner coroutine only they still held is finalized
-    here rather than when the caller drops the error. The refusal says
-    whether what ``effect`` returned may still run (:func:`_may_still_run`).
+    cleared first (:func:`_clear_frames`), so an inner coroutine only they
+    still held is finalized here rather than when the caller drops the
+    error. The refusal says whether what ``effect`` returned may still run
+    (:func:`_may_still_run`).
     """
     returned = effect(decision)
     exits_of = _exits_for(returned)
     if exits_of is None:
         return
+    owned = _owned_frames(returned)
     try:
         exited = _deliver_exits(returned, exits_of(returned))
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        traceback.clear_frames(close_error.__traceback__)
+        _clear_frames(close_error.__traceback__, owned)
         raise _lazy_refusal(returned, _may_still_run(returned, False)) from close_error
+    finally:
+        owned.clear()
     raise _lazy_refusal(returned, _may_still_run(returned, exited))
+
+
+def _owned_frames(returned: object) -> list[types.FrameType]:
+    """The frames of ``returned`` and of each native object it is suspended
+    in, read before the close: the suspendable frames the gate may clear.
+    The caller drops the list once the close is over, so these frames keep
+    no locals alive past it."""
+    frames: list[types.FrameType] = []
+    step = returned
+    while (awaited := _AWAITED_ATTRIBUTES.get(type(step))) is not None:
+        frame = getattr(step, _FRAME_ATTRIBUTES[type(step)])
+        if frame is not None:
+            frames.append(frame)
+        step = getattr(step, awaited)
+    return frames
+
+
+def _clear_frames(trace: types.TracebackType | None, owned: list[types.FrameType]) -> None:
+    """Clear the frames of the close error's ``trace``, as
+    :func:`traceback.clear_frames` does, except a suspendable frame not in
+    ``owned``: an error the cleanup re-raised can carry the frame of a
+    generator or coroutine still suspended elsewhere, which clearing would
+    close on Python 3.11 and 3.12. A frame still executing is skipped."""
+    while trace is not None:
+        frame = trace.tb_frame
+        if any(frame is mine for mine in owned) or not frame.f_code.co_flags & _SUSPENDABLE:
+            try:
+                frame.clear()
+            except RuntimeError:
+                pass
+        trace = trace.tb_next
 
 
 def _is_cleanup_failure(error: BaseException) -> bool:

@@ -2402,6 +2402,160 @@ def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate
     assert (kept.cr_frame, ran, reported) == (None, ["inner cleanup"], ["coroutine ignored GeneratorExit"])  # type: ignore[attr-defined]
 
 
+async def _inner_that_ignores_exit(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("inner cleanup")
+        await _pause()
+        ran.append("inner cleanup tail")
+
+
+def _give_up(held: object) -> None:
+    raise ValueError("cleanup failed")
+
+
+async def _held_by_a_plain_call(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+
+
+async def _held_by_an_awaited_coroutine(ran: list[str]) -> None:
+    async def awaited() -> None:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        try:
+            await _pause()
+        finally:
+            raise ValueError(f"cleanup failed with {held!r} open")
+
+    await awaited()
+
+
+@pytest.mark.parametrize(
+    "outer_of",
+    [_held_by_a_plain_call, _held_by_an_awaited_coroutine],
+    ids=["plain-call", "awaited-coroutine"],
+)
+def test_an_inner_coroutine_only_the_close_errors_frames_held_ends_inside_the_gate(
+    outer_of: Callable[[list[str]], Coroutine[Any, Any, None]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The close error's frames are cleared, a plain call's and those of the
+    coroutines the effect's object was suspended in: an inner coroutine only
+    such a frame still held runs its last cleanup inside the gate, not when
+    the caller drops the error."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    refused = _refusal_of(_started_coroutine(outer_of(ran)))
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], ValueError)
+    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+
+
+def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() -> None:
+    """The gate reads the frames of what it closes, and drops them inside
+    the call: what the closed coroutine's frame held is released there, not
+    when the caller drops the error."""
+    released: list[str] = []
+
+    class Held:
+        def __del__(self) -> None:
+            released.append("released")
+
+    async def body() -> None:
+        held = Held()
+        await _pause()
+        released.append(f"never reached with {held!r}")
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = list(released)
+    del refused
+    gc.collect()
+
+    assert (inside, released) == (["released"], ["released"])
+
+def _generator_worker(saved: list[BaseException], ran: list[str]) -> Iterator[None]:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            yield
+    finally:
+        ran.append("worker cleanup")
+
+
+async def _coroutine_worker(saved: list[BaseException], ran: list[str]) -> None:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            await _pause()
+    finally:
+        ran.append("worker cleanup")
+
+
+async def _async_generator_worker(saved: list[BaseException], ran: list[str]) -> AsyncIterator[None]:
+    try:
+        while True:
+            try:
+                raise ValueError("kept")
+            except ValueError as error:
+                saved.append(error)
+            yield
+    finally:
+        ran.append("worker cleanup")
+
+
+def _step_worker(worker: object) -> None:
+    """One more step of a worker that must still be suspended, not closed."""
+    if isinstance(worker, types.AsyncGeneratorType):
+        with pytest.raises(StopIteration):
+            worker.__anext__().send(None)
+    elif isinstance(worker, types.GeneratorType):
+        next(worker)
+    else:
+        worker.send(None)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "worker_of",
+    [_generator_worker, _coroutine_worker, _async_generator_worker],
+    ids=["generator", "coroutine", "async-generator"],
+)
+def test_a_cleanup_that_raises_an_error_a_suspended_worker_kept_leaves_that_worker_running(
+    worker_of: Callable[[list[BaseException], list[str]], object],
+) -> None:
+    """An error the cleanup raises can carry the frame of a generator or
+    coroutine still suspended elsewhere, where it was first raised. The gate
+    clears only its own frames of that kind, so the worker is not closed."""
+    saved: list[BaseException] = []
+    ran: list[str] = []
+    worker = worker_of(saved, ran)
+    _step_worker(worker)
+
+    async def effect_body() -> None:
+        try:
+            await _pause()
+        finally:
+            raise saved[0]
+
+    refused = _refusal_of(_started_coroutine(effect_body()))
+    _step_worker(worker)
+
+    assert (str(refused), refused.__cause__, ran) == (_closed_text("coroutine"), saved[0], [])
+
+
 def test_work_a_started_coroutine_handed_to_a_task_runs_after_the_gate_raised() -> None:
     """The gate ends the coroutine it was given, not work that coroutine
     handed to a task before it was closed: that task still runs."""
