@@ -33,6 +33,7 @@ import threading
 import time
 import types
 import warnings
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
 from typing import Any
@@ -3318,6 +3319,116 @@ def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() 
     gc.collect()
 
     assert (inside, released) == (["released"], ["released"])
+
+
+def _refusal_of_effect(effect: Callable[[Any], Any]) -> TypeError:
+    """The refusal of a keyed gate over ``effect``. Not through
+    ``pytest.raises``, which keeps more references to the error."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    try:
+        gate(stub, "p", decide=lambda d: "send", effect=effect, **_KEYS)
+    except TypeError as refused:
+        return refused
+    raise AssertionError("the gate did not refuse")  # pragma: no cover
+
+
+async def _coroutine_whose_cleanup_fails(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("cleanup")
+        raise ValueError("cleanup failed")
+
+
+def _generator_whose_cleanup_fails(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("cleanup")
+        raise ValueError("cleanup failed")
+
+
+async def _stream_whose_cleanup_fails(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("cleanup")
+        raise ValueError("cleanup failed")
+
+
+_KEPT_BY_A_REFUSAL = pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (_resends_on_every_exit, _started_coroutine),
+        (_resends_on_every_exit_sync, _started_sync),
+        (_resends_on_every_exit_async, _started),
+        (_coroutine_whose_cleanup_fails, _started_coroutine),
+        (_generator_whose_cleanup_fails, _started_sync),
+        (_stream_whose_cleanup_fails, _started),
+    ],
+    ids=[
+        "coroutine-that-resends",
+        "generator-that-resends",
+        "stream-that-resends",
+        "coroutine-that-fails",
+        "generator-that-fails",
+        "stream-that-fails",
+    ],
+)
+
+
+@pytest.mark.parametrize("taken_over", [False, True], ids=["no-loop", "under-a-loops-hooks"])
+@_KEPT_BY_A_REFUSAL
+def test_an_object_only_the_gate_still_holds_is_gone_before_the_gate_raises(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], taken_over: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller may keep the refusal, in a log record or an error report.
+    That must not put off the object's last handler until after the settle:
+    with no reference but the gate's, it runs before the gate raises."""
+    ran: list[str] = []
+    made: list[weakref.ref[Any]] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    def effect(decision: object) -> Any:
+        lazy = start(make(ran))
+        made.append(weakref.ref(lazy))
+        return lazy
+
+    hooks = sys.get_asyncgen_hooks()
+    sys.set_asyncgen_hooks(finalizer=(lambda stream: None) if taken_over else None)
+    try:
+        refused = _refusal_of_effect(effect)
+    finally:
+        sys.set_asyncgen_hooks(*hooks)
+    inside = list(ran)
+
+    assert (made[0](), type(refused)) == (None, TypeError)
+    del refused
+    gc.collect()
+    assert ran == inside
+
+
+@_KEPT_BY_A_REFUSAL
+def test_dropping_the_refusal_drops_what_the_effect_kept_at_once(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal says to drop every reference to the object and to the
+    error. An error in a reference cycle would keep the object after that,
+    until the garbage collector next ran."""
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    lazy = start(make([]))
+    made = weakref.ref(lazy)
+    gc.collect()
+    gc.disable()
+    try:
+        refused = _refusal_of_effect(functools.partial(lambda kept, decision: kept, lazy))
+        del lazy
+        while_kept = made()
+        assert while_kept is not None
+        del while_kept, refused
+        assert made() is None
+    finally:
+        gc.enable()
 
 
 async def _fails_in_an_awaited_helper(ran: list[str]) -> None:

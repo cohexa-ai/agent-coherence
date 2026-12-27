@@ -458,15 +458,26 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     told apart before the close, so an error from that check reaches the
     caller as itself. An ``Exception`` or a ``CancelledError`` its cleanup
     raised is the cause of the same refusal.
+
+    The caller may keep the refusal, whose traceback keeps this frame. So
+    ``returned`` is dropped before the raise: held by nothing else, it runs
+    its last ``GeneratorExit`` handler here, not when the refusal goes. The
+    close's error keeps this frame too, and dropping it here leaves no
+    reference cycle, so a caller that drops the refusal drops it all.
     """
     returned = effect(decision)
     exits_of = _exits_for(returned)
     if exits_of is None:
         return
+    kind = type(returned).__name__
     may_still_run, close_error = _close_lazy(returned, exits_of)
-    if close_error is None:
-        raise _lazy_refusal(returned, may_still_run)
-    raise _lazy_refusal(returned, may_still_run) from close_error
+    del returned
+    try:
+        if close_error is None:
+            raise _lazy_refusal(kind, may_still_run)
+        raise _lazy_refusal(kind, may_still_run) from close_error
+    finally:
+        del close_error
 
 
 def _close_lazy(
@@ -498,8 +509,10 @@ def _close_lazy(
             raise
         unplaced = _clear_frames_of_the_close(close_error, placed, _suspended_frames(witnesses))
         return unplaced or _may_still_run(False, witnesses), close_error
-    finally:
+    finally:  # the close error's traceback keeps this frame
         placed.clear()
+        witnesses.clear()
+        del returned
 
 
 def _suspended_chain(returned: object) -> Iterator[object]:
@@ -696,9 +709,9 @@ _LAZY_MAY_STILL_RUN = (
 )
 
 
-def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
+def _lazy_refusal(kind: str, may_still_run: bool) -> TypeError:
     tail = _LAZY_MAY_STILL_RUN if may_still_run else _LAZY_CLOSED
-    return TypeError(_LAZY_RETURNED.format(kind=type(returned).__name__) + tail)
+    return TypeError(_LAZY_RETURNED.format(kind=kind) + tail)
 
 
 def _exits_for(returned: object) -> Callable[[object], _ExitSteps] | None:

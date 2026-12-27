@@ -10881,8 +10881,10 @@ itself. It says the second when:
   such as an `async with` exit, even when all of it ended.
 
 When nothing else runs such an object, the code that handles its next
-`GeneratorExit` runs when its last reference goes, which can be when the
-caller drops the error, or later. So before you settle, make sure it cannot
+`GeneratorExit` runs when its last reference goes. That is inside `gate()` if
+the function kept none, though an event loop can take over an async generator
+and end it later. If the function kept one, the error can hold it too, through
+`effect`. So before you settle, make sure it cannot
 run: join the thread or await the task that runs it, leave the handler that
 caught the error, and drop every reference to the object, to what it awaited
 and to the error.
