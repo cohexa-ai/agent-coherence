@@ -10957,11 +10957,11 @@ on either way. So can what `gate()` does not see, whichever text you get:
   the cleanup caught and kept, or a call another thread made;
 - one awaited by a coroutine or generator that the cleanup closed itself, as in
   `work.close()`;
-- one that a helper's cleanup was awaiting when Python dropped the helper, that
-  is, a coroutine or generator the object was awaiting, whose own cleanup had
-  to wait and which nothing else refers to. What it was awaiting stays
-  suspended if your code keeps it, and can otherwise end at a later garbage
-  collection;
+- one that a helper's cleanup was awaiting when Python dropped the helper. That
+  is a coroutine or generator the object was awaiting, or one that was started
+  and only held in a local variable, whose own cleanup had to wait and which
+  nothing else refers to. What it was awaiting stays suspended if your code
+  keeps it, and can otherwise end at a later garbage collection;
 - one reached through an object that is neither a coroutine nor a generator,
   such as `map` or a wrapper class with its own iterator.
 

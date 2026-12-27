@@ -3163,15 +3163,23 @@ async def _waits_again_then_awaits(last_of: Callable[[], Coroutine[Any, Any, Non
         await last_of()
 
 
+async def _holds_one_that_awaits_in_its_cleanup(last_of: Callable[[], Coroutine[Any, Any, None]]) -> None:
+    held = _started_coroutine(_awaits_in_its_cleanup(last_of))  # noqa: F841 - only held
+    await _pause()
+
+
 @pytest.mark.parametrize("awaiting", [_lets_the_error_out, _swallows_the_error])
-@pytest.mark.parametrize("helper_of", [_awaits_in_its_cleanup, _waits_again_then_awaits])
+@pytest.mark.parametrize(
+    "helper_of", [_awaits_in_its_cleanup, _waits_again_then_awaits, _holds_one_that_awaits_in_its_cleanup]
+)
 def test_a_stored_coroutine_only_a_dropped_helpers_cleanup_awaited_is_not_seen(
     helper_of: Callable[[Any], Any], awaiting: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A documented limit. One ``GeneratorExit`` can end the returned object
-    and drop the helper it was awaiting, so nothing leads to what the
-    helper's cleanup awaited any more. Seeing it would take holding on to the
-    helper, whose cleanup would then run after its caller's."""
+    and drop the helper it was awaiting, or one that was only held in a local
+    variable, so nothing leads to what the helper's cleanup awaited any more.
+    Seeing it would take holding on to the helper, whose cleanup would then
+    run after its caller's."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
     stored = _inner_that_ignores_exit(ran)
