@@ -8881,8 +8881,15 @@ cannot tell, it reports the key rather than settle it (see
 [Settling a key `rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
-`durable`, and never `ok`: fire only after such an answer, and when the
-effect must not happen twice, only when `durable` is `true`. Every other
+`durable`, and never `ok`: fire only after such an answer, and only when
+`durable` is `true`. On `durable` `false` do not fire: the record would not
+survive a coordinator restart, so a store that admits the key may have lost
+an earlier attempt under it. Look for the effect at its target first,
+whatever key it went under: settle `confirmed` if it is there, `rejected`
+only if the target shows it did not happen and cannot still happen, and when
+you cannot tell, leave the key `unknown` and report it to your user or host.
+After a `rejected` settle, tell them the effect was not fired: beginning it
+again on that coordinator answers `durable` `false` again. Every other
 answer is a typed deny that says not to fire, carrying `key`, `state` when
 the key has a record, and on `effect_basis_stale` the `stale_members` as
 passed. A settle answers `key` and the settled `state`. A basis path that is

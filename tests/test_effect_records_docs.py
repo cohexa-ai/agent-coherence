@@ -215,6 +215,32 @@ def _paragraph_starting(text: str, lead: str) -> str:
     return _normalized(paragraph)
 
 
+_MCP_BEGIN_ANSWER_LEAD = "A begin the coordinator admits answers"
+
+
+def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not_durable(guide: str) -> None:
+    """Pinned whole, so no sentence telling an agent to fire on ``durable``
+    ``false``, or to settle before it looked at the target, passes."""
+    assert _paragraph_starting(guide, _MCP_BEGIN_ANSWER_LEAD) == (
+        "A begin the coordinator admits answers `key`, `state` (`unknown`) and "
+        "`durable`, and never `ok`: fire only after such an answer, and only when "
+        "`durable` is `true`. On `durable` `false` do not fire: the record would "
+        "not survive a coordinator restart, so a store that admits the key may "
+        "have lost an earlier attempt under it. Look for the effect at its target "
+        "first, whatever key it went under: settle `confirmed` if it is there, "
+        "`rejected` only if the target shows it did not happen and cannot still "
+        "happen, and when you cannot tell, leave the key `unknown` and report it "
+        "to your user or host. After a `rejected` settle, tell them the effect was "
+        "not fired: beginning it again on that coordinator answers `durable` "
+        "`false` again. Every other answer is a typed deny that says not to fire, "
+        "carrying `key`, `state` when the key has a record, and on "
+        "`effect_basis_stale` the `stale_members` as passed. A settle answers "
+        "`key` and the settled `state`. A basis path that is a link inside the "
+        "workspace names the file it links to, the one `swg_read` reads through "
+        "it, and `stale_members` still lists the path as you passed it."
+    )
+
+
 def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:
     """Over HTTP the owner is the session, in a volume it is the volume's
     session, and through the MCP server it is the server's. Each place says
