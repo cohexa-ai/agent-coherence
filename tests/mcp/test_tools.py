@@ -546,6 +546,27 @@ def _flat(text: str) -> str:
     return " ".join(text.split())
 
 
+def _span(text: str, phrase: str) -> tuple[int, int]:
+    """Where ``phrase`` sits in ``text``, any run of whitespace between its
+    words, as raw offsets. It must be there exactly once: a missing phrase
+    fails here instead of reading as offset -1."""
+    found = [match.span() for match in re.finditer(r"\s+".join(map(re.escape, phrase.split())), text)]
+    assert len(found) == 1, (phrase, found)
+    return found[0]
+
+
+def _code_units(text: str) -> int:
+    """``text``'s length in UTF-16 code units, never fewer than ``len``: a
+    host that counts either way cuts no later than this."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+#: Claude Code's documented cut for server instructions and for the
+#: description of a tool that loads upfront, and the cut before 2.1.296.
+_HOST_CUT = 4096
+_OLDER_HOST_CUT = 2048
+
+
 def _instances(kind: type) -> list[BaseException]:
     """A refusal of ``kind``, and one more per flag the class declares, set
     the other way: a mapper may answer a flagged refusal with its own row."""
@@ -690,6 +711,140 @@ def test_the_write_description_says_where_commit_landing_is_answered() -> None:
     for words in ("in both modes", "on this package's coordinator only", "nothing was written",
                   "recover=read_then_merge", "swg_read", "swg_write_cas"):
         assert words in clause, (words, clause)
+
+
+#: FROZEN: rules each registered description must carry before an older
+#: host's cut, so a model on Claude Code before 2.1.296 still receives them.
+_EARLY_RULES = (
+    ("swg_read", "KEEP BOTH version and owner_generation and pass them to swg_gate"),
+    ("swg_read", "it can be overwritten by that commit when it lands"),
+    ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
+    ("swg_write", "until that commit lands swg_read answers stale_view"),
+    ("swg_write", "commit_preempted, a mid-write preempt"),
+    ("swg_gate", "do NOT take the action"),
+    ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
+    ("swg_effect_begin", "fire the effect once, unless you already fired it"),
+    ("swg_effect_begin", "so do not fire: look for the effect at its target"),
+    ("swg_effect_begin", "report the key if you cannot tell (recover=reconcile)"),
+    ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
+    ("swg_effect_settle", "do not settle it; report the key"),
+    ("swg_transfer", "write a path you handed off by no route"),
+    ("swg_transfer", "do not transfer again"),
+    ("swg_status", "null means cannot tell, never that nothing is held"),
+)
+
+
+def test_every_registered_description_fits_the_host_cut() -> None:
+    """Claude Code cuts the description of a tool that loads upfront at
+    4,096 characters, and the model sees only the text before the cut.
+    Prevents a tool whose later rules, the ones a refusal points back to,
+    never reach the model."""
+    descriptions = _registered_descriptions()
+
+    assert sorted(descriptions) == sorted(_TOOL_NAMES)
+    too_long = {name: _code_units(text) for name, text in descriptions.items() if _code_units(text) > _HOST_CUT}
+    assert too_long == {}
+
+
+@pytest.mark.parametrize(("tool", "rule"), _EARLY_RULES)
+def test_each_description_states_its_load_bearing_rules_before_an_older_hosts_cut(tool: str, rule: str) -> None:
+    """Claude Code before 2.1.296 cuts at 2,048 characters. Each rule here
+    keeps an agent from a lost update or a second firing, so it sits wholly
+    before that cut in the registered description."""
+    start, end = _span(_registered_descriptions()[tool], rule)
+
+    assert end <= _OLDER_HOST_CUT, (tool, rule, start, end)
+
+
+def test_the_write_description_says_to_wait_through_stale_view_after_commit_landing() -> None:
+    """The commit_landing clause of swg_write carries the wait: swg_read
+    answers stale_view until the other session's commit lands, so read again
+    for up to about a minute. Prevents an agent taking that read's refusal for
+    a reason to stop."""
+    description = _flat(_registered_descriptions()["swg_write"])
+
+    clause = description.split("commit_landing", 1)[1].split(";", 1)[0]
+
+    for words in ("stale_view", "wait about a second", "swg_read again", "for up to about a minute"):
+        assert words in clause, (words, clause)
+
+
+def test_the_begin_description_says_what_to_do_with_an_outcome_unknown_key() -> None:
+    """effect_outcome_unknown: an earlier begin may have fired. The begin
+    description says to find out, settle rejected only when the effect did not
+    happen and cannot still happen, and report the key when the agent cannot
+    tell. Prevents a reconcile read as "settle it rejected and fire again"."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+    start, end = "effect_outcome_unknown", "(recover=reconcile)"
+    assert start in begin and end in begin
+
+    clause = begin[begin.index(start) : begin.index(end)]
+
+    assert "rejected only if it did not happen and cannot still happen" in clause
+    assert "another caller of this server, or another attempt of this session" in clause
+    assert "report the key if you cannot tell" in clause
+
+
+def test_the_begin_description_fires_only_on_a_durable_record_never_twice() -> None:
+    """An admitted begin fires once when its record is durable and the agent
+    has not fired it yet; a begin sent after a lost settle may be admitted
+    too. A record that is not durable may have lost an earlier attempt in a
+    restart, so the agent looks for the effect at its target instead of
+    firing. Prevents a second firing of an effect the record no longer
+    shows."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+    assert "durable=false means" in begin
+
+    assert "When durable=true, fire the effect once, unless you already fired it" in begin
+    assert "(a begin sent after a lost settle)" in begin
+    durable_false = begin[begin.index("durable=false means") :].split(". ", 1)[0]
+    for words in ("so do not fire: look for the effect at its target", "whatever key it went under",
+                  "settle confirmed if it is there", "rejected only if it did not happen and cannot still happen",
+                  "report the key if you cannot tell"):
+        assert words in durable_false, (words, durable_false)
+
+
+def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner() -> None:
+    """Begin and settle each say that every caller of this server shares one
+    owner, and settle says why and what to do: the coordinator sees one agent
+    per server process, so when another caller may hold the key, or the agent
+    cannot tell, it reports the key instead of settling. That sits right
+    before "Only the session that began the key settles it", which alone
+    reads as "only this conversation"."""
+    descriptions = _registered_descriptions()
+    owner = "Every caller of this server shares one owner for its effect keys"
+    for tool in ("swg_effect_begin", "swg_effect_settle"):
+        assert owner in _flat(descriptions[tool]), tool
+    settle = _flat(descriptions["swg_effect_settle"])
+    only = "Only the session that began the key settles it"
+    assert only in settle
+
+    before = settle[: settle.index(only)].rstrip().rsplit(". ", 1)[-1]
+
+    assert before.startswith(owner), before
+    assert "since every caller of one server process is one agent to the coordinator" in before
+    assert "or you cannot tell, do not settle it; report the key" in before
+
+
+def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
+    """A gate call missing a comparand is an input error, which carries no
+    next_step, so the gate description is the only place the agent learns the
+    recovery: read again and pass both comparands."""
+    gate = _flat(_registered_descriptions()["swg_gate"])
+
+    assert "recover=reread: swg_read again and pass both comparands it returns" in gate
+
+
+def test_the_status_description_says_how_to_tell_your_own_holds() -> None:
+    """Holder ids are per attempt and every caller of one server process is
+    one agent to the coordinator, so an agent tells its own holds by held_by,
+    never by comparing ids. Prevents an agent waiting on its own earlier
+    attempt as on a stranger."""
+    status = _flat(_registered_descriptions()["swg_status"])
+
+    assert "ids are per attempt, so it never equals session_agent_id" in status
+    assert "every caller of one server process is one agent to the coordinator" in status
+    assert _names(status, "held_by")
 
 
 def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() -> None:
