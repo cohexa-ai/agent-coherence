@@ -122,6 +122,13 @@ def test_a_usage_error_names_flags_but_never_a_typed_value(
     assert matches, f"the usage error is not {reason!r}"
 
 
+def test_a_usage_error_prints_the_usage_then_one_error_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = _run(capsys, _files(tmp_path) + ["--input", "zq-limit", "zq-stray"])
+    assert code == 2
+    is_argparse_layout = err == lookback._parser().format_usage() + f"{PROG}: error: unrecognized arguments\n"
+    assert is_argparse_layout, "a usage error does not print the usage, then one error line"
+
+
 def test_a_missing_required_flag_is_named(capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _run(capsys, ["--input", "zq-limit"])
     assert code == 2
@@ -251,7 +258,6 @@ def test_a_bad_row_after_a_leading_blank_line_names_its_own_line(
 def test_a_first_line_of_spaces_is_a_row_and_is_read_as_the_header(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Only a line with no characters is blank: a line of spaces is a row, as it is between rows.
     code, out, err = _run(capsys, _files(tmp_path, "   \n" + SMALL_ACTIONS) + ["--input", "zq-limit"])
     assert code == 4
     assert out == ""
@@ -294,12 +300,15 @@ sys.path.insert(0, sys.argv.pop(1))
 module, _, name = sys.argv.pop(1).partition(":")
 sys.exit(getattr(importlib.import_module(module), name)())
 """
+# A runner started with SIGINT ignored, such as a background job, passes that on, and Python then installs no
+# interrupt handler, so the child would ignore the signal. This installs the handler a start from a terminal gets.
+WITH_INTERRUPT_HANDLER = "import signal\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
 POSIX_ONLY = pytest.mark.skipif(os.name != "posix", reason="closes descriptors with a POSIX shell and sends SIGINT")
 
 
-def _console_argv(argv: list[str]) -> list[str]:
+def _console_argv(argv: list[str], prelude: str = "") -> list[str]:
     entry = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["scripts"][PROG]
-    return [sys.executable, "-I", "-S", "-B", "-c", CONSOLE_RUN, str(REPO / "src"), entry, *argv]
+    return [sys.executable, "-I", "-S", "-B", "-c", prelude + CONSOLE_RUN, str(REPO / "src"), entry, *argv]
 
 
 def _with_closed(fd: int, argv: list[str]) -> list[str]:
@@ -343,6 +352,57 @@ def test_a_closed_stderr_keeps_stdout_empty_when_a_file_cannot_be_read(tmp_path:
     assert is_empty, "stdout is not empty"
 
 
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    "extra",
+    [["--input", "zq-limit", "zq-stray"], [], ["--input", "zq-limit", "--include-names=zq-yes"]],
+    ids=["stray-value", "no-input", "value-for-a-flag-that-takes-none"],
+)
+def test_a_usage_error_with_stderr_closed_keeps_stdout_empty(tmp_path: Path, extra: list[str]) -> None:
+    argv = _console_argv(_files(tmp_path) + extra)
+    result = subprocess.run(_with_closed(2, argv), stdout=subprocess.PIPE, text=True, timeout=120)
+    assert result.returncode == 2
+    is_empty = result.stdout == ""
+    assert is_empty, "stdout is not empty"
+
+
+def _run_with_reader_gone(argv: list[str], streams: str) -> subprocess.CompletedProcess[str]:
+    """Run ``argv`` with ``streams`` ("stderr" or "both") on a pipe whose reader left before the run."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    stderr = subprocess.STDOUT if streams == "both" else write_end
+    stdout = write_end if streams == "both" else subprocess.PIPE
+    try:
+        return subprocess.run(argv, stdout=stdout, stderr=stderr, text=True, timeout=120)
+    finally:
+        os.close(write_end)
+
+
+@POSIX_ONLY
+def test_a_reader_that_left_both_streams_exits_1(tmp_path: Path) -> None:
+    # The shape of `command 2>&1 | head`: the failure line meets the same closed pipe as the report.
+    result = _run_with_reader_gone(_console_argv(_files(tmp_path) + ["--input", "zq-limit"]), "both")
+    assert result.returncode == 1
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("actions", "extra", "code"),
+    [
+        (SMALL_ACTIONS + "zq-op-2,zq-acct-2,2026-01-11T10:00:00Z\n", ["--input", "zq-limit"], 4),
+        (SMALL_ACTIONS, ["--input", "zq-limit", "zq-stray"], 2),
+    ],
+    ids=["unreadable-file", "usage-error"],
+)
+def test_a_reader_that_left_stderr_keeps_the_exit_code(
+    tmp_path: Path, actions: str, extra: list[str], code: int
+) -> None:
+    result = _run_with_reader_gone(_console_argv(_files(tmp_path, actions) + extra), "stderr")
+    assert result.returncode == code
+    is_empty = result.stdout == ""
+    assert is_empty, "stdout is not empty"
+
+
 def _open_once_read(fifo: Path, child: subprocess.Popen[str]) -> int:
     """Open ``fifo`` to write once ``child`` holds it open to read: from then on the child is inside the run."""
     deadline = time.monotonic() + 60
@@ -355,14 +415,15 @@ def _open_once_read(fifo: Path, child: subprocess.Popen[str]) -> int:
         time.sleep(0.01)
 
 
-@POSIX_ONLY
-def test_ctrl_c_prints_one_line_and_ends_the_run_by_sigint(tmp_path: Path) -> None:
-    # The actions file is a FIFO nothing writes to, so the child waits inside its read until the signal.
+def _interrupt_a_run(tmp_path: Path, stderr: int) -> tuple[int, str, str | None]:
+    """Send SIGINT to a run blocked inside the command; return its exit status, stdout and stderr."""
+    # The actions file is a FIFO nothing writes to, so the child blocks on it until the signal.
     fifo = tmp_path / "actions.csv"
     os.mkfifo(fifo)
     changes = _write(tmp_path / "changes.csv", SMALL_CHANGES)
-    argv = _console_argv(["--actions", str(fifo), "--changes", str(changes), "--input", "zq-limit"])
-    child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    argv = _console_argv(["--actions", str(fifo), "--changes", str(changes), "--input", "zq-limit"],
+                         WITH_INTERRUPT_HANDLER)
+    child = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr, text=True)
     try:
         writer = _open_once_read(fifo, child)
         try:
@@ -374,10 +435,27 @@ def test_ctrl_c_prints_one_line_and_ends_the_run_by_sigint(tmp_path: Path) -> No
         if child.poll() is None:
             child.kill()
             child.wait()
-    # Ended by the signal, as an uncaught interrupt ends Python: a shell reports 130.
-    assert child.returncode == -signal.SIGINT
+    return child.returncode, out, err
+
+
+@POSIX_ONLY
+def test_ctrl_c_prints_one_line_and_ends_the_run_by_sigint(tmp_path: Path) -> None:
+    returncode, out, err = _interrupt_a_run(tmp_path, subprocess.PIPE)
+    assert returncode == -signal.SIGINT
     assert out == ""
-    _assert_stderr(err, "interrupted")
+    _assert_stderr(err or "", "interrupted")
+
+
+@POSIX_ONLY
+def test_ctrl_c_ends_the_run_by_sigint_when_stderr_cannot_take_the_line(tmp_path: Path) -> None:
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        returncode, out, _ = _interrupt_a_run(tmp_path, write_end)
+    finally:
+        os.close(write_end)
+    assert returncode == -signal.SIGINT
+    assert out == ""
 
 
 # --- the known-answer fixture -------------------------------------------------------------------

@@ -215,7 +215,8 @@ policy does not cover, such as deletes and replication.
   A closed stdout exited `0` with no report, and a reader that left before
   the report exited `120` with Python's own flush error; both now exit `1`
   with `cannot write the report to stdout`. With stderr closed, a failure no
-  longer prints its message to stdout. On POSIX systems Ctrl-C prints
+  longer prints anything to stdout, and a stderr whose reader left no longer
+  turns the exit code into `120`. On POSIX systems Ctrl-C prints
   `interrupted` instead of a traceback and still ends the command by SIGINT,
   so a shell reports `130`. Empty lines before the header row are skipped, as
   they already were between rows; a file whose first line was empty was

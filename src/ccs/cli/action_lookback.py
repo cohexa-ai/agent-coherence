@@ -197,7 +197,7 @@ class _Unreadable(Exception):
 
 
 class _Unwritable(Exception):
-    """stdout cannot take the report: it was closed before the run, or its reader left."""
+    pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -246,18 +246,31 @@ def _write_report(text: str) -> None:
 
 
 def _say(message: str) -> None:
-    # With stderr closed, print(file=None) would write to stdout, which stays empty when a run fails.
-    if sys.stderr is not None:
-        print(f"{_PROG}: {message}", file=sys.stderr)
+    _write_stderr(f"{_PROG}: {message}\n")
+
+
+def _write_stderr(text: str) -> None:
+    stream = sys.stderr
+    if stream is None:
+        # Descriptor 2 was closed before the run started, and print(file=None) would write to stdout instead.
+        return
+    try:
+        stream.write(text)
+    except OSError:
+        # As for stdout: drop the unwritten bytes, or Python's flush of sys.stderr at exit fails and exits 120.
+        sys.stderr = None
 
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
-        super().error(_usage_reason(message))
+        # argparse's own error() prints the usage with print_usage(sys.stderr), which writes to stdout when
+        # stderr is closed, and leaves bytes a dead stderr refused buffered for the flush at exit.
+        _write_stderr(self.format_usage())
+        _say(f"error: {_usage_reason(message)}")
+        self.exit(2)
 
 
 def _usage_reason(message: str) -> str:
-    """``message`` if it can name only this parser's flags and texts, else a fixed text: a typed value can be a name."""
     if message in _OWN_USAGE_ERRORS or _FLAGS_ONLY_ERROR.fullmatch(message):
         return message
     if message.startswith("unrecognized arguments"):
@@ -347,7 +360,6 @@ def _read_table(path: Path, role: str, required: tuple[str, ...]) -> _Table:
         with open(path, encoding="utf-8-sig", newline="") as handle:
             reader = csv.reader(handle, strict=True)
             try:
-                # Blank lines before the header are skipped, as _rows skips them between rows.
                 header = next((row for row in reader if row), [])
                 columns = _columns(header, role, required)
                 # The header's own width: blank column names collapse into one key of ``columns``.
