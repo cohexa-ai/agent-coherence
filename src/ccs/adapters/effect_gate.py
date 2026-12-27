@@ -50,6 +50,7 @@ for fresh bytes, then re-decide and re-gate.
 
 from __future__ import annotations
 
+import collections.abc
 import functools
 import inspect
 import itertools
@@ -446,12 +447,36 @@ def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
 
 
 def _exits_for(returned: object) -> Callable[[object], _ExitSteps] | None:
-    """How to end ``returned``, or ``None`` when it is not lazy."""
+    """How to end ``returned``, or ``None`` when it is not lazy. In order: an
+    async generator, through its ``aclose()``; a future or a task is not
+    lazy, its work is on its way; anything with the coroutine or generator
+    protocol, native or not (``coro.__await__()``, ``agen.__anext__()``,
+    ``agen.asend()``, a wrapper), by throwing ``GeneratorExit`` into it; any
+    other awaitable has nothing here to step, so it cannot be ended."""
     if inspect.isasyncgen(returned):
         return _async_generator_exits
-    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
+    if _is_future_like(returned):
+        return None
+    if isinstance(returned, (collections.abc.Coroutine, collections.abc.Generator)):
         return _thrown_exits
+    if inspect.isawaitable(returned):
+        return _no_exits
     return None
+
+
+def _is_future_like(returned: object) -> bool:
+    """Whether ``returned`` is a future or a task, by the duck type
+    ``asyncio.isfuture`` documents, read without importing ``asyncio``."""
+    return (
+        hasattr(returned.__class__, "_asyncio_future_blocking")
+        and returned._asyncio_future_blocking is not None  # type: ignore[attr-defined]
+    )
+
+
+def _no_exits(awaitable: object) -> _ExitSteps:
+    """Nothing: an awaitable with only ``__await__`` builds a new iterator
+    each time it is awaited, and closing one does not end the object."""
+    return iter(())
 
 
 def _thrown_exits(stepper: object) -> _ExitSteps:
@@ -476,18 +501,24 @@ def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
     it ends, without completing, inside this call; work it handed to a task,
     a thread or an executor runs on. Return whether a delivery raised
     ``GeneratorExit`` or ``StopAsyncIteration``, rather than
-    ``StopIteration``. An object still suspended after the last delivery
-    ignored ``GeneratorExit``: this raises ``RuntimeError``, as
-    ``generator.close()`` does, and the object may still run.
+    ``StopIteration``, which a step such as ``asend()`` raises while the
+    async generator it steps runs on. An object still suspended after the
+    last delivery ignored ``GeneratorExit``: this raises ``RuntimeError``, as
+    ``generator.close()`` does, and the object may still run. With no steps
+    at all, nothing was ended.
     """
+    delivered = 0
     for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
+        delivered += 1
         try:
             deliver()
         except (GeneratorExit, StopAsyncIteration):
             return True
         except StopIteration:
             return False
-    raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
+    if delivered:
+        raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
+    return False
 
 
 def _may_still_run(returned: object, exited: bool) -> bool:

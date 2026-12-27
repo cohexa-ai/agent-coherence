@@ -17,6 +17,7 @@ sleep.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import copy
 import functools
@@ -34,6 +35,7 @@ import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -2463,6 +2465,198 @@ def test_an_async_generator_with_a_step_left_in_flight_is_refused_with_the_close
         step.send(None)  # type: ignore[attr-defined]
 
     assert (type(refused.__cause__), alive, ran) == (RuntimeError, True, ["ran on"])
+
+
+async def _body_that_records(ran: list[str]) -> AsyncIterator[None]:
+    ran.append("ran")
+    yield
+
+
+async def _coroutine_that_records(ran: list[str]) -> None:
+    ran.append("ran")
+
+
+def _step_of_a_kept_object(shape: str, ran: list[str]) -> tuple[object, object]:
+    """A non-native lazy awaitable of ``shape``, with the native object it steps."""
+    if shape == "coroutine-await":
+        coroutine = _coroutine_that_records(ran)
+        return coroutine.__await__(), coroutine
+    stream = _body_that_records(ran)
+    steps = {"anext": stream.__anext__, "asend": lambda: stream.asend(None), "athrow": lambda: stream.athrow(ValueError)}
+    return steps[shape](), stream
+
+
+async def _run_kept(kept: object) -> None:
+    """Await ``kept`` as a caller holding it could, ignoring how it ends."""
+    with contextlib.suppress(BaseException):
+        if inspect.isasyncgen(kept):
+            await _drain(kept)  # type: ignore[arg-type]
+        else:
+            await kept  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("shape", ["coroutine-await", "anext", "asend", "athrow"])
+def test_a_step_of_a_kept_coroutine_or_async_generator_is_refused_and_ended(shape: str) -> None:
+    """``coro.__await__()``, ``__anext__()``, ``asend()`` and ``athrow()``
+    step a coroutine or an async generator the effect may have kept. The
+    gate ends them as it ends the object itself, so awaiting the kept
+    object later runs none of its body."""
+    ran: list[str] = []
+    step, kept = _step_of_a_kept_object(shape, ran)
+
+    refused = _refusal_of(step)
+    asyncio.run(_run_kept(kept))
+
+    assert (refused.__cause__, ran) == (None, [])
+
+
+class _PassesCallsOn:
+    """The whole coroutine protocol, each call passed on to a coroutine."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self._coroutine.__await__()
+
+    def send(self, value: object) -> object:
+        return self._coroutine.send(value)
+
+    def throw(self, *args: Any) -> object:
+        return self._coroutine.throw(*args)
+
+    def close(self) -> None:
+        self._coroutine.close()
+
+
+def test_a_coroutine_protocol_wrapper_is_refused_and_ended() -> None:
+    ran: list[str] = []
+    kept = _coroutine_that_records(ran)
+
+    refused = _refusal_of(_PassesCallsOn(kept))
+    asyncio.run(_run_kept(kept))
+
+    assert (refused.__cause__, ran) == (None, [])
+
+
+class _AwaitOnly:
+    """An awaitable with only ``__await__``: nothing here can step it."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self._coroutine.__await__()
+
+
+def test_an_awaitable_with_only_await_is_refused_without_being_ended() -> None:
+    """The gate cannot end it, so it refuses it with no cause, and the body
+    runs if the caller awaits it later: the limit the refusal names."""
+    ran: list[str] = []
+    wrapper = _AwaitOnly(_coroutine_that_records(ran))
+
+    refused = _refusal_of(wrapper)
+    asyncio.run(_run_kept(wrapper))
+
+    assert (refused.__cause__, ran) == (None, ["ran"])
+
+
+async def _catches_exit_and_yields(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    except GeneratorExit:
+        ran.append("caught")
+    yield
+    ran.append("ran on")
+
+
+def test_an_asend_whose_async_generator_yields_on_is_refused_and_runs_on() -> None:
+    """``GeneratorExit`` thrown through ``asend()`` lands in the async
+    generator, which catches it and yields again: the step ends, the async
+    generator does not, and draining it later runs the rest."""
+    ran: list[str] = []
+    stream = _started(_catches_exit_and_yields(ran))
+
+    refused = _refusal_of(stream.asend(None))  # type: ignore[attr-defined]
+    inside = list(ran)
+    asyncio.run(_drain(stream))
+
+    assert (refused.__cause__, inside, ran) == (None, ["caught"], ["caught", "ran on"])
+
+
+async def _returns_on_exit(ran: list[str]) -> None:
+    try:
+        await _pause()
+    except GeneratorExit:
+        ran.append("returned")
+
+
+def test_an_await_step_of_a_coroutine_that_swallows_exit_is_refused() -> None:
+    ran: list[str] = []
+    kept = _started_coroutine(_returns_on_exit(ran))
+
+    refused = _refusal_of(kept.__await__())
+
+    assert (refused.__cause__, kept.cr_frame, ran) == (None, None, ["returned"])  # type: ignore[attr-defined]
+
+
+class _CoroutineSpoof:
+    """Claims to be a native coroutine with no frame, and ignores every exit."""
+
+    cr_frame = None
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:  # type: ignore[override]
+        return types.CoroutineType
+
+    def __await__(self) -> Any:  # pragma: no cover - never awaited
+        yield
+
+    def send(self, value: object) -> None:  # pragma: no cover - never sent
+        return None
+
+    def throw(self, *args: Any) -> None:
+        return None
+
+    def close(self) -> None:  # pragma: no cover - never closed
+        return None
+
+
+def test_an_object_that_claims_to_be_a_coroutine_is_judged_by_its_own_type() -> None:
+    """A look-alike's frame attribute proves nothing; it ignores every
+    ``GeneratorExit``, so the gate stops at its bound."""
+    refused = _refusal_of(_CoroutineSpoof())
+
+    assert type(refused.__cause__) is RuntimeError
+    assert str(refused.__cause__) == "_CoroutineSpoof ignored GeneratorExit"
+
+
+def _scheduled_work() -> dict[str, Callable[[asyncio.AbstractEventLoop], object]]:
+    return {
+        "future": lambda loop: loop.create_future(),
+        "task": lambda loop: loop.create_task(asyncio.sleep(0)),
+        "wrapped-future": lambda loop: asyncio.wrap_future(concurrent.futures.Future(), loop=loop),
+        "concurrent-future": lambda loop: concurrent.futures.Future(),
+        "mock": lambda loop: MagicMock(),
+    }
+
+
+@pytest.mark.parametrize("shape", list(_scheduled_work()))
+def test_a_future_a_task_or_a_plain_value_is_not_refused(shape: str) -> None:
+    """A future or a task already carries work on its way, and a value
+    that is not awaitable is not lazy: the gate returns the record."""
+    loop = asyncio.new_event_loop()
+    try:
+        returned = _scheduled_work()[shape](loop)
+        stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+        record = gate(stub, "p", decide=lambda d: "send", effect=lambda d: returned, **_KEYS)
+
+        assert (type(record), record.state, len(stub.begins)) == (EffectRecord, "unknown", 1)
+        if isinstance(returned, asyncio.Task):
+            loop.run_until_complete(returned)
+    finally:
+        loop.close()
 
 
 @pytest.mark.parametrize(
