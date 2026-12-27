@@ -106,8 +106,13 @@ def _begin(vol: CoherentVolume, root: Path, payload: str = "abc", key: str = KEY
     return _do_effect_begin(vol, _config(root), EffectBeginCall(key, payload, _basis_from_read(vol, root)))
 
 
-def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42"):
-    return _do_effect_settle(vol, EffectSettleCall(KEY, settled_as, evidence))
+def _settle(vol: CoherentVolume, settled_as: str = "confirmed", evidence: str = "receipt 42", key: str = KEY):
+    return _do_effect_settle(vol, EffectSettleCall(key, settled_as, evidence))
+
+
+def _answer(result) -> tuple[str | None, str | None]:
+    """The refusal's reason, None when admitted, and the record's state."""
+    return result.structuredContent.get("reason"), result.structuredContent.get("state")
 
 
 def _http_500(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
@@ -289,6 +294,23 @@ def test_a_payload_mismatch_carries_the_state_and_says_no_key_may_repeat_that_st
     assert "The key's record is confirmed." in body["detail"]
     step = body["next_step"]
     assert step.index("must not fire under any key") < step.index("takes a new key")
+
+
+def test_after_a_rejected_settle_two_agents_that_derive_the_retry_key_get_one_admission(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A key settled ``rejected`` stays spent. Two sessions that both spell the
+    retry as the first key plus ``/2`` meet on one key: the first begin is
+    admitted, the second refused. Two spellings would admit both."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    assert _begin(vol, workspace).isError is False
+    assert _settle(vol, "rejected", "the provider has no such message").isError is False
+
+    spent = [_answer(_begin(session, workspace)) for session in (vol, other)]
+    retries = [_answer(_begin(session, workspace, key=f"{KEY}/2")) for session in (vol, other)]
+
+    assert spent == [("effect_key_rejected", "rejected")] * 2
+    assert retries == [(None, "unknown"), ("effect_outcome_unknown", "unknown")]
 
 
 def test_a_stale_basis_is_refused_with_each_stale_member_as_the_agent_passed_it(

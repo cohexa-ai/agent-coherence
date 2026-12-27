@@ -241,6 +241,35 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
     )
 
 
+_KEY_NAMING_SENTENCE = (
+    "The key names this one effect, with the date or release it is for if the effect recurs, never the "
+    "agent or the attempt, so that every agent given the same step uses the same key."
+)
+
+
+def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: str) -> None:
+    """The first key carries no retry number and the first retry takes ``/2``.
+    The owner section, the MCP paragraph and the MCP row each say so: one
+    that said ``/1``, or left the number out, would give two workers retrying
+    one job two keys, and both would fire."""
+    owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
+    tools = _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
+    (row,) = _rows_starting(guide, "| `effect_key_rejected` | `new_key` |")
+
+    assert (
+        "The effect's first key carries no retry number, the first retry adds `/2`, as in "
+        "`billing/invoice-0042/charge/2`, and the next adds `/3` in its place."
+    ) in owner
+    assert _KEY_NAMING_SENTENCE in tools
+    assert (
+        "Once a key is settled `rejected`, the first retry takes the effect's first key plus `/2`, and the "
+        "next one `/3` in its place"
+    ) in tools
+    assert "the effect's first key plus `/2` for the first retry, then `/3`" in row
+    assert "do not fire it again under any key, and report the key" in row
+    assert _OWNER_LINK in tools and _OWNER_LINK in row
+
+
 def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:
     """Over HTTP the owner is the session, in a volume it is the volume's
     session, and through the MCP server it is the server's. Each place says

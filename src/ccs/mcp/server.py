@@ -104,7 +104,7 @@ deny do not take the action: swg_reacquire, re-read, re-decide. Its verdict
 holds only as of that call.
 
 EFFECT RECORD: before an irreversible action that must not happen twice,
-swg_effect_begin records it under a key you choose. Fire it only when a begin
+swg_effect_begin records it under a key naming it. Fire it only when a begin
 succeeds with state=unknown and durable=true and you have not fired it yet;
 then settle it with swg_effect_settle. On durable=false, look for the effect at
 its target before you settle. Every caller of this server shares one owner for
@@ -412,7 +412,9 @@ _WITHDRAW_DESC = (
 
 _EFFECT_BEGIN_DESC = (
     "Record an irreversible external effect (a webhook, a deploy, a posted message) under a "
-    "key you choose, BEFORE you fire it, so that it fires at most once under that key. Every "
+    "key, BEFORE you fire it, so that it fires at most once under that key. The key names this "
+    "one effect (billing/invoice-0042/charge), with the date or release it is for if it recurs, "
+    "never you or the attempt, so that any agent given the same step uses the same key. Every "
     "caller of this server shares one owner for its effect keys. Pass payload, the exact text "
     "you will send, which is hashed here as UTF-8 and never stored or "
     "logged, and basis, each input your decision read as swg_read returned it: path and "
@@ -431,7 +433,8 @@ _EFFECT_BEGIN_DESC = (
     "still happen (another caller of this server, or another attempt of this session, may hold "
     "the key and be firing it now), and report the key if you cannot tell (recover=reconcile); "
     "effect_already_confirmed, it happened (recover=effect_done); "
-    "effect_key_rejected, it did not happen and the key is spent (recover=new_key); "
+    "effect_key_rejected, it did not happen and the key is spent; a retry's key is the effect's "
+    "first key plus /2, then /3 (recover=new_key); "
     "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
     "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
     "each (recover=reread_and_decide); effect_input_invalid (recover=fix_input); "

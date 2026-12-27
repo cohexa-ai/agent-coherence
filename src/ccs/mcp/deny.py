@@ -1070,8 +1070,13 @@ EFFECT_ALREADY_CONFIRMED_NEXT_STEP = (
 EFFECT_NEW_KEY_RECOVER = "new_key"
 EFFECT_KEY_REJECTED_NEXT_STEP = (
     "Do not fire the effect under this key: its record says that effect did not happen (state "
-    "rejected), and the key stays spent. If the step should still happen, begin it under a new "
-    "key."
+    "rejected), and the key stays spent. If you fired it and did not find that it failed, that "
+    "record may be wrong: do not fire it again under any key, and report the key to your user or "
+    "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
+    "key: the effect's first key plus /2 for the first retry, then /3, as in "
+    "billing/invoice-0042/charge/2. Never make up a key or count your own calls, so that two "
+    "agents retrying one step reach one key. If that begin is refused too, follow that refusal: "
+    "only another effect_key_rejected moves the retry to the next number."
 )
 EFFECT_CHECK_KEY_RECOVER = "check_key"
 EFFECT_PAYLOAD_MISMATCH_NEXT_STEP = (

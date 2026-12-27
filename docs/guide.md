@@ -6318,8 +6318,10 @@ begins under its own identity and the same key. The key names the effect,
 never the worker, so its begin is refused while the first worker's key is
 `unknown`.
 Every worker derives the key of each retry the same way too, from the effect
-and the retry's number, as in `billing/invoice-0042/charge/2`, never from the
-worker or at random, so two workers retrying one job reach one key.
+and the retry's number, never from the worker or at random, so two workers
+retrying one job reach one key. The effect's first key carries no retry
+number, the first retry adds `/2`, as in `billing/invoice-0042/charge/2`, and
+the next adds `/3` in its place.
 
 A worker restarted under its slot identity settles the keys its earlier
 process began, once that process is known to have stopped. To settle the keys
@@ -8864,21 +8866,26 @@ keep.
 
 **Effect tools: `swg_effect_begin` and `swg_effect_settle`.** They keep an
 [effect-outcome record](#effect-outcome-record) for an action the agent
-dispatches: begin before it, settle once its outcome is known. Both are
-listed on every server, whether or not the workspace names a reconciler. The
-server hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256,
-so the agent never computes a digest; it never stores, sends or logs either
-text. Send the same `payload` text each time for one effect: another text is
-another digest. A text holding a lone surrogate has no UTF-8 form and is
-refused `effect_input_invalid`. The owner of a key is the server's session,
-which ends with the server, so a key the server began and did not settle
-before it stopped is settled only by a named reconciler (see
-[Naming a reconciler](#naming-a-reconciler)). Every agent that calls one
+dispatches: begin before it, settle once its outcome is known. Both are listed
+on every server, whether or not the workspace names a reconciler. The server
+hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256, so the
+agent never computes a digest; it never stores, sends or logs either text.
+Send the same `payload` text each time for one effect: another text is another
+digest. A text holding a lone surrogate has no UTF-8 form and is refused
+`effect_input_invalid`. The key names this one effect, with the date or
+release it is for if the effect recurs, never the agent or the attempt, so
+that every agent given the same step uses the same key. Once a key is settled
+`rejected`, the first retry takes the effect's first key plus `/2`, and the
+next one `/3` in its place (see [The owner must outlive the caller's
+process](#the-owner-must-outlive-the-callers-process)). The owner of a key is
+the server's session, which ends with the server, so a key the server began
+and did not settle before it stopped is settled only by a named reconciler
+(see [Naming a reconciler](#naming-a-reconciler)). Every agent that calls one
 server's effect tools, a subagent included, shares that owner, and the record
 cannot tell them apart: run one server for each agent that begins keys while
 another does. When another caller of the server may hold a key, or the agent
-cannot tell, it reports the key rather than settle it (see
-[Settling a key `rejected`](#settling-a-key-rejected)).
+cannot tell, it reports the key rather than settle it (see [Settling a key
+`rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
 `durable`, and never `ok`: fire only after such an answer, and only when
@@ -8900,7 +8907,7 @@ reads through it, and `stale_members` still lists the path as you passed it.
 |---|---|---|
 | `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
-| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
+| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and did not find that it failed, the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
 | `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
 | `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |

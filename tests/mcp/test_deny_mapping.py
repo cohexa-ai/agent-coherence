@@ -1456,6 +1456,29 @@ def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_st
     assert "or may still happen, stop and report" in step
 
 
+#: FROZEN (never read off the code under test): the effect_key_rejected next step.
+_KEY_REJECTED_STEP = (
+    "Do not fire the effect under this key: its record says that effect did not happen (state "
+    "rejected), and the key stays spent. If you fired it and did not find that it failed, that "
+    "record may be wrong: do not fire it again under any key, and report the key to your user or "
+    "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
+    "key: the effect's first key plus /2 for the first retry, then /3, as in "
+    "billing/invoice-0042/charge/2. Never make up a key or count your own calls, so that two "
+    "agents retrying one step reach one key. If that begin is refused too, follow that refusal: "
+    "only another effect_key_rejected moves the retry to the next number."
+)
+
+
+def test_the_key_rejected_step_gives_the_retry_key_and_stops_an_agent_that_fired() -> None:
+    """A retry key two agents spell differently is two keys, and the effect
+    fires twice, so the step spells it out. An agent that fired and meets a
+    ``rejected`` it did not write must not retry at all: another caller of
+    this server may have settled the key too early."""
+    step = effect_refusal_result("effect_key_rejected", "d", {}).structuredContent["next_step"]
+
+    assert step == _KEY_REJECTED_STEP
+
+
 def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:
     step = effect_refusal_result("effect_payload_mismatch", "d", {}).structuredContent["next_step"]
 
