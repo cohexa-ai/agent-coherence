@@ -114,6 +114,16 @@ jobs:
   # (tests/conftest.py). The required checks are the `Tests (Python 3.x)`
   # gates after them, not these matrix jobs: a matrix job skipped as a whole
   # reports an unexpanded name, so a required name there could never report.
+  #
+  # Some tests of how a keyed gate() closes what effect= returned
+  # (tests/adapters/test_effect_gate_wrapper.py) guard against a mistake only
+  # on the older versions, so keep both when you add a newer one:
+  # - on 3.11 only, treating the returned object's own frames as not run by
+  #   the close;
+  # - on 3.11 and 3.12, clearing the frame of an object that is still
+  #   suspended, which ends that object; leaving behind the copy of a frame's
+  #   locals that locals() made; and holding an async generator that no event
+  #   loop would take over.
   test-shards-py311:
     name: Test shard ${{ matrix.shard }} (Python 3.11)
     runs-on: ubuntu-24.04
