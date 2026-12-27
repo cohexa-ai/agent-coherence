@@ -597,7 +597,7 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
         return held
     try:
         outcome = read.begin(volume, read.member())
-        row = _row_of(outcome, _ADMITTED_UNDER_HOLD)
+        row = _row_of(outcome, _held_admission_row(outcome))
     except Exception as exc:  # noqa: BLE001 - the HOLD wins over any failure of the begin
         held = _held_in_row(read.path, verdict, _BEGIN_RAISED)
         held.__cause__ = exc
@@ -605,6 +605,13 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
     held = _held_in_row(read.path, verdict, row)
     held.begin_outcome = outcome
     return held
+
+
+def _held_admission_row(outcome: "BeginOutcome") -> str:
+    """The row of a begin a HOLD sent, were it admitted: whether the store
+    keeps a durable record decides where a new key can go."""
+    durable = isinstance(outcome, EffectBeginAdmitted) and outcome.durable
+    return _ADMITTED_UNDER_HOLD if durable else _ADMITTED_UNDER_HOLD_NOT_DURABLE
 
 
 def _row_of(outcome: "BeginOutcome", admitted_row: str) -> str:
@@ -782,6 +789,7 @@ def _target(path: str | os.PathLike[str]) -> str:
 # that sent no begin has no row: it keeps its own recovery.
 _ADMITTED_NOT_DURABLE = "admitted, not durable"
 _ADMITTED_UNDER_HOLD = "admitted under a hold"
+_ADMITTED_UNDER_HOLD_NOT_DURABLE = "admitted under a hold, not durable"
 _BEGIN_RAISED = "begin raised"
 _READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
 # This call did not run the effect, but that says nothing of the key's effect:
@@ -796,6 +804,14 @@ _RECONCILE_AT_THE_TARGET = (
     "and report the key; the named reconciler settles it when one is named, "
     "this volume otherwise"
 )
+_HELD_MEMBER_ADMITTED = (
+    "this call did not run the effect; a store that admits a held member, such "
+    f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
+    "after a rejected settle, reacquire, re-decide and use a new key"
+)
+# A store that admits without a durable record admits every key that way, so a
+# new key helps only on another store.
+_ON_A_DURABLE_STORE = " on a durable store: every admission here is non-durable"
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
@@ -804,8 +820,9 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
         KEY_STATE_RECORDED,
         "an earlier attempt may have run the effect: do not run it under this "
         "key or a new one while the record is unknown; the named reconciler "
-        "settles it, or its owner when none is named, and rejected only when "
-        "the effect did not happen and cannot still happen",
+        "settles it when one is named, the session that began it otherwise, and "
+        "settles it rejected only when the effect did not happen and cannot "
+        "still happen",
     ),
     EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
     EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
@@ -815,14 +832,12 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
         "this call did not run the effect, because the record would not survive "
         "a coordinator restart; a store that admits the key "
         f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
-        "under a new key on a durable store: this one admits every key without "
-        "a durable record",
+        f"under a new key{_ON_A_DURABLE_STORE}",
     ),
-    _ADMITTED_UNDER_HOLD: (
+    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, _HELD_MEMBER_ADMITTED),
+    _ADMITTED_UNDER_HOLD_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        "this call did not run the effect; a store that admits a held key, such "
-        f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
-        "after a rejected settle, reacquire, re-decide and use a new key",
+        f"{_HELD_MEMBER_ADMITTED}{_ON_A_DURABLE_STORE}",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,
