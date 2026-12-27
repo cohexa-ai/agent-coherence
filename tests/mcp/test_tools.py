@@ -284,31 +284,32 @@ def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_
     assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
 
 
-def test_the_instructions_gloss_check_key_and_begin_again_without_a_path_to_a_second_firing() -> None:
-    """The verb glosses in the server instructions are read before any deny:
-    ``check_key`` must not read as a mistyped key alone, and ``begin_again``
-    must not present the probe begin as a plain read."""
-    instructions = " ".join(INSTRUCTIONS.split())
+def test_the_effect_text_never_fires_twice_after_a_lost_settle() -> None:
+    """A begin sent after a lost settle may be admitted again. The
+    instructions fire only on a begin the agent has not fired yet and never
+    begin under a new key to get past a refusal, and the begin description
+    names the lost settle. The settle description's lost-record glosses are
+    pinned above."""
+    instructions = _flat(INSTRUCTIONS)
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
 
-    assert "a key your begin admitted may have lost its record after the effect fired" in instructions
-    assert "after a lost settle, an admitted begin means the record was lost: do not fire again" in instructions
+    assert "you have not fired it yet" in instructions
+    assert "Never begin under a new key to get past a refusal unless its next_step says so" in instructions
+    assert "unless you already fired it (a begin sent after a lost settle)" in begin
 
 
 def test_the_effect_text_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
     """Every caller of one server shares its owner, so a key this server
-    began may be another caller's, still firing. The instructions, the
-    ``reconcile`` gloss and the settle description each say that a key is
-    settled rejected only when its effect cannot still happen, and the
-    instructions say to report a key the agent cannot account for."""
+    began may be another caller's, still firing. The instructions and the
+    settle description each say that a key is settled rejected only when its
+    effect cannot still happen, and the instructions say to report a key the
+    agent cannot account for. The begin description's ``reconcile`` clause
+    is pinned with that tool."""
     instructions = _flat(INSTRUCTIONS)
     effect_record = instructions[instructions.index("EFFECT RECORD:") : instructions.index("WRITE HOLDS")]
     assert "Every caller of this server shares one owner for its effect keys" in effect_record
     assert "a timeout or a missing answer is not proof" in effect_record
     assert "report the key instead of settling it" in effect_record
-    verbs = instructions[instructions.index("The effect tools' verbs") :]
-    reconcile = verbs[verbs.index(" reconcile: ") : verbs.index(" effect_done: ")]
-    assert "rejected only if it did not happen and cannot still happen" in reconcile
-    assert "another caller of this server, or another attempt of this session" in reconcile
     settle = _registered_descriptions()["swg_effect_settle"]
     assert "rejected only if it did not happen and cannot still happen" in settle
     assert "another caller of this server, or another attempt of this session" in settle
@@ -421,8 +422,8 @@ def test_the_transfer_tool_and_the_instructions_say_the_fence_covers_this_sessio
     path through its own file tools or a shell is another session, and nothing
     refuses it, so the giver must learn before its first refused write, not
     after, that it may write a handed-off path by no route at all."""
-    transfer = _registered_descriptions()["swg_transfer"].lower()
-    instructions = INSTRUCTIONS.lower()
+    transfer = _flat(_registered_descriptions()["swg_transfer"]).lower()
+    instructions = _flat(INSTRUCTIONS).lower()
 
     for text in (transfer, instructions):
         assert "the fence covers this mcp session only" in text
@@ -496,7 +497,7 @@ def test_the_read_and_cas_descriptions_name_the_handoff_key() -> None:
 
 
 def test_instructions_state_forbidden_and_trust_boundary() -> None:
-    text = INSTRUCTIONS.lower()
+    text = _flat(INSTRUCTIONS).lower()
     assert "different hosts" in text
     assert "auto-merge" in text
     assert "trust boundary" in text
@@ -548,7 +549,7 @@ def _flat(text: str) -> str:
 
 def _span(text: str, phrase: str) -> tuple[int, int]:
     """Where ``phrase`` sits in ``text``, any run of whitespace between its
-    words, as raw offsets. It must be there exactly once: a missing phrase
+    words, as raw offsets. It must match in one place only: a missing phrase
     fails here instead of reading as offset -1."""
     found = [match.span() for match in re.finditer(r"\s+".join(map(re.escape, phrase.split())), text)]
     assert len(found) == 1, (phrase, found)
@@ -847,18 +848,64 @@ def test_the_status_description_says_how_to_tell_your_own_holds() -> None:
     assert _names(status, "held_by")
 
 
-def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() -> None:
-    """An agent that follows only the ``read_then_merge`` verb, not the
-    refusal's next step, learns there that after ``commit_landing`` its
-    swg_read answers ``stale_view`` until the peer's commit lands, and to
-    wait and read again. Prevents a verb-only agent taking that read's
-    refusal for a reason to stop."""
-    text = _flat(INSTRUCTIONS)
+#: FROZEN: the instructions' rules against a lost update or a second firing,
+#: and the refusal frame, each a whole sentence. A host that cuts at 2,048
+#: characters still delivers every one of them.
+_FIRST_RULES = (
+    "swg_write is DENIED (reason=stale_view, recover=reacquire) if the file changed since you read it, "
+    "by a peer's commit or an out-of-band edit.",
+    "Recover with swg_reacquire, then write FROM the fresh bytes it returns.",
+    "Right before ANY irreversible external action you decided from a swg_read, call swg_gate with the "
+    "version and owner_generation that read returned.",
+    "On a deny do not take the action: swg_reacquire, re-read, re-decide.",
+    "Fire it only when a begin succeeds with state=unknown and durable=true and you have not fired it yet; "
+    "then settle it with swg_effect_settle.",
+    "On durable=false, look for the effect at its target before you settle.",
+    "Every caller of this server shares one owner for its effect keys.",
+    "Settle rejected only when the action did not happen and cannot still happen: a timeout or a missing "
+    "answer is not proof, and another caller of this server, or a call already sent, may still make it happen.",
+    "When another caller of this server may hold the key, or you cannot tell, report the key instead of "
+    "settling it.",
+    "Never begin under a new key to get past a refusal unless its next_step says so.",
+    "REFUSALS carry reason, recover, retryable and detail; a next_step, when there is one, is the "
+    "procedure: follow it.",
+    "retryable=true means only that sending the identical call again is safe; it is not the next step.",
+    "retryable=false means do not send it again unless next_step says to.",
+)
 
-    clause = text.split("read_then_merge:", 1)[1].split("reacquire_and_reread:", 1)[0]
 
-    for words in ("commit_landing", "stale_view", "wait about a second", "swg_read again"):
-        assert words in clause, (words, clause)
+def test_the_registered_instructions_fit_the_host_cut() -> None:
+    """Claude Code cuts server instructions at 4,096 characters, and the model
+    sees only the text before the cut. Prevents rules a model never receives
+    while the tests that read the module constant still pass."""
+    assert build_server().instructions == INSTRUCTIONS
+    assert _code_units(INSTRUCTIONS) <= _HOST_CUT
+
+
+@pytest.mark.parametrize("rule", _FIRST_RULES)
+def test_the_instructions_state_each_rule_against_a_lost_update_or_a_second_firing_first(rule: str) -> None:
+    """Each rule sits wholly before 2,048 characters, the cut on Claude Code
+    before 2.1.296, measured on the raw text the host cuts."""
+    start, end = _span(INSTRUCTIONS, rule)
+
+    assert end <= _OLDER_HOST_CUT, (rule, start, end)
+
+
+def test_every_verb_the_instructions_leave_unexplained_carries_a_next_step() -> None:
+    """The instructions name some verbs without a gloss because every answer
+    that carries one also carries a next_step, the procedure. Each verb that
+    sentence names is reached, and every answer with it has a next_step.
+    Prevents a verb that is named, unexplained, and answered bare."""
+    sentence = re.search(r"VERBS: (.+?) always carry a next_step", _flat(INSTRUCTIONS))
+    assert sentence is not None
+    named = re.split(r",\s*|\s+and\s+", sentence.group(1))
+    assert named and all(re.fullmatch(r"[a-z_]+", verb) for verb in named), named
+    answers = [answer for found in _answers().values() for answer in found]
+
+    for verb in named:
+        carrying = [answer for answer in answers if answer["recover"] == verb]
+        assert carrying, verb
+        assert [answer["reason"] for answer in carrying if not answer.get("next_step")] == [], verb
 
 
 def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_answers_it() -> None:
@@ -922,19 +969,14 @@ def test_the_instructions_state_refuse_mode_retryable_and_who_honours_a_hold() -
     assert "the holder then sees stale_view" in text
 
 
-def test_the_instructions_give_the_hold_lifecycle_and_the_identity_note() -> None:
-    """What takes, keeps and drops a hold, and how an agent tells its own
-    holds: by ``held_by``, never by comparing ids, since holder ids are per
-    attempt; and every caller of one server is one agent to the coordinator.
-    Prevents an agent waiting on its own earlier attempt as on a stranger."""
+def test_the_instructions_give_the_hold_lifecycle() -> None:
+    """What takes, keeps and drops a hold. How an agent tells its own holds
+    is pinned with the status description, which carries it."""
     text = _flat(INSTRUCTIONS)
 
     assert "swg_write takes a write grant on the path it writes and keeps it after the write" in text
     assert "swg_reacquire and swg_write_cas, of any path, drop every hold this session has" in text
     assert "so does this server's normal exit" in text
-    assert "holder ids are per attempt and never equal your session_agent_id" in text
-    assert _names(text, "held_by")
-    assert "Every caller of one server process is one agent to the coordinator" in text
 
 
 def test_the_instructions_and_the_write_tool_tell_a_writer_to_release_a_finished_path_and_why() -> None:
