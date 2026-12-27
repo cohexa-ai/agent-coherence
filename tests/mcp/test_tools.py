@@ -33,7 +33,8 @@ from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
-    EFFECT_REASONS,
+    EFFECT_BEGIN_REFUSAL_REASONS,
+    EFFECT_SETTLE_REFUSAL_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
     WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
@@ -581,14 +582,21 @@ def _handoff_answers(every: list[BaseException]) -> dict[str, list[CallToolResul
     return answers
 
 
+#: Each effect tool and the reasons it returns as a value: a begin's refusal
+#: and a settle's refusal each refuse any reason outside their own set.
+_EFFECT_VALUE_REASONS = {"begin": EFFECT_BEGIN_REFUSAL_REASONS, "settle": EFFECT_SETTLE_REFUSAL_REASONS}
+
+
 def _effect_answers(every: list[BaseException]) -> dict[str, list[CallToolResult]]:
     """The two effect tools' refusals: their mapper over ``every`` and their
-    own two raises, and every effect reason they return as a value."""
+    own two raises, and each reason that tool returns as a value."""
     own = [*_instances(EffectInputInvalid), *_instances(EffectRecordUnsupported)]
-    refused = [effect_refusal_result(reason, "d", {}) for reason in sorted(EFFECT_REASONS)]
     return {
-        f"swg_effect_{verb}": [*(effect_deny_result(exc, verb) for exc in [*every, *own]), *refused]
-        for verb in ("begin", "settle")
+        f"swg_effect_{verb}": [
+            *(effect_deny_result(exc, verb) for exc in [*every, *own]),
+            *(effect_refusal_result(reason, "d", {}) for reason in sorted(reasons)),
+        ]
+        for verb, reasons in _EFFECT_VALUE_REASONS.items()
     }
 
 
@@ -613,18 +621,44 @@ def _answers() -> dict[str, list[dict]]:
     return {tool: [r.structuredContent for r in [*found, unattached]] for tool, found in results.items()}
 
 
+def _client_error_calls(scope: ast.AST) -> set[tuple[str, str]]:
+    """Each ``(reason, recover)`` of a ``_client_error_result`` call in ``scope``."""
+    return {
+        (call.args[0].value, call.args[1].value)
+        for call in ast.walk(scope)
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_client_error_result"
+    }
+
+
 def _client_errors(function: str | None = None) -> set[tuple[str, str]]:
     """Each ``(reason, recover)`` the server's code answers an input or disk
     error with, read from its ``_client_error_result`` calls: in ``function``
     when one is named, else anywhere in the module."""
     tree = ast.parse(inspect.getsource(server_module))
     scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == function]
-    return {
-        (call.args[0].value, call.args[1].value)
-        for scope in (scopes if function else [tree])
-        for call in ast.walk(scope)
-        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_client_error_result"
-    }
+    return {pair for scope in (scopes if function else [tree]) for pair in _client_error_calls(scope)}
+
+
+def _functions_with_client_errors() -> set[str]:
+    """The name of every function in the server module that answers an input
+    or disk error itself."""
+    tree = ast.parse(inspect.getsource(server_module))
+    return {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and _client_error_calls(node)}
+
+
+#: FROZEN: the tools each input-error function answers for. The handoff verb
+#: function serves three tools.
+_INPUT_ERROR_TOOLS = {
+    "_do_read": ("swg_read",),
+    "_do_gate": ("swg_gate",),
+    "_do_write": ("swg_write",),
+    "_do_reacquire": ("swg_reacquire",),
+    "_do_release": ("swg_release",),
+    "_do_write_cas": ("swg_write_cas",),
+    "_do_transfer": ("swg_transfer",),
+    "_do_handoff_verb": ("swg_accept", "swg_decline", "swg_withdraw"),
+    "_do_effect_begin": ("swg_effect_begin",),
+}
 
 
 def test_the_write_description_names_every_reason_swg_write_can_answer() -> None:
@@ -674,25 +708,36 @@ def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() 
 
 def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_answers_it() -> None:
     """Every ``recover`` value any row can return -- swg_write's rows,
-    swg_release's, the shared rows, the handoff rows and the input errors,
-    taken from the code -- is named in the server instructions or in the
-    description of the tool that returns it; an input error's, which several
-    tools return, in the instructions. Prevents a verb (``write_again``,
-    ``wait_then_reacquire``) that the agent is told to act on and nothing
-    explains."""
+    swg_release's, the shared rows, the handoff rows, each effect tool's own
+    reasons and the input errors, taken from the code -- is named in the
+    server instructions or in the description of each tool that returns it.
+    An input error counts for the tools its function answers for. Prevents a
+    verb (``write_again``, ``wait_then_reacquire``) that the agent is told to
+    act on and nothing explains."""
     descriptions = _registered_descriptions()
     verbs = {(tool, answer["recover"]) for tool, answers in _answers().items() for answer in answers}
+    inputs = {
+        (tool, verb)
+        for function, tools in _INPUT_ERROR_TOOLS.items()
+        for _, verb in _client_errors(function)
+        for tool in tools
+    }
     unexplained = sorted(
-        (tool, verb) for tool, verb in verbs
+        (tool, verb) for tool, verb in verbs | inputs
         if not (_names(INSTRUCTIONS, verb) or _names(descriptions[tool], verb))
     )
-    unexplained += sorted({("input error", verb) for _, verb in _client_errors() if not _names(INSTRUCTIONS, verb)})
 
+    assert set(_INPUT_ERROR_TOOLS) == _functions_with_client_errors()
+    assert {tool for tools in _INPUT_ERROR_TOOLS.values() for tool in tools} <= set(descriptions)
     reached = {
         ("swg_write", "write_again"), ("swg_release", "release_again"),
         ("swg_effect_begin", "reconcile"), ("swg_effect_settle", "begin_again"),
+        ("swg_effect_settle", "check_state"), ("swg_gate", "reread"),
     }
-    assert reached <= verbs  # the derivation reached them
+    assert reached <= verbs | inputs  # the derivation reached them
+    # Each effect tool is credited only with its own reasons.
+    assert ("swg_effect_begin", "check_state") not in verbs
+    assert ("swg_effect_settle", "effect_done") not in verbs
     assert unexplained == []
 
 
