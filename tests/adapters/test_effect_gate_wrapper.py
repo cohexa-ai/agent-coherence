@@ -2485,10 +2485,13 @@ def test_a_cleanup_that_loops_on_every_exit_is_stopped_after_one_pass(
     gc.collect()  # its last report comes while the hook above is in place
 
 
+@pytest.mark.skipif(sys.flags.dev_mode, reason="Python's development mode does not use freed memory again at once")
 def test_a_cleanup_that_keeps_its_last_error_is_stopped_before_the_eighth_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A new error on each pass is not progress: it is what the gate raised."""
+    """A new error on each pass is not progress: it is what the gate raised.
+    The gate keeps none, so it knows one by its address, which the next error
+    gets when nothing else took it."""
     sent = _Sent()
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
 
@@ -2513,6 +2516,46 @@ def test_a_cleanup_that_keeps_its_last_error_is_stopped_before_the_eighth_pass(
 
     assert 1 <= passes < 7
     assert text == _may_still_run_text("coroutine")
+
+
+class _ErrorLog:
+    """Keeps every error it is given, as a buffering log handler does."""
+
+    def __init__(self) -> None:
+        self.errors: list[BaseException] = []
+
+    def record(self, error: BaseException) -> None:
+        self.errors.append(error)
+
+
+def test_a_retry_loop_whose_errors_are_all_kept_repeats_its_work_eight_times_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gate keeps no error to know it again by, so it knows one only by
+    its address. One that is kept leaves the next another address, and each
+    pass then looks like progress."""
+    sent, log = _Sent(), _ErrorLog()
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def body() -> None:
+        last: BaseException | None = None
+        while True:
+            try:
+                await _pause()
+                assert last is None  # pragma: no cover - always stopped
+            except GeneratorExit as stopped:
+                last = stopped
+                log.record(stopped)
+                sent.add()
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = sent.times
+
+    assert inside == 8
+    assert str(refused) == _may_still_run_text("coroutine")
+    del refused
+    log.errors.clear()
+    gc.collect()  # its last report comes while the hook above is in place
 
 
 def test_a_cleanup_that_moves_to_its_next_stop_after_each_exit_ends_inside_the_gate() -> None:
@@ -2729,7 +2772,11 @@ def _locked_scan(lock: threading.Lock) -> Iterator[int]:
         yield 2  # pragma: no cover - never resumed
 
 
-@pytest.mark.parametrize("hold", [iter, enumerate, lambda rows: [rows]], ids=["scan", "enumerate", "list"])
+@pytest.mark.parametrize(
+    "hold",
+    [iter, enumerate, lambda rows: [rows], lambda rows: (rows,)],
+    ids=["scan", "enumerate", "list", "tuple"],
+)
 def test_a_cleanup_that_waits_for_what_it_just_dropped_gets_it_inside_the_gate(
     hold: Callable[[Iterator[int]], object],
 ) -> None:
@@ -2744,6 +2791,8 @@ def test_a_cleanup_that_waits_for_what_it_just_dropped_gets_it_inside_the_gate(
         next(rows)
         held = hold(rows)
         del rows
+        with contextlib.suppress(GeneratorExit):
+            await _pause()
         try:
             await _pause()
         finally:
@@ -3094,8 +3143,8 @@ def test_what_a_dropped_helper_was_awaiting_can_end_at_a_later_garbage_collectio
         refused = _refusal_of_effect(functools.partial(lambda kept, decision: kept.pop(), [lazy]))
         del lazy
         inside = list(ran)
-        while gc.collect():
-            pass
+        for _ in range(8):
+            gc.collect()
     finally:
         gc.enable()
 
@@ -3932,22 +3981,40 @@ def test_what_a_failed_call_got_from_locals_ends_inside_the_gate(fails_with: Cal
     assert str(refused) == _closed_text("coroutine")
 
 
-def test_a_variable_whose_class_cannot_be_hashed_does_not_replace_the_refusal() -> None:
-    """The gate looks at every variable of the coroutine for lazy objects. A
-    metaclass that compares classes its own way leaves them without a hash."""
+class _ComparesClasses(type):
+    def __eq__(cls, other: object) -> bool:
+        return cls is other
 
-    class ComparesClasses(type):
-        def __eq__(cls, other: object) -> bool:
-            return cls is other
 
-    class Order(metaclass=ComparesClasses):
-        pass
+class _Order(metaclass=_ComparesClasses):
+    """Its class has no hash, since the metaclass compares classes its own way."""
 
-    async def holds_an_order() -> None:
-        order = Order()  # noqa: F841 - only held
+    def __await__(self) -> _Order:
+        return self
+
+    def __next__(self) -> None:
+        return None
+
+
+async def _awaits_an_order() -> None:
+    await _Order()
+
+
+async def _holds_an_order_as_it_cleans_up() -> None:
+    order = _Order()  # noqa: F841 - only held
+    try:
+        await _pause()
+    finally:
         await _pause()
 
-    refused = _refusal_of(_started_coroutine(holds_an_order()))
+
+@pytest.mark.parametrize("body", [_awaits_an_order, _holds_an_order_as_it_cleans_up])
+def test_an_object_whose_class_cannot_be_hashed_does_not_replace_the_refusal(
+    body: Callable[[], Coroutine[Any, Any, None]],
+) -> None:
+    """The gate looks at what the coroutine awaits, and after an exit that
+    left it suspended, at its variables too."""
+    refused = _refusal_of(_started_coroutine(body()))
 
     assert (str(refused), refused.__cause__) == (_closed_text("coroutine"), None)
 
@@ -4184,6 +4251,40 @@ def test_nested_context_managers_a_loop_closes_later_can_run_after_the_refusal(
 
     assert (text, inside) == (_closed_text("coroutine"), [])
     assert ran != []
+
+
+def test_a_stream_only_a_variable_holds_between_two_items_can_run_after_the_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same limit with no ``async for``: a local variable does not end
+    the stream it holds, since a running loop takes the stream over."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def rows() -> AsyncIterator[int]:
+        try:
+            yield 1
+        finally:
+            ran.append("rows closed")
+
+    async def peeks() -> None:
+        stream = rows()
+        await anext(stream)
+        await asyncio.get_running_loop().create_future()
+
+    async def main() -> tuple[str, list[str]]:
+        lazy = peeks()
+        lazy.send(None)
+        text = str(_refusal_of(lazy))
+        inside = list(ran)
+        del lazy
+        for _ in range(8):
+            await asyncio.sleep(0)
+        return text, inside
+
+    text, inside = asyncio.run(main())
+
+    assert (text, inside, ran) == (_closed_text("coroutine"), [], ["rows closed"])
 
 
 async def _held_by_a_plain_call(ran: list[str]) -> None:
@@ -4436,6 +4537,57 @@ def test_a_cleanup_failure_leaves_the_frames_of_an_error_other_code_holds(
 
     assert (still_holds, inside) == (True, [])
     assert isinstance(refused.__cause__, LookupError if cleanup is _raises else RuntimeError)
+
+
+async def _pauses_or_fails(held: object) -> None:
+    if held is not None:
+        raise LookupError("not the gate's")
+    await _pause()
+
+
+async def _fails_or_pauses(held: object) -> None:
+    if held is not None:
+        raise LookupError("not the gate's")
+    await _pause()
+
+
+def _refusal_after_a_worker_reused_an_address() -> tuple[TypeError, BaseException] | None:
+    """The refusal, and the error of a worker whose frame took the address of
+    the helper's, or ``None`` when something else took it first."""
+    address: list[int] = []
+    errors: list[BaseException] = []
+
+    def work() -> None:
+        for _ in range(100):
+            error = _error_of(lambda: _fails_or_pauses(object()).send(None))
+            if id(_last_frame_of(error)) == address[0]:
+                errors.append(error)
+                return
+
+    async def body() -> None:
+        try:
+            await _pauses_or_fails(None)
+        finally:
+            worker = threading.Thread(target=work)
+            worker.start()
+            worker.join()
+            raise RuntimeError("cleanup failed") from (errors or [None])[0]
+
+    lazy = _started_coroutine(body())
+    address.append(id(lazy.cr_await.cr_frame))  # type: ignore[attr-defined]
+    refused = _refusal_of(lazy)
+    return (refused, errors[0]) if errors else None
+
+
+def test_a_cleanup_failure_leaves_a_frame_another_thread_made_at_the_address_of_one_the_gate_ended() -> None:
+    """Python gives a new frame the address of one that just went. On Python
+    3.11 a finished coroutine forgets its caller too, so only the function
+    tells a worker's frame from that of a helper the gate ended."""
+    reused = next(filter(None, (_refusal_after_a_worker_reused_an_address() for _ in range(100))))
+
+    refused, error = reused
+    assert type(refused.__cause__) is RuntimeError
+    assert "held" in _last_frame_of(error).f_locals
 
 
 def test_a_cleanup_failure_leaves_the_frames_of_an_error_another_thread_is_handling() -> None:
@@ -4701,15 +4853,27 @@ async def _stream_whose_cleanup_fails(ran: list[str]) -> AsyncIterator[None]:
         raise ValueError("cleanup failed")
 
 
+class _SentAndRan(_Sent):
+    """Also writes each one down in ``ran``."""
+
+    def __init__(self, ran: list[str]) -> None:
+        super().__init__()
+        self._ran = ran
+
+    def add(self) -> None:
+        super().add()
+        self._ran.append("sent")
+
+
 _KEPT_BY_A_REFUSAL = pytest.mark.parametrize(
-    ("make", "start"),
+    ("make", "start", "cause"),
     [
-        (_resends_on_every_exit, _started_coroutine),
-        (_resends_on_every_exit_sync, _started_sync),
-        (_resends_on_every_exit_async, _started),
-        (_coroutine_whose_cleanup_fails, _started_coroutine),
-        (_generator_whose_cleanup_fails, _started_sync),
-        (_stream_whose_cleanup_fails, _started),
+        (lambda ran: _resends_on_every_exit(_SentAndRan(ran)), _started_coroutine, RuntimeError),
+        (lambda ran: _resends_on_every_exit_sync(_SentAndRan(ran)), _started_sync, RuntimeError),
+        (lambda ran: _resends_on_every_exit_async(_SentAndRan(ran)), _started, RuntimeError),
+        (_coroutine_whose_cleanup_fails, _started_coroutine, ValueError),
+        (_generator_whose_cleanup_fails, _started_sync, ValueError),
+        (_stream_whose_cleanup_fails, _started, ValueError),
     ],
     ids=[
         "coroutine-that-resends",
@@ -4725,7 +4889,11 @@ _KEPT_BY_A_REFUSAL = pytest.mark.parametrize(
 @pytest.mark.parametrize("taken_over", [False, True], ids=["no-loop", "under-a-loops-hooks"])
 @_KEPT_BY_A_REFUSAL
 def test_an_object_only_the_gate_still_holds_is_gone_before_the_gate_raises(
-    make: Callable[[list[str]], Any], start: Callable[[Any], Any], taken_over: bool, monkeypatch: pytest.MonkeyPatch
+    make: Callable[[list[str]], Any],
+    start: Callable[[Any], Any],
+    cause: type[Exception],
+    taken_over: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The caller may keep the refusal, in a log record or an error report.
     That must not put off the object's last handler until after the settle:
@@ -4740,14 +4908,17 @@ def test_an_object_only_the_gate_still_holds_is_gone_before_the_gate_raises(
         return lazy
 
     hooks = sys.get_asyncgen_hooks()
+    gc.collect()
+    gc.disable()  # what an earlier test left could hold the object for a while
     sys.set_asyncgen_hooks(finalizer=(lambda stream: None) if taken_over else None)
     try:
         refused = _refusal_of_effect(effect)
     finally:
         sys.set_asyncgen_hooks(*hooks)
+        gc.enable()
     inside = list(ran)
 
-    assert (made[0](), type(refused)) == (None, TypeError)
+    assert (made[0](), type(refused), type(refused.__cause__)) == (None, TypeError, cause)
     del refused
     gc.collect()
     assert ran == inside
@@ -4755,7 +4926,10 @@ def test_an_object_only_the_gate_still_holds_is_gone_before_the_gate_raises(
 
 @_KEPT_BY_A_REFUSAL
 def test_dropping_the_refusal_drops_what_the_effect_kept_at_once(
-    make: Callable[[list[str]], Any], start: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+    make: Callable[[list[str]], Any],
+    start: Callable[[Any], Any],
+    cause: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The refusal says to drop every reference to the object and to the
     error. An error in a reference cycle would keep the object after that,
@@ -4769,7 +4943,7 @@ def test_dropping_the_refusal_drops_what_the_effect_kept_at_once(
         refused = _refusal_of_effect(functools.partial(lambda kept, decision: kept, lazy))
         del lazy
         while_kept = made()
-        assert while_kept is not None
+        assert (while_kept is not None, type(refused.__cause__)) == (True, cause)
         del while_kept, refused
         assert made() is None
     finally:
@@ -4888,19 +5062,23 @@ def test_a_cleanup_that_fails_in_a_helper_it_awaited_is_closed_or_said_to_be_unc
     """A finished coroutine or generator helper ran under the close, so what
     only its frame held ends inside the gate and the text says closed. Python
     3.11 forgets who ran a finished one, so there the gate leaves the frame
-    alone and says the object may still run, which is then true."""
+    alone and says the object may still run, which is then true for as long
+    as the caller keeps the error."""
     ran: list[str] = []
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
     lazy = start(make(ran))
     kind = type(lazy).__name__
 
     refused = _refusal_of(lazy)
-    inside = list(ran)
+    gc.collect()
+    inside, text = list(ran), str(refused)
+    del lazy, refused
+    gc.collect()
 
     if sys.version_info < (3, 12):
-        assert (inside, str(refused)) == ([], _may_still_run_text(kind))
+        assert (inside, text, ran) == ([], _may_still_run_text(kind), ["inner cleanup"])
     else:
-        assert (inside, str(refused)) == (["inner cleanup"], _closed_text(kind))
+        assert (inside, text, ran) == (["inner cleanup"], _closed_text(kind), ["inner cleanup"])
 
 
 def test_a_cleanup_that_re_raises_the_callers_error_through_a_helper_ends_what_the_helper_held(
@@ -4932,6 +5110,8 @@ def test_a_cleanup_that_re_raises_the_callers_error_through_a_helper_ends_what_t
 
         assert (refused.__cause__ is handled, inside, released) == (True, ["inner cleanup"], [])
         assert str(refused) == _closed_text("coroutine")
+        del first, refused
+    gc.collect()  # what is left goes while the hook above is in place
 
 
 def _attempt() -> Exception:
@@ -5853,6 +6033,57 @@ def test_a_stream_the_loop_closes_after_the_refusal_is_said_to_be_possibly_runni
     assert (text, inside) == (_may_still_run_text("coroutine"), ["sent"] if ended_inside else [])
     if sys.version_info < (3, 12) and stops_in_cleanup == 0:
         assert ran == ["sent"]
+
+
+async def _closes_its_stream(stream: Any) -> None:
+    await stream.aclose()
+
+
+async def _leaves_a_session_that_waits(ran: list[str]) -> None:
+    @contextlib.asynccontextmanager
+    async def session() -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await _ends_after_a_pause(ran)
+
+    async with session():
+        pass
+
+
+async def _ends_after_a_pause(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("closed")
+
+
+async def _yields_then_ends_after_a_pause(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        await _ends_after_a_pause(ran)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _leaves_a_session_that_waits,
+        lambda ran: _closes_its_stream(_started(_yields_then_ends_after_a_pause(ran))),
+    ],
+    ids=["async-with", "aclose"],
+)
+def test_an_async_generator_that_ended_as_it_was_closed_is_said_to_be_possibly_running(
+    body: Callable[[list[str]], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate asks the generator once the close is over, and it is gone by
+    then. A loop could have taken it over, so the text does not say closed."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    refused = _refusal_of(_started_coroutine(body(ran)))
+
+    assert (str(refused), ran) == (_may_still_run_text("coroutine"), ["closed"])
 
 
 class _CoroutineSpoof:
