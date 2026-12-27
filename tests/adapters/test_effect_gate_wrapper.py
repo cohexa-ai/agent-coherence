@@ -3814,16 +3814,65 @@ lazy[0].send(None)
 refuse(lazy)
 """
 
+_IS_ENDED_AT_THE_BOTTOM_OF_A_THREAD = """
+import _thread
+
+ending = threading.Event()
+
+class Item:
+    def __await__(self):
+        return self
+
+    def __next__(self):
+        return None
+
+    def close(self):
+        pass
+
+class Page(Item):
+    def __del__(self):
+        ending.set()
+        time.sleep(0.3)
+
+class Feed:
+    def __aiter__(self):
+        return self
+
+    def __anext__(self):
+        return Item()
+
+async def last_page():
+    await Page()
+
+async def reads(default):
+    await anext(Feed(), default)
+
+default = last_page()
+default.send(None)
+lazy = [reads(default)]
+lazy[0].send(None)
+_thread.start_new_thread(default.close, ())
+ending.wait(5)
+refuse(lazy)
+time.sleep(0.5)
+"""
+
 
 @pytest.mark.parametrize(
     ("body", "said"),
-    [(_DROPS_ONE_NOBODY_STARTED, "closed"), (_IS_ENDED_BY_ANOTHER_THREAD, "may still run")],
-    ids=["drops-one-nobody-started", "is-ended-by-another-thread"],
+    [
+        (_DROPS_ONE_NOBODY_STARTED, "closed"),
+        (_IS_ENDED_BY_ANOTHER_THREAD, "may still run"),
+        (_IS_ENDED_AT_THE_BOTTOM_OF_A_THREAD, "may still run"),
+    ],
+    ids=["drops-one-nobody-started", "is-ended-by-another-thread", "is-ended-at-the-bottom-of-a-thread"],
 )
 def test_a_close_does_not_crash_python(body: str, said: str) -> None:
     """Clearing the frame of an object as it goes crashes Python 3.13 when
     nothing had started the object. Reading what a running one awaits crashes
-    Python 3.11. A crash ends the process, so each runs in one of its own."""
+    Python 3.11, also one with no caller, which a thread made straight from
+    its ``close`` runs. A crash ends the process, so each runs in one of its
+    own."""
     package = Path(effect_gate_module.__file__).parents[2]
     ran = subprocess.run(
         [sys.executable, "-W", "ignore", "-c", _PROBE + body],

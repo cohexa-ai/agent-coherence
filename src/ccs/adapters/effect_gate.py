@@ -62,7 +62,7 @@ import sys
 import types
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncIterator, Callable, Container, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Container, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -400,10 +400,23 @@ _FRAME_ATTRIBUTES: dict[type, str] = {
 """The frame of each native lazy type, keyed on its exact type: ``None`` once
 the object ended. A look-alike's own attribute proves nothing."""
 
-_AWAITED_ATTRIBUTES: dict[type, str] = {
-    types.CoroutineType: "cr_await",
-    types.GeneratorType: "gi_yieldfrom",
-    types.AsyncGeneratorType: "ag_await",
+_RUNNING = object()
+"""In place of what an object awaits while something runs it."""
+
+# What a running object awaits can be going as it is read, and that crashes
+# Python 3.11. A running one has a caller, unless a thread runs its method
+# with no Python function around it: then only its running flag tells. That
+# of an async generator is set while it waits too, so it is not asked. Python
+# lets another thread in between two calls, so each test and its read are one
+# expression with no call in it: nothing can start the object after the test.
+_SUSPENDED_IN: dict[type, Callable[[Any, types.FrameType], object]] = {
+    types.CoroutineType: lambda step, frame: (
+        step.cr_await if frame.f_back is None and not step.cr_running else _RUNNING
+    ),
+    types.GeneratorType: lambda step, frame: (
+        step.gi_yieldfrom if frame.f_back is None and not step.gi_running else _RUNNING
+    ),
+    types.AsyncGeneratorType: lambda step, frame: step.ag_await if frame.f_back is None else _RUNNING,
 }
 """What each native lazy type is suspended in, keyed on its exact type."""
 
@@ -511,10 +524,6 @@ def _close_lazy(
         del returned, close_error
 
 
-_RUNNING = object()
-"""In place of what an object awaits while something runs it."""
-
-
 def _suspended_chain(returned: object) -> Iterator[object]:
     """``returned``, if it is native, then each native object it is suspended
     in, through the steps that drive them. A last ``None`` says that the
@@ -527,7 +536,7 @@ def _suspended_chain(returned: object) -> Iterator[object]:
         if id(step) in passed:
             yield None
             return
-        if type(step) in _AWAITED_ATTRIBUTES:
+        if type(step) in _FRAME_ATTRIBUTES:
             passed.add(id(step))
             yield step
             step = _awaited_by(step)
@@ -565,16 +574,9 @@ def _frame_of(step: object) -> types.FrameType | None:
 
 
 def _awaited_by(step: object) -> object:
-    """What ``step`` is suspended in, ``None`` for nothing, or :data:`_RUNNING`.
-
-    What a running object awaits can be going as it is read, and that crashes
-    Python 3.11. Only a running one has a caller. Python lets another thread
-    in between two calls, so the test and the read are one expression with no
-    call between them: nothing can start the object after the test."""
-    awaited, frame = _AWAITED_ATTRIBUTES[type(step)], _frame_of(step)
-    if frame is None:
-        return None
-    return getattr(step, awaited) if frame.f_back is None else _RUNNING
+    """What ``step`` is suspended in, ``None`` for nothing, or :data:`_RUNNING`."""
+    frame = _frame_of(step)
+    return None if frame is None else _SUSPENDED_IN[type(step)](step, frame)
 
 
 def _variables_of(step: object) -> list[object]:
