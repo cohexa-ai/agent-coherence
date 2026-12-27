@@ -48,17 +48,18 @@ policy does not cover, such as deletes and replication.
   which stores nothing. With a key, `effect` must do its work when called: a
   coroutine, generator or async generator function is refused before
   anything is read; when a plain function returns one of those objects or
-  another awaitable that is not a future or a task, `gate()` closes it and
-  raises `TypeError`, leaving the key's record `unknown`; an object nothing
-  started never runs. One `gate()` cannot close, such as one another thread
-  or task is running, may still run after it raised, and the `TypeError` says
-  so: make sure it cannot run before you settle the key. When the call begins
-  a record and does not run the effect under it, as when the record is not
-  durable, look for the effect at its target, whatever key it went under,
-  before settling the key: the store that admitted the key may have lost an
-  earlier attempt that fired. Without the keywords, `gate()` is unchanged.
-  The guide's [`gate()`](docs/guide.md#with-a-key) section describes the
-  states and what to do in each, and what a key does not prove.
+  another awaitable that is not a future or a task, `gate()` raises
+  `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
+  generator or async generator first, so one nothing started never runs. One
+  `gate()` cannot end, such as an awaitable with only `__await__` or one
+  another thread or task is running, may still run after it raised, and the
+  `TypeError` says so: make sure it cannot run before you settle the key.
+  When the call begins a record and does not run the effect under it, as when
+  the record is not durable, look for the effect at its target, whatever key
+  it went under, before settling the key: the store that admitted the key may
+  have lost an earlier attempt that fired. Without the keywords, `gate()` is
+  unchanged. The guide's [`gate()`](docs/guide.md#with-a-key) section
+  describes the states and what to do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input
