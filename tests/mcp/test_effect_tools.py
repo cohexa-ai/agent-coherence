@@ -167,6 +167,52 @@ def test_begin_records_the_utf8_digest_of_the_payload_and_answers_key_state_dura
     assert vol.get_effect_record("post-cafe-note").payload_digest == hashlib.sha256(_CAFE_UTF8).hexdigest()
 
 
+#: FROZEN: what an admitted begin tells the agent to do, by ``durable``.
+_BEGUN_DURABLE = "recorded the key as unknown: fire the effect once now, then record its outcome with swg_effect_settle"
+_BEGUN_NOT_DURABLE = (
+    "recorded the key as unknown, but this record would not survive a coordinator "
+    "restart (durable=false): do not fire the effect. A store that admits the key "
+    "may have lost an earlier attempt under it, so look for the effect at its "
+    "target first, whatever key it went under: settle it confirmed with "
+    "swg_effect_settle if it is there, rejected only if the target shows it did "
+    "not happen and cannot still happen, and when you cannot tell, leave the key "
+    "unknown and report it to your user or host. After a rejected settle, tell "
+    "your user or host the effect was not fired: beginning it again on this "
+    "coordinator gives the same durable=false answer"
+)
+
+
+def _answer_admitted_begins_as(monkeypatch: pytest.MonkeyPatch, durable: bool) -> None:
+    """Pass every request to the coordinator, and answer each admitted begin
+    with ``durable`` as given, as a coordinator on a store kept in memory
+    answers ``false``."""
+    real_post = coherent_volume_module._coordinator_post
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, copy.deepcopy(payload), **kwargs)
+        if path == "/hooks/effect-begin" and isinstance(answer, dict) and answer.get("ok") is True:
+            return {**answer, "durable": durable}
+        return answer
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["durable", "not-durable"])
+def test_an_admitted_begin_says_to_fire_only_when_its_record_is_durable(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, durable: bool
+) -> None:
+    """A record that would not survive a restart may have lost an attempt
+    that fired, so the agent does not fire under it: it looks at the
+    target, then settles or reports the key."""
+    _answer_admitted_begins_as(monkeypatch, durable)
+    vol = _vol(workspace, fast_cfg)
+
+    begun = _begin(vol, workspace)
+
+    assert begun.structuredContent == {"key": KEY, "state": "unknown", "durable": durable}
+    assert [block.text for block in begun.content] == [_BEGUN_DURABLE if durable else _BEGUN_NOT_DURABLE]
+
+
 def test_settle_records_the_utf8_digest_of_the_evidence_and_answers_key_and_state(
     workspace: Path, fast_cfg: LifecycleConfig
 ) -> None:

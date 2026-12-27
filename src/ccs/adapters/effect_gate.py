@@ -50,12 +50,15 @@ for fresh bytes, then re-decide and re-gate.
 
 from __future__ import annotations
 
+import collections.abc
 import functools
 import inspect
+import itertools
 import os
 import sys
+import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncGenerator, Callable, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -203,10 +206,14 @@ def gate(
         EffectInputInvalid: the key or the digest is out of its bounds.
             Nothing is read.
         TypeError: ``decide`` or ``effect`` is not callable. With a key, also
-            when ``effect`` is a coroutine or generator function (nothing is
-            read), or when it returned a coroutine or a generator, which is
-            not run: ``effect`` was called and may have done work first, so
-            the record stays ``unknown``, settled by what its target shows.
+            when ``effect`` is a coroutine, generator or async generator
+            function (nothing is read), or when it returned a coroutine, a
+            generator, an async generator or another awaitable that is not a
+            future or a task. ``effect`` was called and may have done work
+            first, so the record stays ``unknown``, settled by what its target
+            shows. ``gate()`` ends what it returned first; when it could not,
+            the message says it may still be running, and to make sure it
+            cannot run before any settle.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
@@ -338,14 +345,14 @@ def _admit(volume: "CoherentVolume", read: _KeyedRead) -> EffectRecord:
 
 def _refuse_lazy_effect(effect: Callable[[object], object]) -> None:
     """Refuse, before anything is read, an ``effect`` whose call only builds a
-    coroutine or a generator: nothing would run under the key it begins. A
-    plain function that returns one is caught after it ran, by
-    :func:`_run_effect`."""
+    coroutine, a generator or an async generator: nothing would run under the
+    key it begins. A plain function that returns one is caught after it ran,
+    by :func:`_run_effect`."""
     if any(_builds_lazily(target) for target in _call_targets(effect)):
         raise TypeError(
             "gate() with idempotency_key= drops what effect= returns, so effect= "
-            "must do its work when called; it is a coroutine or generator "
-            "function, whose call runs none of it. Nothing was read or begun"
+            "must do its work when called; it is a coroutine, generator or async "
+            "generator function, whose call runs none of it. Nothing was read or begun"
         )
 
 
@@ -364,7 +371,8 @@ def _call_targets(effect: object) -> Iterator[object]:
 
 
 def _builds_lazily(target: object) -> bool:
-    """Whether calling ``target`` only builds a coroutine or a generator."""
+    """Whether calling ``target`` only builds a coroutine, a generator or an
+    async generator."""
     return (
         inspect.iscoroutinefunction(target)
         or inspect.isgeneratorfunction(target)
@@ -372,28 +380,117 @@ def _builds_lazily(target: object) -> bool:
     )
 
 
+_EXIT_DELIVERIES = 8
+"""The most ``GeneratorExit`` deliveries the gate makes to end what ``effect``
+returned: one where it is suspended, then one at each later suspension of its
+cleanup. A cleanup nested d deep needs d + 1."""
+
+_FRAME_ATTRIBUTES: dict[type, str] = {
+    types.CoroutineType: "cr_frame",
+    types.GeneratorType: "gi_frame",
+    types.AsyncGeneratorType: "ag_frame",
+}
+"""The frame of each native lazy type, keyed on its exact type: ``None`` once
+the object ended. A look-alike's own attribute proves nothing."""
+
+_AWAITED_ATTRIBUTES: dict[type, str] = {
+    types.CoroutineType: "cr_await",
+    types.GeneratorType: "gi_yieldfrom",
+    types.AsyncGeneratorType: "ag_await",
+}
+"""What each native lazy type is suspended in, keyed on its exact type."""
+
+_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+"""The code flags of a frame that can be suspended and resumed later."""
+
+_ExitSteps = Iterator[Callable[[], object]]
+
+
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     """Run ``effect`` under its begun record, dropping what it returns.
 
-    A coroutine, a generator or an async generator returned here never runs
-    its body, so it is closed, so it cannot run later and warns of nothing,
-    and refused. The call itself ran and may have done work before it
-    returned, so the record stays ``unknown``, for the caller to settle by
-    what the effect's target shows -- never ``rejected`` on this error alone.
-    A scheduled task or future is not refused: its work is already on its
-    way. A cleanup that fails to close, with an error or a
-    ``CancelledError``, is the cause of the same refusal, so the caller
-    always gets the recovery this error carries.
+    A coroutine, a generator or an async generator returned here runs its
+    body only when something steps it, which nothing here will. It is ended
+    first (:func:`_deliver_exits`) and refused. The call itself ran and may
+    have done work before it returned, so the record stays ``unknown``, for
+    the caller to settle by what the effect's target shows -- never
+    ``rejected`` on this error alone. A scheduled task or future is not
+    refused: its work is already on its way. What ``effect`` returned is
+    told apart before the close, so an error from that check reaches the
+    caller as itself. A close that fails with an ``Exception`` or a
+    ``CancelledError`` is the cause of the same refusal; its frames, and
+    those of each error it chains (:func:`_chained_errors`), are cleared
+    first (:func:`_clear_frames`), so an inner coroutine only they still
+    held is finalized here rather than when the caller drops the error.
+    The refusal says whether what ``effect`` returned may still run
+    (:func:`_may_still_run`).
     """
     returned = effect(decision)
+    exits_of = _exits_for(returned)
+    if exits_of is None:
+        return
+    owned = _owned_frames(returned)
+    handled = sys.exc_info()[1]
     try:
-        lazy = _close_lazy(returned)
+        exited = _deliver_exits(returned, exits_of(returned))
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        raise _lazy_refusal(returned) from close_error
-    if lazy:
-        raise _lazy_refusal(returned)
+        for chained in _chained_errors(close_error, handled):
+            _clear_frames(chained.__traceback__, owned)
+        raise _lazy_refusal(returned, _may_still_run(returned, False)) from close_error
+    finally:
+        owned.clear()
+    raise _lazy_refusal(returned, _may_still_run(returned, exited))
+
+
+def _owned_frames(returned: object) -> list[types.FrameType]:
+    """The frames of ``returned`` and of each native object it is suspended
+    in, read before the close: the suspendable frames the gate may clear.
+    The caller drops the list once the close is over, so these frames keep
+    no locals alive past it."""
+    frames: list[types.FrameType] = []
+    step = returned
+    while (awaited := _AWAITED_ATTRIBUTES.get(type(step))) is not None:
+        frame = getattr(step, _FRAME_ATTRIBUTES[type(step)])
+        if frame is not None:
+            frames.append(frame)
+        step = getattr(step, awaited)
+    return frames
+
+
+def _chained_errors(error: BaseException, handled: BaseException | None) -> Iterator[BaseException]:
+    """``error``, then each error it was raised from, raised while handling
+    or groups, once each: a cleanup that wrapped an error keeps that error's
+    frames in its own traceback, out of reach of ``error``'s. The walk stops
+    at ``handled``, the error the caller was handling when it called the
+    gate, whose frames are the caller's."""
+    seen = {id(handled)} if handled is not None else set()
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        grouped = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        pending.extend(e for e in (current.__cause__, current.__context__, *grouped) if e is not None)
+
+
+def _clear_frames(trace: types.TracebackType | None, owned: list[types.FrameType]) -> None:
+    """Clear the frames of a close error's ``trace``, as
+    :func:`traceback.clear_frames` does, except a suspendable frame not in
+    ``owned``: an error the cleanup re-raised can carry the frame of a
+    generator or coroutine still suspended elsewhere, which clearing would
+    close on Python 3.11 and 3.12. A frame still executing is skipped."""
+    while trace is not None:
+        frame = trace.tb_frame
+        if any(frame is mine for mine in owned) or not frame.f_code.co_flags & _SUSPENDABLE:
+            try:
+                frame.clear()
+            except RuntimeError:
+                pass
+        trace = trace.tb_next
 
 
 def _is_cleanup_failure(error: BaseException) -> bool:
@@ -402,53 +499,128 @@ def _is_cleanup_failure(error: BaseException) -> bool:
     ``CancelledError``. ``gate()`` is a plain call that awaits nothing, so
     no cancellation of the caller's task can reach it here; a
     ``CancelledError`` comes from the cleanup itself, such as one that
-    awaits a cancelled future. ``KeyboardInterrupt`` and ``SystemExit``
-    propagate. ``asyncio`` is looked up, not imported: no ``CancelledError``
-    exists unless it was imported."""
+    awaits a cancelled future. Any other ``BaseException``, such as
+    ``KeyboardInterrupt`` or ``SystemExit``, propagates. ``asyncio`` is looked
+    up, not imported: no ``CancelledError`` exists unless it was imported."""
     asyncio = sys.modules.get("asyncio")
     cancelled = asyncio is not None and isinstance(error, asyncio.CancelledError)
     return isinstance(error, Exception) or cancelled
 
 
-def _lazy_refusal(returned: object) -> TypeError:
-    """The refusal of a lazy object ``effect`` returned, with its recovery."""
-    return TypeError(
-        f"gate() with idempotency_key= drops what effect= returns, so effect= must "
-        f"do its work when called; it returned {type(returned).__name__!r}, which "
-        "is not run. effect= may have done work before it returned, so the key's "
-        "record stays unknown: settle it by what the effect's target shows"
+_LAZY_RETURNED = (
+    "gate() with idempotency_key= drops what effect= returns, so effect= must "
+    "do its work when called; it returned {kind!r}, "
+)
+_REJECTED_ONLY_IF = "rejected only if the target shows it did not happen and cannot still happen"
+_LAZY_CLOSED = (
+    "which gate() closed. effect= may have done work before it returned or "
+    "while gate() closed it, and work it handed to a task, a thread or an "
+    "executor may still be running, so the key's record stays unknown: settle "
+    f"it by what the effect's target shows once that work can have finished, {_REJECTED_ONLY_IF}"
+)
+# A generator that ignores GeneratorExit runs the rest when it is collected,
+# which can be when the caller drops this error: so the settle waits until
+# the handler is left and every reference is gone.
+_LAZY_MAY_STILL_RUN = (
+    "which gate() could not close, so it may still be running. effect= may "
+    "have done work before it returned or while gate() tried to close it, so "
+    "the key's record stays unknown: before any settle, make sure it cannot run "
+    "(join the thread or await the task that runs it, leave the handler that "
+    "caught this error, and drop every reference to it and to this error), "
+    f"then settle it by what the effect's target shows, {_REJECTED_ONLY_IF}, "
+    "while the volume that began the key is open or through the named reconciler"
+)
+
+
+def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
+    tail = _LAZY_MAY_STILL_RUN if may_still_run else _LAZY_CLOSED
+    return TypeError(_LAZY_RETURNED.format(kind=type(returned).__name__) + tail)
+
+
+def _exits_for(returned: object) -> Callable[[object], _ExitSteps] | None:
+    """How to end ``returned``, or ``None`` when it is not lazy. In order: an
+    async generator, through its ``aclose()``; a future or a task is not
+    lazy, its work is on its way; anything with the coroutine or generator
+    protocol, native or not (``coro.__await__()``, ``agen.__anext__()``,
+    ``agen.asend()``, a wrapper), by throwing ``GeneratorExit`` into it; any
+    other awaitable has nothing here to step, so it cannot be ended."""
+    if inspect.isasyncgen(returned):
+        return _async_generator_exits
+    if _is_future_like(returned):
+        return None
+    if isinstance(returned, (collections.abc.Coroutine, collections.abc.Generator)):
+        return _thrown_exits
+    if inspect.isawaitable(returned):
+        return _no_exits
+    return None
+
+
+def _is_future_like(returned: object) -> bool:
+    """Whether ``returned`` is a future or a task, by the duck type
+    ``asyncio.isfuture`` documents, read without importing ``asyncio``."""
+    return (
+        hasattr(returned.__class__, "_asyncio_future_blocking")
+        and returned._asyncio_future_blocking is not None  # type: ignore[attr-defined]
     )
 
 
-def _close_lazy(returned: object) -> bool:
-    """Close ``returned`` if it is a coroutine, a generator or an async
-    generator, so its body cannot run later; return whether it was one."""
-    if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
-        returned.close()
-    elif inspect.isasyncgen(returned):
-        _close_async_generator(returned)
-    else:
-        return False
-    return True
+def _no_exits(awaitable: object) -> _ExitSteps:
+    """Nothing: an awaitable with only ``__await__`` builds a new iterator
+    each time it is awaited, and closing one does not end the object."""
+    return iter(())
 
 
-def _close_async_generator(stream: AsyncGenerator[object, None]) -> None:
-    """Close ``stream`` without an event loop, as ``generator.close()``
-    closes a generator. Unstarted, as a plain call returns it, its
-    ``aclose()`` ends at the first step and runs none of its body. One the
-    call itself started may await in its cleanup, which needs a loop: that
-    await gets ``GeneratorExit``, so the cleanup ends here on every Python
-    version and none of it runs later. A cleanup that catches
-    ``GeneratorExit`` and awaits again cannot be ended here: this raises
-    ``RuntimeError``, as ``generator.close()`` does for a generator that
-    ignores it."""
-    closing = stream.aclose()
-    try:
-        closing.send(None)
-        closing.throw(GeneratorExit)
-    except StopIteration:
-        return
-    raise RuntimeError("async generator ignored GeneratorExit")
+def _thrown_exits(stepper: object) -> _ExitSteps:
+    return itertools.repeat(functools.partial(stepper.throw, GeneratorExit))  # type: ignore[attr-defined]
+
+
+def _async_generator_exits(stream: object) -> _ExitSteps:
+    """The steps of ``stream.aclose()``, which needs no event loop to step:
+    its first send raises ``GeneratorExit`` at the ``yield`` the stream is
+    suspended at, and each later step throws one at the ``await`` its
+    cleanup is suspended at."""
+    closing = stream.aclose()  # type: ignore[attr-defined]
+    first = functools.partial(closing.send, None)
+    return itertools.chain((first,), itertools.repeat(functools.partial(closing.throw, GeneratorExit)))
+
+
+def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
+    """End ``returned`` with up to :data:`_EXIT_DELIVERIES` of ``exits``.
+
+    A cleanup that suspends again gets the next ``GeneratorExit`` there, so
+    it ends, without completing, inside this call; work it handed to a task,
+    a thread or an executor runs on. Return whether a delivery raised
+    ``GeneratorExit`` or ``StopAsyncIteration``, rather than
+    ``StopIteration``, which a step such as ``asend()`` raises while the
+    async generator it steps runs on. An object still suspended after the
+    last delivery ignored ``GeneratorExit``: this raises ``RuntimeError``, as
+    ``generator.close()`` does, and the object may still run. With no steps
+    at all, nothing was ended.
+    """
+    delivered = 0
+    for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
+        delivered += 1
+        try:
+            deliver()
+        except (GeneratorExit, StopAsyncIteration):
+            return True
+        except StopIteration:
+            return False
+    if delivered:
+        raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
+    return False
+
+
+def _may_still_run(returned: object, exited: bool) -> bool:
+    """Whether part of ``returned`` may still run after the close. A native
+    coroutine, generator or async generator has ended once its frame is gone
+    (its running flag is no witness: it stays set after a good close on
+    some Python versions); any other object only when a delivery ``exited``
+    it."""
+    frame_attribute = _FRAME_ATTRIBUTES.get(type(returned))
+    if frame_attribute is None:
+        return not exited
+    return getattr(returned, frame_attribute) is not None
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
@@ -487,7 +659,7 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
         return held
     try:
         outcome = read.begin(volume, read.member())
-        row = _row_of(outcome, _ADMITTED_UNDER_HOLD)
+        row = _row_of(outcome, _held_admission_row(outcome))
     except Exception as exc:  # noqa: BLE001 - the HOLD wins over any failure of the begin
         held = _held_in_row(read.path, verdict, _BEGIN_RAISED)
         held.__cause__ = exc
@@ -495,6 +667,13 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
     held = _held_in_row(read.path, verdict, row)
     held.begin_outcome = outcome
     return held
+
+
+def _held_admission_row(outcome: "BeginOutcome") -> str:
+    """The row of a begin a HOLD sent, were it admitted: whether the store
+    keeps a durable record decides where a new key can go."""
+    durable = isinstance(outcome, EffectBeginAdmitted) and outcome.durable
+    return _ADMITTED_UNDER_HOLD if durable else _ADMITTED_UNDER_HOLD_NOT_DURABLE
 
 
 def _row_of(outcome: "BeginOutcome", admitted_row: str) -> str:
@@ -672,6 +851,7 @@ def _target(path: str | os.PathLike[str]) -> str:
 # that sent no begin has no row: it keeps its own recovery.
 _ADMITTED_NOT_DURABLE = "admitted, not durable"
 _ADMITTED_UNDER_HOLD = "admitted under a hold"
+_ADMITTED_UNDER_HOLD_NOT_DURABLE = "admitted under a hold, not durable"
 _BEGIN_RAISED = "begin raised"
 _READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
 # This call did not run the effect, but that says nothing of the key's effect:
@@ -686,6 +866,14 @@ _RECONCILE_AT_THE_TARGET = (
     "and report the key; the named reconciler settles it when one is named, "
     "this volume otherwise"
 )
+_HELD_MEMBER_ADMITTED = (
+    "this call did not run the effect; a store that admits a held member, such "
+    f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
+    "after a rejected settle, reacquire, re-decide and use a new key"
+)
+# A store that admits without a durable record admits every key that way, so a
+# new key helps only on another store.
+_ON_A_DURABLE_STORE = " on a durable store: every admission here is non-durable"
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
@@ -694,8 +882,9 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
         KEY_STATE_RECORDED,
         "an earlier attempt may have run the effect: do not run it under this "
         "key or a new one while the record is unknown; the named reconciler "
-        "settles it, or its owner when none is named, and rejected only when "
-        "the effect did not happen and cannot still happen",
+        "settles it when one is named, the session that began it otherwise, and "
+        "settles it rejected only when the effect did not happen and cannot "
+        "still happen",
     ),
     EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
     EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
@@ -705,14 +894,12 @@ _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
         "this call did not run the effect, because the record would not survive "
         "a coordinator restart; a store that admits the key "
         f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
-        "under a new key on a durable store: this one admits every key without "
-        "a durable record",
+        f"under a new key{_ON_A_DURABLE_STORE}",
     ),
-    _ADMITTED_UNDER_HOLD: (
+    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, _HELD_MEMBER_ADMITTED),
+    _ADMITTED_UNDER_HOLD_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        "this call did not run the effect; a store that admits a held key, such "
-        f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
-        "after a rejected settle, reacquire, re-decide and use a new key",
+        f"{_HELD_MEMBER_ADMITTED}{_ON_A_DURABLE_STORE}",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,
