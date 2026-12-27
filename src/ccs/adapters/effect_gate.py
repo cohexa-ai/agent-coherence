@@ -489,8 +489,7 @@ def _close_lazy(
     under this close are cleared (:func:`_clear_frames_of_the_close`), which
     ends what they hold here rather than when the caller drops the error. A
     close that raised nothing leaves them alone, since only other code can
-    still hold them, except the frame of a helper Python dropped as it ran
-    (:meth:`_Watched._read`). The close is a function of its own because its frame
+    still hold them. The close is a function of its own because its frame
     marks what ran under it: an error the ``effect`` call raised earlier ran
     under :func:`_run_effect` too.
     """
@@ -590,6 +589,20 @@ def _has_ended(frame: types.FrameType) -> bool:
     return any(each is frame.f_code for each in gc.get_referents(frame))
 
 
+def _had_ended(frame: types.FrameType) -> bool:
+    """Whether the object of ``frame``, which is going now, had ended. Python
+    3.13 can end one that waits at a ``yield`` without its frame showing it.
+    That version clears such a frame, and refuses one that can still run,
+    which an older version would end."""
+    if _has_ended(frame) or sys.version_info < (3, 13):
+        return _has_ended(frame)
+    try:
+        frame.clear()
+    except RuntimeError:
+        return False
+    return True
+
+
 class _Watched:
     """The coroutines, generators and async generators of one close that have
     not ended.
@@ -598,19 +611,21 @@ class _Watched:
     awaited it moves on, and the rest of the helper's cleanup runs there,
     before its caller's. Held here, it would run after its caller's, which
     may have closed what it needs, or may wait for what it releases. So each
-    one is watched through a weak reference. Its frame stays with that: it
-    shows what a helper was awaiting when it was dropped. But a frame keeps
-    its variables, and a stream or a coroutine in one would end late in the
-    same way. The frame of an object that holds another one is not kept, and
-    whether that object ended can then not be told once it is gone. Any other
-    variable does go late, after the caller's cleanup, when something still
-    refers to a helper that ended or when Python dropped it in the middle of
-    its cleanup: without those frames, far more objects would go unseen.
+    one is watched through a weak reference. Its frame stays with that, to
+    show as the object goes whether it had ended, and goes with it. One that
+    had not ended runs the rest of its cleanup then, unseen, so it may still
+    run: a program or an event loop can keep what that cleanup awaited.
+
+    A frame keeps its variables, and a stream or a coroutine in one would end
+    late in the same way. The frame of an object that holds another one is
+    not kept, and whether that object ended can then not be told once it is
+    gone. Any other variable does go late, after the caller's cleanup, when
+    something still refers to a helper that ended: without those frames, any
+    helper that ended as it should would go unseen.
     """
 
     def __init__(self, returned: object) -> None:
         self._open: dict[weakref.ref[object], types.FrameType | None] = {}
-        self._dropped: list[types.FrameType] = []
         self._lost_one = False
         self._native = _is_native(returned)
         self._watch(returned, set())
@@ -636,51 +651,24 @@ class _Watched:
                 self._open[weakref.ref(step, self._note_gone)] = None if _holds_another(step) else frame
 
     def _note_gone(self, reference: weakref.ref[object]) -> None:
-        """Called by Python as an object goes. The frame of one that ended is
-        let go of here, and its variables with it. One that did not end runs
-        the rest of its cleanup next. Another thread can be the one that
-        dropped it, so it leaves ``_open`` only once the rest is noted."""
-        if reference not in self._open:  # it ended, and look_again() had asked
+        """Called by Python as an object goes. Its frame is let go of here,
+        and its variables with it. Another thread can be the one that dropped
+        it, so it leaves ``_open`` only once the rest is noted, and the close
+        can be over by then."""
+        try:
+            frame = self._open[reference]
+        except KeyError:  # look_again() saw that it ended, or the close is over
             return
-        frame = self._open[reference]
-        if frame is None:
+        if frame is None or not _had_ended(frame):
             self._lost_one = True
-        elif not _has_ended(frame):
-            self._dropped.append(frame)
-        del self._open[reference]
+        self._open.pop(reference, None)
 
     def look_again(self) -> None:
-        """Follow what the last delivery set off. An object still open can
-        await another one now, and one that was dropped has run the rest of
-        its cleanup. Reading what that one left can drop more of them, and a
-        cleanup that awaits a new object each time has no end, so the rounds
-        are bounded."""
-        for _ in range(_EXIT_DELIVERIES):
-            passed: set[weakref.ref[object]] = set()
-            for reference in list(self._open):
-                self._watch(reference(), passed)
-            dropped, self._dropped = self._dropped, []
-            if not dropped:
-                return
-            while dropped:
-                self._read(dropped.pop())
-        self._lost_one = True
-
-    def _read(self, frame: types.FrameType) -> None:
-        """Watch the native objects that ``frame``, whose own object is gone,
-        refers to: its cleanup can have awaited one that someone else keeps.
-        Dropped in the middle of that cleanup, it refers last to what it was
-        awaiting, and is in a reference cycle with the exit it was handling,
-        so it is cleared to let go of that one here. If it can still run, an
-        event loop took its async generator over, and may end it later."""
-        if not _has_ended(frame):
-            self._lost_one = True
-            return
-        held = gc.get_referents(frame)
-        for each in filter(_is_native, held):
-            self._watch(each, set())
-        if _is_native(held[-1]):
-            _clear(frame)
+        """Follow what the last delivery set off: an object still open can
+        await another one now."""
+        passed: set[weakref.ref[object]] = set()
+        for reference in list(self._open):
+            self._watch(reference(), passed)
 
     def is_to_close(self, frame: types.FrameType) -> bool:
         """Whether ``frame`` is one that the object to close, or what it was
@@ -696,11 +684,10 @@ class _Watched:
         object that awaited it when someone else keeps it: each one is
         asked, and one that could not be read may still run. With no native
         object at all, only a delivery that ``exited`` the object ended it."""
-        return bool(self._open or self._dropped or self._lost_one) if self._native else not exited
+        return bool(self._open or self._lost_one) if self._native else not exited
 
     def clear(self) -> None:
         self._open.clear()
-        self._dropped.clear()
 
 
 _ONE_HOLDER = 3
@@ -708,13 +695,17 @@ _ONE_HOLDER = 3
 holder refers to: that holder, the variable and the call's own argument."""
 
 
-def _clear(frame: types.FrameType) -> None:
-    """Clear ``frame``. A ``locals()`` call left a copy of its variables,
-    which Python 3.11 and 3.12 empty only when ``f_locals`` is read again.
-    That is the dict the call returned, so one that something besides the
-    frame refers to is left as it is: the program may read it later."""
-    with contextlib.suppress(RuntimeError):  # still executing
-        frame.clear()
+def _clear(frames: list[types.FrameType]) -> None:
+    """Clear ``frames``. A ``locals()`` call left a copy of a frame's
+    variables, which Python 3.11 and 3.12 empty only when ``f_locals`` is
+    read again. That is the dict the call returned, so one that something
+    besides its frame refers to is left as it is: the program may read it
+    later. The variables of another of ``frames`` do not count, so all of
+    them are cleared first."""
+    for frame in frames:
+        with contextlib.suppress(RuntimeError):  # still executing
+            frame.clear()
+    for frame in frames:
         copied = next((each for each in gc.get_referents(frame) if type(each) is dict), None)
         if copied is not None and sys.getrefcount(copied) == _ONE_HOLDER:
             frame.f_locals  # noqa: B018
@@ -743,8 +734,7 @@ def _clear_frames_of_the_close(
         fresh = [frame for frame in kept if placed.get(frame) and frame not in done and _has_ended(frame)]
         if not fresh:
             return unplaced
-        for frame in fresh:
-            _clear(frame)
+        _clear(fresh)
         done.update(fresh)
         watched.look_again()
 
@@ -975,8 +965,8 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
     place each time. A retry loop that puts a new object in a variable on
     each pass, or waits inside a ``with`` block it entered on that pass (whose
     exit is a new object), looks like that one, so only the bound stops it. A
-    loop whose progress is inside an object, such as a pool it empties, is
-    stopped here."""
+    loop whose progress is inside an object, such as a pool it empties, or
+    whose new object is an error (:func:`_identity_of`), is stopped here."""
     stops = []
     for step in _suspended_chain(returned):
         if step is not None and (frame := _frame_of(step)) is not None:
