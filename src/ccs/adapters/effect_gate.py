@@ -544,8 +544,16 @@ def _place(frame: types.FrameType, placed: dict[types.FrameType, bool | None]) -
     return ran_here
 
 
+# An error class can override what the walk below reads, and an override may
+# raise or never end, so each is read through BaseException's own descriptor.
+_CAUSE, _CONTEXT, _TRACEBACK = (
+    BaseException.__dict__[name] for name in ("__cause__", "__context__", "__traceback__")
+)
+_GROUPED = BaseExceptionGroup.__dict__["exceptions"]
+
+
 def _frames_of(error: BaseException) -> Iterator[types.FrameType]:
-    trace = error.__traceback__
+    trace = _TRACEBACK.__get__(error)
     while trace is not None:
         yield trace.tb_frame
         trace = trace.tb_next
@@ -564,8 +572,8 @@ def _chained_errors(error: BaseException) -> Iterator[BaseException]:
             continue
         seen.add(id(current))
         yield current
-        grouped = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
-        pending.extend(e for e in (current.__cause__, current.__context__, *grouped) if e is not None)
+        grouped = _GROUPED.__get__(current) if issubclass(type(current), BaseExceptionGroup) else ()
+        pending.extend(e for e in (_CAUSE.__get__(current), _CONTEXT.__get__(current), *grouped) if e is not None)
 
 
 def _is_cleanup_failure(error: BaseException) -> bool:
@@ -576,10 +584,12 @@ def _is_cleanup_failure(error: BaseException) -> bool:
     ``CancelledError`` comes from the cleanup itself, such as one that
     awaits a cancelled future. Any other ``BaseException``, such as
     ``KeyboardInterrupt`` or ``SystemExit``, propagates. ``asyncio`` is looked
-    up, not imported: no ``CancelledError`` exists unless it was imported."""
+    up, not imported: no ``CancelledError`` exists unless it was imported.
+    The error's own type is tested, since its class can override
+    ``__class__``."""
     asyncio = sys.modules.get("asyncio")
-    cancelled = asyncio is not None and isinstance(error, asyncio.CancelledError)
-    return isinstance(error, Exception) or cancelled
+    cancelled = asyncio is not None and issubclass(type(error), asyncio.CancelledError)
+    return issubclass(type(error), Exception) or cancelled
 
 
 _LAZY_RETURNED = (

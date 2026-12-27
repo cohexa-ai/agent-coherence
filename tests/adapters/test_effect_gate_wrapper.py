@@ -2828,6 +2828,41 @@ def test_a_cleanup_error_whose_causes_form_a_cycle_is_refused() -> None:
     assert (str(refused), str(refused.__cause__)) == (_closed_text("coroutine"), "first")
 
 
+_ERROR_ATTRIBUTES = ["__cause__", "__context__", "__traceback__", "__class__"]
+
+
+def _error_whose_attribute_raises(attribute: str, reads: list[str]) -> BaseException:
+    """An error of a class that overrides ``attribute`` with a property that
+    raises, as a wrapper around another library's error can."""
+
+    def read(error: BaseException) -> object:
+        reads.append(attribute)
+        raise KeyError(attribute)
+
+    if attribute == "exceptions":
+        return type("Group", (ExceptionGroup,), {attribute: property(read)})("cleanup failed", [ValueError("one")])
+    return type("Failure", (ValueError,), {attribute: property(read)})("cleanup failed")
+
+
+@pytest.mark.parametrize("attribute", [*_ERROR_ATTRIBUTES, "exceptions"])
+@pytest.mark.parametrize("cleanup", [_raises, _raises_from], ids=["the-close-error", "its-cause"])
+def test_an_error_class_that_overrides_what_the_gate_reads_cannot_replace_the_refusal(
+    cleanup: Callable[[BaseException], Coroutine[Any, Any, None]], attribute: str
+) -> None:
+    """The gate reads an error's chain, its frames and its class as Python
+    stores them, so no code of the error's class runs in place of the
+    refusal."""
+    reads: list[str] = []
+    lazy = _started_coroutine(cleanup(_error_whose_attribute_raises(attribute, reads)))
+
+    try:
+        outcome = str(_refusal_of(lazy))
+    except KeyError as replaced:  # kept as text: pytest cannot print this chain
+        outcome = repr(replaced)
+
+    assert (outcome, reads) == (_closed_text("coroutine"), [])
+
+
 def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() -> None:
     """The gate reads the frames of what it closes, and drops them inside
     the call: what the closed coroutine's frame held is released there, not
@@ -3529,10 +3564,16 @@ class _Cancelled(BaseException):
     """A ``BaseException`` that is neither an interrupt nor ``CancelledError``."""
 
 
+class _ClaimsToBeAnException(BaseException):
+    """An interrupt whose ``__class__`` names an ordinary error."""
+
+    __class__ = ValueError  # type: ignore[assignment]
+
+
 @pytest.mark.parametrize(
     "interrupt",
-    [KeyboardInterrupt, lambda: SystemExit(1), _Cancelled],
-    ids=["keyboard-interrupt", "system-exit", "other-base-exception"],
+    [KeyboardInterrupt, lambda: SystemExit(1), _Cancelled, _ClaimsToBeAnException],
+    ids=["keyboard-interrupt", "system-exit", "other-base-exception", "claims-to-be-an-exception"],
 )
 def test_an_interrupt_in_a_returned_generators_cleanup_propagates_as_itself(
     interrupt: Callable[[], BaseException],
