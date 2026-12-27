@@ -590,9 +590,8 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     # the version answers "is this value still current", the generation answers
     # "is the grant it was read under still standing". Both are what swg_gate
     # re-checks before an irreversible external action. ``null`` means the
-    # coordinator did not confirm one: a peer's commit left this view invalid,
-    # the read was degraded, or the coordinator reports no generations. A later
-    # swg_gate refuses it with missing_comparand and says how to recover.
+    # coordinator did not confirm one for this read; swg_gate refuses it with
+    # missing_comparand.
     structured = {
         "content": text,
         "version": version,
@@ -655,9 +654,8 @@ def _do_gate(
         # An explicit null (the schema refuses an omitted argument), so there is
         # nothing to verify. A stale_view deny here would name no end: on a
         # coordinator that reports no generations a reacquire never clears it.
-        # The detail is the whole recovery and says when to stop. It names the
-        # read the agent decided from because this check cannot see which read
-        # a pair came from: a newer read's pair proceeds.
+        # The detail names the read the agent decided from because this check
+        # cannot see which read a pair came from: a newer read's pair proceeds.
         return _client_error_result(
             "missing_comparand",
             "reread",
