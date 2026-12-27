@@ -4347,6 +4347,50 @@ def test_a_future_a_task_or_a_plain_value_is_not_refused(shape: str) -> None:
         loop.close()
 
 
+class _FlaggedAsAFuture:
+    """An awaitable whose class declares the flag ``asyncio.isfuture`` reads."""
+
+    _asyncio_future_blocking: bool | None = False
+
+    def __await__(self) -> Any:  # pragma: no cover - never awaited
+        yield
+
+
+class _FlaggedAsNoFuture(_FlaggedAsAFuture):
+    """``None`` in that flag is how a class says it is not a future."""
+
+    _asyncio_future_blocking = None
+
+
+class _FlaggedOnTheInstance:
+    """Only the class counts, so that a mock is not taken for a future."""
+
+    def __init__(self) -> None:
+        self._asyncio_future_blocking = False
+
+    def __await__(self) -> Any:  # pragma: no cover - never awaited
+        yield
+
+
+@pytest.mark.parametrize(
+    ("make", "is_future"),
+    [(_FlaggedAsAFuture, True), (_FlaggedAsNoFuture, False), (_FlaggedOnTheInstance, False)],
+    ids=["false", "none", "on-the-instance"],
+)
+def test_the_gate_and_asyncio_agree_on_what_a_future_is(make: Callable[[], object], is_future: bool) -> None:
+    """The gate reads the flag without importing ``asyncio``: what
+    ``asyncio.isfuture`` accepts is not refused, and any other awaitable is."""
+    returned = make()
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+    assert asyncio.isfuture(returned) == is_future
+    if is_future:
+        record = gate(stub, "p", decide=lambda d: "send", effect=lambda d: returned, **_KEYS)
+        assert (type(record), record.state) == (EffectRecord, "unknown")
+    else:
+        assert str(_refusal_of(returned)) == _may_still_run_text(type(returned).__name__)
+
+
 @pytest.mark.parametrize(
     ("make", "start", "cause", "kind"),
     [
