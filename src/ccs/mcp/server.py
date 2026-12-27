@@ -82,7 +82,7 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "stale-write-guard-fs"
 
-# The honesty ceiling (origin §5 / R5): the server-level instructions, the
+# The honesty ceiling: the server-level instructions, the
 # per-tool descriptions, and the deny ``structuredContent`` together bound what
 # may be claimed. Annotations are untrusted hints; this prose is not. Claude
 # Code cuts server instructions at 4,096 characters, 2,048 before 2.1.296, so
