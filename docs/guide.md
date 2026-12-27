@@ -10857,11 +10857,13 @@ a reference the function kept. One that was started gets `GeneratorExit` at
 each point its cleanup stops, up to eight times in all, so its cleanup ends
 inside `gate()` but need not complete. A cleanup that catches it and retries
 in a loop repeats its work there. `gate()` stops once a pass leaves the
-cleanup's variables holding the same objects, even when it changed what is in
-one, such as a list it empties. A loop that puts a new object in a variable
-on each pass, such as one that counts its attempts, gets all eight. So does
-one that waits inside a `with` block it enters on each pass, such as
-`contextlib.suppress`.
+cleanup holding the same objects, even when it changed what is in one, such as
+a connection pool it empties. A loop gets all eight when it puts a new object
+in a variable on each pass, such as one that counts its attempts; when it
+waits inside a `with` block it enters on each pass, such as
+`contextlib.suppress`; or when it holds a list, a dict, a tuple or another
+object Python makes no weak reference to, since `gate()` would have to keep
+that object alive to know it again.
 
 The `TypeError` says that `gate()` closed the object, or that some of it may
 still be running, with the error that stopped the close as its `__cause__` if
@@ -10871,7 +10873,7 @@ itself. It says the second when:
 
 - another thread or task is running the object, or it has a step in flight;
 - its cleanup keeps catching `GeneratorExit`: it stopped where it had stopped
-  before, its variables holding the same objects, or it caught the eighth;
+  before, holding the same objects, or it caught the eighth;
 - it has only `__await__`, so there is nothing `gate()` can close;
 - a coroutine or generator it was awaiting did not end. Python closes an
   awaited one only once, so one the effect also kept a reference to is still
@@ -10895,11 +10897,13 @@ the function kept none, though an event loop can take over an async generator
 and end it later. If the function kept one, the error can hold it too, through
 `effect`. So before you settle, make sure it cannot run: join the thread or
 await the task that runs it, leave the handler that caught the error, and drop
-every reference to the object, to what it awaited and to the error. In an event
-loop, also wait until the loop has ended what it took over, at the latest when
-`asyncio.run()` has returned. Then call `gc.collect()` until it returns 0: an
-object dropped in the middle of its cleanup can leave what it awaited in a
-reference cycle, and collecting one can uncover the next.
+every reference to the object, to what it awaited and to the error. Then call
+`gc.collect()` several times: an object dropped in the middle of its cleanup
+can leave what it awaited in a reference cycle, and collecting one can uncover
+the next, even after a call that returned 0. A collection can also hand an
+async generator to a running event loop, so let the loop run after each call,
+or do this once `asyncio.run()` has returned. Only the end of the process that
+called `effect` rules out all of it.
 
 Work the object or its cleanup handed to a task, a thread or an executor runs
 on either way. So can what `gate()` does not see, whichever text you get:
@@ -10914,6 +10918,9 @@ on either way. So can what `gate()` does not see, whichever text you get:
   error the cleanup caught and kept, or a call another thread made;
 - one that was first awaited while Python dropped a coroutine in the middle of
   its cleanup, by a call that cleanup made and that has since ended;
+- one that the cleanup of a coroutine the object awaited reached through an
+  attribute, a global or a call, as in `await self.closing`, when the same
+  `GeneratorExit` ended both the object and that coroutine;
 - one reached through an object that is neither a coroutine nor a generator,
   such as `map` or a wrapper class with its own iterator.
 
@@ -10927,13 +10934,22 @@ stays pending once `gate()` ends it.
 An error the cleanup raised keeps the frames it passed through. `gate()`
 clears those that ran under its close, so what only their locals held ends
 there, and leaves alone those of an error other code raised and still holds.
-When the cleanup raised nothing, it clears only the frame of a coroutine it
-was awaiting that Python dropped in the middle of its cleanup, so that what
-that one awaited ends there too. One limit: Python does not record when a
-frame ran. If the object, or a worker its cleanup ran, raised an error before
-the close and the cleanup raises it again or raises from it, that error's
-frames are cleared too, and an object only they held is finalized inside
-`gate()`.
+When the cleanup raised nothing, it clears at most the frames of what Python
+dropped during the close, so that what those awaited ends there too. A dict
+that `locals()` returned and your code kept stays as it was. One limit: Python
+does not record when a frame ran. If the object, or a worker its cleanup ran,
+raised an error before the close and the cleanup raises it again or raises
+from it, that error's frames are cleared too, and an object only they held is
+finalized inside `gate()`.
+
+To see whether a coroutine the object awaited has ended, `gate()` can keep
+that one's variables until the close is over. It does so when a variable of
+the object, or something else, still refers to the coroutine after it ended,
+or when Python dropped it in the middle of its cleanup. What is freed there
+only when its last reference goes, such as the lock on an open file, is then
+freed after the caller's cleanup, and a cleanup that waits for it without a
+timeout never returns. What the coroutine releases in a `with` block is
+released in time.
 
 The function, and the object while `gate()` ended it, may have done work, so
 the record stays `unknown`: settle it by what the effect's target shows, as
