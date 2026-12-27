@@ -2329,6 +2329,161 @@ def test_a_cleanup_that_suspends_eight_more_times_is_refused_as_ignoring_generat
     assert str(refused) == _may_still_run_text(type(kept).__name__)
 
 
+async def _resends_on_every_exit(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        while True:
+            try:
+                await _pause()
+            except GeneratorExit:
+                ran.append("sent")
+
+
+async def _resends_on_every_exit_async(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        while True:
+            try:
+                await _pause()
+            except GeneratorExit:
+                ran.append("sent")
+
+
+def _resends_on_every_exit_sync(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        while True:
+            try:
+                yield
+            except GeneratorExit:
+                ran.append("sent")
+
+
+def _resends_where_it_started(ran: list[str]) -> Iterator[None]:
+    while True:
+        try:
+            yield
+        except GeneratorExit:
+            ran.append("sent")
+
+
+async def _resends_through_a_new_coroutine(ran: list[str]) -> None:
+    async def attempt() -> None:
+        await _pause()
+
+    try:
+        await _pause()
+    finally:
+        while True:
+            try:
+                await attempt()
+            except GeneratorExit:
+                ran.append("sent")
+
+
+@pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (_resends_on_every_exit, _started_coroutine),
+        (_resends_on_every_exit_async, _started),
+        (_resends_on_every_exit_sync, _started_sync),
+        (_resends_where_it_started, _started_sync),
+        (_resends_through_a_new_coroutine, _started_coroutine),
+    ],
+    ids=["coroutine", "async-generator", "generator", "where-it-started", "new-coroutine-each-pass"],
+)
+def test_a_cleanup_that_loops_on_every_exit_is_stopped_after_one_pass(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup back at a point it stopped at, holding what it held, makes
+    no progress. Another ``GeneratorExit`` would only repeat its work, so the
+    gate stops there, as it does past the eighth."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    kept = start(make(ran))
+
+    refused = _refusal_of(kept)
+
+    assert (ran, _frame_of(kept) is not None) == (["sent"], True)
+    assert str(refused.__cause__) == f"{type(kept).__name__} ignored GeneratorExit"
+    assert str(refused) == _may_still_run_text(type(kept).__name__)
+    del kept, refused
+    gc.collect()  # its last report comes while the hook above is in place
+
+
+def test_a_cleanup_that_moves_to_its_next_stop_after_each_exit_ends_inside_the_gate() -> None:
+    """Another point with the same objects in hand is progress too."""
+    ran: list[str] = []
+
+    def body() -> Iterator[None]:
+        with contextlib.suppress(GeneratorExit):
+            yield
+        try:
+            yield
+        except GeneratorExit:
+            ran.append("first")
+        try:
+            yield
+        except GeneratorExit:
+            ran.append("second")
+
+    refused = _refusal_of(_started_sync(body()))
+
+    assert (ran, refused.__cause__) == (["first", "second"], None)
+    assert str(refused) == _closed_text("generator")
+
+
+def test_a_cleanup_that_moves_to_its_next_item_after_each_exit_ends_inside_the_gate() -> None:
+    """The same point with another object in hand is progress: a cleanup
+    that closes several connections, and survives each one's error, goes
+    through them all."""
+    closed: list[str] = []
+
+    async def body() -> None:
+        try:
+            await _pause()
+        finally:
+            for connection in ("a", "b", "c", "d", "e"):
+                try:
+                    await _pause()
+                except GeneratorExit:
+                    closed.append(connection)
+
+    refused = _refusal_of(_started_coroutine(body()))
+
+    assert (closed, refused.__cause__) == (["a", "b", "c", "d", "e"], None)
+    assert str(refused) == _closed_text("coroutine")
+
+
+def test_a_cleanup_that_counts_its_retries_repeats_its_work_eight_times_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented limit: a loop that changes a variable on each pass
+    looks like progress, so it gets every one of the eight."""
+    ran: list[int] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def body() -> None:
+        attempts = 0
+        while True:
+            try:
+                await _pause()
+            except GeneratorExit:
+                attempts += 1
+                ran.append(attempts)
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = list(ran)
+
+    assert inside == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert str(refused) == _may_still_run_text("coroutine")
+    del refused
+    gc.collect()  # its last report comes while the hook above is in place
+
+
 def test_a_cleanup_that_catches_generator_exit_and_returns_is_ended_with_no_cause() -> None:
     """A cleanup may end by returning; that ends the object as well."""
 
@@ -3750,8 +3905,10 @@ class _CoroutineSpoof:
     def send(self, value: object) -> None:  # pragma: no cover - never sent
         return None
 
+    exits = 0
+
     def throw(self, *args: Any) -> None:
-        return None
+        self.exits += 1
 
     def close(self) -> None:  # pragma: no cover - never closed
         return None
@@ -3759,9 +3916,13 @@ class _CoroutineSpoof:
 
 def test_an_object_that_claims_to_be_a_coroutine_is_judged_by_its_own_type() -> None:
     """A look-alike's frame attribute proves nothing; it ignores every
-    ``GeneratorExit``, so the gate stops at its bound."""
-    refused = _refusal_of(_CoroutineSpoof())
+    ``GeneratorExit``, so the gate stops at its bound. With no native object
+    to read, it cannot see whether one makes progress."""
+    spoof = _CoroutineSpoof()
 
+    refused = _refusal_of(spoof)
+
+    assert spoof.exits == 8
     assert type(refused.__cause__) is RuntimeError
     assert str(refused.__cause__) == "_CoroutineSpoof ignored GeneratorExit"
     assert str(refused) == _may_still_run_text("_CoroutineSpoof")
