@@ -1464,6 +1464,67 @@ def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_name
     assert "with state confirmed that step is done" in step
 
 
+#: FROZEN (never read off the code under test): the effect_input_invalid next step.
+_INPUT_INVALID_STEP = (
+    "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
+    "and send the call again. Fire the effect only when a begin answers state unknown and "
+    "durable=true and you have not fired it yet."
+)
+
+#: FROZEN (never read off the code under test): the next step after a lost begin.
+_UNCONFIRMED_BEGIN_STEP = (
+    "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
+    "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
+    "basis. If that begin is admitted (an answer with durable and no reason), this "
+    "coordinator held no record of the key. Fire the effect only if that answer says "
+    "durable=true and you have not fired it yet; on durable=false do not fire: look for the "
+    "effect at its target first, then settle or report the key as that answer says. If it is "
+    "refused, follow that refusal's own "
+    "next step, effect_outcome_unknown included: a refusal that carries the key's state answers "
+    "from the key's record, which cannot tell this begin from an earlier begin of the same key "
+    "that may have fired the effect. If that begin answers commit_unconfirmed again, do not "
+    "fire and do not call it again: report the key to your user or host."
+)
+
+
+def _input_invalid_step(verb: str) -> str:
+    """The step an agent gets: an input outside its bounds reaches it only as
+    a raise, which a begin and a settle each answer."""
+    return effect_deny_result(EffectInputInvalid("basis", "d"), verb).structuredContent["next_step"]
+
+
+def _unconfirmed_begin_step() -> str:
+    return effect_deny_result(CommitUnconfirmed("may have landed"), "begin").structuredContent["next_step"]
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_the_input_invalid_and_lost_begin_next_steps_are_these_exact_texts(verb: str) -> None:
+    row = effect_refusal_result("effect_input_invalid", "d", {}).structuredContent["next_step"]
+
+    assert (_input_invalid_step(verb), row) == (_INPUT_INVALID_STEP, _INPUT_INVALID_STEP)
+    assert _unconfirmed_begin_step() == _UNCONFIRMED_BEGIN_STEP
+
+
+@pytest.mark.parametrize("verb", ["begin", "settle"])
+def test_the_input_invalid_step_fires_only_on_a_durable_begin(verb: str) -> None:
+    """A coordinator whose records do not survive a restart answers every
+    begin ``durable=false``. A step that let the agent fire on any begin
+    answering state unknown would fire under a record a restart may lose."""
+    step = _input_invalid_step(verb)
+
+    assert "Fire the effect only when a begin answers state unknown and durable=true" in step
+    assert "and you have not fired it yet" in step
+
+
+def test_the_lost_begin_step_fires_only_on_durable_true_and_looks_at_the_target_on_durable_false() -> None:
+    """The step states the firing rule itself rather than pointing at the
+    begin's answer or description, so it holds whatever those say."""
+    step = _unconfirmed_begin_step()
+
+    assert "Fire the effect only if that answer says durable=true and you have not fired it yet" in step
+    assert "on durable=false do not fire: look for the effect at its target first" in step
+
+
 @pytest.mark.parametrize("reason", sorted(_EFFECT_RECOVER))
 def test_no_effect_row_tells_the_agent_to_fire(reason: str) -> None:
     """Every row's next step opens with what did not happen or must not:

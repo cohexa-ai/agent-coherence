@@ -1121,7 +1121,8 @@ EFFECT_ALREADY_SETTLED_NEXT_STEP = (
 EFFECT_FIX_INPUT_RECOVER = "fix_input"
 EFFECT_INPUT_INVALID_NEXT_STEP = (
     "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
-    "and send the call again, and fire nothing until a begin answers state unknown."
+    "and send the call again. Fire the effect only when a begin answers state unknown and "
+    "durable=true and you have not fired it yet."
 )
 EFFECT_RECORD_UNSUPPORTED_NEXT_STEP = (
     "Nothing was recorded: this coordinator keeps no effect records, so it cannot record a key. "
@@ -1153,7 +1154,10 @@ EFFECT_REFUSALS: dict[str, _Terminal] = {
 # agent to a begin of the same key, whose answer is the key's record. That
 # record is the key's, not this attempt's: an effect_outcome_unknown answer
 # cannot tell this begin from an earlier one that fired, so the begin step
-# hands the agent to that refusal's own row and never reads it as proof. After
+# hands the agent to that refusal's own row and never reads it as proof. A
+# probe begin that is admitted is fired on only when it answers durable=true,
+# and the step states that rule itself, so it holds whatever the begin's own
+# texts say. After
 # a lost settle the effect already fired, so a probe begin that is admitted (or
 # refused stale, which only a key with no record can be) means the record was
 # lost, and the settle step says not to fire again. A second lost answer stops,
@@ -1164,12 +1168,15 @@ EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
         "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
         "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
         "basis. If that begin is admitted (an answer with durable and no reason), this "
-        "coordinator held no record of the key: follow that answer as any begin's. If it is "
-        "refused, follow that refusal's own next step, effect_outcome_unknown included: a "
-        "refusal that carries the key's state answers from the key's record, which cannot tell "
-        "this begin from an earlier begin of the same key that may have fired the effect. If "
-        "that begin answers commit_unconfirmed again, do not fire and do not call it again: "
-        "report the key to your user or host."
+        "coordinator held no record of the key. Fire the effect only if that answer says "
+        "durable=true and you have not fired it yet; on durable=false do not fire: look for the "
+        "effect at its target first, "
+        "then settle or report the key as that answer says. If it is refused, follow that "
+        "refusal's own next step, effect_outcome_unknown included: a refusal that carries the "
+        "key's state answers from the key's record, which cannot tell this begin from an earlier "
+        "begin of the same key that may have fired the effect. If that begin answers "
+        "commit_unconfirmed again, do not fire and do not call it again: report the key to your "
+        "user or host."
     ),
     "settle": (
         "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
