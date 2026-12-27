@@ -1,0 +1,13 @@
+{
+  "all_pass": true,
+  "baseline_checksums": {
+    "SUMMARY.md": "sha256:1f942bc2030478366825129469ec7278b2573db33c14ad76fd5f34118f865abb"
+  },
+  "broadcast_baseline_tokens": 1966080,
+  "generated_on": "2026-03-10",
+  "runs_per_strategy": 10,
+  "strategies": [
+    "broadcast",
+    "lazy"
+  ]
+}

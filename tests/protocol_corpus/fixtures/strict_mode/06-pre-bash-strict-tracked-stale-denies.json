@@ -1,0 +1,79 @@
+{
+  "name": "pre-bash-strict-tracked-stale-denies",
+  "description": "Bash command that reads a strict + tracked + preempted artifact denies the whole command. KTD-Q multi-tool coverage: this is the Bash surface for the H4 routing pattern (model routes around denied Read via `bash cat plan.md`). Wire shape: {hookSpecificOutput: deny, status: stale, stale_paths: [path]}.",
+  "setup": {
+    "tracked": [
+      "plan.md"
+    ],
+    "strict_mode": [
+      "plan.md"
+    ],
+    "files": {
+      "plan.md": "# Plan\nv1\n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+          "path": "plan.md",
+          "content_hash": "fd34c2c2ce75b1f7c8df6ff05bd1ff8b9be3a25e8bb1d76b1d3a5a78f47db59c"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "path": "plan.md",
+          "content_hash": "fd34c2c2ce75b1f7c8df6ff05bd1ff8b9be3a25e8bb1d76b1d3a5a78f47db59c"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-edit",
+        "body": {
+          "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "path": "plan.md"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/post-edit",
+        "body": {
+          "session_id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "path": "plan.md",
+          "content_hash": "ad0f2f1b1e8d8c5a8c2e6f4b0d3a7b5e9c8f1e2d3a4b5c6d7e8f9a0b1c2d3e4f",
+          "success": true
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/pre-bash",
+    "body": {
+      "session_id": "aaaaaaaa-0000-4000-8000-000000000001",
+      "command": "cat plan.md"
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "Stale read denied: plan.md was updated by agent 814dac78 at <TS>. Read plan.md again with the Read tool: the next Read returns the current version, and edits of plan.md are denied until you have read it."
+      },
+      "status": "stale",
+      "stale_paths": [
+        "plan.md"
+      ]
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

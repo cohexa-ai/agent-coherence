@@ -1,0 +1,29 @@
+{
+  "name": "effect-record-node-begin-route-does-not-exist-404",
+  "description": "ASYMMETRY. The sibling Node coordinator does not serve /hooks/effect-begin and answers 404 with the shared error envelope, sent with the harness's valid bearer so the 404 is about routing rather than auth. The day Node serves the route this row goes red.",
+  "setup": {},
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-begin",
+    "body": {
+      "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "key": "corpus-effect-key",
+      "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+      "basis": [
+        {
+          "path": "plan.md",
+          "version": 1
+        }
+      ]
+    }
+  },
+  "expected": {
+    "status": 404,
+    "body": {
+      "error": "not found"
+    }
+  },
+  "backends": [
+    "node"
+  ]
+}

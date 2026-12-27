@@ -1,0 +1,41 @@
+{
+  "name": "policy-track-checks-the-byte-cap-before-the-new-line",
+  "description": "tracked.yaml is a flow list that a new block line would break, and the new entry would also take it past the byte cap. Both backends check the cap first, so both answer 400 with the cap text, not the text about a new line.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": [
+        [
+          "[docs/old.md]\n# ",
+          1
+        ],
+        [
+          "x",
+          65515
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/track",
+    "body": {
+      "paths": [
+        "ok.md"
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": "policy YAML cap of 65536 bytes would be exceeded"
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

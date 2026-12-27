@@ -1,0 +1,115 @@
+{
+  "name": "effect-record-named-reconciler-settles-the-key",
+  "description": "SETTLED by the reconciler. The file names the reconciler's identity; that session claims its principal and settles the key another session began. The record keeps the owner and names the reconciler as the settler, both pinned verbatim.",
+  "setup": {
+    "tracked": [
+      "plan.md"
+    ],
+    "files": {
+      "plan.md": "# Plan\n",
+      ".coherence/effect-reconciler.json": "{\"format\": 1, \"reconciler\": \"637255db-866b-5c80-9db4-0afdc5898e12\"}\n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/principal/claim",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "mint_nonce": "corpus-mint-nonce-a"
+        },
+        "capture": {
+          "principal_a": "principal"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "path": "plan.md"
+        },
+        "headers": {
+          "Coherence-Caller-Principal": "${principal_a}"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/effect-begin",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "key": "corpus-effect-key",
+          "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+          "basis": [
+            {
+              "path": "plan.md",
+              "version": 1
+            }
+          ]
+        },
+        "headers": {
+          "Coherence-Caller-Principal": "${principal_a}"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/principal/claim",
+        "body": {
+          "session_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          "mint_nonce": "corpus-mint-nonce-r"
+        },
+        "capture": {
+          "principal_r": "principal"
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-settle",
+    "body": {
+      "session_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      "key": "corpus-effect-key",
+      "settled_as": "rejected",
+      "evidence_digest": "efda397f8b5a3996bc4aa081e105919fd7edc360037fa382da313ef42dc9c9c7"
+    },
+    "headers": {
+      "Coherence-Caller-Principal": "${principal_r}"
+    }
+  },
+  "ignore_keys": [
+    "begun_at",
+    "settled_at"
+  ],
+  "preserve_identity": [
+    "owner",
+    "settled_by"
+  ],
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "record": {
+        "key": "corpus-effect-key",
+        "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+        "state": "rejected",
+        "owner": "09f031b6-cb23-50a2-b7a8-b405ed3810f4",
+        "basis": [
+          {
+            "path": "plan.md",
+            "version": 1,
+            "owner_generation": null,
+            "registration": null,
+            "name_kind": "file"
+          }
+        ],
+        "begun_at": "<IGNORED>",
+        "settled_at": "<IGNORED>",
+        "settled_by": "637255db-866b-5c80-9db4-0afdc5898e12",
+        "evidence_digest": "efda397f8b5a3996bc4aa081e105919fd7edc360037fa382da313ef42dc9c9c7"
+      }
+    }
+  },
+  "backends": [
+    "python"
+  ]
+}

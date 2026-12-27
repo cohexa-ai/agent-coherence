@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.cohexa-ai/stale-write-guard-fs",
+  "title": "Agent Coherence — Stale Write Guard (FS)",
+  "description": "Coherence guard for shared files: denies stale writes so agents don't silently overwrite each other.",
+  "repository": {
+    "url": "https://github.com/cohexa-ai/agent-coherence",
+    "source": "github"
+  },
+  "version": "0.13.0",
+  "websiteUrl": "https://agent-coherence.dev",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "agent-coherence",
+      "version": "0.13.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

@@ -1,0 +1,140 @@
+# Publishes server.json to the Official MCP Registry (registry.modelcontextprotocol.io).
+#
+# Auth is GitHub OIDC rather than `mcp-publisher login github`. OIDC proves THIS
+# repository's identity, which is what grants the `io.github.cohexa-ai/*`
+# namespace. The device flow cannot: it authenticates a user through the
+# registry's GitHub App, which has no visibility into org membership, so it only
+# ever grants the personal namespace — regardless of org role or membership
+# visibility. See https://github.com/modelcontextprotocol/registry/issues/398
+name: publish-mcp-registry
+
+on:
+  # The primary trigger. `release: published` cannot be relied on here: the
+  # Release is created by release.yml with the default GITHUB_TOKEN, and GitHub
+  # suppresses events from token-created objects to prevent workflow recursion
+  # — the event simply never fires (observed on v0.13.0). workflow_run fires on
+  # the workflow's completion regardless of what token it used. release.yml
+  # orders preflight -> build -> publish-to-PyPI -> release-marks ->
+  # github-release, so its
+  # success means the version is already live on PyPI — which matters because
+  # the registry validates the package (and its `mcp-name` marker) at publish.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  # Kept for releases published by a human from the GitHub UI, where the event
+  # does fire.
+  release:
+    types: [published]
+  # Manual fallback; publishes the latest GitHub release's version.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish server.json to the MCP Registry
+    # For workflow_run, only publish after a *successful* release run — a failed
+    # or cancelled release must not push metadata for a version PyPI never got.
+    # The tag to publish is that run's head_branch, so the run must also be a
+    # tag push in this repository: a fork's pull-request run of a workflow
+    # named `release` would otherwise choose the tag.
+    if: >-
+      github.event_name != 'workflow_run' || (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # mints the OIDC token the registry authenticates with
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Which release to publish. On a release event the tag rides in on the
+      # event payload; on workflow_run it is the tag that started the
+      # release.yml run (its head_branch). Only workflow_dispatch falls back to
+      # the latest GitHub release. The latest release is never a pre-release,
+      # so resolving workflow_run that way would re-publish the previous
+      # final release after a pre-release run.
+      #
+      # Pre-releases (release.yml marks aN / bN / rcN as such) stay off the
+      # registry: the steps below are skipped for them. The tag's own name is
+      # checked as well as the flag, because only the tagged commit's
+      # release.yml sets the flag: an older commit's release.yml, or a release
+      # made by hand without the box ticked, leaves it false. A dev version
+      # fails the job, and any name but a plain final version is skipped.
+      #
+      # A final release is published only while it is the repository's latest
+      # GitHub release. release.yml marks a release Latest only when it is at
+      # or above the latest, so a fix released on an older support line is
+      # skipped and the registry keeps the newer line. A latest release that
+      # cannot be read fails the job.
+      - name: Resolve the released tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+          WORKFLOW_RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          tag="${EVENT_RELEASE_TAG:-$WORKFLOW_RUN_TAG}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          fi
+          case "$tag" in
+            *dev*)
+              echo "$tag names a development version; it is never published to the MCP Registry" >&2
+              exit 1 ;;
+          esac
+          prerelease="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q .isPrerelease)"
+          if [ "$prerelease" != "true" ] && [ "$prerelease" != "false" ]; then
+            echo "Could not tell whether $tag is a pre-release (got '$prerelease')" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+(\.[0-9]+)*(\.post[0-9]+)?$'; then
+            prerelease=true
+          fi
+          publish=true
+          if [ "$prerelease" = "true" ]; then
+            publish=false
+            echo "::notice::$tag is a pre-release; not publishing it to the MCP Registry"
+          else
+            latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+            if [ -z "$latest" ]; then
+              echo "Could not tell which release is the latest" >&2
+              exit 1
+            fi
+            if [ "$latest" != "$tag" ]; then
+              publish=false
+              echo "::notice::$tag is not the latest release ($latest); not publishing it to the MCP Registry"
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+      # The registry refuses a version it already holds, so the manifest has to
+      # track the released version rather than whatever was last committed.
+      # Both fields matter: the server version and the pypi package version.
+      - name: Sync server.json version to the released tag
+        if: steps.release.outputs.publish == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          echo "Publishing version: $version (from tag $RELEASE_TAG)"
+          jq --arg v "$version" '.version = $v | .packages[0].version = $v' server.json > server.json.tmp
+          mv server.json.tmp server.json
+
+      - name: Install mcp-publisher
+        if: steps.release.outputs.publish == 'true'
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+
+      - name: Authenticate to the registry via OIDC
+        if: steps.release.outputs.publish == 'true'
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        if: steps.release.outputs.publish == 'true'
+        run: ./mcp-publisher publish

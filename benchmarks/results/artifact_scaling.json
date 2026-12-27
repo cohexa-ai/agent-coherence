@@ -1,0 +1,47 @@
+{
+  "sweep": "artifact_size",
+  "runs_per_point": 10,
+  "strategies": [
+    "broadcast",
+    "eager",
+    "lazy"
+  ],
+  "rows": [
+    {
+      "artifact_tokens": 4096,
+      "broadcast_sync_tokens_mean": 1979596.8,
+      "eager_sync_tokens_mean": 92160.0,
+      "lazy_sync_tokens_mean": 98055.2,
+      "lazy_savings_vs_broadcast": 0.9505,
+      "lazy_savings_vs_eager": 0.0,
+      "absolute_savings_M": 1.882
+    },
+    {
+      "artifact_tokens": 8192,
+      "broadcast_sync_tokens_mean": 2636185.6,
+      "eager_sync_tokens_mean": 124108.8,
+      "lazy_sync_tokens_mean": 132871.2,
+      "lazy_savings_vs_broadcast": 0.9496,
+      "lazy_savings_vs_eager": 0.0,
+      "absolute_savings_M": 2.503
+    },
+    {
+      "artifact_tokens": 32768,
+      "broadcast_sync_tokens_mean": 6575718.4,
+      "eager_sync_tokens_mean": 315801.6,
+      "lazy_sync_tokens_mean": 341767.2,
+      "lazy_savings_vs_broadcast": 0.948,
+      "lazy_savings_vs_eager": 0.0,
+      "absolute_savings_M": 6.234
+    },
+    {
+      "artifact_tokens": 65536,
+      "broadcast_sync_tokens_mean": 11828428.8,
+      "eager_sync_tokens_mean": 571392.0,
+      "lazy_sync_tokens_mean": 620295.2,
+      "lazy_savings_vs_broadcast": 0.9476,
+      "lazy_savings_vs_eager": 0.0,
+      "absolute_savings_M": 11.208
+    }
+  ]
+}

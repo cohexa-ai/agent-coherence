@@ -1,0 +1,109 @@
+{
+  "name": "effect-record-second-begin-answers-outcome-unknown",
+  "description": "REFUSED, outcome unknown. The key was begun and never settled; a second begin of it is told the first attempt may already have fired. The refusal carries the stored record and no stale member, and stores nothing new.",
+  "setup": {
+    "tracked": [
+      "plan.md"
+    ],
+    "files": {
+      "plan.md": "# Plan\n"
+    },
+    "preflight_requests": [
+      {
+        "method": "POST",
+        "path": "/principal/claim",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "mint_nonce": "corpus-mint-nonce-a"
+        },
+        "capture": {
+          "principal_a": "principal"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/pre-read",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "path": "plan.md"
+        },
+        "headers": {
+          "Coherence-Caller-Principal": "${principal_a}"
+        }
+      },
+      {
+        "method": "POST",
+        "path": "/hooks/effect-begin",
+        "body": {
+          "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "key": "corpus-effect-key",
+          "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+          "basis": [
+            {
+              "path": "plan.md",
+              "version": 1
+            }
+          ]
+        },
+        "headers": {
+          "Coherence-Caller-Principal": "${principal_a}"
+        }
+      }
+    ]
+  },
+  "request": {
+    "method": "POST",
+    "path": "/hooks/effect-begin",
+    "body": {
+      "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "key": "corpus-effect-key",
+      "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+      "basis": [
+        {
+          "path": "plan.md",
+          "version": 1
+        }
+      ]
+    },
+    "headers": {
+      "Coherence-Caller-Principal": "${principal_a}"
+    }
+  },
+  "ignore_keys": [
+    "begun_at",
+    "settled_at"
+  ],
+  "preserve_identity": [
+    "owner"
+  ],
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": false,
+      "reason": "effect_outcome_unknown",
+      "record": {
+        "key": "corpus-effect-key",
+        "payload_digest": "34b0f1173e5ebedb8ce573cf0cef38d03671e9f155d93b833eb26732fe5458cc",
+        "state": "unknown",
+        "owner": "09f031b6-cb23-50a2-b7a8-b405ed3810f4",
+        "basis": [
+          {
+            "path": "plan.md",
+            "version": 1,
+            "owner_generation": null,
+            "registration": null,
+            "name_kind": "file"
+          }
+        ],
+        "begun_at": "<IGNORED>",
+        "settled_at": "<IGNORED>",
+        "settled_by": null,
+        "evidence_digest": null
+      },
+      "stale_members": []
+    }
+  },
+  "backends": [
+    "python"
+  ]
+}

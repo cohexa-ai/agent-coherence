@@ -1,0 +1,8 @@
+# The one package tools/check_release_tag.py imports beyond the standard
+# library, pinned so the release workflow does not run whatever version PyPI
+# serves on release day. The build job runs the tag check before it builds
+# what is published, and the release-marks job runs it with a GitHub token.
+#
+# After changing the pin, regenerate the hash-pinned file:
+#    uv pip compile --generate-hashes --python-version 3.11 --python-platform x86_64-unknown-linux-gnu .github/requirements/release-tag.in -o .github/requirements/release-tag.txt
+packaging==26.2

@@ -1,0 +1,82 @@
+{
+  "name": "effect-record-status-says-a-reconciler-is-named-never-which",
+  "description": "STATUS. The workspace holds .coherence/effect-reconciler.json naming a reconciler, so the default /status tier reports effect_reconciler_named true; no tier names the identity. The body is otherwise the empty-workspace body warn_mode/08 pins with the flag false, with the same keys ignored, so the two rows differ only in the file and the flag.",
+  "setup": {
+    "files": {
+      ".coherence/effect-reconciler.json": "{\"format\": 1, \"reconciler\": \"637255db-866b-5c80-9db4-0afdc5898e12\"}\n"
+    }
+  },
+  "request": {
+    "method": "GET",
+    "path": "/status"
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "auth_401_total": 0,
+      "caller_principal_absent_total": 0,
+      "caller_principal_refused_total": 0,
+      "cold_start_duration_ms": 0,
+      "coordinator_backend": "python",
+      "coordinator_pid": "<PID>",
+      "coordinator_root": ".",
+      "coordinator_uptime_s": "<UPTIME>",
+      "coordinator_uptime_seconds": "<UPTIME>",
+      "coordinator_version": "<IGNORED>",
+      "detail": "minimal",
+      "effect_fence_holds_total": 0,
+      "effect_reconciler_named": true,
+      "endpoint_counters": "<IGNORED>",
+      "fold_profile": "<IGNORED>",
+      "fold_table_unicode": "<IGNORED>",
+      "fresh_shared_hash_mismatch_total": 0,
+      "handler_concurrency_overflows_total": 0,
+      "handoff_giver_denials_total": 0,
+      "in_flight_drain_timed_out": false,
+      "intra_task_acquire_release_total": 0,
+      "policy_summary": {
+        "coordinator_root": ".",
+        "default_pattern_count": "<IGNORED>",
+        "ignored_pattern_count": 0,
+        "rejected_pattern_count": 0,
+        "strict_mode_pattern_count": 0,
+        "user_added_pattern_count": 0
+      },
+      "pre_edit_commit_landing": true,
+      "pre_edit_if_unheld": true,
+      "pre_edit_other_holder_denials_total": 0,
+      "pre_edit_commit_landing_refusals_total": 0,
+      "commit_landing_expired_admits_total": 0,
+      "registry_schema_version": 11,
+      "sessions": "<IGNORED>",
+      "shared_foreign_lag_suppressed_total": 0,
+      "stale_warning_emitted_total": 0,
+      "stale_warning_reread_total": 0,
+      "strict_mode_denials_total": 0,
+      "strict_mode_routed_around_via_bash_total": 0,
+      "sweep_reclaims_by_trigger": {
+        "reclaim_heartbeat": 0,
+        "reclaim_max_hold": 0
+      },
+      "sweep_reclaims_total": 0,
+      "audit_log_mode_drift_total": 0,
+      "tracked_artifacts": "<IGNORED>",
+      "watchdog_late_aborts_total": 0,
+      "watchdog_late_completion_total": 0,
+      "watchdog_queue_overflows_total": 0,
+      "watchdog_timeouts_total": 0
+    }
+  },
+  "backends": [
+    "python"
+  ],
+  "ignore_keys": [
+    "tracked_artifacts",
+    "sessions",
+    "default_pattern_count",
+    "endpoint_counters",
+    "coordinator_version",
+    "fold_profile",
+    "fold_table_unicode"
+  ]
+}

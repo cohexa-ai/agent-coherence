@@ -1,0 +1,41 @@
+{
+  "name": "policy-track-refuses-a-file-larger-than-the-byte-cap",
+  "description": "tracked.yaml is 65537 bytes, one past the 64 KiB read cap, so it loads as no entries. Both backends answer 400 naming the file and the cap, and write nothing.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": [
+        [
+          "- \"docs/**\"\n# ",
+          1
+        ],
+        [
+          "x",
+          65522
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/track",
+    "body": {
+      "paths": [
+        "ok.md"
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": ".coherence/tracked.yaml is larger than 65536 bytes, so it loads as no entries; nothing was written. Remove entries until it is smaller, then retry."
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}
