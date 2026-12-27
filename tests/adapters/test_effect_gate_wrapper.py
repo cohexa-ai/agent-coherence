@@ -4328,6 +4328,46 @@ class _Cancelled(BaseException):
     """A ``BaseException`` that is neither an interrupt nor ``CancelledError``."""
 
 
+class _TrioCancelled(BaseException):
+    """What ``trio.Cancelled`` is: a ``BaseException`` that trio alone makes."""
+
+
+def _cleanup_cancelled_by_trio() -> Iterator[None]:
+    try:
+        yield
+    finally:
+        raise _TrioCancelled
+
+
+def test_a_trio_cancellation_in_a_cleanup_is_the_cause_of_the_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gate awaits nothing, so a cancellation raised here comes from the
+    cleanup, whichever library raised it. A stand-in module: trio is no
+    dependency, and offers no way to make a ``Cancelled``."""
+    trio = types.ModuleType("trio")
+    trio.Cancelled = _TrioCancelled  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "trio", trio)
+
+    refused = _refusal_of(_started_sync(_cleanup_cancelled_by_trio()))
+
+    assert (type(refused.__cause__), str(refused)) == (_TrioCancelled, _closed_text("generator"))
+
+
+@pytest.mark.parametrize("trio", [None, types.ModuleType("trio")], ids=["not-imported", "without-the-class"])
+def test_an_error_that_only_looks_like_a_trio_cancellation_propagates_as_itself(
+    trio: types.ModuleType | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class is looked up in the ``trio`` the program imported, never
+    matched by name and never imported here."""
+    monkeypatch.setitem(sys.modules, "trio", trio)
+    lazy = _started_sync(_cleanup_cancelled_by_trio())
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+    with pytest.raises(_TrioCancelled):
+        gate(stub, "p", decide=lambda d: "send", effect=lambda d: lazy, **_KEYS)
+
+    assert sys.modules["trio"] is trio
+
+
 class _ClaimsToBeAnException(BaseException):
     """An interrupt whose ``__class__`` names an ordinary error."""
 

@@ -10862,7 +10862,9 @@ attempts, gets all eight.
 
 The `TypeError` says that `gate()` closed the object, or that some of it may
 still be running, with the error that stopped the close as its `__cause__` if
-one did. It says the second when:
+one did. That is any `Exception`, `asyncio.CancelledError` or `trio.Cancelled`
+its cleanup raised; anything else, such as `KeyboardInterrupt`, reaches you as
+itself. It says the second when:
 
 - another thread or task is running the object, or it has a step in flight;
 - its cleanup keeps catching `GeneratorExit`: it stopped where it had stopped

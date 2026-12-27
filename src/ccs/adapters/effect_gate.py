@@ -651,20 +651,23 @@ def _chained_errors(error: BaseException) -> Iterator[BaseException]:
         pending.extend(e for e in (_CAUSE.__get__(current), _CONTEXT.__get__(current), *grouped) if e is not None)
 
 
+_CANCELLATIONS = (("asyncio", "CancelledError"), ("trio", "Cancelled"))
+"""Each library's cancellation: the module and the class, by name."""
+
+
 def _is_cleanup_failure(error: BaseException) -> bool:
     """Whether ``error``, raised while closing what ``effect`` returned, is
-    the effect's own cleanup failing: any ``Exception``, or a
-    ``CancelledError``. ``gate()`` is a plain call that awaits nothing, so
-    no cancellation of the caller's task can reach it here; a
-    ``CancelledError`` comes from the cleanup itself, such as one that
-    awaits a cancelled future. Any other ``BaseException``, such as
-    ``KeyboardInterrupt`` or ``SystemExit``, propagates. ``asyncio`` is looked
-    up, not imported: no ``CancelledError`` exists unless it was imported.
-    The error's own type is tested, since its class can override
-    ``__class__``."""
-    asyncio = sys.modules.get("asyncio")
-    cancelled = asyncio is not None and issubclass(type(error), asyncio.CancelledError)
-    return issubclass(type(error), Exception) or cancelled
+    the effect's own cleanup failing: any ``Exception``, or a cancellation.
+    ``gate()`` is a plain call that awaits nothing, so no cancellation of the
+    caller's task or scope can reach it here; one comes from the cleanup
+    itself, such as a cleanup that awaits a cancelled future. Any other
+    ``BaseException``, such as ``KeyboardInterrupt`` or ``SystemExit``,
+    propagates. A library is looked up, not imported: none of its
+    cancellations exists unless the program imported it. The error's own
+    type is tested, since its class can override ``__class__``."""
+    loaded = ((sys.modules.get(module), name) for module, name in _CANCELLATIONS)
+    failures = (getattr(module, name, None) for module, name in loaded)
+    return issubclass(type(error), (Exception, *(kind for kind in failures if isinstance(kind, type))))
 
 
 _LAZY_RETURNED = (
