@@ -475,7 +475,7 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     ``returned`` is dropped before the raise: held by nothing else, it runs
     its last ``GeneratorExit`` handler here, not when the refusal goes. The
     close's error keeps this frame too, and dropping it here leaves no
-    reference cycle, so a caller that drops the refusal drops it all.
+    reference cycle of the gate's own.
     """
     returned = effect(decision)
     exits_of = _exits_for(returned)
@@ -500,12 +500,12 @@ def _close_lazy(
 
     That error keeps the frames of the cleanup, and what their locals hold,
     such as an inner coroutine the cleanup started. So the frames that ran
-    under this close are cleared (:func:`_clear_frames_of_the_close`), which
-    ends what they hold here rather than when the caller drops the error. A
-    close that raised nothing leaves them alone, since only other code can
-    still hold them. The close is a function of its own because its frame
-    marks what ran under it: an error the ``effect`` call raised earlier ran
-    under :func:`_run_effect` too.
+    under this close are cleared (:func:`_clear_frames_of_the_close`), as far
+    as the gate can tell which did. That ends what they hold here rather than
+    when the caller drops the error. A close that raised nothing leaves them
+    alone, since only other code can still hold them. The close is a function
+    of its own because its frame marks what ran under it: an error the
+    ``effect`` call raised earlier ran under :func:`_run_effect` too.
     """
     watched = _Watched(returned)
     placed = {sys._getframe(): True, sys._getframe(1): None}
@@ -951,8 +951,8 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
     each pass, or waits inside a ``with`` block it entered on that pass (whose
     exit is a new object), looks like that one, so only the bound stops it. A
     loop whose progress is inside an object, such as a pool it empties, or
-    whose new object is an error that does not keep the one before
-    (:func:`_identity_of`), is stopped here."""
+    whose new object is an error, known by its address alone
+    (:func:`_identity_of`), is mostly stopped here."""
     stops = []
     for step in _suspended_chain(returned):
         if step is not None and (frame := _frame_of(step)) is not None:
@@ -964,8 +964,8 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
 def _held_by(step: object) -> Iterator[object]:
     """Each object ``step`` refers to, its local variables among them, with
     what a step such as ``asend()`` drives in place of the step. Left out are
-    what ``step`` awaits and its frame: a loop that awaits a new coroutine on
-    each pass has a new one of both."""
+    what ``step`` awaits, since a loop can await a new coroutine on each pass,
+    and its frame, which takes no weak reference and so would look new."""
     left_out = {id(_awaited_by(step)), id(_frame_of(step))}
     held = [each for each in _variables_of(step) if id(each) not in left_out]
     return itertools.chain.from_iterable(gc.get_referents(each) if _is_step(each) else [each] for each in held)
