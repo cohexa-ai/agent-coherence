@@ -385,9 +385,6 @@ def test_the_headline_example_runs_and_records_each_input_with_its_registration(
 _WITH_A_KEY_HEADING = "#### With a key"
 _NOT_DURABLE_ROW = "| admitted a record that would not survive a coordinator restart"
 _HELD_RECORDED_ROW = "| `recorded` | the key has a record."
-_LOOK_AT_THE_TARGET = "look for the effect at its target, whatever key it went under, before any settle"
-
-
 def _with_a_key(guide: str) -> str:
     """The API reference's keyed ``gate()`` subsection, up to the next heading."""
     assert f"\n{_WITH_A_KEY_HEADING}\n" in guide, "the guide has no keyed gate() subsection"
@@ -395,41 +392,95 @@ def _with_a_key(guide: str) -> str:
     return re.split(r"\n#{2,4} ", body, maxsplit=1)[0]
 
 
+# The words both admission rows share, frozen here, so a change inside them
+# fails each pin below.
+_LOOK_AT_THE_TARGET_FIRST = (
+    "look for the effect at its target, whatever key it went under, before any settle: settle "
+    "`confirmed` if it is there, `rejected` only if the target shows it did not "
+    "happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), "
+    "and when you cannot tell, leave the key `unknown`, do not run the effect, "
+    "with a key or without one, on this store or another, and report the key. "
+    "The named reconciler settles it when one is named, this volume otherwise."
+)
+
+
 @pytest.mark.parametrize(
-    ("prefix", "then"),
+    ("prefix", "expected"),
     [
         (
             _NOT_DURABLE_ROW,
-            "Only after a `rejected` settle, re-decide under a new key on a durable store: this one admits every "
-            "key without a durable record",
+            "| admitted a record that would not survive a coordinator restart (`durable` false; see "
+            "[Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the "
+            "`EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that "
+            f"admits the key may have lost an earlier attempt under it, so {_LOOK_AT_THE_TARGET_FIRST} Only after a `rejected` settle, re-decide under a "
+            "new key on a durable store: every admission here is non-durable |",
         ),
-        (_HELD_RECORDED_ROW, "Only after a `rejected` settle, reacquire, re-decide and use a new key"),
+        (
+            _HELD_RECORDED_ROW,
+            "| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call "
+            "began it and the effect did not run. A store that admits a held member, such as one restored "
+            "from an older copy, may have lost an earlier attempt under the key, so "
+            f"{_LOOK_AT_THE_TARGET_FIRST} Only after a `rejected` settle, reacquire, "
+            "re-decide and use a new key; when the admission's `durable` is false, use it on a durable "
+            "store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow "
+            "that reason's row |",
+        ),
     ],
     ids=["not-durable", "admitted-under-a-hold"],
 )
 def test_a_keyed_admission_the_effect_did_not_run_under_is_reconciled_at_the_target_first(
-    guide: str, prefix: str, then: str
+    guide: str, prefix: str, expected: str
 ) -> None:
     """A begin admitted without durability, or under a HOLD, is this call's
     record, and the effect did not run. The store that admitted it may have
-    lost an earlier attempt that fired, so neither row sends a reader to
-    settle ``rejected``, or to a new key, before looking at the target."""
+    lost an earlier attempt that fired, so each row sends a reader to the
+    target before any settle, and to a new key only after a ``rejected``
+    one. Pinned whole, so no settle can be added to either row."""
     (row,) = _rows_starting(_with_a_key(guide), prefix)
-    for words in (
-        "the effect did not run",
-        "may have lost an earlier attempt under",
-        _LOOK_AT_THE_TARGET,
-        "settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen",
-        "when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, "
-        "on this store or another, and report the key",
-        "The named reconciler settles it when one is named",
-        _REJECTED_LINK,
-        then,
-    ):
-        assert words in row, words
-    before_the_check = row[: row.index(_LOOK_AT_THE_TARGET)]
-    assert "rejected" not in before_the_check and "new key" not in before_the_check
-    assert "settle it `rejected`" not in row and "settle it rejected" not in row
+
+    assert row == expected
+
+
+_LAZY_EFFECT_LEAD = "`effect` must do its work when called."
+
+
+def test_the_keyed_gate_says_what_it_ends_of_a_lazy_effect_and_what_may_still_run(guide: str) -> None:
+    """Pinned whole: what ``gate()`` ends of a lazy object, what it cannot
+    end, and how to settle after either, so neither an absolute ("never
+    runs") nor a settle that skips the wait passes."""
+    assert _paragraph_starting(_with_a_key(guide), _LAZY_EFFECT_LEAD) == (
+        "`effect` must do its work when called. A coroutine, generator or async "
+        "generator function is refused with `TypeError` before anything is read, "
+        "so no key is begun. A plain function that returns a coroutine, a "
+        "generator, an async generator or another awaitable was called after the "
+        "begin: `gate()` ends what it returned and raises `TypeError`. An object "
+        "nothing has started runs none of its body, not even later from a "
+        "reference the function kept. One that was started gets `GeneratorExit` "
+        "at each point its cleanup stops, up to eight times in all, so its cleanup "
+        "ends inside `gate()` but need not complete. `gate()` can end only what it "
+        "can close: an object another thread or task is running or that has a "
+        "step in flight, one whose cleanup still catches `GeneratorExit` after the "
+        "eighth, or an awaitable with only `__await__` may run more after `gate()` "
+        "raised. The `TypeError` then says it may still be running, with the "
+        "error that stopped the close as its `__cause__` if one did. When nothing "
+        "else runs such an object, the code that handles its next `GeneratorExit` "
+        "runs when its last reference goes, which can be when the caller drops "
+        "the error, or later. So before you settle, make sure it cannot run: join "
+        "the thread or await the task that runs it, leave the handler that caught "
+        "the error, and drop every reference to the object and to the error. Work "
+        "the object or its cleanup handed to a task, a thread or an executor runs "
+        "on either way, and so can an inner coroutine the effect awaited and also "
+        "kept a reference to. A future or a task, anything `asyncio.isfuture` "
+        "accepts, is not refused, since its work is already on its way; any other "
+        "awaitable handle, such as another framework's future, is refused as one "
+        "that may still be running. A lazy object that is not awaitable, such as "
+        "an iterator that is not a generator, is not seen, and a task that was "
+        "driving a coroutine the function returned fails or stays pending once "
+        "`gate()` ends it. The function, and the object while `gate()` ended it, "
+        "may have done work, so the record stays `unknown`: settle it by what the "
+        "effect's target shows, as any other `unknown` record, `rejected` only if "
+        "the target shows it did not happen and cannot still happen."
+    )
 
 
 def test_the_keyed_gate_subsection_tells_a_reader_to_branch_on_the_answer(guide: str) -> None:
