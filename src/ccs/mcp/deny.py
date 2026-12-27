@@ -911,7 +911,7 @@ _WRITE_UNRECOGNIZED = _Terminal(
 
 def write_deny_result(exc: BaseException, on_held: OnHeld) -> CallToolResult:
     """:func:`deny_result` for ``swg_write``: its own row where one differs,
-    else the shared row, with a next step added to the generic
+    else the shared row, with the write's own next step for the generic
     ``internal_error``. ``on_held`` is the server's mode, ``"refuse"`` or
     ``"displace"``; only the row for a coordinator that is gone reads it."""
     terminal = _write_terminal(exc, on_held)
@@ -1295,11 +1295,12 @@ EFFECT_INPUT_INVALID_NEXT_STEP = (
 # input, but no other version is true of it, and a begin without it is admitted
 # as if nothing had been left out.
 EFFECT_UNMANAGED_INPUT_NEXT_STEP = (
-    "Do not fire the effect: nothing was recorded. An input at version 0 is not managed, so the "
-    "coordinator does not check it and no begin accepts it. Do not change its version, and do not "
-    "leave it out on your own: report it to your user or host, and send the begin again without it "
-    "only if they say so. An empty basis is refused, so if it is your only input, ask them which "
-    "managed file to swg_read and pass instead."
+    "Do not fire the effect: nothing was recorded. If no swg_read returned this version 0, swg_read "
+    "the path, decide again from what it returns, and begin again with that. An input that swg_read "
+    "returned at version 0 is not managed, so the coordinator does not check it and no begin accepts "
+    "it. Do not change its version, and do not leave it out on your own: report it to your user or "
+    "host, and send the begin again without it only if they say so. An empty basis is refused, so if "
+    "it is your only input, ask them which managed file to swg_read and pass instead."
 )
 # The settle's own words for the same row: the effect has fired by then, so the
 # begin's closing rule does not fit it.
@@ -1397,7 +1398,7 @@ EFFECT_UNCONFIRMED_NEXT_STEPS: dict[str, str] = {
         "again, and do not begin the key again or under a new key. Settle an admitted key with the "
         "outcome you already know, and report the key to your user or host. If that begin answers "
         "commit_unconfirmed again, do not fire and do not call it again: report the key. One rule "
-        "comes before these, for a rejected outcome that is recorded, or whose key's record was "
+        "comes before these, for a rejected outcome you sent that is recorded, or whose key's record was "
         "lost, when the begin that admitted the key before your settle answered durable=false: "
         "begin no key, a retry key included, until your user or host says that the store is fixed, "
         "and then begin the effect's first key."

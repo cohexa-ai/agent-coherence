@@ -739,6 +739,12 @@ _EARLY_RULES = (
     ("swg_effect_begin", "pass it on with the step, or ask for it"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
+    (
+        "swg_effect_begin",
+        "But report the keys and do not fire a retry key (/2, /3) unless you know the key before it was settled "
+        "rejected, nor an effect you fired before or began with durable=false (for this date or release if it "
+        "recurs), unless you know it did not and cannot still happen.",
+    ),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
     ("swg_effect_begin", "send it again unchanged, once; if that gets none too, report the key"),
     ("swg_effect_begin", "Never fire on an error"),
@@ -1164,9 +1170,9 @@ _WHOLE_SENTENCES = (
     ),
     (
         "swg_effect_begin",
-        "Even with durable=true, report the keys and do not fire a retry key unless you know the key "
-        "before it was settled rejected, nor an effect you fired before (for this date or release if it "
-        "recurs) or began with durable=false, unless you know it did not and cannot still happen.",
+        "But report the keys and do not fire a retry key (/2, /3) unless you know the key before it was "
+        "settled rejected, nor an effect you fired before or began with durable=false (for this date or "
+        "release if it recurs), unless you know it did not and cannot still happen.",
     ),
     (
         "swg_effect_begin",

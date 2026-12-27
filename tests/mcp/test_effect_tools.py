@@ -915,6 +915,31 @@ def test_an_input_the_agent_read_at_version_zero_is_reported_never_repaired(
     assert begin(managed)["state"] == "unknown", "a begin without the input is admitted"
 
 
+def test_a_managed_input_sent_at_version_zero_begins_once_it_is_read(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """An agent that took a managed file's text from somewhere else may send
+    version 0 for it, and another writer may have changed the file by then.
+    The answer sends the agent to swg_read, and to decide again from that
+    read, before it speaks of a file that is not managed. The begin then
+    succeeds."""
+    vol, config = _vol(workspace, fast_cfg), _config(workspace)
+
+    def begin(basis: list[EffectBasisInput]) -> dict:
+        return _do_effect_begin(vol, config, EffectBeginCall(KEY, "abc", basis)).structuredContent
+
+    refused = begin([EffectBasisInput(PLAN, 0)])
+    step = refused["next_step"]
+
+    assert (refused["reason"], refused["input"]) == ("effect_input_invalid", "basis")
+    read_first = (
+        "If no swg_read returned this version 0, swg_read the path, decide again from what it returns, and "
+        "begin again with that."
+    )
+    assert step.index(read_first) < step.index("An input that swg_read returned at version 0 is not managed")
+    assert begin(_basis_from_read(vol, workspace))["state"] == "unknown"
+
+
 def test_an_unattached_server_answers_a_begin_with_do_not_fire(workspace: Path, fast_cfg: LifecycleConfig) -> None:
     vol = _vol(workspace, fast_cfg)
     basis = _basis_from_read(vol, workspace)
@@ -925,6 +950,21 @@ def test_an_unattached_server_answers_a_begin_with_do_not_fire(workspace: Path, 
     assert (refused["reason"], refused["recover"]) == ("coordinator_unavailable", "retry_later")
     assert refused["next_step"].startswith("Do not fire the effect: this swg_effect_begin was not admitted.")
     assert "send the same begin again later" in refused["next_step"]
+
+
+def test_an_unattached_server_answers_a_settle_with_do_not_fire_again(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    vol = _vol(workspace, fast_cfg)
+    vol._endpoint = None
+
+    refused = _do_effect_settle(vol, EffectSettleCall(KEY, "confirmed", "receipt")).structuredContent
+
+    assert (refused["reason"], refused["recover"]) == ("coordinator_unavailable", "retry_later")
+    assert refused["next_step"].startswith(
+        "Do not fire the effect again, and do not take its outcome as recorded."
+    )
+    assert "send the same settle again later" in refused["next_step"]
 
 
 # --- swg_read gives what a basis needs ---------------------------------------

@@ -1480,8 +1480,8 @@ _UNCONFIRMED_SETTLE_STEP = (
     "whichever outcome you sent, do not fire it again, and do not begin the key again or under a "
     "new key. Settle an admitted key with the outcome you already know, and report the key to "
     "your user or host. If that begin answers commit_unconfirmed again, do not fire and do not "
-    "call it again: report the key. One rule comes before these, for a rejected outcome that is "
-    "recorded, or whose key's record was lost, when the begin that admitted the key before your "
+    "call it again: report the key. One rule comes before these, for a rejected outcome you sent "
+    "that is recorded, or whose key's record was lost, when the begin that admitted the key before your "
     "settle answered durable=false: begin no key, a retry key included, until your user or host "
     "says that the store is fixed, and then begin the effect's first key."
 )
@@ -1651,10 +1651,11 @@ _SETTLE_INPUT_INVALID_STEP = (
 #: FROZEN (never read off the code under test): a begin's step for a basis
 #: input at version 0.
 _UNMANAGED_INPUT_STEP = (
-    "Do not fire the effect: nothing was recorded. An input at version 0 is not managed, so the "
-    "coordinator does not check it and no begin accepts it. Do not change its version, and do not leave "
-    "it out on your own: report it to your user or host, and send the begin again without it only if "
-    "they say so. An empty basis is refused, so if it is your only input, ask them which managed file to "
+    "Do not fire the effect: nothing was recorded. If no swg_read returned this version 0, swg_read the "
+    "path, decide again from what it returns, and begin again with that. An input that swg_read returned "
+    "at version 0 is not managed, so the coordinator does not check it and no begin accepts it. Do not change its version, "
+    "and do not leave it out on your own: report it to your user or host, and send the begin again "
+    "without it only if they say so. An empty basis is refused, so if it is your only input, ask them which managed file to "
     "swg_read and pass instead."
 )
 

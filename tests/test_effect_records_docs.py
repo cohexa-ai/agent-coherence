@@ -144,8 +144,8 @@ _LOST_SETTLE_RULE = (
     "and another caller of this server may hold the key. A begin that is admitted, or refused "
     "`effect_basis_stale`, means the key's record was lost: whichever outcome you sent, do not fire it "
     "again or begin the key again or under a new key; settle an admitted key with the outcome you know, "
-    "and report the key. One rule comes before these, for a `rejected` outcome that is recorded, or whose "
-    "key's record was lost, when the begin before your settle answered `durable: false`: begin no key, a "
+    "and report the key. One rule comes before these, for a `rejected` outcome you sent that is recorded, "
+    "or whose key's record was lost, when the begin before your settle answered `durable: false`: begin no key, a "
     "retry key included, until your user or host says the store is fixed, and then begin the first key. A "
     "second `commit_unconfirmed` stops: report the key."
 )
@@ -277,9 +277,11 @@ _KEY_NAMING_SENTENCE = (
 #: FROZEN: the MCP row for an input outside its bounds, whole.
 _INPUT_INVALID_ROW = (
     "| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never "
-    "repeats its value. Nothing was recorded: fix it and send the call again. An input at version `0` is "
-    "not managed: do not change its version or leave it out, but report it. For a settle, do not fire "
-    "the effect again, and send `settled_as` as exactly `confirmed` or `rejected`. When it names `key` "
+    "repeats its value. Nothing was recorded: fix it and send the call again. When no `swg_read` returned "
+    "the version `0` you sent, read the path, decide again from what it returns, and begin again with that. An "
+    "input that `swg_read` "
+    "returned at version `0` is not managed: do not change its version or leave it out, but report it. For a "
+    "settle, do not fire the effect again, and send `settled_as` as exactly `confirmed` or `rejected`. When it names `key` "
     "and that key is a retry key or one you were given, report it and do not shorten it: the shorter key "
     "is another key, so its begin is admitted |"
 )
