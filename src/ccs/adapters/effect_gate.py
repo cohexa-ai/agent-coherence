@@ -207,10 +207,14 @@ def gate(
         EffectInputInvalid: the key or the digest is out of its bounds.
             Nothing is read.
         TypeError: ``decide`` or ``effect`` is not callable. With a key, also
-            when ``effect`` is a coroutine or generator function (nothing is
-            read), or when it returned a coroutine or a generator, which is
-            not run: ``effect`` was called and may have done work first, so
-            the record stays ``unknown``, settled by what its target shows.
+            when ``effect`` is a coroutine, generator or async generator
+            function (nothing is read), or when it returned a coroutine, a
+            generator, an async generator or another awaitable that is not a
+            future or a task. ``effect`` was called and may have done work
+            first, so the record stays ``unknown``, settled by what its target
+            shows. ``gate()`` ends what it returned first; when it could not,
+            the message says it may still be running, and to make sure it
+            cannot run before any settle.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
@@ -342,14 +346,14 @@ def _admit(volume: "CoherentVolume", read: _KeyedRead) -> EffectRecord:
 
 def _refuse_lazy_effect(effect: Callable[[object], object]) -> None:
     """Refuse, before anything is read, an ``effect`` whose call only builds a
-    coroutine or a generator: nothing would run under the key it begins. A
-    plain function that returns one is caught after it ran, by
-    :func:`_run_effect`."""
+    coroutine, a generator or an async generator: nothing would run under the
+    key it begins. A plain function that returns one is caught after it ran,
+    by :func:`_run_effect`."""
     if any(_builds_lazily(target) for target in _call_targets(effect)):
         raise TypeError(
             "gate() with idempotency_key= drops what effect= returns, so effect= "
-            "must do its work when called; it is a coroutine or generator "
-            "function, whose call runs none of it. Nothing was read or begun"
+            "must do its work when called; it is a coroutine, generator or async "
+            "generator function, whose call runs none of it. Nothing was read or begun"
         )
 
 
@@ -368,7 +372,8 @@ def _call_targets(effect: object) -> Iterator[object]:
 
 
 def _builds_lazily(target: object) -> bool:
-    """Whether calling ``target`` only builds a coroutine or a generator."""
+    """Whether calling ``target`` only builds a coroutine, a generator or an
+    async generator."""
     return (
         inspect.iscoroutinefunction(target)
         or inspect.isgeneratorfunction(target)
@@ -406,7 +411,8 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     caller as itself. A close that fails with an ``Exception`` or a
     ``CancelledError`` is the cause of the same refusal; its frames are
     cleared first, so an inner coroutine only they still held is finalized
-    here rather than when the caller drops the error.
+    here rather than when the caller drops the error. The refusal says
+    whether what ``effect`` returned may still run (:func:`_may_still_run`).
     """
     returned = effect(decision)
     exits_of = _exits_for(returned)
@@ -428,22 +434,44 @@ def _is_cleanup_failure(error: BaseException) -> bool:
     ``CancelledError``. ``gate()`` is a plain call that awaits nothing, so
     no cancellation of the caller's task can reach it here; a
     ``CancelledError`` comes from the cleanup itself, such as one that
-    awaits a cancelled future. ``KeyboardInterrupt`` and ``SystemExit``
-    propagate. ``asyncio`` is looked up, not imported: no ``CancelledError``
-    exists unless it was imported."""
+    awaits a cancelled future. Any other ``BaseException``, such as
+    ``KeyboardInterrupt`` or ``SystemExit``, propagates. ``asyncio`` is looked
+    up, not imported: no ``CancelledError`` exists unless it was imported."""
     asyncio = sys.modules.get("asyncio")
     cancelled = asyncio is not None and isinstance(error, asyncio.CancelledError)
     return isinstance(error, Exception) or cancelled
 
 
+_LAZY_RETURNED = (
+    "gate() with idempotency_key= drops what effect= returns, so effect= must "
+    "do its work when called; it returned {kind!r}, "
+)
+_REJECTED_ONLY_IF = "rejected only if the target shows it did not happen and cannot still happen"
+_LAZY_CLOSED = (
+    "which gate() closed. effect= may have done work before it returned or "
+    "while gate() closed it, and work it handed to a task, a thread or an "
+    "executor may still be running, so the key's record stays unknown: settle "
+    f"it by what the effect's target shows once that work can have finished, {_REJECTED_ONLY_IF}"
+)
+# A generator that ignores GeneratorExit runs the rest when it is collected,
+# which can be when the caller drops this error: so the settle waits until
+# the handler is left and every reference is gone.
+_LAZY_MAY_STILL_RUN = (
+    "which gate() could not close, so it may still be running. effect= may "
+    "have done work before it returned or while gate() tried to close it, so "
+    "the key's record stays unknown: before any settle, make sure it cannot run "
+    "(join the thread or await the task that runs it, leave the handler that "
+    "caught this error, and drop every reference to it and to this error), "
+    f"then settle it by what the effect's target shows, {_REJECTED_ONLY_IF}, "
+    "while the volume that began the key is open or through the named reconciler"
+)
+
+
 def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
-    """The refusal of a lazy object ``effect`` returned, with its recovery."""
-    return TypeError(
-        f"gate() with idempotency_key= drops what effect= returns, so effect= must "
-        f"do its work when called; it returned {type(returned).__name__!r}, which "
-        "is not run. effect= may have done work before it returned, so the key's "
-        "record stays unknown: settle it by what the effect's target shows"
-    )
+    """The refusal of a lazy object ``effect`` returned, with its recovery:
+    one text when the gate ended it, another when it may still run."""
+    tail = _LAZY_MAY_STILL_RUN if may_still_run else _LAZY_CLOSED
+    return TypeError(_LAZY_RETURNED.format(kind=type(returned).__name__) + tail)
 
 
 def _exits_for(returned: object) -> Callable[[object], _ExitSteps] | None:
