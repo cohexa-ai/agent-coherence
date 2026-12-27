@@ -24,6 +24,7 @@ import functools
 import gc
 import hashlib
 import inspect
+import itertools
 import json
 import os
 import pickle
@@ -46,7 +47,7 @@ from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer, caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.adapters.effect_gate import check_fence, gate
+from ccs.adapters.effect_gate import _chained_errors, check_fence, gate
 from ccs.cli._coherence_client import CoordinatorUnavailable, resolve_endpoint, resolve_remote_endpoint
 from ccs.cli._coherence_client import post as _cc_post
 from ccs.core.basis import EffectBasisMember
@@ -2809,6 +2810,15 @@ def test_an_error_of_an_earlier_call_the_object_made_counts_as_the_closes(
         assert (released, str(refused)) == ([], _may_still_run_text("coroutine"))
     else:
         assert (released, str(refused)) == (["released"], _closed_text("coroutine"))
+
+
+def test_the_walk_over_errors_that_cause_each_other_visits_each_once() -> None:
+    """Checked on a bounded slice of the walk itself: a walk that never ends
+    fails here at once, before the end-to-end case below would hang."""
+    first, second = ValueError("first"), ValueError("second")
+    first.__cause__, second.__cause__ = second, first
+
+    assert list(itertools.islice(_chained_errors(first), 5)) == [first, second]
 
 
 async def _raises_errors_that_cause_each_other() -> None:
