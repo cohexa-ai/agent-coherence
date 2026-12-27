@@ -51,9 +51,10 @@ policy does not cover, such as deletes and replication.
   another awaitable that is not a future or a task, `gate()` raises
   `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
   generator or async generator first, so one nothing started never runs. One
-  `gate()` cannot end, such as an awaitable with only `__await__` or one
-  another thread or task is running, may still run after it raised, and the
-  `TypeError` says so: make sure it cannot run before you settle the key.
+  `gate()` cannot end, such as an awaitable with only `__await__`, one
+  another thread is running or an async generator a task is iterating, may
+  still run after it raised, and the `TypeError` says so: make sure it cannot
+  run before you settle the key.
   When the call begins a record and does not run the effect under it, as when
   the record is not durable, look for the effect at its target, whatever key
   it went under, before settling the key: the store that admitted the key may
@@ -88,7 +89,12 @@ policy does not cover, such as deletes and replication.
   effect at its target first, to settle the key or report it, and after a
   `rejected` settle to tell the user or host the effect was not fired. A
   coordinator on the in-memory registry or a SQLite store kept in memory
-  answers `durable: false` to every begin.
+  answers `durable: false` to every begin. Two refusal next steps no longer
+  lead there either. `effect_input_invalid` now says to fire the effect only
+  when a begin answers state unknown and `durable=true` and it has not fired
+  yet. After a lost begin (`commit_unconfirmed`), the agent fires on an
+  admitted begin only when it answers `durable=true`; on `durable=false` it
+  looks for the effect at its target first.
 - **No policy entry stops the policy loading, whatever its value.** An
   entry that is not a string is recorded by its type name, such as `<int>`,
   and never converted to text. A file holding a value PyYAML's safe
