@@ -415,9 +415,21 @@ def _open_once_read(fifo: Path, child: subprocess.Popen[str]) -> int:
         time.sleep(0.01)
 
 
+def _feed_until_read(writer: int) -> None:
+    """Send empty lines, which the command skips, until the child has read some of them. Until its first read the
+    child is still opening the file, and Python can drop an interrupt that lands in the codec import there."""
+    unsent, deadline = 4 * 65536, time.monotonic() + 60  # more than a pipe holds, so sending it all needs a reader
+    while unsent:
+        try:
+            unsent -= os.write(writer, b"\n" * unsent)
+        except BlockingIOError:
+            assert time.monotonic() < deadline, "the child opened the file and never read it"
+            time.sleep(0.01)
+
+
 def _interrupt_a_run(tmp_path: Path, stderr: int) -> tuple[int, str, str | None]:
     """Send SIGINT to a run blocked inside the command; return its exit status, stdout and stderr."""
-    # The actions file is a FIFO nothing writes to, so the child blocks on it until the signal.
+    # The actions file is a FIFO that never gets a header row, so the child waits on it until the signal.
     fifo = tmp_path / "actions.csv"
     os.mkfifo(fifo)
     changes = _write(tmp_path / "changes.csv", SMALL_CHANGES)
@@ -427,10 +439,12 @@ def _interrupt_a_run(tmp_path: Path, stderr: int) -> tuple[int, str, str | None]
     try:
         writer = _open_once_read(fifo, child)
         try:
+            _feed_until_read(writer)
             child.send_signal(signal.SIGINT)
-            out, err = child.communicate(timeout=120)
         finally:
+            # A signal that lands just before a read blocks is handled only once that read returns, so end it.
             os.close(writer)
+        out, err = child.communicate(timeout=120)
     finally:
         if child.poll() is None:
             child.kill()
