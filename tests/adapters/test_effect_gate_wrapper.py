@@ -2459,6 +2459,116 @@ def test_an_inner_coroutine_only_the_close_errors_frames_held_ends_inside_the_ga
     assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
 
 
+async def _wrapped_as_a_cause(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError as failure:
+            wrapped = failure
+        raise RuntimeError("cleanup failed") from wrapped
+
+
+async def _wrapped_while_handling(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError:
+            raise RuntimeError("cleanup failed")  # the error it handled is its context
+
+
+async def _wrapped_in_a_group(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+        except ValueError as failure:
+            wrapped = failure
+        raise ExceptionGroup("cleanup failed", [wrapped])
+
+
+@pytest.mark.parametrize(
+    ("outer_of", "raised"),
+    [
+        (_wrapped_as_a_cause, RuntimeError),
+        (_wrapped_while_handling, RuntimeError),
+        (_wrapped_in_a_group, ExceptionGroup),
+    ],
+    ids=["as-a-cause", "while-handling", "in-a-group"],
+)
+def test_an_inner_coroutine_an_error_the_cleanup_wrapped_held_ends_inside_the_gate(
+    outer_of: Callable[[list[str]], Coroutine[Any, Any, None]],
+    raised: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The frames of an error the cleanup raised from, raised while handling,
+    or grouped are cleared too: an inner coroutine only such a frame held
+    runs its last cleanup inside the gate, not when the caller drops the
+    refusal."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    refused = _refusal_of(_started_coroutine(outer_of(ran)))
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], raised)
+    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+
+
+async def _raises_from(saved: BaseException) -> None:
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from saved
+
+
+def _raise_with_a_local() -> None:
+    kept = "the caller's"
+    raise LookupError(kept)
+
+
+def test_a_cleanup_failure_leaves_the_frames_of_the_error_the_caller_is_handling() -> None:
+    """Only errors the close raised are cleared: the error the caller was
+    handling when it called the gate keeps its frames, though the cleanup
+    raised from an error whose context it is."""
+    try:
+        _raise_with_a_local()
+    except LookupError as handled:
+        try:
+            raise KeyError("saved")
+        except KeyError as failure:
+            saved = failure
+        refused = _refusal_of(_started_coroutine(_raises_from(saved)))
+        assert handled.__traceback__ is not None and handled.__traceback__.tb_next is not None
+        frame = handled.__traceback__.tb_next.tb_frame
+
+        assert (type(refused.__cause__), frame.f_locals) == (RuntimeError, {"kept": "the caller's"})
+
+
+async def _raises_errors_that_cause_each_other() -> None:
+    try:
+        await _pause()
+    finally:
+        first, second = ValueError("first"), ValueError("second")
+        first.__cause__, second.__cause__ = second, first
+        raise first
+
+
+def test_a_cleanup_error_whose_causes_form_a_cycle_is_refused() -> None:
+    """Each chained error's frames are cleared once, so a chain that loops
+    back on itself still ends in the refusal."""
+    refused = _refusal_of(_started_coroutine(_raises_errors_that_cause_each_other()))
+
+    assert (str(refused), str(refused.__cause__)) == (_closed_text("coroutine"), "first")
+
+
 def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() -> None:
     """The gate reads the frames of what it closes, and drops them inside
     the call: what the closed coroutine's frame held is released there, not

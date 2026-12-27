@@ -418,10 +418,11 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     refused: its work is already on its way. What ``effect`` returned is
     told apart before the close, so an error from that check reaches the
     caller as itself. A close that fails with an ``Exception`` or a
-    ``CancelledError`` is the cause of the same refusal; its frames are
-    cleared first (:func:`_clear_frames`), so an inner coroutine only they
-    still held is finalized here rather than when the caller drops the
-    error. The refusal says whether what ``effect`` returned may still run
+    ``CancelledError`` is the cause of the same refusal; its frames, and
+    those of each error it chains (:func:`_chained_errors`), are cleared
+    first (:func:`_clear_frames`), so an inner coroutine only they still
+    held is finalized here rather than when the caller drops the error.
+    The refusal says whether what ``effect`` returned may still run
     (:func:`_may_still_run`).
     """
     returned = effect(decision)
@@ -429,12 +430,14 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     if exits_of is None:
         return
     owned = _owned_frames(returned)
+    handled = sys.exc_info()[1]
     try:
         exited = _deliver_exits(returned, exits_of(returned))
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        _clear_frames(close_error.__traceback__, owned)
+        for chained in _chained_errors(close_error, handled):
+            _clear_frames(chained.__traceback__, owned)
         raise _lazy_refusal(returned, _may_still_run(returned, False)) from close_error
     finally:
         owned.clear()
@@ -456,8 +459,26 @@ def _owned_frames(returned: object) -> list[types.FrameType]:
     return frames
 
 
+def _chained_errors(error: BaseException, handled: BaseException | None) -> Iterator[BaseException]:
+    """``error``, then each error it was raised from, raised while handling
+    or groups, once each: a cleanup that wrapped an error keeps that error's
+    frames in its own traceback, out of reach of ``error``'s. The walk stops
+    at ``handled``, the error the caller was handling when it called the
+    gate, whose frames are the caller's."""
+    seen = {id(handled)} if handled is not None else set()
+    pending = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        grouped = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        pending.extend(e for e in (current.__cause__, current.__context__, *grouped) if e is not None)
+
+
 def _clear_frames(trace: types.TracebackType | None, owned: list[types.FrameType]) -> None:
-    """Clear the frames of the close error's ``trace``, as
+    """Clear the frames of a close error's ``trace``, as
     :func:`traceback.clear_frames` does, except a suspendable frame not in
     ``owned``: an error the cleanup re-raised can carry the frame of a
     generator or coroutine still suspended elsewhere, which clearing would
