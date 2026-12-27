@@ -528,3 +528,59 @@ def test_the_keyed_gate_subsection_tells_a_reader_to_branch_on_the_answer(guide:
     assert "| The begin | `key_state` | `begin_outcome` | What to do |" in subsection
     (held_row,) = _rows_starting(subsection, _HELD_RECORDED_ROW)
     assert "`EffectBeginAdmitted`" in held_row and "`EffectBeginRefused`" in held_row
+
+
+_CHANGELOG_PATH = _GUIDE_PATH.parents[1] / "CHANGELOG.md"
+
+
+def _changelog_entry(lead: str) -> str:
+    """The one CHANGELOG bullet that starts with ``lead``, on one line. It is
+    looked up in the whole file, since a release moves it to a new section."""
+    entries = re.split(r"\n(?=- \*\*|#{2,3} )", _CHANGELOG_PATH.read_text(encoding="utf-8"))
+    (found,) = [each for each in entries if each.startswith(f"- **{lead}")]
+    return _normalized(found)
+
+
+# Word for word: what a reader does with a key after an error is decided by
+# these sentences, and a softer word in one ("settle", "fire") is unsafe.
+_CHANGELOG_ENTRIES = {
+    "`gate()` takes `idempotency_key=` and `payload_digest=`": (
+        "- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the key's record, never the "
+        "effect's value.** With both, the effect runs only under a record of the key begun before it with the "
+        "read it was decided from, and only when that record is durable; the call returns the record in state "
+        "`unknown`, for you to settle once you know the effect's outcome. When the effect does not run, "
+        "`EffectNotRun` (new in `ccs.core.exceptions`) or the hold's `StaleView` says what the key holds in "
+        "`key_state`, one of `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a begin only "
+        "after a forward move of the version or the ownership generation, which stores nothing. With a key, "
+        "`effect` must do its work when called: a coroutine, generator or async generator function is refused "
+        "before anything is read; when a plain function returns one of those objects or another awaitable that is "
+        "not a future or a task, `gate()` raises `TypeError`, leaving the key's record `unknown`. It ends a "
+        "coroutine, generator or async generator first, so one nothing started never runs, and the cleanup of a "
+        "started one gets `GeneratorExit` up to eight times. The `TypeError` says whether `gate()` closed the "
+        "object or some of it may still be running, as with an awaitable that has only `__await__`, an object "
+        "another thread is running, or a coroutine it awaited that the function also kept. If it may, make sure "
+        "it cannot run before you settle the key. The guide lists what `gate()` does not see. When the call "
+        "begins a record and "
+        "does not run the effect under it, as when the record is not durable, look for the effect at its target, "
+        "whatever key it went under, before settling the key: the store that admitted the key may have lost an "
+        "earlier attempt that fired. Without the keywords, `gate()` is unchanged. The guide's "
+        "[`gate()`](docs/guide.md#with-a-key) section describes the states and what to do in each, and what a key "
+        "does not prove."
+    ),
+    "`swg_effect_begin` no longer tells an agent to fire": (
+        "- **`swg_effect_begin` no longer tells an agent to fire on a record that would not survive a restart.** "
+        "Its answer for a `durable: false` admission said to fire the effect once now. It now says not to fire, "
+        "to look for the effect at its target first, to settle the key or report it, and after a `rejected` "
+        "settle to tell the user or host the effect was not fired. A coordinator on the in-memory registry or a "
+        "SQLite store kept in memory answers `durable: false` to every begin. Two refusal next steps no longer "
+        "lead there either. `effect_input_invalid` now says to fire the effect only when a begin answers state "
+        "unknown and `durable=true` and it has not fired yet. After a lost begin (`commit_unconfirmed`), the "
+        "agent fires on an admitted begin only when it answers `durable=true`; on `durable=false` it looks for "
+        "the effect at its target first."
+    ),
+}
+
+
+@pytest.mark.parametrize("lead", list(_CHANGELOG_ENTRIES), ids=["keyed-gate", "swg-effect-begin"])
+def test_the_changelog_says_what_to_do_with_a_key_word_for_word(lead: str) -> None:
+    assert _changelog_entry(lead) == _CHANGELOG_ENTRIES[lead]
