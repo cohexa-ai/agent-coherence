@@ -8877,31 +8877,36 @@ release it is for if the effect recurs, never the agent or the attempt, so
 that every agent given the same step uses the same key. Once a key is settled
 `rejected`, the first retry takes the effect's first key plus `/2`, and the
 next one `/3` in its place (see [The owner must outlive the caller's
-process](#the-owner-must-outlive-the-callers-process)). The owner of a key is
-the server's session, which ends with the server, so a key the server began
-and did not settle before it stopped is settled only by a named reconciler
-(see [Naming a reconciler](#naming-a-reconciler)). Every agent that calls one
-server's effect tools, a subagent included, shares that owner, and the record
-cannot tell them apart: run one server for each agent that begins keys while
-another does. When another caller of the server may hold a key, or the agent
-cannot tell, it reports the key rather than settle it (see [Settling a key
+process](#the-owner-must-outlive-the-callers-process)). A begin or settle that
+gets no answer at all, as when the host's timeout ends the call, is sent again
+unchanged, once, never under another key; if that gets no answer either,
+report the key. The owner of a key is the server's session, which ends with
+the server, so a key the server began and did not settle before it stopped is
+settled only by a named reconciler (see [Naming a
+reconciler](#naming-a-reconciler)). Every agent that calls one server's effect
+tools, a subagent included, shares that owner, and the record cannot tell them
+apart: run one server for each agent that begins keys while another does. When
+another caller of the server may hold a key, or the agent cannot tell, it
+reports the key rather than settle it (see [Settling a key
 `rejected`](#settling-a-key-rejected)).
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
 `durable`, and never `ok`: fire only after such an answer, and only when
 `durable` is `true`. On `durable` `false` do not fire: the record would not
-survive a coordinator restart, so a store that admits the key may have lost
-an earlier attempt under it. Look for the effect at its target first,
-whatever key it went under: settle `confirmed` if it is there, `rejected`
-only if the target shows it did not happen and cannot still happen, and when
-you cannot tell, leave the key `unknown` and report it to your user or host.
-After a `rejected` settle, tell them the effect was not fired: beginning it
-again on that coordinator answers `durable` `false` again. Every other
-answer is a typed deny that says not to fire, carrying `key`, `state` when
-the key has a record, and on `effect_basis_stale` the `stale_members` as
-passed. A settle answers `key` and the settled `state`. A basis path that is
-a link inside the workspace names the file it links to, the one `swg_read`
-reads through it, and `stale_members` still lists the path as you passed it.
+survive a coordinator restart, so a store that admits the key may have lost an
+earlier attempt under it. Look for the effect at its target first, whatever
+key it went under: settle `confirmed` if it is there, `rejected` only if the
+target shows it did not happen and cannot still happen, and when you cannot
+tell, leave the key `unknown` and report it to your user or host. After a
+`rejected` settle, tell them the effect was not fired: beginning it again on
+that coordinator answers `durable` `false` again. Fire on no other answer,
+whether or not it says so. A begin refused because of the key's record, or
+because an input moved, carries `key`, `state` when the key has a record, and
+on `effect_basis_stale` the `stale_members` as passed; any other deny may
+carry none of these, and no next step. A settle answers `key` and the settled
+`state`. A basis path that is a link inside the workspace names the file it
+links to, the one `swg_read` reads through it, and `stale_members` still lists
+the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|

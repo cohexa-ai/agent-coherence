@@ -246,9 +246,11 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "happen, and when you cannot tell, leave the key `unknown` and report it "
         "to your user or host. After a `rejected` settle, tell them the effect was "
         "not fired: beginning it again on that coordinator answers `durable` "
-        "`false` again. Every other answer is a typed deny that says not to fire, "
-        "carrying `key`, `state` when the key has a record, and on "
-        "`effect_basis_stale` the `stale_members` as passed. A settle answers "
+        "`false` again. Fire on no other answer, whether or not it says so. A "
+        "begin refused because of the key's record, or because an input moved, "
+        "carries `key`, `state` when the key has a record, and on "
+        "`effect_basis_stale` the `stale_members` as passed; any other deny may "
+        "carry none of these, and no next step. A settle answers "
         "`key` and the settled `state`. A basis path that is a link inside the "
         "workspace names the file it links to, the one `swg_read` reads through "
         "it, and `stale_members` still lists the path as you passed it."
@@ -282,6 +284,15 @@ def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: 
     assert "the effect's first key plus `/2` for the first retry, then `/3`" in row
     assert "do not fire it again under any key, and report the key" in row
     assert _OWNER_LINK in tools and _OWNER_LINK in row
+
+
+def test_the_guide_sends_an_unanswered_begin_or_settle_again_unchanged_once(guide: str) -> None:
+    """A host's timeout gives no refusal to follow. A new key would record a
+    second effect, and resending for ever never ends."""
+    assert (
+        "A begin or settle that gets no answer at all, as when the host's timeout ends the call, is sent again "
+        "unchanged, once, never under another key; if that gets no answer either, report the key."
+    ) in _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
 
 
 def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:

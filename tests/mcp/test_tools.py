@@ -729,9 +729,12 @@ _EARLY_RULES = (
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
+    ("swg_effect_begin", "send it again unchanged, once; if that gets none too, report the key"),
+    ("swg_effect_begin", "Never fire on an error"),
     ("swg_effect_begin", "report the key if you cannot tell (recover=reconcile)"),
     ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
     ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
+    ("swg_effect_settle", "send it again unchanged, once; if that gets none too, report the key"),
     ("swg_effect_settle", "if it is not the outcome you sent, report the key (recover=check_state)"),
     ("swg_transfer", "write a path you handed off by no route"),
     ("swg_transfer", "do not transfer again"),
@@ -874,6 +877,37 @@ def test_the_fire_rule_sentences_are_whole() -> None:
     assert _BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE in begin
     for sentence in _INSTRUCTIONS_FIRE_RULE:
         assert sentence in instructions, sentence
+
+
+#: FROZEN: what to do when a call gets no answer, and which refusal may have
+#: recorded something, up to the first refusal each description then lists.
+_NO_ANSWER_AND_REFUSALS = {
+    "swg_effect_begin": (
+        "If a begin times out or gets no answer, do not fire and do not change the key: send it again "
+        "unchanged, once; if that gets none too, report the key. Never fire on an error. Only "
+        "commit_unconfirmed may have recorded the key; follow a refusal's next_step or, with none, its "
+        "recover verb: effect_outcome_unknown, "
+    ),
+    "swg_effect_settle": (
+        "Answers {key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
+        "that gets none too, report the key. Only commit_unconfirmed may have recorded the outcome; follow "
+        "a refusal's next_step or, with none, its recover verb: effect_not_found, "
+    ),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_NO_ANSWER_AND_REFUSALS))
+def test_the_effect_descriptions_say_what_a_missing_answer_and_a_refusal_leave_behind(tool: str) -> None:
+    """A host that times a call out gives the agent no next_step, so the
+    description carries the rule: the same call again, once, then a report.
+    It must not say that no refusal records anything, since the write behind
+    ``commit_unconfirmed`` may have landed, nor that every refusal carries a
+    next_step, since ``invalid_path`` does not."""
+    description = _flat(_registered_descriptions()[tool])
+
+    assert _NO_ANSWER_AND_REFUSALS[tool] in description
+    for claim in ("nothing was recorded", "refusal changes nothing", "Every refusal is an error result"):
+        assert claim not in description, claim
 
 
 def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner() -> None:

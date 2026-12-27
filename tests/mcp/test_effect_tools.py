@@ -30,6 +30,7 @@ import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code.coordinator_server import caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.core.exceptions import EFFECT_REASONS
 from ccs.mcp.server import (
     EffectBasisInput,
     EffectBeginCall,
@@ -457,14 +458,14 @@ def test_a_lost_begin_or_settle_answer_says_do_not_fire_and_begin_the_same_key_a
     assert "Call swg_effect_begin" in body["next_step"] and "same key" in body["next_step"]
 
 
-def _settle_lands_and_its_answer_is_lost(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pass each settle to the coordinator, then answer an HTTP 500 in place
-    of what it said, as when a connection drops after the write."""
+def _lose_answers_after_landing(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """Pass each request to ``route`` to the coordinator, then answer an HTTP
+    500 in place of what it said, as when a connection drops after the write."""
     real_post = coherent_volume_module._coordinator_post
 
     def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
         answer = real_post(endpoint, path, copy.deepcopy(payload), **kwargs)
-        if path != "/hooks/effect-settle":
+        if path != route:
             return answer
         raise urllib.error.HTTPError(path, 500, "scripted", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
 
@@ -488,7 +489,7 @@ def test_after_a_lost_settle_the_probe_shows_the_outcome_another_caller_of_the_s
     vol = _vol(workspace, fast_cfg)
     assert _begin(vol, workspace).isError is False
     assert _settle(vol, "rejected", "the other caller found nothing yet").isError is False
-    _settle_lands_and_its_answer_is_lost(monkeypatch)
+    _lose_answers_after_landing(monkeypatch, "/hooks/effect-settle")
 
     lost = _settle(vol, "confirmed", "receipt 42")
     probe = _begin(vol, workspace, payload)
@@ -496,6 +497,103 @@ def test_after_a_lost_settle_the_probe_shows_the_outcome_another_caller_of_the_s
     assert lost.structuredContent["reason"] == "commit_unconfirmed"
     assert "If they differ, another caller of this server" in lost.structuredContent["next_step"]
     assert _answer(probe) == (reason, "rejected")
+
+
+@pytest.mark.parametrize("tool", ["begin", "settle"])
+def test_only_a_lost_answer_may_hide_a_record_and_the_same_call_again_answers_from_it(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """The coordinator writes the record and its answer is lost: the tool
+    answers ``commit_unconfirmed`` with the record written. The identical call
+    sent again answers from that record and writes nothing more, which is why
+    a call that got no answer at all is sent again unchanged. Under another
+    key it would be a second record of one effect."""
+    vol = _vol(workspace, fast_cfg)
+    if tool == "settle":
+        assert _begin(vol, workspace).isError is False
+
+    def call():
+        return _begin(vol, workspace) if tool == "begin" else _settle(vol)
+
+    with monkeypatch.context() as lossy:
+        _lose_answers_after_landing(lossy, f"/hooks/effect-{tool}")
+        lost = call()
+    landed = vol.get_effect_record(KEY)
+    again = call()
+
+    state, reason = {
+        "begin": ("unknown", "effect_outcome_unknown"),
+        "settle": ("confirmed", "effect_already_settled"),
+    }[tool]
+    assert _answer(lost)[0] == "commit_unconfirmed"
+    assert landed.state == state
+    assert _answer(again) == (reason, state)
+    assert vol.get_effect_record(KEY) == landed
+
+
+def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each refusal the two tools answer, bar ``commit_unconfirmed``, met with
+    an unsettled, a confirmed and a rejected key stored: no record changes and
+    none is added. The descriptions say that only ``commit_unconfirmed`` may
+    have recorded anything, and an agent resends or reports on the strength
+    of it. ``effect_record_unsupported`` is scripted."""
+    vol, other = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    keys = {"open": None, "done": "confirmed", "undone": "rejected"}
+    for key, outcome in keys.items():
+        assert _begin(vol, workspace, key=key).isError is False
+        assert outcome is None or _settle(vol, outcome, key=key).isError is False
+    moved = _basis_from_read(vol, workspace)
+    assert _do_write(vol, config, PLAN, "plan v2").isError is False
+
+    def begin_with(basis: list[EffectBasisInput]):
+        return _do_effect_begin(vol, config, EffectBeginCall("new", "abc", basis))
+
+    def unsupported(call):
+        with monkeypatch.context() as scripted:
+            scripted.setattr(
+                coherent_volume_module, "_coordinator_post",
+                lambda *_args, **_kwargs: {"ok": False, "reason": "effect_record_unsupported"},
+            )
+            return call()
+
+    def unattached(call):
+        with monkeypatch.context() as detached:
+            detached.setattr(vol, "_endpoint", None)
+            return call()
+
+    current = _basis_from_read(vol, workspace)
+    calls = {
+        "effect_outcome_unknown": lambda: _begin(vol, workspace, key="open"),
+        "effect_already_confirmed": lambda: _begin(vol, workspace, key="done"),
+        "effect_key_rejected": lambda: _begin(vol, workspace, key="undone"),
+        "effect_payload_mismatch": lambda: _begin(vol, workspace, "abd", key="done"),
+        "effect_basis_stale": lambda: begin_with(moved),
+        "effect_input_invalid": lambda: begin_with([EffectBasisInput(PLAN, 0)]),
+        "invalid_path": lambda: begin_with([EffectBasisInput("../x.md", 1)]),
+        "effect_record_unsupported": lambda: unsupported(lambda: begin_with(current)),
+        "coordinator_unavailable": lambda: unattached(lambda: begin_with(current)),
+        "effect_not_found": lambda: _settle(vol, key="new"),
+        "effect_not_owner": lambda: _settle(other, key="open"),
+        "effect_already_settled": lambda: _settle(vol, "rejected", key="done"),
+        "effect_input_invalid (settle)": lambda: _settle(vol, "done", key="open"),
+        "effect_record_unsupported (settle)": lambda: unsupported(lambda: _settle(vol, key="open")),
+        "coordinator_unavailable (settle)": lambda: unattached(lambda: _settle(vol, key="open")),
+    }
+    stored = {key: vol.get_effect_record(key) for key in (*keys, "new")}
+    assert [record and record.state for record in stored.values()] == ["unknown", "confirmed", "rejected", None]
+
+    for case, call in calls.items():
+        refused = call()
+        assert refused.isError is True, case
+        assert _answer(refused)[0] == case.split(" ")[0], case
+        assert {key: vol.get_effect_record(key) for key in stored} == stored, case
+    reached = {case.split(" ")[0] for case in calls}
+    # A coordinator that names a reconciler refuses every settle; its own test
+    # reads the record after it.
+    assert EFFECT_REASONS - reached == {"effect_reconciler_only"}
 
 
 def test_a_settle_that_never_lands_keeps_the_probe_at_outcome_unknown(
