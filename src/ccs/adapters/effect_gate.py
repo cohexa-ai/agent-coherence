@@ -52,10 +52,13 @@ from __future__ import annotations
 
 import functools
 import inspect
+import itertools
 import os
 import sys
+import traceback
+import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AsyncGenerator, Callable, Iterator, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
 
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -372,28 +375,50 @@ def _builds_lazily(target: object) -> bool:
     )
 
 
+_EXIT_DELIVERIES = 8
+"""The most ``GeneratorExit`` deliveries the gate makes to end what ``effect``
+returned: one where it is suspended, then one at each later suspension of its
+cleanup. A cleanup nested d deep needs d + 1."""
+
+_FRAME_ATTRIBUTES: dict[type, str] = {
+    types.CoroutineType: "cr_frame",
+    types.GeneratorType: "gi_frame",
+    types.AsyncGeneratorType: "ag_frame",
+}
+"""The frame of each native lazy type, keyed on its exact type: ``None`` once
+the object ended. A look-alike's own attribute proves nothing."""
+
+_ExitSteps = Iterator[Callable[[], object]]
+
+
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
     """Run ``effect`` under its begun record, dropping what it returns.
 
-    A coroutine, a generator or an async generator returned here never runs
-    its body, so it is closed, so it cannot run later and warns of nothing,
-    and refused. The call itself ran and may have done work before it
-    returned, so the record stays ``unknown``, for the caller to settle by
-    what the effect's target shows -- never ``rejected`` on this error alone.
-    A scheduled task or future is not refused: its work is already on its
-    way. A cleanup that fails to close, with an error or a
-    ``CancelledError``, is the cause of the same refusal, so the caller
-    always gets the recovery this error carries.
+    A coroutine, a generator or an async generator returned here runs its
+    body only when something steps it, which nothing here will. It is ended
+    first (:func:`_deliver_exits`) and refused. The call itself ran and may
+    have done work before it returned, so the record stays ``unknown``, for
+    the caller to settle by what the effect's target shows -- never
+    ``rejected`` on this error alone. A scheduled task or future is not
+    refused: its work is already on its way. What ``effect`` returned is
+    told apart before the close, so an error from that check reaches the
+    caller as itself. A close that fails with an ``Exception`` or a
+    ``CancelledError`` is the cause of the same refusal; its frames are
+    cleared first, so an inner coroutine only they still held is finalized
+    here rather than when the caller drops the error.
     """
     returned = effect(decision)
+    exits_of = _exits_for(returned)
+    if exits_of is None:
+        return
     try:
-        lazy = _close_lazy(returned)
+        exited = _deliver_exits(returned, exits_of(returned))
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        raise _lazy_refusal(returned) from close_error
-    if lazy:
-        raise _lazy_refusal(returned)
+        traceback.clear_frames(close_error.__traceback__)
+        raise _lazy_refusal(returned, _may_still_run(returned, False)) from close_error
+    raise _lazy_refusal(returned, _may_still_run(returned, exited))
 
 
 def _is_cleanup_failure(error: BaseException) -> bool:
@@ -410,7 +435,7 @@ def _is_cleanup_failure(error: BaseException) -> bool:
     return isinstance(error, Exception) or cancelled
 
 
-def _lazy_refusal(returned: object) -> TypeError:
+def _lazy_refusal(returned: object, may_still_run: bool) -> TypeError:
     """The refusal of a lazy object ``effect`` returned, with its recovery."""
     return TypeError(
         f"gate() with idempotency_key= drops what effect= returns, so effect= must "
@@ -420,35 +445,61 @@ def _lazy_refusal(returned: object) -> TypeError:
     )
 
 
-def _close_lazy(returned: object) -> bool:
-    """Close ``returned`` if it is a coroutine, a generator or an async
-    generator, so its body cannot run later; return whether it was one."""
+def _exits_for(returned: object) -> Callable[[object], _ExitSteps] | None:
+    """How to end ``returned``, or ``None`` when it is not lazy."""
+    if inspect.isasyncgen(returned):
+        return _async_generator_exits
     if inspect.iscoroutine(returned) or inspect.isgenerator(returned):
-        returned.close()
-    elif inspect.isasyncgen(returned):
-        _close_async_generator(returned)
-    else:
-        return False
-    return True
+        return _thrown_exits
+    return None
 
 
-def _close_async_generator(stream: AsyncGenerator[object, None]) -> None:
-    """Close ``stream`` without an event loop, as ``generator.close()``
-    closes a generator. Unstarted, as a plain call returns it, its
-    ``aclose()`` ends at the first step and runs none of its body. One the
-    call itself started may await in its cleanup, which needs a loop: that
-    await gets ``GeneratorExit``, so the cleanup ends here on every Python
-    version and none of it runs later. A cleanup that catches
-    ``GeneratorExit`` and awaits again cannot be ended here: this raises
-    ``RuntimeError``, as ``generator.close()`` does for a generator that
-    ignores it."""
-    closing = stream.aclose()
-    try:
-        closing.send(None)
-        closing.throw(GeneratorExit)
-    except StopIteration:
-        return
-    raise RuntimeError("async generator ignored GeneratorExit")
+def _thrown_exits(stepper: object) -> _ExitSteps:
+    """``GeneratorExit`` thrown where ``stepper`` is suspended, each time."""
+    return itertools.repeat(functools.partial(stepper.throw, GeneratorExit))  # type: ignore[attr-defined]
+
+
+def _async_generator_exits(stream: object) -> _ExitSteps:
+    """The steps of ``stream.aclose()``, which needs no event loop to step:
+    its first send raises ``GeneratorExit`` at the ``yield`` the stream is
+    suspended at, and each later step throws one at the ``await`` its
+    cleanup is suspended at."""
+    closing = stream.aclose()  # type: ignore[attr-defined]
+    first = functools.partial(closing.send, None)
+    return itertools.chain((first,), itertools.repeat(functools.partial(closing.throw, GeneratorExit)))
+
+
+def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
+    """End ``returned`` with up to :data:`_EXIT_DELIVERIES` of ``exits``.
+
+    A cleanup that suspends again gets the next ``GeneratorExit`` there, so
+    it ends, without completing, inside this call; work it handed to a task,
+    a thread or an executor runs on. Return whether a delivery raised
+    ``GeneratorExit`` or ``StopAsyncIteration``, rather than
+    ``StopIteration``. An object still suspended after the last delivery
+    ignored ``GeneratorExit``: this raises ``RuntimeError``, as
+    ``generator.close()`` does, and the object may still run.
+    """
+    for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
+        try:
+            deliver()
+        except (GeneratorExit, StopAsyncIteration):
+            return True
+        except StopIteration:
+            return False
+    raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
+
+
+def _may_still_run(returned: object, exited: bool) -> bool:
+    """Whether part of ``returned`` may still run after the close. A native
+    coroutine, generator or async generator has ended once its frame is gone
+    (its running flag is no witness: it stays set after a good close on
+    some Python versions); any other object only when a delivery ``exited``
+    it."""
+    frame_attribute = _FRAME_ATTRIBUTES.get(type(returned))
+    if frame_attribute is None:
+        return not exited
+    return getattr(returned, frame_attribute) is not None
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:

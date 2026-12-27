@@ -26,9 +26,12 @@ import inspect
 import json
 import os
 import pickle
+import sys
+import threading
 import time
+import types
 import warnings
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -2019,8 +2022,8 @@ def _started(stream: AsyncIterator[None]) -> AsyncIterator[None]:
 def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_raises() -> None:
     """One the effect drove to its first ``yield`` may await in its cleanup,
     which needs an event loop the gate does not run: the await gets
-    ``GeneratorExit``, so the cleanup ends before the gate raises, on every
-    Python version, and none of it runs later."""
+    ``GeneratorExit``, so the cleanup ends before the gate raises, on each
+    Python version checked (3.11 to 3.13), and none of it runs later."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     ran: list[str] = []
     kept: list[AsyncIterator[None]] = []
@@ -2041,6 +2044,7 @@ def test_an_async_generator_the_effect_started_ends_its_cleanup_before_the_gate_
         kept.append(_started(deliver()))
         return kept[0]
 
+    gc.collect()  # so no earlier test's garbage can warn inside the window
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with pytest.raises(TypeError, match="may have done work"):
@@ -2103,30 +2107,380 @@ def _started_sync(stream: Iterator[None]) -> Iterator[None]:
     return stream
 
 
+@types.coroutine
+def _pause() -> Iterator[None]:
+    """Suspend once without an event loop, as an await of real I/O does."""
+    yield
+
+
+def _started_coroutine(coroutine: Coroutine[Any, Any, None]) -> Coroutine[Any, Any, None]:
+    """``coroutine`` driven to its first suspension, as an effect could drive it."""
+    coroutine.send(None)
+    return coroutine
+
+
+def _frame_of(lazy: object) -> object:
+    """The frame of a coroutine, generator or async generator; ``None`` once it ended."""
+    for attribute in ("cr_frame", "gi_frame", "ag_frame"):
+        if hasattr(lazy, attribute):
+            return getattr(lazy, attribute)
+    raise AssertionError(f"{lazy!r} has no frame")
+
+
+def _refusal_of(lazy: object) -> TypeError:
+    """The ``TypeError`` a keyed gate raises when ``effect`` returns
+    ``lazy``, after exactly one begin."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    with pytest.raises(TypeError) as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=lambda d: lazy, **_KEYS)
+    assert len(stub.begins) == 1
+    return refused.value
+
+
+def test_a_coroutine_the_effect_started_ends_its_awaiting_cleanup_inside_the_gate() -> None:
+    """A coroutine the effect drove to an ``await`` may await again in its
+    cleanup. The gate delivers ``GeneratorExit`` there too, so the cleanup
+    ends inside the gate and the kept coroutine cannot run any of it later."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        finally:
+            await _pause()
+            ran.append("cleaned up")
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+
+    assert (kept.cr_frame, ran) == (None, [])  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        kept.send(None)
+    assert ran == []
+
+
+def test_a_cleanup_that_awaits_twice_ends_at_its_first_await() -> None:
+    """The second ``GeneratorExit`` lands at the cleanup's first ``await``:
+    the cleanup ends there, it does not complete, and nothing after that
+    ``await`` runs, inside the gate or later."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        finally:
+            await _pause()
+            ran.append("between")
+            await _pause()
+            ran.append("after")
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+    gc.collect()
+
+    assert (kept.cr_frame, ran) == (None, [])  # type: ignore[attr-defined]
+
+
+def test_nested_cleanups_of_a_started_coroutine_each_end_inside_the_gate() -> None:
+    """Each nested cleanup that awaits gets its own ``GeneratorExit``."""
+    ran: list[str] = []
+
+    async def deliver() -> None:
+        try:
+            try:
+                await _pause()
+            finally:
+                ran.append("inner cleanup")
+                await _pause()
+        finally:
+            ran.append("outer cleanup")
+            await _pause()
+
+    kept = _started_coroutine(deliver())
+    _refusal_of(kept)
+
+    assert (kept.cr_frame, ran) == (None, ["inner cleanup", "outer cleanup"])  # type: ignore[attr-defined]
+
+
+async def _suspends_in_cleanup(times: int) -> None:
+    try:
+        await _pause()
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                await _pause()
+
+
+async def _suspends_in_async_cleanup(times: int) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                await _pause()
+
+
+def _suspends_in_sync_cleanup(times: int) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        for _ in range(times):
+            with contextlib.suppress(GeneratorExit):
+                yield
+
+
+_CLEANUPS_THAT_SUSPEND = pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (_suspends_in_cleanup, _started_coroutine),
+        (_suspends_in_async_cleanup, _started),
+        (_suspends_in_sync_cleanup, _started_sync),
+    ],
+    ids=["coroutine", "async-generator", "generator"],
+)
+
+
+@_CLEANUPS_THAT_SUSPEND
+def test_a_cleanup_that_suspends_seven_more_times_ends_inside_the_gate(
+    make: Callable[[int], Any], start: Callable[[Any], Any]
+) -> None:
+    """The gate delivers ``GeneratorExit`` up to eight times: one where the
+    object is suspended, then one at each later suspension of its cleanup."""
+    kept = start(make(7))
+
+    refused = _refusal_of(kept)
+
+    assert (_frame_of(kept), refused.__cause__) == (None, None)
+
+
+@_CLEANUPS_THAT_SUSPEND
+def test_a_cleanup_that_suspends_eight_more_times_is_refused_as_ignoring_generator_exit(
+    make: Callable[[int], Any], start: Callable[[Any], Any]
+) -> None:
+    """Past the eighth delivery the gate stops, as ``generator.close()``
+    does for a generator that ignores ``GeneratorExit``: the object is left
+    suspended, and the refusal's cause names its type."""
+    kept = start(make(8))
+
+    refused = _refusal_of(kept)
+
+    assert _frame_of(kept) is not None
+    assert type(refused.__cause__) is RuntimeError
+    assert str(refused.__cause__) == f"{type(kept).__name__} ignored GeneratorExit"
+
+
+def test_a_cleanup_that_catches_generator_exit_and_returns_is_ended_with_no_cause() -> None:
+    """A cleanup may end by returning; that ends the object as well."""
+
+    async def deliver() -> None:
+        try:
+            await _pause()
+        except GeneratorExit:
+            return
+
+    kept = _started_coroutine(deliver())
+
+    refused = _refusal_of(kept)
+
+    assert (kept.cr_frame, refused.__cause__) == (None, None)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("make", "start", "ran_inside"),
+    [(_ignores_generator_exit, _started_sync, ["ran on"]), (_awaits_after_generator_exit, _started, [])],
+    ids=["generator", "async-generator"],
+)
+def test_a_cleanup_that_catches_generator_exit_once_is_ended_inside_the_gate(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], ran_inside: list[str]
+) -> None:
+    """A cleanup that catches the first ``GeneratorExit`` and suspends again
+    gets the next one there, so it ends inside the gate, with no cause, and
+    nothing of it runs later."""
+    ran: list[str] = []
+    kept = start(make(ran))
+
+    refused = _refusal_of(kept)
+    inside = list(ran)
+    gc.collect()
+
+    assert (_frame_of(kept), refused.__cause__, inside, ran) == (None, None, ran_inside, ran_inside)
+
+
+def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CPython closes an awaited inner coroutine only once. When its cleanup
+    awaits again, the outer frame ends and the inner is finalized when its
+    last reference goes. The close's error keeps the outer frame's locals,
+    so the gate clears that error's frames: the inner's last cleanup runs
+    inside the gate, nothing runs after the caller drops the error, and the
+    finalizer's report is an unraisable exception, not an error."""
+    ran: list[str] = []
+    reported: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+
+    async def inner() -> None:
+        try:
+            try:
+                await _pause()
+            finally:
+                await _pause()
+        finally:
+            ran.append("inner cleanup")
+            await _pause()
+            ran.append("inner cleanup tail")
+
+    async def outer() -> None:
+        awaited = inner()
+        await awaited
+
+    kept = _started_coroutine(outer())
+    refused = _refusal_of(kept)
+    inside = (list(ran), list(reported), type(refused.__cause__))
+    del refused
+    gc.collect()
+
+    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], RuntimeError)
+    assert (kept.cr_frame, ran, reported) == (None, ["inner cleanup"], ["coroutine ignored GeneratorExit"])  # type: ignore[attr-defined]
+
+
+def test_work_a_started_coroutine_handed_to_a_task_runs_after_the_gate_raised() -> None:
+    """The gate ends the coroutine it was given, not work that coroutine
+    handed to a task before it was closed: that task still runs."""
+    ran: list[str] = []
+
+    async def work() -> None:
+        ran.append("task ran")
+
+    async def deliver(tasks: list[asyncio.Task[None]]) -> None:
+        tasks.append(asyncio.get_running_loop().create_task(work()))
+        await _pause()
+
+    async def main() -> tuple[object, list[str]]:
+        tasks: list[asyncio.Task[None]] = []
+        kept = _started_coroutine(deliver(tasks))
+        _refusal_of(kept)
+        ended = (kept.cr_frame, list(ran))  # type: ignore[attr-defined]
+        await tasks[0]
+        return ended
+
+    assert asyncio.run(main()) == (None, [])
+    assert ran == ["task ran"]
+
+
+class _ClassRaises:
+    """A value whose ``__class__`` raises, so any type check on it does."""
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:  # type: ignore[override]
+        raise ValueError("no class")
+
+
+def test_a_returned_value_whose_type_check_raises_propagates_as_itself() -> None:
+    """Only the close of a lazy object is guarded: an error from telling what
+    ``effect`` returned reaches the caller as itself, after the one begin."""
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+
+    with pytest.raises(ValueError, match="no class"):
+        gate(stub, "p", decide=lambda d: "send", effect=lambda d: _ClassRaises(), **_KEYS)
+
+    assert len(stub.begins) == 1
+
+
+def test_a_generator_another_thread_is_running_is_refused_with_the_closes_error() -> None:
+    """A generator another thread is executing cannot be closed; the close's
+    ``ValueError`` is the cause, and the body runs on once that thread does."""
+    started, release = threading.Event(), threading.Event()
+    ran: list[str] = []
+
+    def body() -> Iterator[None]:
+        started.set()
+        release.wait(5)
+        ran.append("ran on")
+        yield
+
+    kept = body()
+    runner = threading.Thread(target=next, args=(kept,))
+    runner.start()
+    started.wait(5)
+    refused = _refusal_of(kept)
+    alive = kept.gi_frame is not None  # type: ignore[attr-defined]
+    release.set()
+    runner.join(5)
+
+    assert (type(refused.__cause__), alive, ran) == (ValueError, True, ["ran on"])
+
+
+def test_an_async_generator_a_task_is_iterating_is_refused_with_the_closes_error() -> None:
+    """An async generator a task on the same loop is iterating has a step in
+    flight; ``aclose()`` raises ``RuntimeError``, which is the cause, and the
+    body runs on when the task resumes."""
+    ran: list[str] = []
+
+    async def main() -> tuple[type, bool]:
+        release = asyncio.Event()
+
+        async def body() -> AsyncIterator[None]:
+            await release.wait()
+            ran.append("ran on")
+            yield
+
+        kept = body()
+
+        async def consume() -> None:
+            async for _ in kept:
+                pass
+
+        task = asyncio.get_running_loop().create_task(consume())
+        await asyncio.sleep(0)
+        refused = _refusal_of(kept)
+        alive = kept.ag_frame is not None  # type: ignore[attr-defined]
+        release.set()
+        await task
+        return type(refused.__cause__), alive
+
+    assert asyncio.run(main()) == (RuntimeError, True)
+    assert ran == ["ran on"]
+
+
+def test_an_async_generator_with_a_step_left_in_flight_is_refused_with_the_closes_error() -> None:
+    """The effect started a step and returned the async generator with that
+    step suspended; the close raises ``RuntimeError``, and the kept step runs
+    the body on."""
+    ran: list[str] = []
+
+    async def body() -> AsyncIterator[None]:
+        await _pause()
+        ran.append("ran on")
+        yield
+
+    kept = body()
+    step = kept.__anext__()
+    step.send(None)  # type: ignore[attr-defined]
+    refused = _refusal_of(kept)
+    alive = kept.ag_frame is not None  # type: ignore[attr-defined]
+    with pytest.raises(StopIteration):
+        step.send(None)  # type: ignore[attr-defined]
+
+    assert (type(refused.__cause__), alive, ran) == (RuntimeError, True, ["ran on"])
+
+
 @pytest.mark.parametrize(
     ("make", "start", "cause"),
     [
-        (_ignores_generator_exit, _started_sync, RuntimeError),
-        (_awaits_after_generator_exit, _started, RuntimeError),
         (_cleanup_raises, _started, ValueError),
         (_cleanup_cancelled, _started, asyncio.CancelledError),
         (_cleanup_cancelled_sync, _started_sync, asyncio.CancelledError),
     ],
-    ids=[
-        "generator-ignores-exit",
-        "async-generator-ignores-exit",
-        "cleanup-raises",
-        "async-cleanup-cancelled",
-        "generator-cleanup-cancelled",
-    ],
+    ids=["cleanup-raises", "async-cleanup-cancelled", "generator-cleanup-cancelled"],
 )
 def test_a_lazy_object_whose_cleanup_fails_is_still_refused_with_its_recovery(
     make: Callable[[list[str]], Any], start: Callable[[Any], Any], cause: type
 ) -> None:
-    """A started generator whose cleanup cannot be ended here, raises, or
-    raises ``CancelledError`` (a ``BaseException``), is still refused with
-    ``TypeError`` and its recovery; the cleanup's own error is the cause.
-    The key was begun, so its record stays ``unknown``."""
+    """A started generator whose cleanup raises, or raises ``CancelledError``
+    (a ``BaseException``), is still refused with ``TypeError`` and its
+    recovery; the cleanup's own error is the cause. The key was begun, so
+    its record stays ``unknown``."""
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
     ran: list[str] = []
     kept: list[object] = []
@@ -2179,6 +2533,7 @@ def test_a_keyed_effect_that_returns_a_coroutine_or_generator_raises_type_error(
     }
     vol = _keyed_volume(tmp_path, fast_cfg)
     try:
+        gc.collect()  # so no earlier test's garbage can warn inside the window
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             for name, effect in shapes.items():
