@@ -30,6 +30,19 @@ from ccs.mcp.server import _do_gate, _do_reacquire, _do_read
 from ccs.mcp.session import SessionConfig
 
 REL = "data/shared.txt"
+OTHER = "data/other.txt"
+
+#: FROZEN: the whole ``missing_comparand`` detail. It is the last text the agent
+#: reads before it acts, and a clause added to it would reverse it.
+_MISSING_COMPARAND_DETAIL = (
+    "swg_gate needs both comparands of the swg_read you decided from: its version and its "
+    "owner_generation. If that read returned a number as owner_generation, call swg_gate again "
+    "with both. If it returned owner_generation=null, or you no longer have its values, "
+    "swg_reacquire, then swg_read every file you decided from (a reacquire of one ends the grant "
+    "on the others), re-decide from those bytes, and gate each file with both comparands its read "
+    "returned. If owner_generation is still null, the coordinator cannot confirm the grant: do not "
+    "take the action; report it."
+)
 
 
 @pytest.fixture
@@ -177,11 +190,12 @@ def test_gate_names_a_file_changed_outside_the_coordinator_a_split_pair(
 def test_gate_refuses_a_missing_authority_comparand_as_an_agent_error(
     tmp_path: Path, fast_cfg: LifecycleConfig
 ) -> None:
-    """An agent that supplies no owner_generation gets a TYPED agent error, not
-    the retryable coherence deny. Both refuse the effect — but a stale_view
-    says "reacquire and retry", and retrying can never supply a comparand the
-    agent failed to carry, so that answer would be an unbounded loop. Name the
-    real problem instead."""
+    """A null expected_generation gets a TYPED agent error, not the retryable
+    coherence deny, and its detail is the whole recovery: pass the pair of the
+    read the agent decided from; reacquire, read and decide again when that
+    read had no number; stop when there is still none. Prevents an agent
+    restarting a coordinator that works, or passing a newer read's pair for a
+    decision it made on older bytes."""
     _seed(tmp_path)
     vol = _vol(tmp_path, fast_cfg)
     try:
@@ -191,6 +205,8 @@ def test_gate_refuses_a_missing_authority_comparand_as_an_agent_error(
         assert res.isError is True, "no comparand must never mean 'proceed'"
         assert res.structuredContent["reason"] == "missing_comparand"
         assert res.structuredContent["recover"] == "reread"
+        assert res.structuredContent["retryable"] is False
+        assert res.structuredContent["detail"] == _MISSING_COMPARAND_DETAIL
     finally:
         stop_coordinator(tmp_path)
 
@@ -198,9 +214,9 @@ def test_gate_refuses_a_missing_authority_comparand_as_an_agent_error(
 def test_a_null_generation_after_a_peer_commit_survives_a_reread_and_clears_on_reacquire(
     tmp_path: Path, fast_cfg: LifecycleConfig
 ) -> None:
-    """The swg_gate description tells an agent whose read came back with
-    owner_generation=null twice to swg_reacquire and read again before it
-    gives up. This is the case that needs it: a peer's commit leaves this
+    """The swg_gate description and its missing_comparand detail tell an agent
+    whose read came back with owner_generation=null to swg_reacquire and read
+    again before it gives up. This is the case that needs it: a peer's commit leaves this
     session's view invalid, so every read succeeds with a null generation on
     a coordinator that does report generations. Reading again does not clear
     it, and reacquiring does. Without the reacquire step the agent stops and
@@ -228,6 +244,67 @@ def test_a_null_generation_after_a_peer_commit_survives_a_reread_and_clears_on_r
         assert isinstance(generation, int), "reacquiring clears it"
         cleared = _do_gate(vol, cfg, REL, version, generation)
         assert cleared.structuredContent["decision"] == "proceed"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_gate_proceeds_on_a_newer_reads_pair_so_only_the_text_ties_it_to_the_decision(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The gate compares the pair it is given with the file, and cannot know
+    which read the agent decided from. After a peer's commit, a pair from a
+    later read proceeds while the pair of the read the decision used is
+    refused. That is why the recovery text names "the swg_read you decided
+    from" and says to decide again after any new read."""
+    _seed(tmp_path)
+    (tmp_path / OTHER).write_bytes(b"other")
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        cfg = _config(tmp_path)
+        decided_on = _comparand(_do_read(vol, cfg, REL))
+        _vol(tmp_path, fast_cfg).write(REL, b"peer-moved-it")
+        assert _do_reacquire(vol, cfg, OTHER).isError is False
+
+        newer = _comparand(_do_read(vol, cfg, REL))
+
+        assert newer[0] > decided_on[0] and isinstance(newer[1], int)
+        assert _do_gate(vol, cfg, REL, *newer).structuredContent["decision"] == "proceed"
+        assert _do_gate(vol, cfg, REL, *decided_on).structuredContent["reason"] == "stale_view"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_one_reacquire_and_a_reread_of_every_input_clears_two_null_generations(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A decision that used two files, both read with a null generation after
+    a peer's commits. Recovering them one at a time never works: the second
+    reacquire ends the grant the first file was reread under. One reacquire
+    followed by a reread of both clears both, which is what the recovery text
+    says. Without "every file you decided from" the agent goes round for ever."""
+    _seed(tmp_path)
+    (tmp_path / OTHER).write_bytes(b"other")
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        cfg = _config(tmp_path)
+        for rel in (REL, OTHER):
+            _do_read(vol, cfg, rel)
+        peer = _vol(tmp_path, fast_cfg)
+        for rel in (REL, OTHER):
+            peer.write(rel, b"peer-moved-it")
+        assert [_comparand(_do_read(vol, cfg, rel))[1] for rel in (REL, OTHER)] == [None, None]
+
+        one_at_a_time = {}
+        for rel in (REL, OTHER):
+            assert _do_reacquire(vol, cfg, rel).isError is False
+            one_at_a_time[rel] = _comparand(_do_read(vol, cfg, rel))
+        refused = _do_gate(vol, cfg, REL, *one_at_a_time[REL])
+        assert refused.structuredContent["reason"] == "stale_view"
+
+        assert _do_reacquire(vol, cfg, REL).isError is False
+        pairs = {rel: _comparand(_do_read(vol, cfg, rel)) for rel in (REL, OTHER)}
+        verdicts = [_do_gate(vol, cfg, rel, *pairs[rel]).structuredContent.get("decision") for rel in (REL, OTHER)]
+        assert verdicts == ["proceed", "proceed"]
     finally:
         stop_coordinator(tmp_path)
 

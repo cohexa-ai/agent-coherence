@@ -1423,18 +1423,40 @@ def test_the_unconfirmed_begin_step_never_reads_an_outcome_unknown_answer_as_pro
     assert "an earlier begin of the same key that may have fired the effect" in step
 
 
-def test_the_unconfirmed_settle_step_reads_an_admitted_or_stale_probe_as_a_lost_record() -> None:
-    """After a lost settle the effect already fired. A probe begin that is then
-    admitted, or refused stale (only a key with no record can be), means the
-    record was lost: firing on that admission would fire the effect twice."""
+#: FROZEN (never read off the code under test): the next step after a lost settle.
+_UNCONFIRMED_SETTLE_STEP = (
+    "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
+    "answer cannot tell. If an earlier settle of this key also answered commit_unconfirmed, stop "
+    "here: do not begin or settle the key again, and report the key and the outcome you sent to "
+    "your user or host. Call swg_effect_begin with the same key, payload and basis, and follow "
+    "these rules over that answer's own next step or text. If it is refused with state confirmed "
+    "or rejected, a settle landed: compare that state with the outcome you sent. If they match, "
+    "your outcome is recorded: a confirmed step is done, and a rejected one, if it should still "
+    "happen, is begun under its next retry key: the effect's first key plus /2 for the first "
+    "retry, then /3 (if that key is over 255 bytes, or is refused effect_input_invalid with "
+    "input=key, report it and never shorten it). If they differ, another caller of this server or a "
+    "reconciler may have "
+    "settled the key: do not settle again, do not fire under this key or any other, and report "
+    "the key and both outcomes to your user or host. If it is refused effect_outcome_unknown, no "
+    "settle has landed yet: settle the key again with the outcome you sent, but if that outcome "
+    "is rejected and another caller of this server may hold the key, report the key instead. If "
+    "that begin is admitted instead, or refused effect_basis_stale, the key's record was lost: "
+    "whichever outcome you sent, do not fire it again, and do not begin the key again or under a "
+    "new key. Settle an admitted key with the outcome you already know, and report the key to "
+    "your user or host. If that begin answers commit_unconfirmed again, do not fire and do not "
+    "call it again: report the key."
+)
+
+
+def test_the_unconfirmed_settle_step_compares_the_outcomes_stops_a_second_loss_and_reads_a_lost_record() -> None:
+    """Whole, so each answer of the probe begin has one instruction. A settled
+    state is compared with the outcome sent, since another caller of this
+    server may have settled the key otherwise; a second lost settle stops; a
+    probe that is admitted, or refused stale (only a key with no record can
+    be), means the record was lost, so firing on it would fire twice."""
     step = effect_deny_result(CommitUnconfirmed("may have landed"), "settle").structuredContent["next_step"]
 
-    assert (
-        "If that begin is admitted instead, or refused effect_basis_stale, the key's record was "
-        "lost after your effect fired"
-    ) in step
-    assert "do not fire it again, and do not begin the key again or under a new key" in step
-    assert "Settle an admitted key with the outcome you already know" in step
+    assert step == _UNCONFIRMED_SETTLE_STEP
 
 
 @pytest.mark.parametrize("verb", ["begin", "settle"])
@@ -1446,6 +1468,39 @@ def test_a_second_lost_answer_stops_instead_of_retrying_again(verb: str) -> None
     assert "answers commit_unconfirmed again, do not fire and do not call it again" in step
 
 
+#: FROZEN (never read off the code under test): the effect_outcome_unknown next step.
+_OUTCOME_UNKNOWN_STEP = (
+    "Do not fire the effect, do not begin this key again until you are told that it is settled, "
+    "and do not change the key: an earlier begin of this key may have fired, and its outcome is "
+    "unknown until the key is settled. That "
+    "you have not fired it does not show that nobody has: another caller of this server, or "
+    "another attempt of this session, may hold the key and be firing it now. Find out from the "
+    "outside system whether that effect happened. When another caller of this server may hold the "
+    "key, do not settle it, although this server would accept that settle: report the key instead. "
+    "Otherwise record what you found with swg_effect_settle: confirmed if it happened, rejected "
+    "only if it did not happen and cannot still happen, with the text that showed it. Only once "
+    "that settle answers state=rejected, if the step should still happen, begin it under its next "
+    "retry key: the effect's first key plus /2 for the first retry, then /3 (if that key is over "
+    "255 bytes, or is refused effect_input_invalid with input=key, report it and never shorten it). "
+    "That settle is "
+    "refused with effect_not_owner when another session began the key, which may be firing it "
+    "now, and with effect_reconciler_only when the coordinator names a reconciler; then, or if "
+    "you cannot tell whether it happened or may still happen, stop and report the key to your "
+    "user or host, say whether you fired it, and do not fire the effect under this key or any "
+    "other."
+)
+
+
+def test_the_outcome_unknown_step_names_another_caller_and_ends_in_report_and_do_not_fire() -> None:
+    """Whole, since a clause added inside it can reverse it. Every caller of
+    one server shares an owner, so the step says that another caller may be
+    firing the key, that the server would take a settle the agent must not
+    send, and that a retry key is only for a settle that answered."""
+    step = effect_refusal_result("effect_outcome_unknown", "d", {}).structuredContent["next_step"]
+
+    assert step == _OUTCOME_UNKNOWN_STEP
+
+
 def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
     """Another attempt of the same session may hold the key and be firing it:
     a rejected settle on no evidence yet sends the agent to a new key, and the
@@ -1454,6 +1509,53 @@ def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_st
 
     assert "rejected only if it did not happen and cannot still happen" in step
     assert "or may still happen, stop and report" in step
+
+
+#: FROZEN (never read off the code under test): the effect_key_rejected next step.
+_KEY_REJECTED_STEP = (
+    "Do not fire the effect under this key: its record says that effect did not happen (state "
+    "rejected), and the key stays spent. If you fired it and have not found, or been told by your "
+    "user or host, that it did not happen and cannot still happen (a timeout is not proof), that "
+    "record may be wrong: do not fire it again under any key, and report the key to your user or "
+    "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
+    "key: the effect's first key plus /2 for the first retry, then /3, as in "
+    "billing/invoice-0042/charge/2. If that key is over 255 bytes, or its begin is refused "
+    "effect_input_invalid with input=key, do not shorten it, whatever that refusal says: report the "
+    "key to your user or host. Never make up a key or count your own calls, so that two agents "
+    "retrying one step reach one key. If that begin is refused in any other way, follow that "
+    "refusal: only another effect_key_rejected moves the retry to the next number."
+)
+
+
+def test_the_key_rejected_step_gives_the_retry_key_and_stops_an_agent_that_fired() -> None:
+    """A retry key two agents spell differently is two keys, and the effect
+    fires twice, so the step spells it out. An agent that fired and meets a
+    ``rejected`` it did not write must not retry on that record alone: another
+    caller of this server may have settled the key too early. Being told that
+    the effect did not happen releases it, as when a reconciler settled the
+    key; a call that timed out does not, since its effect may still land."""
+    step = effect_refusal_result("effect_key_rejected", "d", {}).structuredContent["next_step"]
+
+    assert step == _KEY_REJECTED_STEP
+
+
+#: FROZEN (never read off the code under test): the effect_reconciler_only next step.
+_RECONCILER_ONLY_STEP = (
+    "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
+    "keys, the ones this session began included. Do not fire the effect again, and do not begin "
+    "the key again until you are told that it is settled; report the key, and what you know of its "
+    "outcome, to your user or host so that the reconciler settles it."
+)
+
+
+def test_the_reconciler_only_step_lets_the_agent_read_the_key_once_it_is_settled() -> None:
+    """Beginning a settled key again is how an agent learns its outcome, and
+    so whether a retry key is due. A ban with no end leaves it to stop for good
+    or to begin the retry key unasked, which the coordinator admits even after
+    a ``confirmed`` settle."""
+    step = effect_refusal_result("effect_reconciler_only", "d", {}).structuredContent["next_step"]
+
+    assert step == _RECONCILER_ONLY_STEP
 
 
 def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:

@@ -281,7 +281,10 @@ def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_
 
     assert "the effect may have fired, so do not fire it again or begin it under any key" in settle
     assert "follow that answer's own next step (recover=begin_again)" in begin
-    assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
+    assert (
+        "so do not fire: follow its next_step over the begin's own, since a begin of the key that is then "
+        "admitted means its record was lost (recover=begin_again)"
+    ) in settle
 
 
 def test_the_effect_text_never_fires_twice_after_a_lost_settle() -> None:
@@ -721,12 +724,21 @@ _EARLY_RULES = (
     ("swg_write", "commit_preempted, a mid-write preempt"),
     ("swg_gate", "do NOT take the action"),
     ("swg_gate", "cannot confirm the grant: do not take the action"),
+    ("swg_gate", "re-decide from those bytes, and gate each file with both comparands its read returned"),
+    ("swg_effect_begin", "never you or the attempt. Every retry starts from this key"),
+    ("swg_effect_begin", "pass it on with the step, or ask for it"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
-    ("swg_effect_begin", "report the key if you cannot tell (recover=reconcile)"),
+    ("swg_effect_begin", "send it again unchanged, once; if that gets none too, report the key"),
+    ("swg_effect_begin", "Never fire on an error"),
+    ("swg_effect_begin", "another caller of this server may hold the key, report the key and do not settle it"),
+    ("swg_effect_begin", "or it may still happen (another attempt of this session may be firing it)"),
+    ("swg_effect_begin", "do not settle it; otherwise settle it, rejected only if it did not happen"),
     ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
-    ("swg_effect_settle", "do not settle it; report the key"),
+    ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
+    ("swg_effect_settle", "send it again unchanged, once; if that gets none too, report the key"),
+    ("swg_effect_settle", "if it is not the outcome you sent, report the key (recover=check_state)"),
     ("swg_transfer", "write a path you handed off by no route"),
     ("swg_transfer", "do not transfer again"),
     ("swg_status", "null means cannot tell, never that nothing is held"),
@@ -770,18 +782,60 @@ def test_the_write_description_says_to_wait_through_stale_view_after_commit_land
 
 def test_the_begin_description_says_what_to_do_with_an_outcome_unknown_key() -> None:
     """effect_outcome_unknown: an earlier begin may have fired. The begin
-    description says to find out, settle rejected only when the effect did not
-    happen and cannot still happen, and report the key when the agent cannot
-    tell. Prevents a reconcile read as "settle it rejected and fire again"."""
+    description says to find out, to report the key and not settle it when the
+    agent cannot tell, the effect may still happen or another caller may hold
+    the key, and only otherwise to settle. Each reason to report comes before
+    the settle: one left behind it sent an agent whose effect may still happen
+    to a settle with no true outcome. Prevents a reconcile read as "settle it
+    rejected and fire again"."""
     begin = _flat(_registered_descriptions()["swg_effect_begin"])
     start, end = "effect_outcome_unknown", "(recover=reconcile)"
     assert start in begin and end in begin
 
     clause = begin[begin.index(start) : begin.index(end)]
 
-    assert "rejected only if it did not happen and cannot still happen" in clause
-    assert "another caller of this server, or another attempt of this session" in clause
-    assert "report the key if you cannot tell" in clause
+    assert (
+        "if you cannot tell, or it may still happen (another attempt of this session may be firing it), "
+        "or another caller of this server may hold the key, report the key and do not settle it; "
+        "otherwise settle it, rejected only if it did not happen"
+    ) in clause
+
+
+#: FROZEN: how to name an effect's key, whole, and its retry's.
+_KEY_NAMING_RULE = (
+    "The key names this one effect (billing/invoice-0042/charge), with the date or release it is "
+    "for if it recurs, never you or the attempt."
+)
+_RETRY_START_RULE = "Every retry starts from this key: pass it on with the step, or ask for it."
+_RETRY_KEY_CLAUSE = (
+    "effect_key_rejected, it did not happen and the key is spent (recover=new_key): only once the "
+    "effect's latest key is settled rejected does a retry take a new one, the first key plus /2, "
+    "then /3 in its place;"
+)
+_KEY_TOO_LONG_CLAUSE = (
+    "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
+    "is a retry key or one you were given, do not change it, whatever the next_step says: report "
+    "it (recover=fix_input);"
+)
+
+
+def test_the_effect_texts_name_a_key_after_its_effect_and_never_let_the_agent_choose_one() -> None:
+    """A key is refused a second firing only when every agent given the step
+    reaches the same key. The begin description says what the key names, that
+    a retry starts from that key, handed on or asked for since a second agent
+    may name the effect in other words, how its retry is spelled, and that a
+    retry takes the next spelling only once the latest key is settled
+    ``rejected``: the coordinator admits any of them while an earlier one is
+    still unknown. A key over the bound is reported, not shortened: two agents
+    would shorten it to two keys. Neither the description nor the instructions
+    calls the key the agent's choice."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+
+    assert {_KEY_NAMING_RULE, _RETRY_START_RULE} <= set(_sentences(begin))
+    assert _RETRY_KEY_CLAUSE in begin
+    assert _KEY_TOO_LONG_CLAUSE in begin
+    assert "swg_effect_begin records it under a key naming it." in _flat(INSTRUCTIONS)
+    assert "you choose" not in begin and "you choose" not in _flat(INSTRUCTIONS)
 
 
 def test_the_begin_description_fires_only_on_a_durable_record_never_twice() -> None:
@@ -842,6 +896,37 @@ def test_the_fire_rule_sentences_are_whole() -> None:
         assert sentence in instructions, sentence
 
 
+#: FROZEN: what to do when a call gets no answer, and which refusal may have
+#: recorded something, up to the first refusal each description then lists.
+_NO_ANSWER_AND_REFUSALS = {
+    "swg_effect_begin": (
+        "If a begin times out or gets no answer, do not fire and do not change the key: send it again "
+        "unchanged, once; if that gets none too, report the key. Never fire on an error. Only "
+        "commit_unconfirmed may have recorded the key; follow a refusal's next_step or, with none, its "
+        "recover verb: effect_outcome_unknown, "
+    ),
+    "swg_effect_settle": (
+        "Answers {key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
+        "that gets none too, report the key. Only commit_unconfirmed may have recorded the outcome; follow "
+        "a refusal's next_step or, with none, its recover verb: effect_not_found, "
+    ),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_NO_ANSWER_AND_REFUSALS))
+def test_the_effect_descriptions_say_what_a_missing_answer_and_a_refusal_leave_behind(tool: str) -> None:
+    """A host that times a call out gives the agent no next_step, so the
+    description carries the rule: the same call again, once, then a report.
+    It must not say that no refusal records anything, since the write behind
+    ``commit_unconfirmed`` may have landed, nor that every refusal carries a
+    next_step, since ``invalid_path`` does not."""
+    description = _flat(_registered_descriptions()[tool])
+
+    assert _NO_ANSWER_AND_REFUSALS[tool] in description
+    for claim in ("nothing was recorded", "refusal changes nothing", "Every refusal is an error result"):
+        assert claim not in description, claim
+
+
 def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner() -> None:
     """Begin and settle each say that every caller of this server shares one
     owner, and settle says why and what to do: the coordinator sees one agent
@@ -861,32 +946,36 @@ def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner
 
     assert before.startswith(owner), before
     assert "since every caller of one server process is one agent to the coordinator" in before
-    assert "or you cannot tell, do not settle it; report the key" in before
+    assert before.endswith(
+        "or you cannot tell, do not settle it; report the key, and do not fire the effect under it or any other."
+    ), before
+
+
+#: FROZEN: how to recover a null expected_generation, whole. The refusal's own
+#: detail states the same three branches (tests/mcp/test_gate_tool.py).
+_GATE_NULL_GENERATION_RECOVERY = (
+    "expected_generation=null is refused with reason=missing_comparand, recover=reread: if the "
+    "swg_read you decided from returned a number as owner_generation, call swg_gate again with "
+    "both. If it returned owner_generation=null, or you no longer have its values, swg_reacquire, "
+    "then swg_read every file you decided from (a reacquire of one ends the grant on the others), "
+    "re-decide from those bytes, and gate each file with both comparands its read returned. If "
+    "owner_generation is still null, the coordinator cannot confirm the grant: do not take the "
+    "action; report it. Call this immediately BEFORE any irreversible external action"
+)
 
 
 def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
     """A gate call whose expected_generation is null is an input error, which
-    carries no next_step, so the gate description is the only place the agent
-    learns the recovery: read again and pass both comparands. A read can return
-    null again, and reading again does not clear a view a peer's commit made
-    invalid while reacquiring does, so the description says to reacquire
-    before it says to stop. Without that the agent loops on reads, or stops
-    and reports a coordinator that is working."""
+    carries no next_step, so the description and the refusal's detail are where
+    the agent learns the recovery. Reading again does not clear a view a peer's
+    commit made invalid while reacquiring does, so the description says to
+    reacquire before it says to stop, and it ties the pair to the read the
+    agent decided from. Without that the agent stops and reports a coordinator
+    that is working, or passes a newer read's pair for an older decision."""
     descriptions = _registered_descriptions()
     gate = _flat(descriptions["swg_gate"])
 
-    assert (
-        "expected_generation=null is refused with reason=missing_comparand, "
-        "recover=reread: swg_read again and pass both comparands it returns"
-    ) in gate
-    assert (
-        "If that read returns owner_generation=null again, swg_reacquire, then "
-        "swg_read and re-decide from those bytes"
-    ) in gate
-    assert (
-        "If owner_generation is still null, the coordinator cannot confirm the "
-        "grant: do not take the action; report it"
-    ) in gate
+    assert _GATE_NULL_GENERATION_RECOVERY in gate
     assert "does not report generations" not in _flat(descriptions["swg_read"])
     assert (
         "owner_generation=null means the coordinator did not confirm the grant for "

@@ -32,7 +32,7 @@ from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import EFFECT_REASONS
 from ccs.core.hashing import compute_content_hash
-from ccs.core.types import EFFECT_STATE_CONFIRMED, EffectRecord
+from ccs.core.types import EFFECT_KEY_MAX_BYTES, EFFECT_STATE_CONFIRMED, EffectRecord
 
 _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 
@@ -134,6 +134,20 @@ def _rows_starting(guide: str, prefix: str) -> list[str]:
     return [line for line in guide.splitlines() if line.startswith(prefix)]
 
 
+#: FROZEN: what the MCP row says to do after a lost settle, whole.
+_LOST_SETTLE_RULE = (
+    "After a lost settle, these rules come before that answer's own row. A deny that carries `state` "
+    "`confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If they "
+    "match, the outcome is recorded. If they differ, do not settle again, do not fire under any key, and "
+    "report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: settle again "
+    "with the outcome you sent, but report the key instead when that outcome is `rejected` and another caller "
+    "of this server may hold the key. A begin that is admitted, or refused `effect_basis_stale`, means the "
+    "key's record was lost: whichever outcome you sent, do not fire it again or begin the key again or under "
+    "a new key; settle an admitted key with the outcome you know, and report the key. A second "
+    "`commit_unconfirmed` stops: report the key."
+)
+
+
 def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire(guide: str) -> None:
     """A record lost since its begin answers not-found for an effect that may
     have run, and an ``effect_outcome_unknown`` answer is the key's record,
@@ -145,7 +159,7 @@ def test_the_guide_never_reads_a_missing_record_or_a_lost_answer_as_safe_to_fire
         assert words in mcp_row, words
     (lost_answer,) = _rows_starting(guide, "| `commit_unconfirmed` | `begin_again` |")
     assert "it never means the effect did not fire" in lost_answer
-    assert "After a lost settle the effect already fired" in lost_answer
+    assert _LOST_SETTLE_RULE in lost_answer
     section = _normalized(_effect_section(guide))
     assert "so it never means the effect did not fire. After a lost settle, read the key" in section
     assert "never means the effect did not run. After a lost settle, read the key with `get_effect_record`" in section
@@ -232,13 +246,94 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "happen, and when you cannot tell, leave the key `unknown` and report it "
         "to your user or host. After a `rejected` settle, tell them the effect was "
         "not fired: beginning it again on that coordinator answers `durable` "
-        "`false` again. Every other answer is a typed deny that says not to fire, "
-        "carrying `key`, `state` when the key has a record, and on "
-        "`effect_basis_stale` the `stale_members` as passed. A settle answers "
+        "`false` again. Fire on no other answer, whether or not it says so. A "
+        "begin refused because of the key's record, or because an input moved, "
+        "carries `key`, `state` when the key has a record, and on "
+        "`effect_basis_stale` the `stale_members` as passed; any other deny may "
+        "carry none of these, and no next step. A settle answers "
         "`key` and the settled `state`. A basis path that is a link inside the "
         "workspace names the file it links to, the one `swg_read` reads through "
         "it, and `stale_members` still lists the path as you passed it."
     )
+
+
+_KEY_NAMING_SENTENCE = (
+    "The key names this one effect, with the date or release it is for if the effect recurs, never the "
+    "agent or the attempt, so that every agent given the same step uses the same key. Every retry starts from "
+    "that key too: pass it on with the step."
+)
+#: FROZEN: the MCP row for an input outside its bounds, whole.
+_INPUT_INVALID_ROW = (
+    "| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats "
+    "its value. When it names `key` and that key is a retry key or one you were given, report it and do not "
+    "shorten it: the shorter key is another key, so its begin is admitted |"
+)
+#: FROZEN: the same refusal's row in the table for library and HTTP callers, whole.
+_LIBRARY_INPUT_INVALID_ROW = (
+    "| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see "
+    "[Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that "
+    "input, but when it is a `key` and that key is a retry key or one you were given, report it and do not shorten "
+    "it: the shorter key is another key, so its begin is admitted and the effect can fire twice (see [The owner "
+    "must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |"
+)
+#: FROZEN: the MCP row for a settle that a named reconciler alone may make, whole.
+_RECONCILER_ONLY_ROW = (
+    "| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: "
+    "report the key, and begin it again only once you are told that it is settled |"
+)
+#: FROZEN: the MCP row for a key settled ``rejected``, whole.
+_KEY_REJECTED_ROW = (
+    "| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you "
+    "fired it and have not found, or been told by your user or host, that it did not happen and cannot still "
+    "happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the "
+    "key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, "
+    "then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). "
+    "Report a retry key that would be over 255 bytes, never shorten it |"
+)
+
+
+def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: str) -> None:
+    """The first key carries no retry number and the first retry takes ``/2``.
+    The owner section, the MCP paragraph and the MCP row each say so: one
+    that said ``/1``, or left the number out, would give two workers retrying
+    one job two keys, and both would fire. So would a number taken from a
+    delivery count: ``/2`` is admitted while the first key is ``unknown``."""
+    owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
+    tools = _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
+    (row,) = _rows_starting(guide, "| `effect_key_rejected` | `new_key` |")
+
+    assert (
+        "The effect's first key carries no retry number, the first retry adds `/2`, as in "
+        "`billing/invoice-0042/charge/2`, and the next adds `/3` in its place. Only once the effect's latest key "
+        "is settled `rejected` does a retry take a new key, so the number never follows a queue's delivery count "
+        "or a worker's own attempts: a job delivered again starts from the effect's first key."
+    ) in owner
+    assert (
+        "Choose a new effect's first key of at most 250 bytes, so that its retry keys fit the 255-byte limit. "
+        "Never shorten a key already in use: the shorter key is another key, so its begin is admitted and the "
+        "effect can fire twice. A retry key that does not fit is refused `effect_input_invalid`: report it, and "
+        "do not shorten it either."
+    ) in owner
+    assert len("k" * 250 + "/9999") == EFFECT_KEY_MAX_BYTES
+    assert _KEY_NAMING_SENTENCE in tools
+    assert (
+        "Only once the effect's latest key is settled `rejected` does a retry take a new one: the effect's "
+        "first key plus `/2` for the first retry, and `/3` in its place for the next"
+    ) in tools
+    assert row == _KEY_REJECTED_ROW
+    assert _rows_starting(guide, "| `effect_reconciler_only` | `stop_and_report` |") == [_RECONCILER_ONLY_ROW]
+    assert _rows_starting(guide, "| `effect_input_invalid` | `fix_input` |") == [_INPUT_INVALID_ROW]
+    assert _rows_starting(guide, "| `effect_input_invalid` | raised by") == [_LIBRARY_INPUT_INVALID_ROW]
+    assert _OWNER_LINK in tools and _OWNER_LINK in row
+
+
+def test_the_guide_sends_an_unanswered_begin_or_settle_again_unchanged_once(guide: str) -> None:
+    """A host's timeout gives no refusal to follow. A new key would record a
+    second effect, and resending for ever never ends."""
+    assert (
+        "A begin or settle that gets no answer at all, as when the host's timeout ends the call, is sent again "
+        "unchanged, once, never under another key; if that gets no answer either, report the key."
+    ) in _paragraph_starting(guide, _MCP_EFFECT_TOOLS_LEAD)
 
 
 def test_each_route_to_the_record_says_who_shares_one_owner(guide: str) -> None:
@@ -320,7 +415,14 @@ def test_every_refusal_that_sends_a_reader_to_settle_follows_both_rules(guide: s
     assert "settle each key that is still `unknown` once the worker that began it is known to have stopped" in switch
     assert _REJECTED_LINK in switch
     assert mcp_unknown_row.startswith("| `effect_outcome_unknown` | `reconcile` |")
+    assert "do not begin the key again until you are told that it is settled, and do not change" in mcp_unknown_row
     assert "another caller of this server, or another attempt of the same session, may hold the key" in mcp_unknown_row
+    assert mcp_unknown_row.endswith(
+        "when another caller of this server may hold the key, a reconciler is named, or you cannot tell, "
+        "report the key instead |"
+    )
+    (mcp_settled_row,) = _rows_starting(guide, "| `effect_already_settled` | `check_state` |")
+    assert "if it is not the outcome you sent, do not settle again, and report the key" in mcp_settled_row
 
 
 def test_the_headline_example_sends_a_timed_out_call_to_the_rejected_rule(guide: str) -> None:
