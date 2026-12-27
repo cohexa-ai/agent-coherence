@@ -3496,6 +3496,120 @@ def test_a_lock_a_helper_held_is_as_free_in_the_callers_cleanup_as_when_ended_by
     assert taken == [is_free, is_free]
 
 
+class _Notes:
+    """Writes its name down as it goes."""
+
+    def __init__(self, name: str, went: list[str]) -> None:
+        self._name, self._went = name, went
+
+    def __del__(self) -> None:
+        self._went.append(self._name)
+
+
+def _fails(name: str, went: list[str]) -> None:
+    held = _Notes(name, went)  # noqa: F841 - only held
+    raise OSError(f"{name} failed")
+
+
+async def _awaits_a_call_that_fails(went: list[str]) -> None:
+    session = _Notes("session", went)  # noqa: F841 - only held
+    _fails("send", went)
+
+
+def _returns_the_error_of_a_call(went: list[str]) -> OSError:
+    session = _Notes("session", went)  # noqa: F841 - only held
+    try:
+        _fails("send", went)
+    except OSError as error:
+        return error
+    raise AssertionError("the call did not fail")  # pragma: no cover
+
+
+async def _fails_through_a_coroutine(went: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        await _awaits_a_call_that_fails(went)
+
+
+async def _fails_through_a_call(went: list[str]) -> None:
+    session = _Notes("session", went)  # noqa: F841 - only held
+    try:
+        await _pause()
+    finally:
+        _fails("send", went)
+
+
+async def _fails_from_the_error_a_call_returned(went: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from _returns_the_error_of_a_call(went)
+
+
+async def _fails_again_after_a_deeper_call_failed(went: list[str]) -> None:
+    def nested() -> None:
+        _fails("first, deeper", went)
+
+    try:
+        await _pause()
+    finally:
+        try:
+            nested()
+        finally:
+            _fails("second", went)
+
+
+async def _fails_in_a_call_that_reads_its_locals(went: list[str]) -> None:
+    session = _Notes("session", went)  # noqa: F841 - only held
+
+    def send() -> None:
+        held = _Notes("send", went)
+        raise OSError("%(held)r failed" % locals())
+
+    try:
+        await _pause()
+    finally:
+        send()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _fails_through_a_coroutine,
+        _fails_through_a_call,
+        _fails_from_the_error_a_call_returned,
+        _fails_again_after_a_deeper_call_failed,
+        _fails_in_a_call_that_reads_its_locals,
+    ],
+)
+def test_what_the_calls_of_a_failed_cleanup_held_goes_in_the_order_python_drops_it(
+    body: Callable[[list[str]], Coroutine[Any, Any, None]],
+) -> None:
+    """What a call held goes before what its caller held, which can wait for
+    it: a session that takes, as it goes, the lock the call held would wait
+    for ever in the gate the other way round."""
+
+    def order(ending: Callable[[Any], object]) -> list[str]:
+        went: list[str] = []
+        ended = ending(_started_coroutine(body(went)))
+        del ended
+        gc.collect()
+        return went
+
+    def by_hand(lazy: Any) -> object:
+        try:
+            lazy.throw(GeneratorExit)
+        except (OSError, RuntimeError) as failed:
+            return failed
+        raise AssertionError("the cleanup did not fail")  # pragma: no cover
+
+    expected = order(by_hand)
+
+    assert len(expected) == 2
+    assert order(lambda lazy: _refusal_of_effect(lambda decision: lazy)) == expected
+
+
 async def _cleanup_raises_at_once() -> None:
     try:
         await _pause()

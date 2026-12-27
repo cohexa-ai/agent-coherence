@@ -50,6 +50,7 @@ for fresh bytes, then re-decide and re-gate.
 
 from __future__ import annotations
 
+import collections
 import collections.abc
 import contextlib
 import functools
@@ -651,26 +652,28 @@ holder refers to: that holder, the variable and the call's own argument."""
 
 
 def _clear(frames: list[types.FrameType]) -> None:
-    """Clear ``frames``. A ``locals()`` call left a copy of a frame's
-    variables, which Python 3.11 and 3.12 empty only when ``f_locals`` is
-    read again. That is the dict the call returned, so one that something
-    besides its frame refers to is left as it is: the program may read it
-    later. The variables of another of ``frames`` do not count, so all of
-    them are cleared first. Nor does the copy of another one, so this goes on
-    for as long as emptying one frees the next."""
+    """Clear ``frames``, in their order. A ``locals()`` call left a copy of a
+    frame's variables, which Python 3.11 and 3.12 empty only when
+    ``f_locals`` is read again. That is the dict the call returned, so one
+    that something besides its frame refers to is left as it is: the program
+    may read it later. The variables of another of ``frames`` do not count,
+    nor does the copy of another one, so each is looked at again after the
+    next frame, and for as long as emptying one frees another."""
+    copied: list[types.FrameType] = []
     for frame in frames:
         with contextlib.suppress(RuntimeError):  # still executing
             frame.clear()
-    left = frames
-    while ready := [frame for frame in left if _alone_holds_its_copy(frame)]:
-        for frame in ready:
-            frame.f_locals  # noqa: B018
-        left = [frame for frame in left if frame not in ready]
+        if _holders_of_its_copy(frame) is not None:
+            copied.append(frame)
+        while ready := [each for each in copied if _holders_of_its_copy(each) == _ONE_HOLDER]:
+            for each in ready:
+                each.f_locals  # noqa: B018
+            copied = [each for each in copied if each not in ready]
 
 
-def _alone_holds_its_copy(frame: types.FrameType) -> bool:
+def _holders_of_its_copy(frame: types.FrameType) -> int | None:
     copied = next((each for each in gc.get_referents(frame) if type(each) is dict), None)
-    return copied is not None and sys.getrefcount(copied) == _ONE_HOLDER
+    return None if copied is None else sys.getrefcount(copied)
 
 
 def _clear_frames_of_the_close(
@@ -689,15 +692,37 @@ def _clear_frames_of_the_close(
     done: set[types.FrameType] = set()
     unplaced = False
     while True:
-        for chained in _chained_errors(error):
-            for frame in _frames_of(chained):
-                unplaced = _place(frame, placed, watched) is None or unplaced
-                kept.update(dict.fromkeys(_with_callers(frame, kept)))
-        fresh = [frame for frame in kept if placed.get(frame) and frame not in done and _has_ended(frame)]
+        traced = [frame for chained in _chained_errors(error) for frame in reversed([*_frames_of(chained)])]
+        for frame in traced:
+            unplaced = _place(frame, placed, watched) is None or unplaced
+            kept.update(dict.fromkeys(_with_callers(frame, kept)))
+        dropped = _as_python_drops_them(kept, traced)
+        fresh = [frame for frame in dropped if placed.get(frame) and frame not in done and _has_ended(frame)]
         if not fresh:
             return unplaced
         _clear(fresh)
         done.update(fresh)
+
+
+def _as_python_drops_them(
+    frames: dict[types.FrameType, None], traced: list[types.FrameType]
+) -> list[types.FrameType]:
+    """``frames`` in the order in which they go when nothing keeps an error:
+    from the innermost out through ``traced``, the frames in its traceback
+    and in those it chains, and a caller only once no call it made is left.
+    What a caller held can wait, as it goes, for what the call held, such as
+    a lock."""
+    holders = collections.Counter([*traced, *(frame.f_back for frame in frames)])
+    dropped = []
+    for frame in traced:
+        step: types.FrameType | None = frame
+        while step is not None and step in frames:
+            holders[step] -= 1
+            if holders[step]:
+                break
+            dropped.append(step)
+            step = step.f_back
+    return dropped
 
 
 def _with_callers(frame: types.FrameType, known: Container[types.FrameType]) -> list[types.FrameType]:
