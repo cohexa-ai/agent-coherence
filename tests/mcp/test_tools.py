@@ -721,6 +721,7 @@ _EARLY_RULES = (
     ("swg_write", "commit_preempted, a mid-write preempt"),
     ("swg_gate", "do NOT take the action"),
     ("swg_gate", "cannot confirm the grant: do not take the action"),
+    ("swg_gate", "re-decide from those bytes, and gate each file with both comparands its read returned"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
     ("swg_effect_begin", "fire the effect once, unless you already fired it"),
     ("swg_effect_begin", "so do not fire: look for the effect at its target"),
@@ -864,29 +865,31 @@ def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner
     assert "or you cannot tell, do not settle it; report the key" in before
 
 
+#: FROZEN: how to recover a null expected_generation, whole. The refusal's own
+#: detail states the same three branches (tests/mcp/test_gate_tool.py).
+_GATE_NULL_GENERATION_RECOVERY = (
+    "expected_generation=null is refused with reason=missing_comparand, recover=reread: if the "
+    "swg_read you decided from returned a number as owner_generation, call swg_gate again with "
+    "both. If it returned owner_generation=null, or you no longer have its values, swg_reacquire, "
+    "then swg_read every file you decided from (a reacquire of one ends the grant on the others), "
+    "re-decide from those bytes, and gate each file with both comparands its read returned. If "
+    "owner_generation is still null, the coordinator cannot confirm the grant: do not take the "
+    "action; report it. Call this immediately BEFORE any irreversible external action"
+)
+
+
 def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
     """A gate call whose expected_generation is null is an input error, which
-    carries no next_step, so the gate description is the only place the agent
-    learns the recovery: read again and pass both comparands. A read can return
-    null again, and reading again does not clear a view a peer's commit made
-    invalid while reacquiring does, so the description says to reacquire
-    before it says to stop. Without that the agent loops on reads, or stops
-    and reports a coordinator that is working."""
+    carries no next_step, so the description and the refusal's detail are where
+    the agent learns the recovery. Reading again does not clear a view a peer's
+    commit made invalid while reacquiring does, so the description says to
+    reacquire before it says to stop, and it ties the pair to the read the
+    agent decided from. Without that the agent stops and reports a coordinator
+    that is working, or passes a newer read's pair for an older decision."""
     descriptions = _registered_descriptions()
     gate = _flat(descriptions["swg_gate"])
 
-    assert (
-        "expected_generation=null is refused with reason=missing_comparand, "
-        "recover=reread: swg_read again and pass both comparands it returns"
-    ) in gate
-    assert (
-        "If that read returns owner_generation=null again, swg_reacquire, then "
-        "swg_read and re-decide from those bytes"
-    ) in gate
-    assert (
-        "If owner_generation is still null, the coordinator cannot confirm the "
-        "grant: do not take the action; report it"
-    ) in gate
+    assert _GATE_NULL_GENERATION_RECOVERY in gate
     assert "does not report generations" not in _flat(descriptions["swg_read"])
     assert (
         "owner_generation=null means the coordinator did not confirm the grant for "

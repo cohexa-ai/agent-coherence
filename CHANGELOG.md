@@ -202,8 +202,9 @@ policy does not cover, such as deletes and replication.
   `stale_view` recovery, the `swg_gate` rule and the effect-record rules in the
   first 2,048. Each verb only one tool returns is explained in that tool's
   description: `swg_gate` says how to recover a call whose
-  `expected_generation` is `null` (read again, then reacquire and read, and
-  report it if the generation is still `null`); `swg_write` says to read again
+  `expected_generation` is `null` (pass the number if the read had one; if it
+  had none, reacquire, read and decide again, and report it if the generation
+  is still `null`); `swg_write` says to read again
   while another session's compare-and-swap commit lands; and `swg_effect_begin`
   and `swg_effect_settle` say every caller of the server shares one owner. The
   instructions and the `swg_effect_begin` description say to fire an effect
@@ -228,6 +229,17 @@ policy does not cover, such as deletes and replication.
   they already were between rows; a file whose first line was empty was
   refused for a missing required column. No exit code was added, and the
   report is unchanged.
+- **`swg_gate` no longer tells an agent to restart a coordinator that works.**
+  A call whose `expected_generation` is `null` was refused with a detail that
+  said the coordinator does not report generations and should be restarted.
+  A peer's commit that makes the agent's view invalid gives a `null` too, and a
+  reacquire clears that one. The detail and the tool's description now state one
+  recovery: if the read the agent decided from returned a number, pass it; if
+  it returned `null`, or its values are lost, reacquire, read every file the
+  decision used, decide again and gate each with the new values; if the
+  generation is still `null`, do not take the action and report it. Every file
+  is read again because a reacquire of one ends the read grant on the others.
+  The refusal's `reason`, `recover` and `retryable` are unchanged.
 
 ### Security
 

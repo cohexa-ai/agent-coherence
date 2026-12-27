@@ -203,10 +203,13 @@ _GATE_DESC = (
     "comparands from your earlier swg_read — expected_version AND "
     "expected_generation (its owner_generation); both are required. "
     "expected_generation=null is refused with reason=missing_comparand, "
-    "recover=reread: swg_read again and pass both comparands it returns. If that "
-    "read returns owner_generation=null again, swg_reacquire, then swg_read and "
-    "re-decide from those bytes. If owner_generation is still null, the "
-    "coordinator cannot confirm the grant: do not take the action; report it. "
+    "recover=reread: if the swg_read you decided from returned a number as "
+    "owner_generation, call swg_gate again with both. If it returned "
+    "owner_generation=null, or you no longer have its values, swg_reacquire, then "
+    "swg_read every file you decided from (a reacquire of one ends the grant on the "
+    "others), re-decide from those bytes, and gate each file with both comparands "
+    "its read returned. If owner_generation is still null, the coordinator cannot "
+    "confirm the grant: do not take the action; report it. "
     "Call this "
     "immediately BEFORE any irreversible external action you decided from that "
     "read (sending a webhook, opening a PR, running a deploy, posting a "
@@ -577,8 +580,9 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     # the version answers "is this value still current", the generation answers
     # "is the grant it was read under still standing". Both are what swg_gate
     # re-checks before an irreversible external action. ``null`` means the
-    # coordinator could not confirm one (older daemon, deny, or degraded) — a
-    # later swg_gate HOLDs on it rather than firing blind.
+    # coordinator did not confirm one: a peer's commit left this view invalid,
+    # the read was degraded, or the coordinator reports no generations. A later
+    # swg_gate refuses it with missing_comparand and says how to recover.
     structured = {
         "content": text,
         "version": version,
@@ -638,19 +642,23 @@ def _do_gate(
             f"coordinator unattached; cannot verify {path} before an effect"
         )
     if expected_generation is None:
-        # Distinct from a coherence deny: the agent supplied no authority
-        # comparand, so there is nothing to verify. Returning the retryable
-        # stale_view deny here would send a cooperating agent into an
-        # unbounded reacquire loop that can never clear, since re-reading
-        # cannot supply a comparand it failed to carry. Name the real problem.
+        # An explicit null (the schema refuses an omitted argument), so there is
+        # nothing to verify. A stale_view deny here would name no end: on a
+        # coordinator that reports no generations a reacquire never clears it.
+        # The detail is the whole recovery and says when to stop. It names the
+        # read the agent decided from because this check cannot see which read
+        # a pair came from: a newer read's pair proceeds.
         return _client_error_result(
             "missing_comparand",
             "reread",
-            "swg_gate needs the owner_generation from your swg_read alongside "
-            "expected_version; call swg_read and pass BOTH comparands back. "
-            "If that read returned owner_generation=null, this coordinator "
-            "does not report generations — restart it on a current version "
-            "(re-reading will not help).",
+            "swg_gate needs both comparands of the swg_read you decided from: its "
+            "version and its owner_generation. If that read returned a number as "
+            "owner_generation, call swg_gate again with both. If it returned "
+            "owner_generation=null, or you no longer have its values, swg_reacquire, "
+            "then swg_read every file you decided from (a reacquire of one ends the "
+            "grant on the others), re-decide from those bytes, and gate each file with "
+            "both comparands its read returned. If owner_generation is still null, the "
+            "coordinator cannot confirm the grant: do not take the action; report it.",
         )
     try:
         check_fence(

@@ -1592,9 +1592,9 @@ class StaleView(CoherenceError):
     member_reason: str | None = None
     #: WHICH hold class fired, as a typed value (see the ``HOLD_*`` constants).
     #: ``None`` on coordinator-raised instances. Matched on this, never on the
-    #: human message — and it is the difference between a HOLD ``reacquire()``
-    #: clears and one it never can (``HOLD_GENERATION_UNCONFIRMED`` against a
-    #: coordinator that does not report generations is an operator fix).
+    #: human message. ``HOLD_GENERATION_UNCONFIRMED`` alone does not say whether
+    #: ``reacquire()`` clears the HOLD: it covers cases that clear and a
+    #: coordinator that reports no generations, where it never does.
     hold_cause: str | None = None
     #: Ownership-epoch drift set by gate()'s HOLD; ``None`` on coordinator-raised
     #: instances AND when the coordinator never confirmed a generation.
