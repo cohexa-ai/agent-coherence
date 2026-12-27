@@ -810,11 +810,12 @@ def _suspension_point(returned: object, kept: list[object]) -> tuple[object, ...
     at one of these, a cleanup made no progress the gate can see, and another
     ``GeneratorExit`` would most likely repeat its work. What it holds counts
     because a loop that closes one connection after another stops at the same
-    place each time. A retry loop that assigns a variable on each pass looks
-    like that one, so only the bound stops it; a loop that makes progress
-    inside one object, such as a list it empties, is stopped here. The held
-    objects are added to ``kept``: Python can give a new object the identity
-    of one that is gone."""
+    place each time. A retry loop that assigns a variable or enters a
+    ``with`` block (whose exit is a new object) on each pass looks like that
+    one, so only the bound stops it; a loop that makes progress inside one
+    object, such as a list it empties, is stopped here. The held objects are
+    added to ``kept``: Python can give a new object the identity of one that
+    is gone."""
     stops = []
     for step in _suspended_chain(returned):
         if step is not None and (frame := _frame_of(step)) is not None:

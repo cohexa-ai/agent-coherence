@@ -10858,8 +10858,9 @@ each point its cleanup stops, up to eight times in all, so its cleanup ends
 inside `gate()` but need not complete. A cleanup that catches it and retries
 in a loop repeats its work there. `gate()` stops once a pass leaves the
 cleanup's variables holding the same objects, even when it changed what is in
-one, such as a list it empties. A loop that assigns a variable on each pass,
-such as one that counts its attempts, gets all eight.
+one, such as a list it empties. A loop that assigns a variable or enters a
+`with` block on each pass, such as one that counts its attempts or uses
+`contextlib.suppress`, gets all eight.
 
 The `TypeError` says that `gate()` closed the object, or that some of it may
 still be running, with the error that stopped the close as its `__cause__` if

@@ -2515,6 +2515,45 @@ def test_a_cleanup_whose_progress_is_inside_an_object_it_holds_is_stopped_and_sa
     gc.collect()  # its last report comes while the hook above is in place
 
 
+def test_a_cleanup_that_empties_a_list_inside_a_with_block_ends_inside_the_gate() -> None:
+    """Each ``with`` block puts a new object on the frame, so the same loop
+    reads as progress on every pass and gets up to eight deliveries."""
+    items = [6, 5, 4, 3, 2, 1]
+
+    def body(left: list[int]) -> Iterator[None]:
+        while left:
+            with contextlib.suppress(GeneratorExit):
+                yield
+            left.pop()
+
+    refused = _refusal_of(_started_sync(body(items)))
+
+    assert (items, str(refused)) == ([], _closed_text("generator"))
+
+
+def test_a_cleanup_that_retries_inside_a_with_block_repeats_its_work_eight_times_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other side of that: a retry loop that assigns nothing but uses
+    ``contextlib.suppress`` is stopped only by the bound."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def body() -> None:
+        while True:
+            with contextlib.suppress(GeneratorExit):
+                await _pause()
+            ran.append("sent")
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = list(ran)
+
+    assert inside == ["sent"] * 8
+    assert str(refused) == _may_still_run_text("coroutine")
+    del refused
+    gc.collect()  # its last report comes while the hook above is in place
+
+
 def test_a_cleanup_that_counts_its_retries_repeats_its_work_eight_times_inside_the_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
