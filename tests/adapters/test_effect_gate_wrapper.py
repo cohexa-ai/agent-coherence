@@ -16,6 +16,7 @@ sleep.
 
 from __future__ import annotations
 
+import _thread
 import asyncio
 import concurrent.futures
 import contextlib
@@ -3597,6 +3598,8 @@ async def _fails_from_the_error_a_call_returned(went: list[str]) -> None:
 
 
 async def _fails_again_after_a_deeper_call_failed(went: list[str]) -> None:
+    session = _Notes("session", went)  # noqa: F841 - only held
+
     def nested() -> None:
         _fails("first, deeper", went)
 
@@ -3607,6 +3610,17 @@ async def _fails_again_after_a_deeper_call_failed(went: list[str]) -> None:
             nested()
         finally:
             _fails("second", went)
+
+
+async def _fails_in_a_call_with_the_error_an_earlier_one_returned(went: list[str]) -> None:
+    def fails_with(errors: list[OSError]) -> None:
+        held = _Notes("a later call", went)  # noqa: F841 - only held
+        raise errors.pop()
+
+    try:
+        await _pause()
+    finally:
+        fails_with([_returns_the_error_of_a_call(went)])
 
 
 async def _fails_in_a_call_that_reads_its_locals(went: list[str]) -> None:
@@ -3629,6 +3643,7 @@ async def _fails_in_a_call_that_reads_its_locals(went: list[str]) -> None:
         _fails_through_a_call,
         _fails_from_the_error_a_call_returned,
         _fails_again_after_a_deeper_call_failed,
+        _fails_in_a_call_with_the_error_an_earlier_one_returned,
         _fails_in_a_call_that_reads_its_locals,
     ],
 )
@@ -3655,7 +3670,7 @@ def test_what_the_calls_of_a_failed_cleanup_held_goes_in_the_order_python_drops_
 
     expected = order(by_hand)
 
-    assert len(expected) == 2
+    assert len(expected) >= 2
     assert order(lambda lazy: _refusal_of_effect(lambda decision: lazy)) == expected
 
 
@@ -3934,22 +3949,81 @@ def test_a_close_does_not_crash_python(body: str, said: str) -> None:
     assert (ran.returncode, ran.stdout.split("\n")[0], ran.stderr) == (0, said, "")
 
 
-def test_the_chain_ends_unread_at_an_object_that_is_running() -> None:
+async def _coroutine_that_looks_twice(look: Callable[[], None]) -> None:
+    look()
+    await _pause()
+    look()
+
+
+def _generator_that_looks_twice(look: Callable[[], None]) -> Iterator[None]:
+    look()
+    yield
+    look()
+
+
+async def _stream_that_looks_twice(look: Callable[[], None]) -> AsyncIterator[None]:
+    look()
+    await _pause()
+    look()
+    yield
+
+
+@pytest.mark.parametrize(
+    ("body", "step_of"),
+    [
+        (_coroutine_that_looks_twice, lambda coroutine: coroutine),
+        (_generator_that_looks_twice, lambda generator: generator),
+        (_stream_that_looks_twice, lambda stream: stream.asend(None)),
+    ],
+    ids=["coroutine", "generator", "async-generator"],
+)
+def test_the_chain_ends_unread_at_an_object_that_is_running(
+    body: Callable[[Callable[[], None]], Any], step_of: Callable[[Any], Any]
+) -> None:
     """What a running object awaits is not read."""
     chains: list[list[object]] = []
+    running = body(lambda: chains.append(list(_suspended_chain(running))))
+    step = step_of(running)
 
-    async def body(itself: list[Any]) -> None:
-        chains.append(list(_suspended_chain(itself[0])))
-        await _pause()
-        chains.append(list(_suspended_chain(itself[0])))
-
-    running: list[Any] = []
-    running.append(body(running))
-    running[0].send(None)
+    step.send(None)
     with contextlib.suppress(StopIteration):
-        running[0].send(None)
+        step.send(None)
 
-    assert chains == [[running[0], None]] * 2
+    assert chains == [[running, None]] * 2
+
+
+@pytest.mark.parametrize("kind", ["coroutine", "generator"])
+def test_the_chain_ends_unread_at_an_object_a_thread_runs_with_no_caller(kind: str) -> None:
+    """A thread made straight from ``close`` has no Python function around
+    it, so what it runs has no caller, as a suspended one has none."""
+    cleaning, looked, ended = threading.Event(), threading.Event(), threading.Event()
+
+    def cleanup() -> None:
+        cleaning.set()
+        looked.wait(5)
+        ended.set()
+
+    def generator() -> Iterator[None]:
+        try:
+            yield
+        finally:
+            cleanup()
+
+    async def coroutine() -> None:
+        try:
+            await _pause()
+        finally:
+            cleanup()
+
+    lazy: Any = {"coroutine": coroutine, "generator": generator}[kind]()
+    lazy.send(None)
+    _thread.start_new_thread(lazy.close, ())
+    assert cleaning.wait(5)
+    chain = list(_suspended_chain(lazy))
+    looked.set()
+
+    assert ended.wait(5)
+    assert chain == [lazy, None]
 
 
 def _fails_with(variables: dict[str, Any]) -> None:
@@ -3976,6 +4050,57 @@ def test_what_a_failed_call_got_from_locals_ends_inside_the_gate(fails_with: Cal
             fails_with(locals())
 
     refused = _refusal_of(_started_coroutine(body()))
+
+    assert (ran, type(refused.__cause__)) == (["inner cleanup"], ValueError)
+    assert str(refused) == _closed_text("coroutine")
+
+
+def _shows_what_it_had(worker: object) -> None:
+    raise LookupError(locals())
+
+
+def _taken_from(error: LookupError) -> dict[str, Any]:
+    had, error.args = error.args[0], ()
+    return had
+
+
+def _fails_with_what_a_call_had(worker: object) -> None:
+    try:
+        _shows_what_it_had(worker)
+    except LookupError as error:
+        had = _taken_from(error)
+        raise ValueError(f"cleanup failed with {len(had)} variables") from error
+
+
+async def _cleans_up_in_a_call_that_keeps_what_its_call_had(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        _fails_with_what_a_call_had(_started_coroutine(_coroutine_that_cleans_up_once(ran)))
+
+
+async def _keeps_what_its_call_had_and_reads_its_own(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            _shows_what_it_had(_started_coroutine(_coroutine_that_cleans_up_once(ran)))
+        except LookupError as error:
+            had = _taken_from(error)  # noqa: F841 - read through locals()
+            raise ValueError(f"cleanup failed with {len(locals())} variables") from error
+
+
+@pytest.mark.parametrize(
+    "body", [_cleans_up_in_a_call_that_keeps_what_its_call_had, _keeps_what_its_call_had_and_reads_its_own]
+)
+def test_what_a_caller_kept_of_a_failed_calls_locals_ends_inside_the_gate(
+    body: Callable[[list[str]], Coroutine[Any, Any, None]],
+) -> None:
+    """The caller goes after the call, so the copy of the call's variables is
+    free only then, or only once the caller's own copy is emptied."""
+    ran: list[str] = []
+
+    refused = _refusal_of(_started_coroutine(body(ran)))
 
     assert (ran, type(refused.__cause__)) == (["inner cleanup"], ValueError)
     assert str(refused) == _closed_text("coroutine")
