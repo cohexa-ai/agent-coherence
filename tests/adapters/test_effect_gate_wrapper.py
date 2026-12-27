@@ -2159,18 +2159,20 @@ def _closed_text(kind: str) -> str:
 
 
 def _may_still_run_text(kind: str) -> str:
-    """The refusal of a lazy object the gate could not end, frozen here."""
+    """The refusal of a lazy object the gate could not end, or cannot show it
+    ended, frozen here."""
     return (
         "gate() with idempotency_key= drops what effect= returns, so effect= must "
         f"do its work when called; it returned '{kind}', which gate() could not "
-        "close, so it may still be running. effect= may have done work before it "
-        "returned or while gate() tried to close it, so the key's record stays "
-        "unknown: before any settle, make sure it cannot run (join the thread or "
-        "await the task that runs it, leave the handler that caught this error, "
-        "and drop every reference to it and to this error), then settle it by "
-        "what the effect's target shows, rejected only if the target shows it "
-        "did not happen and cannot still happen, while the volume that began the "
-        "key is open or through the named reconciler"
+        "end in full, so some of it may still be running. effect= may have done "
+        "work before it returned or while gate() tried to close it, so the key's "
+        "record stays unknown: before any settle, make sure it cannot run (join "
+        "the thread or await the task that runs it, leave the handler that caught "
+        "this error, and drop every reference to it, to what it awaited and to "
+        "this error), then settle it by what the effect's target shows, rejected "
+        "only if the target shows it did not happen and cannot still happen, "
+        "while the volume that began the key is open or through the named "
+        "reconciler"
     )
 
 
@@ -2529,27 +2531,284 @@ async def _raises_from(saved: BaseException) -> None:
         raise RuntimeError("cleanup failed") from saved
 
 
-def _raise_with_a_local() -> None:
-    kept = "the caller's"
-    raise LookupError(kept)
-
-
-def test_a_cleanup_failure_leaves_the_frames_of_the_error_the_caller_is_handling() -> None:
-    """Only errors the close raised are cleared: the error the caller was
-    handling when it called the gate keeps its frames, though the cleanup
-    raised from an error whose context it is."""
+async def _raises(saved: BaseException) -> None:
     try:
-        _raise_with_a_local()
-    except LookupError as handled:
-        try:
-            raise KeyError("saved")
-        except KeyError as failure:
-            saved = failure
-        refused = _refusal_of(_started_coroutine(_raises_from(saved)))
-        assert handled.__traceback__ is not None and handled.__traceback__.tb_next is not None
-        frame = handled.__traceback__.tb_next.tb_frame
+        await _pause()
+    finally:
+        raise saved
 
-        assert (type(refused.__cause__), frame.f_locals) == (RuntimeError, {"kept": "the caller's"})
+
+async def _raises_while_handling(saved: BaseException) -> None:
+    try:
+        await _pause()
+    finally:
+        try:
+            raise saved
+        except LookupError:
+            raise RuntimeError("cleanup failed")  # the error it handled is its context
+
+
+class _Lease:
+    """A local that records when it is released."""
+
+    def __init__(self, released: list[str]) -> None:
+        self._released = released
+
+    def __del__(self) -> None:
+        self._released.append("released")
+
+
+def _raise_holding(held: object) -> None:
+    raise LookupError("not the gate's")
+
+
+def _error_of(raising: Callable[[], object]) -> BaseException:
+    try:
+        raising()
+    except LookupError as error:
+        return error
+    raise AssertionError("nothing raised")
+
+
+def _still_holds(error: BaseException) -> bool:
+    """Whether the frame that raised ``error`` still has its locals."""
+    trace = error.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    assert trace is not None and trace.tb_frame.f_code is _raise_holding.__code__
+    return "held" in trace.tb_frame.f_locals
+
+
+def _handled_by_an_outer_caller(held: object, use: Callable[[BaseException], object]) -> object:
+    try:
+        _raise_holding(held)
+    except LookupError as outer:
+        try:
+            raise KeyError("the error being handled now")
+        except KeyError:
+            return use(outer)
+
+
+def _handled_by_the_caller(held: object, use: Callable[[BaseException], object]) -> object:
+    try:
+        _raise_holding(held)
+    except LookupError as handled:
+        return use(handled)
+
+
+def _matched_from_a_group(held: object, use: Callable[[BaseException], object]) -> object:
+    result: object = None
+    try:
+        raise ExceptionGroup("several", [_error_of(lambda: _raise_holding(held)), ValueError("a sibling")])
+    except* LookupError as matched:
+        result = use(matched.exceptions[0])
+    except* ValueError:
+        pass
+    return result
+
+
+def _saved_by_the_caller(held: object, use: Callable[[BaseException], object]) -> object:
+    return use(_error_of(lambda: _raise_holding(held)))
+
+
+def _stored_by_a_future(held: object, use: Callable[[BaseException], object]) -> object:
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        error = pool.submit(_raise_holding, held).exception(5)
+    assert error is not None
+    return use(error)
+
+
+def _stored_by_a_task(held: object, use: Callable[[BaseException], object]) -> object:
+    async def main() -> object:
+        async def fail() -> None:
+            _raise_holding(held)
+
+        task = asyncio.ensure_future(fail())
+        await asyncio.wait([task])
+        error = task.exception()
+        assert error is not None
+        return use(error)
+
+    return asyncio.run(main())
+
+
+@pytest.mark.parametrize(
+    "cleanup",
+    [_raises_from, _raises_while_handling, _raises],
+    ids=["raised-from", "raised-while-handling", "re-raised"],
+)
+@pytest.mark.parametrize(
+    "holder",
+    [
+        _handled_by_an_outer_caller,
+        _handled_by_the_caller,
+        _matched_from_a_group,
+        _saved_by_the_caller,
+        _stored_by_a_future,
+        _stored_by_a_task,
+    ],
+)
+def test_a_cleanup_failure_leaves_the_frames_of_an_error_other_code_holds(
+    holder: Callable[[object, Callable[[BaseException], object]], object],
+    cleanup: Callable[[BaseException], Coroutine[Any, Any, None]],
+) -> None:
+    """The gate clears only frames that ran under its close. An error the
+    cleanup raised, or raised from, that other code raised earlier keeps its
+    frames and their locals, whoever holds it."""
+    released: list[str] = []
+
+    def refuse(error: BaseException) -> tuple[TypeError, bool, list[str]]:
+        refused = _refusal_of(_started_coroutine(cleanup(error)))
+        return refused, _still_holds(error), list(released)
+
+    refused, still_holds, inside = holder(_Lease(released), refuse)  # type: ignore[misc]
+
+    assert (still_holds, inside) == (True, [])
+    assert isinstance(refused.__cause__, LookupError if cleanup is _raises else RuntimeError)
+
+
+def test_a_cleanup_failure_leaves_the_frames_of_an_error_another_thread_is_handling() -> None:
+    """A thread still in its handler reads its callee's locals after the gate
+    raised from the same error."""
+    released: list[str] = []
+    errors: list[BaseException] = []
+    handling, release = threading.Event(), threading.Event()
+    seen: list[bool] = []
+
+    def work() -> None:
+        try:
+            _raise_holding(_Lease(released))
+        except LookupError as error:
+            errors.append(error)
+            handling.set()
+            release.wait(5)
+            seen.append(_still_holds(error))
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    assert handling.wait(5)
+    _refusal_of(_started_coroutine(_raises_from(errors[0])))
+    inside = list(released)
+    release.set()
+    worker.join(5)
+
+    assert (seen, inside) == ([True], [])
+
+
+def _generator_that_returns_itself(case: Callable[[list[object]], object]) -> object:
+    itself: list[object] = []
+
+    def caller() -> Iterator[object]:
+        yield case(itself)
+
+    itself.append(caller())
+    return next(itself[0])  # type: ignore[call-overload]
+
+
+def _async_generator_that_returns_its_aclose(case: Callable[[list[object]], object]) -> object:
+    itself: list[Any] = []
+
+    async def caller() -> AsyncIterator[object]:
+        yield case([itself[0].aclose()])
+
+    itself.append(caller())
+    with pytest.raises(StopIteration) as yielded:
+        itself[0].__anext__().send(None)
+    return yielded.value.value
+
+
+def _task_that_returns_its_coroutine(case: Callable[[list[object]], object]) -> object:
+    async def caller() -> object:
+        task = asyncio.current_task()
+        assert task is not None
+        return case([task.get_coro()])
+
+    return asyncio.run(caller())
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [_generator_that_returns_itself, _async_generator_that_returns_its_aclose, _task_that_returns_its_coroutine],
+)
+def test_an_effect_that_returns_the_running_caller_leaves_the_callers_error_alone(
+    runs: Callable[[Callable[[list[object]], object]], object],
+) -> None:
+    """What ``effect`` returned can be the very object that called the gate.
+    It cannot be closed while it runs, and what it called earlier did not run
+    under the close, so the error it is handling keeps its frames."""
+    released: list[str] = []
+
+    def case(itself: list[object]) -> tuple[bool, list[str], bool]:
+        try:
+            _raise_holding(_Lease(released))
+        except LookupError as handled:
+            refused = _refusal_of(itself[0])
+            return _still_holds(handled), list(released), "may still be running. effect=" in str(refused)
+        raise AssertionError("nothing raised")
+
+    assert runs(case) == (True, [], True)
+
+
+def test_an_error_the_effect_call_raised_and_the_caller_saved_keeps_its_frames() -> None:
+    """The ``effect`` call runs before the close. An error it raised and the
+    caller saved is not the close's, but the gate cannot show that nothing
+    the call started is held there, so the text says it may still run."""
+    released: list[str] = []
+    saved: list[BaseException] = []
+
+    def effect(decision: str) -> object:
+        saved.append(_error_of(lambda: _raise_holding(_Lease(released))))
+        return _started_coroutine(_raises_from(saved[0]))
+
+    stub = _KeyedStub([(b"c", 5, 7), (b"c", 5, 7)])
+    with pytest.raises(TypeError) as refused:
+        gate(stub, "p", decide=lambda d: "send", effect=effect, **_KEYS)
+
+    assert (_still_holds(saved[0]), released) == (True, [])
+    assert str(refused.value) == _may_still_run_text("coroutine")
+
+
+async def _calls_and_saves(saved: list[BaseException], released: list[str]) -> None:
+    saved.append(_error_of(lambda: _raise_holding(_Lease(released))))
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from saved[0]
+
+
+async def _raise_holding_async(held: object) -> None:
+    raise LookupError("not the gate's")
+
+
+async def _awaits_and_saves(saved: list[BaseException], released: list[str]) -> None:
+    try:
+        await _raise_holding_async(_Lease(released))
+    except LookupError as error:
+        saved.append(error)
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from saved[0]
+
+
+@pytest.mark.parametrize("body", [_calls_and_saves, _awaits_and_saves], ids=["plain", "async"])
+def test_an_error_of_an_earlier_call_the_object_made_counts_as_the_closes(
+    body: Callable[[list[BaseException], list[str]], Coroutine[Any, Any, None]],
+) -> None:
+    """The documented limit: a frame records who ran it last, not when. An
+    error the object raised before the close, and its cleanup then raised
+    from, loses its locals, and what only they held is finalized inside the
+    gate. Python 3.11 forgets who ran a finished coroutine, so there the
+    awaited one is left alone and the text says it may still run."""
+    saved: list[BaseException] = []
+    released: list[str] = []
+
+    refused = _refusal_of(_started_coroutine(body(saved, released)))
+
+    if body is _awaits_and_saves and sys.version_info < (3, 12):
+        assert (released, str(refused)) == ([], _may_still_run_text("coroutine"))
+    else:
+        assert (released, str(refused)) == (["released"], _closed_text("coroutine"))
 
 
 async def _raises_errors_that_cause_each_other() -> None:
@@ -2590,6 +2849,227 @@ def test_a_coroutine_the_gate_closed_keeps_nothing_of_its_frame_past_the_gate() 
     gc.collect()
 
     assert (inside, released) == (["released"], ["released"])
+
+
+async def _fails_in_an_awaited_helper(ran: list[str]) -> None:
+    async def helper() -> None:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        raise ValueError(f"cleanup failed with {held!r} open")
+
+    try:
+        await _pause()
+    finally:
+        await helper()
+
+
+async def _fails_in_an_async_exit(ran: list[str]) -> None:
+    class Client:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            held = _started_coroutine(_inner_that_ignores_exit(ran))
+            raise ValueError(f"cleanup failed with {held!r} open")
+
+    async with Client():
+        await _pause()
+
+
+async def _wraps_a_failure_in_an_awaited_helper(ran: list[str]) -> None:
+    async def helper() -> None:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        raise KeyError(f"failed with {held!r} open")
+
+    try:
+        await _pause()
+    finally:
+        try:
+            await helper()
+        except KeyError as failure:
+            raise ValueError("cleanup failed") from failure
+
+
+def _fails_in_a_delegated_generator(ran: list[str]) -> Iterator[None]:
+    def helper() -> Iterator[None]:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        raise ValueError(f"cleanup failed with {held!r} open")
+        yield
+
+    try:
+        yield
+    finally:
+        yield from helper()
+
+
+@pytest.mark.parametrize(
+    ("make", "start"),
+    [
+        (_fails_in_an_awaited_helper, _started_coroutine),
+        (_fails_in_an_async_exit, _started_coroutine),
+        (_wraps_a_failure_in_an_awaited_helper, _started_coroutine),
+        (_fails_in_a_delegated_generator, _started_sync),
+    ],
+)
+def test_a_cleanup_that_fails_in_a_helper_it_awaited_is_closed_or_said_to_be_uncertain(
+    make: Callable[[list[str]], Any], start: Callable[[Any], Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished coroutine or generator helper ran under the close, so what
+    only its frame held ends inside the gate and the text says closed. Python
+    3.11 forgets who ran a finished one, so there the gate leaves the frame
+    alone and says the object may still run, which is then true."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+    lazy = start(make(ran))
+    kind = type(lazy).__name__
+
+    refused = _refusal_of(lazy)
+    inside = list(ran)
+
+    if sys.version_info < (3, 12):
+        assert (inside, str(refused)) == ([], _may_still_run_text(kind))
+    else:
+        assert (inside, str(refused)) == (["inner cleanup"], _closed_text(kind))
+
+
+def test_a_cleanup_that_re_raises_the_callers_error_through_a_helper_ends_what_the_helper_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The error the caller is handling can come back as the close's own, with
+    frames the close added. Those are cleared; the caller's are not."""
+    ran: list[str] = []
+    released: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    def re_raise(error: BaseException, held: object) -> None:
+        raise error
+
+    async def body(error: BaseException) -> None:
+        try:
+            await _pause()
+        finally:
+            re_raise(error, _started_coroutine(_inner_that_ignores_exit(ran)))
+
+    try:
+        _raise_holding(_Lease(released))
+    except LookupError as handled:
+        first = handled.__traceback__
+        refused = _refusal_of(_started_coroutine(body(handled)))
+        inside = list(ran)
+        assert first is not None and first.tb_next is not None
+        assert "held" in first.tb_next.tb_frame.f_locals
+
+        assert (refused.__cause__ is handled, inside, released) == (True, ["inner cleanup"], [])
+        assert str(refused) == _closed_text("coroutine")
+
+
+def _attempt() -> Exception:
+    try:
+        raise ValueError("attempt failed")
+    except ValueError as error:
+        return error
+
+
+def _returns_its_error(ran: list[str]) -> Exception:
+    held = _started_coroutine(_inner_that_ignores_exit(ran))
+    error = _attempt()
+    error.add_note(f"with {held!r} open")
+    return error
+
+
+async def _raises_from_a_returned_error(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        raise RuntimeError("cleanup failed") from _returns_its_error(ran)
+
+
+async def _raises_after_reading_its_locals(ran: list[str]) -> None:
+    def helper() -> None:
+        held = _started_coroutine(_inner_that_ignores_exit(ran))
+        raise ValueError("cleanup failed with %(held)r open" % locals())
+
+    try:
+        await _pause()
+    finally:
+        helper()
+
+
+class _NoNativeFrame:
+    """The coroutine protocol with no native object behind it, whose cleanup
+    fails while a frame holds a started inner."""
+
+    def __init__(self, ran: list[str]) -> None:
+        self._ran = ran
+
+    def __await__(self) -> Any:  # pragma: no cover - never awaited
+        yield
+
+    def send(self, value: object) -> None:  # pragma: no cover - never sent
+        return None
+
+    def throw(self, *args: Any) -> None:
+        _give_up(_started_coroutine(_inner_that_ignores_exit(self._ran)))
+
+    def close(self) -> None:  # pragma: no cover - never closed
+        return None
+
+
+@pytest.mark.parametrize(
+    "lazy_of",
+    [
+        lambda ran: _started_coroutine(_raises_from_a_returned_error(ran)),
+        lambda ran: _started_coroutine(_raises_after_reading_its_locals(ran)),
+        _NoNativeFrame,
+    ],
+    ids=["helper-that-returned", "helper-that-read-its-locals", "no-native-frame"],
+)
+def test_an_inner_coroutine_a_finished_frame_of_the_close_held_ends_inside_the_gate(
+    lazy_of: Callable[[list[str]], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A frame can outlive its call without being in any traceback: one it
+    called keeps it. On Python 3.11 and 3.12 a cleared frame whose function
+    called ``locals()`` keeps a copy of them. And the close may run no native
+    frame at all. What such a frame held still ends inside the gate."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    refused = _refusal_of(lazy_of(ran))
+    inside = list(ran)
+    del refused
+    gc.collect()
+
+    assert (inside, ran) == (["inner cleanup"], ["inner cleanup"])
+
+
+def test_an_error_chained_while_the_gate_clears_is_cleared_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clearing a frame releases its locals, and a finalizer that runs then
+    can chain one more error of the close."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    class ChainsOnRelease:
+        error: BaseException
+
+        def __del__(self) -> None:
+            try:
+                _give_up(_started_coroutine(_inner_that_ignores_exit(ran)))
+            except ValueError as late:
+                self.error.__cause__ = late
+
+    def helper(held: ChainsOnRelease) -> None:
+        held.error = ValueError("cleanup failed")
+        raise held.error
+
+    async def body() -> None:
+        try:
+            await _pause()
+        finally:
+            helper(ChainsOnRelease())
+
+    refused = _refusal_of(_started_coroutine(body()))
+
+    assert (ran, str(refused)) == (["inner cleanup"], _closed_text("coroutine"))
+
 
 def _generator_worker(saved: list[BaseException], ran: list[str]) -> Iterator[None]:
     try:
@@ -2647,8 +3127,9 @@ def test_a_cleanup_that_raises_an_error_a_suspended_worker_kept_leaves_that_work
     worker_of: Callable[[list[BaseException], list[str]], object],
 ) -> None:
     """An error the cleanup raises can carry the frame of a generator or
-    coroutine still suspended elsewhere, where it was first raised. The gate
-    clears only its own frames of that kind, so the worker is not closed."""
+    coroutine still suspended elsewhere, where it was first raised. That
+    frame does not say who ran it, so the gate leaves it alone, the worker is
+    not closed, and the text says something may still be running."""
     saved: list[BaseException] = []
     ran: list[str] = []
     worker = worker_of(saved, ran)
@@ -2663,7 +3144,7 @@ def test_a_cleanup_that_raises_an_error_a_suspended_worker_kept_leaves_that_work
     refused = _refusal_of(_started_coroutine(effect_body()))
     _step_worker(worker)
 
-    assert (str(refused), refused.__cause__, ran) == (_closed_text("coroutine"), saved[0], [])
+    assert (str(refused), refused.__cause__, ran) == (_may_still_run_text("coroutine"), saved[0], [])
 
 
 def test_work_a_started_coroutine_handed_to_a_task_runs_after_the_gate_raised() -> None:

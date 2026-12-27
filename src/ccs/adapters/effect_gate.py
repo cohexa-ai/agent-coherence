@@ -51,12 +51,14 @@ for fresh bytes, then re-decide and re-gate.
 from __future__ import annotations
 
 import collections.abc
+import contextlib
 import functools
 import inspect
 import itertools
 import os
 import sys
 import types
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Iterator, NamedTuple, TypeVar
 
@@ -211,9 +213,10 @@ def gate(
             generator, an async generator or another awaitable that is not a
             future or a task. ``effect`` was called and may have done work
             first, so the record stays ``unknown``, settled by what its target
-            shows. ``gate()`` ends what it returned first; when it could not,
-            the message says it may still be running, and to make sure it
-            cannot run before any settle.
+            shows. ``gate()`` ends what it returned first; when it could not
+            end it in full, or cannot tell, the message says some of it may
+            still be running, and to make sure it cannot run before any
+            settle.
         InvariantViolationError: ``volume`` cannot report the grant state of
             its reads, so the fence cannot answer its third leg for it (see
             :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
@@ -411,61 +414,149 @@ def _run_effect(effect: Callable[[object], object], decision: object) -> None:
 
     A coroutine, a generator or an async generator returned here runs its
     body only when something steps it, which nothing here will. It is ended
-    first (:func:`_deliver_exits`) and refused. The call itself ran and may
+    first (:func:`_close_lazy`) and refused. The call itself ran and may
     have done work before it returned, so the record stays ``unknown``, for
     the caller to settle by what the effect's target shows -- never
     ``rejected`` on this error alone. A scheduled task or future is not
     refused: its work is already on its way. What ``effect`` returned is
     told apart before the close, so an error from that check reaches the
-    caller as itself. A close that fails with an ``Exception`` or a
-    ``CancelledError`` is the cause of the same refusal; its frames, and
-    those of each error it chains (:func:`_chained_errors`), are cleared
-    first (:func:`_clear_frames`), so an inner coroutine only they still
-    held is finalized here rather than when the caller drops the error.
-    The refusal says whether what ``effect`` returned may still run
-    (:func:`_may_still_run`).
+    caller as itself. An ``Exception`` or a ``CancelledError`` its cleanup
+    raised is the cause of the same refusal.
     """
     returned = effect(decision)
     exits_of = _exits_for(returned)
     if exits_of is None:
         return
-    owned = _owned_frames(returned)
-    handled = sys.exc_info()[1]
+    may_still_run, close_error = _close_lazy(returned, exits_of)
+    if close_error is None:
+        raise _lazy_refusal(returned, may_still_run)
+    raise _lazy_refusal(returned, may_still_run) from close_error
+
+
+def _close_lazy(
+    returned: object, exits_of: Callable[[object], _ExitSteps]
+) -> tuple[bool, BaseException | None]:
+    """End ``returned``. Answer whether some of it may still run, with the
+    error its cleanup raised, if one did.
+
+    That error keeps the frames of the cleanup, and what their locals hold,
+    such as an inner coroutine the cleanup started. So the frames that ran
+    under this close are cleared (:func:`_clear_frames_of_the_close`), which
+    ends it here rather than when the caller drops the error. The close is a
+    function of its own because its frame marks what ran under it: an error
+    the ``effect`` call raised earlier ran under :func:`_run_effect` too.
+    """
+    awaited = [weakref.ref(step) for step in _suspended_chain(returned)]
+    placed = _frames_to_close(returned)
+    placed |= {sys._getframe(): True, sys._getframe(1): None}
     try:
         exited = _deliver_exits(returned, exits_of(returned))
+        return _may_still_run(returned, exited), None
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        for chained in _chained_errors(close_error, handled):
-            _clear_frames(chained.__traceback__, owned)
-        raise _lazy_refusal(returned, _may_still_run(returned, False)) from close_error
+        unplaced = _clear_frames_of_the_close(close_error, placed, _suspended_frames(awaited))
+        return unplaced or _may_still_run(returned, False), close_error
     finally:
-        owned.clear()
-    raise _lazy_refusal(returned, _may_still_run(returned, exited))
+        placed.clear()  # a frame held here would keep its locals alive
 
 
-def _owned_frames(returned: object) -> list[types.FrameType]:
-    """The frames of ``returned`` and of each native object it is suspended
-    in, read before the close: the suspendable frames the gate may clear.
-    The caller drops the list once the close is over, so these frames keep
-    no locals alive past it."""
-    frames: list[types.FrameType] = []
+def _suspended_chain(returned: object) -> Iterator[object]:
+    """``returned``, then each native object it is suspended in."""
     step = returned
     while (awaited := _AWAITED_ATTRIBUTES.get(type(step))) is not None:
-        frame = getattr(step, _FRAME_ATTRIBUTES[type(step)])
-        if frame is not None:
-            frames.append(frame)
+        yield step
         step = getattr(step, awaited)
-    return frames
 
 
-def _chained_errors(error: BaseException, handled: BaseException | None) -> Iterator[BaseException]:
+def _frame_of(step: object) -> types.FrameType | None:
+    return getattr(step, _FRAME_ATTRIBUTES[type(step)])
+
+
+def _frames_to_close(returned: object) -> dict[types.FrameType, bool | None]:
+    """The frames of ``returned`` and of what it is suspended in, read before
+    the close, as frames that run under it. One that has a caller now is
+    executing: it called the gate, or another thread runs it, and what it
+    called did not run under the close."""
+    frames = [_frame_of(step) for step in _suspended_chain(returned)]
+    return {frame: True for frame in frames if frame is not None and frame.f_back is None}
+
+
+def _suspended_frames(awaited: list[weakref.ref[object]]) -> list[types.FrameType]:
+    """The frames of those objects that did not end."""
+    steps = [reference() for reference in awaited]
+    return [frame for step in steps if step is not None and (frame := _frame_of(step)) is not None]
+
+
+def _clear_frames_of_the_close(
+    error: BaseException, placed: dict[types.FrameType, bool | None], suspended: list[types.FrameType]
+) -> bool:
+    """Clear each frame ``error`` and the errors it chains keep that ran
+    under the close, and answer whether the gate could not place one of them
+    (:func:`_place`). Frames of other code are left alone: a caller, a task
+    or another thread may still read them. So are ``suspended`` ones, since
+    clearing such a frame on Python 3.11 and 3.12 closes its object, which a
+    task may be running. Clearing releases locals, and a finalizer that runs
+    then can chain another error, so this repeats until it finds no new
+    frame."""
+    done, unplaced = set(suspended), False
+    while True:
+        for chained in _chained_errors(error):
+            for frame in _frames_of(chained):
+                unplaced = _place(frame, placed) is None or unplaced
+        fresh = [frame for frame, ran_here in placed.items() if ran_here and frame not in done]
+        if not fresh:
+            return unplaced
+        for frame in fresh:
+            with contextlib.suppress(RuntimeError):  # still executing
+                frame.clear()
+                # A locals() call left a copy of them, which 3.11 and 3.12
+                # drop only when f_locals is read again.
+                frame.f_locals  # noqa: B018
+        done.update(fresh)
+
+
+def _place(frame: types.FrameType, placed: dict[types.FrameType, bool | None]) -> bool | None:
+    """Whether ``frame`` ran under the close: ``None`` when it cannot be told.
+
+    A finished frame still names its caller, so the callers are followed
+    until one is already ``placed``; each one passed gets the same answer.
+    A chain that ends first is other code's, unless it ends at a coroutine's
+    or a generator's frame. That one is suspended, or finished on Python
+    3.11, which forgets its caller: it could be a helper the cleanup
+    awaited.
+
+    A frame names who ran it last, not when. An error that the returned
+    object, or a worker the cleanup ran, raised before the close and the
+    cleanup chains is taken for the close's: its locals go, and what only
+    they held is finalized here.
+    """
+    path: list[types.FrameType] = []
+    step: types.FrameType | None = frame
+    while step is not None and step not in placed:
+        path.append(step)
+        step = step.f_back
+    if step is not None:
+        ran_here = placed[step]
+    else:
+        ran_here = None if path[-1].f_code.co_flags & _SUSPENDABLE else False
+    placed.update(dict.fromkeys(path, ran_here))
+    return ran_here
+
+
+def _frames_of(error: BaseException) -> Iterator[types.FrameType]:
+    trace = error.__traceback__
+    while trace is not None:
+        yield trace.tb_frame
+        trace = trace.tb_next
+
+
+def _chained_errors(error: BaseException) -> Iterator[BaseException]:
     """``error``, then each error it was raised from, raised while handling
     or groups, once each: a cleanup that wrapped an error keeps that error's
-    frames in its own traceback, out of reach of ``error``'s. The walk stops
-    at ``handled``, the error the caller was handling when it called the
-    gate, whose frames are the caller's."""
-    seen = {id(handled)} if handled is not None else set()
+    frames in its own traceback, out of reach of ``error``'s. Some of them
+    may be errors other code raised and still holds."""
+    seen: set[int] = set()
     pending = [error]
     while pending:
         current = pending.pop()
@@ -475,22 +566,6 @@ def _chained_errors(error: BaseException, handled: BaseException | None) -> Iter
         yield current
         grouped = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
         pending.extend(e for e in (current.__cause__, current.__context__, *grouped) if e is not None)
-
-
-def _clear_frames(trace: types.TracebackType | None, owned: list[types.FrameType]) -> None:
-    """Clear the frames of a close error's ``trace``, as
-    :func:`traceback.clear_frames` does, except a suspendable frame not in
-    ``owned``: an error the cleanup re-raised can carry the frame of a
-    generator or coroutine still suspended elsewhere, which clearing would
-    close on Python 3.11 and 3.12. A frame still executing is skipped."""
-    while trace is not None:
-        frame = trace.tb_frame
-        if any(frame is mine for mine in owned) or not frame.f_code.co_flags & _SUSPENDABLE:
-            try:
-                frame.clear()
-            except RuntimeError:
-                pass
-        trace = trace.tb_next
 
 
 def _is_cleanup_failure(error: BaseException) -> bool:
@@ -522,11 +597,12 @@ _LAZY_CLOSED = (
 # which can be when the caller drops this error: so the settle waits until
 # the handler is left and every reference is gone.
 _LAZY_MAY_STILL_RUN = (
-    "which gate() could not close, so it may still be running. effect= may "
-    "have done work before it returned or while gate() tried to close it, so "
-    "the key's record stays unknown: before any settle, make sure it cannot run "
-    "(join the thread or await the task that runs it, leave the handler that "
-    "caught this error, and drop every reference to it and to this error), "
+    "which gate() could not end in full, so some of it may still be running. "
+    "effect= may have done work before it returned or while gate() tried to "
+    "close it, so the key's record stays unknown: before any settle, make sure "
+    "it cannot run (join the thread or await the task that runs it, leave the "
+    "handler that caught this error, and drop every reference to it, to what it "
+    "awaited and to this error), "
     f"then settle it by what the effect's target shows, {_REJECTED_ONLY_IF}, "
     "while the volume that began the key is open or through the named reconciler"
 )

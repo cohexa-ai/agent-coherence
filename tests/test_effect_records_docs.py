@@ -442,13 +442,17 @@ def test_a_keyed_admission_the_effect_did_not_run_under_is_reconciled_at_the_tar
 
 
 _LAZY_EFFECT_LEAD = "`effect` must do its work when called."
+_AFTER_THE_LAZY_EFFECT = "The key's owner is the volume's session,"
 
 
 def test_the_keyed_gate_says_what_it_ends_of_a_lazy_effect_and_what_may_still_run(guide: str) -> None:
     """Pinned whole: what ``gate()`` ends of a lazy object, what it cannot
     end, and how to settle after either, so neither an absolute ("never
     runs") nor a settle that skips the wait passes."""
-    assert _paragraph_starting(_with_a_key(guide), _LAZY_EFFECT_LEAD) == (
+    subsection = _with_a_key(guide)
+    lazy_effect = subsection[subsection.index(_LAZY_EFFECT_LEAD) : subsection.index(_AFTER_THE_LAZY_EFFECT)]
+
+    assert _normalized(lazy_effect) == (
         "`effect` must do its work when called. A coroutine, generator or async "
         "generator function is refused with `TypeError` before anything is read, "
         "so no key is begun. A plain function that returns a coroutine, a "
@@ -458,29 +462,42 @@ def test_the_keyed_gate_says_what_it_ends_of_a_lazy_effect_and_what_may_still_ru
         "started runs none of its body, not even later from a reference the "
         "function kept. One that was started gets `GeneratorExit` "
         "at each point its cleanup stops, up to eight times in all, so its cleanup "
-        "ends inside `gate()` but need not complete. `gate()` can end only what it "
-        "can close: an object another thread or task is running or that has a "
-        "step in flight, one whose cleanup still catches `GeneratorExit` after the "
-        "eighth, or an awaitable with only `__await__` may run more after `gate()` "
-        "raised. The `TypeError` then says it may still be running, with the "
-        "error that stopped the close as its `__cause__` if one did. When nothing "
-        "else runs such an object, the code that handles its next `GeneratorExit` "
-        "runs when its last reference goes, which can be when the caller drops "
-        "the error, or later. So before you settle, make sure it cannot run: join "
-        "the thread or await the task that runs it, leave the handler that caught "
-        "the error, and drop every reference to the object and to the error. Work "
-        "the object or its cleanup handed to a task, a thread or an executor runs "
-        "on either way, and so can an inner coroutine the effect awaited and also "
-        "kept a reference to. A future or a task, anything `asyncio.isfuture` "
+        "ends inside `gate()` but need not complete. "
+        "The `TypeError` says that `gate()` closed the object, or that some of it "
+        "may still be running, with the error that stopped the close as its "
+        "`__cause__` if one did. It says the second when: "
+        "- another thread or task is running the object, or it has a step in flight; "
+        "- its cleanup still catches `GeneratorExit` after the eighth; "
+        "- it has only `__await__`, so there is nothing `gate()` can close; "
+        "- an error its cleanup raised keeps a frame that `gate()` cannot place. "
+        "On Python 3.11 that is any cleanup that fails inside a coroutine it "
+        "awaited, such as an `async with` exit, even when all of it ended. "
+        "When nothing else runs such an object, the code that handles its next "
+        "`GeneratorExit` runs when its last reference goes, which can be when the "
+        "caller drops the error, or later. So before you settle, make sure it "
+        "cannot run: join the thread or await the task that runs it, leave the "
+        "handler that caught the error, and drop every reference to the object, to "
+        "what it awaited and to the error. "
+        "Work the object or its cleanup handed to a task, a thread or an executor "
+        "runs on either way, and so can an inner coroutine the effect awaited and "
+        "also kept a reference to. A future or a task, anything `asyncio.isfuture` "
         "accepts, is not refused, since its work is already on its way; any other "
         "awaitable handle, such as another framework's future, is refused as one "
         "that may still be running. A lazy object that is not awaitable, such as "
         "an iterator that is not a generator, is not seen, and a task that was "
         "driving a coroutine the function returned fails or stays pending once "
-        "`gate()` ends it. The function, and the object while `gate()` ended it, "
-        "may have done work, so the record stays `unknown`: settle it by what the "
-        "effect's target shows, as any other `unknown` record, `rejected` only if "
-        "the target shows it did not happen and cannot still happen."
+        "`gate()` ends it. "
+        "An error the cleanup raised keeps the frames it passed through. `gate()` "
+        "clears those that ran under its close, so what only their locals held "
+        "ends there, and leaves alone those of an error other code raised and "
+        "still holds. One limit: Python does not record when a frame ran. If the "
+        "object, or a worker its cleanup ran, raised an error before the close and "
+        "the cleanup raises it again or raises from it, that error's frames are "
+        "cleared too, and an object only they held is finalized inside `gate()`. "
+        "The function, and the object while `gate()` ended it, may have done work, "
+        "so the record stays `unknown`: settle it by what the effect's target "
+        "shows, as any other `unknown` record, `rejected` only if the target shows "
+        "it did not happen and cannot still happen."
     )
 
 
