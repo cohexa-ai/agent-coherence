@@ -533,6 +533,17 @@ def test_the_guide_lists_each_write_that_is_not_checked(guide: str) -> None:
     assert _normalized(guide).count("caught at the next tool call") == 0, "true only of a file the server had read"
 
 
+def test_the_guide_says_what_help_and_a_lost_reader_leave_on_stdout(guide: str) -> None:
+    """``tests/test_action_lookback.py`` runs each case. A script that keeps
+    stdout after exit 1 may keep the start of a report."""
+    (zero,) = _rows_starting(guide, "| `0` | The report was written, whatever the counts")
+    (one,) = _rows_starting(guide, "| `1` | Internal error. stderr names only the error's type, and stdout is empty")
+
+    assert "`-h` and `--help` also exit `0`, even when stdout cannot take the help text" in zero
+    assert "a reader that left may already hold the start of the report" in one
+    assert "On any exit but `0`, discard whatever the command wrote to stdout." in guide
+
+
 _WITH_A_KEY_HEADING = "#### With a key"
 _NOT_DURABLE_ROW = "| admitted a record that would not survive a coordinator restart"
 _HELD_RECORDED_ROW = "| `recorded` | the key has a record."

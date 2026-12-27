@@ -315,6 +315,11 @@ policy does not cover, such as deletes and replication.
   parameter lists its two values in the tool's schema, and any other value is
   answered as before. Tool names, parameters, result fields, refusal reasons
   and recover verbs are unchanged.
+- **`agent-coherence-action-lookback --help` exits `0` when its reader has
+  left, or stdout cannot take the text for another reason.** It exited `120`
+  with Python's error on stderr. The guide and the module's docstring now also
+  say that a reader that leaves before the report ends may already hold the
+  start of it, so a script discards stdout on any exit but `0`.
 
 ### Security
 

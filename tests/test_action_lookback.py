@@ -12,6 +12,7 @@ to a boolean before asserting, so a failure message never prints what leaked.
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import signal
@@ -340,6 +341,43 @@ def test_a_reader_that_left_before_the_report_exits_1_with_one_fixed_line(tmp_pa
             child.wait()
     assert child.returncode == 1
     _assert_stderr(err, "cannot write the report to stdout")
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_exits_0_with_only_the_help_text_on_stdout(capsys: pytest.CaptureFixture[str], flag: str) -> None:
+    code, out, err = _run(capsys, [flag])
+    assert code == 0
+    assert out == lookback._parser().format_help()
+    assert err == ""
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_whose_reader_left_exits_0_with_nothing_on_stderr(flag: str) -> None:
+    """argparse drops the write error, but the bytes stay buffered, and Python's flush of them at exit would
+    end the run with 120."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = subprocess.run(_console_argv([flag]), stdout=write_end, stderr=subprocess.PIPE, text=True,
+                                timeout=120)
+    finally:
+        os.close(write_end)
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_help_with_stdout_closed_exits_0_with_nothing_on_stderr(flag: str) -> None:
+    result = subprocess.run(_with_closed(1, _console_argv([flag])), stderr=subprocess.PIPE, text=True, timeout=120)
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_print_help_to_a_given_stream_writes_there(capsys: pytest.CaptureFixture[str]) -> None:
+    given = io.StringIO()
+    lookback._parser().print_help(given)
+    assert given.getvalue() == lookback._parser().format_help()
+    assert capsys.readouterr().out == ""
 
 
 @POSIX_ONLY

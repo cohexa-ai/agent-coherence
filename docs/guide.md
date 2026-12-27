@@ -10717,10 +10717,12 @@ every change in it, so over an empty changes file it counts every input
 
 | Exit code | Meaning |
 |---|---|
-| `0` | The report was written, whatever the counts |
-| `1` | Internal error. stderr names only the error's type, and stdout is empty. Also `1` when stdout cannot take the report, because it is closed or its reader left: stderr then says `cannot write the report to stdout` |
+| `0` | The report was written, whatever the counts. `-h` and `--help` also exit `0`, even when stdout cannot take the help text |
+| `1` | Internal error. stderr names only the error's type, and stdout is empty. Also `1` when stdout cannot take the report, because it is closed or its reader left: stderr then says `cannot write the report to stdout`, and a reader that left may already hold the start of the report |
 | `2` | Usage error. stderr names flags only, never a value or an argument the command does not take |
 | `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a field longer than the CSV field limit (131,072 characters), a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+
+On any exit but `0`, discard whatever the command wrote to stdout.
 
 On POSIX systems Ctrl-C prints `interrupted` to stderr and ends the command
 by SIGINT, as Python ends on an uncaught interrupt, so a shell reports `130`.
