@@ -803,6 +803,45 @@ def test_the_begin_description_fires_only_on_a_durable_record_never_twice() -> N
         assert words in durable_false, (words, durable_false)
 
 
+#: FROZEN: the fire rule, whole. A substring pin passes when a clause is added
+#: inside the sentence ("..., then settle it rejected"), which reverses it.
+_BEGIN_FIRES_WHEN_DURABLE = (
+    "When durable=true, fire the effect once, unless you already fired it (a begin "
+    "sent after a lost settle), then record its outcome with swg_effect_settle."
+)
+_BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE = (
+    "durable=false means the record does not survive a coordinator restart, and a "
+    "restart may have lost an earlier attempt under this key, so do not fire: look "
+    "for the effect at its target, whatever key it went under, then settle confirmed "
+    "if it is there, rejected only if it did not happen and cannot still happen, and "
+    "report the key if you cannot tell."
+)
+_INSTRUCTIONS_FIRE_RULE = (
+    "Fire it only when a begin succeeds with state=unknown and durable=true and you "
+    "have not fired it yet; then settle it with swg_effect_settle.",
+    "On durable=false, look for the effect at its target before you settle.",
+)
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=\.)\s+", _flat(text))
+
+
+def test_the_fire_rule_sentences_are_whole() -> None:
+    """The begin description's two durable sentences and the instructions'
+    fire rule each appear as a whole sentence, word for word. Prevents a
+    clause added inside one of them, such as "settle it rejected" after
+    "report the key if you cannot tell", from changing when an effect fires
+    or is settled rejected while every substring pin still passes."""
+    begin = _sentences(_registered_descriptions()["swg_effect_begin"])
+    instructions = _sentences(build_server().instructions or "")
+
+    assert _BEGIN_FIRES_WHEN_DURABLE in begin
+    assert _BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE in begin
+    for sentence in _INSTRUCTIONS_FIRE_RULE:
+        assert sentence in instructions, sentence
+
+
 def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner() -> None:
     """Begin and settle each say that every caller of this server shares one
     owner, and settle says why and what to do: the coordinator sees one agent
