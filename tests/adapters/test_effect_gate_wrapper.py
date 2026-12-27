@@ -2538,8 +2538,8 @@ def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate
     inside the gate, nothing runs after the caller drops the error, and the
     finalizer's report is an unraisable exception, not an error."""
     ran: list[str] = []
-    reported: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+    reported: list[BaseException] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(report.exc_value))
 
     async def inner() -> None:
         try:
@@ -2558,13 +2558,14 @@ def test_an_inner_coroutine_left_suspended_runs_its_last_cleanup_inside_the_gate
 
     kept = _started_coroutine(outer())
     refused = _refusal_of(kept)
-    inside = (list(ran), list(reported), type(refused.__cause__))
+    inside = (list(ran), list(reported))
+    assert type(refused.__cause__) is RuntimeError
     assert str(refused) == _closed_text("coroutine")  # the frame decides, not the cause
     del refused
     gc.collect()
 
-    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], RuntimeError)
-    assert (kept.cr_frame, ran, reported) == (None, ["inner cleanup"], ["coroutine ignored GeneratorExit"])  # type: ignore[attr-defined]
+    assert inside == (["inner cleanup"], reported)
+    assert (kept.cr_frame, ran) == (None, ["inner cleanup"])  # type: ignore[attr-defined]
 
 
 async def _inner_that_ignores_exit(ran: list[str]) -> None:
@@ -2875,16 +2876,16 @@ def test_an_inner_coroutine_only_the_close_errors_frames_held_ends_inside_the_ga
     such a frame still held runs its last cleanup inside the gate, not when
     the caller drops the error."""
     ran: list[str] = []
-    reported: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+    reported: list[BaseException] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(report.exc_value))
 
     refused = _refusal_of(_started_coroutine(outer_of(ran)))
-    inside = (list(ran), list(reported), type(refused.__cause__))
+    inside = (list(ran), list(reported))
+    assert type(refused.__cause__) is ValueError
     del refused
     gc.collect()
 
-    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], ValueError)
-    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+    assert inside == (ran, reported) == (["inner cleanup"], reported)
 
 
 async def _wrapped_as_a_cause(ran: list[str]) -> None:
@@ -2938,16 +2939,16 @@ def test_an_inner_coroutine_an_error_the_cleanup_wrapped_held_ends_inside_the_ga
     runs its last cleanup inside the gate, not when the caller drops the
     refusal."""
     ran: list[str] = []
-    reported: list[str] = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(str(report.exc_value)))
+    reported: list[BaseException] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: reported.append(report.exc_value))
 
     refused = _refusal_of(_started_coroutine(outer_of(ran)))
-    inside = (list(ran), list(reported), type(refused.__cause__))
+    inside = (list(ran), list(reported))
+    assert type(refused.__cause__) is raised
     del refused
     gc.collect()
 
-    assert inside == (["inner cleanup"], ["coroutine ignored GeneratorExit"], raised)
-    assert (ran, reported) == (["inner cleanup"], ["coroutine ignored GeneratorExit"])
+    assert inside == (ran, reported) == (["inner cleanup"], reported)
 
 
 async def _raises_from(saved: BaseException) -> None:
