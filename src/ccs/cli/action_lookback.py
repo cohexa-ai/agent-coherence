@@ -12,23 +12,30 @@ Usage::
 ``ACTIONS`` is a CSV export with one row per fired action and at least the
 columns ``operation_id``, ``record_key``, ``decided_at`` and ``fired_at``.
 ``CHANGES`` is a CSV export of input changes with at least the columns
-``input``, ``record_key`` and ``changed_at``. ``docs/guide.md`` describes the
-files, the flags and the report. The command reads those two files and nothing
-else, opens no network connection, writes no file, and prints one JSON report
-of counts to stdout. Input names, operation IDs and record keys appear in it
-only with ``--include-names``.
+``input``, ``record_key`` and ``changed_at``. Empty lines are skipped, before
+the header row as between rows; a line of spaces is a row. ``docs/guide.md``
+describes the files, the flags and the report. The command reads those two
+files and nothing else, opens no network connection, writes no file, and
+prints one JSON report of counts to stdout. Input names, operation IDs and
+record keys appear in it only with ``--include-names``.
 
 Exit codes:
 
 - ``0`` the report was written, whatever the counts.
 - ``1`` internal error: an unexpected failure inside the command. stderr names
-  only the error's type, and stdout stays empty.
-- ``2`` usage error (from argparse).
+  only the error's type, and stdout stays empty. Also ``1`` when stdout cannot
+  take the report, because it is closed or its reader left: stderr then says
+  ``cannot write the report to stdout``.
+- ``2`` usage error (from argparse). stderr names flags only, never a value or
+  an argument the command does not take.
 - ``4`` an input file could not be read: missing or unreadable, not UTF-8,
   malformed CSV quoting, a field longer than the CSV field limit (131,072
   characters), a required column missing, a header name repeated, or a row
   with the wrong number of fields. stderr names the file's role and the
   reason, never a cell, and stdout stays empty.
+
+On POSIX systems Ctrl-C prints ``interrupted`` to stderr and ends the command
+by SIGINT, as Python ends on an uncaught interrupt, so a shell reports ``130``.
 """
 
 from __future__ import annotations
@@ -36,7 +43,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
+import signal
 import sys
 from bisect import bisect_left
 from collections import Counter
@@ -45,7 +54,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from operator import attrgetter
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NoReturn
 
 EXIT_INTERNAL_ERROR = 1
 EXIT_UNREADABLE = 4
@@ -60,6 +69,18 @@ INPUT_REASONS = ("record_key_missing", "history_not_declared", "history_starts_a
 CHANGED = "changed"
 UNCHANGED = "unchanged"
 _PROG = "agent-coherence-action-lookback"
+_NO_INPUT = "declare at least one input with --input or --global-input"
+_EMPTY_NAME = "an input name is empty"
+_REPEATED_NAME = "declare each input name once"
+_SPAN_PAIR = "give --history-since and --history-until together"
+_NOT_A_TIME = "not a time with an offset, such as 2026-01-01T00:00:00Z"
+_OWN_USAGE_ERRORS = frozenset({_NO_INPUT, _EMPTY_NAME, _REPEATED_NAME, _SPAN_PAIR})
+# argparse messages built only from this parser's flags and texts. Any other message may quote what was typed.
+_FLAGS_ONLY_ERROR = re.compile(
+    r"the following arguments are required: --[a-z-]+(?:, --[a-z-]+)*"
+    rf"|argument --[a-z-]+: (?:expected one argument|{re.escape(_NOT_A_TIME)})"
+)
+_FLAG_PREFIX = re.compile(r"argument --[a-z-]+: ")
 
 BLANK = "blank"
 NAIVE = "naive"
@@ -175,22 +196,91 @@ class _Unreadable(Exception):
         super().__init__(f"{role} file: {reason}{where}")
 
 
+class _Unwritable(Exception):
+    pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
-        print(_render(_report(args)))
+        _write_report(_render(_report(args)))
     except _Unreadable as exc:
-        print(f"{_PROG}: {exc}", file=sys.stderr)
+        _say(str(exc))
         return EXIT_UNREADABLE
+    except _Unwritable:
+        _say("cannot write the report to stdout")
+        return EXIT_INTERNAL_ERROR
     except Exception as exc:
         # Python's own traceback prints the exception's message, and a message can quote a cell.
-        print(f"{_PROG}: internal error ({type(exc).__name__})", file=sys.stderr)
+        _say(f"internal error ({type(exc).__name__})")
         return EXIT_INTERNAL_ERROR
     return 0
 
 
+def console_main() -> int:
+    """The console script: ``main``, ending on Ctrl-C with one line instead of a traceback."""
+    try:
+        return main()
+    except KeyboardInterrupt:
+        _say("interrupted")
+        if os.name != "posix":
+            raise
+        # End by SIGINT, as Python ends on an uncaught interrupt, so a shell still reports 130.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)
+        raise
+
+
+def _write_report(text: str) -> None:
+    stream = sys.stdout
+    if stream is None:
+        # Descriptor 1 was closed before the run started, and print() would drop the report without an error.
+        raise _Unwritable
+    try:
+        print(text, file=stream)
+        stream.flush()
+    except OSError:
+        # Drop the unwritten bytes: Python flushes sys.stdout again at exit, and a failure there exits 120.
+        sys.stdout = None
+        raise _Unwritable from None
+
+
+def _say(message: str) -> None:
+    _write_stderr(f"{_PROG}: {message}\n")
+
+
+def _write_stderr(text: str) -> None:
+    stream = sys.stderr
+    if stream is None:
+        # Descriptor 2 was closed before the run started, and print(file=None) would write to stdout instead.
+        return
+    try:
+        stream.write(text)
+    except OSError:
+        # As for stdout: drop the unwritten bytes, or Python's flush of sys.stderr at exit fails and exits 120.
+        sys.stderr = None
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse's own error() prints the usage with print_usage(sys.stderr), which writes to stdout when
+        # stderr is closed, and leaves bytes a dead stderr refused buffered for the flush at exit.
+        _write_stderr(self.format_usage())
+        _say(f"error: {_usage_reason(message)}")
+        self.exit(2)
+
+
+def _usage_reason(message: str) -> str:
+    if message in _OWN_USAGE_ERRORS or _FLAGS_ONLY_ERROR.fullmatch(message):
+        return message
+    if message.startswith("unrecognized arguments"):
+        return "unrecognized arguments"
+    flag = _FLAG_PREFIX.match(message)
+    return f"{flag[0]}invalid value" if flag else "invalid arguments"
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=_PROG, allow_abbrev=False,
         description="Count past actions that fired after a declared input changed between decision and fire.",
     )
@@ -214,13 +304,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     names = [item.name for item in args.declared or []]
     if not names:
-        parser.error("declare at least one input with --input or --global-input")
+        parser.error(_NO_INPUT)
     if "" in names:
-        parser.error("an input name is empty")
+        parser.error(_EMPTY_NAME)
     if len(set(names)) != len(names):
-        parser.error("declare each input name once")
+        parser.error(_REPEATED_NAME)
     if (args.history_since is None) != (args.history_until is None):
-        parser.error("give --history-since and --history-until together")
+        parser.error(_SPAN_PAIR)
     return args
 
 
@@ -235,7 +325,7 @@ def _global_input(text: str) -> Declared:
 def _history_time(text: str) -> int:
     span = read_time(text)
     if not isinstance(span, Span):
-        raise argparse.ArgumentTypeError("not a time with an offset, such as 2026-01-01T00:00:00Z")
+        raise argparse.ArgumentTypeError(_NOT_A_TIME)
     return span.start
 
 
@@ -270,7 +360,7 @@ def _read_table(path: Path, role: str, required: tuple[str, ...]) -> _Table:
         with open(path, encoding="utf-8-sig", newline="") as handle:
             reader = csv.reader(handle, strict=True)
             try:
-                header = next(reader, [])
+                header = next((row for row in reader if row), [])
                 columns = _columns(header, role, required)
                 # The header's own width: blank column names collapse into one key of ``columns``.
                 return _Table(columns, list(_rows(reader, role, len(header))))
@@ -510,4 +600,4 @@ def _render(report: dict[str, object]) -> str:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(console_main())
