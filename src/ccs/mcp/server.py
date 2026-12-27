@@ -82,161 +82,80 @@ logger = logging.getLogger(__name__)
 
 SERVER_NAME = "stale-write-guard-fs"
 
-# The honesty ceiling (origin §5 / R5): the server-level instructions, the
+# The honesty ceiling: the server-level instructions, the
 # per-tool descriptions, and the deny ``structuredContent`` together bound what
-# may be claimed. Annotations are untrusted hints; this prose is not.
+# may be claimed. Annotations are untrusted hints; this prose is not. Claude
+# Code cuts server instructions at 4,096 characters, 2,048 before 2.1.296, so
+# the rules against a lost update or a second firing come first and each
+# verb only one tool returns is explained in that tool's description.
 INSTRUCTIONS = """\
 stale-write-guard-fs guards a SINGLE-HOST workspace against silent lost updates
-when two or more agents share a mutable file. It enforces VERSION LINEAGE via a
-local coherence coordinator; it does NOT merge content for you.
+by VERSION LINEAGE through a local coordinator, and fails closed; it does NOT
+merge content.
 
-Three guarantees, all single-host and fail-closed:
-  1. Sequential stale-overwrite — swg_write is DENIED (reason=stale_view) if the
-     file changed since you read it: either a peer committed a newer version OR it
-     was edited out-of-band (an editor, another tool, a shell script). Recover with
-     swg_reacquire, then write FROM the fresh bytes it returns.
-  2. Concurrent same-key lost-update — swg_write_cas(path, expected_version,
-     new_content) rejects a stale compare-and-set as a TYPED CONFLICT (not an
-     auto-merge): you read, merge, and retry; the server never merges for you.
-  3. Effect fired on a superseded read — before ANY irreversible external
-     action you decided from a swg_read (webhook, deploy, opened PR, posted
-     message), call swg_gate(path, expected_version, expected_generation) with
-     the pair that read returned. It DENIES (reason=stale_view) if the value
-     moved OR the grant you read under was reclaimed while you were thinking —
-     a reclaim leaves the version untouched, so the version alone cannot see
-     it — OR a peer's write-claim preempted your grant, which leaves BOTH
-     comparands untouched: the gate also re-checks that your grant still
-     stands. On a deny, do not take the action: swg_reacquire, re-read,
-     re-decide.
-     The verdict is true as of that call; the dispatch after it is still yours.
+1. swg_write is DENIED (reason=stale_view, recover=reacquire) if the file
+changed since you read it, by a peer's commit or an out-of-band edit. Recover
+with swg_reacquire, then write FROM the fresh bytes it returns.
+2. swg_write_cas answers a stale compare-and-set as a TYPED CONFLICT, never an
+auto-merge: read, merge, retry.
+3. Right before ANY irreversible external action you decided from a swg_read,
+call swg_gate with the version and owner_generation that read returned. On a
+deny do not take the action: swg_reacquire, re-read, re-decide. Its verdict
+holds only as of that call.
 
-EFFECT RECORD: before an irreversible external action that must not happen
-twice, swg_effect_begin(key, payload, basis) records it under a key you choose,
-with the text you will send and each input your decision read (the path,
-version, owner_generation and registration that swg_read returned). It answers
-state=unknown: fire the action once, then record its outcome with
-swg_effect_settle(key, settled_as, evidence), confirmed or rejected, with the
-text that showed it. Every caller of this server shares one owner for its
-effect keys. Settle rejected only when the action did not happen and cannot
+EFFECT RECORD: before an irreversible action that must not happen twice,
+swg_effect_begin records it under a key you choose. Fire it only when a begin
+succeeds with state=unknown and durable=true and you have not fired it yet;
+then settle it with swg_effect_settle. On durable=false, look for the effect at
+its target before you settle. Every caller of this server shares one owner for
+its effect keys. Settle rejected only when the action did not happen and cannot
 still happen: a timeout or a missing answer is not proof, and another caller of
 this server, or a call already sent, may still make it happen. When another
 caller of this server may hold the key, or you cannot tell, report the key
-instead of settling it. A coordinator that names a reconciler refuses every
-session's settle with effect_reconciler_only: its reconciler settles. Never
-begin under a new key to get past a refusal unless its next_step says so.
+instead of settling it. Never begin under a new key to get past a refusal
+unless its next_step says so.
 
-WRITE HOLDS, in both modes: swg_write takes a write grant on the path it writes
-and keeps it after the write. swg_release(path) gives back that one path and
-keeps your other holds; swg_reacquire and swg_write_cas, of any path, drop every
-hold this session has, and so does this server's normal exit. When you finish
-writing a path, swg_release it: until you do, other opted-in agents that write
-it wait, for up to 30 minutes. swg_status lists your holds in held (null means
-it cannot tell, never that you hold nothing).
+REFUSALS carry reason, recover, retryable and detail; a next_step, when there
+is one, is the procedure: follow it. retryable=true means only that sending the
+identical call again is safe; it is not the next step. retryable=false means do
+not send it again unless next_step says to.
 
-REFUSE MODE is the operator's setting, SWG_ON_HELD=refuse; swg_status reports
-the mode as on_held. In it, a swg_write of a managed path that another agent
-holds is refused with reason=other_holder, recover=wait_then_reacquire,
-retryable=false: nothing was written, nothing changed hands, and its next_step
-gives the wait. Any writer's grant counts as a hold, but only opted-in writers
-honour a hold, such as a refuse-mode server writing one of its managed paths:
-the Claude Code plugin's hooks, displace-mode servers (the default) and older
-volumes take the file anyway, and the holder then sees stale_view on its next
-swg_write. A hold is not a lock.
+WRITE HOLDS: swg_write takes a write grant on the path it writes and keeps it
+after the write; swg_release(path) gives back that one path. swg_reacquire and
+swg_write_cas, of any path, drop every hold this session has, and so does this
+server's normal exit. When you finish writing a path, swg_release it: until you
+do, other opted-in agents that write it wait, for up to 30 minutes. A hold is
+not a lock: any writer's grant is a hold, but only opted-in writers honour a
+hold (a SWG_ON_HELD=refuse server on a managed path); the Claude Code plugin's
+hooks, displace-mode servers and older volumes take the file anyway, and the
+holder then sees stale_view.
 
-WHO HOLDS A PATH: holder ids are per attempt and never equal your
-session_agent_id, so tell your own holds by held_by in swg_status
-(this_attempt, earlier_attempt or another_agent), never by comparing ids.
-Every caller of one server process is one agent to the coordinator, so
-this_attempt can be another caller sharing this server.
+HANDOFF: swg_transfer fences the giver and does not reserve the path; the
+giver's writes of it are denied reason=handed_off: stop and report. The fence
+covers this MCP session only: a write by any other route is not refused, so
+write that path by no route.
 
-HANDOFF between sessions: swg_transfer(paths, successor) hands this session's
-claim on each path (the write grant from swg_write, or the standing read from
-swg_read) to another session, the successor, named by the session_agent_id the
-successor's own swg_status reports.
-A transfer FENCES THE GIVER and DOES NOT RESERVE THE PATH: other sessions keep
-reading and writing it by the ordinary rules, and the handoff only labels what
-they do. While the handoff is live, this session's swg_write and swg_write_cas
-on the path are DENIED with reason=handed_off, retryable=false,
-recover=stop_and_report: stop and report to your user or host that the path
-was handed off. The fence covers this MCP session only: a write you make to
-the path through any other route (your own file tools, a shell) is another
-session's write and is not refused, so do not write a path you handed off by
-any route. The successor sees the handoff in the handoff key of its
-swg_read and swg_status, and takes it with swg_accept or a write, or refuses it
-with swg_decline. swg_withdraw is taken only on the user's or host's explicit
-instruction, never as the recovery for a handed_off deny.
+VERBS: wait_then_reacquire, check_handoff and stop_and_report always carry a
+next_step; each tool's description explains the verbs only it returns. Shared:
+reacquire_and_reconcile: swg_reacquire, reconcile your change with the bytes it
+returns (yours may be on disk unrecorded), and write that.
+read_then_merge: swg_read, merge, then swg_write_cas at that read's version.
+reacquire_and_reread: swg_reacquire, then swg_read for a fresh version.
+read_then_retry: the commit may have landed: swg_read, and retry only if your
+change is absent.
+wait_and_retry: wait a few seconds, then resend the same call.
+wait_or_escalate: wait a while; report it if it persists.
+retry_later: no coordinator is attached; try later, report it if it persists.
+restart_session: report it; only a new server session regains coordination.
+fix_path, check_path, use_text: fix the path; the file does not exist; it is
+not UTF-8 text.
+stop, none: stop, write the path by no other route, and report the detail.
 
-REFUSALS are error results whose structuredContent carries reason, recover,
-retryable and detail, and often next_step: when next_step is present it is the
-procedure, so follow it. retryable=true means only that sending the identical
-call again is safe; it is not the next step. retryable=false means do not send
-it again unless next_step says to. The recover verbs:
-  reacquire: swg_reacquire the path, then write FROM the bytes it returns.
-  wait_then_reacquire: another agent holds the path; release your holds, poll
-    swg_status, then swg_reacquire and swg_write once (next_step has the steps).
-  write_again: the bytes swg_write put on disk may be unrecorded; swg_write the
-    path once more, which records them.
-  release_again: the release was not confirmed; swg_release the path again,
-    at most twice more.
-  reacquire_and_reconcile: the write lost its grant mid-write and its bytes may
-    be on disk unrecorded; swg_reacquire, reconcile your change with the bytes
-    it returns, and write that.
-  read_then_merge: swg_read the path, merge into what it returns, then
-    swg_write_cas at its version. After commit_landing, swg_read answers
-    stale_view until the other session's commit reaches disk: wait about a
-    second and swg_read again, for up to about a minute; if it still answers
-    stale_view after that, swg_reacquire, merge your change into its content
-    and swg_write that once.
-  reacquire_and_reread: swg_reacquire the path, then swg_read it for a fresh
-    version.
-  read_then_retry: the commit may have landed; swg_read the path and retry only
-    if your change is not there.
-  wait_and_retry: wait a few seconds, then send the same call again.
-  wait_or_escalate: wait a while before trying again; if it persists, report it.
-  retry_later: this server has no coordinator attached; try later, and report
-    it if it persists.
-  check_handoff: look at the path's handoff in swg_status before you act.
-  fix_successor: name the successor by the session_agent_id its own swg_status
-    reports.
-  fix_path, check_path, use_text, reread: fix the path; check that the file
-    exists; the file is not UTF-8 text; swg_read again and pass both comparands
-    it returns.
-  restart_session: this server session lost coordination; report it, since
-    only a new server session regains it.
-  stop, stop_and_report, none: stop, do not write the path by any other route,
-    and report the detail to your user or host.
-The effect tools' verbs, each with a next_step to follow:
-  reconcile: do not fire, do not begin the key again and do not change it; an
-    earlier begin may have fired, so find out whether it did, then settle it,
-    rejected only if it did not happen and cannot still happen (another caller
-    of this server, or another attempt of this session, may hold the key and be
-    firing it now).
-  effect_done: the effect under this key happened; do not fire it again.
-  new_key: the effect under this key did not happen and the key is spent; a
-    new attempt takes a new key.
-  check_key: the key names another payload's effect, or has no record here; a
-    key your begin admitted may have lost its record after the effect fired,
-    so never begin it again or under a new key.
-  reread_and_decide: swg_read each stale member, decide again, begin again.
-  check_state: the key is already settled; compare its state with yours.
-  begin_again: the answer was lost; do not fire, and swg_effect_begin the same
-    key and payload; its next_step says what each answer means (after a lost
-    settle, an admitted begin means the record was lost: do not fire again).
-  fix_input: fix the input the refusal names.
-
-OUT OF GUARANTEE (do not rely on this server for): writers on DIFFERENT hosts or
-across a synced/network mount; divergent-history reconciliation; semantic/content
-correctness; any server-enforced auto-merge. These are NOT detected in v1 — a
-heterogeneous multi-host setup looks identical to a guarded one (swg_status
-reports heterogeneous_scope_detectable=false).
-
-TRUST BOUNDARY: the server enforces that your write descends from a version you
-read; it CANNOT verify you derived your content from the bytes you read. Same-uid
-local processes can reach the coordinator directly, bypassing this server — the
-model is single-uid, single-host.
-
-v1 guards UTF-8 TEXT artifacts (config, notes, memory, code); a non-text file is
-reported, not silently mangled (binary support → v1.1).
+OUT OF GUARANTEE, NOT detected: writers on different hosts or a synced/network
+mount, divergent history, semantic correctness, server-side auto-merge. TRUST
+BOUNDARY: the server checks that a write descends from a version you read, not
+that you derived it from those bytes; same-uid local processes can reach the
+coordinator directly (single-uid).
 """
 
 # Appended to every tool description so the honesty floor travels with each tool
@@ -252,8 +171,9 @@ _READ_DESC = (
     "version, owner_generation}. The version is the comparand you pass to "
     "swg_write_cas; KEEP BOTH version and owner_generation and pass them to "
     "swg_gate before any irreversible external action you decide from this "
-    "read (owner_generation=null means this coordinator does not report "
-    "generations, so swg_gate will hold). The result also carries registration, "
+    "read (owner_generation=null means the coordinator did not confirm the grant "
+    "for this read; swg_gate refuses it and says how to recover). The result also "
+    "carries registration, "
     "the record the version was read from, when the coordinator reports one; pass "
     "it with the version in a swg_effect_begin basis. When the path has a handoff record "
     "the result also carries handoff: the record as it concerns this session "
@@ -281,7 +201,13 @@ _READ_DESC = (
 _GATE_DESC = (
     "Verify a file is STILL unchanged and still under the same grant. Pass BOTH "
     "comparands from your earlier swg_read — expected_version AND "
-    "expected_generation (its owner_generation). Call this "
+    "expected_generation (its owner_generation); both are required. "
+    "expected_generation=null is refused with reason=missing_comparand, "
+    "recover=reread: swg_read again and pass both comparands it returns. If that "
+    "read returns owner_generation=null again, swg_reacquire, then swg_read and "
+    "re-decide from those bytes. If owner_generation is still null, the "
+    "coordinator cannot confirm the grant: do not take the action; report it. "
+    "Call this "
     "immediately BEFORE any irreversible external action you decided from that "
     "read (sending a webhook, opening a PR, running a deploy, posting a "
     "message). Returns decision=proceed, or DENIES with reason=stale_view if the "
@@ -306,8 +232,10 @@ _WRITE_DESC = (
     "holds the path and nothing was written (recover=wait_then_reacquire); "
     "commit_landing (in both modes, on this package's coordinator only), another "
     "session's compare-and-swap commit of the file has not reached disk yet and "
-    "nothing was written (recover=read_then_merge: wait about a second, swg_read, "
-    "merge, then swg_write_cas at the version that read returned); "
+    "nothing was written (recover=read_then_merge: until that commit lands swg_read "
+    "answers stale_view, so wait about a second and swg_read again, for up to about a "
+    "minute, then merge into what it returns and swg_write_cas at the version that read "
+    "returned); "
     "commit_preempted, a mid-write preempt (disk may hold un-versioned bytes; "
     "reacquire_and_reconcile); commit_unconfirmed, the bytes are on disk but may be "
     "unrecorded (recover=write_again); link_out_of_managed (refuse mode only), the "
@@ -481,17 +409,25 @@ _WITHDRAW_DESC = (
 
 _EFFECT_BEGIN_DESC = (
     "Record an irreversible external effect (a webhook, a deploy, a posted message) under a "
-    "key you choose, BEFORE you fire it, so that it fires at most once under that key. Pass "
-    "payload, the exact text you will send, which is hashed here as UTF-8 and never stored or "
+    "key you choose, BEFORE you fire it, so that it fires at most once under that key. Every "
+    "caller of this server shares one owner for its effect keys. Pass payload, the exact text "
+    "you will send, which is hashed here as UTF-8 and never stored or "
     "logged, and basis, each input your decision read as swg_read returned it: path and "
     "version, and owner_generation and registration when that read returned them; a path "
     "that is a link inside the workspace names the file it links to, as swg_read reads it. Answers "
-    "{key, state, durable}: state=unknown means the key is now recorded, so fire the effect "
-    "once, then record its outcome with swg_effect_settle; durable=false means the record does "
-    "not survive a coordinator restart. Every refusal is an error result with reason, recover "
+    "{key, state, durable}: state=unknown means the key is now recorded. When durable=true, fire "
+    "the effect once, unless you already fired it (a begin sent after a lost settle), then "
+    "record its outcome with swg_effect_settle. durable=false means the record does not survive "
+    "a coordinator restart, and a restart may have lost an earlier attempt under this key, so "
+    "do not fire: look for the effect at its target, whatever key it went under, then settle "
+    "confirmed if it is there, rejected only if it did not happen and cannot still happen, and "
+    "report the key if you cannot tell. Every refusal is an error result with reason, recover "
     "and next_step, and nothing was recorded: effect_outcome_unknown, an earlier begin of this "
-    "key may have fired, so do not fire, do not begin again and do not change the key "
-    "(recover=reconcile); effect_already_confirmed, it happened (recover=effect_done); "
+    "key may have fired, so do not fire, do not begin again and do not change the key: find "
+    "out whether it happened, then settle it, rejected only if it did not happen and cannot "
+    "still happen (another caller of this server, or another attempt of this session, may hold "
+    "the key and be firing it now), and report the key if you cannot tell (recover=reconcile); "
+    "effect_already_confirmed, it happened (recover=effect_done); "
     "effect_key_rejected, it did not happen and the key is spent (recover=new_key); "
     "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
     "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
@@ -506,8 +442,11 @@ _EFFECT_SETTLE_DESC = (
     "happened, rejected only if it did not happen and cannot still happen (another caller of "
     "this server, or another attempt of this session, may hold the key and be firing it, and a "
     "timeout is not proof), and evidence, the text that showed it (a receipt, a "
-    "response), which is hashed here as UTF-8 and never stored or logged. Only the session that "
-    "began the key settles it, and only while the coordinator names no reconciler: a "
+    "response), which is hashed here as UTF-8 and never stored or logged. Every caller of this "
+    "server shares one owner for its effect keys, since every caller of one server process is "
+    "one agent to the coordinator: when another caller of this server may hold the key, or you "
+    "cannot tell, do not settle it; report the key. Only the session that began the key "
+    "settles it, and only while the coordinator names no reconciler: a "
     "coordinator that names one refuses every session's settle with effect_reconciler_only "
     "(recover=stop_and_report), and its reconciler settles. Answers {key, state}. A refusal "
     "changes nothing: effect_not_found, no record under the key; if it is the key your begin "

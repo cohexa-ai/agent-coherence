@@ -9065,8 +9065,10 @@ write, or predates the keys (through 0.15.0). Over HTTP only
 carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
 the `owner_generation` that `swg_read` returns for `swg_gate`: a `null` there
-means the coordinator does not report generations at all. `swg_gate`'s
-`stale_view` hold is unchanged.
+means the coordinator did not confirm the grant for that read. It may report
+no generations at all, or a peer's commit may have left this session's view
+invalid, which reading again does not clear and `swg_reacquire` does.
+`swg_gate`'s `stale_view` hold is unchanged.
 
 **A session the coordinator refuses.** The server claims a
 [caller principal](#caller-principal) for its session at start. When a later
@@ -9227,6 +9229,20 @@ on managed paths â€” through the client's permission rules or a pre-tool hook â€
 writes have to go through `swg_write` / `swg_write_cas` and inherit the stale-view
 deny. The Claude Code adapter that wires this seam ships in
 `ccs.adapters.claude_code`.
+
+**What the model receives.** Claude Code's documentation says it cuts an MCP
+server's instructions, and the description of each tool that loads upfront, at
+4,096 characters, and at 2,048 before Claude Code 2.1.296; a tool loaded through
+tool search keeps 16,384. The model sees only the text before the cut. From
+Claude Code 2.1.280, `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` sets both limits.
+This server's instructions fit inside 4,096 characters and put the `stale_view`
+recovery, the `swg_gate` rule and the effect-record rules in the first 2,048.
+Each tool's description also stays under 4,096 and explains the recover verbs
+only that tool returns, and a refusal's `next_step` carries its procedure. On
+Claude Code 2.1.280 to 2.1.295, where the default is still 2,048, setting
+`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=4096` delivers all of this server's
+text. These are Claude Code's documented limits; this guide does not measure
+what a host delivers, and it does not document other hosts' limits.
 
 **Subagent identity (v0.13.0).** When a Claude Code hook payload carries an
 `agent_id` alongside the parent `session_id`, the adapter folds both into the
