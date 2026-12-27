@@ -137,14 +137,17 @@ def _rows_starting(guide: str, prefix: str) -> list[str]:
 #: FROZEN: what the MCP row says to do after a lost settle, whole.
 _LOST_SETTLE_RULE = (
     "After a lost settle, these rules come before that answer's own row. A deny that carries `state` "
-    "`confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If they "
-    "match, the outcome is recorded. If they differ, do not settle again, do not fire under any key, and "
-    "report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: settle again "
-    "with the outcome you sent, but report the key instead when that outcome is `rejected` and another caller "
-    "of this server may hold the key. A begin that is admitted, or refused `effect_basis_stale`, means the "
-    "key's record was lost: whichever outcome you sent, do not fire it again or begin the key again or under "
-    "a new key; settle an admitted key with the outcome you know, and report the key. A second "
-    "`commit_unconfirmed` stops: report the key."
+    "`confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If "
+    "they match, the outcome is recorded. If they differ, do not settle again, do not fire under any "
+    "key, and report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: "
+    "settle again with the outcome you sent, but report the key instead when that outcome is `rejected` "
+    "and another caller of this server may hold the key. A begin that is admitted, or refused "
+    "`effect_basis_stale`, means the key's record was lost: whichever outcome you sent, do not fire it "
+    "again or begin the key again or under a new key; settle an admitted key with the outcome you know, "
+    "and report the key. One rule comes before these, for a `rejected` outcome you sent that is recorded, "
+    "or whose key's record was lost, when the begin before your settle answered `durable: false`: begin no key, a "
+    "retry key included, until your user or host says the store is fixed, and then begin the first key. A "
+    "second `commit_unconfirmed` stops: report the key."
 )
 
 
@@ -236,24 +239,33 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
     """Pinned whole, so no sentence telling an agent to fire on ``durable``
     ``false``, or to settle before it looked at the target, passes."""
     assert _paragraph_starting(guide, _MCP_BEGIN_ANSWER_LEAD) == (
-        "A begin the coordinator admits answers `key`, `state` (`unknown`) and "
-        "`durable`, and never `ok`: fire only after such an answer, and only when "
-        "`durable` is `true`. On `durable` `false` do not fire: the record would "
-        "not survive a coordinator restart, so a store that admits the key may "
-        "have lost an earlier attempt under it. Look for the effect at its target "
-        "first, whatever key it went under: settle `confirmed` if it is there, "
-        "`rejected` only if the target shows it did not happen and cannot still "
-        "happen, and when you cannot tell, leave the key `unknown` and report it "
-        "to your user or host. After a `rejected` settle, tell them the effect was "
-        "not fired: beginning it again on that coordinator answers `durable` "
-        "`false` again. Fire on no other answer, whether or not it says so. A "
-        "begin refused because of the key's record, or because an input moved, "
-        "carries `key`, `state` when the key has a record, and on "
-        "`effect_basis_stale` the `stale_members` as passed; any other deny may "
-        "carry none of these, and no next step. A settle answers "
-        "`key` and the settled `state`. A basis path that is a link inside the "
-        "workspace names the file it links to, the one `swg_read` reads through "
-        "it, and `stale_members` still lists the path as you passed it."
+        "A begin the coordinator admits answers `key`, `state` (`unknown`) and `durable`, and never "
+        "`ok`: fire only after such an answer, and only when `durable` is `true`. On `durable` `false` "
+        "do not fire: the record would not survive a coordinator restart, so a store that admits the key "
+        "may have lost an earlier attempt under it. Look for the effect at its target first, whatever "
+        "key it went under: settle `confirmed` if it is there, `rejected` only if the target shows it "
+        "did not happen and cannot still happen, and when you cannot tell, leave the key `unknown` and "
+        "report it to your user or host. After a `rejected` settle, stop: tell them that the effect was "
+        "not fired and that this coordinator's store does not keep effect records across a restart. "
+        "Begin the effect again only when they say the store is fixed, and then from its first key: the "
+        "fixed store may have lost these records, and only `effect_key_rejected` moves a begin on to the "
+        "next retry key. When you could not tell, do not begin it again, on a fixed store either, until "
+        "they say that it did not happen and cannot still happen. Even an admitted begin with `durable` "
+        "`true` is not fired when you already fired the effect under that key or sent a settle for it, "
+        "since its record was lost (a `rejected` one sent after `durable` `false` no longer counts once "
+        "they say that the store is fixed), nor in three more cases: it is a retry key, and you do not know that "
+        "the key before it was settled `rejected`; you fired the effect before, for the same date or "
+        "release if it recurs, under another key or with no key, and have neither found nor been told "
+        "that it did not happen and cannot still happen; or an earlier begin of it answered `durable` "
+        "`false` and you still cannot tell whether it happened. Report the keys instead. Fire on no "
+        "other answer, whether or not it says so. A begin refused because of the key's record, or "
+        "because an input moved, carries `key`, `state` when the key has a record, and on "
+        "`effect_basis_stale` the `stale_members` as passed; any other deny may carry none of these. "
+        "Every deny carries a `next_step`. When a begin or settle meets a refusal the other tools share "
+        "(`coordinator_unavailable`, `internal_error`, a caller-principal refusal, or `invalid_path` for "
+        "a basis path), that step first says not to fire the effect. A settle answers `key` and the "
+        "settled `state`. A basis path that is a link inside the workspace names the file it links to, "
+        "the one `swg_read` reads through it, and `stale_members` still lists the path as you passed it."
     )
 
 
@@ -264,9 +276,14 @@ _KEY_NAMING_SENTENCE = (
 )
 #: FROZEN: the MCP row for an input outside its bounds, whole.
 _INPUT_INVALID_ROW = (
-    "| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats "
-    "its value. When it names `key` and that key is a retry key or one you were given, report it and do not "
-    "shorten it: the shorter key is another key, so its begin is admitted |"
+    "| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never "
+    "repeats its value. Nothing was recorded: fix it and send the call again. When no `swg_read` returned "
+    "the version `0` you sent, read the path, decide again from what it returns, and begin again with that. An "
+    "input that `swg_read` "
+    "returned at version `0` is not managed: do not change its version or leave it out, but report it. For a "
+    "settle, do not fire the effect again, and send `settled_as` as exactly `confirmed` or `rejected`. When it names `key` "
+    "and that key is a retry key or one you were given, report it and do not shorten it: the shorter key "
+    "is another key, so its begin is admitted |"
 )
 #: FROZEN: the same refusal's row in the table for library and HTTP callers, whole.
 _LIBRARY_INPUT_INVALID_ROW = (
@@ -482,6 +499,54 @@ def test_the_headline_example_runs_and_records_each_input_with_its_registration(
         read.member.version,
         read.member.registration,
     )
+
+
+_BASIS_LEAD = "`basis` takes 1 to 64 inputs"
+_WRITE_CHECKS_LEAD = "**What `swg_write` checks.**"
+
+
+def test_the_guide_gives_a_basis_its_bounds_and_an_unmanaged_input_to_the_user(guide: str) -> None:
+    """Pinned whole: an agent told only that version 0 is refused drops the
+    input and is admitted on a decision nobody checked."""
+    assert _paragraph_starting(guide, _BASIS_LEAD) == (
+        "`basis` takes 1 to 64 inputs, each file once, each with the version `swg_read` returned. An "
+        "agent whose decision read nothing calls `swg_read` on the managed file the step depends on and "
+        "passes that. When there is none, it reports that and asks which managed file to pass, since an "
+        "empty basis is refused. A file that reads at version `0` is not managed: no begin accepts it "
+        "and no `swg_gate` confirms it, so the agent reports it, and leaves it out of both only if its "
+        "user or host says to."
+    )
+
+
+def test_the_guide_lists_each_write_that_is_not_checked(guide: str) -> None:
+    """The writes ``tests/mcp/test_what_a_write_checks.py`` shows admitted over
+    a change, each named in the guide, with the rule that keeps the change."""
+    assert _paragraph_starting(guide, _WRITE_CHECKS_LEAD) == (
+        "**What `swg_write` checks.** The `stale_view` check compares the file with what this server "
+        "process last read or wrote, for all the agents that call it together. So a write is not refused "
+        "for a change another caller of the same server made, and may not be for one that caller has "
+        "reacquired since. Two callers that write one managed file use `swg_write_cas`, which refuses "
+        "the second. Right before you `swg_write` an existing file, `swg_read` or `swg_reacquire` it and "
+        "build the content from what that returns, never from an older read. The write can erase another "
+        "writer's change with no `stale_view` when:"
+    )
+    listed = _normalized(guide.split(_WRITE_CHECKS_LEAD, 1)[1].split("The other refusals below", 1)[0])
+    for case in ("has not read or written the file since it started", "own file tools", "before the server restarted",
+                 "`file_not_found`", "is not managed", "deleted since the read"):
+        assert case in listed, case
+    # Counted, not ``not in``: pytest would diff the whole guide to explain that failure.
+    assert _normalized(guide).count("caught at the next tool call") == 0, "true only of a file the server had read"
+
+
+def test_the_guide_says_what_help_and_a_lost_reader_leave_on_stdout(guide: str) -> None:
+    """``tests/test_action_lookback.py`` runs each case. A script that keeps
+    stdout after exit 1 may keep the start of a report."""
+    (zero,) = _rows_starting(guide, "| `0` | The report was written, whatever the counts")
+    (one,) = _rows_starting(guide, "| `1` | Internal error. stderr names only the error's type, and stdout is empty")
+
+    assert "`-h` and `--help` also exit `0`, even when stdout cannot take the help text" in zero
+    assert "a reader that left may already hold the start of the report" in one
+    assert "On any exit but `0`, discard whatever the command wrote to stdout." in guide
 
 
 _WITH_A_KEY_HEADING = "#### With a key"

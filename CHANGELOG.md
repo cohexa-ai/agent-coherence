@@ -267,6 +267,59 @@ policy does not cover, such as deletes and replication.
   `commit_unconfirmed` may have. The guide and the
   `agent-coherence-effect-settle` help agree. Tool names, parameters, results,
   refusal reasons and recover verbs are unchanged.
+- **More refusals of the MCP tools say what to do next.** `cas_exhausted`,
+  `commit_preempted`, `io_error` and, except from `swg_write`, `internal_error`
+  answered with a reason and no next step. `cas_exhausted` now says to stop,
+  report the path and not write it by another route. `commit_preempted` says
+  that the content did replace the file, that another agent's change may be
+  lost and has to be reported, and how to record or merge what is on disk. Each
+  tool's `io_error` says what that tool had and had not done when the disk
+  refused it, and `internal_error` that only a `swg_read` may be sent again.
+  Three refusals whose recover verb pointed at the wrong act have a next step
+  of their own. A refused `swg_read` says to wait and read again before any
+  `swg_reacquire`, which drops every hold and returns the old content while
+  another session's commit is reaching disk. `view_wedged` says how to clear
+  it. A compare-and-swap that meets another holder says to poll `swg_status`,
+  since each resend counts toward `cas_exhausted`. The server's instructions no
+  longer explain the recover verbs whose refusals always carry a next step.
+  Refusal reasons, recover verbs and `retryable` values are unchanged.
+- **The MCP texts say which writes `swg_write` does not check.** The
+  `stale_view` check compares a file with what the server last read or wrote,
+  for all its callers together. No tool description or server instruction said
+  that a write is admitted over another writer's change when the server has not
+  read or written the file since it started, when the file is not managed, or
+  when it was deleted since the read. Nor did one say that a caller's older
+  content is admitted after another caller of the same server wrote or
+  reacquired the file. The `swg_write` description and the guide now do. They
+  and the instructions say to read or reacquire an existing file right before
+  writing it and to build the content from that. `swg_write_cas` says that it
+  does not see an outside edit of a file that is not managed, and that
+  `retryable: false` on a `version_mismatch` forbids only sending the same call
+  again. The check itself is unchanged.
+- **The refusals the MCP effect tools share with other tools say not to fire,
+  and an admitted begin says when it is not fired.** A begin refused for a
+  reason the other tools share, such as `coordinator_unavailable` or
+  `internal_error`, had no next step that spoke of the effect. It now has one
+  that opens by saying not to fire it, and a settle's by saying not to fire it
+  again. A begin that answers `durable: true` names the cases in which the
+  effect is not fired: a retry key whose previous key is not known to be
+  settled `rejected`, an earlier firing not known to have failed for good, and
+  an effect whose outcome could not be told after a `durable: false` answer.
+  The `swg_effect_begin` description says so too, since a host may pass its
+  model only an answer's structured result. The texts for `durable: false` say
+  when the effect may be begun again, and from which key. The
+  `swg_effect_settle` description says who settles a key. The
+  `swg_effect_begin` description gives the bounds of `basis`, 1 to 64 inputs,
+  and says to report an input that `swg_read` returned at version `0`, which no
+  begin accepts, rather than change its version or leave it out. A settle
+  refused for its own input has its own next step. The `settled_as` parameter lists its two values in the
+  tool's schema, and any other value is answered as before. Tool names,
+  parameters, result fields, refusal reasons and recover verbs are unchanged.
+- **`agent-coherence-action-lookback --help` exits `0` when its reader has
+  left, or stdout cannot take the text for another reason.** It exited `120`
+  with Python's error on stderr. The guide and the module's docstring now also
+  say that a reader that leaves before the report ends may already hold the
+  start of it, so a script discards stdout on any exit but `0`.
 
 ### Security
 

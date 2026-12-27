@@ -525,8 +525,9 @@ def test_a_stale_write_is_told_to_rebuild_from_swg_reacquire_and_a_stale_read_is
     ``stale_view`` / ``reacquire`` / retryable and gains a next step that says
     to rebuild from swg_reacquire's bytes, never to resend the old content or
     re-read with the agent's own file tools. Another session's ``swg_read``
-    meets the same edit with the same type and answers exactly as before, with
-    no next step.
+    meets the same edit with the same type and flags, and its step is another
+    one: wait and read again before any reacquire, since a peer's commit may
+    be landing.
 
     Prevents an agent resending the content the refusal just turned away."""
     config = _config(tmp_path)
@@ -547,8 +548,10 @@ def test_a_stale_write_is_told_to_rebuild_from_swg_reacquire_and_a_stale_read_is
     assert _RELEASE_WORDS in row["next_step"]
     assert (tmp_path / _PATH).read_bytes() == b"edited elsewhere"
     assert read.isError is True
-    assert set(read.structuredContent) == {"reason", "recover", "retryable", "detail"}
     assert _flags(read.structuredContent) == ("stale_view", "reacquire", True)
+    waits, reacquires = read.structuredContent["next_step"].split("If it is still refused then", 1)
+    assert "swg_read again, for up to about a minute" in waits and "do not call swg_reacquire yet" in waits
+    assert "call swg_reacquire" in reacquires
 
 
 # --- a peer's compare-and-swap still reaching disk ----------------------------

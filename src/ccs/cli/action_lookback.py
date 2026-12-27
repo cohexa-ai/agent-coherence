@@ -21,11 +21,13 @@ record keys appear in it only with ``--include-names``.
 
 Exit codes:
 
-- ``0`` the report was written, whatever the counts.
+- ``0`` the report was written, whatever the counts. ``-h`` and ``--help``
+  also exit ``0``, even when stdout cannot take the help text.
 - ``1`` internal error: an unexpected failure inside the command. stderr names
   only the error's type, and stdout stays empty. Also ``1`` when stdout cannot
   take the report, because it is closed or its reader left: stderr then says
-  ``cannot write the report to stdout``.
+  ``cannot write the report to stdout``, and a reader that left may already
+  hold the start of the report. Discard stdout on any exit but ``0``.
 - ``2`` usage error (from argparse). stderr names flags only, never a value or
   an argument the command does not take.
 - ``4`` an input file could not be read: missing or unreadable, not UTF-8,
@@ -41,6 +43,7 @@ by SIGINT, as Python ends on an uncaught interrupt, so a shell reports ``130``.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import json
 import os
@@ -54,7 +57,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from operator import attrgetter
 from pathlib import Path
-from typing import NamedTuple, NoReturn
+from typing import IO, NamedTuple, NoReturn
 
 EXIT_INTERNAL_ERROR = 1
 EXIT_UNREADABLE = 4
@@ -203,7 +206,7 @@ class _Unwritable(Exception):
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
-        _write_report(_render(_report(args)))
+        _write_stdout(_render(_report(args)) + "\n")
     except _Unreadable as exc:
         _say(str(exc))
         return EXIT_UNREADABLE
@@ -231,13 +234,12 @@ def console_main() -> int:
         raise
 
 
-def _write_report(text: str) -> None:
+def _write_stdout(text: str) -> None:
     stream = sys.stdout
     if stream is None:
-        # Descriptor 1 was closed before the run started, and print() would drop the report without an error.
         raise _Unwritable
     try:
-        print(text, file=stream)
+        stream.write(text)
         stream.flush()
     except OSError:
         # Drop the unwritten bytes: Python flushes sys.stdout again at exit, and a failure there exits 120.
@@ -262,6 +264,15 @@ def _write_stderr(text: str) -> None:
 
 
 class _Parser(argparse.ArgumentParser):
+    def print_help(self, file: IO[str] | None = None) -> None:
+        # argparse's own print_help() leaves help a dead stdout refused buffered for the flush at exit, which
+        # then exits 120, and writes it to stderr when stdout is closed.
+        if file is not None:
+            super().print_help(file)
+            return
+        with contextlib.suppress(_Unwritable):
+            _write_stdout(self.format_help())
+
     def error(self, message: str) -> NoReturn:
         # argparse's own error() prints the usage with print_usage(sys.stderr), which writes to stdout when
         # stderr is closed, and leaves bytes a dead stderr refused buffered for the flush at exit.
