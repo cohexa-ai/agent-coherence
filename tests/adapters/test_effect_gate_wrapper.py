@@ -2418,6 +2418,269 @@ def _give_up(held: object) -> None:
     raise ValueError("cleanup failed")
 
 
+def _sync_inner_that_ignores_exit(ran: list[str]) -> Iterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("inner cleanup")
+        yield
+        ran.append("inner cleanup tail")
+
+
+async def _awaits(inner: Any) -> None:
+    await inner
+
+
+def _yields_from(inner: Iterator[object]) -> Iterator[object]:
+    yield from inner
+
+
+def _step(kept: Any) -> None:
+    """Step ``kept`` once, as a caller that kept it could. After its tail it
+    raises on the ``GeneratorExit`` the close left pending."""
+    with contextlib.suppress(StopIteration, GeneratorExit):
+        kept.send(None)
+
+
+@pytest.mark.parametrize(
+    ("make", "awaiting", "start"),
+    [
+        (_inner_that_ignores_exit, _awaits, _started_coroutine),
+        (_sync_inner_that_ignores_exit, _yields_from, _started_sync),
+    ],
+    ids=["coroutine", "generator"],
+)
+def test_an_inner_object_the_effect_kept_that_did_not_end_makes_the_refusal_say_so(
+    make: Callable[[list[str]], Any], awaiting: Callable[[Any], Any], start: Callable[[Any], Any]
+) -> None:
+    """CPython closes an awaited object only once, so one whose cleanup stops
+    again is left suspended when its outer object ends. One the effect also
+    kept can still be stepped, so the text does not say closed."""
+    ran: list[str] = []
+    kept = make(ran)
+    lazy = start(awaiting(kept))
+
+    refused = _refusal_of(lazy)
+    inside = list(ran)
+    _step(kept)
+
+    assert (_frame_of(lazy), inside, ran[1:]) == (None, ["inner cleanup"], ["inner cleanup tail"])
+    assert str(refused) == _may_still_run_text(type(lazy).__name__)
+
+
+def test_an_inner_coroutine_the_effect_kept_that_ended_does_not_change_the_closed_text() -> None:
+    ran: list[str] = []
+    kept = _coroutine_that_cleans_up_once(ran)
+
+    refused = _refusal_of(_started_coroutine(_awaits(kept)))
+
+    assert (_frame_of(kept), ran) == (None, ["inner cleanup"])
+    assert str(refused) == _closed_text("coroutine")
+
+
+async def _coroutine_that_cleans_up_once(ran: list[str]) -> None:
+    try:
+        await _pause()
+    finally:
+        ran.append("inner cleanup")
+
+
+def test_an_inner_coroutine_whose_outer_swallows_its_error_ends_inside_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no close error there are no error frames to clear: what the outer
+    frame held ends when the gate drops that frame, before it judges."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    async def outer() -> None:
+        awaited = _inner_that_ignores_exit(ran)
+        with contextlib.suppress(RuntimeError):
+            await awaited
+
+    refused = _refusal_of(_started_coroutine(outer()))
+
+    assert (refused.__cause__, ran) == (None, ["inner cleanup"])
+    assert str(refused) == _closed_text("coroutine")
+
+
+def test_a_stored_coroutine_the_cleanup_awaits_that_did_not_end_makes_the_refusal_say_so() -> None:
+    """A client that closes once keeps its closing coroutine, and only the
+    cleanup awaits it: the gate reads what the object awaits again after each
+    delivery."""
+    ran: list[str] = []
+    closing = _inner_that_ignores_exit(ran)
+
+    async def body() -> None:
+        try:
+            await _pause()
+        finally:
+            await closing
+
+    refused = _refusal_of(_started_coroutine(body()))
+    inside = list(ran)
+    _step(closing)
+
+    assert (inside, ran[1:]) == (["inner cleanup"], ["inner cleanup tail"])
+    assert str(refused) == _may_still_run_text("coroutine")
+
+
+class _StepsByItself:
+    """An awaitable with an iterator of its own, as a tracing wrapper has."""
+
+    def __init__(self, coroutine: Coroutine[Any, Any, None]) -> None:
+        self._coroutine = coroutine
+
+    def __await__(self) -> Any:
+        return self
+
+    def __iter__(self) -> Any:  # pragma: no cover - await takes the iterator itself
+        return self
+
+    def __next__(self) -> object:
+        return self._coroutine.send(None)
+
+    def throw(self, *args: Any) -> object:
+        return self._coroutine.throw(*args)
+
+    def close(self) -> None:
+        self._coroutine.close()
+
+
+async def _stream_that_cleans_up(ran: list[str]) -> AsyncIterator[None]:
+    try:
+        yield
+    finally:
+        ran.append("stream cleanup")
+
+
+def _keeps_a_stream_between_items(ran: list[str], kept: list[Any]) -> object:
+    async def body() -> None:
+        async for _ in kept[0]:
+            await _pause()
+
+    kept.append(_stream_that_cleans_up(ran))
+    return _started_coroutine(body())
+
+
+def _keeps_a_generator_behind_a_map(ran: list[str], kept: list[Any]) -> object:
+    kept.append(_sync_inner_that_ignores_exit(ran))
+    return _started_sync(_yields_from(map(str, kept[0])))
+
+
+def _keeps_a_coroutine_behind_a_wrapper(ran: list[str], kept: list[Any]) -> object:
+    kept.append(_inner_that_ignores_exit(ran))
+    return _started_coroutine(_awaits(_StepsByItself(kept[0])))
+
+
+def _cleanup_puts_one_in(put: Callable[[Any], None], ran: list[str]) -> object:
+    async def body() -> None:
+        try:
+            await _pause()
+        finally:
+            put(_started_coroutine(_inner_that_ignores_exit(ran)))
+
+    return _started_coroutine(body())
+
+
+def _cleanup_stashes_one(ran: list[str], kept: list[Any]) -> object:
+    return _cleanup_puts_one_in(kept.append, ran)
+
+
+def _cleanup_raises_with_one_in_its_args(ran: list[str], kept: list[Any]) -> object:
+    def put(held: object) -> None:
+        kept.append(ValueError("cleanup failed", held))
+        raise kept[0]
+
+    return _cleanup_puts_one_in(put, ran)
+
+
+def _cleanup_raises_from_a_thread_that_held_one(ran: list[str], kept: list[Any]) -> object:
+    def put(held: object) -> None:
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            kept.append(pool.submit(_raise_holding, held).exception(5))
+        raise kept[0]
+
+    return _cleanup_puts_one_in(put, ran)
+
+
+def _run_what_is_left(kept: list[Any]) -> None:
+    """Step what an effect kept, or drop the error it kept."""
+    left = kept.pop()
+    if inspect.isasyncgen(left):
+        asyncio.run(left.aclose())
+    elif not isinstance(left, BaseException):
+        _step(left)
+    del left
+    gc.collect()
+
+
+@pytest.mark.parametrize(
+    "lazy_of",
+    [
+        _keeps_a_stream_between_items,
+        _keeps_a_generator_behind_a_map,
+        _keeps_a_coroutine_behind_a_wrapper,
+        _cleanup_stashes_one,
+        _cleanup_raises_with_one_in_its_args,
+        _cleanup_raises_from_a_thread_that_held_one,
+    ],
+)
+def test_what_the_gate_does_not_see_can_run_after_a_refusal_that_says_closed(
+    lazy_of: Callable[[list[str], list[Any]], object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented limits: a generator held between two of its items, one
+    reached through an object that is not native, and whatever the cleanup
+    put somewhere other than a local variable. Each is still suspended when
+    the gate says closed, and runs on when it is stepped or let go."""
+    ran: list[str] = []
+    kept: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    lazy = lazy_of(ran, kept)
+    text = str(_refusal_of(lazy))
+    inside = list(ran)
+    _run_what_is_left(kept)
+
+    assert text == _closed_text(type(lazy).__name__)
+    assert len(ran) > len(inside)
+
+
+def test_nested_context_managers_a_loop_closes_later_can_run_after_a_refusal_that_says_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same limit under a loop: an ``async with`` holds its context
+    manager's async generator between two items, so the loop closes the
+    outer ones later, and what they do on exit runs then."""
+    ran: list[str] = []
+    monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
+
+    @contextlib.asynccontextmanager
+    async def transaction(name: str) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await asyncio.sleep(0)
+            ran.append(name)
+
+    async def nested() -> None:
+        async with transaction("a"), transaction("b"), transaction("c"):
+            await asyncio.get_running_loop().create_future()
+
+    async def main() -> tuple[str, list[str]]:
+        text = str(_refusal_of(_started_coroutine(_awaits(nested()))))
+        inside = list(ran)
+        gc.collect()
+        for _ in range(8):
+            await asyncio.sleep(0)
+        return text, inside
+
+    text, inside = asyncio.run(main())
+
+    assert (text, inside) == (_closed_text("coroutine"), [])
+    assert ran != []
+
+
 async def _held_by_a_plain_call(ran: list[str]) -> None:
     try:
         await _pause()

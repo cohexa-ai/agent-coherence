@@ -407,6 +407,8 @@ _SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GE
 """The code flags of a frame that can be suspended and resumed later."""
 
 _ExitSteps = Iterator[Callable[[], object]]
+_Witness = Callable[[], object]
+"""Answers one native object, or ``None`` once it is gone."""
 
 
 def _run_effect(effect: Callable[[object], object], decision: object) -> None:
@@ -445,20 +447,25 @@ def _close_lazy(
     ends it here rather than when the caller drops the error. The close is a
     function of its own because its frame marks what ran under it: an error
     the ``effect`` call raised earlier ran under :func:`_run_effect` too.
+
+    A frame ``placed`` holds keeps its locals, and with them an inner object
+    that would otherwise have ended. So it is emptied before the verdict on a
+    close that raised nothing; the clearing does as much for one that did.
     """
-    awaited = [weakref.ref(step) for step in _suspended_chain(returned)]
+    witnesses = _witnesses_of(returned)
     placed = _frames_to_close(returned)
     placed |= {sys._getframe(): True, sys._getframe(1): None}
     try:
-        exited = _deliver_exits(returned, exits_of(returned))
-        return _may_still_run(returned, exited), None
+        exited = _deliver_exits(returned, exits_of(returned), witnesses)
+        placed.clear()
+        return _may_still_run(exited, witnesses), None
     except BaseException as close_error:
         if not _is_cleanup_failure(close_error):
             raise
-        unplaced = _clear_frames_of_the_close(close_error, placed, _suspended_frames(awaited))
-        return unplaced or _may_still_run(returned, False), close_error
+        unplaced = _clear_frames_of_the_close(close_error, placed, _suspended_frames(witnesses))
+        return unplaced or _may_still_run(False, witnesses), close_error
     finally:
-        placed.clear()  # a frame held here would keep its locals alive
+        placed.clear()
 
 
 def _suspended_chain(returned: object) -> Iterator[object]:
@@ -482,9 +489,16 @@ def _frames_to_close(returned: object) -> dict[types.FrameType, bool | None]:
     return {frame: True for frame in frames if frame is not None and frame.f_back is None}
 
 
-def _suspended_frames(awaited: list[weakref.ref[object]]) -> list[types.FrameType]:
+def _witnesses_of(returned: object) -> list[_Witness]:
+    """What the verdict reads each object of the chain through. Weak
+    references, so that an inner object only a closed frame held ends inside
+    the gate."""
+    return [weakref.ref(step) for step in _suspended_chain(returned)]
+
+
+def _suspended_frames(witnesses: list[_Witness]) -> list[types.FrameType]:
     """The frames of those objects that did not end."""
-    steps = [reference() for reference in awaited]
+    steps = [witness() for witness in witnesses]
     return [frame for step in steps if step is not None and (frame := _frame_of(step)) is not None]
 
 
@@ -670,7 +684,7 @@ def _async_generator_exits(stream: object) -> _ExitSteps:
     return itertools.chain((first,), itertools.repeat(functools.partial(closing.throw, GeneratorExit)))
 
 
-def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
+def _deliver_exits(returned: object, exits: _ExitSteps, witnesses: list[_Witness]) -> bool:
     """End ``returned`` with up to :data:`_EXIT_DELIVERIES` of ``exits``.
 
     A cleanup that suspends again gets the next ``GeneratorExit`` there, so
@@ -683,7 +697,9 @@ def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
     so that one propagates. An object still suspended after the
     last delivery ignored ``GeneratorExit``: this raises ``RuntimeError``, as
     ``generator.close()`` does, and the object may still run. With no steps
-    at all, nothing was ended.
+    at all, nothing was ended. What ``returned`` awaits is added to
+    ``witnesses`` after each delivery, since its cleanup can await an object
+    someone else keeps.
     """
     delivered = 0
     for deliver in itertools.islice(exits, _EXIT_DELIVERIES):
@@ -698,21 +714,23 @@ def _deliver_exits(returned: object, exits: _ExitSteps) -> bool:
             return True
         except StopIteration:
             return False
+        witnesses.extend(_witnesses_of(returned))
     if delivered:
         raise RuntimeError(f"{type(returned).__name__} ignored GeneratorExit")
     return False
 
 
-def _may_still_run(returned: object, exited: bool) -> bool:
-    """Whether part of ``returned`` may still run after the close. A native
-    coroutine, generator or async generator has ended once its frame is gone
-    (its running flag is no witness: it stays set after a good close on
-    some Python versions); any other object only when a delivery ``exited``
-    it."""
-    frame_attribute = _FRAME_ATTRIBUTES.get(type(returned))
-    if frame_attribute is None:
+def _may_still_run(exited: bool, witnesses: list[_Witness]) -> bool:
+    """Whether part of what ``effect`` returned may still run after the
+    close. A native coroutine, generator or async generator has ended once
+    its frame is gone (its running flag is no witness: it stays set after a
+    good close on some Python versions). CPython closes an awaited one only
+    once, so one whose cleanup stops again outlives the object that awaited
+    it when someone else keeps it: each one is asked. With no native object
+    to ask, only a delivery that ``exited`` the object ended it."""
+    if not witnesses:
         return not exited
-    return getattr(returned, frame_attribute) is not None
+    return bool(_suspended_frames(witnesses))
 
 
 def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
