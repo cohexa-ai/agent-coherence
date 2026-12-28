@@ -407,21 +407,22 @@ policy does not cover, such as deletes and replication.
   file stays as it was. Access control lists, extended attributes and the
   set-user-ID and set-group-ID bits are not kept.
 - **After a write raises, every agent reads what the registry holds.** A write
-  can raise after it has taken the other agents' grants, or after it has landed.
-  A `state_log` or `content_audit_log` callback that raises does it. So does,
-  outside `CCSStore`, a crash recovery sweep that another thread runs between the
-  grant and the commit. In `CoherenceAdapterCore` and the LangGraph, CrewAI and
-  AutoGen adapters, text that cannot be encoded as UTF-8 does it too. The other
-  agents then kept their old copy. Under `eager` and `broadcast` the next
-  successful write corrected it. Under the others it did not: they read it until
-  they wrote the item themselves under `lazy`, the default, and until the copy
-  expired under `lease` and `access_count`. The writing agent could also keep
-  reading its own old copy after its write had landed. The copies are now dropped
-  when the write raises, so the next read fetches. Errors reach the caller as
-  before. On the OpenAI Agents adapter, `peer_mutated_since_read()` missed such a
-  change and the later ones; it now returns `True`. A write also no longer raises
-  "dictionary changed size during iteration" after it has landed when another
-  thread registers an agent meanwhile.
+  can raise after it has taken the other agents' grants, or after it has
+  landed. A `state_log` or `content_audit_log` callback that raises does it. So
+  does, outside `CCSStore`, a crash recovery sweep that another thread runs
+  between the grant and the commit. In `CoherenceAdapterCore` and the
+  LangGraph, CrewAI and AutoGen adapters, text that cannot be encoded as UTF-8
+  does it too. The other agents then kept their old copy. Under `eager` and
+  `broadcast` the next successful write corrected it. Under the others it did
+  not: they read it until they wrote the item themselves under `lazy`, the
+  default, and until the copy expired under `lease` and `access_count`. The
+  writing agent could also keep reading its own old copy after its write had
+  landed. The copies are now dropped when the write raises, so the next read
+  fetches. Errors reach the caller as before. On the OpenAI Agents adapter,
+  `peer_mutated_since_read()` missed such a change and the later ones; it now
+  returns `True` for each agent whose grant the change had taken. A write also
+  no longer raises "dictionary changed size during iteration" after it has
+  landed when another thread registers an agent meanwhile.
 
 ### Security
 

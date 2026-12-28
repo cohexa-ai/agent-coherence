@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -91,6 +92,7 @@ def _assert_all_read_the_registry(core: CoherenceAdapterCore, item: UUID, *, tic
 
 
 FAULTS = {
+    "write-the-first-readers-grant-is-taken": ("write", _Fault("state_log", "write", "reader")),
     "write-the-last-readers-grant-is-taken": ("write", _Fault("state_log", "write", "other")),
     "write-the-writer-gets-the-grant": ("write", _Fault("state_log", "write", "writer")),
     "write-the-write-lands": ("write", _Fault("state_log", "commit", "writer")),
@@ -160,6 +162,19 @@ def test_every_agent_reads_the_write_after_one_that_could_not_be_encoded(strateg
 def test_an_interrupt_during_a_write_leaves_no_old_copy(verb: str) -> None:
     core, item = _fail_a_write("lazy", verb, _Fault("state_log", "invalidate", "reader"), KeyboardInterrupt())
 
+    _assert_all_read_the_registry(core, item, tick=3)
+
+
+@pytest.mark.parametrize("verb", ["write", "write_cas"])
+def test_an_interrupt_between_the_new_version_and_the_new_text(verb: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The writer's cache entry gets its new version first and its text second."""
+    core, item = _shared_item()
+    with monkeypatch.context() as patch:
+        patch.setattr(core.runtime("writer"), "_record_content_view", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            _write(core, item, "interrupted", tick=2, verb=verb)
+
+    assert core.registry.get_content(item) == "interrupted"
     _assert_all_read_the_registry(core, item, tick=3)
 
 

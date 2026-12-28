@@ -246,6 +246,9 @@ class CoherenceAdapterCore:
             logger.exception("agent-coherence: sweep tick failed")
             self._drop_unheld_copies()
             return
+        except BaseException:
+            self._drop_unheld_copies()
+            raise
 
         # Phase 3: gate the one-shot per-instance diagnostic under the lock
         # (_last_sweep_tick was already advanced by Phase 1's claim).
@@ -297,14 +300,18 @@ class CoherenceAdapterCore:
         agents that hold a grant. The writer's own copy is behind when the
         write landed.
         """
-        artifact = self.registry.get_artifact(artifact_id)
         for binding in list(self._agents_by_name.values()):
-            copy = binding.runtime.cache.get(artifact_id)
-            if copy is None:
-                continue
-            behind = artifact is None or copy.local_version < artifact.version
-            if behind or not self._holds_a_grant(binding, artifact_id):
+            if self._is_behind(binding, artifact_id) or not self._holds_a_grant(binding, artifact_id):
                 binding.runtime.drop_copy(artifact_id)
+
+    def _is_behind(self, binding: AgentBinding, artifact_id: UUID) -> bool:
+        """Whether the agent has a copy that is not the registry's current one."""
+        artifact = self.registry.get_artifact(artifact_id)
+        copy = binding.runtime.cache.get(artifact_id)
+        if artifact is None or copy is None or copy.local_version < artifact.version:
+            return True
+        # An interrupt can land after a copy's version is stored and before its text.
+        return binding.runtime.content(artifact_id) != self.registry.get_content(artifact_id)
 
     def _holds_a_grant(self, binding: AgentBinding, artifact_id: UUID) -> bool:
         """Whether the coordinator counts the agent, so a later write signals it."""
