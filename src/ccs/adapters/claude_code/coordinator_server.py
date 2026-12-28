@@ -3035,7 +3035,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # wrapper, which attaches the notice once the notice drain has run.
     out_of_band_change: dict[str, int] = {}
 
-    def work() -> dict:
+    def work(seen: tuple[Artifact, int] | None = None) -> dict:
+        """``seen`` is the row to classify the read against, for a read that is
+        classified again; without it, the row as it is now."""
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         artifact_id = find_requested(coordinator, name)
 
@@ -3046,10 +3048,12 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             artifact_id = resolve_requested(coordinator, name, seed_hash)
             # Grant SHARED to the first reader so subsequent reads see
             # themselves as known-fresh.
-            coordinator.registry.set_agent_state(
-                artifact_id, agent_id, MESIState.SHARED,
-                trigger="first_read", tick=now, content_hash=seed_hash,
-            )
+            with coordinator.registry.abort_guard():
+                if not _holds_write_claim(coordinator.registry, artifact_id, agent_id):
+                    coordinator.registry.set_agent_state(
+                        artifact_id, agent_id, MESIState.SHARED,
+                        trigger="first_read", tick=now, content_hash=seed_hash,
+                    )
             # Unit 6: surface the version so an OCC writer can source
             # ``expected_version`` for a later ``post-edit-cas`` (additive —
             # status-based clients ignore it). First observation seeds v1.
@@ -3101,7 +3105,10 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # response was classified from. Reading them separately is what let a
         # peer commit slip between the two and hand back a version newer than
         # the bytes and grant the response answers for.
-        artifact_pair = coordinator.registry.get_artifact_and_generation(artifact_id)
+        artifact_pair = (
+            seen if seen is not None and seen[0].id == artifact_id
+            else coordinator.registry.get_artifact_and_generation(artifact_id)
+        )
         if artifact_pair is None:
             # #224: the row vanished between the lookup and this read, so there
             # is nothing to classify and no version or generation to report.
@@ -3230,6 +3237,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 _record_held_read(
                     coordinator, artifact_id, agent_id, trigger="held_read", tick=now,
                 )
+                artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+                if recorded_since is not None:
+                    return work(recorded_since)
             # #514: an admitted Read uses up a recovery a shell read left
             # unused, so it cannot skip the deny of a later stale copy.
             if hook_read:
@@ -3372,6 +3382,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 coordinator, artifact_id, agent_id,
                 classified_version=decision.version, tick=now, content_hash=content_hash,
             )
+            artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+            if recorded_since is not None:
+                return work(recorded_since)
             # #514: an admitted Read uses up a recovery left armed -- by an
             # identity whose rows an ended stop forgot -- so it cannot skip
             # the deny of a later stale copy.
@@ -5976,11 +5989,12 @@ def _reported_registration(snapshot: Artifact | None, content_hash: str | None) 
     the coordinator keeps its state in: every row it registers gets a fresh
     one, so a path deleted and registered again reports a new registration.
     ``None`` when no row snapshot backs the version, or when the row records no
-    content claim: the version then vouches for no bytes, and only a commit of
-    the file records some, so a caller is told so rather than handed a token it
-    would record. When the read hashed other bytes than the recorded content, a
-    registration that names no row: the caller holds bytes the version does not
-    vouch for, and nothing else in a basis member would say so."""
+    content claim and this read could not record one (``_with_first_content``):
+    the version then vouches for no bytes, so a caller is told so rather than
+    handed a token it would record. When the read hashed other bytes than the
+    recorded content, a registration that names no row: the caller holds bytes
+    the version does not vouch for, and nothing else in a basis member would
+    say so."""
     if snapshot is None or not coordinator_holds_content_claim(snapshot.content_hash):
         return None
     if _read_other_bytes(snapshot, content_hash):
@@ -5996,6 +6010,16 @@ def _reads_the_recorded_bytes(artifact: Artifact, content_hash: str | None) -> b
     if not coordinator_holds_content_claim(artifact.content_hash):
         return True
     return content_hash is not None and _is_same_hash(content_hash, artifact.content_hash)
+
+
+def _holds_write_claim(registry: RegistryBase, artifact_id: UUID, agent_id: UUID) -> bool:
+    """Whether the session holds the file for writing. A read grant is decided
+    from an earlier look at the row, and the session's own edit can start in
+    between. Written over that claim, the grant would end it with nothing to
+    show for it: the version and the owner generation both stay, so the edit's
+    commit is refused and the next read records its bytes as the file's first
+    content. Ask in the same hold as the grant."""
+    return registry.get_agent_state(artifact_id, agent_id) in (MESIState.EXCLUSIVE, MESIState.MODIFIED)
 
 
 def _regrant_unless_overtaken(
@@ -6032,6 +6056,8 @@ def _regrant_unless_overtaken(
     """
     registry = coordinator.registry
     with registry.abort_guard():
+        if _holds_write_claim(registry, artifact_id, agent_id):
+            return
         artifact = registry.get_artifact(artifact_id)
         overtaken = artifact is not None and artifact.version != classified_version
         read_the_recorded_bytes = artifact is not None and _reads_the_recorded_bytes(
@@ -6045,6 +6071,42 @@ def _regrant_unless_overtaken(
             trigger="post_stale_read_overtaken" if overtaken else "post_stale_read",
             tick=tick, content_hash=content_hash,
         )
+
+
+def _with_first_content(
+    coordinator: CoordinatorHTTPServer, artifact: Artifact, agent_id: UUID, content_hash: str | None
+) -> tuple[Artifact, tuple[Artifact, int] | None]:
+    """``artifact`` as this admitted read leaves it: with a hash when none was
+    recorded and this read recorded it. And the row, with its generation, when
+    another read recorded content since, at the same version. This read was
+    classified as if nothing were recorded, so the caller classifies it again
+    against that row. Without that, a reader whose bytes are not the recorded
+    ones is never told, and the fence, which reads the file anew, finds the
+    recorded bytes and proceeds.
+
+    After a commit, which moves the version, the first classification stands:
+    it names the version before the commit, which a compare-and-swap and the
+    fence both refuse. The second one uses the row returned here, not a new
+    look, for the same reason. The bytes from before a commit must not be handed
+    out at the version after it, where a compare-and-swap built from them would
+    win over the commit.
+
+    A file first seen by a shell command, a read set or a read with no hash is
+    registered without content, and every gate holds on it. The first read that
+    sends its hash records it, as it does for a file nobody registered. The
+    registry decides, in one step with the write, whether the bytes can stand
+    for version 1; a refusal leaves the reply saying that nothing is recorded.
+    The all-``f`` placeholder is no content, on either side."""
+    if artifact.content_hash or not coordinator_holds_content_claim(content_hash):
+        return artifact, None
+    assert content_hash is not None  # the check above
+    registry = coordinator.registry
+    if registry.record_first_content(artifact.id, reader=agent_id, content_hash=content_hash):
+        return replace(artifact, content_hash=content_hash), None
+    latest = registry.get_artifact_and_generation(artifact.id)
+    if latest is None or latest[0].version != artifact.version or not latest[0].content_hash:
+        return artifact, None
+    return artifact, latest
 
 
 def _record_held_read(
@@ -6132,11 +6194,12 @@ def _apply_bash_grep_regrants(
     registry = coordinator.registry
     for artifact_id, trigger in regrants:
         with registry.abort_guard():
-            _clear_acknowledged_marker(registry, artifact_id, agent_id)
-            registry.set_agent_state(
-                artifact_id, agent_id, MESIState.SHARED,
-                trigger=trigger, tick=tick, observed=command_runs,
-            )
+            if not _holds_write_claim(registry, artifact_id, agent_id):
+                _clear_acknowledged_marker(registry, artifact_id, agent_id)
+                registry.set_agent_state(
+                    artifact_id, agent_id, MESIState.SHARED,
+                    trigger=trigger, tick=tick, observed=command_runs,
+                )
         coordinator.take_stale_read_recovery(agent_id, artifact_id)
     if command_runs:
         for artifact_id, trigger in held:

@@ -881,14 +881,16 @@ start fails (see [Reclamation diagnostics](#reclamation-diagnostics)).
 - **The effect fence.** The hold vocabulary has an eighth reason,
   `content_claim_absent`. In 0.15.0 only the coordinator's fence over HTTP,
   `POST /hooks/effect-fence`, new in that release, gave it; `gate()`,
-  `check_fence()` and `swg_gate` now give it too. It holds an effect against an artifact whose content the
-  coordinator has never recorded, a case no surface held before. A re-read
-  does not record a claim; a commit through the coordinator does, so commit the
-  artifact, capture the comparands again (the commit moved the version), and
-  ask again. Code that matches the
-  reasons one by one must accept the new one, and should treat any reason it
-  does not recognise as a hold. See
-  [Hold reasons](#hold-reasons--the-published-vocabulary).
+  `check_fence()` and `swg_gate` now give it too. It holds an effect against an
+  artifact whose content the coordinator has never recorded, a case no surface
+  held before. In 0.15.0 a re-read does not record a claim; now one that sends
+  the file's hash does, unless an edit of the file was already started or the
+  coordinator keeps its state in Postgres
+  ([when](#capturing-the-comparands)). A commit through the coordinator always
+  does, so commit the artifact, capture the comparands again (the commit moved
+  the version), and ask again. Code that matches the reasons one by one must
+  accept the new one, and should treat any reason it does not recognise as a
+  hold. See [Hold reasons](#hold-reasons--the-published-vocabulary).
 
 **Python API**
 
@@ -1226,7 +1228,7 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 
 It's plain Python, so the same call drops into a LangGraph node, a CrewAI task, or a raw script unchanged.
 
-**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). All three hold with `content_claim_absent` when the coordinator records no content for the file, because nothing can then confirm that it is unchanged; a write through the coordinator records it. The inputs differ. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
+**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). All three hold with `content_claim_absent` when the coordinator records no content for the file, because nothing can then confirm that it is unchanged. A read that sends the file's hash records it, unless an edit of the file was already started or the coordinator keeps its state in Postgres ([when](#capturing-the-comparands)); a write through the coordinator always does. The inputs differ. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
 
 **Scope, honestly.** The gate *orders* effects, it does not roll them back: it fires pre-effect and never undoes one, so for an escaping effect there's a residual re-read→fire window it narrows but can't close. It's single-host and cooperative — the agent opts in. Both comparands are fail-closed: an unconfirmed version (degraded read) or an unconfirmed generation (a strict-mode deny, or a coordinator that reports no generation or does not say whether it records the file's content, as every one older than v0.17.0) HOLDs rather than firing. For a pure *write* effect, use `vol.write_cas_at(path, expected_version, content)` directly, which is the atomic, no-window path. Gating several mutually-consistent inputs at once is a [snapshot-session](#multi-artifact-snapshot-sessions) operation on the coordinator, not this single-input wrapper. Run it: `python -m examples.effect_gate.main` (offline, deterministic, no keys), or add `--baseline` to see the stale fire it catches; `python -m examples.gate_effect_ordering.main` adds the reclaimed-lease act (version unchanged, authority revoked, deploy held).
 
@@ -4808,7 +4810,7 @@ Each member's leg rides its own backend's arbitration: S3 legs are a native cond
 
 ### Who may restore a checkpoint, and what its registration accepts
 
-After the member legs, a restore *registers* its written file members with the coordinator (`POST /workspace/restore/register`, or `CoordinatorService.register_workspace_restore` in-process): each member's artifact moves forward to the captured fingerprint and peers holding it are invalidated. That step is checked before it resolves or mints anything, and every refusal carries a typed `reason`:
+After the member legs, a restore *registers* its written file members with the coordinator (`POST /workspace/restore/register`, or `CoordinatorService.register_workspace_restore` in-process): each member's artifact moves forward to the captured fingerprint and peers holding it are invalidated. A member whose recorded content already is the captured one, because the change the restore undid was made outside the coordinator, is skipped: its version does not move, and a session that read the undone content is not told. That step is checked before it resolves or mints anything, and every refusal carries a typed `reason`:
 
 | `reason` | When |
 |---|---|
@@ -5155,16 +5157,31 @@ snapshot, so the pair always describes the same state.
   caller principal valid. Only a Claude Code hook read, which sends none of
   `want_owner_generation`, `verify_only`, `name_kind` and `want_registration`,
   is admitted after one deny; see [After a strict-mode stale deny](#after-a-strict-mode-stale-deny).
-- **Make a hashed pre-read the file's first touch.** The coordinator records a
-  file's content claim from the hash on the pre-read that first registers the
-  file. A file first registered some other way holds no claim: by a pre-read
-  with no hash, by a Bash command that reads it in a Claude Code session, by an
-  edit before the file's first commit, or by a `/session/begin` read set that
-  names it. For such a file the fence holds with `content_claim_absent`. A later
-  read does not record a claim, even one that sends the hash; a commit through
-  the coordinator records one, and it moves the version. That costs every other
-  reader of the file: their captures go stale and each has to capture again (on
-  a strict-mode file, under a new `agent_id`).
+- **Send the hash on the pre-read.** The coordinator records a file's content
+  claim from the hash on the pre-read that first registers the file. A file
+  first registered some other way holds no claim yet: by a pre-read with no
+  hash, by a Bash command that reads it in a Claude Code session, by an edit
+  before the file's first commit, or by a `/session/begin` read set that names
+  it. The next admitted pre-read that sends the hash records one, at the version
+  the file has, so that same answer is enough to fence with. A claim, once
+  recorded, is replaced only by a commit. No pre-read records one:
+  - once the coordinator has admitted an edit of the file, by any session,
+    yours included. An edit that is open, or that ended without a commit, can
+    leave part of itself on disk. An edit it did not admit is a change made
+    outside the coordinator, and it cannot tell one that an older coordinator
+    (before 0.14.1) admitted and that ended without a commit;
+  - when it sends `verify_only`;
+  - on a record that was merged at coordinator start from two
+    [spellings of one file](#one-file-many-spellings) with no content recorded;
+  - on a coordinator that
+    [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), or
+    one older than this release. There, make a hashed pre-read the file's first
+    touch: only the pre-read that first registers the file records a claim.
+
+  For such a file the fence holds with `content_claim_absent` until it has a
+  claim: a commit through the coordinator records one, and it moves the version.
+  That costs every other reader of the file: their captures go stale and each
+  has to capture again (on a strict-mode file, under a new `agent_id`).
 - **Optionally, claim a [caller principal](#caller-principal)** if you want the
   fence to refuse a request that names your session without your principal,
   such as one carrying a copied session id. Then send the
@@ -5234,7 +5251,7 @@ why some of these reasons exist.
 | `read_denied` | the coordinator | it refused the re-validate read outright — this view is invalid (strict mode; on a strict-mode workspace this is how a reclaim usually surfaces) | reacquire, take a fresh read, re-decide, re-gate |
 | `grant_reclaimed` | the coordinator | both generations are confirmed and they differ: a sweep reclaimed the grant the decision was read under, while the version never moved | reacquire, re-decide, re-gate |
 | `grant_preempted` | the coordinator | neither comparand moved, yet the re-validate read was served without a standing grant — a peer's write-claim acquire took the grant with no commit behind it yet | reacquire. A bare re-ask holds again: the fence does not re-grant on the read it checks with |
-| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | prevent it: make a hashed pre-read the file's first touch (see [Capturing the comparands](#capturing-the-comparands)). Once a file has no claim, a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. In Python, `reacquire()`, check that the bytes it returns are what the file should hold, `write()` them once, then read, re-decide and re-gate; over MCP, follow the deny's `next_step`. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
+| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | send the hash on the pre-read: an admitted one records the claim, unless an edit of the file was already started through the coordinator, or the coordinator keeps its state in Postgres or is older than this release: those two record it only on the pre-read that first registers the file (see [Capturing the comparands](#capturing-the-comparands)). There a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. If a session is still editing the file, wait for its commit instead: a write of yours takes the file from that edit. In Python, `reacquire()`, check that the bytes it returns are what the file should hold, `write()` them once, then read, re-decide and re-gate; over MCP, follow the deny's `next_step`. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
 | `input_vanished` | **the coordinator or the caller** — see below | there is no establishable current state for the input | re-establish the input, then re-gate |
 | `version_unconfirmed` | the coordinator | it resolved no version at all: a degraded read, or one of the two degraded arms above | restore the coordinator's health, then re-gate. A re-read will not clear it |
 | `generation_unconfirmed` | **the coordinator or the caller** — see below | the residual bucket: no confirmed ownership generation | reacquire and re-gate **first**, for up to about a minute — that clears the recoverable forms, a peer's compare-and-swap commit whose bytes are still landing among them. Do not write the file before that: the write can replace that commit. If it still holds after that, the bytes on disk may be an edit the coordinator never saw: check that they are what the file should hold, write them once through the coordinator, then read, re-decide and re-gate. A hold that survives that too is a coordinator too old to answer: check its version and restart it on the installed one |
@@ -5303,8 +5320,11 @@ call and compare that hash with the one you read (see
 All three answer `content_claim_absent` for a file the coordinator records no
 content for. The HTTP route reads the coordinator's record. `gate()` and
 `swg_gate` learn it from their own read, whose answer names the ownership
-generation and a `null` `registration` for such a file. Before this release they
-treated it as unchanged and proceeded, whatever the file held.
+generation and a `null` `registration` for such a file. That read compares and
+records nothing. The read you decided from, `gate()`'s first one or your
+`swg_read`, sends the file's hash and has recorded the content where it could
+([when](#capturing-the-comparands)), so only the other files hold. Before this
+release they treated such a file as unchanged and proceeded, whatever it held.
 
 The coordinator keeps advisory counts of how many fence calls it answered and
 how many of those held, as instrumentation for whoever runs it. They are
@@ -5475,7 +5495,8 @@ only hold: it raises, in both `on_error` modes, checked in this order:
 5. a `null` registration: `CoherenceError` saying the coordinator holds no
    content for the file yet. Reading again does not change that. A commit of
    the file through the coordinator (`write()`, `write_cas` or `write_cas_at`)
-   records its content, and a read after that commit records the member.
+   records its content, and a read after that commit records the member. If
+   another session is editing the file, wait for its commit instead of writing.
 
 The bytes become the volume's foreign-edit baseline only once every check
 passed. `read_with_version` and `read_with_version_generation` are unchanged.
@@ -5547,7 +5568,7 @@ What the hash does not cover:
   `EffectBasisMember` raises `TypeError`. Drop it first with
   `dataclasses.replace(member, content_hash=None)`.
 - **A hash recorded in uppercase or with a trailing newline matches no
-  member.** The first `/hooks/pre-read` of a path, `/hooks/post-edit`,
+  member.** The `/hooks/pre-read` that records a path's content, `/hooks/post-edit`,
   `/hooks/post-edit-cas` and `/workspace/restore/register` accept such a hash
   and record it as sent, while a member names 64 lowercase hex characters. A
   member naming the hash of those bytes holds with
@@ -5638,11 +5659,12 @@ a hold.
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
 | `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
-| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
+| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with | `rederive` | read the input again with a pre-read that sends its hash, as `read_for_basis` does, which records it [where it can](#capturing-the-comparands), and redo the work. Where it cannot, have its writers record one when they commit, then read again and redo the work, or leave the hash out for that input: then a change made outside the coordinator is not compared |
 | `version_unconfirmed` | nothing was compared: the coordinator could not take its locks in time, its watchdog answered, or its handler failed | `retry` | send the same request again later |
 
 `rederive` means an input moved: read the inputs again, redo the work, and
-record a new basis. Checking the same basis again never clears it. `retry`
+record a new basis. Checking the same basis again does not clear it, except a
+`content_claim_absent` after a read has recorded the hash the member names. `retry`
 means nothing is known to have moved, so the same request may succeed later.
 The closed set of reasons is `BASIS_HOLD_REASONS` in `ccs.core.exceptions`,
 and the map from reason to class is `BASIS_RECOVERY` in `ccs.core.basis`.
@@ -5928,7 +5950,7 @@ reads a pre-read that sends the field alone as a hook read. Send
 | a byte-identical re-save | hold `version_moved` | hold `version_moved` | hold `version_moved` |
 | a member names a content hash the coordinator does not record | hold `basis_member_content_differs`, or `content_claim_absent` when it records none | the same holds | the same holds |
 | a member built by hand with no registration | `ValueError`: required in process | compared by version and any hash it names | compared by version and any hash it names |
-| tracked and seen, but no content recorded yet | n/a | the pre-read reports `"registration": null`; a member built by hand is compared by version | `read_for_basis` raises until a commit records content |
+| tracked and seen, but no content recorded yet | n/a | a pre-read that sends the hash records it [where it can](#capturing-the-comparands); otherwise it reports `"registration": null`, and a member built by hand is compared by version | `read_for_basis` sends the hash; where that cannot record it, it raises until a commit does |
 | version `0` in a member | `ValueError` | `400` | `ValueError` before sending |
 | another agent holds a member EXCLUSIVE or MODIFIED | not consulted | not consulted | not consulted |
 | the registry lock is not won in time | `RegistryLockTimeout`, when a `deadline` was passed | hold `version_unconfirmed` within the handler deadline | hold `version_unconfirmed` |
@@ -6004,10 +6026,12 @@ hold; the figures do not include the wait for the locks.
 - **A file the coordinator holds no content for cannot be recorded.** A file
   first registered without a hash (a pre-read with no hash, a Bash command that
   reads it in a Claude Code session, an edit before the file's first commit, or
-  a `/session/begin` read set that names it) has no content claim, so the
-  pre-read reports `"registration": null` and `read_for_basis` raises. A commit
-  of the file through the coordinator records its content; reading again does
-  not.
+  a `/session/begin` read set that names it) has no content claim. A read that
+  sends the hash, as `read_for_basis` does, records one
+  [where it can](#capturing-the-comparands). Where it cannot, for example after
+  an edit that ended without a commit, the pre-read reports
+  `"registration": null` and `read_for_basis` raises. Then a commit of the file
+  through the coordinator records its content; reading again does not.
 - **A member built by hand with no registration is compared by version and
   any hash it names**, over HTTP and on `CoherentVolume`, so a path deleted and
   registered again at the same version passes it unless the member names the
@@ -8956,7 +8980,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
 | `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. The ninth conflict in a row on one path answers `cas_exhausted`, and a file that cannot be read cleanly `view_wedged`: see **What `swg_write_cas` and `swg_read` answer** below. On a file outside `SWG_MANAGED` it does not see an edit made outside the server, and at version `0` it checks nothing. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does |
-| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file: only a `swg_write` records it, and the deny's `next_step` says how to do that safely |
+| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file and your `swg_read` could not record it, for example because an edit of the file ended without a commit: only a commit records it then, and the deny's `next_step` says how to do that safely |
 | `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below. `guards_commit_landing` is `true` when the coordinator refuses a `swg_write` made while another session's compare-and-swap commit of the file is still reaching disk, `false` when it lets that write through, as the Claude Code plugin's coordinator does, and `null` when the server could not tell as it attached; never read `null` as `false`. The text result ends its second line with `guards_commit_landing=true`, `false` or `unknown` (for `null`) |
 | `swg_transfer` | Hands this session's claim on one or more paths to another session, named by that session's `session_agent_id`; see [From the MCP server](#from-the-mcp-server) |
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
@@ -9273,7 +9297,7 @@ this session's view invalid, which reading again does not clear and
 | `view_wedged`, `wait_or_escalate` | `swg_write_cas` | nothing was written: the bytes on disk are not the content recorded for the path. Wait and `swg_read` as above; once it returns content, merge into that and `swg_write_cas` at its version. If the read is still refused after about a minute, `swg_reacquire`, merge into what it returns and `swg_write` that once. If `view_wedged` comes back, start again from the `swg_read`, and report the path if it keeps coming back |
 | `other_holder`, `wait_and_retry` | `swg_write_cas` | another agent holds the path, for up to 30 minutes. Do not resend every few seconds, since each refusal counts toward `cas_exhausted`. Poll `swg_status`, which does not count, waiting longer each time, until no other agent holds the path, then send the call again; after 30 minutes, stop and report |
 | `io_error`, `none` | `swg_read` | nothing was read. Do not write the path by any route, since nothing may refuse that write; read it again once the error is fixed |
-| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, and reading it again or a `swg_reacquire` alone does not change that. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate again. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it |
+| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it again or a `swg_reacquire` alone does not change that. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate again. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it |
 | `io_error`, `none` | `swg_gate` | do not take the external action; call `swg_gate` again before acting once the error is fixed |
 | `io_error`, `none` | `swg_write` | the file was not changed. Once the error is fixed, `swg_read` the path, build the content from what it returns and `swg_write` that; for a file you were creating, send the same write again if the read answers `file_not_found` |
 | `io_error`, `none` | `swg_reacquire` | every hold is dropped. Do not write the path until a `swg_reacquire` of it succeeds, or answers `file_not_found` because the file was removed: a write made before that may not be refused, and can erase another agent's change |
@@ -11012,11 +11036,16 @@ recognise as a hold.
 **A file with no recorded content holds.** When the coordinator records no
 content for the file, nothing can say whether it changed, so `gate()` raises
 with `hold_cause` `content_claim_absent`, with and without a key, and keeps
-doing so until someone writes the file through the coordinator. That is a file
-the coordinator first met without its hash, as by a Bash command that reads it
-in a Claude Code session: see [Capturing the
-comparands](#capturing-the-comparands) for every way. Reading it again, or
-`reacquire()` alone, does not record it. To clear the hold, `reacquire()`, check
+doing so until someone writes the file through the coordinator. Few files are
+left in that state: the read `gate()` decides from records the content of a file the
+coordinator first met without its hash, as by a Bash command that reads it in a
+Claude Code session. It cannot once an edit of the file was started and not
+committed, or when the coordinator keeps its state in Postgres: see [Capturing
+the comparands](#capturing-the-comparands). Reading such a file again, or
+`reacquire()` alone, does not record it. If `agent-coherence-status` shows a
+session holding the file `EXCLUSIVE` or `MODIFIED`, an edit of it is open and its
+commit records the content: wait and gate again, because a write would take the
+file from that edit. Otherwise, to clear the hold, `reacquire()`, check
 that the bytes it returns are what the file should hold, `write()` them once,
 then read and decide again. That write moves the version, so every other reader
 of the file has to read it again.

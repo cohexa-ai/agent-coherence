@@ -791,6 +791,11 @@ class SubstrateCoordinatorSession:
         writer's intended content to the coordinator (so the bump is complete).
         False only when it records other content.
 
+        Ask only after the coordinator refused this writer's bump, as
+        :meth:`CoordinatedSubstrate.commit` does. The pre-read below records the
+        hash it sends for a key that was registered without one and never
+        edited, so for such a key True says nothing about a peer.
+
         The pre-read alone cannot answer this: it reports no difference both
         for content that matches and for a key it records no content for. The
         basis check tells those apart, so it is asked at the version the

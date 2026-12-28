@@ -270,6 +270,7 @@ POSTGRES_STORELESS_MEMBERS = frozenset({
     "get_content_at_version",  # hash-only store: refused before any statement
     "get_version_record",      # hash-only store: refused before any statement
     "fold_bucket_peers",       # names kept exact, no fold index: always no peers
+    "record_first_content",    # no store function can decide it: always False
 })
 
 # The full public surface, frozen (KTD4): discovery below compares against
@@ -307,7 +308,7 @@ SQLITE_SURFACE = INMEM_SURFACE | frozenset({
     "evict_stale_notices", "file_rows_for_fold", "fold_bucket_peers", "fold_index_profile",
     "get_artifact_updated_at", "holds_writer_lock", "last_writer_for", "merge_fold_group",
     "lookup_artifact_id_by_name", "peek_preemption_notice",
-    "pop_pending_notices", "pop_preemption_notice", "record_preemption_notice",
+    "pop_pending_notices", "pop_preemption_notice", "record_first_content", "record_preemption_notice",
     "resolve_or_register", "status_snapshot",
     # Class constants the coordinator's bind gate reads.
     "complete", "is_principal_store_shared",

@@ -3059,8 +3059,14 @@ def test_a_converged_commit_that_cannot_check_the_coordinators_hash_is_unconfirm
 
 
 def _registered_with_no_content(session: SubstrateCoordinatorSession, store: _FakeStore) -> None:
+    """The key's first touch is a write claim that ended without a commit, so
+    the coordinator learned the key and no content, and no read adds any."""
+    _claim_the_write(session, release=True)
+
+
+def _registered_by_a_lost_commit(session: SubstrateCoordinatorSession, store: _FakeStore) -> None:
     """The key's first touch is a commit whose session never read it and whose
-    substrate write lost, so the coordinator learned the key and no content."""
+    substrate write lost. The next read records the content of the key."""
     first, _fake = _agent(store, session)
     with pytest.raises(CasVersionConflict):
         first.commit(REF, expected_token="tok-stale", new_bytes=b"lost")
@@ -3078,6 +3084,8 @@ _CONVERGED_ON = [
     pytest.param(True, _registered_with_no_content, False, id="strict-no-content"),
     pytest.param(False, _registered_with_no_content, False, id="warn-no-content"),
     pytest.param(False, _registered_with_the_placeholder, False, id="warn-placeholder"),
+    pytest.param(True, _registered_by_a_lost_commit, True, id="strict-content-from-the-read"),
+    pytest.param(False, _registered_by_a_lost_commit, True, id="warn-content-from-the-read"),
     pytest.param(True, None, True, id="strict-recorded"),
     pytest.param(False, None, True, id="warn-recorded"),
 ]

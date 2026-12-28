@@ -608,6 +608,66 @@ def _registered(registry: Any, name: str, artifact_id: UUID | None = None) -> UU
     return artifact_id
 
 
+def _with_no_content(registry: Any, name: str = "first.md") -> tuple[UUID, UUID]:
+    """An artifact registered without content, and an agent that read it."""
+    artifact_id, reader = registry.resolve_or_register(name, ""), uuid4()
+    registry.set_agent_state(artifact_id, reader, MESIState.SHARED, trigger="first_read", tick=1)
+    return artifact_id, reader
+
+
+def _record_first(registry: Any, artifact_id: UUID, reader: UUID, content_hash: str = "h-read") -> tuple[bool, Any]:
+    """What the call answered, and the content recorded after it."""
+    answered = registry.record_first_content(artifact_id, reader=reader, content_hash=content_hash)
+    return answered, registry.get_artifact(artifact_id).content_hash or None
+
+
+def test_a_read_records_the_first_content_on_sqlite_and_never_on_postgres(
+    registry_factory: Any, registry: Any
+) -> None:
+    """The stated difference between the stores. SQLite records the hash once,
+    at the version, generation, writer and time the artifact has, and never
+    replaces it. Postgres records nothing, so a gate there holds on the file
+    until a commit."""
+    artifact_id, reader = _with_no_content(registry)
+    before = registry.get_artifact_and_generation(artifact_id)
+    written = (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id))
+    records = isinstance(registry_factory, _SqliteArm)
+
+    assert _record_first(registry, artifact_id, reader) == ((True, "h-read") if records else (False, None))
+    assert _record_first(registry, artifact_id, reader, "h-later") == (False, "h-read" if records else None)
+    after = registry.get_artifact_and_generation(artifact_id)
+    assert (after[0].version, after[1]) == (before[0].version, before[1]) == (1, 0)
+    assert (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id)) == written
+
+
+@pytest.mark.parametrize("why", [
+    "no-read-grant", "a-revoked-grant", "another-agents-claim", "a-modified-claim", "the-readers-own-claim",
+    "a-reclaimed-claim", "a-released-claim", "a-later-version", "an-unknown-artifact",
+])
+def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version(registry: Any, why: str) -> None:
+    artifact_id, reader = _with_no_content(registry)
+    editor = reader if why == "the-readers-own-claim" else uuid4()
+    if why == "no-read-grant":
+        reader = uuid4()
+    elif why == "a-revoked-grant":
+        registry.set_agent_state(artifact_id, reader, MESIState.INVALID, trigger="write", tick=2)
+    elif why == "a-later-version":
+        artifact_id = uuid4()
+        registry.register_artifact(Artifact(id=artifact_id, name="v2.md", version=2, content_hash=None), "")
+        registry.set_agent_state(artifact_id, reader, MESIState.SHARED, trigger="first_read", tick=1)
+    elif why == "an-unknown-artifact":
+        assert registry.record_first_content(uuid4(), reader=reader, content_hash="h-read") is False
+        return
+    else:
+        claim = MESIState.MODIFIED if why == "a-modified-claim" else MESIState.EXCLUSIVE
+        registry.set_agent_state(artifact_id, editor, claim, trigger="write", tick=2)
+        if why in ("a-reclaimed-claim", "a-released-claim"):
+            trigger = "reclaim_heartbeat" if why == "a-reclaimed-claim" else "invalidate"
+            registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger=trigger, tick=3)
+
+    assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
 def test_a_heartbeat_keeps_the_highest_tick_sent(registry: Any) -> None:
     """A later, lower tick leaves the higher one in place, a higher one
     replaces it, and an agent that never sent one reads ``None``.

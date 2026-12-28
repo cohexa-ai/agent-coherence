@@ -35,16 +35,19 @@ now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
 policy does not cover, such as deletes and replication.
 `gate()`, `check_fence()` and the MCP `swg_gate` now hold on a file whose
 content the coordinator has never recorded, with and without a key, and keep
-holding until someone writes the file through the coordinator. Expect it
-where Claude Code sessions and the MCP server share a workspace that this
-package's coordinator serves: a file that a session first read with a shell
-command, or named in its read set, has no recorded content, so `swg_gate`
-holds it with `hold_cause` `content_claim_absent`. One write clears it, and
-that write moves the file's version, so every other session that read the file
-has to read it again. All three also hold on every file against a Python
-coordinator from before 0.17.0, which does not say whether it records a file's
-content, so restart a running coordinator on this version when you upgrade its
-clients. As before, they hold on every file against the Node coordinator the
+holding until someone writes the file through the coordinator. The read before
+the gate records the content where it can, so expect the hold (`hold_cause`
+`content_claim_absent`) on a file whose first edit through the coordinator was
+started and never committed, and, on a coordinator that keeps its state in
+Postgres, on every file a session first read with a shell command or named in
+its read set. One write clears it (if another session is editing the file,
+wait for its commit instead), and that write moves the file's version, so
+every other session that read the file has to read it again. All three also
+hold on every file against a Python coordinator from before 0.17.0, which does
+not say whether it records a file's content, so restart a running coordinator
+on this version when you upgrade its clients, and read again what you read
+before the restart: a read after it can record other content at the version you
+hold. As before, they hold on every file against the Node coordinator the
 Claude Code plugin runs by default, which reports no ownership generation; no
 write and no restart clears that. Against both, `gate()` and `check_fence()`
 hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
@@ -110,19 +113,60 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   file as "unchanged", so an effect fired although the file had been edited
   outside the coordinator between the read and the effect. They now hold with
   `hold_cause` `content_claim_absent`, as `POST /hooks/effect-fence` already
-  did. **What changes for a caller:** such a file holds, changed or not, until
-  it is written through the coordinator; reading it again or `reacquire()` alone
-  does not clear it. `reacquire()`, check that the bytes it returns are what the
-  file should hold, `write()` them once, then read and decide again. The deny of
-  `swg_gate` is `retryable: false` for this hold and carries that procedure as
-  its `next_step`. A coordinator that reports a generation but does not say
-  whether it records the file's content, as those before 0.17.0, now holds with
-  `generation_unconfirmed`, `read_with_version_generation()` returns no
-  generation there, and `swg_read` answers `owner_generation` `null`. A volume
-  class of your own passed to `gate()` or `check_fence()` must also keep
-  `_last_read_unrecorded`, or the call raises `InvariantViolationError` before
-  the effect. Not changed: `effect_begin`, `swg_effect_begin` and `POST
-  /hooks/effect-begin` still accept such a file.
+  did. **What changes for a caller:** such a file holds, changed or not, when
+  the read before the check could not record its content (see the next entry),
+  until it is written through the coordinator; reading it again or
+  `reacquire()` alone does not clear it then. If another session is editing the
+  file, wait: its commit records the content. Otherwise `reacquire()`, check
+  that the bytes it returns are what the file should hold, `write()` them once,
+  then read and decide again. The deny of `swg_gate` is `retryable: false` for this
+  hold and carries that procedure as its `next_step`. A coordinator that
+  reports a generation but does not say whether it records the file's content,
+  as those before 0.17.0, now holds with `generation_unconfirmed`,
+  `read_with_version_generation()` returns no generation there, and `swg_read`
+  answers `owner_generation` `null`. A volume class of your own passed to
+  `gate()` or `check_fence()` must also keep `_last_read_unrecorded`, or the
+  call raises `InvariantViolationError` before the effect. Not changed:
+  `effect_begin`, `swg_effect_begin` and `POST /hooks/effect-begin` still
+  accept such a file.
+- **The first read that sends a file's hash records the content of a file that
+  has none recorded.** A file the coordinator first met without a hash (a Bash
+  command that reads it in a Claude Code session, a pre-read with no hash, or a
+  `/session/begin` read set that names it) kept no recorded content until
+  someone wrote it through the coordinator, whatever read it later.
+  `POST /hooks/effect-fence` held on it, as every gate would with the entry
+  above, and that write made every other reader read again. Now the
+  next read that sends the hash records it: a Claude Code Read, a
+  `CoherentVolume` read, `swg_read` or a `POST /hooks/pre-read` with
+  `content_hash`. The version does not move. A recorded hash is never replaced
+  by a read, and none is recorded once the coordinator has admitted an edit of
+  the file, because an edit that is open or ended without a commit can leave
+  part of itself on disk. This holds for this package's coordinator when it
+  keeps its state in SQLite, the default. One that keeps it in Postgres, and the
+  Node coordinator the Claude Code plugin runs by default, still record content
+  only when the read that first registers the file sends its hash, or at a
+  commit. **What changes for a caller:** from that read on, the file is treated
+  like one first met by a Read: a change made outside the coordinator is
+  reported, and in strict mode refused, where it went unnoticed before:
+  - in strict mode `write_cas()`, `write_cas_at()`, a one-file
+    `atomic_publish()` and `swg_write_cas` refuse the file while it holds such a
+    change, where they replaced it, or in `write_cas()` merged it. To keep the
+    change, `reacquire()` and `write()` what it returns, then go on;
+  - in either mode a read made after the change can no longer be the basis of
+    an `effect_begin` or `swg_effect_begin`: strict mode refuses the read, warn
+    mode refuses the begin. A begin on a read made before the change is still
+    accepted, because a begin compares versions and never reads the file, so
+    ask a gate first;
+  - a substrate key first registered by a commit that lost follows the same
+    rule: in strict mode, a later change to it made outside the coordinator
+    raises `ViewWedged`;
+  - a workspace restore that puts back the recorded content registers nothing
+    for that file, so a session that read the content it replaced is not told.
+- **A read no longer ends the same session's edit of the file.** When one
+  session sent a read and an edit of one file at the same time, the read could
+  finish last and turn the edit's write claim into a read grant. The edit then
+  ran without its claim and its commit was refused. The read now leaves the
+  claim in place.
 - **A substrate `commit()` no longer reports a write as complete when the
   coordinator records no content for the key.** After a commit whose bytes were
   already in the substrate, the check that the coordinator recorded them passed

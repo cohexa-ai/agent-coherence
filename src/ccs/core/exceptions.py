@@ -40,8 +40,8 @@ STALE_READ_GENERATION_REASON = "stale_read_generation"
 # Honest limits of the discriminator: VERSION_MOVED, GRANT_RECLAIMED,
 # GRANT_PREEMPTED, INPUT_VANISHED and READ_DENIED are recoverable — reacquire,
 # re-decide, re-gate. SPLIT_PAIR and CONTENT_CLAIM_ABSENT are recoverable too,
-# but not by a reacquire: the bytes on disk stay unrecorded until a write
-# records them. GENERATION_UNCONFIRMED is the
+# but not by a reacquire: a hashed read records the bytes on disk where it can,
+# and the rest stay unrecorded until a commit records them. GENERATION_UNCONFIRMED is the
 # residual bucket and is NOT a clean
 # permanent/transient signal: a degraded read, an unconfirmable foreign edit,
 # and a coordinator that predates generation reporting, or that does not say
@@ -77,7 +77,8 @@ HOLD_READ_DENIED = "read_denied"
 # cannot vouch that the bytes the decision was derived from ARE the content at
 # the version it reports. Split OUT of the residual bucket because the caller's
 # recovery differs: write the bytes through the coordinator once, which records
-# them (no read does), NOT "check the daemon's version and call an operator".
+# them (the read before the fence could not), NOT "check the daemon's version
+# and call an operator".
 # Before this reason existed the empty-recorded-hash form did not HOLD at all:
 # ``hash_differs`` needs a TRUTHY recorded hash on both sides, so the generation
 # was never demoted and the effect fired against a value nothing backs.

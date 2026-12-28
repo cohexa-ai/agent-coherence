@@ -520,6 +520,18 @@ def test_fold_bucket_peers_answers_none_without_the_lock_or_the_store() -> None:
     assert tracker.events == []
 
 
+def test_record_first_content_answers_false_without_the_lock_or_the_store() -> None:
+    """No function of the store can record a hash only where none is recorded,
+    so a read records nothing: the answer is given without taking the registry
+    lock or sending a statement."""
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
+    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise
+    assert reg.record_first_content(uuid4(), reader=uuid4(), content_hash="h") is False
+    assert tracker.events == []
+
+
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     reg = _unbound()
     reg._config = _config()  # noqa: SLF001 - the probe drives the bind check, not a store
