@@ -1009,11 +1009,65 @@ def test_crash_between_legs_surfaces_view_wedged(
         # A's substrate write lands but the coordinator bump never fires (crash).
         store.set(REF, b"v2-crashed")
 
-        with pytest.raises(ViewWedged, match="reacquire\\(\\) and try once more, and if this is raised again, stop"):
+        with pytest.raises(ViewWedged) as raised:
             b.read(REF)
+        assert str(raised.value).endswith(
+            "(coordinator-behind); read() once more after a moment, without reacquire(), and "
+            "if this is raised again, stop and report it"
+        )
         # reacquire recovers the fresh bytes without raising.
         rec_bytes, _rec_tok = b.reacquire(REF)
         assert rec_bytes == b"v2-crashed"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_reading_once_more_under_another_clients_claim_writes_nothing(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The wedge's advice, followed while another client holds the key's write
+    claim: the refusal stays, so nothing reaches the store. A reacquire() would
+    hide the claim, and the retry would land without a record and wedge the key."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+    try:
+        a, fake_a = _agent(store, sa)
+        _bytes, token = a.read(REF)
+        _claim_the_write(sb, release=False)
+
+        with pytest.raises(ViewWedged):
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+        with pytest.raises(ViewWedged):
+            a.read(REF)
+
+        assert fake_a.cas_calls == []
+        assert store.get(REF) == (b"v1", token)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_deleted_key_can_be_created_again_with_the_bytes_last_read(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """reacquire() on a key that is gone raises, and what this agent saw before
+    is over with it: kept, the no-op guard would answer the create with success
+    and store nothing."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    session = _session(tmp_path, fast_cfg)
+    try:
+        a, fake_a = _agent(store, session)
+        a.read(REF)
+        store.delete(REF)
+        with pytest.raises(KeyError):
+            a.reacquire(REF)
+        fake_a.script_unknown(landed=True)
+
+        created = a.commit(REF, expected_token="create", new_bytes=b"v1")
+
+        assert created.noop is False
+        assert store.get(REF)[0] == b"v1"
     finally:
         stop_coordinator(tmp_path)
 
@@ -1910,9 +1964,9 @@ _NOT_CONFIRMED = (
     "each further attempt: the write can still arrive."
 )
 _ABSENT = (
-    "unconfirmed substrate write to {ref!r}: the operand is absent, so the store "
-    "never took the write or a later delete removed it. No view is wedged by this; "
-    "creating it is your decision (never auto re-create)"
+    "unconfirmed substrate write to {ref!r}: the operand is absent or unusable, so "
+    "the store never took the write or a later one removed or replaced it. No view is "
+    "wedged by this; creating it is your decision (never auto re-create)"
 )
 _NOT_FOUND = "a re-read did not find the bytes it sent"
 _PRINCIPAL_REFUSED_AFTER = (

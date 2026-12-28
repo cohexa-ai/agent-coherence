@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -311,6 +312,24 @@ def test_a_restore_doubts_only_a_refused_condition_on_a_resent_put(code: str, ex
     result = obj.cas_write_versioned("k", expected_token='"cur"', new_bytes=b"v2")
 
     assert isinstance(result, expected)
+
+
+@pytest.mark.parametrize("then", ["PreconditionFailed", "ConditionalRequestConflict"])
+def test_a_restore_remembers_that_an_earlier_put_may_have_landed(then: str) -> None:
+    """A 409 on a resent PUT is tried again, and the next answer is about the next
+    PUT only. The first copy may still be what moved the ETag, so neither a 412 nor
+    a spent budget may say that no write landed."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    errors = iter([_FakeClientError("ConditionalRequestConflict", resent=1)])
+
+    def refuse(**_kwargs: object) -> NoReturn:
+        raise next(errors, _FakeClientError(then))
+
+    client.put_object = refuse  # type: ignore[method-assign]
+
+    result = obj.cas_write_versioned("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, CasUnknown)
 
 
 @pytest.mark.parametrize(("code", "status"), [("NotImplemented", 501), ("InsufficientStorage", 507)])

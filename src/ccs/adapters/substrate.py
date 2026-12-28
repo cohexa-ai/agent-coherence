@@ -994,6 +994,9 @@ class CoordinatedSubstrate:
         back, but the next :meth:`read` or :meth:`commit` raises
         :class:`~ccs.core.exceptions.ViewWedged` again."""
         self._coordinator.reacquire()
+        # Before the read, which raises when the operand is gone: a hash kept from
+        # the old bytes would make a create of the same bytes a no-op.
+        self._observed_hash.pop(artifact_ref, None)
         observed_bytes, token = self._substrate.read(artifact_ref)
         content_hash = _sha256_hex(observed_bytes)
         self._coordinator.pre_read(artifact_ref, content_hash)
@@ -1064,11 +1067,14 @@ class CoordinatedSubstrate:
         # commit legs, or a bump the coordinator never recorded. No call here
         # clears it yet (#240): reacquire()'s re-read takes the same deny, so the
         # next read() or commit() lands here again, for every agent and across
-        # coordinator restarts.
+        # coordinator restarts. Two passing states look the same: a peer's commit
+        # between its legs, which a later read() finds recorded, and another
+        # client's write claim. The message rules out reacquire() for the claim: a
+        # new identity is not refused, and its commit would land unrecorded.
         raise ViewWedged(
             f"the substrate for {artifact_ref!r} moved out of band of the coordinator "
-            "(coordinator-behind); reacquire() and try once more, and if this is raised "
-            "again, stop and report it"
+            "(coordinator-behind); read() once more after a moment, without reacquire(), and "
+            "if this is raised again, stop and report it"
         )
 
     def _after_substrate_write(
@@ -1187,9 +1193,9 @@ class CoordinatedSubstrate:
         if decision.verdict is ReconcileVerdict.HOLD:
             raise ViewWedged(
                 f"unconfirmed substrate write to {pending.artifact_ref!r}: the operand "
-                "is absent, so the store never took the write or a later delete removed "
-                "it. No view is wedged by this; creating it is your decision (never auto "
-                "re-create)"
+                "is absent or unusable, so the store never took the write or a later one "
+                "removed or replaced it. No view is wedged by this; creating it is your "
+                "decision (never auto re-create)"
             )
         if decision.bump_fires:  # CONVERGE — the intended bytes landed; drive the bump.
             return self._drive_bump(pending, converged=True)

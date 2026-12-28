@@ -693,26 +693,31 @@ class CoherentObject:
         this leg goes by what the last put sent was told: a 5xx raises, which leaves
         the restore open for the next run to resume, and a 404 is a ``CasConflict``
         even if the client had resent the put. Re-read before the next attempt, as the
-        restore does. Only a 412 on a resent put is a ``CasUnknown`` here too: the
-        first copy may be what moved the ETag. A win on an UNVERSIONED
+        restore does. Once the client has resent a put of this call, a 412 or a spent
+        409 budget is a ``CasUnknown`` here too: an earlier copy may be what moved the
+        ETag. A win on an UNVERSIONED
         bucket is durable but pointer-less: it raises
         :class:`VersionPointerUnconfirmed` carrying the landed write's ``etag``
         — capture-time tiering should have kept such a member off this leg.
         """
         kwargs = self._put_kwargs(artifact_ref, expected_token, new_bytes)
         attempts = 0
+        may_have_landed = False
         while True:
             attempts += 1
             try:
                 resp = self._active_client().put_object(**kwargs)
             except Exception as exc:
+                may_have_landed = may_have_landed or not _speaks_for_the_first_put(exc)
                 outcome = _classify_last_put(exc)
-                if outcome is S3PutOutcome.CONFLICT:
-                    outcome = classify_put_exception(exc)
+                if outcome is S3PutOutcome.CONFLICT and may_have_landed:
+                    outcome = S3PutOutcome.UNKNOWN
                 if outcome is None:
                     raise  # not a CAS state (AccessDenied, missing bucket, param fault, outage)
                 if outcome is S3PutOutcome.RETRYABLE:
                     if attempts > MAX_RETRYABLE_PUT_ATTEMPTS:
+                        if may_have_landed:
+                            return CasUnknown()
                         raise ConditionalPutRetriesExhausted(artifact_ref, attempts) from None
                     continue  # transient; retry the SAME intent under the SAME comparand
                 if outcome is S3PutOutcome.UNKNOWN:

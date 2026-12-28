@@ -426,8 +426,15 @@ policy does not cover, such as deletes and replication.
     timeout, a deadlock or a serialization failure, where it returned
     `CasUnknown`: the server rolled the write back.
   - **The `ViewWedged` messages say what helps.** The one for a substrate that
-    moved without the coordinator said only to `reacquire()`, which does not clear
-    that; it now says when to stop and report it.
+    moved without the coordinator said to `reacquire()`, which does not clear that
+    and can hide another client's write claim. It now says to `read()` once more
+    and then stop and report it.
+  - **`reacquire()` of a key that is gone** forgets the bytes last read, so a
+    `commit()` that creates the key again with the same bytes stores them. It
+    returned success and stored nothing.
+  - **A workspace restore of an S3 object** whose PUT boto3 had resent, and S3 then
+    refused, said that no write was made although the first copy could have
+    landed. It now reports the replaced content as `not_recorded`.
 
 ### Security
 
