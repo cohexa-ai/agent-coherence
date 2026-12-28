@@ -427,7 +427,7 @@ class CoherentRow:
                 return CasConflict()
             if _is_unconfirmed_error(exc):
                 self._discard_owned_connection()
-                return CasUnknown()
+                return CasUnknown(error=self._scrubbed(exc, "cas_write"))
             raise self._scrubbed(exc, "cas_write") from None
         if rowcount == 0:
             return CasConflict(current_token=self._token_after_refusal(artifact_ref, expected_version))

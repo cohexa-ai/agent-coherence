@@ -413,13 +413,13 @@ def _classify_last_put(exc: BaseException) -> S3PutOutcome | None:
     return None
 
 
-def _cas_result_for_outcome(outcome: S3PutOutcome) -> CasWriteResult:
-    """Map a non-win :class:`S3PutOutcome` to the contract's three-way result."""
+def _cas_result_for_outcome(outcome: S3PutOutcome, exc: BaseException) -> CasWriteResult:
+    """Map a non-win :class:`S3PutOutcome` of ``exc`` to the contract's three-way result."""
     if outcome is S3PutOutcome.UNKNOWN:
         # UNKNOWN, not failed: the write may or may not have landed. The finer
         # retryable/raced-delete distinction that a landed-nothing conflict carries
         # is preserved by classify_put_exception for callers that branch on it.
-        return CasUnknown()
+        return CasUnknown(error=exc)
     # No token to report: a 412, 409 or 404 response carries no current ETag,
     # and fetching one would be a second read at a later time.
     return CasConflict()
@@ -565,7 +565,7 @@ class CoherentObject:
                 # Transport-shaped: discard a SELF-owned client so the documented
                 # "reconcile by re-reading" recovery never re-hits a dead socket.
                 self._discard_owned_client()
-            return _cas_result_for_outcome(outcome)
+            return _cas_result_for_outcome(outcome, exc)
         return CasWritten(token=self._require_response_etag(resp))
 
     def cas_write_if_changed(
@@ -717,12 +717,12 @@ class CoherentObject:
                 if outcome is S3PutOutcome.RETRYABLE:
                     if attempts > MAX_RETRYABLE_PUT_ATTEMPTS:
                         if may_have_landed:
-                            return CasUnknown()
+                            return CasUnknown(error=exc)
                         raise ConditionalPutRetriesExhausted(artifact_ref, attempts) from None
                     continue  # transient; retry the SAME intent under the SAME comparand
                 if outcome is S3PutOutcome.UNKNOWN:
                     self._discard_owned_client()
-                return _cas_result_for_outcome(outcome)
+                return _cas_result_for_outcome(outcome, exc)
             etag = self._require_response_etag(resp)
             version_id = resp.get("VersionId") if isinstance(resp, dict) else None
             if (

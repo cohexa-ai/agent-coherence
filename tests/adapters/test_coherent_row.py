@@ -20,8 +20,10 @@ import hashlib
 import importlib.util
 import os
 import sys
+import traceback
 import types
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -330,6 +332,19 @@ def test_cas_write_unknown_on_operational_error_during_execute(
     assert conn.rolled_back >= 1
 
 
+def test_an_unknown_names_the_kind_of_error_and_nothing_the_driver_said(fake_psycopg: types.ModuleType) -> None:
+    """``commit()`` makes it the cause of what it raises, so it is scrubbed as every
+    other error of this binding is."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = fake_psycopg.OperationalError("lost postgresql://u:hunter2@db/app")  # type: ignore[attr-defined]
+
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert isinstance(outcome, CasUnknown)
+    assert "cas_write" in str(outcome.error) and "OperationalError" in str(outcome.error)
+    assert "hunter2" not in "".join(traceback.format_exception(outcome.error))
+
+
 def test_cas_write_unknown_on_operational_error_during_commit(
     fake_psycopg: types.ModuleType,
 ) -> None:
@@ -358,11 +373,15 @@ def test_a_write_the_server_rolled_back_is_a_conflict_not_an_unknown(
     assert conn.rolled_back >= 1
 
 
-def test_a_server_that_ends_the_connection_leaves_the_write_unknown(fake_psycopg: types.ModuleType) -> None:
+@pytest.mark.parametrize("sqlstate", ["57P01", "40003"])
+def test_a_server_that_ends_the_connection_leaves_the_write_unknown(
+    fake_psycopg: types.ModuleType, sqlstate: str
+) -> None:
     """The control: an SQLSTATE alone does not say that the statement was rolled
-    back. A shutdown can end the connection after the commit was made durable."""
+    back. A shutdown can end the connection after the commit was made durable, and
+    40003 says that its completion is not known."""
     ended = fake_psycopg.OperationalError("terminating connection")  # type: ignore[attr-defined]
-    ended.sqlstate = "57P01"
+    ended.sqlstate = sqlstate
     conn = _FakeConnection({"k": (b"old", 5)})
     conn.raise_on_commit = ended
 
@@ -377,6 +396,21 @@ def test_cas_write_rejects_sentinel_token() -> None:
 def test_cas_write_rejects_non_integer_token() -> None:
     with pytest.raises(CoherenceError):
         _row(_FakeConnection({"k": (b"x", 5)})).cas_write("k", expected_token="abc", new_bytes=b"y")
+
+
+@pytest.mark.parametrize(
+    ("row", "quoted"), [((b"v", 0), "unconfirmed substrate version"), ((None, 3), "value column")]
+)
+def test_the_docs_sort_an_unusable_row_by_the_words_a_read_uses(row: tuple, quoted: str) -> None:
+    """After a commit that found the operand absent or unusable, these words are
+    what tells a row that is there from a store that cannot be reached."""
+    page = (Path(__file__).resolve().parents[2] / "docs/usage/byo-substrate.md").read_text()
+    (advice,) = [line for line in page.splitlines() if line.startswith("| `ViewWedged` that says")]
+
+    with pytest.raises(CoherenceError, match=quoted):
+        _row(_FakeConnection({"k": row})).read("k")
+
+    assert f"`{quoted}`" in advice
 
 
 # --- public write (typed exceptions at the caller surface) ------------------

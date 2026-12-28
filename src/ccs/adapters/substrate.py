@@ -125,7 +125,14 @@ class CasUnknown:
     durable. Treat it as unconfirmed: reconcile by re-reading the
     token before doing anything else, never blindly re-drive the write, and
     never advance coordinator state on it.
+
+    ``error`` is the error the store or its client gave, where a binding can hand
+    it on. It decides nothing and two unknowns compare equal without it:
+    :meth:`CoordinatedSubstrate.commit` makes it the cause of what it raises, so
+    that a store that keeps failing does not look like a lost answer.
     """
+
+    error: BaseException | None = field(default=None, compare=False, repr=False)
 
 
 # The three-way compare-and-set outcome. A typed return, never an exception:
@@ -978,7 +985,7 @@ class CoordinatedSubstrate:
         """
         if on_stale not in ("allow", "raise"):
             raise ValueError(f"on_stale must be 'allow' or 'raise', got {on_stale!r}")
-        observed_bytes, token = self._substrate.read(artifact_ref)
+        observed_bytes, token = self._read_operand(artifact_ref)
         content_hash = _sha256_hex(observed_bytes)
         pre = self._coordinator.pre_read(artifact_ref, content_hash)
         self._observed_hash[artifact_ref] = content_hash
@@ -994,10 +1001,7 @@ class CoordinatedSubstrate:
         back, but the next :meth:`read` or :meth:`commit` raises
         :class:`~ccs.core.exceptions.ViewWedged` again."""
         self._coordinator.reacquire()
-        # Before the read, which raises when the operand is gone: a hash kept from
-        # the old bytes would make a create of the same bytes a no-op.
-        self._observed_hash.pop(artifact_ref, None)
-        observed_bytes, token = self._substrate.read(artifact_ref)
+        observed_bytes, token = self._read_operand(artifact_ref)
         content_hash = _sha256_hex(observed_bytes)
         self._coordinator.pre_read(artifact_ref, content_hash)
         self._observed_hash[artifact_ref] = content_hash
@@ -1025,7 +1029,8 @@ class CoordinatedSubstrate:
         the substrate had the bytes: do not make the change again. Otherwise
         look for the change itself before each further attempt: a peer may have
         built on it, so the current bytes can contain it without being the bytes
-        sent here. A row or object that is gone when an unconfirmed write is
+        sent here. If the bytes cannot show it, as with a counter, stop and report
+        it. A row or object that is gone when an unconfirmed write is
         looked for is a :class:`~ccs.core.exceptions.ViewWedged` that says so.
         """
         pending = _PendingCommit(
@@ -1052,6 +1057,16 @@ class CoordinatedSubstrate:
 
     # --- internals ------------------------------------------------------------
 
+    def _read_operand(self, artifact_ref: str) -> tuple[bytes, "SubstrateToken"]:
+        """Read the substrate, and forget the bytes last seen when the operand is
+        gone: kept, they would make a create of the same bytes a no-op. Any other
+        failure says nothing about the operand, so it forgets nothing."""
+        try:
+            return self._substrate.read(artifact_ref)
+        except KeyError:
+            self._observed_hash.pop(artifact_ref, None)
+            raise
+
     def _raise_on_deny(self, artifact_ref: str, pre: PreReadResult, *, on_stale: str) -> None:
         if not pre.stale_denied:
             return
@@ -1067,10 +1082,12 @@ class CoordinatedSubstrate:
         # commit legs, or a bump the coordinator never recorded. No call here
         # clears it yet (#240): reacquire()'s re-read takes the same deny, so the
         # next read() or commit() lands here again, for every agent and across
-        # coordinator restarts. Two passing states look the same: a peer's commit
+        # coordinator restarts. Two other states look the same: a peer's commit
         # between its legs, which a later read() finds recorded, and another
-        # client's write claim. The message rules out reacquire() for the claim: a
-        # new identity is not refused, and its commit would land unrecorded.
+        # client's write claim. The message rules out reacquire() for a claim that
+        # is still held: a new identity is not refused, and its commit would land
+        # unrecorded. A claim that ended without a commit refuses this session until
+        # it does reacquire(), and the pre-read does not say whether one has ended.
         raise ViewWedged(
             f"the substrate for {artifact_ref!r} moved out of band of the coordinator "
             "(coordinator-behind); read() once more after a moment, without reacquire(), and "
@@ -1089,7 +1106,7 @@ class CoordinatedSubstrate:
             raise CasVersionConflict(
                 pending.artifact_ref, pending.expected_version, pending.expected_version
             )
-        return self._reconcile_unknown(pending)
+        return self._reconcile_unknown(pending, outcome.error)
 
     def _drive_bump(self, pending: _PendingCommit, *, converged: bool = False) -> CommitResult:
         """The coordinator leg, reached only after the substrate write landed.
@@ -1190,25 +1207,32 @@ class CoordinatedSubstrate:
                 _not_confirmed_message(pending.artifact_ref, "the re-read that looks for it failed")
             ) from failure
 
-    def _reconcile_unknown(self, pending: _PendingCommit) -> CommitResult:
+    def _reconcile_unknown(
+        self, pending: _PendingCommit, store_error: BaseException | None
+    ) -> CommitResult:
         decision = self._re_read(pending)
         if decision.verdict is ReconcileVerdict.HOLD:
+            self._observed_hash.pop(pending.artifact_ref, None)  # as in _read_operand
             raise ViewWedged(
                 f"unconfirmed substrate write to {pending.artifact_ref!r}: the operand "
                 "is absent or unusable, so the store never took the write or a later one "
                 "removed or replaced it. No view is wedged by this; creating it is your "
                 "decision (never auto re-create)"
-            )
+            ) from store_error
         if decision.bump_fires:  # CONVERGE — the intended bytes landed; drive the bump.
             return self._drive_bump(pending, converged=True)
         if decision.re_drive_token is not None:  # RE_DRIVE — token unmoved, retry once.
-            return self._re_drive(pending, decision.re_drive_token)
+            return self._re_drive(pending, decision.re_drive_token, store_error)
         # RE_DERIVE / CONFLICT — the bytes there are not this write's. It never
         # landed, is still on its way, or landed and a peer built on it before this
         # re-read: never a conflict, which would say that no write landed.
-        raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
+        raise CommitUnconfirmed(
+            _not_confirmed_message(pending.artifact_ref, _NOT_FOUND)
+        ) from store_error
 
-    def _re_drive(self, pending: _PendingCommit, token: "SubstrateToken") -> CommitResult:
+    def _re_drive(
+        self, pending: _PendingCommit, token: "SubstrateToken", store_error: BaseException | None
+    ) -> CommitResult:
         try:
             retry = self._substrate.cas_write(
                 pending.artifact_ref, expected_token=token, new_bytes=pending.new_bytes
@@ -1227,7 +1251,10 @@ class CoordinatedSubstrate:
         # as that, so this cannot loop back into another re-drive.
         if self._re_read(pending).bump_fires:  # CONVERGE — my bytes are there; complete the bump.
             return self._drive_bump(pending, converged=True)
-        raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
+        last_error = retry.error if isinstance(retry, CasUnknown) else None
+        raise CommitUnconfirmed(
+            _not_confirmed_message(pending.artifact_ref, _NOT_FOUND)
+        ) from (last_error or store_error)
 
 
 #: Ends every error about a write the substrate has, or had. The recovery steps in
@@ -1260,8 +1287,9 @@ def _not_confirmed_message(artifact_ref: str, why: str) -> str:
         "whether the store took it is not known. reacquire(), then look for the change "
         "itself in the current bytes, not for the whole of what you wrote. If it is "
         "there, it is done. If it is not, the store never took it or a later write undid "
-        "it: make it again only if no other writer can have undone it on purpose. Look "
-        "again before each further attempt: the write can still arrive."
+        "it: make it again only if no other writer can have undone it on purpose. If the "
+        "bytes cannot show it, as with a counter, stop and report it. Look again before "
+        "each further attempt: the write can still arrive."
     )
 
 

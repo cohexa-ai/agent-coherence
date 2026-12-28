@@ -155,6 +155,7 @@ class _FakeSubstrate:
         # A QUEUE of scripted outcomes (not a single slot): a re-drive path issues
         # a second cas_write, so tests must script both legs independently.
         self._scripts: list[tuple[str, bool]] = []
+        self._errors: list[Exception | None] = []
         # Runs inside reconcile_after_unknown (before the verdict) — a seam to
         # inject a byte-identical peer's coordinator bump mid-commit.
         self.reconcile_hook = None
@@ -163,10 +164,11 @@ class _FakeSubstrate:
     def descriptor(self) -> CapabilityDescriptor:
         return self._descriptor
 
-    def script_unknown(self, *, landed: bool) -> None:
-        """Enqueue: the next scripted ``cas_write`` returns ``CasUnknown``;
-        ``landed`` applies the write to the store."""
+    def script_unknown(self, *, landed: bool, error: Exception | None = None) -> None:
+        """Enqueue: the next scripted ``cas_write`` returns ``CasUnknown`` with
+        the store's ``error``; ``landed`` applies the write to the store."""
         self._scripts.append(("unknown", landed))
+        self._errors.append(error)
 
     def script_conflict(self) -> None:
         """Enqueue: the next scripted ``cas_write`` returns ``CasConflict`` (no
@@ -194,7 +196,7 @@ class _FakeSubstrate:
             if kind == "unknown":
                 if landed:
                     self._store.set(artifact_ref, bytes(new_bytes))
-                return CasUnknown()
+                return CasUnknown(error=self._errors.pop(0))
             if kind == "ghost":
                 # The in-flight ghost landed my bytes under a fresh token, then the
                 # (late) response is a conflict — the re-drive must detect the ghost.
@@ -1047,27 +1049,64 @@ def test_reading_once_more_under_another_clients_claim_writes_nothing(
         stop_coordinator(tmp_path)
 
 
+@pytest.mark.parametrize("found_gone_by", ["read", "reacquire", "commit"])
 def test_a_deleted_key_can_be_created_again_with_the_bytes_last_read(
-    tmp_path: Path, fast_cfg: LifecycleConfig
+    tmp_path: Path, fast_cfg: LifecycleConfig, found_gone_by: str
 ) -> None:
-    """reacquire() on a key that is gone raises, and what this agent saw before
-    is over with it: kept, the no-op guard would answer the create with success
-    and store nothing."""
+    """Whichever call finds the key gone, what this agent saw before is over with
+    it: kept, the no-op guard would answer the create with success and store
+    nothing."""
     store = _FakeStore()
     store.seed(REF, b"v1")
     session = _session(tmp_path, fast_cfg)
     try:
         a, fake_a = _agent(store, session)
-        a.read(REF)
+        _bytes, token = a.read(REF)
         store.delete(REF)
-        with pytest.raises(KeyError):
-            a.reacquire(REF)
+        if found_gone_by == "commit":
+            fake_a.script_unknown(landed=False)
+            with pytest.raises(ViewWedged, match="the operand is absent"):
+                a.commit(REF, expected_token=token, new_bytes=b"v2")
+        else:
+            with pytest.raises(KeyError):
+                getattr(a, found_gone_by)(REF)
         fake_a.script_unknown(landed=True)
 
         created = a.commit(REF, expected_token="create", new_bytes=b"v1")
 
         assert created.noop is False
         assert store.get(REF)[0] == b"v1"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("failing_call", ["read", "reacquire"])
+def test_a_failed_store_read_keeps_what_this_agent_saw(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, failing_call: str
+) -> None:
+    """A store that does not answer says nothing about the key. Committing the
+    bytes last read stays a no-op after it, so no peer is invalidated for no
+    change."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+    try:
+        a, fake_a = _agent(store, sa)
+        b, _fake_b = _agent(store, sb)
+        _bytes, token = a.read(REF)
+        b.read(REF)
+
+        def down(artifact_ref: str) -> tuple[bytes, str]:
+            raise CoherenceError("the store did not answer")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(fake_a, "read", down)
+            with pytest.raises(CoherenceError, match="did not answer"):
+                getattr(a, failing_call)(REF)
+
+        assert a.commit(REF, expected_token=token, new_bytes=b"v1").noop is True
+        assert b.read(REF, on_stale="raise")[0] == b"v1"
+        assert not fake_a.cas_calls
     finally:
         stop_coordinator(tmp_path)
 
@@ -1572,7 +1611,7 @@ def test_a_lost_write_that_arrives_after_the_caller_looked_is_not_made_again(
 
 
 def _fails(*_args: object, **_kwargs: object) -> NoReturn:
-    raise CoherenceError("the store is down")
+    raise ConnectionError("the store is down")  # a driver's own type, not one of this package's
 
 
 @pytest.mark.parametrize(
@@ -1625,6 +1664,45 @@ def test_a_store_that_stays_down_after_a_lost_answer_leaves_the_commit_unconfirm
         assert recorded_version(server, REF) == 1, "control: no bump was sent"
     finally:
         server.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("then", "raises", "cause"),
+    [
+        ("the retry fails too", CommitUnconfirmed, "the second 503"),
+        ("the retry is refused", CommitUnconfirmed, "the first 503"),
+        ("another write is there", CommitUnconfirmed, "the first 503"),
+        ("the operand is gone", ViewWedged, "the first 503"),
+    ],
+)
+def test_the_error_a_store_answered_with_is_the_cause_of_the_unconfirmed_commit(
+    tmp_path: Path, fast_cfg: LifecycleConfig, then: str, raises: type[CoherenceError], cause: str
+) -> None:
+    """A store that answers every write with a server error looks like a lost
+    answer. Its own error is the only sign of which of the two it is."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    session = _session(tmp_path, fast_cfg)
+    try:
+        a, fake_a = _agent(store, session)
+        _bytes, token = a.read(REF)
+        fake_a.script_unknown(landed=False, error=RuntimeError("the first 503"))
+        if then == "the retry fails too":
+            fake_a.script_unknown(landed=False, error=RuntimeError("the second 503"))
+        elif then == "the retry is refused":
+            fake_a.script_conflict()
+        elif then == "another write is there":
+            fake_a.reconcile_hook = lambda: store.set(REF, b"peer")
+        else:
+            fake_a.reconcile_hook = lambda: store.delete(REF)
+
+        with pytest.raises(raises) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert type(raised.value) is raises
+        assert str(raised.value.__cause__) == cause
+    finally:
+        stop_coordinator(tmp_path)
 
 
 @pytest.mark.parametrize("converged", [False, True], ids=["landed", "converged"])
@@ -1960,8 +2038,9 @@ _NOT_CONFIRMED = (
     "store took it is not known. reacquire(), then look for the change itself in "
     "the current bytes, not for the whole of what you wrote. If it is there, it is "
     "done. If it is not, the store never took it or a later write undid it: make it "
-    "again only if no other writer can have undone it on purpose. Look again before "
-    "each further attempt: the write can still arrive."
+    "again only if no other writer can have undone it on purpose. If the bytes cannot "
+    "show it, as with a counter, stop and report it. Look again before each further "
+    "attempt: the write can still arrive."
 )
 _ABSENT = (
     "unconfirmed substrate write to {ref!r}: the operand is absent or unusable, so "
@@ -2871,6 +2950,9 @@ def test_a_status_that_is_not_a_read_legs_5xx_keeps_its_error(
         expected = CommitUnconfirmed if route == "/hooks/post-edit-cas" else CoherenceError
         assert type(raised.value) is expected, type(raised.value)
         assert f"HTTP {status}" in str(raised.value)
+        if expected is CommitUnconfirmed:
+            # An answer has no transport error below it: the request's own is the cause.
+            assert str(raised.value.__cause__) == f"coordinator {route} failed (fail-closed): HTTP {status}"
     finally:
         server.shutdown()
 

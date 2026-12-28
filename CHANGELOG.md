@@ -412,12 +412,16 @@ policy does not cover, such as deletes and replication.
     `ClientError`; the object is re-read now, and the PUT sent once more if the
     object still has the old ETag. If the object is not there, as after a create
     that S3 throttled, `commit()` raises `ViewWedged`, as it did for a lost
-    connection.
+    connection. The last error S3 or Postgres gave is the `__cause__` of both.
+  - **A Postgres write that was not confirmed, whose row did not change,** as when
+    the server had closed an idle connection, was a `CasVersionConflict`. It is
+    `CommitUnconfirmed` now, because the write can still arrive. The recovery steps
+    say when to make the change again.
   - **The message says which case it is.** "The change is made" means that the
     store had the write: do not make the change again. Without those words,
     `reacquire()` and look for the change before each further try, and make it
     again only if it is not there and no other writer can have undone it on
-    purpose.
+    purpose. If the bytes cannot show it, as with a counter, stop and report it.
   - **If your code catches only `CasVersionConflict` and `StaleView` around
     `commit()`, handle `CommitUnconfirmed` too.** The
     [recovery steps](docs/usage/byo-substrate.md#after-a-commitunconfirmed) say
@@ -425,16 +429,21 @@ policy does not cover, such as deletes and replication.
   - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
     timeout, a deadlock or a serialization failure, where it returned
     `CasUnknown`: the server rolled the write back.
+  - **`CoherentObject.cas_write()`** returns `CasUnknown` for a 5xx other than 501
+    and 507, where it raised boto3's error, and for any error answered to a PUT that
+    boto3 had resent. `CasUnknown.error` holds the error.
   - **The `ViewWedged` messages say what helps.** The one for a substrate that
     moved without the coordinator said to `reacquire()`, which does not clear that
     and can hide another client's write claim. It now says to `read()` once more
     and then stop and report it.
-  - **`reacquire()` of a key that is gone** forgets the bytes last read, so a
-    `commit()` that creates the key again with the same bytes stores them. It
-    returned success and stored nothing.
+  - **A key found gone can be created again with the bytes last read.** After
+    `read()` or `reacquire()` raised `KeyError`, or `commit()` raised `ViewWedged`
+    because the row or object was not there, such a `commit()` returned success and
+    stored nothing. It stores them now.
   - **A workspace restore of an S3 object** whose PUT boto3 had resent, and S3 then
-    refused, said that no write was made although the first copy could have
-    landed. It now reports the replaced content as `not_recorded`.
+    refused with a 412, said that no write was made although the first copy could
+    have landed. If the object holds the restored bytes, it now reports the replaced
+    content as `not_recorded`.
 
 ### Security
 

@@ -298,6 +298,8 @@ def test_an_error_that_does_not_speak_for_the_first_put_is_unknown(error: Except
     result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
 
     assert isinstance(result, CasUnknown)
+    assert result.error is error, "the store's own error is handed on"
+    assert result == CasUnknown(), "and decides nothing"
     assert len(client.put_calls) == 1
 
 
@@ -981,8 +983,9 @@ def test_legal_hold_on_vanished_version_is_keyerror() -> None:
 # --- operational-error client refresh -------------------------------------------
 
 
+@pytest.mark.parametrize("write", ["cas_write", "cas_write_versioned"])
 def test_operational_error_discards_self_owned_client_and_rebuilds(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, write: str
 ) -> None:
     built: list[FakeS3Client] = []
 
@@ -995,7 +998,7 @@ def test_operational_error_discards_self_owned_client_and_rebuilds(
     obj = CoherentObject("b", region="us-east-1")
     assert len(built) == 1
     built[0].put_error = _FakeConnectionError("reset")
-    result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
+    result = getattr(obj, write)("k", expected_token='"cur"', new_bytes=b"v2")
     assert isinstance(result, CasUnknown)
     # The poisoned SELF-owned client was discarded; the next call rebuilds a
     # fresh one from the recorded region/endpoint — the documented "reconcile by

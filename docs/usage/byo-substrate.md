@@ -320,8 +320,9 @@ for the full posture):
 
 ## 5. What happens when two agents race
 
-If an earlier try at the same change raised `CommitUnconfirmed`, follow
-[its steps](#after-a-commitunconfirmed) first, whichever of these you see now.
+If an earlier try at the same change raised `CommitUnconfirmed`, or a `ViewWedged`
+that says `the operand is absent`, follow [these steps](#after-a-commitunconfirmed)
+first, whichever of these you see now.
 
 | You see | It means | You do |
 |---|---|---|
@@ -330,8 +331,8 @@ If an earlier try at the same change raised `CommitUnconfirmed`, follow
 | `CommitUnconfirmed` | the store has your write, or may have it, and `commit()` could not confirm that the coordinator recorded it: an answer was lost, or the coordinator refused the record, for example because a peer's commit or write claim came first | **do not blind-retry** — follow [the steps below](#after-a-commitunconfirmed) |
 | `CoordinatorUnreachable` | the coordinator gave no usable answer to a read or to the check a `commit()` makes before its substrate write: it is gone, wedged, or could not be started | this call wrote nothing. The session keeps the endpoint it started with, so build a new one once a coordinator is running. After the substrate write landed, a lost coordinator answer is `CommitUnconfirmed` instead (row above) |
 | `CoordinatorFailed` | the coordinator answered a read, a `reacquire()`, or the check a `commit()` makes before its substrate write with its failure envelope (HTTP 200 `{"ok": false, "reason": "internal: <Type>"}`): something raised inside it, so the read is not confirmed as registered | this call wrote nothing. Make the same call once more after a few seconds, since a busy coordinator store clears by itself; if it fails the same way, stop and report that the coordinator is failing. After the substrate write landed, the same answer is `CommitUnconfirmed` instead (row above) |
-| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | `read()` once more after a moment: a peer's commit that is still being recorded looks the same and clears by itself. If it is raised again, stop and report it. Do not `reacquire()` to get past it: another client's write claim looks the same too, `reacquire()` hides it, and your next commit would then land without a record. No binding call clears the wedge ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of an artifact in strict mode raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
-| `ViewWedged` that says `the operand is absent` | the answer to your write was lost, and the row or object is not there: the write never landed, or someone deleted it afterwards | nothing is wedged. `reacquire()` raises `KeyError` while the row or object is gone, and creating it is then your decision. On S3, `commit()` with `CREATE_IF_ABSENT` as the token does it. On Postgres no binding call inserts a row, and in strict mode a row you insert yourself is a foreign edit (the row above) unless it holds the last recorded bytes. If `reacquire()` raises `CoherenceError`, the row is there with a version or value the binding cannot use: stop and report it. If it returns bytes, look for your change as in [the steps below](#after-a-commitunconfirmed) |
+| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | `read()` once more after a moment: a peer's commit that is still being recorded looks the same and clears by itself. If it is raised again, stop and report it. Do not `reacquire()` while another client may be writing the key: its write claim looks the same too, `reacquire()` hides it, and your next commit would then land without a record. Once nobody else is writing the key, `reacquire()` and then `read()`: that clears a claim that ended without a commit, such as a failed edit. If that `read()` raises `ViewWedged` again, the store differs from the record, and no binding call clears that ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of an artifact in strict mode raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
+| `ViewWedged` that says `the operand is absent` | the answer to your write was lost, and the row or object is not there: the write never landed, or someone deleted it afterwards | nothing is wedged. `reacquire()` raises `KeyError` while the row or object is gone, and creating it is then your decision. On S3, `commit()` with `CREATE_IF_ABSENT` as the token does it. On Postgres no binding call inserts a row, and in strict mode a row you insert yourself is a foreign edit (the row above) unless it holds the last recorded bytes. If it raises a `CoherenceError` that says `unconfirmed substrate version` or `value column`, the row is there with a version or value the binding cannot use: stop and report it. After any other error, call `reacquire()` again a little later, because the store or the coordinator may only be unreachable; if it keeps failing, stop and report it. If it returns bytes, look for your change as in [the steps below](#after-a-commitunconfirmed) |
 
 The one rule that matters: **never blind-retry an unconfirmed write.** When the
 store does not confirm the write itself, `commit()` re-reads before it returns and
@@ -356,19 +357,26 @@ own in each change tells them apart.
 
 1. If the message says `The change is made`, it is. Never make it again, even if
    you no longer see it: a later write replaced it.
-2. Otherwise, if the bytes cannot show the change (a counter that went up by one, or
-   a line that was already there or that a peer may add too), stop and report it. An
-   id of your own in the change avoids this, unless a peer removes it.
-3. `reacquire()` and look for your change in the bytes it returns. Look for the
-   change itself, not for exactly the bytes you sent: a peer may have built on them.
-   If it is there, it is done.
-4. If it is not there, the store never took it, or a peer replaced or removed it
-   afterwards. A Postgres row that still has the version you committed with never
-   took it: make it again. Otherwise the bytes cannot tell, so make it again only if
-   no other writer can have undone it on purpose. If one can, decide again from the
-   current bytes whether the change is still wanted, or stop and report it.
-5. Repeat steps 3 and 4 before every further try at the same change, whatever error
+2. Otherwise `reacquire()`. A Postgres row that still has the version you committed
+   with has not taken the change: make it again, a counter included. If someone may
+   have deleted the row and inserted it again, this does not tell, because the
+   version then starts at 1 again: go on with step 3.
+3. If the bytes cannot show the change (a counter that went up by one, or a line that
+   was already there or that a peer may add too), stop and report it. An id of your
+   own in the change avoids this, unless a peer removes it.
+4. Look for your change in the bytes `reacquire()` returned. Look for the change
+   itself, not for exactly the bytes you sent: a peer may have built on them. If it is
+   there, it is done.
+5. If it is not there, the store never took it, or a peer replaced or removed it
+   afterwards. The bytes cannot tell which, so make it again only if no other writer
+   can have undone it on purpose. If one can, decide again from the current bytes
+   whether the change is still wanted, or stop and report it.
+6. Repeat steps 2 to 5 before every further try at the same change, whatever error
    the last one raised: a write that was not confirmed can still arrive.
+
+When it is the write itself that was not confirmed, the error's `__cause__` is the
+last error the store or its driver gave. A store that gives the same one every time is
+failing, not losing answers: stop and report it.
 
 If `reacquire()` raises `KeyError`, the row or object is gone. Creating it is your
 decision; the last row of the table above says how.
