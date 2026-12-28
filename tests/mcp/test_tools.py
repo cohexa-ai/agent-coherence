@@ -1026,7 +1026,7 @@ def test_the_gate_description_says_what_a_file_with_no_recorded_content_needs() 
     gate = _flat(_registered_descriptions()["swg_gate"])
     clause = (
         "hold_cause=content_claim_absent means the coordinator records no content for the file: only a "
-        "swg_write records it, so follow the deny's next_step."
+        "commit records it now, so follow the deny's next_step."
     )
 
     assert gate.index(clause) < gate.index("On a deny: do NOT take the action") < _OLDER_HOST_CUT

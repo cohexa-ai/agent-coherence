@@ -1419,9 +1419,12 @@ def test_a_hold_on_unrecorded_content_names_the_write_that_clears_it() -> None:
     assert str(exc.value) == (
         "effect held: p has no content recorded at the coordinator, so nothing "
         "confirms it is unchanged since it was read at v5; effect not fired "
-        "(reading it again, or reacquire(), does not record it: reacquire(), "
-        "check that the bytes it returns are what the file should hold, write() "
-        "them once to record them, then read and re-decide)"
+        "(reading it again, or reacquire(), does not record it. While "
+        "agent-coherence-status shows a session holding the file EXCLUSIVE or "
+        "MODIFIED, wait and re-gate: that edit's commit records it, and a write() "
+        "would take the file from it. Otherwise reacquire(), check that the bytes "
+        "it returns are what the file should hold, write() them once to record "
+        "them, then read and re-decide)"
     )
 
 
@@ -1736,28 +1739,35 @@ def test_the_begin_keeps_the_targets_registration_when_decide_reads_another_path
 
 # --- a file whose content the coordinator does not record ----------------------
 #
-# The coordinator can hold a row for a file and no content for it: the file was
-# first seen by something that sent no hash. Its answer then says no more about
-# the bytes than "I compared nothing", which read as "they match".
+# The coordinator can hold a row for a file and no content for it, which no read
+# may add. Its answer then says no more about the bytes than "I compared
+# nothing", which read as "they match".
 
 
-#: How a file comes to have a row with no usable content hash: a shell read
-#: names it and sends none, or a first read sends the placeholder no real
-#: content hashes to.
-_FIRST_TOUCHES: dict[str, tuple[str, Callable[[str], dict[str, str]]]] = {
-    "none": ("/hooks/pre-bash", lambda rel: {"command": f"cat {rel}"}),
-    "placeholder": ("/hooks/pre-read", lambda rel: {"path": rel, "content_hash": "f" * 64}),
+#: How a file comes to have a row with no usable content hash that a read does
+#: not fill: its first edit ended without a commit and may have left a part of
+#: itself on disk, or a first read sent the placeholder no real content hashes to.
+_FIRST_TOUCHES: dict[str, tuple[tuple[str, dict[str, object]], ...]] = {
+    "failed-edit": (
+        ("/hooks/pre-edit", {}),
+        ("/hooks/post-edit", {"content_hash": None, "success": False}),
+    ),
+    "placeholder": (("/hooks/pre-read", {"content_hash": "f" * 64}),),
 }
 
 
-def _first_touch_without_content(tmp_path: Path, rel: str, form: str = "none") -> None:
-    """Put ``rel`` on disk and have another session register it with no content."""
+def _first_touch(tmp_path: Path, rel: str, *steps: tuple[str, dict[str, object]]) -> None:
+    """Put ``rel`` on disk and have another session make ``steps`` on it."""
     (tmp_path / rel).write_bytes(b"u1")
-    route, body = _FIRST_TOUCHES[form]
-    answer = coherent_volume_module._coordinator_post(
-        resolve_endpoint(tmp_path), route, {"session_id": str(uuid4()), **body(rel)}
-    )
-    assert answer.get("status") == "fresh", answer
+    session = {"session_id": str(uuid4()), "path": rel}
+    for route, body in steps:
+        answer = coherent_volume_module._coordinator_post(resolve_endpoint(tmp_path), route, {**session, **body})
+        assert answer.get("ok") is True or answer.get("status") == "fresh", answer
+
+
+def _first_touch_without_content(tmp_path: Path, rel: str, form: str = "failed-edit") -> None:
+    """Another session registers ``rel`` with no content, and no read can add it."""
+    _first_touch(tmp_path, rel, *_FIRST_TOUCHES[form])
 
 
 def _gated_keyless(vol: CoherentVolume, rel: str, fired: list[str]) -> None:
@@ -1795,7 +1805,92 @@ def test_the_fence_holds_a_file_whose_content_is_not_recorded(
         assert fired == []
         assert (held.value.hold_cause, held.value.reason) == (HOLD_CONTENT_CLAIM_ABSENT, "stale_view")
         assert held.value.current_version == held.value.expected_version == 1
-        assert held.value.current_generation == held.value.expected_generation == 0
+        assert held.value.current_generation == held.value.expected_generation == 1
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", _FENCES)
+def test_a_file_a_shell_command_read_first_is_recorded_by_the_fences_own_read(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str
+) -> None:
+    """The shell read sent no hash. The fence's capture sends one, so the
+    content is recorded before the decision, and the effect fires at once."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch(tmp_path, _UNCLAIMED, ("/hooks/pre-bash", {"command": f"cat {_UNCLAIMED}"}))
+        fired: list[str] = []
+
+        _FENCES[fence](vol, _UNCLAIMED, fired)
+
+        assert fired == ["send"]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", ["gate", "gate-with-key"])
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "warn"])
+def test_a_file_a_shell_command_read_first_is_compared_after_the_capture(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str, strict: bool
+) -> None:
+    """What the capture recorded is what the check compares with: a change made
+    outside the coordinator while ``decide`` runs does not fire."""
+    vol = _keyed_volume(tmp_path, fast_cfg) if strict else CoherentVolume(tmp_path, config=fast_cfg)
+    try:
+        _seed(tmp_path)
+        coherent_volume_module._coordinator_post(resolve_endpoint(tmp_path), "/policy/track", {"paths": [_UNCLAIMED]})
+        _first_touch(tmp_path, _UNCLAIMED, ("/hooks/pre-bash", {"command": f"cat {_UNCLAIMED}"}))
+        fired: list[str] = []
+
+        def decide(data: bytes) -> str:
+            (tmp_path / _UNCLAIMED).write_bytes(b"changed outside")
+            return "send"
+
+        keys = _KEYS if fence == "gate-with-key" else {}
+        with pytest.raises(StaleView) as held:
+            gate(vol, _UNCLAIMED, decide=decide, effect=fired.append, **keys)
+
+        assert fired == []
+        assert held.value.hold_cause == (HOLD_SPLIT_PAIR if strict else HOLD_GENERATION_UNCONFIRMED)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", ["gate", "gate-with-key"])
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "warn"])
+def test_a_first_read_that_lost_the_race_to_record_does_not_fire(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, fence: str, strict: bool,
+) -> None:
+    """While the gate's capture is being answered, the file changes outside the
+    coordinator and another session's read records the new bytes. The capture
+    holds the old ones, and the check, which reads the new bytes, finds them
+    recorded: only the capture's own answer can say that they differ."""
+    vol = _keyed_volume(tmp_path, fast_cfg) if strict else CoherentVolume(tmp_path, config=fast_cfg)
+    try:
+        _seed(tmp_path)
+        endpoint = resolve_endpoint(tmp_path)
+        coherent_volume_module._coordinator_post(endpoint, "/policy/track", {"paths": [_UNCLAIMED]})
+        _first_touch(tmp_path, _UNCLAIMED, ("/hooks/pre-bash", {"command": f"cat {_UNCLAIMED}"}))
+        registry = lifecycle._SPAWNED_REGISTRY[str(tmp_path.resolve())].coordinator.registry
+        record = registry.record_first_content
+        raced: list[dict] = []
+
+        def after_the_other_read(artifact_id: UUID, **mine: Any) -> bool:
+            monkeypatch.setattr(registry, "record_first_content", record)
+            (tmp_path / _UNCLAIMED).write_bytes(b"changed outside")
+            raced.append(coherent_volume_module._coordinator_post(endpoint, "/hooks/pre-read", {
+                "session_id": str(uuid4()), "path": _UNCLAIMED,
+                "content_hash": hashlib.sha256(b"changed outside").hexdigest(),
+            }))
+            return record(artifact_id, **mine)
+
+        monkeypatch.setattr(registry, "record_first_content", after_the_other_read)
+        fired: list[str] = []
+        with pytest.raises((StaleView, EffectNotRun)):
+            gate(vol, _UNCLAIMED, decide=lambda data: "send", effect=fired.append,
+                 **(_KEYS if fence == "gate-with-key" else {}))
+
+        assert (fired, len(raced)) == ([], 1)
     finally:
         stop_coordinator(tmp_path)
 
@@ -1850,7 +1945,7 @@ def test_a_placeholder_hash_on_a_warn_path_holds_as_unrecorded_content(
 
 #: What refuses each form on a managed path: the fence, or the capture read
 #: itself, which finds the placeholder to differ from the bytes on disk.
-_REFUSED_BY = {"none": HOLD_CONTENT_CLAIM_ABSENT, "placeholder": None}
+_REFUSED_BY = {"failed-edit": HOLD_CONTENT_CLAIM_ABSENT, "placeholder": None}
 
 
 @pytest.mark.parametrize("form", _FIRST_TOUCHES)

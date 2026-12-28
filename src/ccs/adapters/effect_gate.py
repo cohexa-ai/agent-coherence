@@ -187,10 +187,13 @@ def gate(
             the file. The effect did not run.
             Recover via ``volume.reacquire(path)`` then re-decide. A file with
             no recorded content (``hold_cause`` ``content_claim_absent``)
-            stays held until something writes it through the coordinator:
-            ``write()`` the bytes ``volume.reacquire(path)`` returned, once,
-            then re-decide. A refusal
-            from a peer's commit clears once that commit lands, so retry that
+            stays held until a commit records it. While
+            ``agent-coherence-status`` shows a session holding the file
+            EXCLUSIVE or MODIFIED, wait and gate again: that edit's commit
+            records it, and a ``write()`` would take the file from it.
+            Otherwise ``volume.reacquire(path)``, check that the bytes are what
+            the file should hold, ``write()`` them once, then re-decide. A
+            refusal from a peer's commit clears once that commit lands, so retry that
             for up to about a minute, the commit-landing bound; if it outlasts
             that, re-reading will not clear it: ``write()`` the bytes
             ``volume.reacquire(path)`` returned (or a merge of them) to record
@@ -442,8 +445,8 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
     ),
     # The coordinator records no content hash for this artifact at all, so it
     # cannot vouch that the bytes in hand are the content at the version it
-    # reports. No read records one; a write does -- which is exactly why this
-    # does not share the residual bucket's prose.
+    # reports. The read before the fence could not record one; a write does --
+    # which is exactly why this does not share the residual bucket's prose.
     HOLD_CONTENT_CLAIM_ABSENT: (
         lambda c: (
             "has no content recorded at the coordinator, so nothing confirms "
@@ -500,13 +503,19 @@ _HOLD_RECOVERIES: dict[str, str] = {
         "coordinator has not recorded: then reacquire() and write() the bytes it "
         "returns, or your merge of them, to record them, then read and re-decide"
     ),
-    # No version moves until a commit records the content, so a reacquire gives
-    # the same bytes and the same hold. The check comes before the write: with
-    # nothing recorded, an outside edit to this file went unreported.
+    # A read that can record the content has done so by now. For the rest no
+    # version moves until a commit records it, so a reacquire gives the same
+    # bytes and the same hold. An open edit comes first: it is one way to such a
+    # file, and a write() would take the file from it. The check comes before
+    # the write: with nothing recorded, an outside edit to this file went
+    # unreported.
     HOLD_CONTENT_CLAIM_ABSENT: (
-        "reading it again, or reacquire(), does not record it: reacquire(), check "
-        "that the bytes it returns are what the file should hold, write() them "
-        "once to record them, then read and re-decide"
+        "reading it again, or reacquire(), does not record it. While "
+        "agent-coherence-status shows a session holding the file EXCLUSIVE or "
+        "MODIFIED, wait and re-gate: that edit's commit records it, and a write() "
+        "would take the file from it. Otherwise reacquire(), check that the bytes "
+        "it returns are what the file should hold, write() them once to record "
+        "them, then read and re-decide"
     ),
     # The wait comes first here too: on a file that is not strict, a commit still
     # landing answers this way, and nothing refuses a write() of the old bytes

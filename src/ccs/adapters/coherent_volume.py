@@ -779,15 +779,17 @@ def _registration_not_reported_message(rel: str) -> str:
 
 def _no_content_recorded_message(rel: str) -> str:
     """What :meth:`CoherentVolume.read_for_basis` raises when the coordinator
-    reports a ``null`` registration: it records no content for the file (a
-    row first seen through a shell read, or a legacy row). Retrying alone
-    never clears it, so the text names what does."""
+    reports a ``null`` registration: it records no content for the file, and
+    this read could not record it either (an edit was started and not committed,
+    or the store records content only at a commit). Retrying alone never clears
+    it, so the text names what does."""
     return (
         f"cannot record a basis member for {rel}: the coordinator holds no content for "
         "the file yet, so its version vouches for no bytes and it reports no "
         "registration to record. Reading again does not change that: a commit of the "
         "file through the coordinator (write(), write_cas or write_cas_at) records its "
-        "content, and a read after that commit records the member."
+        "content, and a read after that commit records the member. If another session "
+        "is editing the file, wait for its commit instead of writing."
     )
 
 

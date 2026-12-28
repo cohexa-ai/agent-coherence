@@ -387,7 +387,9 @@ def test_a_begin_does_not_see_a_file_with_no_recorded_content_and_the_checked_be
     root: Path, vol: CoherentVolume
 ) -> None:
     first = CoherentVolume(root, managed=("data/**",), config=CFG)
-    first._post("/hooks/pre-read", {"session_id": first._session_id, "path": FILE})
+    edit = {"session_id": first._session_id, "path": FILE}
+    first._post("/hooks/pre-edit", edit)
+    first._post("/hooks/post-edit", {**edit, "content_hash": None, "success": False})
     first.close()
     _data, member = _recipe(vol)
     assert member.registration is None
