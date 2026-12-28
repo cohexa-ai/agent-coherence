@@ -138,6 +138,27 @@ def test_peer_mutated_is_true_before_any_read_baseline():
     assert b.peer_mutated_since_read() is True  # never called get_items yet
 
 
+def test_a_reclaimed_agent_is_told_to_read_again():
+    adapter = OpenAIAgentsAdapter()
+    store: dict[str, list] = {}
+    a = adapter.wrap_session(FakeSession(store, "conv-1"), agent_name="a", session_id="conv-1")
+    b = adapter.wrap_session(FakeSession(store, "conv-1"), agent_name="b", session_id="conv-1")
+    other = adapter.wrap_session(FakeSession(store, "conv-2"), agent_name="c", session_id="conv-2")
+
+    async def scenario():
+        await b.get_items()
+        await b.add_items([{"v": 1}])
+        for _ in range(200):  # b is silent past the default heartbeat timeout
+            await other.add_items([{"v": 0}])
+        told_at_once = b.peer_mutated_since_read()
+        await a.add_items([{"v": 2}])
+        told_after_a_write = b.peer_mutated_since_read()
+        await b.get_items()
+        return told_at_once, told_after_a_write, b.peer_mutated_since_read()
+
+    assert asyncio.run(scenario()) == (True, True, False)
+
+
 # --- degrade contract ------------------------------------------------------
 
 

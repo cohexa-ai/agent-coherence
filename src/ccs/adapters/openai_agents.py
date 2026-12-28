@@ -274,7 +274,10 @@ class CoherenceSession:
         this agent's last read (cache entry is INVALID) **and also** when this agent
         has never read yet — without a baseline read there is no "since last read",
         so the only safe answer is "you must read first". Call ``get_items`` to
-        establish the baseline; only then does this report genuine peer mutations.
+        establish the baseline. Also True once the crash-recovery sweep has taken
+        this agent's grant back, peer mutation or not: nothing tells the agent of
+        a later one. This agent's own next mutation clears either kind, so read
+        before you write.
         """
         if not self._has_read:
             return True
