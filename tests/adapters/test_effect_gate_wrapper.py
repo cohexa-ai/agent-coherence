@@ -44,20 +44,16 @@ from uuid import UUID, uuid4
 
 import pytest
 
+import ccs.adapters._lazy_effect as lazy_effect_module
 import ccs.adapters.coherent_volume as coherent_volume_module
 import ccs.adapters.effect_gate as effect_gate_module
 import ccs.core.exceptions as exceptions_module
+from ccs.adapters._lazy_effect import _chained_errors, _native_step_types, _suspended_chain
 from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer, caller_principal_identity
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.adapters.effect_gate import (
-    _chained_errors,
-    _native_step_types,
-    _suspended_chain,
-    check_fence,
-    gate,
-)
+from ccs.adapters.effect_gate import check_fence, gate
 from ccs.cli._coherence_client import CoordinatorUnavailable, resolve_endpoint, resolve_remote_endpoint
 from ccs.cli._coherence_client import post as _cc_post
 from ccs.core.basis import EffectBasisMember
@@ -6060,8 +6056,8 @@ def test_streams_that_wait_for_one_another_are_each_read_once_after_a_delivery(
     """Each stream is followed to the last one it waits for. Followed again
     from every stream, a hundred of them would take most of a second."""
     read: list[object] = []
-    frame_of = effect_gate_module._frame_of
-    monkeypatch.setattr(effect_gate_module, "_frame_of", lambda step: read.append(None) or frame_of(step))
+    frame_of = lazy_effect_module._frame_of
+    monkeypatch.setattr(lazy_effect_module, "_frame_of", lambda step: read.append(None) or frame_of(step))
     monkeypatch.setattr(sys, "unraisablehook", lambda report: None)
     streams: list[Any] = []
 
