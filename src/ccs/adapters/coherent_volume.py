@@ -700,9 +700,10 @@ def _member_path_refused(index: int, why: str) -> EffectInputInvalid:
 def _effect_record_answer(resp: object) -> EffectRecord | None:
     """The record a read answered, ``None`` for a key with no record (never
     begun, or its record lost), or the
-    raise for an answer that says nothing about the key. A read the
-    coordinator cut short raises as its failure does: both are the
-    coordinator's, nothing ran, and the same read may be sent again.
+    raise for an answer that says nothing about the key. This route's
+    ``degraded`` answer covers a read the coordinator cut short and one that
+    failed inside it, so it raises as the failure envelope does: nothing ran,
+    and the same read may be sent once more.
     ``resp`` is ``None`` only after degrade mode warned of its failure."""
     if _is_effect_unsupported(resp):
         raise EffectRecordUnsupported(_effect_not_served_message(_EFFECT_RECORD_ROUTE))
@@ -4754,8 +4755,8 @@ class CoherentVolume:
         :meth:`effect_begin` does. A read that gets no answer this client can
         use raises as any read does: strict
         :class:`~ccs.core.exceptions.CoordinatorUnreachable` or
-        :class:`~ccs.core.exceptions.CoordinatorFailed` (a read the
-        coordinator cut short too, in either mode), and
+        :class:`~ccs.core.exceptions.CoordinatorFailed` (in either mode for a
+        read the coordinator cut short or failed inside), and
         :class:`~ccs.core.exceptions.CoherenceError` for an answer that says
         nothing about the key (degrade mode's warned failure, a body this
         client cannot read).

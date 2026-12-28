@@ -3259,7 +3259,8 @@ connection, a reset, a listener that never answers, and an empty or unreadable
 reply, on every request that commits nothing. A coordinator that answers with a
 refusal, such as an HTTP `4xx` or a watchdog `degraded` body, raises the error
 it raised before, except that a refuse-mode `write()` raises `CoordinatorFailed`
-for the `unavailable` refusal. An HTTP `5xx` raises `CoordinatorFailed` on a request that
+for the `unavailable` refusal, and `get_effect_record()` raises it for a
+`degraded` body. An HTTP `5xx` raises `CoordinatorFailed` on a request that
 commits nothing and `CommitUnconfirmed` on a commit (next paragraph). Its
 `internal:` failure envelope, and the `5xx` on a request that commits nothing,
 are covered in

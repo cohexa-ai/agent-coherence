@@ -106,9 +106,10 @@ policy does not cover, such as deletes and replication.
   generation is `None`, or over HTTP from a pre-read that flags
   `"hash_differs": true`.
 - **`CoherentVolume.get_effect_record()` raises `CoordinatorFailed` when the
-  coordinator cut the read short.** It raised the base `CoherenceError`, which
-  does not say that the same read may be sent again. `CoordinatorFailed` is a
-  subclass, so a handler for `CoherenceError` still catches it.
+  coordinator cut the read short or failed inside it.** It raised the base
+  `CoherenceError`, so only the message said that the same read may be sent
+  again. `CoordinatorFailed` is a subclass, so a handler for `CoherenceError`
+  still catches it.
 - **`swg_effect_begin` no longer tells an agent to fire on a record that
   would not survive a restart.** Its answer for a `durable: false` admission
   said to fire the effect once now. It now says not to fire, to look for the
