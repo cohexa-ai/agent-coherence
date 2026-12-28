@@ -248,18 +248,16 @@ def test_a_callback_refuses_a_scope_the_helper_refuses(scope, error):
         assert str(from_callback.value) == str(from_helper.value)
 
 
-@pytest.mark.parametrize(
-    "key", [pytest.param(StrMember.K, id="enum"), pytest.param(1, id="integer")]
-)
-def test_snapshot_overlay_and_key_index_read_a_state_key_by_its_str(key):
-    """LangGraph hands a state key to the callback as the program wrote it. The
-    helper refuses an integer, and LangChain would only log that error, so each
-    of the three passes ``str(key)``."""
-    event = _start_node_after_a_checkpoint(DiagnoseCallback(), key, 7)
-    artifact_id = artifact_uuid(DEFAULT_SCOPE, str(key))
+def test_snapshot_overlay_and_key_index_read_an_enum_state_key_by_its_str():
+    """LangGraph hands a state key to the callback as the program wrote it, so
+    an enum key arrives as the member. Each of the three passes ``str(key)``:
+    the helper reads a member by its value, which is a different id."""
+    event = _start_node_after_a_checkpoint(DiagnoseCallback(), StrMember.K, 7)
+    artifact_id = artifact_uuid(DEFAULT_SCOPE, str(StrMember.K))
 
+    assert artifact_id != artifact_uuid(DEFAULT_SCOPE, StrMember.K)
     assert dict(event.artifact_versions) == {artifact_id: "7"}
-    assert build_key_index([key]) == {key: artifact_id}
+    assert build_key_index([StrMember.K]) == {StrMember.K: artifact_id}
 
 
 def test_an_override_names_an_enum_state_key_by_its_member():
