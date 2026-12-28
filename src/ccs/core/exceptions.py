@@ -2074,6 +2074,10 @@ class CoordinatorFailed(CoherenceError):
     sends the release again, where waiting for the holder waits on a peer
     that does not exist.
 
+    ``get_effect_record()`` raises it, in either mode, for a ``degraded``
+    answer as well: that route gives one body for a read cut short and for a
+    read that failed.
+
     A refuse-mode ``write()`` raises it as well, with nothing written, for two
     answers to its grant request. ``unavailable``: the coordinator could not
     decide in time and the abandoned work may still take the grant, so retry, or

@@ -3262,7 +3262,8 @@ connection, a reset, a listener that never answers, and an empty or unreadable
 reply, on every request that commits nothing. A coordinator that answers with a
 refusal, such as an HTTP `4xx` or a watchdog `degraded` body, raises the error
 it raised before, except that a refuse-mode `write()` raises `CoordinatorFailed`
-for the `unavailable` refusal. An HTTP `5xx` raises `CoordinatorFailed` on a request that
+for the `unavailable` refusal, and `get_effect_record()` raises it for a
+`degraded` body. An HTTP `5xx` raises `CoordinatorFailed` on a request that
 commits nothing and `CommitUnconfirmed` on a commit (next paragraph). Its
 `internal:` failure envelope, and the `5xx` on a request that commits nothing,
 are covered in
@@ -6216,6 +6217,12 @@ begin or settle wrote nothing.
 - **A basis path is looked up as a read names it.** Each member's `path` goes
   through the coordinator's request-name check, so a spelling that names the
   same tracked file finds its record. An untracked path is a `400`.
+- **Build a member only from a pre-read that confirmed the bytes.** Send the
+  hash of the bytes you read as `content_hash`, and build no member from a
+  strict-mode deny, a `degraded` answer, or one that flags
+  `"hash_differs": true` (at the top level of a fresh answer, under `summary`
+  on a stale one). A flagged answer still reports an `owner_generation`, and a
+  begin that names it is admitted.
 - **A refused input is a `400`**: `{"error", "reason": "effect_input_invalid",
   "input"}`, where `input` names the field and the text never repeats its
   value. The bounds are those of [Input bounds](#input-bounds).
@@ -6258,7 +6265,11 @@ owner generation as well, read with
 and build
 `EffectBasisMember(path, version, owner_generation=generation, registration=volume.last_read_registration)`;
 `last_read_registration` is `None` when the coordinator reported no
-registration for that read, and the member then names none. The volume names
+registration for that read, and the member then names none. When `generation`
+is `None`, build no member from that read: the bytes may not be the content of
+the version it returned, `effect_begin` never compares a `None` generation, and
+the begin would be admitted. `reacquire()` and read again, or use
+`read_for_basis`, which refuses such a read. The volume names
 each member's path as its reads name it, from its root and through any link,
 so a member built from the path you read reaches the row that read reached,
 and the record names the file. Links are followed when the begin is sent, not
@@ -8835,7 +8846,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 
 | Tool | What it does |
 |---|---|
-| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Wait about a second and `swg_read` again, for up to about a minute, with no `swg_reacquire`, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it: `swg_reacquire` the path and `swg_write` what it returns, or your change merged into it, to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it with the version in a `swg_effect_begin` basis |
+| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Wait about a second and `swg_read` again, for up to about a minute, with no `swg_reacquire`, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it: `swg_reacquire` the path and `swg_write` what it returns, or your change merged into it, to record it. Two such reads are not denied: one within about 5 seconds of this session's own commit of the file, and one of a tracked file that is not managed. They return the bytes and the recorded version with `owner_generation` `null`, which `swg_gate` and `swg_effect_begin` refuse. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it, with the version and `owner_generation`, in a `swg_effect_begin` basis |
 | `swg_write` | Guarded write — a file that changed since this server last read or wrote it returns a typed `stale_view` deny with `recover: reacquire`, not a silent overwrite. Some writes are not checked: see **What `swg_write` checks** below. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
 | `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
@@ -8846,7 +8857,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
-| `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation` and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
+| `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation`, which a begin refuses when it is `null` or left out, and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
 | `swg_effect_settle` | Records the outcome the agent found: `key`, `settled_as` (`confirmed` or `rejected`) and `evidence` (the proof of the outcome, as text, which the server hashes). Answers `key` and `state`. While the workspace names a reconciler, it stays listed and every call is refused `effect_reconciler_only` |
 | `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
 
@@ -8905,8 +8916,8 @@ another caller of the server may hold a key, or the agent cannot tell, it
 reports the key rather than settle it (see [Settling a key
 `rejected`](#settling-a-key-rejected)).
 
-`basis` takes 1 to 64 inputs, each file once, each with the version `swg_read`
-returned. An agent whose decision read nothing calls `swg_read` on the managed
+`basis` takes 1 to 64 inputs, each file once, each with the version and
+`owner_generation` one `swg_read` returned. An agent whose decision read nothing calls `swg_read` on the managed
 file the step depends on and passes that. When there is none, it reports that
 and asks which managed file to pass, since an empty basis is refused. A file
 that reads at version `0` is not managed: no begin accepts it and no
@@ -8937,10 +8948,10 @@ recurs, under another key or with no key, and have neither found nor been told
 that it did not happen and cannot still happen; or an earlier begin of it
 answered `durable` `false` and you still cannot tell whether it happened.
 Report the keys instead. Fire on no other answer, whether or not it says so. A
-begin refused because of the key's record, or because an input moved, carries
-`key`, `state` when the key has a record, and on `effect_basis_stale` the
-`stale_members` as passed; any other deny may carry none of these. Every deny
-carries a `next_step`. When a begin or settle meets a refusal the other tools
+begin refused because of the key's record, or because an input moved or has no
+`owner_generation`, carries `key`, `state` when the key has a record, and on
+`effect_basis_stale` the `stale_members` as passed; any other deny may carry
+none of these. Every deny carries a `next_step`. When a begin or settle meets a refusal the other tools
 share (`coordinator_unavailable`, `internal_error`, a caller-principal refusal,
 or `invalid_path` for a basis path), that step first says not to fire the
 effect. A settle answers `key` and the settled `state`. A basis path that is a
@@ -8953,7 +8964,7 @@ through it, and `stale_members` still lists the path as you passed it.
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
 | `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and have not found, or been told by your user or host, that it did not happen and cannot still happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). Report a retry key that would be over 255 bytes, never shorten it |
 | `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
-| `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
+| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with `owner_generation` `null` or left out. Nothing was recorded and the key is still unused. `swg_read` each path `stale_members` lists, decide again and begin again with what that read returned, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and the path. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its content is committed through the coordinator or the edit is undone |
 | `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key. Only when that begin answered `durable: false`, and you found, or were told, that the effect did not happen and cannot still happen, begin it again from its first key once your user or host says the store is fixed |
 | `effect_not_owner` | `stop_and_report` | another session began the key |
 | `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: report the key, and begin it again only once you are told that it is settled |
@@ -9139,10 +9150,12 @@ write, or predates the keys (through 0.15.0). Over HTTP only
 `commit_preempted` carries them. `swg_write_cas`'s conflict results would
 carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
-the `owner_generation` that `swg_read` returns for `swg_gate`: a `null` there
-means the coordinator did not confirm the grant for that read. It may report
-no generations at all, or a peer's commit may have left this session's view
-invalid, which reading again does not clear and `swg_reacquire` does.
+the `owner_generation` that `swg_read` returns for `swg_gate` and
+`swg_effect_begin`: a `null` there means the coordinator did not confirm the
+grant for that read. It may report no generations at all, the bytes read may
+not be the content of the version returned, or a peer's commit may have left
+this session's view invalid, which reading again does not clear and
+`swg_reacquire` does.
 `swg_gate`'s `stale_view` hold is unchanged.
 
 **What `swg_write_cas` and `swg_read` answer.** These answers, and the

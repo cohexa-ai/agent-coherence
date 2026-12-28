@@ -38,6 +38,8 @@ from ccs.mcp.server import (
     EffectSettleCall,
     _do_effect_begin,
     _do_effect_settle,
+    _do_gate,
+    _do_reacquire,
     _do_read,
     _do_write,
     _do_write_cas,
@@ -688,6 +690,9 @@ def test_every_other_refused_begin_or_settle_leaves_the_records_as_they_were(
         "effect_key_rejected": lambda: _begin(vol, workspace, key="undone"),
         "effect_payload_mismatch": lambda: _begin(vol, workspace, "abd", key="done"),
         "effect_basis_stale": lambda: begin_with(moved),
+        "effect_basis_stale (no owner_generation)": lambda: begin_with(
+            [EffectBasisInput(PLAN, current[0].version, registration=current[0].registration)]
+        ),
         "effect_input_invalid": lambda: begin_with([EffectBasisInput(PLAN, 0)]),
         "invalid_path": lambda: begin_with([EffectBasisInput("../x.md", 1)]),
         "effect_record_unsupported": lambda: unsupported(lambda: begin_with(current)),
@@ -858,7 +863,7 @@ def _members(vol: CoherentVolume, root: Path, count: int) -> list[EffectBasisInp
     for number in range(count):
         path = f"data/input-{number}.md"
         (root / path).write_text("v1")
-        members.append(EffectBasisInput(path, _do_read(vol, _config(root), path).structuredContent["version"]))
+        members.extend(_read_as_basis(vol, root, path))
     return members
 
 
@@ -902,7 +907,7 @@ def test_an_input_the_agent_read_at_version_zero_is_reported_never_repaired(
         return _do_effect_begin(vol, config, EffectBeginCall(KEY, "abc", basis)).structuredContent
 
     refused = begin([*managed, EffectBasisInput("notes.md", version)])
-    repaired = begin([*managed, EffectBasisInput("notes.md", 1)])
+    repaired = begin([*managed, EffectBasisInput("notes.md", 1, owner_generation=0)])
     negative = begin([EffectBasisInput(PLAN, -1)])
 
     assert version == 0
@@ -1015,6 +1020,244 @@ def test_swg_read_has_no_registration_key_when_the_coordinator_reports_none(
 
     assert read.isError is False
     assert "registration" not in read.structuredContent
+
+
+# --- an input the coordinator did not confirm ----------------------------------
+
+
+_NOTE = "notes/a.md"
+
+
+def _begin_on(vol: CoherentVolume, root: Path, basis: list[EffectBasisInput], payload: str = "abc"):
+    return _do_effect_begin(vol, _config(root), EffectBeginCall(KEY, payload, basis))
+
+
+def _without_generation(basis: list[EffectBasisInput]) -> list[EffectBasisInput]:
+    return [EffectBasisInput(item.path, item.version, registration=item.registration) for item in basis]
+
+
+def _commit_the_disk_refused(root: Path, vol: CoherentVolume) -> tuple[str, str]:
+    """A compare-and-swap recorded as version 2 whose bytes never reached disk."""
+    version = _do_read(vol, _config(root), PLAN).structuredContent["version"]
+
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise OSError(28, "No space left on device")
+
+    with pytest.MonkeyPatch.context() as full_disk:
+        full_disk.setattr(vol, "_atomic_write", refuse)
+        refused = _do_write_cas(vol, _config(root), {}, PLAN, version, "plan v2")
+    assert refused.structuredContent["reason"] == "io_error"
+    return PLAN, "plan v1"
+
+
+def _edit_outside_after_own_write(root: Path, vol: CoherentVolume) -> tuple[str, str]:
+    assert _do_write(vol, _config(root), PLAN, "plan v2").isError is False
+    (root / PLAN).write_text("outside")
+    return PLAN, "outside"
+
+
+def _edit_outside_an_unmanaged_file(root: Path, vol: CoherentVolume) -> tuple[str, str]:
+    """A file the workspace tracks and this server does not manage."""
+    assert _do_read(vol, _config(root), _NOTE).isError is False
+    assert _do_write(vol, _config(root), _NOTE, "n2").isError is False
+    (root / _NOTE).write_text("outside")
+    return _NOTE, "outside"
+
+
+@pytest.mark.parametrize(
+    "arrange", [_commit_the_disk_refused, _edit_outside_after_own_write, _edit_outside_an_unmanaged_file]
+)
+def test_a_begin_on_a_read_that_is_not_the_version_it_names_records_nothing(
+    workspace: Path, fast_cfg: LifecycleConfig, arrange
+) -> None:
+    """``swg_read`` can answer version 2 with bytes that are not version 2's,
+    and marks such a read only by a null ``owner_generation``. A begin that
+    names it would leave a record saying that the effect was decided on
+    content the agent never saw."""
+    (workspace / "notes").mkdir()
+    (workspace / _NOTE).write_text("n1")
+    (workspace / ".coherence").mkdir(mode=0o700)
+    (workspace / ".coherence" / "tracked.yaml").write_text("- notes/**\n")
+    vol = _vol(workspace, fast_cfg)
+    path, content = arrange(workspace, vol)
+    read = _do_read(vol, _config(workspace), path).structuredContent
+    assert (read["content"], read["version"], read["owner_generation"]) == (content, 2, None), "control: the read"
+
+    refused = _begin_on(vol, workspace, _read_as_basis(vol, workspace, path)).structuredContent
+
+    assert (refused["reason"], refused["recover"], refused["retryable"]) == ("effect_basis_stale", _REREAD, False)
+    assert [(item["path"], item["owner_generation"]) for item in refused["stale_members"]] == [(path, None)]
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_after_a_peers_commit_a_reacquire_and_a_read_give_a_begin_the_gate_agrees_with(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A peer's commit leaves every read of this session without a
+    generation, on the right bytes, until it reacquires. ``swg_gate`` refuses
+    such a read, so a begin that admitted it would leave the key of an effect
+    that was never fired. The first number after a reacquire is 0, which is a
+    generation and not a missing one."""
+    vol, peer = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    _basis_from_read(vol, workspace)
+    _basis_from_read(peer, workspace)
+    assert _do_write(peer, config, PLAN, "plan v2").isError is False
+
+    refused, read_again = _begin(vol, workspace), _begin(vol, workspace)
+    assert _do_reacquire(vol, config, PLAN).isError is False
+    (member,) = _basis_from_read(vol, workspace)
+    begun = _begin_on(vol, workspace, [member])
+
+    assert (_answer(refused), _answer(read_again)) == (("effect_basis_stale", None),) * 2
+    assert member.owner_generation == 0
+    assert (begun.isError, begun.structuredContent["state"]) == (False, "unknown")
+    assert _do_gate(vol, config, PLAN, member.version, member.owner_generation).isError is False
+
+
+@pytest.mark.parametrize(
+    "settled_as, payload, reason, state",
+    [
+        (None, "abc", "effect_outcome_unknown", "unknown"),
+        ("confirmed", "abc", "effect_already_confirmed", "confirmed"),
+        ("rejected", "abc", "effect_key_rejected", "rejected"),
+        ("confirmed", "abd", "effect_payload_mismatch", "confirmed"),
+    ],
+)
+def test_a_recorded_key_answers_by_its_record_when_an_input_has_no_generation(
+    workspace: Path, fast_cfg: LifecycleConfig, settled_as: str | None, payload: str, reason: str, state: str
+) -> None:
+    """An agent told only that its input is stale would not learn that an
+    earlier attempt under the key may have fired."""
+    vol = _vol(workspace, fast_cfg)
+    basis = _basis_from_read(vol, workspace)
+    assert _begin_on(vol, workspace, basis).isError is False
+    assert settled_as is None or _settle(vol, settled_as).isError is False
+
+    refused = _begin_on(vol, workspace, _without_generation(basis), payload)
+
+    assert _answer(refused) == (reason, state)
+
+
+def test_only_the_inputs_with_no_generation_are_listed_under_the_path_the_agent_passed(
+    workspace: Path, fast_cfg: LifecycleConfig
+) -> None:
+    (workspace / _LINK).symlink_to("plan.md")
+    (workspace / "data" / "other.md").write_text("o")
+    vol = _vol(workspace, fast_cfg)
+    other = _read_as_basis(vol, workspace, "data/other.md")
+    linked = _without_generation(_read_as_basis(vol, workspace, _LINK))
+
+    refused = _begin_on(vol, workspace, [*other, *linked]).structuredContent
+
+    assert [item["path"] for item in refused["stale_members"]] == [_LINK]
+    assert "owner_generation is null" in refused["detail"]
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_a_path_and_a_version_alone_are_not_an_input(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    vol = _vol(workspace, fast_cfg)
+    (member,) = _basis_from_read(vol, workspace)
+
+    refused = _begin_on(vol, workspace, [EffectBasisInput(PLAN, member.version)])
+
+    assert _answer(refused) == ("effect_basis_stale", None)
+    assert vol.get_effect_record(KEY) is None
+
+
+def test_a_coordinator_that_keeps_no_effect_records_says_so_when_an_input_has_no_generation(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such a coordinator (scripted) may report no generation for any read,
+    and no reread would give one: the agent has to learn the true cause."""
+    vol = _vol(workspace, fast_cfg)
+    basis = _without_generation(_basis_from_read(vol, workspace))
+    monkeypatch.setattr(
+        coherent_volume_module, "_coordinator_post",
+        lambda *_args, **_kwargs: {"ok": False, "reason": "effect_record_unsupported"},
+    )
+
+    assert _answer(_begin_on(vol, workspace, basis))[0] == "effect_record_unsupported"
+
+
+def _cut_short(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """Answer ``route`` as a coordinator too busy to finish a read in time."""
+    real_post = coherent_volume_module._coordinator_post
+    monkeypatch.setattr(
+        coherent_volume_module, "_coordinator_post",
+        lambda endpoint, path, payload, **kwargs: {"ok": False, "degraded": True}
+        if path == route else real_post(endpoint, path, payload, **kwargs),
+    )
+
+
+@pytest.mark.parametrize("fail", [_http_500, _cut_short])
+def test_a_record_that_could_not_be_read_is_never_an_unused_key(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, fail
+) -> None:
+    """``effect_basis_stale`` says that the key is still unused, which only
+    the key's record can tell. The failed read of it is scripted. It ran
+    nothing, so the agent is told to make the call once more, not to stop
+    until a person answers."""
+    vol = _vol(workspace, fast_cfg)
+    basis = _without_generation(_basis_from_read(vol, workspace))
+    fail(monkeypatch, "/hooks/effect-record")
+
+    refused = _begin_on(vol, workspace, basis).structuredContent
+
+    assert (refused["reason"], refused["recover"]) == ("coordinator_failed", "stop_and_report")
+    assert refused["next_step"].startswith("Do not fire the effect")
+    assert "Make the same call once more after a few seconds" in refused["next_step"]
+
+
+def test_the_stale_step_orders_the_reads_and_ends(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    """Reading again never clears a null generation, and one from an earlier
+    read is admitted with the later version, so the step names the reacquire,
+    forbids the older number and stops an agent whose input stays null."""
+    vol = _vol(workspace, fast_cfg)
+    basis = _without_generation(_basis_from_read(vol, workspace))
+
+    step = _begin_on(vol, workspace, basis).structuredContent["next_step"]
+
+    in_order = (
+        "Do not fire the effect", "the key is still unused", "swg_read each", "swg_reacquire",
+        "swg_read every input", "begin again with the same key", "at most twice more", "report the key",
+    )
+    assert [step.count(words) > 0 for words in in_order] == [True] * len(in_order)
+    assert [step.index(words) for words in in_order] == sorted(step.index(words) for words in in_order)
+    assert (
+        "do not leave one out unless your user or host says to, and do not take a number from an earlier read"
+    ) in step
+
+
+def test_the_stale_step_stops_an_agent_whose_input_was_deleted(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    """The read of a deleted file is refused with no step of its own, and
+    reading again never changes that."""
+    vol, peer = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    basis = _basis_from_read(vol, workspace)
+    _basis_from_read(peer, workspace)
+    assert _do_write(peer, config, PLAN, "plan v2").isError is False
+    (workspace / PLAN).unlink()
+
+    step = _begin_on(vol, workspace, basis).structuredContent["next_step"]
+    read = _do_read(vol, config, PLAN).structuredContent
+
+    assert (read["reason"], "next_step" in read) == ("file_not_found", False)
+    assert (
+        "or a read is refused with no next_step (file_not_found: the file was deleted) or refused again after you "
+        "followed its next_step, stop: do not fire, and report the key and that path"
+    ) in step
+
+
+def test_the_begin_tool_says_that_an_input_with_no_generation_is_refused() -> None:
+    """In the description, which lists the refusals, and in the input's own
+    schema text, which some hosts show in its place."""
+    (tool,) = [tool for tool in asyncio.run(build_server().list_tools()) if tool.name == "swg_effect_begin"]
+
+    assert "an input moved or has no owner_generation, as stale_members lists" in " ".join(tool.description.split())
+    assert "An input whose owner_generation is null or left out is refused" in " ".join(
+        tool.inputSchema["$defs"]["EffectBasisInput"]["description"].split()
+    )
 
 
 # --- end to end ----------------------------------------------------------------
