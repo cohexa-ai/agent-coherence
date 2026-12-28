@@ -36,6 +36,7 @@ from ccs.core.exceptions import (
     EFFECT_BEGIN_REFUSAL_REASONS,
     EFFECT_SETTLE_REFUSAL_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
+    HOLD_CONTENT_CLAIM_ABSENT,
     WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
@@ -50,6 +51,7 @@ from ccs.core.exceptions import (
     LinkOutOfManaged,
     OtherHolder,
     RedirectRefused,
+    StaleView,
     ViewWedged,
     WorkspacePathRefused,
 )
@@ -61,6 +63,7 @@ from ccs.mcp.deny import (
     effect_refusal_result,
     effect_unavailable_result,
     effect_unmanaged_input_result,
+    gate_deny_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
@@ -526,7 +529,7 @@ _TOOL_NAMES = (
 #: server's lock rules out.
 _NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
 #: The tools whose refusals map through the shared table alone.
-_SHARED_TABLE_TOOLS = ("swg_gate", "swg_reacquire")
+_SHARED_TABLE_TOOLS = ("swg_reacquire",)
 #: Constructor arguments for the refusal types that take more than a message.
 _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     CommitLanding: ("data/x.md", 3, 42),
@@ -628,6 +631,13 @@ def _effect_answers(every: list[BaseException]) -> dict[str, list[CallToolResult
     return answers
 
 
+def _hold_on_unrecorded_content() -> StaleView:
+    """The one hold swg_gate answers with a row of its own."""
+    held = StaleView("detail")
+    held.hold_cause = HOLD_CONTENT_CLAIM_ABSENT
+    return held
+
+
 def _answers() -> dict[str, list[dict]]:
     """Each tool's possible refusals, from the mapper its code calls, over
     every refusal type the deny tables answer (more than each tool's volume
@@ -639,6 +649,7 @@ def _answers() -> dict[str, list[dict]]:
     results = {
         "swg_read": [read_deny_result(exc) for exc in every],
         "swg_write": [write_deny_result(exc, mode) for exc in writes for mode in get_args(OnHeld)],
+        "swg_gate": [gate_deny_result(exc) for exc in [*every, _hold_on_unrecorded_content()]],
         "swg_release": [release_deny_result(exc) for exc in every],
         **{tool: [deny_result(exc) for exc in every] for tool in _SHARED_TABLE_TOOLS},
         "swg_write_cas": [deny.write_cas_deny_result(exc) for exc in every],
@@ -1006,6 +1017,19 @@ def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
         "version) or has owner_generation=null. A denial while a peer's commit reaches disk clears on its own: wait "
         "about a second and swg_read again, for up to about a minute, with no swg_reacquire"
     ) in _flat(descriptions["swg_read"])
+
+
+def test_the_gate_description_says_what_a_file_with_no_recorded_content_needs() -> None:
+    """The one hold a reacquire and a new read never clear. The description says
+    so before "swg_reacquire, re-read, re-decide", which would go round for
+    ever, and before an older host's cut."""
+    gate = _flat(_registered_descriptions()["swg_gate"])
+    clause = (
+        "hold_cause=content_claim_absent means the coordinator records no content for the file: only a "
+        "swg_write records it, so follow the deny's next_step."
+    )
+
+    assert gate.index(clause) < gate.index("On a deny: do NOT take the action") < _OLDER_HOST_CUT
 
 
 def test_the_gate_requires_both_comparands_before_it_runs() -> None:

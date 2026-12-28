@@ -21,6 +21,7 @@ from uuid import uuid4
 
 import pytest
 
+import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code import lifecycle
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
@@ -41,7 +42,10 @@ _MISSING_COMPARAND_DETAIL = (
     "swg_reacquire, then swg_read every file you decided from (a reacquire of one ends the grant "
     "on the others), re-decide from those bytes, and gate each file with both comparands its read "
     "returned. If owner_generation is still null, the coordinator cannot confirm the grant: do not "
-    "take the action; report it."
+    "take the action; report it, and name both possible causes: the file was changed outside the "
+    "coordinator, which one swg_write of its content, once checked, clears; or the coordinator does "
+    "not report what the gate needs, as one from before 0.17.0 until it is restarted on the "
+    "installed version, or the Claude Code plugin's own."
 )
 
 
@@ -183,6 +187,70 @@ def test_gate_names_a_file_changed_outside_the_coordinator_a_split_pair(
         assert res.isError is True
         assert res.structuredContent["reason"] == "stale_view"
         assert res.structuredContent["hold_cause"] == "split_pair"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def _register_without_content(tmp_path: Path) -> None:
+    """Another session's shell read registers the file and sends no hash."""
+    body = {"session_id": str(uuid4()), "command": f"cat {REL}"}
+    assert _cc_post(resolve_endpoint(tmp_path), "/hooks/pre-bash", body).get("status") == "fresh"
+
+
+def test_gate_denies_a_file_whose_content_is_not_recorded_and_says_what_records_it(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The coordinator has a version and a grant for the file and no content, so
+    it cannot say whether the file changed. The gate denies with the cause, and
+    its step is the only one that ends: reacquiring and reading again answer
+    the same for ever."""
+    _seed(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        cfg = _config(tmp_path)
+        _register_without_content(tmp_path)
+        read = _do_read(vol, cfg, REL)
+        version, generation = _comparand(read)
+
+        res = _do_gate(vol, cfg, REL, version, generation)
+
+        assert (version, generation) == (1, 0), "control: both comparands are confirmed"
+        assert "registration" not in read.structuredContent
+        assert res.isError is True
+        assert {key: res.structuredContent[key] for key in ("reason", "hold_cause", "recover", "retryable")} == {
+            "reason": "stale_view", "hold_cause": "content_claim_absent", "recover": "reacquire", "retryable": False,
+        }
+        step = res.structuredContent["next_step"]
+        assert step.startswith("Do not take the external action")
+        assert [item.text for item in res.content] == [res.structuredContent["detail"], step]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_coordinator_that_cannot_say_whether_content_is_recorded_gives_no_generation(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A coordinator older than the registration ignores the ask. Its number is
+    not handed over as confirmed, so the agent meets the refusal that ends in
+    "report it" instead of a hold no write would clear."""
+    _seed(tmp_path)
+    vol = _vol(tmp_path, fast_cfg)
+    try:
+        cfg = _config(tmp_path)
+        real_post = coherent_volume_module._coordinator_post
+
+        def older(endpoint: object, path: str, payload: dict, **kwargs: object) -> dict:
+            return {k: v for k, v in real_post(endpoint, path, payload, **kwargs).items() if k != "registration"}
+
+        monkeypatch.setattr(coherent_volume_module, "_coordinator_post", older)
+        assert _do_reacquire(vol, cfg, REL).isError is False
+        version, generation = _comparand(_do_read(vol, cfg, REL))
+
+        assert (version, generation) == (1, None)
+        refused = _do_gate(vol, cfg, REL, version, generation).structuredContent
+        assert refused["reason"] == "missing_comparand"
+        assert "do not take the action; report it" in refused["detail"]
+        assert "one from before 0.17.0 until it is restarted" in refused["detail"]
     finally:
         stop_coordinator(tmp_path)
 

@@ -29,6 +29,8 @@ from ccs.core.exceptions import (
     HANDOFF_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
     HANDOFF_UNCONFIRMED_REASONS,
+    HOLD_CONTENT_CLAIM_ABSENT,
+    HOLD_REASONS,
     CallerPrincipalRefused,
     CasRetriesExhausted,
     CasVersionConflict,
@@ -57,6 +59,7 @@ from ccs.mcp.deny import (
     effect_refusal_result,
     effect_unavailable_result,
     effect_unmanaged_input_result,
+    gate_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
     read_deny_result,
@@ -1760,6 +1763,13 @@ def test_a_restarted_session_is_not_offered_as_a_way_to_settle() -> None:
     assert "a new one cannot either" in effect_deny_result(settled, "settle").structuredContent["next_step"]
 
 
+def _held(cause: str) -> StaleView:
+    """A gate's hold, which carries its cause on the instance."""
+    held = StaleView("p")
+    held.hold_cause = cause
+    return held
+
+
 #: FROZEN: the acts each step orders, in the order it orders them.
 _STEPS_IN_ORDER = {
     "a preempted write reports the loss before it records": (
@@ -1781,6 +1791,14 @@ _STEPS_IN_ORDER = {
         read_deny_result(StaleView("p")),
         ("No content was returned", "Do not write the path yet", "do not call swg_reacquire yet", "swg_read again",
          "still refused", "call swg_reacquire", "swg_write what it returns"),
+    ),
+    "a gate held on unrecorded content checks the bytes before it records them": (
+        gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)),
+        ("Do not take the external action", "First call swg_status", "held_by another_agent", "do not write the file",
+         "Wait about a minute", "stop and report it", "If no other agent holds the file", "Call swg_reacquire",
+         "check that what it returns", "cannot send its whole content back unchanged", "stop and report",
+         "swg_write exactly what it returned, once", "swg_release", "swg_read every file you decided from",
+         "decide again", "call swg_gate on each", "still refused", "start again from the swg_status"),
     ),
 }
 
@@ -1815,9 +1833,19 @@ def test_a_refused_read_yields_only_to_the_steps_that_say_what_to_do_about_it() 
 
     assert winners - {"READ_STALE_VIEW_NEXT_STEP"} == {
         "COMMIT_LANDING_NEXT_STEP", "WRITE_CAS_UNCONFIRMED_NEXT_STEP", "WRITE_CAS_IO_ERROR_NEXT_STEP",
-        "HANDOFF_REFUSALS handoff_not_held",
+        "GATE_CONTENT_NOT_RECORDED_NEXT_STEP", "HANDOFF_REFUSALS handoff_not_held",
         *(f"HANDOFF_UNCONFIRMED_NEXT_STEPS {verb}" for verb in ("transfer", "accept", "decline", "withdraw")),
     }
+
+
+def test_only_a_hold_on_unrecorded_content_gets_the_gates_own_step() -> None:
+    """Every other hold, and every other refusal of ``swg_gate``, answers as the
+    shared table does: a reacquire is what clears those."""
+    others = [_held(cause) for cause in sorted(HOLD_REASONS - {HOLD_CONTENT_CLAIM_ABSENT})]
+    for exc in (*others, StaleView("p"), CoordinatorUnreachable("p"), GiverFenced("data/x", _SUCCESSOR, 3)):
+        assert gate_deny_result(exc).structuredContent == deny_result(exc).structuredContent
+    held = gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)).structuredContent
+    assert (held["reason"], held["recover"], held["retryable"]) == ("stale_view", "reacquire", False)
 
 
 def test_only_an_exact_stale_view_gets_the_reads_own_step() -> None:

@@ -223,13 +223,14 @@ class _ReadResult(NamedTuple):
     #: ``version`` (``hash_differs``, on either response shape). Together with
     #: ``stale_denied`` this names the split pair a read inside a peer's
     #: commit→disk window produces: old bytes under the new version. ``False``
-    #: also covers a coordinator holding no recorded hash to compare against;
-    #: the wire does not tell the two apart.
+    #: also covers a coordinator holding no recorded hash to compare against:
+    #: only :attr:`content_unrecorded` tells the two apart.
     content_differs: bool
     #: The answer carried a ``registration`` key. Set only on a read that asked
-    #: for one (:meth:`CoherentVolume.read_for_basis`); an admitted answer that
-    #: reports a version without the key comes from a coordinator that does not
-    #: serve the basis check.
+    #: for one (:meth:`CoherentVolume.read_for_basis`,
+    #: :meth:`CoherentVolume.read_with_version_generation`); an admitted answer
+    #: that reports a version without the key comes from a coordinator that does
+    #: not serve the basis check.
     registration_reported: bool = False
     #: The registration the answer reported: the token of the row the version
     #: was read from, or ``None`` when it reported ``null`` (the coordinator
@@ -243,6 +244,23 @@ class _ReadResult(NamedTuple):
         it and the read does not advance the foreign-edit baseline (a path's
         first read still records one; see :meth:`_read_with_version`)."""
         return self.stale_denied and self.content_differs
+
+    @property
+    def content_unrecorded(self) -> bool:
+        """The coordinator said it records no content for the file: a ``null``
+        registration beside a generation. The generation is what shows it has a
+        row; a file it has no row for also answers ``null``, and that says
+        nothing. ``False`` covers "it did not say" too, so read this with
+        :attr:`confirmed_generation`, which is ``None`` there."""
+        return self.registration_reported and self.registration is None and self.owner_generation is not None
+
+    @property
+    def confirmed_generation(self) -> int | None:
+        """``owner_generation``, but ``None`` when the answer does not say
+        whether the coordinator records content for the file. A coordinator
+        older than the registration never says, so a file it records nothing
+        for would look like one that matches: the fence holds on ``None``."""
+        return self.owner_generation if self.registration_reported else None
 
 
 class _CommitNotAnswered(Exception):
@@ -6073,8 +6091,16 @@ class CoherentVolume:
     #: epoch bump). Per-instance and overwritten each call, like its sibling.
     _last_read_stale: bool = False
 
+    #: Whether the coordinator answered the most recent
+    #: :meth:`read_with_version_generation` that it records no content for the
+    #: file, so nothing says the bytes are the content at that version. Read by
+    #: the effect fence, which HOLDs on it even when the pair is unchanged and
+    #: the grant stands. Per-instance and overwritten each call, like its
+    #: siblings.
+    _last_read_unrecorded: bool = False
+
     #: The registration the most recent :meth:`read_with_version_generation`
-    #: reported when it asked for one; the public face is
+    #: reported when its caller asked for one; the public face is
     #: :attr:`last_read_registration`. Cleared at the start of every such call.
     _last_read_registration: str | None = None
 
@@ -6095,8 +6121,9 @@ class CoherentVolume:
         stalled holder advances the generation WITHOUT a version move, which a
         version-only comparand cannot see. The pair is a single coordinator-side
         snapshot (never torn by a concurrent reclaim). ``owner_generation`` is
-        ``None`` when the coordinator did not confirm one — an older
-        coordinator, a strict-mode deny, or a degraded read — and callers must
+        ``None`` when the coordinator did not confirm one — a strict-mode deny,
+        a degraded read, or a coordinator older than 0.17.0, which does not say
+        whether it records the file's content — and callers must
         treat ``None`` as UNCONFIRMED (the gate HOLDs on it), never as "no
         movement". ``FileNotFoundError`` for a missing file.
 
@@ -6111,15 +6138,15 @@ class CoherentVolume:
         classifies it from ``_last_read_denied`` and ``_last_read_split``,
         which are set either way.
 
-        ``want_registration=True`` also asks the coordinator for the
-        registration of the row the version was read from, which
-        :attr:`last_read_registration` then reports, or one that names no row
-        when the bytes returned are not that version's content. Off, the
-        request is the one every other read sends, unchanged.
+        ``want_registration=True`` makes :attr:`last_read_registration` report
+        the registration of the row the version was read from, or one that names
+        no row when the bytes returned are not that version's content. The
+        request asks the coordinator for it either way: a ``null`` one is how it
+        says it records no content for the file, which the effect fence HOLDs on.
         """
         with self._single_op_guard():
             self._last_read_registration = None
-            result = self._read_with_version(path, observe=observe, want_registration=want_registration)
+            result = self._read_with_version(path, observe=observe, want_registration=True)
             # A strict-mode deny is reported as a REFUSED read, not merely as a
             # missing generation: they need different answers (a plain deny
             # clears with reacquire; a coordinator that cannot report generations at
@@ -6132,14 +6159,16 @@ class CoherentVolume:
             # write-preemption HOLD on this: a peer's write-claim acquire ends
             # the caller's grant while moving neither comparand.
             self._last_read_stale = result.stale_status
+            self._last_read_unrecorded = result.content_unrecorded
             if observe:
                 self._refuse_split_pair(result)
-            # Never ``None`` for bytes that are not the version's content: a
-            # member with no registration is one that did not ask.
-            self._last_read_registration = (
-                unconfirmed_registration() if want_registration and result.content_differs else result.registration
-            )
-            return result.data, result.version, result.owner_generation
+            if want_registration:
+                # Never ``None`` for bytes that are not the version's content: a
+                # member with no registration is one that did not ask.
+                self._last_read_registration = (
+                    unconfirmed_registration() if result.content_differs else result.registration
+                )
+            return result.data, result.version, result.confirmed_generation
 
     def _read_with_version(
         self,
@@ -6187,8 +6216,9 @@ class CoherentVolume:
         degraded), which generation-aware callers treat as UNCONFIRMED.
 
         ``want_registration`` asks the coordinator for the registration of the
-        row the version was read from (:meth:`read_for_basis`). Off, the
-        request is the one every other read sends, unchanged.
+        row the version was read from (:meth:`read_for_basis`,
+        :meth:`read_with_version_generation`). Off, the request is the one every
+        other read sends, unchanged.
         """
         self._ensure_attached()
         abs_path, _rel = self._to_relative(rel)
@@ -6279,8 +6309,10 @@ class CoherentVolume:
                 if observe and self._read_registered(resp):
                     self._read_incarnations[key] = reader
                 if want_registration and "registration" in resp:
-                    registration_reported = True
-                    registration = _wire_str(resp, "registration")
+                    registration = _wire_str(resp, "registration") or None
+                    # Only a ``null`` says "no content recorded". Any other
+                    # value that is not a registration says nothing.
+                    registration_reported = registration is not None or resp["registration"] is None
         result = _ReadResult(
             data, version, stale_denied, owner_generation, stale_status, content_differs,
             registration_reported=registration_reported, registration=registration,

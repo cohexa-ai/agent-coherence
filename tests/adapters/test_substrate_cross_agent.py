@@ -3058,6 +3058,280 @@ def test_a_converged_commit_that_cannot_check_the_coordinators_hash_is_unconfirm
         server.shutdown()
 
 
+def _registered_with_no_content(session: SubstrateCoordinatorSession, store: _FakeStore) -> None:
+    """The key's first touch is a commit whose session never read it and whose
+    substrate write lost, so the coordinator learned the key and no content."""
+    first, _fake = _agent(store, session)
+    with pytest.raises(CasVersionConflict):
+        first.commit(REF, expected_token="tok-stale", new_bytes=b"lost")
+
+
+def _registered_with_the_placeholder(session: SubstrateCoordinatorSession, store: _FakeStore) -> None:
+    session.pre_read(REF, "f" * 64)
+
+
+#: Whether the key is under a strict policy, how it was registered, and whether
+#: the coordinator can say if it records the bytes of a converged write whose
+#: bump was refused. The recorded rows hold the bytes this write replaced, so
+#: there it does say no.
+_CONVERGED_ON = [
+    pytest.param(True, _registered_with_no_content, False, id="strict-no-content"),
+    pytest.param(False, _registered_with_no_content, False, id="warn-no-content"),
+    pytest.param(False, _registered_with_the_placeholder, False, id="warn-placeholder"),
+    pytest.param(True, None, True, id="strict-recorded"),
+    pytest.param(False, None, True, id="warn-recorded"),
+]
+
+
+@pytest.mark.parametrize(("strict", "register", "can_tell"), _CONVERGED_ON)
+def test_a_converged_write_is_complete_only_when_the_coordinator_says_it_records_the_bytes(
+    tmp_path: Path, fast_cfg: LifecycleConfig, strict: bool,
+    register: Callable[[SubstrateCoordinatorSession, _FakeStore], None] | None, can_tell: bool,
+) -> None:
+    """The bytes landed and the bump was refused. A key the coordinator records
+    no content for compares with nothing, which read as "it holds my bytes",
+    so the commit reported itself complete with no bump recorded, no peer told
+    and the version unmoved. Only a recorded match completes the commit now;
+    the message says whether the coordinator recorded other bytes or cannot
+    tell."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-no-content", tracked="workspace/**", strict=strict)
+    try:
+        first, sa, other = (_session(tmp_path, fast_cfg) for _ in range(3))
+        if register is not None:
+            register(first, store)
+        a, fake_a = _agent(store, sa)
+        _bytes, token = a.read(REF)
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: _claim_the_write(other, release=True)
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        landed = _CONVERGED.format(ref=REF)
+        assert str(raised.value) == (
+            _NOT_RECORDED_AFTER.format(landed=landed)
+            if can_tell
+            else _CANNOT_TELL_AFTER.format(landed=landed, why="content_claim_absent")
+        )
+        assert recorded_version(server, REF) == 1, "control: no bump was recorded"
+        assert (store.get(REF)[0], len(fake_a.cas_calls)) == (b"v2", 1)
+    finally:
+        server.shutdown()
+
+
+def test_a_converged_write_is_complete_when_its_hash_is_recorded_in_uppercase(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The coordinator keeps a hash as it was sent, and the basis check compares
+    it as text. A client that sent these bytes' hash in uppercase recorded these
+    bytes all the same, so this is not a conflict to re-merge."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-uppercase", tracked="workspace/**")
+    try:
+        sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+        a, fake_a = _agent(store, sa)
+        _bytes, token = a.read(REF)
+        sb.pre_read(REF, _sha256(b"v1"))
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: sb.commit_cas(REF, expected_version=1, content_hash=_sha256(b"v2").upper())
+
+        result = a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert (result.converged, result.version, recorded_version(server, REF)) == (True, 2, 2)
+    finally:
+        server.shutdown()
+
+
+_CANNOT_TELL_AFTER = _RECORD_UNKNOWN_AFTER + "the coordinator cannot say whether it records these bytes ({why})"
+
+
+def test_a_commit_between_the_two_requests_of_the_completeness_check_is_unconfirmed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A byte-identical peer completed this write, and another commit follows
+    before the check asks about the version it read. The answer is about a
+    version that is gone, so it is not a yes."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-moved-between", tracked="workspace/**")
+    try:
+        sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+        a, fake_a = _agent(store, sa)
+        _bytes, token = a.read(REF)
+        sb.pre_read(REF, _sha256(b"v1"))
+        real_post = substrate_module._coordinator_post
+
+        def another_commit_first(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            if path == "/basis/check":
+                sb.commit_cas(REF, expected_version=2, content_hash=_sha256(b"v3"))
+            return real_post(endpoint, path, payload, **kwargs)
+
+        monkeypatch.setattr(substrate_module, "_coordinator_post", another_commit_first)
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: sb.commit_cas(REF, expected_version=1, content_hash=_sha256(b"v2"))
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert str(raised.value) == _CANNOT_TELL_AFTER.format(
+            landed=_CONVERGED.format(ref=REF), why="version_moved"
+        )
+        assert recorded_version(server, REF) == 3, "control: both commits were recorded"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("answer", "why"),
+    [
+        ({"ok": False, "reason": "internal: OperationalError"}, "no answer to the check"),
+        ({"status": "ok"}, "no answer to the check"),
+        ({"answer": "hold", "moved": [], "reason": "version_unconfirmed", "degraded": True}, "version_unconfirmed"),
+    ],
+    ids=["failure-envelope", "another-service", "degraded"],
+)
+def test_an_answer_that_does_not_compare_the_bytes_leaves_a_converged_write_unconfirmed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, answer: dict[str, object], why: str
+) -> None:
+    """HTTP 200 with a body that is no comparison: the coordinator failed, was
+    busy, or something else answered. None of them is a yes."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-no-comparison", tracked="workspace/**")
+    try:
+        sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+        a, fake_a = _agent(store, sa)
+        _bytes, token = a.read(REF)
+        sb.pre_read(REF, _sha256(b"v1"))
+        real_post = substrate_module._coordinator_post
+        sent: list[str] = []
+
+        def no_comparison(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            sent.append(path)
+            return answer if path == "/basis/check" else real_post(endpoint, path, payload, **kwargs)
+
+        monkeypatch.setattr(substrate_module, "_coordinator_post", no_comparison)
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: sb.commit_cas(REF, expected_version=1, content_hash=_sha256(b"v2"))
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert sent[-1] == "/basis/check"
+        assert str(raised.value) == _CANNOT_TELL_AFTER.format(landed=_CONVERGED.format(ref=REF), why=why)
+        assert len(fake_a.cas_calls) == 1, "a landed write was sent again"
+    finally:
+        server.shutdown()
+
+
+def test_a_principal_refusal_of_the_check_keeps_its_type(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A direct caller branches on the type, on either request. The hint about an
+    old coordinator belongs only to an answer that has no type of its own."""
+    from ccs.core.exceptions import CallerPrincipalRefused
+
+    server = serve_in_process(tmp_path, "substrate-refused-check", tracked="workspace/**")
+    try:
+        session = _session(tmp_path, fast_cfg)
+        session.pre_read(REF, _sha256(b"v1"))
+        real_post = substrate_module._coordinator_post
+
+        def refused(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            if path == "/basis/check":
+                raise CallerPrincipalRefused("principal_mismatch", "another caller")
+            return real_post(endpoint, path, payload, **kwargs)
+
+        monkeypatch.setattr(substrate_module, "_coordinator_post", refused)
+
+        with pytest.raises(CallerPrincipalRefused) as raised:
+            session.coordinator_hash_matches(REF, _sha256(b"v1"))
+
+        assert "0.17.0" not in str(raised.value)
+    finally:
+        server.shutdown()
+
+
+def test_a_converged_write_on_a_coordinator_without_the_check_is_unconfirmed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A coordinator older than the check answers 404. The byte-identical peer's
+    commit is really there, and this client cannot tell it from a key with no
+    recorded content, so it says that instead of claiming the write complete."""
+    import io
+    import urllib.error
+
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-no-check", tracked="workspace/**")
+    try:
+        sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+        a, fake_a = _agent(store, sa)
+        b, _fb = _agent(store, sb)
+        _bytes, token = a.read(REF)
+        b.read(REF)
+        real_post = substrate_module._coordinator_post
+
+        def older(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            if path == "/basis/check":
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO(b"{}"))  # type: ignore[arg-type]
+            return real_post(endpoint, path, payload, **kwargs)
+
+        monkeypatch.setattr(substrate_module, "_coordinator_post", older)
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: sb.commit_cas(REF, expected_version=1, content_hash=_sha256(b"v2"))
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert "HTTP 404" in str(raised.value)
+        assert "one older than 0.17.0, and the Claude Code plugin's, do not serve it" in str(raised.value)
+        assert str(raised.value).startswith(_RECORD_UNKNOWN_AFTER.format(landed=_CONVERGED.format(ref=REF)))
+        assert str(raised.value.__cause__) == "coordinator /basis/check failed (fail-closed): HTTP 404"
+        assert len(fake_a.cas_calls) == 1, "a landed write was re-driven"
+    finally:
+        server.shutdown()
+
+
+def test_a_converged_write_whose_check_gets_no_answer_carries_the_transport_error(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check after a converged write can go unanswered. The error a caller
+    gets is ``CommitUnconfirmed``, and the transport's own error is its direct
+    cause, not one level further down."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    server = serve_in_process(tmp_path, "substrate-silent-check", tracked="workspace/**")
+    try:
+        sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+        a, fake_a = _agent(store, sa)
+        b, _fb = _agent(store, sb)
+        _bytes, token = a.read(REF)
+        b.read(REF)
+        real_post = substrate_module._coordinator_post
+
+        def silent(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            if path == "/basis/check":
+                raise substrate_module.CoordinatorUnavailable("timed out")
+            return real_post(endpoint, path, payload, **kwargs)
+
+        monkeypatch.setattr(substrate_module, "_coordinator_post", silent)
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = lambda: sb.commit_cas(REF, expected_version=1, content_hash=_sha256(b"v2"))
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert isinstance(raised.value.__cause__, substrate_module.CoordinatorUnavailable), "the transport's error"
+        assert "The change is made" in str(raised.value)
+        assert len(fake_a.cas_calls) == 1, "a landed write was re-driven"
+    finally:
+        server.shutdown()
+
+
 def test_a_bump_answered_with_the_failure_envelope_after_the_write_landed_is_unconfirmed(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

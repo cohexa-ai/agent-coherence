@@ -33,6 +33,22 @@ shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
 the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
 now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
 policy does not cover, such as deletes and replication.
+`gate()`, `check_fence()` and the MCP `swg_gate` now hold on a file whose
+content the coordinator has never recorded, with and without a key, and keep
+holding until someone writes the file through the coordinator. Expect it
+where Claude Code sessions and the MCP server share a workspace that this
+package's coordinator serves: a file that a session first read with a shell
+command, or named in its read set, has no recorded content, so `swg_gate`
+holds it with `hold_cause` `content_claim_absent`. One write clears it, and
+that write moves the file's version, so every other session that read the file
+has to read it again. All three also hold on every file against a Python
+coordinator from before 0.17.0, which does not say whether it records a file's
+content, so restart a running coordinator on this version when you upgrade its
+clients. As before, they hold on every file against the Node coordinator the
+Claude Code plugin runs by default, which reports no ownership generation; no
+write and no restart clears that. Against both, `gate()` and `check_fence()`
+hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
+`owner_generation` that `swg_read` returns there with `missing_comparand`.
 
 ### Added
 
@@ -60,9 +76,10 @@ policy does not cover, such as deletes and replication.
   When the call begins a record and does not run the effect under it, as when
   the record is not durable, look for the effect at its target, whatever key
   it went under, before settling the key: the store that admitted the key may
-  have lost an earlier attempt that fired. Without the keywords, `gate()` is
-  unchanged. The guide's [`gate()`](docs/guide.md#with-a-key) section
-  describes the states and what to do in each, and what a key does not prove.
+  have lost an earlier attempt that fired. Without the keywords, `gate()` still
+  returns what `effect` returned and keeps no record. The guide's
+  [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
+  do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
   declared input changed between decision and fire.** It is step 0 of the
   evaluation runbook. It reads two CSV exports, fired actions and input
@@ -85,6 +102,38 @@ policy does not cover, such as deletes and replication.
 
 ### Fixed
 
+- **`gate()`, `check_fence()` and `swg_gate` hold on a file whose content the
+  coordinator has never recorded.** The coordinator holds no content for a file
+  it first met without a hash: a Bash command that reads it in a Claude Code
+  session, a pre-read with no hash, an edit begun and never committed, or a
+  `/session/begin` read set that names it. All three took its answer for such a
+  file as "unchanged", so an effect fired although the file had been edited
+  outside the coordinator between the read and the effect. They now hold with
+  `hold_cause` `content_claim_absent`, as `POST /hooks/effect-fence` already
+  did. **What changes for a caller:** such a file holds, changed or not, until
+  it is written through the coordinator; reading it again or `reacquire()` alone
+  does not clear it. `reacquire()`, check that the bytes it returns are what the
+  file should hold, `write()` them once, then read and decide again. The deny of
+  `swg_gate` is `retryable: false` for this hold and carries that procedure as
+  its `next_step`. A coordinator that reports a generation but does not say
+  whether it records the file's content, as those before 0.17.0, now holds with
+  `generation_unconfirmed`, `read_with_version_generation()` returns no
+  generation there, and `swg_read` answers `owner_generation` `null`. A volume
+  class of your own passed to `gate()` or `check_fence()` must also keep
+  `_last_read_unrecorded`, or the call raises `InvariantViolationError` before
+  the effect. Not changed: `effect_begin`, `swg_effect_begin` and `POST
+  /hooks/effect-begin` still accept such a file.
+- **A substrate `commit()` no longer reports a write as complete when the
+  coordinator records no content for the key.** After a commit whose bytes were
+  already in the substrate, the check that the coordinator recorded them passed
+  for a key with no recorded content, so `commit()` returned a converged result
+  at a version that did not record the bytes. The check now asks the coordinator
+  to compare the bytes' hash with its record. **What changes for a caller:** when
+  the coordinator cannot say, because it records no content for the key or does
+  not serve `/basis/check` (a Python coordinator before 0.17.0, or the Claude
+  Code plugin's Node coordinator), `commit()` raises `CommitUnconfirmed` with
+  "The change is made" in its message: the bytes are in the store, so do not
+  make the change again.
 - **`swg_effect_begin` refuses an input with no `owner_generation`.** For
   about 5 seconds after a session's own commit, and at any time on a tracked file
   outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of

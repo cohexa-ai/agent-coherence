@@ -52,7 +52,9 @@ from ccs.cli._coherence_client import (
     post as _coordinator_post,
 )
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, check_joined_backend, selected_backend_kind
+from ccs.core.basis import ANSWER_PROCEED, BasisCheckAnswer
 from ccs.core.exceptions import (
+    BASIS_MEMBER_CONTENT_DIFFERS,
     CALLER_PRINCIPAL_CLAIMED_REASON,
     COMMIT_UNCONFIRMED_REASON,
     OCC_CALLER_TRANSIENT_REASON,
@@ -336,8 +338,9 @@ class CoherenceSubstrate(Protocol):
 # The cross-agent layer (Unit 5): coordinator-mediated pull invalidation + the
 # divergence contract, over the SHIPPED coordinator HTTP surface. No coordinator
 # file is modified and no route is added — binding reads ride the shipped
-# ``/hooks/pre-read`` (SHARED grant) and version bumps ride ``/hooks/post-edit-cas``
-# (content_hash ONLY — the never-ship-a-store commit path). The read-generation
+# ``/hooks/pre-read`` (SHARED grant), version bumps ride ``/hooks/post-edit-cas``
+# (content_hash ONLY — the never-ship-a-store commit path), and a converged
+# write whose bump lost asks ``/basis/check`` (hash only too). The read-generation
 # fence is NEITHER wired NOR claimed here: v1 OCC writers sit on the fence's
 # admit-on-absent path by design, the same posture as ``CoherentVolume.write_cas``.
 # ---------------------------------------------------------------------------
@@ -460,6 +463,19 @@ _RETRYABLE_COMMIT_REASONS: frozenset[str] = frozenset(
 )
 
 
+def _one_member_verdict(resp: dict) -> str:
+    """What a basis check of ONE member answered: ``proceed``, or the reason it
+    held. Any other body is named as such, never read as either: the
+    coordinator's failure envelope, a gateway's own."""
+    try:
+        answer = BasisCheckAnswer.from_wire(resp)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "no answer to the check"
+    if answer.answer == ANSWER_PROCEED:
+        return ANSWER_PROCEED
+    return answer.moved[0].reason if answer.moved else str(answer.reason)
+
+
 def _classify_commit(resp: dict, expected_version: int) -> CoordinatorCommit:
     """Map a ``/hooks/post-edit-cas`` 200 body to win / conflict, raising the
     typed unknown on the fail-closed degrade body (deny AND degrade both raise —
@@ -543,11 +559,11 @@ class SubstrateCoordinatorSession:
     """A single agent's client to the SHIPPED coordinator, for a substrate binding.
 
     Spawns-or-attaches the local-HTTP coordinator for ``root`` (reusing the
-    shipped lifecycle) and rides its ``/hooks/pre-read`` + ``/hooks/post-edit-cas``
-    routes under ONE stable ``session_id`` (a v4 UUID) used on BOTH legs — the
-    same-agent identity a bump-after-read requires. :meth:`reacquire` mints a
-    fresh identity (shedding a sticky INVALID); a fresh identity is minted
-    NOWHERE else.
+    shipped lifecycle) and rides its ``/hooks/pre-read``, ``/hooks/post-edit-cas``
+    and ``/basis/check`` routes under ONE stable ``session_id`` (a v4 UUID)
+    used on every one — the same-agent identity a bump-after-read requires.
+    :meth:`reacquire` mints a fresh identity (shedding a sticky INVALID); a
+    fresh identity is minted NOWHERE else.
 
     Every coordinator call is fail-closed: a transport error, a non-2xx, or a
     ``{degraded: true}`` body RAISES (deny AND degrade both map to a raise) — the
@@ -773,8 +789,36 @@ class SubstrateCoordinatorSession:
         """True iff the coordinator's recorded hash equals ``content_hash`` — the
         token-identity signal that a byte-identical peer already carried this
         writer's intended content to the coordinator (so the bump is complete).
-        A failure to tell raises ``unknown`` (see :meth:`pre_read`)."""
-        return not self.pre_read(artifact_ref, content_hash, unknown=unknown).hash_differs
+        False only when it records other content.
+
+        The pre-read alone cannot answer this: it reports no difference both
+        for content that matches and for a key it records no content for. The
+        basis check tells those apart, so it is asked at the version the
+        pre-read reports. It compares hashes as text, so once it has said there
+        IS a record that differs, the pre-read's comparison by value decides. A
+        failure to tell raises ``unknown``: a failed pre-read (see
+        :meth:`pre_read`), no content recorded, a version that moved in
+        between, or a coordinator that does not serve the check (one older
+        than 0.17.0 answers 404)."""
+        read = self.pre_read(artifact_ref, content_hash, unknown=unknown)
+        member = {
+            "path": artifact_ref, "name_kind": _NAME_KIND, "version": read.version, "content_hash": content_hash,
+        }
+        try:
+            answer = self._post("/basis/check", {"session_id": self._session_id, "basis": [member]}, unknown=unknown)
+        except unknown as exc:
+            if type(exc) is not unknown:
+                raise
+            raise unknown(
+                f"the coordinator did not answer the check of whether it records these bytes ({exc}); "
+                "one older than 0.17.0, and the Claude Code plugin's, do not serve it"
+            ) from (exc.__cause__ or exc)
+        verdict = _one_member_verdict(answer)
+        if verdict == ANSWER_PROCEED:
+            return True
+        if verdict == BASIS_MEMBER_CONTENT_DIFFERS:
+            return not read.hash_differs
+        raise unknown(f"the coordinator cannot say whether it records these bytes ({verdict})")
 
     def _post(
         self, endpoint_path: str, payload: dict, *, unknown: type[CoherenceError]

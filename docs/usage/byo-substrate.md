@@ -384,6 +384,11 @@ failing, not losing answers: stop and report it.
 If `reacquire()` raises `KeyError`, the row or object is gone. Creating it is your
 decision; the last row of the table above says how.
 
+`commit()` also raises this when a re-read found your bytes in the store and the
+coordinator cannot say whether it records them: it holds no content for the key,
+or it does not serve that check (one older than 0.17.0, and the Claude Code
+plugin's). The message then says `The change is made`.
+
 Nothing repairs the coordinator's half. If the store has the write and the
 coordinator never recorded it, the next `read()` or `commit()` of an artifact in
 strict mode raises `ViewWedged`, as its row says. Under a warn policy nothing

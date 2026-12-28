@@ -3498,15 +3498,14 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
 # two forms invites the same misreading that produced the problem. A fence
 # answer has exactly two forms and one vocabulary.
 #
-# THE LEG THIS SURFACE EXISTS FOR. The in-process wrapper
-# (``adapters.effect_gate``) passes ``content_claim_present=True``
-# unconditionally and says so at the site: the pre-read WIRE carries
-# ``hash_differs`` -- a comparison -- and never the coordinator's RECORDED
-# hash, so "the claim matches" and "there is no claim at all" arrive there as
-# one value. This route reads the registry, so it can tell them apart, and
-# ``coordinator_holds_content_claim`` is what it asks. Passing ``True`` here
-# would silently reproduce the very admit this route was built to close, on
-# the one surface able to close it.
+# THE LEG THIS SURFACE WAS BUILT FOR. ``hash_differs`` on the pre-read is a
+# comparison, and never the coordinator's RECORDED hash, so "the claim matches"
+# and "there is no claim at all" are one value there. This route reads the
+# registry, so it can tell them apart, and ``coordinator_holds_content_claim``
+# is what it asks. The in-process wrapper (``adapters.effect_gate``) learns the
+# same thing from the pre-read's ``registration``, which is null for a row with
+# no claim, and holds the same files. Passing ``True`` here would silently
+# reproduce the very admit this route was built to close.
 #
 # PURE QUERY (R7). Nothing below grants, re-grants, registers, heartbeats,
 # marks, pops or records. The pre-read path does all six around the same
@@ -3736,10 +3735,9 @@ def _effect_fence_comparands(
         # A peer's pessimistic write-acquire ends a holder's grant while moving
         # NEITHER comparand, so this is the only leg that can see it.
         grant_did_not_stand=not decision.holds_valid_grant,
-        # THE LEG ONLY THIS SURFACE CAN ANSWER. ``None``, ``""`` and the all-f
-        # launch-gate sentinel are three spellings of "nothing was recorded";
-        # the core normaliser owns which is which. Hard-coding ``True`` here
-        # (the honest in-process limit) would admit every no-claim artifact.
+        # ``None``, ``""`` and the all-f launch-gate sentinel are three spellings
+        # of "nothing was recorded"; the core normaliser owns which is which.
+        # Hard-coding ``True`` here would admit every no-claim artifact.
         content_claim_present=coordinator_holds_content_claim(artifact.content_hash),
     )
 
