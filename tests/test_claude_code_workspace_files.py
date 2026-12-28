@@ -574,7 +574,8 @@ def test_an_owner_and_group_the_system_cannot_name_are_not_copied(
 ) -> None:
     """In a container, ``65534`` can stand for a user and a group of the host
     that have no number there. Giving the file to ``65534`` would work, and give
-    it to the container's own ``nobody``."""
+    it to the container's own ``nobody``. No setting to read means the default."""
+    monkeypatch.setattr(workspace_files, "_KERNEL_SETTINGS", root / "absent")
     (root / "a" / "b" / "f.md").chmod(0o640)
     fake = _OwnerFake(monkeypatch, grants="user group", old=(65534, 65534))
 
