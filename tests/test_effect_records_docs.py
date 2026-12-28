@@ -552,6 +552,12 @@ def test_the_guide_says_how_an_input_with_no_generation_gets_one(guide: str) -> 
         "names them is refused `effect_basis_stale`: from any session when it passes the `registration` that answer "
         "reported, and without one only from the session that read."
     ) in _normalized(guide)
+    assert (
+        "Because the check compared the bytes, a `proceed` also settles a read whose `generation` is `None`: the "
+        "rule to build no member from it is for a begin without this check. Here `path` must be the file's own path "
+        "from the volume's root, since `check_basis`, unlike a read or a begin, follows no link and takes no "
+        "absolute path; the member `read_for_basis` returns already names the file so."
+    ) in _normalized(guide)
 
 
 def test_the_guide_lists_what_a_begin_does_not_see_of_a_read(guide: str) -> None:
@@ -560,6 +566,7 @@ def test_the_guide_lists_what_a_begin_does_not_see_of_a_read(guide: str) -> None
     listed = [_normalized(item) for item in re.split(r"\n- ", section.split("\n\nTo have the bytes", 1)[0])[1:]]
     assert listed == [
         "a member with no registration that another volume or process passes;",
+        "a member that carries the registration of another read: pass the one the same read reported;",
         "a file the coordinator holds no content for, whose reads it cannot compare "
         "(see [What the basis check does not do](#what-the-basis-check-does-not-do));",
         "bytes that came from anywhere but this volume's reads.",

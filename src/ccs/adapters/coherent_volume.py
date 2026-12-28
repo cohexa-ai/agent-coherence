@@ -4722,7 +4722,9 @@ class CoherentVolume:
             outcome = _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
             if isinstance(outcome, EffectBeginRefused):
                 for member in outcome.stale_members:
-                    self._unconfirmed_reads.refused(self._key_of(member.path), member.version)
+                    self._unconfirmed_reads.refused(
+                        self._key_of(member.path), member.version, member.registration
+                    )
             return _stale_as_passed(outcome, passed_as)
 
     def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:

@@ -12,6 +12,7 @@ the guide lists it.
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -43,14 +44,22 @@ def _sha(data: bytes) -> str:
 
 
 def test_a_mark_outlives_a_confirmed_read_until_a_begin_was_refused_for_it() -> None:
-    reads = UnconfirmedReads()
+    reads, sent = UnconfirmedReads(), unconfirmed_registration()
     reads.note("p", 2, differs=True, confirmed=False)
     reads.note("p", 2, differs=False, confirmed=True)
     assert reads.names("p", 2) and not reads.names("p", 3) and not reads.names("q", 2)
-    reads.refused("p", 2)
+    for registration in (None, str(uuid.uuid4())):
+        reads.refused("p", 2, registration)
+        reads.note("p", 2, differs=False, confirmed=True)
+        assert reads.names("p", 2), "refused for something else"
+    reads.refused("p", 2, sent)
     assert reads.names("p", 2)
     reads.note("p", 2, differs=False, confirmed=False)
     assert reads.names("p", 2)
+    reads.note("p", 2, differs=True, confirmed=False)
+    reads.note("p", 2, differs=False, confirmed=True)
+    assert reads.names("p", 2), "other bytes were read again after the refusal"
+    reads.refused("p", 2, sent)
     reads.note("p", 2, differs=False, confirmed=True)
     assert not reads.names("p", 2)
 
@@ -212,18 +221,19 @@ def test_every_unconfirmed_input_of_a_full_basis_is_listed_and_a_sound_one_is_no
 ) -> None:
     """A basis may name one registration only once, so 64 such reads need 64."""
     names = [f"data/{number:02}.md" for number in range(64)]
-    for name in names:
+
+    def member(name: str) -> EffectBasisMember:
+        # Edited and read right after its own commit: a managed file's edit is
+        # returned only for a few seconds, however long 64 of them take.
         (root / name).write_bytes(b"base\n")
         vol.read(name)
         vol.write(name, b"mine\n")
-
-    def member(name: str) -> EffectBasisMember:
+        if name != names[0]:
+            (root / name).write_bytes(b"outside\n")
         _data, version, generation = vol.read_with_version_generation(name, want_registration=True)
         return EffectBasisMember(
             name, version, owner_generation=generation, registration=vol.last_read_registration)
 
-    for name in names[1:]:
-        (root / name).write_bytes(b"outside\n")
     members = [member(name) for name in names]
     outcome = vol.effect_begin("k", payload_digest=DIGEST, basis_members=members)
     assert outcome == EffectBeginRefused("effect_basis_stale", stale_members=tuple(members[1:]))
@@ -250,11 +260,11 @@ def test_the_ways_back_the_guide_gives_admit_the_file_again(
     assert isinstance(_begin(vol, _recipe(vol)[1]), EffectBeginAdmitted)
 
 
-def _run_the_guides_checked_begin(volume: CoherentVolume) -> object:
+def _run_the_guides_checked_begin(volume: CoherentVolume, path: str = FILE) -> object:
     """The guide's code block, as printed. ``None`` when its check held."""
     text = (Path(__file__).resolve().parents[1] / "docs/guide.md").read_text(encoding="utf-8")
     (block,) = [part.split("```")[0] for part in text.split("```python\n")[1:] if "volume.check_basis([used])" in part]
-    names: dict = {"volume": volume, "path": FILE, "key": "k", "payload_digest": DIGEST}
+    names: dict = {"volume": volume, "path": path, "key": "k", "payload_digest": DIGEST}
     exec(compile(block, "guide", "exec"), names)
     return names.get("outcome")
 
@@ -266,6 +276,97 @@ def test_the_guides_checked_begin_holds_for_other_bytes_and_admits_the_right_one
     assert _run_the_guides_checked_begin(vol) is None
     (root / FILE).write_bytes(b"mine\n")
     assert isinstance(_run_the_guides_checked_begin(vol), EffectBeginAdmitted)
+
+
+def test_a_checked_begin_settles_a_read_with_no_generation(root: Path, vol: CoherentVolume) -> None:
+    peer = CoherentVolume(root, managed=("data/**",), config=CFG)
+    try:
+        vol.read(FILE)
+        peer.read(FILE)
+        peer.write(FILE, b"peer\n")
+        data, _version, generation = vol.read_with_version_generation(FILE)
+        assert (data, generation) == (b"peer\n", None)
+        assert isinstance(_run_the_guides_checked_begin(vol), EffectBeginAdmitted)
+    finally:
+        peer.close()
+
+
+def test_a_checked_begin_takes_the_files_own_path(root: Path, vol: CoherentVolume) -> None:
+    vol.read(FILE)
+    link = root / "data" / "link.md"
+    link.symlink_to(root / FILE)
+    assert _run_the_guides_checked_begin(vol, "data/link.md") is None
+    with pytest.raises(ValueError, match="relative"):
+        _run_the_guides_checked_begin(vol, str(root / FILE))
+    _data, member = vol.read_for_basis("data/link.md")
+    assert member.path == FILE and vol.check_basis([member]).answer == "proceed"
+    assert isinstance(_run_the_guides_checked_begin(vol), EffectBeginAdmitted)
+
+
+def test_a_refusal_for_another_reason_does_not_clear_the_way(
+    root: Path, vol: CoherentVolume, coordinator_kind: str
+) -> None:
+    """A sound member of the same version, refused because the volume gave its
+    grant back, says nothing about the read of other bytes."""
+    vol.read(FILE)
+    vol.write(FILE, b"mine\n")
+    _data, sound = _recipe(vol)
+    vol.release(FILE)
+    (root / FILE).write_bytes(b"outside\n")
+    data, other_bytes = _version_only(vol)
+    assert data == b"outside\n" and other_bytes.version == sound.version
+    assert isinstance(_begin(vol, sound), EffectBeginRefused)
+    (root / FILE).write_bytes(b"mine\n")
+    assert vol.read(FILE) == b"mine\n"
+    assert isinstance(_begin(vol, other_bytes), EffectBeginRefused)
+
+
+def test_a_read_that_did_not_ask_reports_no_registration(root: Path, vol: CoherentVolume) -> None:
+    _write_then_edit_outside(root, vol)
+    assert _generation_only(vol)[0] == b"outside\n"
+    assert vol.last_read_registration is None
+
+
+@pytest.mark.parametrize("spelled", [str.upper, "{}\n".format], ids=["upper-case", "newline"])
+def test_a_version_recorded_with_another_spelling_of_the_hash_reads_as_its_content(
+    root: Path, vol: CoherentVolume, spelled: Callable[[str], str]
+) -> None:
+    """The hook routes record a hash as sent. Compared as text, every read of
+    such a version would look like other bytes, and no reading again would
+    clear it."""
+    peer = CoherentVolume(root, managed=("data/**",), config=CFG)
+    try:
+        peer.read(FILE)
+        body = {"session_id": peer._session_id, "path": FILE, "expected_version": 1}
+        (root / FILE).write_bytes(b"peer\n")
+        assert peer._post("/hooks/post-edit-cas", {**body, "content_hash": spelled(_sha(b"peer\n"))})["ok"]
+        for read in (_recipe, _version_only):
+            data, member = read(vol)
+            assert (data, member.version) == (b"peer\n", 2)
+            assert isinstance(_begin(vol, member, key=read.__name__), EffectBeginAdmitted)
+        assert vol.read_for_basis(FILE)[1].version == 2
+    finally:
+        peer.close()
+
+
+def test_a_begin_does_not_see_a_member_with_the_registration_of_another_read(
+    root: Path, vol: CoherentVolume
+) -> None:
+    _write_then_edit_outside(root, vol)
+    (root / FILE).write_bytes(b"mine\n")
+    _data, sound = _recipe(vol)
+    (root / FILE).write_bytes(b"outside\n")
+    _data, other_bytes = _version_only(vol)
+    mixed = EffectBasisMember(FILE, other_bytes.version, registration=sound.registration)
+    assert isinstance(_begin(vol, other_bytes, key="as read"), EffectBeginRefused)
+    assert isinstance(_begin(vol, mixed), EffectBeginAdmitted)
+
+
+def test_a_begin_does_not_see_bytes_that_no_read_of_the_volume_returned(root: Path, vol: CoherentVolume) -> None:
+    _data, member = _recipe(vol)
+    (root / FILE).write_bytes(b"outside\n")
+    assert (root / FILE).read_bytes() != _data
+    assert isinstance(_begin(vol, member), EffectBeginAdmitted)
 
 
 def test_a_begin_does_not_see_a_member_with_no_registration_from_another_volume(
@@ -419,8 +520,11 @@ def _upper(desk, who, data):
 def test_a_hash_in_the_other_case_is_the_same_bytes(desk):
     who, _ = _fresh(desk)
     answer = _upper(desk, who, b"base\n")
-    assert answer["hash_differs"] and uuid.UUID(answer["registration"]).version == 4
+    assert "hash_differs" not in answer and uuid.UUID(answer["registration"]).version == 4
+    desk.post(who, "/hooks/pre-read", path=FILE, content_hash=_sha(b"base\n") + "\n")
     assert desk.begin(who, {"path": FILE, "version": 1})["ok"]
+    assert "hash_differs" in _upper(desk, who, b"outside\n")
+    assert not desk.begin(who, {"path": FILE, "version": 1}, key="other bytes")["ok"]
 
 
 def test_a_row_that_records_no_content_leaves_no_mark(desk):
@@ -442,6 +546,69 @@ def test_a_flagged_answer_is_refused_after_the_version_moved_and_the_file_was_re
     member = {"path": path, "version": answer["summary"]["current_version"]}
     assert member["version"] == 2 and not desk.begin(who, member)["ok"]
     assert not desk.begin(who, {**member, "registration": answer["registration"]})["ok"]
+
+
+def test_a_read_that_finishes_late_does_not_replace_a_newer_mark(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One read is held between its look at version 1 and its note, while a peer
+    commits version 2 and the session reads other bytes at it."""
+    who, path = _fresh(desk)
+    looked, go_on = threading.Event(), threading.Event()
+    real = server_module.decide_tracked_read
+
+    def hold_the_first(*args, **kwargs):
+        decision = real(*args, **kwargs)
+        if not looked.is_set():
+            looked.set()
+            assert go_on.wait(30)
+        return decision
+
+    monkeypatch.setattr(server_module, "decide_tracked_read", hold_the_first)
+    late = threading.Thread(target=desk.read, args=(who, b"outside\n"))
+    late.start()
+    try:
+        assert looked.wait(30)
+        peer = _claimed(desk.client)
+        desk.read(peer, b"base\n")
+        assert desk.post(peer, "/hooks/post-edit-cas", path=path, expected_version=1, content_hash=_sha(b"p\n"))["ok"]
+        assert desk.read(who, b"outside\n")["summary"]["hash_differs"]
+    finally:
+        go_on.set()
+        late.join(30)
+    assert not late.is_alive()
+    assert desk.begin(who, {"path": path, "version": 2})["reason"] == "effect_basis_stale"
+
+
+def test_a_refusal_for_a_moved_generation_does_not_clear_the_way(desk: _Desk) -> None:
+    who, path = _fresh(desk)
+    sound = desk.read(who, b"base\n", want_owner_generation=True, want_registration=True)
+    desk.read(who, b"outside\n")
+    peer = _claimed(desk.client)
+    desk.read(peer, b"base\n")
+    desk.post(peer, "/hooks/pre-edit", path=path)
+    desk.post(peer, "/hooks/session-stop")
+    member = {"path": path, "version": 1}
+    held = {**member, "owner_generation": sound["owner_generation"], "registration": sound["registration"]}
+    assert desk.begin(who, held)["reason"] == "effect_basis_stale"
+    desk.read(who, b"base\n")
+    assert desk.begin(who, member)["reason"] == "effect_basis_stale"
+
+
+def test_an_answer_from_the_keys_record_does_not_clear_the_way(desk: _Desk) -> None:
+    who, path = _fresh(desk)
+    member = {"path": path, "version": 1}
+    assert desk.begin(who, member, key="old")["ok"]
+    desk.read(who, b"outside\n")
+    assert desk.begin(who, member, key="old")["reason"] == "effect_outcome_unknown"
+    desk.read(who, b"base\n")
+    assert desk.begin(who, member, key="new")["reason"] == "effect_basis_stale"
+
+
+def test_a_subagents_read_of_other_bytes_counts_for_its_session(desk: _Desk) -> None:
+    who, path = _fresh(desk)
+    desk.read(who, b"outside\n", agent_id="sub-1")
+    assert desk.begin(who, {"path": path, "version": 1})["reason"] == "effect_basis_stale"
 
 
 def test_a_read_that_sent_no_hash_neither_marks_nor_clears(desk: _Desk) -> None:

@@ -2427,21 +2427,28 @@ class CoordinatorHTTPServer:
         self, session: UUID, artifact: Artifact, content_hash: str | None, *, observed: bool
     ) -> None:
         """Remember whether ``session`` read ``artifact`` with bytes that are
-        not its recorded content. A read with no hash says nothing."""
+        not its recorded content. A read with no hash says nothing.
+
+        Reads of one session can finish out of order, one the deadline cut
+        short among them, so a read of an earlier version than the marked one
+        changes nothing. A row's version only rises, and a file registered
+        again is another row."""
+        source = (session, artifact.id)
         differs = _read_other_bytes(artifact, content_hash)
         confirmed = observed and content_hash is not None and not differs
         with self._unconfirmed_reads_lock:
-            self._unconfirmed_reads.note(
-                (session, artifact.id), artifact.version, differs=differs, confirmed=confirmed
-            )
+            marked = self._unconfirmed_reads.marked_version(source)
+            if marked is not None and marked > artifact.version:
+                return
+            self._unconfirmed_reads.note(source, artifact.version, differs=differs, confirmed=confirmed)
 
     def is_unconfirmed_read(self, session: UUID, artifact_id: UUID, version: int) -> bool:
         with self._unconfirmed_reads_lock:
             return self._unconfirmed_reads.names((session, artifact_id), version)
 
-    def note_begin_refused(self, session: UUID, artifact_id: UUID, version: int) -> None:
+    def note_begin_refused(self, session: UUID, artifact_id: UUID, member: EffectBasisMember) -> None:
         with self._unconfirmed_reads_lock:
-            self._unconfirmed_reads.refused((session, artifact_id), version)
+            self._unconfirmed_reads.refused((session, artifact_id), member.version, member.registration)
 
     def arm_stale_read_recovery(self, agent_id: UUID, artifact_id: UUID) -> None:
         """#514: record that a strict stale-read deny was sent to this pair, so
@@ -4627,7 +4634,7 @@ def _act_effect_begin(
     if isinstance(outcome, EffectBeginRefused):
         for stale in outcome.stale_members:
             if (artifact_id := rows.get(stale)) is not None:
-                coordinator.note_begin_refused(call.identity, artifact_id, stale.version)
+                coordinator.note_begin_refused(call.identity, artifact_id, stale)
     return _begin_answer(outcome, sent)
 
 
@@ -5945,16 +5952,21 @@ def _is_hook_read(body: dict) -> bool:
     return not any(field in body for field in _NOT_A_HOOK_READ_FIELDS)
 
 
+def _is_same_hash(sent: str, recorded: str) -> bool:
+    """Whether two content hashes name the same bytes. Compared by value: the
+    request door takes a hash in either case and with a trailing newline, and
+    the hook routes record it as sent."""
+    return sent.strip().lower() == recorded.strip().lower()
+
+
 def _read_other_bytes(artifact: Artifact, content_hash: str | None) -> bool:
     """Whether a read hashed bytes other than the recorded content. Not the
-    answer's ``hash_differs``, which compares text: the request door takes a
-    hash in either case and with a trailing newline, and the stale arm flags a
-    row that records no content. Neither says the bytes are other bytes, and a
-    refusal on either would never clear by reading again."""
+    answer's ``hash_differs``: the stale arm also flags a row that records no
+    content, which says nothing about the bytes."""
     recorded = artifact.content_hash
     if content_hash is None or not coordinator_holds_content_claim(recorded):
         return False
-    return content_hash.strip().lower() != recorded.strip().lower()
+    return not _is_same_hash(content_hash, recorded)
 
 
 def _reported_registration(snapshot: Artifact | None, content_hash: str | None) -> str | None:
@@ -5983,10 +5995,9 @@ def _reads_the_recorded_bytes(artifact: Artifact, content_hash: str | None) -> b
     holds no content to compare with. A missing hash -- the file is gone -- is
     not the recorded content. One rule for a stale-arm read acknowledging the
     write that made it stale and for a strict reader being admitted (#514)."""
-    return (
-        not coordinator_holds_content_claim(artifact.content_hash)
-        or content_hash == artifact.content_hash
-    )
+    if not coordinator_holds_content_claim(artifact.content_hash):
+        return True
+    return content_hash is not None and _is_same_hash(content_hash, artifact.content_hash)
 
 
 def _regrant_unless_overtaken(
@@ -11155,14 +11166,14 @@ def decide_tracked_read(
     fresh_hash_differs = bool(
         caller_content_hash
         and coordinator_holds_content_claim(artifact.content_hash)
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
     # The STALE arm's mismatch predicate: the same comparison MINUS the
     # no-claim exclusion. Kept separate on purpose (see TrackedReadDecision).
     stale_hash_differs = bool(
         caller_content_hash
         and artifact.content_hash
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
 
     if holds_valid_grant:

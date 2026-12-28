@@ -5586,7 +5586,7 @@ a hold.
 | `reason` | What it means | `recovery` | What to do |
 |---|---|---|---|
 | `basis_member_unmanaged` | the coordinator's policy does not track the path now (HTTP and `CoherentVolume` only) | `rederive` | track the path again (see [track and untrack](#status-track-and-untrack-commands)) or leave it out of the inputs, then read again and redo the work |
-| `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name | `rederive` | read the input again and redo the work |
+| `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name. Also when the member carries the registration of a read whose bytes were not the content recorded for that version | `rederive` | read the input again and redo the work. While the input holds an edit made outside the coordinator, commit that content through the coordinator or undo the edit first |
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
 | `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
@@ -6166,7 +6166,7 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
 | `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
-| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). From a `CoherentVolume` or over HTTP, it is also the answer when the read behind a member returned bytes that are not the content of the version it names. `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh. An input edited outside the coordinator stays refused until that content is committed through the coordinator or the edit is undone |
+| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). From a `CoherentVolume` or over HTTP, it is also the answer when the begin can tell that the read behind a member returned bytes that are not the content of the version it names: the member carries the registration that read reported, or it carries none and the same volume or session read it (see [From a `CoherentVolume`](#from-a-coherentvolume) for what a begin does not see). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh. While an input holds an edit made outside the coordinator, reading it again does not help: commit that content through the coordinator or undo the edit first |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
@@ -6294,6 +6294,8 @@ that read other bytes and later the right ones can refuse a sound member once;
 read again and begin again. A begin does not see these cases:
 
 - a member with no registration that another volume or process passes;
+- a member that carries the registration of another read: pass the one the same
+  read reported;
 - a file the coordinator holds no content for, whose reads it cannot compare
   (see [What the basis check does not do](#what-the-basis-check-does-not-do));
 - bytes that came from anywhere but this volume's reads.
@@ -6316,7 +6318,12 @@ if volume.check_basis([used]).answer == "proceed":
 ```
 
 The check also holds for a file with no recorded content. The begin then
-refuses a version that moved after the check.
+refuses a version that moved after the check. Because the check compared the
+bytes, a `proceed` also settles a read whose `generation` is `None`: the rule to
+build no member from it is for a begin without this check. Here `path` must be
+the file's own path from the volume's root, since `check_basis`, unlike a read
+or a begin, follows no link and takes no absolute path; the member
+`read_for_basis` returns already names the file so.
 
 The volume names each member's path as its reads name it, from its root and
 through any link, so a member built from the path you read reaches the row that

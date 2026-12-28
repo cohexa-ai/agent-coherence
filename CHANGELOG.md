@@ -116,9 +116,17 @@ policy does not cover, such as deletes and replication.
   the volume, or over HTTP the session, that read the other bytes; after it reads
   the right ones, that can refuse a sound member once, and reading again clears
   it. A member with only a path and a version is still accepted. Not refused: such
-  a member passed by another session, and a file the coordinator holds no content
-  for. The guide shows how to have the bytes themselves compared first, with
-  `check_basis`.
+  a member passed by another session, a member that carries the registration of
+  another read, and a file the coordinator holds no content for. The guide shows
+  how to have the bytes themselves compared first, with `check_basis`.
+- **A content hash sent or recorded in uppercase, or with a trailing newline, no
+  longer makes a read look like a read of other bytes.** The coordinator accepts
+  and records such a hash, and compared it as text: `POST /hooks/pre-read`
+  answered `"hash_differs": true` for the recorded bytes, a strict-mode read of
+  them was denied, and a `CoherentVolume` gave no confirmed version for the file
+  until the next commit. Both hashes are now compared by value. The hash is still
+  recorded as sent, so a basis check that names the content hash still holds for
+  such a version until a commit records the lowercase one.
 - **`CoherentVolume.get_effect_record()` raises `CoordinatorFailed` when the
   coordinator cut the read short or failed inside it.** It raised the base
   `CoherenceError`, so only the message said that the same read may be sent

@@ -6,7 +6,7 @@ version it reported.
 
 A version alone cannot say which read it came from, so an effect basis member
 that names one and no registration is judged by what its reader remembers. The
-volume and the coordinator each keep one of these, so the rule is one rule.
+volume and the coordinator each keep one of these.
 """
 
 from __future__ import annotations
@@ -24,14 +24,20 @@ def unconfirmed_registration() -> str:
     return str(UUID(int=randbits(61) + 1))
 
 
+def is_unconfirmed_registration(registration: str | None) -> bool:
+    """Whether ``registration`` is one :func:`unconfirmed_registration` gives."""
+    return registration is not None and UUID(registration).version is None
+
+
 class UnconfirmedReads:
     """The version each input was read at with bytes that were not its content.
 
     A later read that is confirmed does not clear a mark by itself: the caller
     may still hold the first read's bytes, and both reads name the same version.
-    It clears once a begin was refused for the mark, since the caller was then
-    told to read again. A mark at another version says nothing, so a commit of
-    the input needs no clearing.
+    It clears once a begin was refused for such a read, since the caller was then
+    told to read again; a refusal for any other reason says nothing about it. A
+    mark at another version says nothing, so a commit of the input needs no
+    clearing.
     """
 
     def __init__(self) -> None:
@@ -43,9 +49,15 @@ class UnconfirmedReads:
         elif confirmed and self._marks.get(source) == (version, True):
             del self._marks[source]
 
-    def names(self, source: Hashable, version: int) -> bool:
-        return self._marks.get(source, (None, False))[0] == version
+    def marked_version(self, source: Hashable) -> int | None:
+        mark = self._marks.get(source)
+        return None if mark is None else mark[0]
 
-    def refused(self, source: Hashable, version: int) -> None:
-        if self.names(source, version):
+    def names(self, source: Hashable, version: int) -> bool:
+        return self.marked_version(source) == version
+
+    def refused(self, source: Hashable, version: int, registration: str | None) -> None:
+        """A begin was refused for a member at ``version`` that the store was
+        given with ``registration``."""
+        if is_unconfirmed_registration(registration) and self.names(source, version):
             self._marks[source] = (version, True)
