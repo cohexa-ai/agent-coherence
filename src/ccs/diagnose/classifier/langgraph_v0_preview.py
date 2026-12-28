@@ -215,13 +215,15 @@ class ClassifierVerdict:
 
 
 def build_key_index(
-    keys: Sequence[str], *, scope: str = DEFAULT_SCOPE
+    keys: Sequence[str], *, scope: str | tuple[str, ...] = DEFAULT_SCOPE
 ) -> dict[str, uuid.UUID]:
     """Build the ``name → UUID`` index used by :func:`classify`.
 
-    Mirrors the derivation in :class:`ccs.diagnose.callback.DiagnoseCallback`.
+    Mirrors the derivation in :class:`ccs.diagnose.callback.DiagnoseCallback`,
+    which reads a state key as ``str(key)``: pass the ``scope`` the callback was
+    built with.
     """
-    return {key: artifact_uuid(scope, key) for key in keys}
+    return {key: artifact_uuid(scope, str(key)) for key in keys}
 
 
 # -------------------------------------------------------------------- #
@@ -429,7 +431,7 @@ def _resolve_key_index(
     if key_index:
         candidate.update(key_index)
     for name in (*overrides.track, *overrides.ignore):
-        candidate.setdefault(name, artifact_uuid(DEFAULT_SCOPE, name))
+        candidate.setdefault(name, artifact_uuid(DEFAULT_SCOPE, str(name)))
 
     observed_uuids = _observed_artifact_uuids(events)
     return {name: aid for name, aid in candidate.items() if aid in observed_uuids}
