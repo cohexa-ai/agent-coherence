@@ -369,33 +369,30 @@ policy does not cover, such as deletes and replication.
   with Python's error on stderr. The guide and the module's docstring now also
   say that a reader that leaves before the report ends may already hold the
   start of it, so a script discards stdout on any exit but `0`.
-
-### Security
-
-- **An artifact id now keeps each scope label and the key apart.** `CCSStore`
-  derives an item's artifact id from each label of its scope (`namespace[1:]`)
-  and from the key. `artifact_uuid`, `DiagnoseCallback(scope=)` and
-  `build_key_index(scope=)` now also take the labels as a tuple.
-  A pair whose labels and key are all non-empty and without `:` keeps its id,
-  apart from the string subclasses described below. Any other pair, such as one
-  with the state key `plan:v1`, gets a new id from a versioned form that
-  length-prefixes each label and the key; a `CCSStore` item of such a pair also
-  gets a new name, which appears in `record_to` manifests and basis member
-  paths. A string subclass is now read by its string value, so a `(str, Enum)`
-  member passed to `artifact_uuid`, used as a scope of `DiagnoseCallback` or
-  `build_key_index`, or used as a key in `CCSStore.batch` gets the id of its
-  value, and in `CCSStore` the name of its value. This changes the id of a
-  member that formats differently from its value. `DiagnoseCallback` and
-  `build_key_index` still read a graph's state key as `str(key)`.
-  An id that changed no longer matches one recorded before the upgrade, or
-  computed by a process on an earlier release: in a `state_log`, a
-  `content_audit_log`, a `record_to` trace or a `ccs-diagnose` report.
-  `artifact_uuid` still reads a string scope as `:`-separated labels; pass the
-  tuple when a label may contain `:`. It raises `TypeError` for a scope that is
-  neither a string nor a tuple and for a key or label that is not a string. So
-  does a `PutOp` that stores a value under a non-string key in
-  `CCSStore.batch`. A `DiagnoseCallback` raises when it is built with a scope
-  that `artifact_uuid` refuses.
+- **An agent that deletes a `CCSStore` item reads the new value once the item
+  is put back.** When another agent put the same namespace and key again, the
+  deleting agent's `get()` still answered from its cached copy of the old item:
+  always under `lazy`, the default, and until that copy expired under `lease`
+  and `access_count`. A delete now drops every agent's cached copy, the
+  deleting agent's included, and also the copy of an agent whose write grant
+  crash recovery had already reclaimed.
+- **An agent whose grant crash recovery reclaimed reads what others write
+  afterwards.** The reclaim left the agent's cached copy in use, and no later
+  write by another agent invalidated it. The agent kept reading its old value:
+  until it wrote the item itself under `lazy`, the default, and until the copy
+  expired under `lease` and `access_count`. On a default `CCSStore` it took an
+  agent that was the only one with a current copy of an item, such as its writer
+  before anyone else read it, and that then stayed silent for at least 120 store
+  operations or kept reading its copy for at least 900. A reclaim now drops that
+  agent's copy, so its next read fetches. This applies to `CCSStore`,
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed those writes; it now
+  returns `True` from the reclaim until the agent next reads or changes the
+  session, whether or not another agent wrote. `SimulationEngine` runs the same
+  sweep and drops the copy too, so a run with crash recovery on no longer counts
+  stale reads that a reclaim caused. For its `blind` strategy, a benchmark floor
+  that never refetches, it now counts every read of an old version as stale; it
+  left out the reads of a copy already marked invalid.
 - **A substrate `commit()` no longer answers "no write landed" about a write
   that may have landed.** `CoordinatedSubstrate.commit()` raised
   `CasVersionConflict` in three cases where the store had taken the write, or
@@ -425,13 +422,33 @@ policy does not cover, such as deletes and replication.
   - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
     timeout, a deadlock or a serialization failure, where it returned
     `CasUnknown`: the server rolled the write back.
-- **An agent that deletes a `CCSStore` item reads the new value once the item
-  is put back.** When another agent put the same namespace and key again, the
-  deleting agent's `get()` still answered from its cached copy of the old item:
-  always under `lazy`, the default, and until that copy expired under `lease`
-  and `access_count`. A delete now drops every agent's cached copy, the
-  deleting agent's included, and also the copy of an agent whose write grant
-  crash recovery had already reclaimed.
+
+### Security
+
+- **An artifact id now keeps each scope label and the key apart.** `CCSStore`
+  derives an item's artifact id from each label of its scope (`namespace[1:]`)
+  and from the key. `artifact_uuid`, `DiagnoseCallback(scope=)` and
+  `build_key_index(scope=)` now also take the labels as a tuple.
+  A pair whose labels and key are all non-empty and without `:` keeps its id,
+  apart from the string subclasses described below. Any other pair, such as one
+  with the state key `plan:v1`, gets a new id from a versioned form that
+  length-prefixes each label and the key; a `CCSStore` item of such a pair also
+  gets a new name, which appears in `record_to` manifests and basis member
+  paths. A string subclass is now read by its string value, so a `(str, Enum)`
+  member passed to `artifact_uuid`, used as a scope of `DiagnoseCallback` or
+  `build_key_index`, or used as a key in `CCSStore.batch` gets the id of its
+  value, and in `CCSStore` the name of its value. This changes the id of a
+  member that formats differently from its value. `DiagnoseCallback` and
+  `build_key_index` still read a graph's state key as `str(key)`.
+  An id that changed no longer matches one recorded before the upgrade, or
+  computed by a process on an earlier release: in a `state_log`, a
+  `content_audit_log`, a `record_to` trace or a `ccs-diagnose` report.
+  `artifact_uuid` still reads a string scope as `:`-separated labels; pass the
+  tuple when a label may contain `:`. It raises `TypeError` for a scope that is
+  neither a string nor a tuple and for a key or label that is not a string. So
+  does a `PutOp` that stores a value under a non-string key in
+  `CCSStore.batch`. A `DiagnoseCallback` raises when it is built with a scope
+  that `artifact_uuid` refuses.
 - **A committed policy file is read with a size cap, and the text built from
   it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
   and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a

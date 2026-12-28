@@ -1155,6 +1155,31 @@ def test_ccsstore_recover_checkpoint_restore_flow() -> None:
     assert store.core.registry.last_heartbeat_tick(agent_id) == 51
 
 
+@pytest.mark.parametrize("strategy", ["lazy", "lease", "access_count", "eager"])
+def test_a_writer_reclaimed_for_silence_reads_the_peers_put(strategy: str) -> None:
+    log: list[dict] = []
+    store = _store(strategy, state_log=log.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    for tick in range(200):  # planner is silent past the default heartbeat timeout
+        _put(store, ("other", "elsewhere"), "note", {"tick": tick})
+    assert "reclaim_heartbeat" in {entry["trigger"] for entry in log}
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
+def test_a_writer_reclaimed_for_max_hold_reads_the_peers_put() -> None:
+    log: list[dict] = []
+    store = _store(state_log=log.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    for _ in range(1000):  # past the default max hold; each read is a heartbeat
+        _get(store, ("planner", "shared"), "plan")
+    assert "reclaim_max_hold" in {entry["trigger"] for entry in log}
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
 def test_ccsstore_flag_off_heartbeat_noop() -> None:
     # Explicit enabled=False: post-v0.9.0 the bare default is enabled, so the
     # "flag off" contract requires opting out explicitly.
