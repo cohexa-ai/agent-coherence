@@ -2479,6 +2479,44 @@ volume needs read permission on the root and on every directory on a file's
 path: one you may search but not list answers `PermissionError`. See
 [Coordinator state through a `CoherentVolume`](security.md#coordinator-state-through-a-coherentvolume).
 
+**A write keeps a file's permission bits.** Every write replaces the file with a
+new one, which gets the old one's read, write and execute bits before any
+content goes in. A script stays executable, a read-only file stays read-only
+and a file with mode `0600` keeps that mode. This holds for `write()`,
+`write_cas()`, `write_cas_at()`, `commit_if_basis()`, `atomic_publish()` and the
+MCP server's `swg_write` and `swg_write_cas`. A file that a write creates gets
+mode `0644` less the process's umask.
+
+A write also keeps the file's group and owner where the system allows it:
+
+- **Group.** A user can give a file only to a group they belong to. When the
+  group cannot be kept, the new file's group and everyone else get only the bits
+  that both had, so `0640` becomes `0600`.
+- **Owner.** Only a privileged process, such as root in a container, can keep
+  another user as the owner. Otherwise the new file belongs to the user who
+  wrote it, and a file with mode `0600` is then closed to its old owner.
+
+In a container, Linux shows every user or group of the host that has no number
+there as the same number, by default `65534` (`nobody`). A write never gives a
+file to that number: such an owner or group is kept only when the new file
+already shows it.
+
+A write does not keep access control lists, extended attributes, or the
+set-user-ID and set-group-ID bits. The new file gets the access control list
+that its directory gives to new files; on macOS, that list can allow more than
+the mode shows. On Linux, when the old file has an access control list, the
+group bits of its mode are the most that the list gives any named user or
+group, not what the file's own group has. After a write, the file's group gets
+those bits.
+
+A mode that someone changes while a write is under way can be lost. A read-only
+file is not protected from a write through a volume, because replacing a file
+needs write permission on its directory only. When the old mode cannot be read
+or set, the write fails as it does on any other disk error, and the file stays
+as it was. A compare-and-swap write or a publish may already be recorded by
+then: once the cause is fixed, recover as after a `CommitUnconfirmed` (see
+[When the coordinator does not answer](#when-the-coordinator-does-not-answer)).
+
 `write()` returns a `WriteResult` (from `ccs.adapters.coherent_volume`). Its
 `disk_differs` is `True` when the coordinator reported, as it admitted the
 write's grant request, that the file held bytes it had not recorded, and the

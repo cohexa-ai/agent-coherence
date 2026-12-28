@@ -451,6 +451,19 @@ policy does not cover, such as deletes and replication.
     refused with a 412, said that no write was made although the first copy could
     have landed. If the object holds the restored bytes, it now reports the replaced
     content as `not_recorded`.
+- **A write through `CoherentVolume` keeps the file's permission bits.** Every
+  write replaced the file with a new one of mode `0644` less the umask, so a
+  script lost its execute bit. The new file now gets the old one's read, write
+  and execute bits before any content goes in, and its group and owner where the
+  system allows it. When the group cannot be kept, the new file's group and
+  everyone else get only the bits that both had. This applies to `write()`,
+  `write_cas()`, `write_cas_at()`, `commit_if_basis()`, `atomic_publish()` and
+  the MCP server's `swg_write` and `swg_write_cas`. A file that a write creates
+  still gets `0644` less the umask. A write keeps the mode it finds, so a file
+  whose mode an earlier write changed needs it set once more. When the old mode
+  cannot be read, or the system refuses to set it, the write now fails and the
+  file stays as it was. Access control lists, extended attributes and the
+  set-user-ID and set-group-ID bits are not kept.
 
 ### Security
 
