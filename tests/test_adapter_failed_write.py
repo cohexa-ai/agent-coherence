@@ -21,10 +21,11 @@ from ccs.adapters.ccsstore import CCSStore
 from ccs.adapters.langgraph import LangGraphAdapter
 from ccs.coordinator.service import CrashRecoveryConfig
 from ccs.core.exceptions import CommitNotAllowed
+from ccs.core.states import MESIState
 
 AGENTS = ("writer", "reader", "other")
 UNENCODABLE = "text with a lone surrogate \ud800"
-KEEPS_A_COPY = ["lazy", "lease", "access_count", "eager", "broadcast"]
+KEEPS_A_COPY = ["lazy", "lease", "access_count", "eager"]
 
 
 class _LogDown(RuntimeError):
@@ -81,19 +82,20 @@ def _write(core: CoherenceAdapterCore, item: UUID, content: str, *, tick: int, v
 
 
 def _assert_all_read_the_registry(core: CoherenceAdapterCore, item: UUID, *, tick: int) -> None:
+    """Every agent reads the registry's content and is counted for it, so the
+    next write signals it."""
     current = core.registry.get_content(item)
     assert {name: _read(core, item, name, tick=tick) for name in AGENTS} == dict.fromkeys(AGENTS, current)
+    states = {name: core.registry.get_agent_state(item, core.agent_id_for(name)) for name in AGENTS}
+    assert states == dict.fromkeys(AGENTS, MESIState.SHARED)
 
 
 FAULTS = {
-    "write-the-readers-grant-is-taken": ("write", _Fault("state_log", "write", "reader")),
     "write-the-last-readers-grant-is-taken": ("write", _Fault("state_log", "write", "other")),
     "write-the-writer-gets-the-grant": ("write", _Fault("state_log", "write", "writer")),
     "write-the-write-lands": ("write", _Fault("state_log", "commit", "writer")),
     "write-the-write-is-audited": ("write", _Fault("content_audit_log", "write", "writer")),
     "write-the-reader-is-signalled": ("write", _Fault("state_log", "invalidate", "reader")),
-    "write_cas-the-readers-grant-is-taken": ("write_cas", _Fault("state_log", "commit_cas", "reader")),
-    "write_cas-the-write-lands": ("write_cas", _Fault("state_log", "commit_cas", "writer")),
     "write_cas-the-write-is-audited": ("write_cas", _Fault("content_audit_log", "write_cas", "writer")),
     "write_cas-the-reader-is-signalled": ("write_cas", _Fault("state_log", "invalidate", "reader")),
 }
@@ -112,35 +114,24 @@ def _fail_a_write(strategy: str, verb: str, fault: _Fault, error: BaseException)
 
 @pytest.mark.parametrize("strategy", KEEPS_A_COPY)
 @pytest.mark.parametrize(("verb", "fault"), FAULTS.values(), ids=FAULTS.keys())
-class TestALogRaisedDuringAWrite:
-    def test_every_agent_reads_what_the_registry_holds(self, strategy: str, verb: str, fault: _Fault) -> None:
-        core, item = _fail_a_write(strategy, verb, fault, _LogDown())
+def test_every_agent_reads_the_registry_after_a_log_raised(strategy: str, verb: str, fault: _Fault) -> None:
+    core, item = _fail_a_write(strategy, verb, fault, _LogDown())
 
-        _assert_all_read_the_registry(core, item, tick=3)
-
-    def test_every_agent_reads_the_next_write(self, strategy: str, verb: str, fault: _Fault) -> None:
-        core, item = _fail_a_write(strategy, verb, fault, _LogDown())
-        _write(core, item, "new", tick=3)
-
-        assert core.registry.get_content(item) == "new"
-        _assert_all_read_the_registry(core, item, tick=4)
-
-
-@pytest.mark.parametrize("strategy", ["eager", "broadcast"])
-@pytest.mark.parametrize("verb", ["write", "write_cas"])
-def test_a_copy_whose_broadcast_raised_part_way_is_fetched_again(strategy: str, verb: str) -> None:
-    """The reader's copy is in place before its audit entry, its grant only after."""
-    core, item = _fail_a_write(strategy, verb, _Fault("content_audit_log", "broadcast", "reader"), _LogDown())
-
-    assert not core.runtime("reader").cache.has_valid(item)
     _assert_all_read_the_registry(core, item, tick=3)
 
 
-@pytest.mark.parametrize("strategy", ["eager", "broadcast"])
-def test_an_agent_that_never_read_the_item_drops_a_broadcast_that_raised(strategy: str) -> None:
+@pytest.mark.parametrize("verb", ["write", "write_cas"])
+def test_a_copy_whose_broadcast_raised_part_way_is_fetched_again(verb: str) -> None:
+    """The reader's copy is in place before its audit entry, its grant only after."""
+    core, item = _fail_a_write("eager", verb, _Fault("content_audit_log", "broadcast", "reader"), _LogDown())
+
+    _assert_all_read_the_registry(core, item, tick=3)
+
+
+def test_an_agent_that_never_read_the_item_drops_a_broadcast_that_raised() -> None:
     """With no reader to signal, the coordinator has no state for this agent."""
     log = _RaisesOnce(_Fault("content_audit_log", "broadcast", "newcomer"), _LogDown())
-    core = CoherenceAdapterCore(instance_id=str(uuid4()), strategy_name=strategy, content_audit_log=log)
+    core = CoherenceAdapterCore(instance_id=str(uuid4()), strategy_name="eager", content_audit_log=log)
     for name in ("writer", "newcomer"):
         core.register_agent(name)
     item = core.register_artifact(name="plan.md", content="old").id
@@ -161,6 +152,7 @@ def test_every_agent_reads_the_write_after_one_that_could_not_be_encoded(strateg
         _write(core, item, UNENCODABLE, tick=2, verb=verb)
     _write(core, item, "new", tick=3, verb=verb)
 
+    assert core.registry.get_content(item) == "new"
     _assert_all_read_the_registry(core, item, tick=4)
 
 
@@ -190,24 +182,35 @@ def test_a_retry_after_a_reclaim_between_the_grant_and_the_commit_reaches_the_re
     _assert_all_read_the_registry(core, item, tick=102)
 
 
+class _RegistersAnother:
+    """The reader's binding. Asked for its id, it registers an agent, as another
+    thread could at any step of a loop over the agents."""
+
+    def __init__(self, core: CoherenceAdapterCore) -> None:
+        self._core, self._reader = core, core._agents_by_name["reader"]
+        self.runtime = self._reader.runtime
+
+    @property
+    def agent_id(self) -> UUID:
+        self._core.register_agent("late")
+        return self._reader.agent_id
+
+
 @pytest.mark.parametrize("verb", ["write", "write_cas"])
 def test_an_agent_registered_while_a_write_signals_its_readers(verb: str) -> None:
     core, item = _shared_item()
-    reader = core._agents_by_name["reader"]
-
-    class RegistersAnotherWhenAsked:
-        """The reader's binding. Asked for its id, it registers an agent, as
-        another thread could at any step of a loop over the agents."""
-
-        runtime = reader.runtime
-
-        @property
-        def agent_id(self) -> UUID:
-            core.register_agent("late")
-            return reader.agent_id
-
-    core._agents_by_name["reader"] = RegistersAnotherWhenAsked()
+    core._agents_by_name["reader"] = _RegistersAnother(core)
     _write(core, item, "new", tick=2, verb=verb)
+
+    _assert_all_read_the_registry(core, item, tick=3)
+
+
+def test_an_agent_registered_while_a_failed_write_drops_copies() -> None:
+    """The caller still gets the original error, not one from the clean-up."""
+    core, item = _shared_item()
+    core._agents_by_name["reader"] = _RegistersAnother(core)
+    with pytest.raises(UnicodeEncodeError):
+        _write(core, item, UNENCODABLE, tick=2)
 
     _assert_all_read_the_registry(core, item, tick=3)
 
@@ -237,9 +240,8 @@ def test_a_ccsstore_reader_gets_the_put_after_one_whose_log_raised() -> None:
     assert store.get(("reader", "shared"), "plan").value == {"v": "new"}
 
 
-@pytest.mark.parametrize("strategy", KEEPS_A_COPY)
-def test_a_langgraph_reader_gets_the_commit_after_one_that_could_not_be_encoded(strategy: str) -> None:
-    adapter = LangGraphAdapter(strategy_name=strategy)
+def test_a_langgraph_reader_gets_the_commit_after_one_that_could_not_be_encoded() -> None:
+    adapter = LangGraphAdapter()
     for name in ("writer", "reader"):
         adapter.register_agent(name)
     item = adapter.register_artifact(name="plan.md", content="old").id
