@@ -211,6 +211,7 @@ class SimulationEngine:
                         current_tick=now,
                         heartbeat_timeout_ticks=self._crash_recovery.heartbeat_timeout_ticks,
                         max_hold_ticks=self._crash_recovery.max_hold_ticks,
+                        on_reclaim=self._drop_reclaimed_copy,
                     )
                 )
                 # SB-17 / TX-1 Unit 5 / R4: the session-liveness sweep is a NEW
@@ -639,6 +640,11 @@ class SimulationEngine:
         self._monitor.reset_stale_steps(agent_id=message.destination, artifact_id=signal.artifact_id)
         self._invalidations_delivered += 1
         self._monitor.validate_single_writer(self._registry.get_state_map(signal.artifact_id))
+
+    def _drop_reclaimed_copy(self, artifact_id: UUID, agent_id: UUID, _trigger: str) -> None:
+        """Tell the holder its grant is gone: no later write will signal it."""
+        self._runtime_by_agent[agent_id].handle_reclaim(artifact_id)
+        self._monitor.reset_stale_steps(agent_id=agent_id, artifact_id=artifact_id)
 
     def _apply_update(self, message: NetworkMessage) -> None:
         payload = message.payload

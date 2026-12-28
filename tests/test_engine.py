@@ -475,6 +475,33 @@ def test_busy_agent_during_sync_compute_is_falsely_reclaimed() -> None:
     assert engine._stable_grant_reclamations >= 1
 
 
+def test_a_reclaimed_agent_does_not_read_its_old_copy() -> None:
+    """The sweep drops the holder's copy: no later write would invalidate it."""
+    scenario = _failure_scenario(num_agents=2, duration=12)
+    scenario["crash_recovery"] = {
+        "enabled": True,
+        "heartbeat_timeout_ticks": 4,
+        "max_hold_ticks": 1000,
+    }
+    scenario["failure_events"] = [
+        {"tick": 1, "action": "busy", "agent": "agent_0", "until_tick": 10},
+    ]
+    engine = SimulationEngine(scenario, strategy_name="lazy", seed=1)
+    artifact_id = engine._artifact_ids[0]
+    holder, peer = (engine._agent_id_by_name[name] for name in ("agent_0", "agent_1"))
+    engine._perform_write(agent_id=holder, artifact_id=artifact_id, now_tick=0)
+    engine._monitor.record_read(agent_id=holder, artifact_id=artifact_id, stale=True)
+
+    engine.run()
+    assert engine._stable_grant_reclamations == 1
+    assert engine._monitor._stale_steps[holder, artifact_id] == 0
+    engine._perform_write(agent_id=peer, artifact_id=artifact_id, now_tick=12)
+    engine._perform_read(agent_id=holder, artifact_id=artifact_id, now_tick=13)
+
+    assert engine._monitor.stale_reads == 1  # the one recorded above
+    assert engine._runtime_by_agent[holder].cache.get(artifact_id).local_version == 3
+
+
 def test_killed_agent_does_not_act() -> None:
     """A killed agent must never reach _perform_read or _perform_write."""
     scenario = _failure_scenario(num_agents=2, duration=30)

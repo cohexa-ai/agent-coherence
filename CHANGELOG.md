@@ -415,7 +415,9 @@ policy does not cover, such as deletes and replication.
   `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
   adapters. On the last, `peer_mutated_since_read()` missed those writes; it now
   returns `True` from the reclaim until the agent next reads or changes the
-  session, whether or not another agent wrote.
+  session, whether or not another agent wrote. `SimulationEngine` runs the same sweep and
+  drops the copy too, so a run with crash recovery on no longer counts stale
+  reads that a reclaim caused.
 - **A committed policy file is read with a size cap, and the text built from
   it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
   and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
