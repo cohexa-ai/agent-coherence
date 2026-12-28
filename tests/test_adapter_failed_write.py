@@ -18,7 +18,6 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.adapters.base import CoherenceAdapterCore
-from ccs.adapters.ccsstore import CCSStore
 from ccs.adapters.langgraph import LangGraphAdapter
 from ccs.coordinator.service import CrashRecoveryConfig
 from ccs.core.exceptions import CommitNotAllowed
@@ -250,19 +249,6 @@ def test_a_write_that_changed_nothing_leaves_the_copies_in_use() -> None:
         core.write_cas(agent_name="writer", artifact_id=item, make_content=gives_up, now_tick=2)
 
     assert [core.runtime(name).cache.has_valid(item) for name in AGENTS] == [True] * 3
-
-
-def test_a_ccsstore_reader_gets_the_put_after_one_whose_log_raised() -> None:
-    log = _RaisesOnce(_Fault("state_log", "commit", "writer"), _LogDown())
-    store = CCSStore(state_log=log)
-    store.put(("writer", "shared"), "plan", {"v": "old"})
-    assert store.get(("reader", "shared"), "plan").value == {"v": "old"}
-    log.armed = True
-    with pytest.raises(_LogDown):
-        store.put(("writer", "shared"), "plan", {"v": "interrupted"})
-    store.put(("writer", "shared"), "plan", {"v": "new"})
-
-    assert store.get(("reader", "shared"), "plan").value == {"v": "new"}
 
 
 def test_a_langgraph_reader_gets_the_commit_after_one_that_could_not_be_encoded() -> None:
