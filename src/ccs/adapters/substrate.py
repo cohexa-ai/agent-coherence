@@ -120,8 +120,9 @@ class CasConflict:
 class CasUnknown:
     """UNKNOWN, not failed: the write's outcome could not be confirmed.
 
-    A transport failure after the request left the client means the write may
-    or may not be durable. Treat it as unconfirmed: reconcile by re-reading the
+    A transport failure after the request left the client, or an answer that
+    decides nothing about this write, means the write may or may not be
+    durable. Treat it as unconfirmed: reconcile by re-reading the
     token before doing anything else, never blindly re-drive the write, and
     never advance coordinator state on it.
     """
@@ -162,9 +163,10 @@ class ReconcileVerdict(Enum):
       (:attr:`ReconcileDecision.re_drive_token`): the possibly-in-flight ghost
       and the re-drive carry the same precondition, so at most one lands.
     - ``RE_DERIVE`` — the re-read does not show the write as mine (Postgres:
-      version moved but not to ``expected + 1``, or the bytes differ). It may
-      never have landed, or a later write may have built on it. Re-read fresh,
-      look for the change itself, and make it again only if it is not there.
+      version is not ``expected + 1``, or the bytes differ). It may never have
+      landed, may still arrive, or a later write may have built on it. Before
+      each further attempt, re-read fresh and look for the change itself, and
+      make it again only if it is not there.
     - ``CONFLICT`` — the token MOVED and the observed bytes DIFFER: a peer
       wrote, instead of this write or on top of it. Reacquire and look for the
       change, as on ``RE_DERIVE``; never re-drive a superseded write.
@@ -192,9 +194,10 @@ _VERDICT_SUMMARY: dict[ReconcileVerdict, str] = {
         "not confirmation"
     ),
     ReconcileVerdict.RE_DERIVE: (
-        "not confirmed as mine: the token moved but not under my identity (or "
-        "the bytes differ), so the write never landed or a later one followed "
-        "it — re-read fresh, and make the change again only if it is not there"
+        "not confirmed as mine: the token is not the one my write would have "
+        "left (or the bytes differ), so the write never landed, may still arrive, "
+        "or a later one followed it — re-read fresh before each further attempt, "
+        "and make the change again only if it is not there"
     ),
     ReconcileVerdict.RE_DRIVE: (
         "not confirmed yet: the token is unmoved, so re-drive the identical "
@@ -1015,9 +1018,12 @@ class CoordinatedSubstrate:
         :class:`~ccs.core.exceptions.CasVersionConflict` means that nothing of
         this commit was written: the substrate refused its first and only write.
         Once the substrate may hold the write, a refusal is
-        :class:`~ccs.core.exceptions.CommitUnconfirmed` instead. Look for the
-        change itself before making it again: a peer may have built on it, so
-        the current bytes can contain it without being the bytes sent here.
+        :class:`~ccs.core.exceptions.CommitUnconfirmed` instead, and so is a
+        store that stops answering. Its message says "The change is made" when
+        the substrate had the bytes: do not make the change again. Otherwise
+        look for the change itself before each further attempt: a peer may have
+        built on it, so the current bytes can contain it without being the bytes
+        sent here.
         """
         pending = _PendingCommit(
             artifact_ref=artifact_ref,
@@ -1087,11 +1093,12 @@ class CoordinatedSubstrate:
         the commit is in exactly the state Case 1 leaves — and the refusal's
         own recovery, resending a request that "changed nothing", would
         re-drive a landed write. ``CommitUnconfirmed`` carries the recovery
-        that is right (re-read; retry only if absent; never re-drive), its
+        that is right (the change is made; never make it again), its
         message says what happened, and the typed refusal is its cause. A TLS
         verification failure — definite too: the request was never sent — is
-        reported the same way, and so is a bump refused for a reason that is no
-        lost race, such as another client holding the write claim.
+        reported the same way, and so are a bump that lost to a peer's, one
+        refused for a reason that is no lost race, such as another client
+        holding the write claim, and one whose answer was lost.
 
         Each message names what this write did not do, never the version: on
         a converged write a byte-identical peer's bump may have advanced it,
@@ -1105,33 +1112,34 @@ class CoordinatedSubstrate:
             raise CommitUnconfirmed(
                 f"{landed}, but the coordinator refused the caller principal of a "
                 f"request this commit sent ({refusal.reason}), so it recorded no bump "
-                "from this write, and this write invalidated no peer. Not re-driven; "
-                "re-read before retrying."
+                f"from this write, and this write invalidated no peer. {_CHANGE_IS_MADE}"
             ) from refusal
         except TlsVerificationFailed as failure:
             raise CommitUnconfirmed(
                 f"{landed}, but a request this commit made to the coordinator failed "
                 "TLS certificate verification, so it was never sent, and the "
-                "coordinator recorded no bump from this write. Not re-driven; re-read "
-                "before retrying."
+                f"coordinator recorded no bump from this write. {_CHANGE_IS_MADE}"
             ) from failure
-        except CommitUnconfirmed:
-            raise
-        except CoherenceError as refusal:
-            raise CommitUnconfirmed(_not_recorded_message(landed)) from refusal
-
-    def _bump(self, pending: _PendingCommit, *, converged: bool) -> CommitResult:
-        try:
-            result = self._coordinator.commit_cas(
-                pending.artifact_ref,
-                expected_version=pending.expected_version,
-                content_hash=pending.intended_hash,
-            )
-        except CommitUnconfirmed:
+        except CommitUnconfirmed as unknown:
             # Case 1: the substrate write is durable but the coordinator leg is
             # unknown. NEVER blind re-drive (it would conflict against the moved
-            # token). Surface the false-negative ack — the caller re-reads.
-            raise
+            # token). The leg's own message knows nothing of the substrate write.
+            raise CommitUnconfirmed(
+                f"{landed}, but whether the coordinator recorded it is not known. "
+                f"{_CHANGE_IS_MADE} The coordinator request's own error: {unknown}"
+            ) from unknown
+        except CoherenceError as refusal:
+            raise CommitUnconfirmed(
+                f"{landed}, but the coordinator refused to record it, for example because "
+                f"another session's commit or write claim came first. {_CHANGE_IS_MADE}"
+            ) from refusal
+
+    def _bump(self, pending: _PendingCommit, *, converged: bool) -> CommitResult:
+        result = self._coordinator.commit_cas(
+            pending.artifact_ref,
+            expected_version=pending.expected_version,
+            content_hash=pending.intended_hash,
+        )
         if isinstance(result, CoordinatorWin):
             self._observed_hash[pending.artifact_ref] = pending.intended_hash
             return CommitResult(version=result.version, converged=converged)
@@ -1143,9 +1151,7 @@ class CoordinatedSubstrate:
         # A converged write whose bump lost to a byte-identical peer is COMPLETE
         # if the coordinator already holds the intended hash — no re-drive, no
         # second bump (that would be a phantom advance). The substrate write has
-        # landed, so a check that cannot tell is the bump leg's unknown, and so is
-        # a bump that lost: a conflict says that no write landed, and a caller that
-        # re-merges on it applies its change twice.
+        # landed, so a check that cannot tell is the bump leg's unknown.
         if converged and self._coordinator.coordinator_hash_matches(
             pending.artifact_ref, pending.intended_hash, unknown=CommitUnconfirmed
         ):
@@ -1153,16 +1159,30 @@ class CoordinatedSubstrate:
             return CommitResult(
                 version=result.current_version or pending.expected_version, converged=True
             )
-        raise CommitUnconfirmed(
-            _not_recorded_message(_landed_clause(pending.artifact_ref, converged=converged))
+        # Never a CasVersionConflict: it says that no write landed, and a caller
+        # that re-merges on it applies its change twice.
+        raise CoherenceError(
+            f"coordinator commit_cas refused (fail-closed): its version is {result.current_version}, "
+            f"the commit expected {pending.expected_version}"
         )
 
+    def _re_read(self, pending: _PendingCommit) -> ReconcileDecision:
+        """The re-read that settles an unconfirmed write. The outage that lost the
+        write's answer often fails this request too, with the error a commit that
+        wrote nothing gives; the write is still unconfirmed, so that is reported."""
+        try:
+            return self._substrate.reconcile_after_unknown(
+                pending.artifact_ref,
+                expected_token=pending.expected_token,
+                intended_hash=pending.intended_hash,
+            )
+        except Exception as failure:  # noqa: BLE001 - a binding's own error, a driver's included
+            raise CommitUnconfirmed(
+                _not_confirmed_message(pending.artifact_ref, "the re-read that looks for it failed")
+            ) from failure
+
     def _reconcile_unknown(self, pending: _PendingCommit) -> CommitResult:
-        decision = self._substrate.reconcile_after_unknown(
-            pending.artifact_ref,
-            expected_token=pending.expected_token,
-            intended_hash=pending.intended_hash,
-        )
+        decision = self._re_read(pending)
         if decision.verdict is ReconcileVerdict.HOLD:
             raise ViewWedged(
                 f"unconfirmed substrate write to {pending.artifact_ref!r}: the operand "
@@ -1172,15 +1192,20 @@ class CoordinatedSubstrate:
             return self._drive_bump(pending, converged=True)
         if decision.re_drive_token is not None:  # RE_DRIVE — token unmoved, retry once.
             return self._re_drive(pending, decision.re_drive_token)
-        # RE_DERIVE / CONFLICT — other bytes are there now. This write never landed,
-        # or it did and a peer built on it before this re-read: never a conflict,
-        # which would say that no write landed.
-        raise CommitUnconfirmed(_answer_lost_message(pending.artifact_ref))
+        # RE_DERIVE / CONFLICT — the bytes there are not this write's. It never
+        # landed, is still on its way, or landed and a peer built on it before this
+        # re-read: never a conflict, which would say that no write landed.
+        raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
 
     def _re_drive(self, pending: _PendingCommit, token: "SubstrateToken") -> CommitResult:
-        retry = self._substrate.cas_write(
-            pending.artifact_ref, expected_token=token, new_bytes=pending.new_bytes
-        )
+        try:
+            retry = self._substrate.cas_write(
+                pending.artifact_ref, expected_token=token, new_bytes=pending.new_bytes
+            )
+        except Exception as failure:  # noqa: BLE001 - the first write is still unconfirmed
+            raise CommitUnconfirmed(
+                _not_confirmed_message(pending.artifact_ref, "its one retry failed")
+            ) from failure
         if isinstance(retry, CasWritten):
             return self._drive_bump(pending)
         if isinstance(retry, CasConflict):
@@ -1190,19 +1215,23 @@ class CoordinatedSubstrate:
             # acted on here; any other verdict leaves the first write's outcome
             # unknown (the ghost may have landed and been built on) and is surfaced
             # as that, so this cannot loop back into another re-drive.
-            decision = self._substrate.reconcile_after_unknown(
-                pending.artifact_ref,
-                expected_token=pending.expected_token,
-                intended_hash=pending.intended_hash,
-            )
-            if decision.bump_fires:  # CONVERGE — my ghost carried my bytes; complete it.
+            if self._re_read(pending).bump_fires:  # CONVERGE — my ghost carried my bytes; complete it.
                 return self._drive_bump(pending, converged=True)
-            raise CommitUnconfirmed(_answer_lost_message(pending.artifact_ref))
+            raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
         # A SECOND unknown — surface rather than loop unbounded (fail-closed).
         raise CommitUnconfirmed(
-            f"re-drive of {pending.artifact_ref!r} is again unconfirmed; reconcile by "
-            "re-reading before retrying"
+            _not_confirmed_message(pending.artifact_ref, "its one retry was not either")
         )
+
+
+#: Ends every error about a write the substrate has, or had. The recovery steps in
+#: docs/usage/byo-substrate.md go by its first sentence, so no other error may
+#: contain it. A later write saw this one, so one that replaced it meant to.
+_CHANGE_IS_MADE = (
+    "The change is made: do not make it again, even if a later write has replaced "
+    "it by now. reacquire() before your next change."
+)
+_NOT_FOUND = "a re-read did not find the bytes it sent"
 
 
 def _landed_clause(artifact_ref: str, *, converged: bool) -> str:
@@ -1218,25 +1247,14 @@ def _landed_clause(artifact_ref: str, *, converged: bool) -> str:
     return f"the substrate write to {artifact_ref!r} landed"
 
 
-def _not_recorded_message(landed: str) -> str:
-    """The write is, or was, on the substrate and its bump was refused."""
+def _not_confirmed_message(artifact_ref: str, why: str) -> str:
+    """The substrate may hold the write, and nothing here could settle it."""
     return (
-        f"{landed}, but the coordinator refused to record it, for example because "
-        "another session's commit or write claim came first. A later write may have "
-        "built on these bytes, so do not make the change again before you look for it: "
-        "reacquire(), then look for the change itself in the current bytes, not for the "
-        "whole of what you wrote."
-    )
-
-
-def _answer_lost_message(artifact_ref: str) -> str:
-    """The write's answer was lost and the re-read did not settle it."""
-    return (
-        f"the answer to the substrate write to {artifact_ref!r} was lost and another "
-        "write may have followed it, so whether it landed is not known. reacquire(), "
-        "then look for the change itself in the current bytes, not for the whole of "
-        "what you wrote, and make it again only if it is not there. Look again before "
-        "each further attempt: the lost write can still arrive."
+        f"the substrate write to {artifact_ref!r} was not confirmed and {why}, so "
+        "whether the store took it is not known. reacquire(), then look for the change "
+        "itself in the current bytes, not for the whole of what you wrote, and make it "
+        "again only if it is not there. Look again before each further attempt: the "
+        "write can still arrive."
     )
 
 

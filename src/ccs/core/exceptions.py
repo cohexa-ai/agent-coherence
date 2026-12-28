@@ -1824,8 +1824,9 @@ class CommitUnconfirmed(CoherenceError):
     on disk, a read that refuses stale bytes refuses them until a write of the
     path is recorded, so write the path again, which records it either way.
     A substrate ``commit()`` also raises it when its write did land and the
-    coordinator refused to record it. A peer may have built on such a write, so
-    look for the change itself, not for the exact bytes sent.
+    coordinator refused to record it, or did not say. Its message then says "The
+    change is made": do not make it again. Otherwise look for the change itself,
+    not for the exact bytes sent: a peer may have built on them.
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON

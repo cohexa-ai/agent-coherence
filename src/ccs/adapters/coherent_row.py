@@ -176,6 +176,12 @@ def _is_unconfirmed_error(exc: BaseException) -> bool:
     return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
 
 
+# A serialization failure, a deadlock, a lock timeout and a statement timeout. The
+# driver files them under its operational errors, but the server answered: it
+# rolled the statement back, so nothing landed.
+_ROLLED_BACK_SQLSTATES = frozenset({"40001", "40P01", "55P03", "57014"})
+
+
 # The reconciliation seam (:class:`ReconcileVerdict` / :class:`ReconcileDecision`)
 # is the UNIFIED type from ``ccs.adapters.substrate`` — one vocabulary shared with
 # the S3 arm so the cross-agent commit dispatches uniformly. This binding uses
@@ -398,9 +404,11 @@ class CoherentRow:
 
         Returns a typed outcome: :class:`~ccs.adapters.substrate.CasWritten` (the
         new token from ``RETURNING``), :class:`~ccs.adapters.substrate.CasConflict`
-        (``rowcount == 0`` — nothing landed; ``current_token`` is the version a
-        read after the refusal found, or ``None`` when that read finds no row, an
-        unusable version or the expected one, or fails), or
+        (``rowcount == 0``, or a lock or statement timeout, a deadlock or a
+        serialization failure the server rolled back — nothing landed;
+        ``current_token`` is the version a read after a zero ``rowcount`` found, or
+        ``None`` when that read finds no row, an unusable version or the expected
+        one, or fails), or
         :class:`~ccs.adapters.substrate.CasUnknown` (a driver operational failure
         mid-write — the write may or may not be durable; reconcile via
         :meth:`reconcile_after_unknown`).
@@ -415,6 +423,8 @@ class CoherentRow:
             conn.commit()
         except Exception as exc:  # noqa: BLE001 - re-raised typed/scrubbed below
             self._rollback_quietly(conn)
+            if getattr(exc, "sqlstate", None) in _ROLLED_BACK_SQLSTATES:
+                return CasConflict()
             if _is_unconfirmed_error(exc):
                 self._discard_owned_connection()
                 return CasUnknown()

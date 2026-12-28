@@ -32,6 +32,7 @@ import threading
 import traceback
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -819,7 +820,7 @@ def test_divergence2_conflict_on_different_bytes(
 
         with pytest.raises(CommitUnconfirmed) as raised:
             a.commit(REF, expected_token=a_tok, new_bytes=b"v2")
-        assert str(raised.value) == _ANSWER_LOST.format(ref=REF)
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why=_NOT_FOUND)
         assert len(fake_a.cas_calls) == 1  # never re-driven
     finally:
         stop_coordinator(tmp_path)
@@ -1117,7 +1118,7 @@ def test_re_drive_retry_conflict_is_unconfirmed(
         fake_a.script_conflict()  # 2nd (the re-drive): refused
         with pytest.raises(CommitUnconfirmed) as raised:
             a.commit(REF, expected_token=a_tok, new_bytes=b"v2")
-        assert str(raised.value) == _ANSWER_LOST.format(ref=REF)
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why=_NOT_FOUND)
         assert len(fake_a.cas_calls) == 2
     finally:
         stop_coordinator(tmp_path)
@@ -1145,8 +1146,9 @@ def test_re_drive_retry_second_unknown_is_unconfirmed(
 
         fake_a.script_unknown(landed=False)  # 1st: unknown → RE_DRIVE
         fake_a.script_unknown(landed=False)  # 2nd: unknown again → fail-closed
-        with pytest.raises(CommitUnconfirmed):
+        with pytest.raises(CommitUnconfirmed) as raised:
             a.commit(REF, expected_token=a_tok, new_bytes=b"v2")
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why="its one retry was not either")
         assert len(fake_a.cas_calls) == 2  # no third attempt
         assert "/hooks/post-edit-cas" not in posts  # never bumped
     finally:
@@ -1287,10 +1289,11 @@ def test_clean_win_bump_conflict_raises(
 
 
 def _append(agent: CoordinatedSubstrate, line: bytes) -> list[str]:
-    """Append ``line`` by the recovery table of ``docs/usage/byo-substrate.md``:
-    a conflict or a stale view is re-read and tried again; after an unconfirmed
-    write the line is looked for before every attempt, and written again only if
-    it is not there. Returns the name of every error the caller met."""
+    """Append ``line`` by the recovery steps of ``docs/usage/byo-substrate.md``:
+    a conflict or a stale view is re-read and tried again; an unconfirmed commit
+    that says the change is made ends it; after any other the line is looked for
+    before every attempt, and written again only if it is not there. Returns the
+    name of every error the caller met."""
     met: list[str] = []
     data, token = agent.read(REF)
     for _attempt in range(4):
@@ -1299,6 +1302,8 @@ def _append(agent: CoordinatedSubstrate, line: bytes) -> list[str]:
             return met
         except (CasVersionConflict, StaleView, CommitUnconfirmed) as error:
             met.append(type(error).__name__)
+            if "The change is made" in str(error):
+                return met
             data, token = agent.reacquire(REF)
             if "CommitUnconfirmed" in met and line in data:
                 return met
@@ -1317,6 +1322,8 @@ def _claim_the_write(session: SubstrateCoordinatorSession, *, release: bool) -> 
 #: write's answer went, where the other client acts, and what it does.
 _AFTER_THE_WRITE = [
     pytest.param("answered", "before-the-bump", "builds", id="answered-peer-builds"),
+    pytest.param("answered", "before-the-bump", "removes", id="answered-peer-removes"),
+    pytest.param("lost", "before-the-bump", "removes", id="lost-peer-removes-after-the-re-read"),
     pytest.param("lost", "before-the-bump", "builds", id="lost-peer-builds-after-the-re-read"),
     pytest.param("lost", "before-the-re-read", "builds", id="lost-peer-builds-before-the-re-read"),
     pytest.param("late", "before-the-re-read", "builds", id="late-write-then-peer-builds"),
@@ -1351,6 +1358,9 @@ def test_a_change_whose_commit_was_refused_after_it_may_have_landed_is_applied_o
             acted.append(other)
             if other == "builds":
                 assert _append(b, b"B\n") == [], "control: the peer's own commit succeeds"
+            elif other == "removes":
+                data, token = b.read(REF)
+                b.commit(REF, expected_token=token, new_bytes=data.replace(b"A\n", b""))
             else:
                 _claim_the_write(sb, release=other == "claims-and-releases")
 
@@ -1382,7 +1392,8 @@ def test_a_change_whose_commit_was_refused_after_it_may_have_landed_is_applied_o
         met = _append(a, b"A\n")
 
         assert acted == [other], "control: the other client acted once"
-        assert store.get(REF)[0].count(b"A\n") == 1, (store.get(REF)[0], met)
+        left = 0 if other == "removes" else 1
+        assert store.get(REF)[0].count(b"A\n") == left, (store.get(REF)[0], met)
         assert met == ["CommitUnconfirmed"]
         if other == "builds":
             assert store.get(REF)[0] == b"n0\nA\nB\n", "the peer's line is kept"
@@ -1447,6 +1458,126 @@ def test_a_lost_write_that_arrives_after_the_caller_looked_is_not_made_again(
         assert (store.get(REF)[0], len(fake_a.cas_calls)) == (b"n0\nA\n", 2)
     finally:
         server.shutdown()
+
+
+def _fails(*_args: object, **_kwargs: object) -> NoReturn:
+    raise CoherenceError("the store is down")
+
+
+@pytest.mark.parametrize(
+    ("fails", "why"),
+    [
+        ("the-re-read", "the re-read that looks for it failed"),
+        ("the-retry", "its one retry failed"),
+        ("the-second-re-read", "the re-read that looks for it failed"),
+    ],
+)
+def test_a_store_that_stays_down_after_a_lost_answer_leaves_the_commit_unconfirmed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fails: str, why: str
+) -> None:
+    """The outage that loses the write's answer often fails the next request too.
+    The store has the write here, and the caller used to get the store's own
+    error, the one a commit that wrote nothing gives: it made its change again."""
+    store = _FakeStore()
+    store.seed(REF, b"n0\n")
+    server = serve_in_process(tmp_path, "substrate-stays-down", tracked="workspace/**", strict=False)
+    try:
+        a, fake_a = _agent(store, _session(tmp_path, fast_cfg))
+        write, re_read = fake_a.cas_write, fake_a.reconcile_after_unknown
+        re_reads: list[int] = []
+
+        def write_then_fail(ref: str, *, expected_token: str, new_bytes: bytes) -> CasWriteResult:
+            if fake_a.cas_calls and fails == "the-retry":
+                store.set(ref, new_bytes)  # the first write arrives; the retry gets no answer
+                _fails()
+            return write(ref, expected_token=expected_token, new_bytes=new_bytes)
+
+        def re_read_then_fail(ref: str, **kwargs: str) -> ReconcileDecision:
+            re_reads.append(1)
+            if fails == "the-re-read" or (fails == "the-second-re-read" and len(re_reads) == 2):
+                _fails()
+            return re_read(ref, **kwargs)
+
+        fake_a.cas_write = write_then_fail  # type: ignore[method-assign]
+        fake_a.reconcile_after_unknown = re_read_then_fail  # type: ignore[method-assign]
+        fake_a.script_unknown(landed=fails == "the-re-read")
+        if fails == "the-second-re-read":
+            fake_a.script_ghost_conflict()
+        data, token = a.read(REF)
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=data + b"A\n")
+
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why=why)
+        assert str(raised.value.__cause__) == "the store is down"
+        assert store.get(REF)[0] == b"n0\nA\n", "control: the store has the write"
+        assert recorded_version(server, REF) == 1, "control: no bump was sent"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("converged", [False, True], ids=["landed", "converged"])
+@pytest.mark.parametrize(
+    ("answer", "own_error"),
+    [
+        (substrate_module.CoordinatorUnavailable("timed out"), "timed out"),
+        ({"degraded": True}, "degraded"),
+        ({"ok": False, "reason": "internal: OperationalError"}, "internal: OperationalError"),
+    ],
+    ids=["no-answer", "degraded", "failure-envelope"],
+)
+def test_a_lost_record_answer_says_that_the_change_is_made(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch,
+    answer: Exception | dict[str, object], own_error: str, converged: bool,
+) -> None:
+    """The store has the write and only the coordinator's answer is lost. The
+    error says so in the words every such error uses: a caller whose bytes
+    cannot show its change, such as a counter, has nothing else to go by."""
+    store = _FakeStore()
+    store.seed(REF, b"5")
+    server = serve_in_process(tmp_path, "substrate-record-lost", tracked="workspace/**", strict=False)
+    real_post = substrate_module._coordinator_post
+
+    def lose_the_record(endpoint, path, payload, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        if path != "/hooks/post-edit-cas":
+            return real_post(endpoint, path, payload, **kwargs)
+        if isinstance(answer, Exception):
+            raise answer
+        return dict(answer)
+
+    try:
+        a, fake_a = _agent(store, _session(tmp_path, fast_cfg))
+        _bytes, token = a.read(REF)
+        monkeypatch.setattr(substrate_module, "_coordinator_post", lose_the_record)
+        if converged:
+            fake_a.script_unknown(landed=True)
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=b"6")
+
+        clause = (_CONVERGED if converged else _LANDED).format(ref=REF)
+        said, _, detail = str(raised.value).partition(_RECORD_UNKNOWN_AFTER.format(landed=clause))
+        assert (said, own_error in detail) == ("", True), str(raised.value)
+        assert store.get(REF)[0] == b"6", "control: the store has the write"
+    finally:
+        server.shutdown()
+
+
+def test_only_an_error_about_a_write_the_store_has_says_that_the_change_is_made() -> None:
+    """The recovery steps go by those words, so the error for an unknown outcome
+    must not contain them, whatever its cause."""
+    unknown = [
+        substrate_module._not_confirmed_message(REF, why)
+        for why in ("its one retry was not either", _NOT_FOUND, "the re-read that looks for it failed")
+    ]
+    has_it = [
+        template.format(landed=clause.format(ref=REF), reason="caller_principal_absent")
+        for template in (_NOT_RECORDED_AFTER, _RECORD_UNKNOWN_AFTER, _PRINCIPAL_REFUSED_AFTER, _TLS_FAILED_AFTER)
+        for clause in (_LANDED, _CONVERGED)
+    ]
+
+    assert all("The change is made" in message for message in has_it)
+    assert not [message for message in unknown if "is made" in message or "landed" in message]
 
 
 @pytest.mark.parametrize("refused_for", ["other_holder", "expected_version"])
@@ -1698,29 +1829,36 @@ _CONVERGED = (
     "the substrate held the bytes this write intended for {ref!r} when it was "
     "re-read (converged: which write put them there is not claimed)"
 )
+_CHANGE_IS_MADE = (
+    "The change is made: do not make it again, even if a later write has replaced "
+    "it by now. reacquire() before your next change."
+)
 _NOT_RECORDED_AFTER = (
     "{landed}, but the coordinator refused to record it, for example because "
-    "another session's commit or write claim came first. A later write may have "
-    "built on these bytes, so do not make the change again before you look for it: "
-    "reacquire(), then look for the change itself in the current bytes, not for the "
-    "whole of what you wrote."
+    "another session's commit or write claim came first. " + _CHANGE_IS_MADE
 )
-_ANSWER_LOST = (
-    "the answer to the substrate write to {ref!r} was lost and another write may "
-    "have followed it, so whether it landed is not known. reacquire(), then look "
-    "for the change itself in the current bytes, not for the whole of what you "
-    "wrote, and make it again only if it is not there. Look again before each "
-    "further attempt: the lost write can still arrive."
+_RECORD_UNKNOWN_AFTER = (
+    "{landed}, but whether the coordinator recorded it is not known. "
+    + _CHANGE_IS_MADE
+    + " The coordinator request's own error: "
 )
+_NOT_CONFIRMED = (
+    "the substrate write to {ref!r} was not confirmed and {why}, so whether the "
+    "store took it is not known. reacquire(), then look for the change itself in "
+    "the current bytes, not for the whole of what you wrote, and make it again only "
+    "if it is not there. Look again before each further attempt: the write can "
+    "still arrive."
+)
+_NOT_FOUND = "a re-read did not find the bytes it sent"
 _PRINCIPAL_REFUSED_AFTER = (
     "{landed}, but the coordinator refused the caller principal of a request "
     "this commit sent ({reason}), so it recorded no bump from this write, and "
-    "this write invalidated no peer. Not re-driven; re-read before retrying."
+    "this write invalidated no peer. " + _CHANGE_IS_MADE
 )
 _TLS_FAILED_AFTER = (
     "{landed}, but a request this commit made to the coordinator failed TLS "
     "certificate verification, so it was never sent, and the coordinator "
-    "recorded no bump from this write. Not re-driven; re-read before retrying."
+    "recorded no bump from this write. " + _CHANGE_IS_MADE
 )
 
 

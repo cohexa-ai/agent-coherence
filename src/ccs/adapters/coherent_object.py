@@ -142,6 +142,9 @@ _CODE_CONDITIONAL_CONFLICT: Final[str] = "ConditionalRequestConflict"  # 409 —
 # conflict — re-create is a CALLER decision (via CREATE_IF_ABSENT after
 # reacquire), never an automatic re-drive: a delete is itself an update.
 _NOT_FOUND_CODES: Final[frozenset[str]] = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
+# Answers that do not say whether the put was applied. A 501 is not one: it is a
+# store without conditional writes, a fault to report.
+_UNDECIDED_STATUSES: Final[frozenset[int]] = frozenset({500, 502, 503, 504})
 
 # The versionId S3 reports for an object with no real version: the literal
 # ``"null"`` (an unversioned or versioning-suspended bucket, or an object written
@@ -353,8 +356,9 @@ class S3PutOutcome(Enum):
       conflict, nothing landed; re-read the ETag and retry the same intent.
     - ``RACED_DELETE`` — 404 on the If-Match path (raced delete / delete-marker):
       nothing landed; re-create is a CALLER decision after reacquire, never auto.
-    - ``UNKNOWN`` — a connect/timeout/ambiguous failure: the put may or may not
-      have landed; reconcile by re-reading before doing anything else.
+    - ``UNKNOWN`` — a connect/timeout/ambiguous failure, a 500, 502, 503 or 504
+      answer, or any error answered to a put the client itself had resent: the put
+      may or may not have landed; reconcile by re-reading before doing anything else.
 
     ``CONFLICT`` / ``RETRYABLE`` / ``RACED_DELETE`` all map to the contract's
     :class:`~ccs.adapters.substrate.CasConflict` (no write landed, no token
@@ -368,16 +372,26 @@ class S3PutOutcome(Enum):
     UNKNOWN = "unknown"
 
 
+def _speaks_for_the_first_put(exc: BaseException) -> bool:
+    """False when the error leaves open whether the put was applied: a server-side
+    failure, or an error answered to a put that botocore had sent before. It
+    resends by itself a request whose answer it lost, under the same condition, so
+    a 412 can be S3 refusing the second copy because the first one landed."""
+    metadata = getattr(exc, "response", {}).get("ResponseMetadata") or {}
+    return not metadata.get("RetryAttempts") and metadata.get("HTTPStatusCode") not in _UNDECIDED_STATUSES
+
+
 def classify_put_exception(exc: BaseException) -> S3PutOutcome | None:
     """Classify a ``put_object`` failure into an :class:`S3PutOutcome`, or None.
 
     ``None`` means the error is NOT a compare-and-set outcome (an ``AccessDenied``,
     a missing bucket, a client-side param fault) and must PROPAGATE — it is a
     configuration fault, never a CAS state. A failure with no S3 error code is an
-    ambiguous transport failure → ``UNKNOWN`` (the put's outcome is two-world).
+    ambiguous transport failure → ``UNKNOWN`` (the put's outcome is two-world), and
+    so is an error that does not speak for the first put sent.
     """
     code = _s3_error_code(exc)
-    if code is None:
+    if code is None or not _speaks_for_the_first_put(exc):
         return S3PutOutcome.UNKNOWN
     if code == _CODE_PRECONDITION_FAILED:
         return S3PutOutcome.CONFLICT
@@ -524,7 +538,8 @@ class CoherentObject:
         carries the ETag minted BY S3 for this write (from the response, never
         computed); a 412/409/404 is a :class:`~ccs.adapters.substrate.CasConflict`
         (no write landed, and ``current_token`` is ``None``); a
-        connect/timeout/ambiguous failure is a
+        connect/timeout/ambiguous failure, a 5xx that decides nothing, or an error
+        answered to a put the client had resent is a
         :class:`~ccs.adapters.substrate.CasUnknown` — the write may or may not have
         landed, so reconcile via :meth:`reconcile_after_unknown` before anything else.
         """
@@ -661,9 +676,9 @@ class CoherentObject:
         SAME comparand, bounded by :data:`MAX_RETRYABLE_PUT_ATTEMPTS` (the twin
         of the sibling volume budget); exhaustion raises the typed terminal
         :class:`ConditionalPutRetriesExhausted`, never spins. A 412/404 returns
-        the contract :class:`~ccs.adapters.substrate.CasConflict` immediately; a
-        transport failure returns :class:`~ccs.adapters.substrate.CasUnknown`
-        (reconcile via :meth:`reconcile_after_unknown`). A win on an UNVERSIONED
+        the contract :class:`~ccs.adapters.substrate.CasConflict` immediately; an
+        outcome that is not known returns :class:`~ccs.adapters.substrate.CasUnknown`,
+        as in :meth:`cas_write` (reconcile via :meth:`reconcile_after_unknown`). A win on an UNVERSIONED
         bucket is durable but pointer-less: it raises
         :class:`VersionPointerUnconfirmed` carrying the landed write's ``etag``
         — capture-time tiering should have kept such a member off this leg.

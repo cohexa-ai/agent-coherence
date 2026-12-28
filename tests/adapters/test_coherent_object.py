@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -32,9 +33,12 @@ from ccs.adapters.substrate import (
     CasUnknown,
     CasWritten,
     CoherenceSubstrate,
+    CoordinatedSubstrate,
+    SubstrateCoordinatorSession,
 )
 from ccs.core.exceptions import CoherenceError
 from ccs.core.substrate import Tier
+from tests.coordinator_helpers import serve_in_process
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -52,8 +56,11 @@ def _md5_etag(data: bytes) -> str:
 class _FakeClientError(Exception):
     """A botocore ``ClientError``-shaped stub: carries ``.response['Error']['Code']``."""
 
-    def __init__(self, code: str, message: str = "") -> None:
-        self.response = {"Error": {"Code": code, "Message": message}}
+    def __init__(self, code: str, message: str = "", *, status: int = 400, resent: int = 0) -> None:
+        self.response = {
+            "Error": {"Code": code, "Message": message},
+            "ResponseMetadata": {"HTTPStatusCode": status, "RetryAttempts": resent},
+        }
         super().__init__(f"{code}: {message}")
 
 
@@ -262,6 +269,74 @@ def test_cas_write_transport_failure_is_unknown() -> None:
     result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
     # "may or may not have landed" — never a confirmed loss.
     assert isinstance(result, CasUnknown)
+
+
+@pytest.mark.parametrize("write", ["cas_write", "cas_write_versioned"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        *[
+            pytest.param(_FakeClientError(code, resent=1), id=f"resent-{code}")
+            for code in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey", "AccessDenied")
+        ],
+        *[pytest.param(_FakeClientError(str(status), status=status), id=str(status)) for status in (500, 502, 503, 504)],
+    ],
+)
+def test_an_error_that_does_not_speak_for_the_first_put_is_unknown(error: Exception, write: str) -> None:
+    """boto3 sends a PUT whose answer was lost again by itself, and what that
+    second PUT is told says nothing about the first: a 412 may be S3 refusing the
+    copy because the original landed. A 5xx answer decides nothing either."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    client.put_error = error
+
+    result = getattr(obj, write)("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, CasUnknown)
+    assert len(client.put_calls) == 1
+
+
+def test_a_store_that_does_not_implement_the_condition_still_propagates() -> None:
+    """A 501 is a store without conditional writes: a fault to report, never a
+    write to look for."""
+    assert classify_put_exception(_FakeClientError("NotImplemented", status=501)) is None
+
+
+class _ResendingS3Client(FakeS3Client):
+    """S3 behind a client that resends a PUT whose answer was lost, as boto3 does."""
+
+    lose_the_next_answer = False
+
+    def put_object(self, **kwargs: object) -> dict[str, object]:  # type: ignore[override]
+        if not self.lose_the_next_answer:
+            return super().put_object(**kwargs)  # type: ignore[arg-type]
+        self.lose_the_next_answer = False
+        super().put_object(**kwargs)  # type: ignore[arg-type]
+        try:
+            return super().put_object(**kwargs)  # type: ignore[arg-type]
+        except _FakeClientError as refused:
+            refused.response["ResponseMetadata"]["RetryAttempts"] = 1
+            raise
+
+
+def test_a_commit_whose_put_the_client_resent_completes_once(tmp_path: Path) -> None:
+    """The first PUT landed, its answer was lost and the client's own resend was
+    refused. The commit used to say that nothing was written, and a caller that
+    re-merged on that made its change twice."""
+    client = _ResendingS3Client({"k": (b"n0\n", '"T0"')})
+    server = serve_in_process(tmp_path, "object-resent-put", tracked="k", strict=False)
+    try:
+        agent = CoordinatedSubstrate(
+            CoherentObject("test-bucket", client=client), SubstrateCoordinatorSession(tmp_path, managed=())
+        )
+        data, token = agent.read("k")
+        client.lose_the_next_answer = True
+
+        result = agent.commit("k", expected_token=token, new_bytes=data + b"A\n")
+
+        assert (result.converged, client.objects["k"][0]) == (True, b"n0\nA\n")
+        assert len(client.put_calls) == 2, "control: the client sent the PUT twice"
+    finally:
+        server.shutdown()
 
 
 def test_cas_write_non_cas_error_propagates() -> None:

@@ -339,6 +339,36 @@ def test_cas_write_unknown_on_operational_error_during_commit(
     assert isinstance(outcome, CasUnknown)
 
 
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01", "55P03", "57014"])
+@pytest.mark.parametrize("during", ["execute", "commit"])
+def test_a_write_the_server_rolled_back_is_a_conflict_not_an_unknown(
+    fake_psycopg: types.ModuleType, during: str, sqlstate: str
+) -> None:
+    """A serialization failure, a deadlock, a lock timeout and a statement timeout
+    are the driver's operational errors too, but here the server answered, and its
+    answer says that nothing landed: the caller re-reads and tries again."""
+    refused = fake_psycopg.OperationalError("canceling statement")  # type: ignore[attr-defined]
+    refused.sqlstate = sqlstate
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", refused)
+
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert outcome == CasConflict(current_token=None)
+    assert conn.rolled_back >= 1
+
+
+def test_a_server_that_ends_the_connection_leaves_the_write_unknown(fake_psycopg: types.ModuleType) -> None:
+    """The control: an SQLSTATE alone does not say that the statement was rolled
+    back. A shutdown can end the connection after the commit was made durable."""
+    ended = fake_psycopg.OperationalError("terminating connection")  # type: ignore[attr-defined]
+    ended.sqlstate = "57P01"
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = ended
+
+    assert isinstance(_row(conn).cas_write("k", expected_token="5", new_bytes=b"new"), CasUnknown)
+
+
 def test_cas_write_rejects_sentinel_token() -> None:
     with pytest.raises(CoherenceError):
         _row(_FakeConnection({"k": (b"x", 5)})).cas_write("k", expected_token="0", new_bytes=b"y")

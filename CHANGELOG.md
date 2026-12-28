@@ -398,21 +398,33 @@ policy does not cover, such as deletes and replication.
   that `artifact_uuid` refuses.
 - **A substrate `commit()` no longer answers "no write landed" about a write
   that may have landed.** `CoordinatedSubstrate.commit()` raised
-  `CasVersionConflict` in two cases where the substrate had taken the write, or
+  `CasVersionConflict` in three cases where the store had taken the write, or
   could have: the coordinator refused to record it because a peer's commit came
-  first, and the write's answer was lost and another write had followed it. A
-  caller that did what that error asks, re-read, re-merge and retry, could make
-  its change twice: under a warn policy, a line appended just before a peer's
-  went in again after it. Both cases raise `CommitUnconfirmed` now, and so does a
-  record refused for any other reason, such as another client holding the write
-  claim, which was a bare `CoherenceError`. `CasVersionConflict` from `commit()`
-  now means that nothing of that commit was written. **If your code catches only
-  `CasVersionConflict` and `StaleView` around `commit()`, handle
-  `CommitUnconfirmed` too:** before each further attempt, `reacquire()` and look
-  for your change, not for exactly the bytes you sent, and make it again only if
-  it is not there. The
-  [recovery table](docs/usage/byo-substrate.md#5-what-happens-when-two-agents-race)
-  says what to do when the bytes cannot show it.
+  first; the write was not confirmed and another write had followed it; and, on
+  S3, boto3 had resent a PUT whose answer was lost and S3 refused the second
+  copy because the first had landed. A caller that did what that error asks,
+  re-read, re-merge and retry, could make its change twice: under a warn policy,
+  a line appended just before a peer's went in again after it. The first two
+  raise `CommitUnconfirmed` now, and the third is re-read and completes when the
+  write is there. `CasVersionConflict` from `commit()` now means that nothing of
+  that commit was written.
+  - **`CommitUnconfirmed` replaces other errors too:** a record refused for any
+    other reason, such as another client holding the write claim, and a store
+    that also fails the re-read, were a plain `CoherenceError` or the driver's
+    own error. A 500, 502, 503 or 504 answer to an S3 PUT was boto3's
+    `ClientError`; it is re-read now, and the PUT sent once more if it is not
+    there.
+  - **The message says which case it is.** "The change is made" means that the
+    store had the write: do not make the change again. Without those words,
+    `reacquire()` and look for the change before each further try, and make it
+    again only if it is not there.
+  - **If your code catches only `CasVersionConflict` and `StaleView` around
+    `commit()`, handle `CommitUnconfirmed` too.** The
+    [recovery steps](docs/usage/byo-substrate.md#after-a-commitunconfirmed) say
+    how.
+  - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
+    timeout, a deadlock or a serialization failure, where it returned
+    `CasUnknown`: the server rolled the write back.
 - **An agent that deletes a `CCSStore` item reads the new value once the item
   is put back.** When another agent put the same namespace and key again, the
   deleting agent's `get()` still answered from its cached copy of the old item:
