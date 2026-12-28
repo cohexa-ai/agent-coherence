@@ -19,7 +19,7 @@ Covers the Unit 2 plan's test scenarios:
 from __future__ import annotations
 
 import uuid
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 
@@ -28,6 +28,7 @@ pytest.importorskip("langchain_core")
 
 from langgraph.graph import END, START, StateGraph  # noqa: E402
 
+from ccs.adapters.ccsstore import CCSStore  # noqa: E402
 from ccs.core.identity import artifact_uuid  # noqa: E402
 from ccs.diagnose import CCS_DIAGNOSE_LOG_SCHEMA_VERSION  # noqa: E402
 from ccs.diagnose.callback import (  # noqa: E402
@@ -38,6 +39,14 @@ from ccs.diagnose.callback import (  # noqa: E402
     DiagnoseWarning,
     UnsupportedExecutionModelError,
 )
+from ccs.diagnose.classifier.langgraph_v0_preview import (  # noqa: E402
+    Bucket,
+    ClassifierOverrides,
+    ClassifierVerdict,
+    build_key_index,
+    classify,
+)
+from tests.identity_helpers import StrMember  # noqa: E402
 
 # -----------------------------------------------------------------------
 # Synthetic graph helpers
@@ -153,6 +162,122 @@ def test_versions_default_to_content_hash_when_no_checkpointer():
     for event in starts:
         # Synthesized: version string == content hash for every key.
         assert event.artifact_versions == dict(event.content_hashes)
+
+
+# -----------------------------------------------------------------------
+# Scope
+# -----------------------------------------------------------------------
+
+
+def _start_node_after_a_checkpoint(cb: DiagnoseCallback, key: Any, version: int) -> DiagnoseEvent:
+    """The event ``cb`` records for a node that starts with ``key`` in its
+    state, after a checkpoint that gave ``key`` this version."""
+    cb._ingest_channel_versions(channel_versions={key: version})
+    cb.on_chain_start(
+        serialized={},
+        inputs={key: "value"},
+        run_id=uuid.uuid4(),
+        metadata={
+            "langgraph_step": 1,
+            "langgraph_node": "n",
+            "langgraph_checkpoint_ns": "n:fixed",
+        },
+    )
+    (event,) = cb.events
+    return event
+
+
+def _classify_a_chain_of_nodes(key: Any) -> ClassifierVerdict:
+    """The verdict on a run whose only state key is ``key``, which every node
+    writes. Twelve nodes are enough for a verdict on the key itself: a run of
+    fewer than ten steps is always ``INSUFFICIENT``."""
+    graph = StateGraph(TypedDict("State", {key: int}))
+    names = [f"n{number}" for number in range(12)]
+    for name in names:
+        graph.add_node(name, lambda state: {key: state[key] + 1})
+    for source, target in zip([START, *names], [*names, END], strict=True):
+        graph.add_edge(source, target)
+    cb = DiagnoseCallback()
+    result = graph.compile().invoke({key: 0}, config={"callbacks": [cb]})
+    return classify(cb.events, key_index=build_key_index(list(result)))
+
+
+@pytest.mark.parametrize(
+    ("scope", "labels"),
+    [
+        pytest.param(("a:b",), ("a:b",), id="one-label"),
+        pytest.param("a:b", ("a", "b"), id="string"),
+        pytest.param(StrMember.A_COLON_B, ("a", "b"), id="enum"),
+    ],
+)
+def test_snapshot_overlay_and_key_index_agree_on_ids_for_a_scope_with_a_colon(scope, labels):
+    """The version proves that the checkpoint's id and the snapshot's are one:
+    an id only the snapshot knew would carry the content hash."""
+    cb = DiagnoseCallback(scope=scope)
+    event = _start_node_after_a_checkpoint(cb, "x:y", 7)
+    store = CCSStore()
+    store.put(("w1", *labels), "x:y", {"v": 1})
+    ((_, stored_id),) = store._artifact_map.items()
+
+    artifact_id = build_key_index(["x:y"], scope=cb.scope)["x:y"]
+    assert dict(event.artifact_versions) == {artifact_id: "7"}
+    assert build_key_index(["x:y"], scope=labels)["x:y"] == artifact_id
+    assert stored_id == artifact_id
+
+
+@pytest.mark.parametrize(
+    ("scope", "error"),
+    [
+        pytest.param(["a:b"], TypeError, id="list"),
+        pytest.param(None, TypeError, id="none"),
+        pytest.param(("a", 1), TypeError, id="integer-label"),
+        pytest.param("a\ud800", UnicodeEncodeError, id="string-with-no-utf8-form"),
+        pytest.param(("a", "b\udcff"), UnicodeEncodeError, id="label-with-no-utf8-form"),
+    ],
+)
+def test_a_callback_refuses_a_scope_the_helper_refuses(scope, error):
+    """At construction, with the helper's own error. LangChain logs what a
+    handler raises and goes on, so a scope refused only at the first event would
+    leave the run with events missing and no error."""
+    with pytest.raises(error) as from_helper:
+        artifact_uuid(scope, "k")
+    with pytest.raises(error) as from_callback:
+        DiagnoseCallback(scope=scope)
+    assert type(from_callback.value) is type(from_helper.value)
+    if error is TypeError:
+        assert str(from_callback.value) == str(from_helper.value)
+
+
+def test_snapshot_overlay_and_key_index_read_an_enum_state_key_by_its_str():
+    """LangGraph hands a state key to the callback as the program wrote it, so
+    an enum key arrives as the member. Each of the three passes ``str(key)``:
+    the helper reads a member by its value, which is a different id."""
+    event = _start_node_after_a_checkpoint(DiagnoseCallback(), StrMember.K, 7)
+    artifact_id = artifact_uuid(DEFAULT_SCOPE, str(StrMember.K))
+
+    assert artifact_id != artifact_uuid(DEFAULT_SCOPE, StrMember.K)
+    assert dict(event.artifact_versions) == {artifact_id: "7"}
+    assert build_key_index([StrMember.K]) == {StrMember.K: artifact_id}
+
+
+def test_an_override_names_an_enum_state_key_by_its_member():
+    event = _start_node_after_a_checkpoint(DiagnoseCallback(), StrMember.K, 7)
+    verdict = classify([event], overrides=ClassifierOverrides(track=(StrMember.K,)))
+
+    assert verdict.tracked_keys == (StrMember.K,)
+
+
+def test_a_graph_with_enum_state_keys_is_classified_like_one_with_plain_keys():
+    """The index is built from the keys of the graph's own result, so for enum
+    keys it holds the members and not their values."""
+    enum_verdict, plain_verdict = (
+        _classify_a_chain_of_nodes(key) for key in (StrMember.K, str(StrMember.K))
+    )
+
+    assert enum_verdict.tracked_keys == (StrMember.K,)
+    assert plain_verdict.tracked_keys == (str(StrMember.K),)
+    assert enum_verdict.bucket is plain_verdict.bucket is Bucket.SHARED_ARTIFACT
+    assert enum_verdict.coverage == plain_verdict.coverage
 
 
 # -----------------------------------------------------------------------

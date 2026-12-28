@@ -325,6 +325,30 @@ policy does not cover, such as deletes and replication.
 
 ### Security
 
+- **An artifact id now keeps each scope label and the key apart.** `CCSStore`
+  derives an item's artifact id from each label of its scope (`namespace[1:]`)
+  and from the key. `artifact_uuid`, `DiagnoseCallback(scope=)` and
+  `build_key_index(scope=)` now also take the labels as a tuple.
+  A pair whose labels and key are all non-empty and without `:` keeps its id,
+  apart from the string subclasses described below. Any other pair, such as one
+  with the state key `plan:v1`, gets a new id from a versioned form that
+  length-prefixes each label and the key; a `CCSStore` item of such a pair also
+  gets a new name, which appears in `record_to` manifests and basis member
+  paths. A string subclass is now read by its string value, so a `(str, Enum)`
+  member passed to `artifact_uuid`, used as a scope of `DiagnoseCallback` or
+  `build_key_index`, or used as a key in `CCSStore.batch` gets the id of its
+  value, and in `CCSStore` the name of its value. This changes the id of a
+  member that formats differently from its value. `DiagnoseCallback` and
+  `build_key_index` still read a graph's state key as `str(key)`.
+  An id that changed no longer matches one recorded before the upgrade, or
+  computed by a process on an earlier release: in a `state_log`, a
+  `content_audit_log`, a `record_to` trace or a `ccs-diagnose` report.
+  `artifact_uuid` still reads a string scope as `:`-separated labels; pass the
+  tuple when a label may contain `:`. It raises `TypeError` for a scope that is
+  neither a string nor a tuple and for a key or label that is not a string. So
+  does a `PutOp` that stores a value under a non-string key in
+  `CCSStore.batch`. A `DiagnoseCallback` raises when it is built with a scope
+  that `artifact_uuid` refuses.
 - **A committed policy file is read with a size cap, and the text built from
   it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
   and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
