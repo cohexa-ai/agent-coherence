@@ -511,7 +511,7 @@ def test_a_blind_read_of_an_invalidated_copy_counts_as_stale() -> None:
     reader, writer = (engine._agent_id_by_name[name] for name in ("agent_0", "agent_1"))
     engine._perform_read(agent_id=reader, artifact_id=artifact_id, now_tick=0)
     engine._perform_write(agent_id=writer, artifact_id=artifact_id, now_tick=0)
-    engine._runtime_by_agent[reader].handle_reclaim(artifact_id)
+    engine._runtime_by_agent[reader].drop_copy(artifact_id)
 
     engine._perform_read(agent_id=reader, artifact_id=artifact_id, now_tick=1)
 

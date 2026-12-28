@@ -643,7 +643,7 @@ class SimulationEngine:
 
     def _drop_reclaimed_copy(self, artifact_id: UUID, agent_id: UUID, _trigger: str) -> None:
         """Tell the holder its grant is gone: no later write will signal it."""
-        self._runtime_by_agent[agent_id].handle_reclaim(artifact_id)
+        self._runtime_by_agent[agent_id].drop_copy(artifact_id)
         self._monitor.reset_stale_steps(agent_id=agent_id, artifact_id=artifact_id)
 
     def _apply_update(self, message: NetworkMessage) -> None:

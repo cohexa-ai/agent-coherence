@@ -24,7 +24,7 @@ from ccs.core.exceptions import (  # re-exported; langgraph-free export point
     CoherenceTopologyWarning,
 )
 from ccs.core.states import MESIState
-from ccs.core.types import Artifact, FetchResponse
+from ccs.core.types import Artifact, FetchResponse, InvalidationSignal
 from ccs.strategies.base import SyncStrategy
 from ccs.strategies.selector import build_strategy
 
@@ -275,7 +275,7 @@ class CoherenceAdapterCore:
         name = self._agent_names.get(agent_id)
         binding = self._agents_by_name.get(name) if name is not None else None
         if binding is not None:
-            binding.runtime.handle_reclaim(artifact_id)
+            binding.runtime.drop_copy(artifact_id)
 
     def _drop_unheld_copies(self) -> None:
         """Drop every copy the coordinator no longer counts, after a failed sweep.
@@ -286,9 +286,40 @@ class CoherenceAdapterCore:
         """
         for binding in list(self._agents_by_name.values()):
             for artifact_id in binding.runtime.cache.entries():
-                state = self.registry.get_agent_state(artifact_id, binding.agent_id)
-                if state == MESIState.INVALID:
-                    binding.runtime.handle_reclaim(artifact_id)
+                if not self._holds_a_grant(binding, artifact_id):
+                    binding.runtime.drop_copy(artifact_id)
+
+    def _drop_outdated_copies(self, artifact_id: UUID) -> None:
+        """Drop the copies of one artifact that a write which raised left behind.
+
+        The write may have taken the readers' grants, or landed, before it
+        raised. Their signals are then lost, and the next write signals only
+        agents that hold a grant. The writer's own copy is behind when the
+        write landed.
+        """
+        artifact = self.registry.get_artifact(artifact_id)
+        for binding in list(self._agents_by_name.values()):
+            copy = binding.runtime.cache.get(artifact_id)
+            if copy is None:
+                continue
+            behind = artifact is None or copy.local_version < artifact.version
+            if behind or not self._holds_a_grant(binding, artifact_id):
+                binding.runtime.drop_copy(artifact_id)
+
+    def _holds_a_grant(self, binding: AgentBinding, artifact_id: UUID) -> bool:
+        """Whether the coordinator counts the agent, so a later write signals it."""
+        state = self.registry.get_agent_state(artifact_id, binding.agent_id)
+        return state is not None and state != MESIState.INVALID
+
+    def _tell_peers(self, event: ArtifactUpdateEvent, signals: list[InvalidationSignal]) -> None:
+        """Signal a landed write to every agent but its writer."""
+        # A copy of the values: another thread may register an agent meanwhile.
+        bindings = list(self._agents_by_name.values())
+        peers = [binding.agent_id for binding in bindings if binding.agent_id != event.issuer_agent_id]
+        for signal in signals:
+            self.event_bus.publish_invalidation(signal, recipients=peers)
+        if self.strategy.broadcasts_content_on_commit():
+            self.event_bus.publish_update(event, recipients=peers)
 
     def read(self, *, agent_name: str, artifact_id: UUID, now_tick: int) -> FetchResponse:
         """Read artifact through one registered runtime."""
@@ -306,33 +337,32 @@ class CoherenceAdapterCore:
         content: str,
         now_tick: int,
     ) -> Artifact:
-        """Write artifact through one runtime and dispatch peer events."""
+        """Write artifact through one runtime and dispatch peer events.
+
+        A write that raises may have landed. Every agent then reads the
+        registry's current value next, as after a write that returned.
+        """
         writer = self._binding(agent_name)
         if self._crash_recovery.enabled:
             self.coordinator.record_heartbeat(agent_id=writer.agent_id, now_tick=now_tick)
         self._maybe_sweep(now_tick)
-        updated, invalidation_signals = writer.runtime.write(
-            artifact_id=artifact_id,
-            content=content,
-            now_tick=now_tick,
-        )
-        peers = [binding.agent_id for binding in self._agents_by_name.values() if binding.agent_id != writer.agent_id]
-
-        for signal in invalidation_signals:
-            self.event_bus.publish_invalidation(signal, recipients=peers)
-
-        if self.strategy.broadcasts_content_on_commit():
-            self.event_bus.publish_update(
-                ArtifactUpdateEvent(
-                    artifact_id=artifact_id,
-                    version=updated.version,
-                    content=content,
-                    issued_at_tick=now_tick,
-                    issuer_agent_id=writer.agent_id,
-                ),
-                recipients=peers,
+        try:
+            updated, signals = writer.runtime.write(
+                artifact_id=artifact_id,
+                content=content,
+                now_tick=now_tick,
             )
-
+            event = ArtifactUpdateEvent(
+                artifact_id=artifact_id,
+                version=updated.version,
+                content=content,
+                issued_at_tick=now_tick,
+                issuer_agent_id=writer.agent_id,
+            )
+            self._tell_peers(event, signals)
+        except BaseException:
+            self._drop_outdated_copies(artifact_id)
+            raise
         return updated
 
     def write_cas(
@@ -355,33 +385,30 @@ class CoherenceAdapterCore:
 
         ``make_content`` re-applies the caller's intent against the freshly-read
         cache entry on each attempt (see ``AgentRuntime.write_cas``).
+
+        Like :meth:`write`, it may raise after it landed.
         """
         writer = self._binding(agent_name)
         if self._crash_recovery.enabled:
             self.coordinator.record_heartbeat(agent_id=writer.agent_id, now_tick=now_tick)
         self._maybe_sweep(now_tick)
-        updated, invalidation_signals = writer.runtime.write_cas(
-            artifact_id=artifact_id,
-            make_content=make_content,
-            now_tick=now_tick,
-        )
-        peers = [binding.agent_id for binding in self._agents_by_name.values() if binding.agent_id != writer.agent_id]
-
-        for signal in invalidation_signals:
-            self.event_bus.publish_invalidation(signal, recipients=peers)
-
-        if self.strategy.broadcasts_content_on_commit():
-            self.event_bus.publish_update(
-                ArtifactUpdateEvent(
-                    artifact_id=artifact_id,
-                    version=updated.version,
-                    content=self.content(agent_name=agent_name, artifact_id=artifact_id) or "",
-                    issued_at_tick=now_tick,
-                    issuer_agent_id=writer.agent_id,
-                ),
-                recipients=peers,
+        try:
+            updated, signals = writer.runtime.write_cas(
+                artifact_id=artifact_id,
+                make_content=make_content,
+                now_tick=now_tick,
             )
-
+            event = ArtifactUpdateEvent(
+                artifact_id=artifact_id,
+                version=updated.version,
+                content=writer.runtime.content(artifact_id) or "",
+                issued_at_tick=now_tick,
+                issuer_agent_id=writer.agent_id,
+            )
+            self._tell_peers(event, signals)
+        except BaseException:
+            self._drop_outdated_copies(artifact_id)
+            raise
         return updated
 
     def content(self, *, agent_name: str, artifact_id: UUID) -> str | None:

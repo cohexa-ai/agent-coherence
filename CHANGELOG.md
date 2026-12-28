@@ -406,6 +406,20 @@ policy does not cover, such as deletes and replication.
   cannot be read, or the system refuses to set it, the write now fails and the
   file stays as it was. Access control lists, extended attributes and the
   set-user-ID and set-group-ID bits are not kept.
+- **After a write raises, every agent reads what the registry holds.** A write
+  through `CoherenceAdapterCore`, `CCSStore` or the LangGraph, CrewAI, AutoGen
+  and OpenAI Agents adapters can raise after it has invalidated the other
+  agents' copies, or after it has landed: a value that cannot be encoded as
+  UTF-8, a `state_log` or `content_audit_log` callback that raises, or a crash
+  recovery sweep between the grant and the commit. The other agents then kept
+  their old copy, and the next successful write did not tell them either: they
+  read it until they wrote the item themselves under `lazy`, the default, and
+  until the copy expired under `lease` and `access_count`. The writing agent
+  could also keep reading its own old copy after its write had landed. The
+  copies are now dropped when the write raises, so the next read fetches, and
+  the caller still gets the original error. A write also no longer raises
+  "dictionary changed size during iteration" after it has landed when another
+  thread registers an agent meanwhile.
 
 ### Security
 

@@ -1515,7 +1515,10 @@ about. An agent releasing its *own* claim is never pinned.
 
 The callback is called synchronously on the critical path. An exception in `state_log`
 propagates out of the coordinator operation and may leave the log incomplete for that
-batch. Provide a callback that catches its own exceptions for production use:
+batch. A write that raises this way may have landed, so read the item before you
+decide whether to write it again: every agent's next read returns the registry's
+current value. The same holds for an exception in `content_audit_log`. Provide a
+callback that catches its own exceptions for production use:
 
 ```python
 def safe_log(entry: dict) -> None:

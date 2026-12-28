@@ -343,11 +343,11 @@ class AgentRuntime:
             issued_at_tick=signal.issued_at_tick,
         )
 
-    def handle_reclaim(self, artifact_id: UUID) -> None:
-        """Drop the local copy of an artifact whose grant the sweep took back.
+    def drop_copy(self, artifact_id: UUID) -> None:
+        """Make the next read of an artifact fetch, without asking the coordinator.
 
-        The coordinator no longer counts this agent as a holder, so no later
-        write signals it.
+        For a copy no signal will end: the sweep took this agent's grant back,
+        or a write raised before its signals went out.
         """
         if self.cache.has_valid(artifact_id):
             self.cache.invalidate(artifact_id)

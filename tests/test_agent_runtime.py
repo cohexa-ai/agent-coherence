@@ -459,7 +459,7 @@ def test_a_reclaim_makes_the_next_read_fetch() -> None:
     runtime = _runtime(coordinator)
     runtime.write(artifact.id, content="v2", now_tick=1)
 
-    runtime.handle_reclaim(artifact.id)
+    runtime.drop_copy(artifact.id)
 
     assert not runtime.cache.has_valid(artifact.id)
     assert runtime.read(artifact.id, now_tick=2).content == "v2"
@@ -471,6 +471,6 @@ def test_a_reclaim_of_an_artifact_never_cached_adds_no_entry() -> None:
     artifact = coordinator.register_artifact(name="plan.md", content="v1")
     runtime = _runtime(coordinator)
 
-    runtime.handle_reclaim(artifact.id)
+    runtime.drop_copy(artifact.id)
 
     assert runtime.cache.entries() == {}
