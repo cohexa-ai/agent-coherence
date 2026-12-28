@@ -10967,6 +10967,11 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "An edit that is open, or that ended without a commit, can leave part of itself on disk",
     ),
     (
+        "no read records a claim over the placeholder hash",
+        "for a file first registered with 64 `f` characters as its hash, or when it sends "
+        "that placeholder itself. It is no content's hash, and only a commit replaces it",
+    ),
+    (
         "no read records a claim on the Postgres store",
         "on a coordinator that [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), "
         "or one older than this release",
@@ -11396,6 +11401,24 @@ def test_a_read_without_a_usable_hash_records_nothing(
     client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
     _hashed_read(client, str(uuid.uuid4()), content_hash)
     assert _recorded_content(coordinator) is None
+
+
+def test_a_file_registered_with_the_placeholder_has_no_content_until_a_commit(
+    coordinator, client: _Client,
+) -> None:
+    """The placeholder is no content's hash. A read that sends the real hash
+    does not replace it, and a commit does."""
+    _hashed_read(client, str(uuid.uuid4()), "f" * 64)
+    reader = str(uuid.uuid4())
+    for _ in range(2):
+        assert _hashed_read(client, reader, _hash("v1"))["registration"] is None
+    assert _recorded_content(coordinator) == "f" * 64
+
+    session = {"session_id": str(uuid.uuid4()), "path": "plan.md"}
+    assert client.post("/hooks/pre-edit", session)[1]["ok"] is True
+    assert client.post("/hooks/post-edit", {**session, "content_hash": _hash("v2"), "success": True})[1]["ok"] is True
+
+    assert _hashed_read(client, reader, _hash("v2"))["registration"] is not None
 
 
 @pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])

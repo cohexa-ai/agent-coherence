@@ -5171,6 +5171,9 @@ snapshot, so the pair always describes the same state.
     outside the coordinator, and it cannot tell one that an older coordinator
     (before 0.14.1) admitted and that ended without a commit;
   - when it sends `verify_only`;
+  - for a file first registered with 64 `f` characters as its hash, or when it
+    sends that placeholder itself. It is no content's hash, and only a commit
+    replaces it;
   - on a record that was merged at coordinator start from two
     [spellings of one file](#one-file-many-spellings) with no content recorded;
   - on a coordinator that
