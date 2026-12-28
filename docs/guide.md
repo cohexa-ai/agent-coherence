@@ -1174,7 +1174,7 @@ with coherent_workspace(workspace_root, managed=("plans/**",)):
 
 Coordination covers writers that opt in — but real workspaces also get edited from *outside*: a human fixes a file in an editor, a formatter rewrites it, a CI script regenerates it. Without a guard, the next agent write silently buries that edit, and the next agent read silently builds on bytes the coordinator never saw. `CoherentVolume` guards both boundaries with a content-hash check:
 
-- **Write boundary — on by default.** Before writing, the volume checks whether the managed file's on-disk bytes changed out-of-band since it last read or wrote them. If they did, the write raises `StaleView` instead of clobbering the foreign edit — recover with `reacquire()` (fresh read → re-derive → re-write). Opt out with `CoherentVolume(on_stale_write="allow")` to restore last-writer-wins.
+- **Write boundary — on by default.** Before writing, the volume checks whether the managed file's on-disk bytes changed out-of-band since it last read or wrote them. If they did, the write raises `StaleView` instead of clobbering the foreign edit — recover with `reacquire()` (fresh read → re-derive → re-write). Opt out with `CoherentVolume(on_stale_write="allow")` to restore last-writer-wins. A file that the process may not read cannot be checked: `write()` replaces it without `StaleView` even if it changed, while `write_cas()` and `write_cas_at()` raise `PermissionError`.
 
 - **Read boundary — opt-in.** With `CoherentVolume(on_stale_read="raise")`, re-reading a managed file whose bytes changed out-of-band raises `StaleView` instead of returning bytes your other state wasn't computed from; in strict mode the coordinator enforces the same check server-side. A volume does not deny its own just-written bytes once their commit is recorded — the benign commit→disk-write lag window is recognized and suppressed; bytes whose commit never reached the coordinator are refused until a `write()` records them. `on_stale_read` governs `read()` only. Whatever it says, the versioned reads — `read_with_version()`, `read_with_version_generation()` and the MCP `swg_read` — refuse a managed file whose bytes are not the coordinator's content at the version it reports, outside that same window after the volume's own commit: they raise `StaleView` whose `reason` is `split_pair`, so it can be told from other stale views (`swg_read` answers a `stale_view` deny with no version), rather than hand out a version a compare-and-swap would then be checked against.
 
@@ -3956,7 +3956,9 @@ script. The volume checks a content hash at both boundaries:
 - **Write boundary (on by default).** If a managed file's on-disk bytes changed
   out-of-band since this volume last read or wrote them, `write()` raises
   `StaleView` instead of clobbering the foreign edit. Recover with `reacquire()`:
-  fresh read → re-derive → re-write.
+  fresh read → re-derive → re-write. A file that the process may not read cannot
+  be checked: `write()` replaces it without `StaleView` even if it changed, while
+  `write_cas()` and `write_cas_at()` raise `PermissionError`.
 - **Read boundary (opt-in).** With `on_stale_read="raise"`, re-reading a managed
   file whose bytes changed out-of-band raises `StaleView` instead of returning
   bytes the rest of your state wasn't computed from. In strict mode the
@@ -10383,7 +10385,7 @@ All bundled CLIs are installed as console scripts when you
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |
-| `agent-coherence-migrate-rules` | — | Propose `permissions.deny` entries from prose rules in `CLAUDE.md`. `--apply` writes them into `.claude/settings.local.json` under a lock file, and exits 2 without touching the settings when it cannot take that lock |
+| `agent-coherence-migrate-rules` | — | Propose `permissions.deny` entries from prose rules in `CLAUDE.md`. `--apply` writes them into `.claude/settings.local.json` under a lock file and keeps that file's permission bits (fewer when its group cannot be kept). It exits 2 without touching the settings when it cannot take that lock |
 | `agent-coherence-workspace` | — | Checkpoint / list / status / restore a workspace of file and forward-only members; see [Workspace versioning & restore](#workspace-versioning--restore-workspaceversioner) |
 | `agent-coherence-transfer`, `agent-coherence-accept`, `agent-coherence-decline`, `agent-coherence-withdraw` | — | Hand a path from one Claude Code session to another, and accept, decline or withdraw the handoff; see [Handoff commands](#handoff-commands) |
 | `agent-coherence-effect-identity`, `agent-coherence-effect-settle`, `agent-coherence-effect-record` | — | Mint the effect reconciler's session and print the identity to name in `.coherence/effect-reconciler.json`, then settle and read effect-outcome records as that session; see [Naming a reconciler](#naming-a-reconciler) |

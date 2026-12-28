@@ -255,7 +255,7 @@ def _take_owner(fd: int, owner: int) -> None:
             os.fchown(fd, owner, -1)
 
 
-def _take_access(fd: int, old: os.stat_result) -> None:
+def take_access(fd: int, old: os.stat_result) -> None:
     """Give the still private file ``fd`` the group, the permission bits and
     the owner of the file it replaces, in that order: the bits must never be
     another group's, and only the owner may set them. When the group cannot be
@@ -281,7 +281,7 @@ def _stage_in(parent_fd: int, leaf: str, data: bytes) -> str:
     try:
         try:
             if old is not None:
-                _take_access(fd, old)
+                take_access(fd, old)
             _write_durably(fd, data)
         finally:
             os.close(fd)
