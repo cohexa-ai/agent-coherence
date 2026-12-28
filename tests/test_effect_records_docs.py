@@ -609,45 +609,125 @@ def test_a_keyed_admission_the_effect_did_not_run_under_is_reconciled_at_the_tar
 
 
 _LAZY_EFFECT_LEAD = "`effect` must do its work when called."
+_AFTER_THE_LAZY_EFFECT = "The key's owner is the volume's session,"
 
 
 def test_the_keyed_gate_says_what_it_ends_of_a_lazy_effect_and_what_may_still_run(guide: str) -> None:
     """Pinned whole: what ``gate()`` ends of a lazy object, what it cannot
     end, and how to settle after either, so neither an absolute ("never
     runs") nor a settle that skips the wait passes."""
-    assert _paragraph_starting(_with_a_key(guide), _LAZY_EFFECT_LEAD) == (
+    subsection = _with_a_key(guide)
+    lazy_effect = subsection[subsection.index(_LAZY_EFFECT_LEAD) : subsection.index(_AFTER_THE_LAZY_EFFECT)]
+
+    assert _normalized(lazy_effect) == (
         "`effect` must do its work when called. A coroutine, generator or async "
-        "generator function is refused with `TypeError` before anything is read, "
-        "so no key is begun. A plain function that returns a coroutine, a "
-        "generator, an async generator or another awaitable was called after the "
-        "begin: `gate()` ends what it returned where it can and raises "
-        "`TypeError`. A coroutine, generator or async generator nothing has "
-        "started runs none of its body, not even later from a reference the "
-        "function kept. One that was started gets `GeneratorExit` "
-        "at each point its cleanup stops, up to eight times in all, so its cleanup "
-        "ends inside `gate()` but need not complete. `gate()` can end only what it "
-        "can close: an object another thread or task is running or that has a "
-        "step in flight, one whose cleanup still catches `GeneratorExit` after the "
-        "eighth, or an awaitable with only `__await__` may run more after `gate()` "
-        "raised. The `TypeError` then says it may still be running, with the "
-        "error that stopped the close as its `__cause__` if one did. When nothing "
-        "else runs such an object, the code that handles its next `GeneratorExit` "
-        "runs when its last reference goes, which can be when the caller drops "
-        "the error, or later. So before you settle, make sure it cannot run: join "
-        "the thread or await the task that runs it, leave the handler that caught "
-        "the error, and drop every reference to the object and to the error. Work "
-        "the object or its cleanup handed to a task, a thread or an executor runs "
-        "on either way, and so can an inner coroutine the effect awaited and also "
-        "kept a reference to. A future or a task, anything `asyncio.isfuture` "
-        "accepts, is not refused, since its work is already on its way; any other "
-        "awaitable handle, such as another framework's future, is refused as one "
-        "that may still be running. A lazy object that is not awaitable, such as "
-        "an iterator that is not a generator, is not seen, and a task that was "
-        "driving a coroutine the function returned fails or stays pending once "
-        "`gate()` ends it. The function, and the object while `gate()` ended it, "
-        "may have done work, so the record stays `unknown`: settle it by what the "
-        "effect's target shows, as any other `unknown` record, `rejected` only if "
-        "the target shows it did not happen and cannot still happen."
+        "generator function is refused with `TypeError` before anything is read, so "
+        "no key is begun. A plain function that returns a coroutine, a generator, "
+        "an async generator or another awaitable was called after the begin: "
+        "`gate()` ends what it returned where it can and raises `TypeError`. A "
+        "coroutine, generator or async generator nothing has started runs none of "
+        "its body, not even later from a reference the function kept. One that was "
+        "started gets `GeneratorExit` at each point its cleanup stops, up to eight "
+        "times in all, so its cleanup ends inside `gate()` but need not complete. "
+        "It runs under any lock you hold around the call, so a cleanup that takes "
+        "the same lock can wait for ever. A cleanup that catches `GeneratorExit` "
+        "and retries in a loop repeats its work there. `gate()` stops once a pass "
+        "leaves the cleanup holding the same objects, even when it changed what is "
+        "in one, such as a connection pool it empties. A loop gets all eight when a "
+        "variable, its own or one of what it awaits, gets a new object on each "
+        "pass, such as a count of its attempts, a text it builds again or the "
+        "future inside `asyncio.sleep(1)`; when it waits inside a `with` block it "
+        "enters on each pass, such as `contextlib.suppress`; or when it holds a "
+        "list, a dict, a tuple or another object Python makes no weak reference to, "
+        "since `gate()` would have to keep that object alive to know it again. A "
+        "new error usually does not count: `gate()` knows one only by its address, "
+        "and Python gives the next one the same address unless something keeps the "
+        "one before it, such as the new error, a list or a log handler, or takes "
+        "its memory first. The `TypeError` says that `gate()` closed the object, or "
+        "that some of it may still be running. Its `__cause__` is the error that "
+        "stopped the close, if one did: any `Exception`, `asyncio.CancelledError` "
+        "or `trio.Cancelled` its cleanup raised, or an error that says the object "
+        "ignored the exit or was already running. Anything else, such as "
+        "`KeyboardInterrupt`, reaches you as itself. It says the second when: - "
+        "another thread or task is running the object or what it was awaiting, or "
+        "it has a step in flight; - its cleanup keeps catching `GeneratorExit`: it "
+        "stopped where it had stopped before, holding the same objects, or it "
+        "caught the eighth; - it has only `__await__`, so there is nothing `gate()` "
+        "can close; - a coroutine, generator or async generator it was awaiting is "
+        "still suspended once the close is over. Python closes an awaited coroutine "
+        "only once, so one whose own cleanup had to wait, such as an `async with` "
+        "whose exit awaits, stays suspended for as long as the effect, or anything "
+        "else, refers to it. Before Python 3.13 so does any async generator it was "
+        "reading; - it was waiting on an async generator, itself or through what it "
+        "was awaiting, and nothing refers to that generator any more. It waits on "
+        "one in an `async for`, in an `aclose()`, and in an `async with` over a "
+        "`contextlib.asynccontextmanager` whose entry or exit waits. A running "
+        "event loop takes over one that had not ended, to end it later, and "
+        "`gate()` cannot see whether this one had. So an `async for row in rows()` "
+        "reads this way even when `rows()` ended; - it was stopped in an "
+        "`asend(value)` or an `anext(it, default)` that holds two coroutines or "
+        "generators, the one it runs and a value or a default that is one itself, "
+        "so `gate()` cannot tell which it was running; - an error its cleanup "
+        "raised keeps a frame that `gate()` cannot place. On Python 3.11 that is "
+        "the frame of a coroutine the cleanup itself awaited, such as an `async "
+        "with` exit, when the error passed through it, even when all of it ended. "
+        "When nothing else runs such an object, the code that handles its next "
+        "`GeneratorExit` runs when its last reference goes. That is inside `gate()` "
+        "if the function kept none, with three exceptions: an event loop can take "
+        "over an async generator and end it later; a reference cycle can keep what "
+        "an object was awaiting until a garbage collection; and on Python 3.11 an "
+        "error that passed through a coroutine the cleanup itself awaited keeps "
+        "what that coroutine, and each function it called on the way to the error, "
+        "held, such as a file lock, until you drop the error. If the function kept "
+        "one, the error can hold it too, through `effect`. So before you settle, "
+        "make sure it cannot run: join the thread or await the task that runs it, "
+        "leave the handler that caught the error, and drop every reference to the "
+        "object, to what it awaited and to the error. Then call `gc.collect()` "
+        "several times: an object dropped in the middle of its cleanup can leave "
+        "what it awaited in a reference cycle, and collecting one can uncover the "
+        "next, even after a call that returned 0. A collection can also hand an "
+        "async generator to a running event loop, so let the loop run after each "
+        "call, or do this once `asyncio.run()` has returned. Only the end of the "
+        "process that called `effect` rules out all of it. Work the object or its "
+        "cleanup handed to a task, a thread or an executor runs on either way. So "
+        "can what `gate()` does not see, whichever text you get: - a generator or "
+        "async generator held between two of its items, by a `for`, an `async for`, "
+        "an `async with` over a `contextlib.asynccontextmanager`, or a variable "
+        "after `next()` or `anext()`. An event loop can close an async one later, "
+        "even one only a local variable held, and its cleanup then runs in full; - "
+        "a coroutine or a generator that the object or its cleanup started without "
+        "awaiting it, and put anywhere but a local variable of its own calls, such "
+        "as an error's arguments, the object an `AttributeError` names, a list, a "
+        "reference cycle, a variable an inner function uses too, a call whose error "
+        "the cleanup caught and kept, or a call another thread made; - one awaited "
+        "by a coroutine or generator that the cleanup closed itself, as in "
+        "`work.close()`; - one that a helper's cleanup was awaiting when Python "
+        "dropped the helper. That is a coroutine or generator the object was "
+        "awaiting, or one that was started and only held in a local variable, "
+        "whose own cleanup had to wait and which nothing else refers to. "
+        "What it was awaiting stays suspended if your code keeps it, and can "
+        "otherwise end at a later garbage collection; - one reached through an "
+        "object that is neither a coroutine nor a generator, such as `map` or a "
+        "wrapper class with its own iterator. A future or a task, anything "
+        "`asyncio.isfuture` accepts, is not refused, since its work is already on "
+        "its way; any other awaitable handle, such as another framework's future, "
+        "is refused as one that may still be running. A lazy object that is not "
+        "awaitable, such as an iterator that is not a generator, is not seen, and a "
+        "task that was driving a coroutine the function returned fails or stays "
+        "pending once `gate()` ends it. An error the cleanup raised keeps the "
+        "frames it passed through. `gate()` clears those it can tell ran under its "
+        "close, so what only their locals held ends there, what a call held before "
+        "what its caller held, and leaves the others alone, such as those of an "
+        "error other code raised and still holds. When the cleanup raised nothing, "
+        "it clears none. A dict that `locals()` returned and your code kept stays "
+        "as it was. One limit: Python does not record when a frame ran. If the "
+        "object, or a worker its cleanup ran, raised an error before the close and "
+        "the cleanup raises it again or raises from it, that error's frames are "
+        "cleared too, and an object only they held is finalized inside `gate()`. "
+        "The function, and the object while `gate()` ended it, may have done work, "
+        "so the record stays `unknown`: settle it by what the effect's target "
+        "shows, as any other `unknown` record, `rejected` only if the target shows "
+        "it did not happen and cannot still happen."
     )
 
 
@@ -661,3 +741,60 @@ def test_the_keyed_gate_subsection_tells_a_reader_to_branch_on_the_answer(guide:
     assert "| The begin | `key_state` | `begin_outcome` | What to do |" in subsection
     (held_row,) = _rows_starting(subsection, _HELD_RECORDED_ROW)
     assert "`EffectBeginAdmitted`" in held_row and "`EffectBeginRefused`" in held_row
+
+
+_CHANGELOG_PATH = _GUIDE_PATH.parents[1] / "CHANGELOG.md"
+
+
+def _changelog_entry(lead: str) -> str:
+    """The one CHANGELOG bullet that starts with ``lead``, on one line. It is
+    looked up in the whole file, since a release moves it to a new section."""
+    entries = re.split(r"\n(?=- \*\*|#{2,3} )", _CHANGELOG_PATH.read_text(encoding="utf-8"))
+    (found,) = [each for each in entries if each.startswith(f"- **{lead}")]
+    return _normalized(found)
+
+
+# Word for word: what a reader does with a key after an error is decided by
+# these sentences, and a softer word in one ("settle", "fire") is unsafe.
+_CHANGELOG_ENTRIES = {
+    "`gate()` takes `idempotency_key=` and `payload_digest=`": (
+        "- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the key's record, never the "
+        "effect's value.** With both, the effect runs only under a record of the key begun before it with the "
+        "read it was decided from, and only when that record is durable; the call returns the record in state "
+        "`unknown`, for you to settle once you know the effect's outcome. When the effect does not run, "
+        "`EffectNotRun` (new in `ccs.core.exceptions`) or the hold's `StaleView` says what the key holds in "
+        "`key_state`, one of `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a begin only "
+        "after a forward move of the version or the ownership generation, which stores nothing. With a key, "
+        "`effect` must do its work when called: a coroutine, generator or async generator function is refused "
+        "before anything is read; when a plain function returns one of those objects or another awaitable that is "
+        "not a future or a task, `gate()` raises `TypeError`, leaving the key's record `unknown`. It ends a "
+        "coroutine, generator or async generator first, so one nothing started never runs, and the cleanup of a "
+        "started one gets `GeneratorExit` up to eight times. The `TypeError` says whether `gate()` closed the "
+        "object or some of it may still be running, as with an awaitable that has only `__await__`, an object "
+        "another thread is running, or a coroutine it was awaiting that the function also kept and whose "
+        "cleanup had to wait. If it may, make sure "
+        "it cannot run before you settle the key. The guide lists what `gate()` does not see. When the call "
+        "begins a record and "
+        "does not run the effect under it, as when the record is not durable, look for the effect at its target, "
+        "whatever key it went under, before settling the key: the store that admitted the key may have lost an "
+        "earlier attempt that fired. Without the keywords, `gate()` is unchanged. The guide's "
+        "[`gate()`](docs/guide.md#with-a-key) section describes the states and what to do in each, and what a key "
+        "does not prove."
+    ),
+    "`swg_effect_begin` no longer tells an agent to fire": (
+        "- **`swg_effect_begin` no longer tells an agent to fire on a record that would not survive a restart.** "
+        "Its answer for a `durable: false` admission said to fire the effect once now. It now says not to fire, "
+        "to look for the effect at its target first, to settle the key or report it, and after a `rejected` "
+        "settle to tell the user or host the effect was not fired. A coordinator on the in-memory registry or a "
+        "SQLite store kept in memory answers `durable: false` to every begin. Two refusal next steps no longer "
+        "lead there either. `effect_input_invalid` now says to fire the effect only when a begin answers state "
+        "unknown and `durable=true` and it has not fired yet. After a lost begin (`commit_unconfirmed`), the "
+        "agent fires on an admitted begin only when it answers `durable=true`; on `durable=false` it looks for "
+        "the effect at its target first."
+    ),
+}
+
+
+@pytest.mark.parametrize("lead", list(_CHANGELOG_ENTRIES), ids=["keyed-gate", "swg-effect-begin"])
+def test_the_changelog_says_what_to_do_with_a_key_word_for_word(lead: str) -> None:
+    assert _changelog_entry(lead) == _CHANGELOG_ENTRIES[lead]

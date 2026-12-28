@@ -50,11 +50,13 @@ policy does not cover, such as deletes and replication.
   anything is read; when a plain function returns one of those objects or
   another awaitable that is not a future or a task, `gate()` raises
   `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
-  generator or async generator first, so one nothing started never runs. One
-  `gate()` cannot end, such as an awaitable with only `__await__`, one
-  another thread is running or an async generator a task is iterating, may
-  still run after it raised, and the `TypeError` says so: make sure it cannot
-  run before you settle the key.
+  generator or async generator first, so one nothing started never runs, and
+  the cleanup of a started one gets `GeneratorExit` up to eight times. The
+  `TypeError` says whether `gate()` closed the object or some of it may still
+  be running, as with an awaitable that has only `__await__`, an object
+  another thread is running, or a coroutine it was awaiting that the function
+  also kept and whose cleanup had to wait. If it may, make sure it cannot run
+  before you settle the key. The guide lists what `gate()` does not see.
   When the call begins a record and does not run the effect under it, as when
   the record is not durable, look for the effect at its target, whatever key
   it went under, before settling the key: the store that admitted the key may
