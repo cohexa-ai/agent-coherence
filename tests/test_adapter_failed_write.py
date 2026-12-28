@@ -122,6 +122,16 @@ def test_every_agent_reads_the_registry_after_a_log_raised(strategy: str, verb: 
     _assert_all_read_the_registry(core, item, tick=3)
 
 
+def test_the_writer_reads_the_new_version_of_a_text_that_did_not_change() -> None:
+    log = _RaisesOnce(_Fault("state_log", "commit", "writer"), _LogDown())
+    core, item = _shared_item(state_log=log)
+    log.armed = True
+    with pytest.raises(_LogDown):
+        _write(core, item, "old", tick=2)
+
+    assert core.read(agent_name="writer", artifact_id=item, now_tick=3).version == 2
+
+
 @pytest.mark.parametrize("verb", ["write", "write_cas"])
 def test_a_copy_whose_broadcast_raised_part_way_is_fetched_again(verb: str) -> None:
     """The reader's copy is in place before its audit entry, its grant only after."""
