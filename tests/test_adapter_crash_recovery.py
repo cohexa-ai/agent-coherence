@@ -761,6 +761,20 @@ class TestSweepThatFailsPartWay:
 
         assert self._after_a_failed_sweep(core, items, holder=holder) == ["new", "new"]
 
+    def test_an_interrupt_on_the_reclaim_itself_is_raised(self) -> None:
+        def _log(entry: dict) -> None:
+            if entry["trigger"] == "reclaim_heartbeat":
+                raise KeyboardInterrupt
+
+        core = _core_with_agents(state_log=_log, instance_id="test")
+        [item] = _items(core, "plan.md")
+        _write(core, item, "old", agent="holder", tick=1)
+        with pytest.raises(KeyboardInterrupt):
+            core._maybe_sweep(now_tick=20)
+        _write(core, item, "new", agent="peer", tick=21)
+
+        assert _read(core, item, agent="holder", tick=22) == "new"
+
     def test_copies_the_coordinator_still_counts_stay(self) -> None:
         core = _core_with_agents()
         plan, notes = _items(core, "plan.md", "notes.md")

@@ -1528,6 +1528,13 @@ def safe_log(entry: dict) -> None:
 store = CCSStore(strategy="lazy", state_log=safe_log)
 ```
 
+A write that raises this way may have landed, so read the item before you decide
+whether to write it again. Reads can raise too while the callback keeps failing;
+once it works again, every agent's next read returns the registry's current value.
+The same holds for an exception in `content_audit_log`. If it was the first `put`
+of a `CCSStore` key, put it again even if the read shows it: `search()` and
+`list_namespaces()` list a key only after a `put` that returned.
+
 `state_log=None` (default) adds no overhead — the guard is a single `is not None` check.
 
 ### Callbacks run under the registry lock
@@ -11426,7 +11433,8 @@ read yet (no baseline → "you must read first"). Call `get_items()` once to est
 baseline. It also returns `True` when [crash recovery](#how-it-works) has reclaimed this
 agent's grant on the session, whether or not a peer has written, because the agent hears
 of no later write. Check it before this agent adds or removes items: its own change to
-the session sets the answer back to `False`, even if it never read the peer's.
+the session sets the answer back to `False`, even if it never read the peer's. A
+change that raised can leave the answer `True`.
 
 ### RunHooks lifecycle (optional)
 
