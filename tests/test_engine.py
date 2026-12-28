@@ -502,6 +502,22 @@ def test_a_reclaimed_agent_does_not_read_its_old_copy() -> None:
     assert engine._runtime_by_agent[holder].cache.get(artifact_id).local_version == 3
 
 
+def test_a_blind_read_of_an_invalidated_copy_counts_as_stale() -> None:
+    """Blind serves an INVALID copy, so the state cannot stand in for freshness."""
+    engine = SimulationEngine(
+        _failure_scenario(num_agents=2, duration=1), strategy_name="blind", seed=1
+    )
+    artifact_id = engine._artifact_ids[0]
+    reader, writer = (engine._agent_id_by_name[name] for name in ("agent_0", "agent_1"))
+    engine._perform_read(agent_id=reader, artifact_id=artifact_id, now_tick=0)
+    engine._perform_write(agent_id=writer, artifact_id=artifact_id, now_tick=0)
+    engine._runtime_by_agent[reader].handle_reclaim(artifact_id)
+
+    engine._perform_read(agent_id=reader, artifact_id=artifact_id, now_tick=1)
+
+    assert engine._monitor.stale_reads == 1
+
+
 def test_killed_agent_does_not_act() -> None:
     """A killed agent must never reach _perform_read or _perform_write."""
     scenario = _failure_scenario(num_agents=2, duration=30)

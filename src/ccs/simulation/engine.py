@@ -485,7 +485,7 @@ class SimulationEngine:
             assert latest is not None
             canonical = self._registry.get_artifact(artifact_id)
             assert canonical is not None
-            stale = latest.state != MESIState.INVALID and latest.local_version < canonical.version
+            stale = latest.local_version < canonical.version
             self._monitor.record_read(agent_id=agent_id, artifact_id=artifact_id, stale=stale)
             if self._context_model() == "conditional_injection":
                 # Conditional model still injects local artifact content when needed by step.
