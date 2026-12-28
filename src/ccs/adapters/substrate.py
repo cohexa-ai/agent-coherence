@@ -1192,12 +1192,15 @@ class CoordinatedSubstrate:
             f"the commit expected {pending.expected_version}"
         )
 
-    def _re_read(self, pending: _PendingCommit) -> ReconcileDecision:
-        """The re-read that settles an unconfirmed write. The outage that lost the
+    def _re_read(
+        self, pending: _PendingCommit, store_error: BaseException | None
+    ) -> ReconcileDecision:
+        """The re-read that settles an unconfirmed write; it raises when it finds
+        the operand gone, so no caller sees a HOLD. The outage that lost the
         write's answer often fails this request too, with the error a commit that
         wrote nothing gives; the write is still unconfirmed, so that is reported."""
         try:
-            return self._substrate.reconcile_after_unknown(
+            decision = self._substrate.reconcile_after_unknown(
                 pending.artifact_ref,
                 expected_token=pending.expected_token,
                 intended_hash=pending.intended_hash,
@@ -1206,11 +1209,6 @@ class CoordinatedSubstrate:
             raise CommitUnconfirmed(
                 _not_confirmed_message(pending.artifact_ref, "the re-read that looks for it failed")
             ) from failure
-
-    def _reconcile_unknown(
-        self, pending: _PendingCommit, store_error: BaseException | None
-    ) -> CommitResult:
-        decision = self._re_read(pending)
         if decision.verdict is ReconcileVerdict.HOLD:
             self._observed_hash.pop(pending.artifact_ref, None)  # as in _read_operand
             raise ViewWedged(
@@ -1219,6 +1217,12 @@ class CoordinatedSubstrate:
                 "removed or replaced it. No view is wedged by this; creating it is your "
                 "decision (never auto re-create)"
             ) from store_error
+        return decision
+
+    def _reconcile_unknown(
+        self, pending: _PendingCommit, store_error: BaseException | None
+    ) -> CommitResult:
+        decision = self._re_read(pending, store_error)
         if decision.bump_fires:  # CONVERGE — the intended bytes landed; drive the bump.
             return self._drive_bump(pending, converged=True)
         if decision.re_drive_token is not None:  # RE_DRIVE — token unmoved, retry once.
@@ -1246,15 +1250,15 @@ class CoordinatedSubstrate:
         # A conflict: the token moved between the reconcile read and this re-drive,
         # and either MY own in-flight ghost put landed or a peer wrote. A second
         # unknown: this put may have landed. Reconcile ONCE more to tell them apart.
-        # Only CONVERGE is acted on here; any other verdict leaves the outcome
-        # unknown (a write of mine may have landed and been built on) and is surfaced
-        # as that, so this cannot loop back into another re-drive.
-        if self._re_read(pending).bump_fires:  # CONVERGE — my bytes are there; complete the bump.
+        # Only CONVERGE is acted on here; any other verdict it returns leaves the
+        # outcome unknown (a write of mine may have landed and been built on) and is
+        # surfaced as that, so this cannot loop back into another re-drive.
+        last_error = (retry.error if isinstance(retry, CasUnknown) else None) or store_error
+        if self._re_read(pending, last_error).bump_fires:  # CONVERGE — my bytes are there
             return self._drive_bump(pending, converged=True)
-        last_error = retry.error if isinstance(retry, CasUnknown) else None
         raise CommitUnconfirmed(
             _not_confirmed_message(pending.artifact_ref, _NOT_FOUND)
-        ) from (last_error or store_error)
+        ) from last_error
 
 
 #: Ends every error about a write the substrate has, or had. The recovery steps in

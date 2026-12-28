@@ -1049,7 +1049,19 @@ def test_reading_once_more_under_another_clients_claim_writes_nothing(
         stop_coordinator(tmp_path)
 
 
-@pytest.mark.parametrize("found_gone_by", ["read", "reacquire", "commit"])
+def _gone_at_the_second_re_read(fake: _FakeSubstrate, store: _FakeStore) -> None:
+    """A peer deletes the key after ``commit()`` has looked for its write once."""
+    looks: list[int] = []
+
+    def look() -> None:
+        looks.append(1)
+        if len(looks) == 2:
+            store.delete(REF)
+
+    fake.reconcile_hook = look
+
+
+@pytest.mark.parametrize("found_gone_by", ["read", "reacquire", "commit", "commit-after-its-retry"])
 def test_a_deleted_key_can_be_created_again_with_the_bytes_last_read(
     tmp_path: Path, fast_cfg: LifecycleConfig, found_gone_by: str
 ) -> None:
@@ -1062,11 +1074,16 @@ def test_a_deleted_key_can_be_created_again_with_the_bytes_last_read(
     try:
         a, fake_a = _agent(store, session)
         _bytes, token = a.read(REF)
-        store.delete(REF)
-        if found_gone_by == "commit":
+        if found_gone_by == "commit-after-its-retry":
+            _gone_at_the_second_re_read(fake_a, store)
+            fake_a.script_unknown(landed=False)
+        else:
+            store.delete(REF)
+        if found_gone_by.startswith("commit"):
             fake_a.script_unknown(landed=False)
             with pytest.raises(ViewWedged, match="the operand is absent"):
                 a.commit(REF, expected_token=token, new_bytes=b"v2")
+            assert store.get(REF) is None, "control: the key is gone"
         else:
             with pytest.raises(KeyError):
                 getattr(a, found_gone_by)(REF)
@@ -1673,6 +1690,8 @@ def test_a_store_that_stays_down_after_a_lost_answer_leaves_the_commit_unconfirm
         ("the retry is refused", CommitUnconfirmed, "the first 503"),
         ("another write is there", CommitUnconfirmed, "the first 503"),
         ("the operand is gone", ViewWedged, "the first 503"),
+        ("the operand is gone after the retry fails too", ViewWedged, "the second 503"),
+        ("the operand is gone after the retry is refused", ViewWedged, "the first 503"),
     ],
 )
 def test_the_error_a_store_answered_with_is_the_cause_of_the_unconfirmed_commit(
@@ -1687,9 +1706,11 @@ def test_the_error_a_store_answered_with_is_the_cause_of_the_unconfirmed_commit(
         a, fake_a = _agent(store, session)
         _bytes, token = a.read(REF)
         fake_a.script_unknown(landed=False, error=RuntimeError("the first 503"))
-        if then == "the retry fails too":
+        if "after the retry" in then:
+            _gone_at_the_second_re_read(fake_a, store)
+        if then.endswith("the retry fails too"):
             fake_a.script_unknown(landed=False, error=RuntimeError("the second 503"))
-        elif then == "the retry is refused":
+        elif then.endswith("the retry is refused"):
             fake_a.script_conflict()
         elif then == "another write is there":
             fake_a.reconcile_hook = lambda: store.set(REF, b"peer")
