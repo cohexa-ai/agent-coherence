@@ -56,6 +56,17 @@ def artifact_uuid(scope: str | tuple[str, ...], key: str) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_URL, prefix + text)
 
 
+def _artifact_name(scope: str | tuple[str, ...], key: str) -> str:
+    """Return the registry name of a CCSStore item, one-to-one with its id.
+
+    A plain pair is named by its labels and key joined with ``:``, any other by
+    ``:`` and its length-prefixed text. A CCSStore scope has at least one label,
+    so no joined name starts with ``:``.
+    """
+    is_plain, text = _encode(scope, key)
+    return text if is_plain else ":" + text
+
+
 def _check_scope(scope: object) -> None:
     """Raise ``TypeError`` unless ``scope`` is a string or a tuple of strings."""
     if isinstance(scope, str):
