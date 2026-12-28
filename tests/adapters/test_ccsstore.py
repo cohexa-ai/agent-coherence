@@ -271,9 +271,25 @@ def test_a_delete_tells_every_agent_over_the_event_bus() -> None:
     with patch.object(store.core.event_bus, "publish_invalidation") as publish:
         _delete(store, ("planner", "shared"), "plan")
 
+    publish.assert_called_once()
     (signal,), told = publish.call_args
     assert (signal.artifact_id, signal.new_version) == (plan.id, plan.version)
     assert set(told["recipients"]) == {store.core.agent_id_for(n) for n in ("planner", "reviewer")}
+
+
+def test_a_delete_leaves_the_other_items_cached() -> None:
+    events: list[StoreMetricEvent] = []
+    store = _store(on_metric=events.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _put(store, ("planner", "shared"), "notes", {"v": 1})
+    _get(store, ("reviewer", "shared"), "notes")
+
+    _delete(store, ("planner", "shared"), "plan")
+    events.clear()
+
+    for agent in ("planner", "reviewer"):
+        _get(store, (agent, "shared"), "notes")
+    assert [event.cache_hit for event in events] == [True, True]
 
 
 @pytest.mark.parametrize("deleter", ["planner", "reviewer"])
