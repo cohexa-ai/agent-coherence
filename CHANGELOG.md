@@ -374,6 +374,13 @@ policy does not cover, such as deletes and replication.
   does a `PutOp` that stores a value under a non-string key in
   `CCSStore.batch`. A `DiagnoseCallback` raises when it is built with a scope
   that `artifact_uuid` refuses.
+- **An agent that deletes a `CCSStore` item reads the new value once the item
+  is put back.** When another agent put the same namespace and key again, the
+  deleting agent's `get()` still answered from its cached copy of the old item:
+  always under `lazy`, the default, and until that copy expired under `lease`
+  and `access_count`. A delete now drops every agent's cached copy, the
+  deleting agent's included, and also the copy of an agent whose write grant
+  crash recovery had already reclaimed.
 - **A committed policy file is read with a size cap, and the text built from
   it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
   and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
