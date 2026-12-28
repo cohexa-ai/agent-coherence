@@ -1180,6 +1180,26 @@ def test_a_writer_reclaimed_for_max_hold_reads_the_peers_put() -> None:
     assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
 
 
+def test_a_reader_gets_the_put_after_one_whose_log_raised() -> None:
+    fail_next_commit = False
+
+    def log(entry: dict[str, Any]) -> None:
+        nonlocal fail_next_commit
+        if fail_next_commit and entry["trigger"] == "commit":
+            fail_next_commit = False
+            raise OSError("disk full")
+
+    store = _store(state_log=log)
+    _put(store, ("writer", "shared"), "plan", {"v": "old"})
+    assert _get(store, ("reader", "shared"), "plan").value == {"v": "old"}
+    fail_next_commit = True
+    with pytest.raises(OSError, match="disk full"):
+        _put(store, ("writer", "shared"), "plan", {"v": "interrupted"})
+    _put(store, ("writer", "shared"), "plan", {"v": "new"})
+
+    assert _get(store, ("reader", "shared"), "plan").value == {"v": "new"}
+
+
 def test_ccsstore_flag_off_heartbeat_noop() -> None:
     # Explicit enabled=False: post-v0.9.0 the bare default is enabled, so the
     # "flag off" contract requires opting out explicitly.
