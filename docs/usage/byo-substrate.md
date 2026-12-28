@@ -141,7 +141,7 @@ as `CasVersionConflict`. The bare `CoherentRow` has no `commit()` or
 `reacquire()`: its `cas_write` returns `CasConflict` and its `write` raises
 `CasVersionConflict` when the version has moved. Neither goes through the
 coordinator, so a bare write that lands on a row whose key the coordinator's
-globs match wedges that row for every agent (`ViewWedged`, section 5).
+globs match wedges that row for every agent in strict mode (`ViewWedged`, section 5).
 
 A self-owned connection (constructed from a `dsn`) carries a `connect_timeout`
 and a per-statement `statement_timeout` by default, so a hung database surfaces a
@@ -326,18 +326,26 @@ If an earlier try at the same change raised `CommitUnconfirmed`, follow
 | You see | It means | You do |
 |---|---|---|
 | `StaleView` | a peer committed since your read; your cached view is stale | `reacquire()` for fresh bytes, recompute, retry |
-| `CasVersionConflict` | the store refused the write, and nothing of this commit was written: the stored version moved after your read | `reacquire()`, recompute, retry |
+| `CasVersionConflict` | the store refused the write, and nothing of this commit was written: the stored version moved after your read, or the store could not take the write just then (on Postgres a lock or statement timeout, a deadlock or a serialization failure; on S3 a 409) | `reacquire()`, recompute, retry. If it returns the token you already had, wait a little first |
 | `CommitUnconfirmed` | the store has your write, or may have it, and `commit()` could not confirm that the coordinator recorded it: an answer was lost, or the coordinator refused the record, for example because a peer's commit or write claim came first | **do not blind-retry** — follow [the steps below](#after-a-commitunconfirmed) |
 | `CoordinatorUnreachable` | the coordinator gave no usable answer to a read or to the check a `commit()` makes before its substrate write: it is gone, wedged, or could not be started | this call wrote nothing. The session keeps the endpoint it started with, so build a new one once a coordinator is running. After the substrate write landed, a lost coordinator answer is `CommitUnconfirmed` instead (row above) |
 | `CoordinatorFailed` | the coordinator answered a read, a `reacquire()`, or the check a `commit()` makes before its substrate write with its failure envelope (HTTP 200 `{"ok": false, "reason": "internal: <Type>"}`): something raised inside it, so the read is not confirmed as registered | this call wrote nothing. Make the same call once more after a few seconds, since a busy coordinator store clears by itself; if it fails the same way, stop and report that the coordinator is failing. After the substrate write landed, the same answer is `CommitUnconfirmed` instead (row above) |
-| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | stop and report it. No binding call clears this yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of an artifact in strict mode raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
+| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | `reacquire()` and try once more, since another client's write claim looks the same while it lasts. If it is raised again, stop and report it. No binding call clears it ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of an artifact in strict mode raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
+| `ViewWedged` that says `the operand is absent` | the answer to your write was lost, and the row or object is not there: the write never landed, or someone deleted it afterwards | nothing is wedged. `reacquire()` raises `KeyError` while the row or object is gone, and creating it is then your decision (on S3, `commit()` with `CREATE_IF_ABSENT` as the token). If it returns bytes, look for your change as in [the steps below](#after-a-commitunconfirmed) |
 
 The one rule that matters: **never blind-retry an unconfirmed write.** When the
 store does not confirm the write itself, `commit()` re-reads before it returns and
 compares the stored version and content fingerprint with what you intended. A
-write it finds there completes the commit, with `converged=True`. An S3 write that
-has not landed is sent once more under the same token. Anything else raises
-`CommitUnconfirmed`, and so does a Postgres row that does not hold the write.
+write it finds there completes the commit, with `converged=True`. If an S3 object
+still has the token you committed with, the write is sent once more under it. If
+the row or object is gone, `commit()` raises the `ViewWedged` of the last row above.
+Anything else raises `CommitUnconfirmed`, and so does a Postgres row that does not
+hold the write.
+
+An ETag comes from the content. If a peer puts the exact old bytes back after your
+write landed and before that re-read, the object looks as if your write never
+landed, and the second send undoes what the peer did. A Postgres version only goes
+up while the row exists, so a row does not have this case.
 
 `converged=True` means that the store holds the bytes you intended, not that you
 wrote them. A peer that wrote the same bytes looks the same: two agents that both
@@ -348,15 +356,22 @@ own in each change tells them apart.
 
 1. If the message says `The change is made`, it is. Never make it again, even if
    you no longer see it: a later write replaced it.
-2. Otherwise `reacquire()` and look for your change in the bytes it returns. Look
-   for the change itself, not for exactly the bytes you sent: a peer may have built
-   on them. If it is there, it is done. If it is not, make it again from those
-   bytes.
-3. Repeat step 2 before every further try at the same change, whatever error the
-   last one raised: a write that was not confirmed can still arrive.
-4. If the bytes cannot show the change (a counter that went up by one, or a line
-   that was already there or that a peer may add too), stop and report it. An id of
-   your own in the change avoids this.
+2. Otherwise, if the bytes cannot show the change (a counter that went up by one, or
+   a line that was already there or that a peer may add too), stop and report it. An
+   id of your own in the change avoids this, unless a peer removes it.
+3. `reacquire()` and look for your change in the bytes it returns. Look for the
+   change itself, not for exactly the bytes you sent: a peer may have built on them.
+   If it is there, it is done.
+4. If it is not there, the store never took it, or a peer replaced or removed it
+   afterwards. A Postgres row that still has the version you committed with never
+   took it: make it again. Otherwise the bytes cannot tell, so make it again only if
+   no other writer can have undone it on purpose. If one can, decide again from the
+   current bytes whether the change is still wanted, or stop and report it.
+5. Repeat steps 3 and 4 before every further try at the same change, whatever error
+   the last one raised: a write that was not confirmed can still arrive.
+
+If `reacquire()` raises `KeyError`, the row or object is gone. Creating it is your
+decision.
 
 Nothing repairs the coordinator's half. If the store has the write and the
 coordinator never recorded it, the next `read()` or `commit()` of an artifact in
@@ -379,9 +394,10 @@ points:
 - **A substrate write the coordinator never recorded wedges the artifact.** If a
   writer's substrate write lands but the coordinator never records its version
   bump (the process dies between the two commit legs, or the bump request is
-  lost or refused), every agent's next `read()` of that artifact raises
-  `ViewWedged`, and so does every `read()` or `commit()` after `reacquire()`,
-  across coordinator restarts. A foreign write to the substrate does the same.
+  lost or refused), every agent's next `read()` of that artifact, if it is in
+  strict mode, raises `ViewWedged`, and so does every `read()` or `commit()` after
+  `reacquire()`, across coordinator restarts. A foreign write to the substrate does
+  the same. Under a warn policy neither is reported.
   It fails closed: no commit through the binding lands on stale bytes, and the
   substrate keeps the writer's bytes. Repair is tracked in
   [#240](https://github.com/Cohexa-ai/agent-coherence/issues/240).

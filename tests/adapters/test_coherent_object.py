@@ -65,7 +65,10 @@ class _FakeClientError(Exception):
 
 
 class _FakeConnectionError(Exception):
-    """A botocore connection-error-shaped stub: NO ``.response`` (ambiguous transport)."""
+    """A botocore connection-error-shaped stub (ambiguous transport): its
+    ``response`` is there, as on botocore's own, and holds ``None``."""
+
+    response = None
 
 
 class _FakeBody:
@@ -271,7 +274,6 @@ def test_cas_write_transport_failure_is_unknown() -> None:
     assert isinstance(result, CasUnknown)
 
 
-@pytest.mark.parametrize("write", ["cas_write", "cas_write_versioned"])
 @pytest.mark.parametrize(
     "error",
     [
@@ -279,26 +281,43 @@ def test_cas_write_transport_failure_is_unknown() -> None:
             pytest.param(_FakeClientError(code, resent=1), id=f"resent-{code}")
             for code in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey", "AccessDenied")
         ],
-        *[pytest.param(_FakeClientError(str(status), status=status), id=str(status)) for status in (500, 502, 503, 504)],
+        *[
+            pytest.param(_FakeClientError(str(status), status=status), id=str(status))
+            for status in (500, 502, 503, 504, 520, 524)
+        ],
     ],
 )
-def test_an_error_that_does_not_speak_for_the_first_put_is_unknown(error: Exception, write: str) -> None:
+def test_an_error_that_does_not_speak_for_the_first_put_is_unknown(error: Exception) -> None:
     """boto3 sends a PUT whose answer was lost again by itself, and what that
     second PUT is told says nothing about the first: a 412 may be S3 refusing the
     copy because the original landed. A 5xx answer decides nothing either."""
     obj, client = _make({"k": (b"v1", '"cur"')})
     client.put_error = error
 
-    result = getattr(obj, write)("k", expected_token='"cur"', new_bytes=b"v2")
+    result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
 
     assert isinstance(result, CasUnknown)
     assert len(client.put_calls) == 1
 
 
-def test_a_store_that_does_not_implement_the_condition_still_propagates() -> None:
-    """A 501 is a store without conditional writes: a fault to report, never a
-    write to look for."""
-    assert classify_put_exception(_FakeClientError("NotImplemented", status=501)) is None
+@pytest.mark.parametrize(("code", "expected"), [("NoSuchKey", CasConflict), ("PreconditionFailed", CasUnknown)])
+def test_a_restore_doubts_only_a_refused_condition_on_a_resent_put(code: str, expected: type) -> None:
+    """A restore reads the object again before every attempt, so what the last PUT
+    was told is enough to go on, except a 412: the first copy may be what moved the
+    ETag, and a report that no write was made would be false."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    client.put_error = _FakeClientError(code, resent=1)
+
+    result = obj.cas_write_versioned("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, expected)
+
+
+@pytest.mark.parametrize(("code", "status"), [("NotImplemented", 501), ("InsufficientStorage", 507)])
+def test_a_server_error_that_says_nothing_was_stored_still_propagates(code: str, status: int) -> None:
+    """A store without conditional writes, or one that is full: a fault to report,
+    never a write to look for."""
+    assert classify_put_exception(_FakeClientError(code, status=status)) is None
 
 
 class _ResendingS3Client(FakeS3Client):

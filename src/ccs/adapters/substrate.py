@@ -164,9 +164,10 @@ class ReconcileVerdict(Enum):
       and the re-drive carry the same precondition, so at most one lands.
     - ``RE_DERIVE`` — the re-read does not show the write as mine (Postgres:
       version is not ``expected + 1``, or the bytes differ). It may never have
-      landed, may still arrive, or a later write may have built on it. Before
-      each further attempt, re-read fresh and look for the change itself, and
-      make it again only if it is not there.
+      landed, may still arrive, or a later write may have built on it or undone
+      it. Before each further attempt, re-read fresh and look for the change
+      itself, and make it again only if it is not there and no other writer can
+      have undone it on purpose.
     - ``CONFLICT`` — the token MOVED and the observed bytes DIFFER: a peer
       wrote, instead of this write or on top of it. Reacquire and look for the
       change, as on ``RE_DERIVE``; never re-drive a superseded write.
@@ -197,7 +198,8 @@ _VERDICT_SUMMARY: dict[ReconcileVerdict, str] = {
         "not confirmed as mine: the token is not the one my write would have "
         "left (or the bytes differ), so the write never landed, may still arrive, "
         "or a later one followed it — re-read fresh before each further attempt, "
-        "and make the change again only if it is not there"
+        "and make the change again only if it is not there and no other writer can "
+        "have undone it on purpose"
     ),
     ReconcileVerdict.RE_DRIVE: (
         "not confirmed yet: the token is unmoved, so re-drive the identical "
@@ -207,7 +209,8 @@ _VERDICT_SUMMARY: dict[ReconcileVerdict, str] = {
     ReconcileVerdict.CONFLICT: (
         "conflict: the token moved and the bytes differ, so a peer wrote instead "
         "of this write or on top of it — reacquire, and make the change again "
-        "only if it is not there; never re-drive a superseded write"
+        "only if it is not there and no other writer can have undone it on purpose; "
+        "never re-drive a superseded write"
     ),
     ReconcileVerdict.HOLD: (
         "unconfirmed: the row/object or its token is absent — reacquire and "
@@ -466,15 +469,11 @@ def _classify_commit(resp: dict, expected_version: int) -> CoordinatorCommit:
         return CoordinatorWin(version=_as_int(resp.get("version"), expected_version + 1))
     reason = resp.get("reason")
     if resp.get("degraded") or reason == COMMIT_UNCONFIRMED_REASON:
-        raise CommitUnconfirmed(
-            "coordinator commit_cas was unconfirmed (degraded); reconcile by "
-            "re-reading before retrying — never blind re-drive"
-        )
+        raise CommitUnconfirmed("coordinator commit_cas was unconfirmed (degraded)")
     if not isinstance(reason, str):
         raise CommitUnconfirmed(
             "coordinator commit_cas was answered with no outcome this client can "
-            "classify (not a win, and no reason); reconcile by re-reading before "
-            "retrying — never blind re-drive"
+            "classify (not a win, and no reason)"
         )
     if reason in _RETRYABLE_COMMIT_REASONS:
         return CoordinatorConflict(current_version=_maybe_int(resp.get("current_version")))
@@ -486,8 +485,7 @@ def _classify_commit(resp: dict, expected_version: int) -> CoordinatorCommit:
         # write that already landed on the substrate.
         raise CommitUnconfirmed(
             f"coordinator commit_cas was answered with a failure ({reason}); whether "
-            "the bump landed is unknown — reconcile by re-reading before retrying, "
-            "never blind re-drive"
+            "the bump landed is unknown"
         )
     raise CoherenceError(f"coordinator commit_cas rejected (fail-closed): {reason}")
 
@@ -1012,8 +1010,9 @@ class CoordinatedSubstrate:
         :class:`~ccs.core.exceptions.StaleView` BEFORE the substrate is touched
         (the invalidation headline; a bare CAS never surfaces this). Otherwise the
         substrate CAS runs FIRST and only a confirmed win reaches the coordinator
-        bump. Divergence (substrate/coordinator UNKNOWN) is reconciled by
-        token-identity — never a blind re-drive, never a stranded converged bump.
+        bump. An unconfirmed substrate write is reconciled by token identity, never
+        by a blind re-drive. A bump that is refused, or whose answer is lost, is
+        reported and not repaired.
 
         :class:`~ccs.core.exceptions.CasVersionConflict` means that nothing of
         this commit was written: the substrate refused its first and only write.
@@ -1023,7 +1022,8 @@ class CoordinatedSubstrate:
         the substrate had the bytes: do not make the change again. Otherwise
         look for the change itself before each further attempt: a peer may have
         built on it, so the current bytes can contain it without being the bytes
-        sent here.
+        sent here. A row or object that is gone when an unconfirmed write is
+        looked for is a :class:`~ccs.core.exceptions.ViewWedged` that says so.
         """
         pending = _PendingCommit(
             artifact_ref=artifact_ref,
@@ -1067,7 +1067,8 @@ class CoordinatedSubstrate:
         # coordinator restarts.
         raise ViewWedged(
             f"the substrate for {artifact_ref!r} moved out of band of the coordinator "
-            "(coordinator-behind); reacquire() and re-decide"
+            "(coordinator-behind); reacquire() and try once more, and if this is raised "
+            "again, stop and report it"
         )
 
     def _after_substrate_write(
@@ -1186,7 +1187,9 @@ class CoordinatedSubstrate:
         if decision.verdict is ReconcileVerdict.HOLD:
             raise ViewWedged(
                 f"unconfirmed substrate write to {pending.artifact_ref!r}: the operand "
-                "is absent — reacquire() and re-decide (never auto re-create)"
+                "is absent, so the store never took the write or a later delete removed "
+                "it. No view is wedged by this; creating it is your decision (never auto "
+                "re-create)"
             )
         if decision.bump_fires:  # CONVERGE — the intended bytes landed; drive the bump.
             return self._drive_bump(pending, converged=True)
@@ -1208,20 +1211,15 @@ class CoordinatedSubstrate:
             ) from failure
         if isinstance(retry, CasWritten):
             return self._drive_bump(pending)
-        if isinstance(retry, CasConflict):
-            # The token moved between the reconcile read and this re-drive. Either
-            # MY own in-flight ghost put landed (converge — complete the bump) or a
-            # peer wrote. Reconcile ONCE more to tell them apart. Only CONVERGE is
-            # acted on here; any other verdict leaves the first write's outcome
-            # unknown (the ghost may have landed and been built on) and is surfaced
-            # as that, so this cannot loop back into another re-drive.
-            if self._re_read(pending).bump_fires:  # CONVERGE — my ghost carried my bytes; complete it.
-                return self._drive_bump(pending, converged=True)
-            raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
-        # A SECOND unknown — surface rather than loop unbounded (fail-closed).
-        raise CommitUnconfirmed(
-            _not_confirmed_message(pending.artifact_ref, "its one retry was not either")
-        )
+        # A conflict: the token moved between the reconcile read and this re-drive,
+        # and either MY own in-flight ghost put landed or a peer wrote. A second
+        # unknown: this put may have landed. Reconcile ONCE more to tell them apart.
+        # Only CONVERGE is acted on here; any other verdict leaves the outcome
+        # unknown (a write of mine may have landed and been built on) and is surfaced
+        # as that, so this cannot loop back into another re-drive.
+        if self._re_read(pending).bump_fires:  # CONVERGE — my bytes are there; complete the bump.
+            return self._drive_bump(pending, converged=True)
+        raise CommitUnconfirmed(_not_confirmed_message(pending.artifact_ref, _NOT_FOUND))
 
 
 #: Ends every error about a write the substrate has, or had. The recovery steps in
@@ -1252,9 +1250,10 @@ def _not_confirmed_message(artifact_ref: str, why: str) -> str:
     return (
         f"the substrate write to {artifact_ref!r} was not confirmed and {why}, so "
         "whether the store took it is not known. reacquire(), then look for the change "
-        "itself in the current bytes, not for the whole of what you wrote, and make it "
-        "again only if it is not there. Look again before each further attempt: the "
-        "write can still arrive."
+        "itself in the current bytes, not for the whole of what you wrote. If it is "
+        "there, it is done. If it is not, the store never took it or a later write undid "
+        "it: make it again only if no other writer can have undone it on purpose. Look "
+        "again before each further attempt: the write can still arrive."
     )
 
 

@@ -1009,7 +1009,7 @@ def test_crash_between_legs_surfaces_view_wedged(
         # A's substrate write lands but the coordinator bump never fires (crash).
         store.set(REF, b"v2-crashed")
 
-        with pytest.raises(ViewWedged):
+        with pytest.raises(ViewWedged, match="reacquire\\(\\) and try once more, and if this is raised again, stop"):
             b.read(REF)
         # reacquire recovers the fresh bytes without raising.
         rec_bytes, _rec_tok = b.reacquire(REF)
@@ -1127,8 +1127,9 @@ def test_re_drive_retry_conflict_is_unconfirmed(
 def test_re_drive_retry_second_unknown_is_unconfirmed(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A SECOND unknown on the re-drive fails closed (CommitUnconfirmed) — it does
-    NOT loop unbounded and NEVER bumps the coordinator."""
+    """A SECOND unknown on the re-drive whose bytes a re-read does not find fails
+    closed (CommitUnconfirmed) — it does NOT loop unbounded and NEVER bumps the
+    coordinator."""
     store = _FakeStore()
     store.seed(REF, b"v1")
     posts: list[str] = []
@@ -1148,9 +1149,32 @@ def test_re_drive_retry_second_unknown_is_unconfirmed(
         fake_a.script_unknown(landed=False)  # 2nd: unknown again → fail-closed
         with pytest.raises(CommitUnconfirmed) as raised:
             a.commit(REF, expected_token=a_tok, new_bytes=b"v2")
-        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why="its one retry was not either")
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why=_NOT_FOUND)
         assert len(fake_a.cas_calls) == 2  # no third attempt
         assert "/hooks/post-edit-cas" not in posts  # never bumped
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_retry_that_lands_with_its_answer_lost_completes_the_commit(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The retry's own answer can be lost too. Its bytes are there, so the commit
+    completes: left unrecorded, they would wedge every strict-mode reader."""
+    store = _FakeStore()
+    store.seed(REF, b"v1")
+    sa, sb = _session(tmp_path, fast_cfg), _session(tmp_path, fast_cfg)
+    try:
+        a, fake_a = _agent(store, sa, arm="object")
+        b, _fake_b = _agent(store, sb, arm="object")
+        _bytes, token = a.read(REF)
+        fake_a.script_unknown(landed=False)
+        fake_a.script_unknown(landed=True)
+
+        result = a.commit(REF, expected_token=token, new_bytes=b"v2")
+
+        assert (result.converged, len(fake_a.cas_calls)) == (True, 2)
+        assert b.read(REF)[0] == b"v2"
     finally:
         stop_coordinator(tmp_path)
 
@@ -1205,8 +1229,9 @@ def test_hold_verdict_wedges_without_bump(
 
         fake_a.script_unknown(landed=False)
         fake_a.reconcile_hook = lambda: store.delete(REF)  # operand vanishes
-        with pytest.raises(ViewWedged):
+        with pytest.raises(ViewWedged) as raised:
             a.commit(REF, expected_token=a_tok, new_bytes=b"v2")
+        assert str(raised.value) == _ABSENT.format(ref=REF)
         assert len(fake_a.cas_calls) == 1
         assert "/hooks/post-edit-cas" not in posts  # HOLD never bumps
     finally:
@@ -1341,7 +1366,8 @@ def test_a_change_whose_commit_was_refused_after_it_may_have_landed_is_applied_o
     """Two agents append to one artifact under a warn policy. A's write reaches
     the substrate and its commit is then refused. The refusal used to be a
     ``CasVersionConflict``, "no write landed", so a caller that followed the
-    documented recovery re-read, re-merged and put its line in twice."""
+    documented recovery re-read, re-merged and put its line in twice. The peer
+    here never undoes A's line before A's commit has re-read: see the next test."""
     store = _FakeStore()
     store.seed(REF, b"n0\n")
     server = serve_in_process(tmp_path, "substrate-applied-once", tracked="workspace/**", strict=False)
@@ -1397,6 +1423,37 @@ def test_a_change_whose_commit_was_refused_after_it_may_have_landed_is_applied_o
         assert met == ["CommitUnconfirmed"]
         if other == "builds":
             assert store.get(REF)[0] == b"n0\nA\nB\n", "the peer's line is kept"
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("arm", ["row", "object"])
+def test_a_landed_change_undone_before_the_re_read_is_reported_as_unknown(
+    tmp_path: Path, fast_cfg: LifecycleConfig, arm: str
+) -> None:
+    """The bytes are the same as if the write had never landed, so ``commit()``
+    cannot tell. The error must name both and must not order the change again:
+    that would undo what the peer did on purpose."""
+    store = _FakeStore()
+    store.seed(REF, b"n0\n")
+    server = serve_in_process(tmp_path, "substrate-undone", tracked="workspace/**", strict=False)
+    try:
+        a, fake_a = _agent(store, _session(tmp_path, fast_cfg), arm=arm)
+        b, _fake_b = _agent(store, _session(tmp_path, fast_cfg), arm=arm)
+
+        def undo() -> None:
+            data, token = b.read(REF)
+            b.commit(REF, expected_token=token, new_bytes=data.replace(b"A\n", b""))
+
+        fake_a.script_unknown(landed=True)
+        fake_a.reconcile_hook = undo
+        data, token = a.read(REF)
+
+        with pytest.raises(CommitUnconfirmed) as raised:
+            a.commit(REF, expected_token=token, new_bytes=data + b"A\n")
+
+        assert str(raised.value) == _NOT_CONFIRMED.format(ref=REF, why=_NOT_FOUND)
+        assert store.get(REF)[0] == b"n0\n", "control: the peer's removal stands"
     finally:
         server.shutdown()
 
@@ -1523,8 +1580,9 @@ def test_a_store_that_stays_down_after_a_lost_answer_leaves_the_commit_unconfirm
         (substrate_module.CoordinatorUnavailable("timed out"), "timed out"),
         ({"degraded": True}, "degraded"),
         ({"ok": False, "reason": "internal: OperationalError"}, "internal: OperationalError"),
+        ({"ok": False}, "no reason"),
     ],
-    ids=["no-answer", "degraded", "failure-envelope"],
+    ids=["no-answer", "degraded", "failure-envelope", "no-reason"],
 )
 def test_a_lost_record_answer_says_that_the_change_is_made(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch,
@@ -1558,6 +1616,7 @@ def test_a_lost_record_answer_says_that_the_change_is_made(
         clause = (_CONVERGED if converged else _LANDED).format(ref=REF)
         said, _, detail = str(raised.value).partition(_RECORD_UNKNOWN_AFTER.format(landed=clause))
         assert (said, own_error in detail) == ("", True), str(raised.value)
+        assert "retry" not in detail, "the last words must not undo the ones before them"
         assert store.get(REF)[0] == b"6", "control: the store has the write"
     finally:
         server.shutdown()
@@ -1568,7 +1627,7 @@ def test_only_an_error_about_a_write_the_store_has_says_that_the_change_is_made(
     must not contain them, whatever its cause."""
     unknown = [
         substrate_module._not_confirmed_message(REF, why)
-        for why in ("its one retry was not either", _NOT_FOUND, "the re-read that looks for it failed")
+        for why in ("its one retry failed", _NOT_FOUND, "the re-read that looks for it failed")
     ]
     has_it = [
         template.format(landed=clause.format(ref=REF), reason="caller_principal_absent")
@@ -1845,9 +1904,15 @@ _RECORD_UNKNOWN_AFTER = (
 _NOT_CONFIRMED = (
     "the substrate write to {ref!r} was not confirmed and {why}, so whether the "
     "store took it is not known. reacquire(), then look for the change itself in "
-    "the current bytes, not for the whole of what you wrote, and make it again only "
-    "if it is not there. Look again before each further attempt: the write can "
-    "still arrive."
+    "the current bytes, not for the whole of what you wrote. If it is there, it is "
+    "done. If it is not, the store never took it or a later write undid it: make it "
+    "again only if no other writer can have undone it on purpose. Look again before "
+    "each further attempt: the write can still arrive."
+)
+_ABSENT = (
+    "unconfirmed substrate write to {ref!r}: the operand is absent, so the store "
+    "never took the write or a later delete removed it. No view is wedged by this; "
+    "creating it is your decision (never auto re-create)"
 )
 _NOT_FOUND = "a re-read did not find the bytes it sent"
 _PRINCIPAL_REFUSED_AFTER = (

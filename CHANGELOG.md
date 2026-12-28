@@ -408,13 +408,16 @@ policy does not cover, such as deletes and replication.
   - **`CommitUnconfirmed` replaces other errors too:** a record refused for any
     other reason, such as another client holding the write claim, and a store
     that also fails the re-read, were a plain `CoherenceError` or the driver's
-    own error. A 500, 502, 503 or 504 answer to an S3 PUT was boto3's
-    `ClientError`; it is re-read now, and the PUT sent once more if it is not
-    there.
+    own error. A 5xx answer to an S3 PUT, except 501 and 507, was boto3's
+    `ClientError`; the object is re-read now, and the PUT sent once more if the
+    object still has the old ETag. If the object is not there, as after a create
+    that S3 throttled, `commit()` raises `ViewWedged`, as it did for a lost
+    connection.
   - **The message says which case it is.** "The change is made" means that the
     store had the write: do not make the change again. Without those words,
     `reacquire()` and look for the change before each further try, and make it
-    again only if it is not there.
+    again only if it is not there and no other writer can have undone it on
+    purpose.
   - **If your code catches only `CasVersionConflict` and `StaleView` around
     `commit()`, handle `CommitUnconfirmed` too.** The
     [recovery steps](docs/usage/byo-substrate.md#after-a-commitunconfirmed) say
@@ -422,6 +425,9 @@ policy does not cover, such as deletes and replication.
   - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
     timeout, a deadlock or a serialization failure, where it returned
     `CasUnknown`: the server rolled the write back.
+  - **The `ViewWedged` messages say what helps.** The one for a substrate that
+    moved without the coordinator said only to `reacquire()`, which does not clear
+    that; it now says when to stop and report it.
 
 ### Security
 
