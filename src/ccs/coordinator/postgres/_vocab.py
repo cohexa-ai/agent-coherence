@@ -91,9 +91,9 @@ _OUTCOME_FIELDS = {
 }
 
 
-# Function names a binding uses. Their names and parameter names are final
-# once anything binds to them: renaming a function means DROP and CREATE, which
-# resets its privileges to PUBLIC.
+# Function names a binding uses. Replacing a function in place cannot rename
+# it, nor change a parameter's name or default, or the result: such a change
+# needs a step of the upgrade that drops the function first (_upgrade_steps).
 ARBITRATION_FUNCTION = "commit_cas"
 GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
@@ -103,8 +103,12 @@ SCHEMA_VERSION_FUNCTION = "schema_version"
 # ARBITRATION_FUNCTION, which counts its refusals, so none can skip the count.
 DECIDE_FUNCTION = "decide_commit_cas"
 
-# What schema_version() returns. Raise it whenever a change to the rendered
-# script would break a binding written against the previous one.
+# What schema_version() returns. Once a release carries a version, any change to
+# the script rendered for it takes the next number, with a step of the upgrade
+# (_upgrade_steps) for a new table, a function whose header changed, or stored
+# data. Under a version no release carries yet, applying the upgrade script
+# again installs a new function or a changed body, never a changed header or
+# table.
 SCHEMA_VERSION = 2
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
@@ -118,8 +122,9 @@ REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 EFFECT_INPUT_SQLSTATE = "CC008"
 # The upgrade script's own refusal: a caller that does not own the schema, a
-# store at a version the upgrade does not move, or a grant that reaches a role
-# other than the one named. No function the binding calls raises it.
+# store it does not move, a role the store's functions are not granted to, or a
+# new object that grants more than provisioning does. No function the binding
+# calls raises it.
 UPGRADE_REFUSED_SQLSTATE = "CC009"
 
 # The counter column each foreign-write outcome is kept in, named from the

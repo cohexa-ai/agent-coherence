@@ -272,7 +272,7 @@ READ COMMITTED, a schema whose ``schema_version()`` is not the one this
 module was written for, a session whose ``lock_timeout`` and
 ``statement_timeout`` are not the configured ones (a pooler that drops
 startup options), a store in which any function the provisioning script
-creates does not resolve, which must be provisioned again, and, after the
+creates does not resolve, which the upgrade script puts back, and, after the
 first bind, a store whose incarnation id has changed. The function list is
 the script's own, read at bind. With ``require_app_role`` set in the
 configuration, it also refuses a login with more privilege than the
@@ -286,7 +286,7 @@ select privilege on any column of a table the script does not let the
 coordinator role read. The schema's tables are read from the catalog, so a
 table added after provisioning is covered. A dev store whose
 function bodies differ under the same signatures, at the same schema
-version, passes the check: provision dev stores again after an upgrade. The
+version, passes the check: the upgrade script replaces every body. The
 timeouts are connection options, so they bound the bind check itself; a
 lock or statement timeout there raises ``CasRetryable``. Keys are
 ``UUID.hex``, as the SQLite registry stores them, and states are stored by

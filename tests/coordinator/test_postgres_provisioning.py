@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from ccs.coordinator.postgres import provisioning
+from ccs.coordinator.postgres import _upgrade_steps, provisioning
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
@@ -593,6 +593,232 @@ def test_rendered_tables_declare_tenant_id_not_null() -> None:
     cannot quietly make the tenant optional."""
     for name, body in _CREATE_TABLE_RE.findall(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)):
         assert re.search(r"^\s*tenant_id\s+text NOT NULL,$", body, re.MULTILINE), name
+
+
+# --- the upgrade from an earlier version, as rendered text ----------------------
+
+# Provisioning scripts kept byte for byte, each for the ``ccs_spike`` schema and
+# the provisioning user. v0.17.0 and v0.17.1 render version 2. Only development
+# builds rendered version 1, and the upgrade still serves a store they made.
+_V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
+_V2_GOLDEN = _GOLDEN.with_name("ccs_spike_v2.sql")
+_V2_SHA256 = "7336dde3edf9de717eccc1221a5adc1d9c3c0fbb0b15969a38f34a4323565848"
+_KEPT_SCRIPTS = {1: _V1_GOLDEN, 2: _V2_GOLDEN, provisioning.SCHEMA_VERSION: _GOLDEN}
+# The versions a release carries: what a release rendered never changes again.
+_RELEASED_SCRIPTS = {2: _V2_GOLDEN}
+# The earlier versions an upgrade starts from.
+_STARTS = tuple(version for version in sorted(_KEPT_SCRIPTS) if version < provisioning.SCHEMA_VERSION)
+_from_each_start = pytest.mark.parametrize("start", _STARTS, ids=lambda version: f"from-version-{version}")
+
+
+def _kept_script(version: int, schema: str, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    """The script kept for ``version``, for ``schema`` and granted to ``role``."""
+    script = re.sub(r"\bccs_spike\b", schema, _KEPT_SCRIPTS[version].read_text(encoding="utf-8"))
+    return script.replace(provisioning._PROVISIONING_ROLE, _grantee(role))
+
+
+def _grantee(role: str) -> str:
+    return role if role == provisioning._PROVISIONING_ROLE else f'"{role}"'
+
+
+def _upgrade_script(schema: str = _IT_SCHEMA, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    return provisioning.render_upgrade_sql(schema, role)
+
+
+def _with_an_extra_step(monkeypatch, step: _upgrade_steps.UpgradeStep) -> None:
+    monkeypatch.setattr(provisioning, "UPGRADE_STEPS", (*_upgrade_steps.UPGRADE_STEPS, step))
+
+
+def test_the_kept_version_2_script_is_the_one_v0_17_released() -> None:
+    assert hashlib.sha256(_V2_GOLDEN.read_bytes()).hexdigest() == _V2_SHA256
+
+
+def test_a_released_version_still_renders_the_script_it_was_released_with() -> None:
+    """A change to the rendered script under a version a release carries would
+    leave that release's stores without it, still reporting the version: it
+    takes the next version instead."""
+    assert provisioning.SCHEMA_VERSION >= max(_RELEASED_SCRIPTS)
+    released = _RELEASED_SCRIPTS.get(provisioning.SCHEMA_VERSION)
+    if released is not None:
+        rendered = provisioning.render_provisioning_sql("ccs_spike", provisioning._PROVISIONING_ROLE)
+        assert f"{rendered}\n" == released.read_text(encoding="utf-8")
+
+
+def test_a_kept_script_granted_to_a_role_reads_as_the_module_renders_it() -> None:
+    """The role the live tests put in a kept script lands where the module
+    puts it, so a store they make is granted as a real one is."""
+    kept = _kept_script(provisioning.SCHEMA_VERSION, _IT_SCHEMA, _IT_APP)
+    assert kept == f"{provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)}\n"
+
+
+def _version_2_effect_family() -> tuple[str, str, list[str]]:
+    """The effect records' table, functions and privilege lines as version 2's
+    kept script holds them."""
+    script = _V2_GOLDEN.read_text(encoding="utf-8")
+    table = script[script.index("-- Effect records: ") : script.index("\n);", script.index("effect_records (")) + 3]
+    last = _function_ddl(script, "effect_settle_apply")
+    functions = script[script.index("-- The record for one key") : script.index(last) + len(last)]
+    lines = [line for line in script.splitlines() if re.match(r"(REVOKE|GRANT) .* ON FUNCTION ccs_spike\.effect_", line)]
+    assert len(lines) == 2 * len(_EFFECT_FUNCTIONS)
+    return table, functions, lines
+
+
+def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
+    """Version 2's script is version 1's with the effect family added and the
+    version moved, nothing else, and the step to version 2 adds that family's
+    table word for word."""
+    table, functions, lines = _version_2_effect_family()
+    version_1 = _V2_GOLDEN.read_text(encoding="utf-8").replace(f"{table}\n\n", "").replace(f"{functions}\n\n", "")
+    for line in lines:
+        assert version_1.count(f"{line}\n") == 1, line
+        version_1 = version_1.replace(f"{line}\n", "")
+    version_1 = version_1.replace("AS $ccs$ SELECT 2 $ccs$;", "AS $ccs$ SELECT 1 $ccs$;")
+    assert version_1 == _V1_GOLDEN.read_text(encoding="utf-8")
+
+    (step,) = (step for step in _upgrade_steps.UPGRADE_STEPS if step.version == 2)
+    assert (step.render("ccs_spike"), step.tables, step.dropped) == (table, ("effect_records",), ())
+
+
+def test_a_step_keeps_the_table_it_shipped_when_the_tables_renderer_changes(monkeypatch) -> None:
+    """A column a later version adds to a table is that version's step to
+    make. A step that rendered today's table would create it early."""
+    from ccs.coordinator.postgres import _ddl_effects  # noqa: PLC0415
+
+    upgrade = _upgrade_script("ccs_spike")
+    changed = _ddl_effects._EFFECT_TABLES_DDL.replace(  # noqa: SLF001
+        "    evidence_digest text,\n", "    evidence_digest text,\n    added_later text,\n"
+    )
+    monkeypatch.setattr(_ddl_effects, "_EFFECT_TABLES_DDL", changed)
+
+    assert "added_later" in provisioning.render_provisioning_sql("ccs_spike", _IT_APP)
+    assert _upgrade_script("ccs_spike") == upgrade
+
+
+def test_the_upgrade_recreates_every_function_and_its_privileges_but_the_version() -> None:
+    """Every function but ``schema_version`` comes back as provisioning writes
+    it, created or replaced in place, with its own REVOKE and GRANT, so no
+    changed body and no missing function is left behind."""
+    script, fresh = _upgrade_script(_IT_SCHEMA, _IT_APP), provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+    created = re.findall(rf"^{_CREATE_FUNCTION} {_IT_SCHEMA}\.(\w+)\(", script, re.MULTILINE)
+    *recreated, version = _signatures(_IT_SCHEMA)
+
+    assert sorted(created) == sorted(sig.split(".")[1].split("(")[0] for sig in (*recreated, version))
+    assert created[-1] == provisioning.SCHEMA_VERSION_FUNCTION
+    assert not re.search(r"^CREATE FUNCTION", script, re.MULTILINE)
+    for signature in recreated:
+        name = signature.split(".")[1].split("(")[0]
+        body = _function_ddl(script, name).replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
+        assert body == _function_ddl(fresh, name).replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1), name
+        assert statements.count(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC") == 1, name
+        granted = statements.count(f'GRANT EXECUTE ON FUNCTION {signature} TO "{_IT_APP}"')
+        assert granted == (signature not in _owner_only(_IT_SCHEMA)), name
+    assert not [s for s in statements if " ON FUNCTION " in s and version in s]
+    assert _unqualified_references(statements, _IT_SCHEMA) == []
+
+
+def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_caller() -> None:
+    script = _upgrade_script(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+
+    assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
+    assert [n for n, s in enumerate(statements) if s == "DO"] == [1, len(statements) - 2]
+    assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
+    assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
+    assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
+    assert not _INTERNAL_LABEL_RE.search(script)
+    assert script.isascii()
+    # Five refusals in the guard before any change, one in the check at the
+    # end, and none in between.
+    guard, check = (body.group(0) for body in re.finditer(r"^DO \$ccs\$.*?^\$ccs\$;", script, re.DOTALL | re.MULTILINE))
+    refusal = f"'{provisioning.UPGRADE_REFUSED_SQLSTATE}'"
+    assert (guard.count(refusal), check.count(refusal), script.count(refusal)) == (5, 1, 6)
+    assert provisioning.UPGRADE_REFUSED_SQLSTATE not in _PRIVATE_CODES
+    # One lock per schema: the same key for the same schema, another for another.
+    assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
+    assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
+
+
+def test_the_upgrade_locks_the_key_the_released_upgrade_locks() -> None:
+    """An upgrade script a v0.17 release rendered can run beside this one, and
+    the two queue only while they lock the same key."""
+    assert _top_level_statements(_upgrade_script("ccs"))[0] == (
+        "SELECT pg_catalog.pg_advisory_xact_lock(6308308147403705284)"
+    )
+
+
+def test_the_upgrade_tells_its_reader_to_drain_every_workspace_first() -> None:
+    header = " ".join(_header(_upgrade_script()).replace("\n--", " ").split())
+    assert "agent-coherence-coordinator --prepare-for-migration" in header
+    assert "no parameters" in header
+
+
+@pytest.mark.parametrize("name", [*_UNSAFE_NAMES, *_SPECIAL_ROLE_NAMES])
+def test_the_upgrade_refuses_an_unsafe_schema_or_role(name: str) -> None:
+    with pytest.raises(ValueError):
+        provisioning.render_upgrade_sql(_IT_SCHEMA, name)
+    if name not in _SPECIAL_ROLE_NAMES:
+        with pytest.raises(ValueError):
+            provisioning.render_upgrade_sql(name, _IT_APP)
+
+
+def _function_headers(script: str) -> dict[str, str]:
+    """Each function's parameters, with their modes, names and defaults, and
+    its result: what Postgres refuses to change while replacing it."""
+    found = re.findall(rf"^{_CREATE_FUNCTION} \w+\.(\w+)(\(.*?)\nLANGUAGE ", script, re.DOTALL | re.MULTILINE)
+    return {name: " ".join(header.split()) for name, header in found}
+
+
+def _dropped_as(script: str) -> dict[str, str]:
+    """Each function as a step names it to drop it, from its REVOKE line."""
+    return dict(
+        (name, signature)
+        for signature, name in re.findall(r"^REVOKE ALL ON FUNCTION \w+\.((\w+)\(.*\)) FROM PUBLIC;", script, re.MULTILINE)
+    )
+
+
+def _changes_no_step_makes(previous: str, current: str, steps) -> list[str]:
+    """What ``current`` has that upgrading ``previous`` through ``steps`` and
+    re-creating the functions would not reach: a new table no step creates,
+    and a function gone, or under another header, that no step drops."""
+    before, after, dropped_as = _function_headers(previous), _function_headers(current), _dropped_as(previous)
+    assert before.keys() == dropped_as.keys(), "a function in the script was not read"
+    tables = _rendered_columns(current).keys() - _rendered_columns(previous).keys()
+    moved = {dropped_as[name] for name in before if before[name] != after.get(name)}
+    created = {table for step in steps for table in step.tables}
+    dropped = {signature for step in steps for signature in step.dropped}
+    return sorted((tables - created) | (moved - dropped))
+
+
+def test_the_steps_make_every_change_since_each_kept_version() -> None:
+    current = provisioning.render_provisioning_sql("ccs_spike", provisioning._PROVISIONING_ROLE)
+    for version in _KEPT_SCRIPTS:
+        steps = [step for step in _upgrade_steps.UPGRADE_STEPS if step.version > version]
+        previous = _KEPT_SCRIPTS[version].read_text(encoding="utf-8")
+        assert _changes_no_step_makes(previous, current, steps) == [], version
+    assert [step.version for step in _upgrade_steps.UPGRADE_STEPS] == list(range(2, provisioning.SCHEMA_VERSION + 1))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "change"),
+    [
+        ("CREATE TABLE ccs_spike.heartbeats (", "CREATE TABLE ccs_spike.renamed (", "renamed"),
+        ("CREATE FUNCTION ccs_spike.forget_agent(", "CREATE FUNCTION ccs_spike.renamed(", "forget_agent(text, text)"),
+        ("p_agent text,\n    p_tick bigint\n)", "p_agent text,\n    p_when bigint\n)", "record_heartbeat(text, text, bigint)"),
+        ("p_agent text\n)\nRETURNS bigint", "p_agent text\n)\nRETURNS integer", "forget_agent(text, text)"),
+        ("p_agent text,\n    p_tick bigint\n)", "p_agent text,\n    p_tick bigint DEFAULT 0\n)", "record_heartbeat(text, text, bigint)"),
+    ],
+    ids=["a-new-table", "a-function-gone", "a-parameter-renamed", "another-result", "another-default"],
+)
+def test_a_change_no_step_makes_is_reported_until_a_step_makes_it(old: str, new: str, change: str) -> None:
+    previous = _V2_GOLDEN.read_text(encoding="utf-8")
+    at = previous.index(old, previous.index("CREATE FUNCTION ccs_spike.record_heartbeat(") if "p_agent" in old else 0)
+    current = previous[:at] + previous[at:].replace(old, new, 1)
+    assert _changes_no_step_makes(previous, current, ()) == [change]
+
+    makes_it = {"tables": (change,)} if "(" not in change else {"dropped": (change,)}
+    step = _upgrade_steps.UpgradeStep(version=99, **makes_it)
+    assert _changes_no_step_makes(previous, current, (step,)) == []
 
 
 # --- applied to a live Postgres ------------------------------------------------
@@ -1760,99 +1986,34 @@ def test_effect_records_checks_refuse_rows_written_around_the_functions(pg_dsn) 
         assert [row[:2] for row in _effect_rows(cur)] == [("k", "unknown"), ("k2", "confirmed")]
 
 
-# --- the upgrade from version 1 --------------------------------------------------
-
-# The version-1 script exactly as the previous release rendered it, for the
-# ``ccs_spike`` schema and the provisioning user.
-_V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
-
-
-def _version_1_script(schema: str) -> str:
-    """The version-1 script for ``schema``, granted to the provisioning user."""
-    return re.sub(r"\bccs_spike\b", schema, _V1_GOLDEN.read_text(encoding="utf-8"))
-
-
-def _upgrade_script(schema: str = _IT_SCHEMA, role: str = provisioning._PROVISIONING_ROLE) -> str:
-    return provisioning.render_upgrade_sql(schema, role)
-
-
-def _effect_family_lines(schema: str, role: str) -> list[str]:
-    """The REVOKE and GRANT lines version 2 adds for the effect functions."""
-    grantee = "CURRENT_USER" if role == provisioning._PROVISIONING_ROLE else f'"{role}"'
-    signatures = [sig for sig in _signatures(schema) if ".effect_" in sig]
-    assert len(signatures) == 4
-    return [f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures] + [
-        f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures
-    ]
-
-
-def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
-    """Version 2's script is version 1's with the effect family added and the
-    version moved, nothing else; the upgrade carries that family and version."""
-    from ccs.coordinator.postgres import _ddl_effects  # noqa: PLC0415
-
-    role = provisioning._PROVISIONING_ROLE
-    tables, functions = _ddl_effects.render_effect_tables("ccs_spike"), _ddl_effects.render_effect_functions("ccs_spike")
-    lines = _effect_family_lines("ccs_spike", role)
-    version_2 = provisioning.render_provisioning_sql("ccs_spike", role)
-    version_1 = version_2.replace(f"{tables}\n\n", "").replace(f"{functions}\n\n", "")
-    for line in lines:
-        assert version_1.count(f"{line}\n") == 1, line
-        version_1 = version_1.replace(f"{line}\n", "")
-    version_1 = version_1.replace("AS $ccs$ SELECT 2 $ccs$;", "AS $ccs$ SELECT 1 $ccs$;")
-
-    assert f"{version_1}\n" == _V1_GOLDEN.read_text(encoding="utf-8")
-    upgrade = _upgrade_script("ccs_spike", role)
-    for part in (tables, functions, *lines, "AS $ccs$ SELECT 2 $ccs$;"):
-        assert part in upgrade, part[:80]
-
-
-def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_caller() -> None:
-    script = _upgrade_script(_IT_SCHEMA, _IT_APP)
-    statements = _top_level_statements(script)
-
-    assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
-    assert statements[1] == "DO"
-    assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
-    assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
-    assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
-    assert not _INTERNAL_LABEL_RE.search(script)
-    assert script.count(f"'{provisioning.UPGRADE_REFUSED_SQLSTATE}'") == 4
-    assert provisioning.UPGRADE_REFUSED_SQLSTATE not in _PRIVATE_CODES
-    # One lock per schema: the same key for the same schema, another for another.
-    assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
-    assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
-
-
-@pytest.mark.parametrize("name", [*_UNSAFE_NAMES, *_SPECIAL_ROLE_NAMES])
-def test_the_upgrade_refuses_an_unsafe_schema_or_role(name: str) -> None:
-    with pytest.raises(ValueError):
-        provisioning.render_upgrade_sql(_IT_SCHEMA, name)
-    if name not in _SPECIAL_ROLE_NAMES:
-        with pytest.raises(ValueError):
-            provisioning.render_upgrade_sql(name, _IT_APP)
+# --- the upgrade on a live store -----------------------------------------------
 
 
 def _catalog(cur, schema: str, *, with_ids: bool = True) -> tuple:
-    """Every function, relation, column and constraint in ``schema``, with
-    owners and privileges; without ids, the schema's name is normalized so two
-    schemas compare."""
+    """Every function, relation, column in its order with its default,
+    constraint and index in ``schema``, with owners and privileges; without
+    ids, the schema's name is normalized so two schemas compare."""
     queries = (
         "SELECT p.oid::int, p.oid::regprocedure::text, pg_get_functiondef(p.oid), p.proowner::regrole::text, "
         "p.proacl::text FROM pg_proc p WHERE p.pronamespace = %s::regnamespace",
         "SELECT c.oid::int, c.relname, c.relkind::text, c.relowner::regrole::text, c.relacl::text "
         "FROM pg_class c WHERE c.relnamespace = %s::regnamespace",
-        "SELECT c.oid::int, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
+        "SELECT c.oid::int, c.relname, row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum), a.attname, "
+        "format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid) "
         "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
         "WHERE c.relnamespace = %s::regnamespace AND a.attnum > 0 AND NOT a.attisdropped",
         "SELECT oid::int, conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
         "FROM pg_constraint WHERE connamespace = %s::regnamespace",
+        "SELECT i.indexrelid::int, pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indrelid WHERE c.relnamespace = %s::regnamespace",
         "SELECT oid::int, nspname, nspowner::regrole::text, nspacl::text FROM pg_namespace WHERE nspname = %s",
     )
     snapshot = []
     for query in queries:
         cur.execute(query, (schema,))
         rows = cur.fetchall()
+        assert rows, "the catalog query read nothing"
         if not with_ids:
             rows = [tuple(re.sub(rf"\b{schema}\b", "<schema>", v) if isinstance(v, str) else v for v in row[1:])
                     for row in rows]
@@ -1871,9 +2032,28 @@ def _schema_rows(cur, schema: str) -> dict[str, list[tuple]]:
     return rows
 
 
-def _seed_every_version_1_table(cur) -> None:
-    """At least one row in every table of a version-1 store, through its
-    functions where one writes the table, directly otherwise."""
+def _store_state(cur, schema: str) -> tuple:
+    return _catalog(cur, schema), _schema_rows(cur, schema)
+
+
+def _schema_version(cur, schema: str) -> int:
+    cur.execute(f"SELECT {schema}.schema_version()")
+    return cur.fetchone()[0]
+
+
+def _incarnation(cur, schema: str) -> list[tuple]:
+    """The store's id as both sentinel rows carry it."""
+    cur.execute(
+        f"SELECT a.commit_token, s.agent FROM {schema}.artifacts a "
+        f"JOIN {schema}.agent_states s USING (tenant_id, artifact_id) WHERE (tenant_id, artifact_id) = (%s, %s)",
+        _SENTINEL_KEY,
+    )
+    return cur.fetchall()
+
+
+def _seed_every_table(cur) -> None:
+    """At least one row in every table of a store at any kept version, through
+    its functions where one writes the table, directly otherwise."""
     for artifact in ("a1", "a2"):
         _seed_artifact(cur, _TENANT_A, artifact)
     _seed_state(cur, _TENANT_A, "a1", ("r", "SHARED", 0))
@@ -1883,6 +2063,8 @@ def _seed_every_version_1_table(cur) -> None:
     cur.execute(f"SELECT {_IT_SCHEMA}.capture_version_vector(%s, %s, ARRAY['a1'], 'w', 1)", (_TENANT_A, _KEY))
     for table, columns_and_values in _SENTINEL_REFUSED_ROWS.items():
         cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} {columns_and_values}", (_TENANT_A, "a1"))
+    if _schema_version(cur, _IT_SCHEMA) >= 2:
+        assert _effect_begin(cur) == ("admitted", True)
 
 
 def _apply(dsn: str, script: str) -> None:
@@ -1892,45 +2074,63 @@ def _apply(dsn: str, script: str) -> None:
         conn.execute(script)
 
 
-def _refusal(cur, script: str) -> str:
-    """The SQLSTATE ``script`` is refused with; it must be refused."""
+def _assert_upgrade_refused(cur, script: str, message: str) -> None:
+    """``script`` is refused with the upgrade's own code and ``message``, and
+    the role schema's catalog and rows stay as they were."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    with pytest.raises(psycopg.Error) as refused:
-        cur.execute(script)
-    return refused.value.sqlstate
+    with psycopg.connect(cur.connection.info.dsn, password=cur.connection.info.password, autocommit=True) as watcher:
+        with watcher.cursor() as reader:
+            before = _store_state(reader, _IT_ROLE_SCHEMA)
+            with pytest.raises(psycopg.Error) as refused:
+                cur.execute(script)
+            assert refused.value.sqlstate == provisioning.UPGRADE_REFUSED_SQLSTATE, refused.value
+            assert message in refused.value.diag.message_primary
+            assert _store_state(reader, _IT_ROLE_SCHEMA) == before
+
+
+def _own_role_store(cur, version: int) -> None:
+    """A store at ``version`` in the role schema, provisioned by the
+    non-superuser owner for the app role, with the session left as the owner."""
+    if not _create_test_roles(cur):
+        pytest.fail("cannot tell: the DSN may not create the test roles")
+    cur.execute(f"SET ROLE {_IT_OWNER}")
+    cur.execute(_kept_script(version, _IT_ROLE_SCHEMA, _IT_APP))
 
 
 @pytest.mark.real_substrate
-def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn) -> None:
-    """A version-1 store with rows in every table upgrades to version 2 with
-    every row kept, the new table empty and unreadable, and the same catalog
-    as a store provisioned fresh at version 2."""
+@_from_each_start
+def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn, start: int) -> None:
+    """A store with rows in every table moves to the current version with
+    every row and its id kept, the tables later versions add empty, and the
+    same catalog as a store provisioned fresh."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
     _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
+    added = {table: [] for step in _upgrade_steps.UPGRADE_STEPS if step.version > start for table in step.tables}
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        _seed_every_version_1_table(cur)
-        before = _schema_rows(cur, _IT_SCHEMA)
+        _seed_every_table(cur)
+        before, incarnation = _schema_rows(cur, _IT_SCHEMA), _incarnation(cur, _IT_SCHEMA)
         assert [table for table, rows in before.items() if not rows] == []
+        assert len(incarnation) == 1 and len(set(incarnation[0])) == 1
 
         cur.execute(_upgrade_script())
 
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
-        assert _schema_rows(cur, _IT_SCHEMA) == {**before, "effect_records": []}
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _schema_rows(cur, _IT_SCHEMA) == {**before, **added}
+        assert _incarnation(cur, _IT_SCHEMA) == incarnation
         assert _catalog(cur, _IT_SCHEMA, with_ids=False) == _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
 
 
 @pytest.mark.real_substrate
-def test_effect_ddl_rerun_is_noop(pg_dsn) -> None:
-    """The upgrade run again on the store it upgraded, or on a store
-    provisioned at version 2, changes no object, privilege or row: the same
-    ids, definitions and grants, and the records already written."""
+def test_the_upgrade_changes_nothing_on_a_store_at_the_current_version(pg_dsn) -> None:
+    """The upgrade run again on a store it upgraded, or on one provisioned at
+    the current version, changes no object, privilege or row: the same ids,
+    definitions and grants, and the records already written."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _kept_script(min(_STARTS), _IT_SCHEMA))
     _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute(_upgrade_script())
@@ -1942,11 +2142,11 @@ def test_effect_ddl_rerun_is_noop(pg_dsn) -> None:
                 (_TENANT_A, "a" * 64, "b" * 64, "c" * 32, "d" * 64, _basis_view(cur, schema)),
             )
             assert cur.fetchone()[0] == provisioning.OUTCOME_ADMITTED
-            before = (_catalog(cur, schema), _schema_rows(cur, schema))
+            before = _store_state(cur, schema)
 
             cur.execute(_upgrade_script(schema))
 
-            assert (_catalog(cur, schema), _schema_rows(cur, schema)) == before
+            assert _store_state(cur, schema) == before
 
 
 def _seed_artifact_in(cur, schema: str) -> None:
@@ -1964,43 +2164,74 @@ def _basis_view(cur, schema: str) -> str:
 
 
 @pytest.mark.real_substrate
-def test_a_failure_anywhere_in_the_upgrade_leaves_the_store_at_version_1(pg_dsn) -> None:
-    """A statement that fails after the new table, among the new functions,
-    after the grants or just before the stamp leaves the store exactly as
-    version 1 had it; the whole script then upgrades it."""
+def test_the_upgrade_restores_a_changed_body_and_a_missing_function(pg_dsn) -> None:
+    """A store at the current version whose function bodies drifted, or that
+    lost a function, matches a fresh store again after the upgrade."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
-    upgrade = _upgrade_script()
-    markers = (
-        "-- The record for one key",
-        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.effect_settle_apply",
-        "-- Refuse unless the new table carries no grant",
-        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version",
-    )
+    _apply(pg_dsn, _provisioner_script(_IT_SCHEMA))
+    _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        _seed_every_version_1_table(cur)
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        for marker in markers:
-            with pytest.raises(psycopg.errors.DivisionByZero):
-                cur.execute(_splice_before(upgrade, marker, "SELECT 1/0;"))
-            assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before, marker
+        fresh = _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
+        cur.execute(f"DROP FUNCTION {_IT_SCHEMA}.forget_agent(text, text)")
+        cur.execute(
+            f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.session_total(p_tenant_id text) RETURNS bigint "
+            "LANGUAGE sql AS 'SELECT 7::bigint'"
+        )
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) != fresh
 
-        cur.execute(upgrade)
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
+        cur.execute(_upgrade_script())
+
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) == fresh
+
+
+def _failure_points() -> tuple[str, ...]:
+    """Text just before which a failure is planted: the first step's table,
+    the first and the last function re-created, the check and the stamp."""
+    return (
+        "-- Effect records: ",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.decide_commit_cas(",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.clear_detection_edges(",
+        f"REVOKE ALL ON FUNCTION {_IT_SCHEMA}.effect_settle_apply(",
+        "-- Refuse when anything this script created",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version(",
+    )
 
 
 @pytest.mark.real_substrate
-def test_two_concurrent_upgrades_both_end_at_version_2(pg_dsn) -> None:
+@_from_each_start
+def test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was(pg_dsn, start: int) -> None:
+    """A statement that fails before the new table, among the functions,
+    among the grants, before the check or just before the stamp leaves the
+    store exactly as its version had it; the whole script then upgrades it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    upgrade = _upgrade_script()
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _seed_every_table(cur)
+        before = _store_state(cur, _IT_SCHEMA)
+        for marker in _failure_points():
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute(_splice_before(upgrade, marker, "SELECT 1/0;"))
+            assert _store_state(cur, _IT_SCHEMA) == before, marker
+
+        cur.execute(upgrade)
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+@pytest.mark.real_substrate
+@_from_each_start
+def test_two_concurrent_upgrades_both_end_at_the_current_version(pg_dsn, start: int) -> None:
     """The second upgrade waits on the first's advisory lock, then finds the
-    store at version 2 and changes nothing; neither fails. A second upgrade
-    never seen waiting on that lock cannot tell, which fails."""
+    store at the current version and changes nothing; neither fails. A second
+    upgrade never seen waiting on that lock cannot tell, which fails."""
     import threading  # noqa: PLC0415
 
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     upgrade = _upgrade_script()
     outcome: dict[str, object] = {}
     with psycopg.connect(pg_dsn, autocommit=False) as first, psycopg.connect(pg_dsn, autocommit=True) as second:
@@ -2022,13 +2253,8 @@ def test_two_concurrent_upgrades_both_end_at_version_2(pg_dsn) -> None:
     assert outcome == {"second": "upgraded"}
     assert waited, "cannot tell: the second upgrade was never seen waiting on the advisory lock"
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
-        cur.execute(
-            "SELECT count(*) FROM pg_proc WHERE pronamespace = %s::regnamespace AND proname LIKE 'effect%%'",
-            (_IT_SCHEMA,),
-        )
-        assert cur.fetchone() == (4,)
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) == _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
 
 
 def _await_advisory_wait(dsn: str, pid: int, timeout_s: float = 10.0) -> bool:
@@ -2050,60 +2276,114 @@ def _await_advisory_wait(dsn: str, pid: int, timeout_s: float = 10.0) -> bool:
     return False
 
 
+def _stamp(value: str) -> str:
+    return f"CREATE OR REPLACE FUNCTION {_IT_ROLE_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT {value}'"
+
+
+# What the owner does to a version-1 store granted to the app role, the role
+# the upgrade then names, and the refusal it must get.
+_REFUSED_UPGRADES = {
+    "no-version": (_stamp("NULL::integer"), _IT_APP, "is at version <NULL>, which this upgrade does not move"),
+    "version-0": (_stamp("0"), _IT_APP, "is at version 0, which this upgrade does not move"),
+    "a-later-version": (_stamp("99"), _IT_APP, "is at version 99, which this upgrade does not move"),
+    "a-later-versions-table": (
+        f"CREATE TABLE {_IT_ROLE_SCHEMA}.effect_records (x integer)", _IT_APP,
+        "is at version 1 but already has a table named effect_records",
+    ),
+    "a-role-with-no-grant": ("SELECT 1", _IT_OTHER, f"role {_IT_OTHER} holds no EXECUTE of its own on commit_cas"),
+    "a-role-that-does-not-exist": ("SELECT 1", _IT_MISSING, f"role {_IT_MISSING} holds no EXECUTE of its own"),
+    "the-owner-in-place-of-the-role": (
+        "SELECT 1", provisioning._PROVISIONING_ROLE, f"commit_cas of schema {_IT_ROLE_SCHEMA} is granted to {_IT_APP}:",
+    ),
+    "the-owner-in-place-of-two-roles": (
+        f"GRANT EXECUTE ON FUNCTION {_signatures(_IT_ROLE_SCHEMA)[1]} TO {_IT_OTHER}", provisioning._PROVISIONING_ROLE,
+        f"commit_cas of schema {_IT_ROLE_SCHEMA} is granted to {_IT_APP}, {_IT_OTHER}:",
+    ),
+}
+
+
 @pytest.mark.real_substrate
-def test_the_upgrade_refuses_a_version_it_does_not_move_and_a_stray_effect_table(pg_dsn) -> None:
-    """A store stamped 3, or one at version 1 that already has a table named
-    effect_records, is refused before anything changes."""
+@pytest.mark.parametrize("case", _REFUSED_UPGRADES)
+def test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for(pg_dsn, case: str) -> None:
+    """A store at no version this script moves, one holding a later version's
+    table, or a role the store's functions are not granted to is refused
+    before anything changes. The last would leave the coordinator's role
+    without the functions the upgrade adds, on a store that still binds."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    change, role, message = _REFUSED_UPGRADES[case]
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"CREATE TABLE {_IT_SCHEMA}.effect_records (x integer)")
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        assert _refusal(cur, _upgrade_script()) == provisioning.UPGRADE_REFUSED_SQLSTATE
-        assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before
-
-        cur.execute(f"DROP TABLE {_IT_SCHEMA}.effect_records")
-        cur.execute(
-            f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT 3'"
-        )
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        assert _refusal(cur, _upgrade_script()) == provisioning.UPGRADE_REFUSED_SQLSTATE
-        assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before
+        _own_role_store(cur, 1)
+        cur.execute(change)
+        _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, role), message)
 
 
 @pytest.mark.real_substrate
-def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn) -> None:
-    """Under SET ROLE to the non-superuser owner, the new objects belong to
-    that owner and the new functions grant EXECUTE to it and the role alone,
-    with the new table unreadable. A role that does not own the schema, a
-    superuser included, is refused before any change."""
+@_from_each_start
+def test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted(pg_dsn, start: int) -> None:
+    """A store whose owner is also the coordinator's role grants its functions
+    to nobody else, and moves by the script rendered for the owner."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
         if not _create_test_roles(cur):
             pytest.fail("cannot tell: the DSN may not create the test roles")
         cur.execute(f"SET ROLE {_IT_OWNER}")
-        cur.execute(_version_1_script(_IT_ROLE_SCHEMA))
-        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
-        before = (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA))
-        for intruder in (_IT_OTHER, None):
-            cur.execute(f"SET ROLE {_IT_OTHER}" if intruder else "RESET ROLE")
-            assert _refusal(cur, upgrade) == provisioning.UPGRADE_REFUSED_SQLSTATE, intruder
+        cur.execute(_kept_script(start, _IT_ROLE_SCHEMA))
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA))
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+@pytest.mark.real_substrate
+def test_the_upgrade_refuses_a_role_that_only_reaches_the_grant_another_way(pg_dsn) -> None:
+    """A superuser may call any function and a member inherits its role's
+    grants, but neither is the role the store's functions are granted to."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("SELECT rolname FROM pg_roles WHERE rolname = session_user AND rolsuper")
+        superuser = cur.fetchone()
+        if superuser is None:
+            pytest.fail("cannot tell: the DSN's user is not a superuser")
+        _own_role_store(cur, 1)
+        cur.execute("RESET ROLE")
+        cur.execute(f"GRANT {_IT_APP} TO {_IT_OTHER}")
+        commit_cas = _signatures(_IT_ROLE_SCHEMA)[1]
+        for role in (superuser[0], _IT_OTHER):
+            cur.execute("SELECT has_function_privilege(%s, %s, 'EXECUTE')", (role, commit_cas))
+            assert cur.fetchone() == (True,), role
+            cur.execute(f"SET ROLE {_IT_OWNER}")
+            _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, role), f"role {role} holds no EXECUTE of its own")
             cur.execute("RESET ROLE")
-            assert (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA)) == before
+
+
+@pytest.mark.real_substrate
+def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn) -> None:
+    """Under SET ROLE to the non-superuser owner, the new objects belong to
+    that owner and every function grants EXECUTE as provisioning grants it,
+    with the new table unreadable. A role that does not own the schema, a
+    superuser included, is refused before any change."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, 1)
+        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+        for intruder in (f"SET ROLE {_IT_OTHER}", "RESET ROLE"):
+            cur.execute("RESET ROLE")
+            cur.execute(intruder)
+            _assert_upgrade_refused(cur, upgrade, f"only the owner of schema {_IT_ROLE_SCHEMA} may upgrade it")
 
         cur.execute(f"SET ROLE {_IT_OWNER}")
         cur.execute(upgrade)
         cur.execute("RESET ROLE")
-        effect = [sig for sig in _signatures(_IT_ROLE_SCHEMA) if ".effect_" in sig]
-        for signature in effect:
+        for signature in _signatures(_IT_ROLE_SCHEMA):
             cur.execute(
                 "SELECT p.proowner::regrole::text, ARRAY(SELECT DISTINCT a.grantee::regrole::text "
                 "FROM aclexplode(p.proacl) a ORDER BY 1) FROM pg_proc p WHERE p.oid = %s::regprocedure",
                 (signature,),
             )
-            assert cur.fetchone() == (_IT_OWNER, sorted((_IT_OWNER, _IT_APP))), signature
+            granted = [_IT_OWNER] if signature in _owner_only(_IT_ROLE_SCHEMA) else sorted((_IT_OWNER, _IT_APP))
+            assert cur.fetchone() == (_IT_OWNER, granted), signature
         cur.execute(
             "SELECT relowner::regrole::text, relacl, has_table_privilege(%s, oid, 'SELECT') "
             "FROM pg_class WHERE oid = %s::regclass",
@@ -2113,30 +2393,69 @@ def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn)
 
 
 @pytest.mark.real_substrate
-@pytest.mark.parametrize(
-    "default_privilege",
-    [
-        f"GRANT SELECT ON TABLES TO {_IT_OTHER}",
-        f"GRANT SELECT ON TABLES TO {_IT_APP}",
-        f"GRANT EXECUTE ON FUNCTIONS TO {_IT_OTHER}",
-    ],
-    ids=["select-on-tables", "select-to-the-role", "execute-on-functions"],
-)
-def test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects(pg_dsn, default_privilege) -> None:
-    """A default privilege the owner added after provisioning would grant the
-    new table to any role, the coordinator role included, or the new
-    functions to a third role; the upgrade refuses and leaves the store at
-    version 1."""
+def test_the_upgrade_leaves_a_grant_on_an_older_object_alone(pg_dsn) -> None:
+    """A SELECT the owner gave a monitoring role on a table the store already
+    had neither stops the upgrade nor is taken away by it."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        if not _create_test_roles(cur):
-            pytest.fail("cannot tell: the DSN may not create the test roles")
-        cur.execute(f"SET ROLE {_IT_OWNER}")
-        cur.execute(_version_1_script(_IT_ROLE_SCHEMA))
+        _own_role_store(cur, 1)
+        cur.execute(f"GRANT SELECT ON {_IT_ROLE_SCHEMA}.artifacts TO {_IT_OTHER}")
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA, _IT_APP))
+        cur.execute(f"SELECT has_table_privilege(%s, '{_IT_ROLE_SCHEMA}.artifacts', 'SELECT')", (_IT_OTHER,))
+        assert cur.fetchone() == (True,)
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize(
+    ("default_privilege", "message"),
+    [
+        (f"GRANT SELECT ON TABLES TO {_IT_OTHER}", f"effect_records of schema {_IT_ROLE_SCHEMA} grants SELECT to {_IT_OTHER}"),
+        (f"GRANT SELECT ON TABLES TO {_IT_APP}", f"effect_records of schema {_IT_ROLE_SCHEMA} grants SELECT to {_IT_APP}"),
+        (f"GRANT EXECUTE ON FUNCTIONS TO {_IT_OTHER}", f"of schema {_IT_ROLE_SCHEMA} grants EXECUTE to {_IT_OTHER}"),
+    ],
+    ids=["select-on-tables", "select-to-the-role", "execute-on-functions"],
+)
+def test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects(pg_dsn, default_privilege, message) -> None:
+    """A default privilege the owner added after provisioning would grant a
+    new table to any role, the coordinator role included, or a new function
+    to a third role; the upgrade refuses and leaves the store as it was."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, 1)
         cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} {default_privilege}")
-        before = (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA))
+        _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP), message)
 
-        assert _refusal(cur, _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)) == provisioning.UPGRADE_REFUSED_SQLSTATE
 
-        assert (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA)) == before
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("lost", ["before-the-upgrade", "to-a-step-of-the-upgrade"])
+def test_the_upgrade_refuses_a_default_privilege_on_a_function_it_creates_again(pg_dsn, monkeypatch, lost: str) -> None:
+    """A function the store had lost, or one a step drops because its header
+    changed, is a new object when the upgrade creates it again, so a default
+    privilege reaches it too. Without that privilege it comes back granted as
+    provisioning grants it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    dropped = "forget_agent(text, text)"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, provisioning.SCHEMA_VERSION)
+        if lost == "before-the-upgrade":
+            cur.execute(f"DROP FUNCTION {_IT_ROLE_SCHEMA}.{dropped}")
+        else:
+            _with_an_extra_step(monkeypatch, _upgrade_steps.UpgradeStep(version=99, dropped=(dropped,)))
+        privilege = f"EXECUTE ON FUNCTIONS TO {_IT_OTHER}"
+        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} GRANT {privilege}")
+        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+        _assert_upgrade_refused(cur, upgrade, f"forget_agent of schema {_IT_ROLE_SCHEMA} grants EXECUTE to {_IT_OTHER}")
+
+        revoked = privilege.replace(" TO ", " FROM ")
+        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} REVOKE {revoked}")
+        cur.execute(upgrade)
+        cur.execute(
+            "SELECT ARRAY(SELECT a.grantee::regrole::text FROM aclexplode(p.proacl) a ORDER BY 1) FROM pg_proc p "
+            "WHERE p.oid = %s::regprocedure",
+            (f"{_IT_ROLE_SCHEMA}.{dropped}",),
+        )
+        assert cur.fetchone() == (sorted((_IT_OWNER, _IT_APP)),)

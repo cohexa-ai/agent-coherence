@@ -49,7 +49,7 @@ EXIT_FAIL = 1
 EXIT_CANNOT_TELL = 2
 # Above the must-pass table, so a run without a database names every gated
 # test, yet bounded: a report from the wrong run can name many more.
-MAX_NAMED = 700
+MAX_NAMED = 800
 
 _ROW = "tests.adapters.test_coherent_row"
 _TIERS = "tests.conformance.test_tier_honesty"
@@ -77,7 +77,6 @@ MUST_PASS = frozenset(
         (_REG, "test_bind_refuses_a_session_not_at_read_committed"),
         (_REG, "test_bind_refuses_a_schema_of_another_version"),
         (_REG, "test_reconnect_refuses_a_different_store_incarnation"),
-        (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id"),
         (_REG, "test_reads_return_the_rows_keyed_by_uuid"),
         (_REG, "test_reads_stay_inside_the_tenant"),
         (_REG, "test_abort_guard_bounds_its_wait_and_honours_the_abort"),
@@ -174,15 +173,51 @@ MUST_PASS = frozenset(
         (_REG, "test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_committed"),
         (_REG, "test_a_grant_row_in_the_tenant_makes_a_successor_known"),
         (_PAR, "test_a_read_records_the_first_content_on_sqlite_and_never_on_postgres[postgres]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-a-later-version]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-a-modified-claim]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-a-reclaimed-claim]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-a-released-claim]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-a-revoked-grant]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-an-unknown-artifact]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-another-agents-claim]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-no-read-grant]"),
-        (_PAR, "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version[postgres-the-readers-own-claim]"),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-later-version]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-modified-claim]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-reclaimed-claim]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-released-claim]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-revoked-grant]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-an-unknown-artifact]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-another-agents-claim]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-no-read-grant]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-the-readers-own-claim]",
+        ),
         (_PAR, "test_a_transfer_records_the_session_level_giver_and_the_holding_composite[postgres]"),
         (_PAR, "test_get_answers_none_for_a_path_never_handed_off[postgres]"),
         (_PAR, "test_a_write_shape_handoff_moves_the_epoch_and_a_read_shape_does_not[postgres-MESIState.EXCLUSIVE-1]"),
@@ -561,16 +596,10 @@ MUST_PASS = frozenset(
         (_XPC, "test_zombie_fence_version_unmoved_stale_read_generation_on_postgres"),
         (_XPC, "test_zombie_after_peer_commit_sees_version_mismatch_on_postgres"),
         (_XPC, "test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres"),
-        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store"),
-        (_PROV, "test_effect_ddl_rerun_is_noop"),
-        (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_at_version_1"),
-        (_PROV, "test_two_concurrent_upgrades_both_end_at_version_2"),
-        (_PROV, "test_the_upgrade_refuses_a_version_it_does_not_move_and_a_stray_effect_table"),
         (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role"),
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[select-on-tables]"),
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[select-to-the-role]"),
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[execute-on-functions]"),
-        (_REG, "test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it"),
         (_PROV, "test_effect_begin_apply_admits_once_and_answers_recorded_or_moved"),
         (_PROV, "test_effect_functions_refuse_malformed_input_and_write_nothing"),
         (_PROV, "test_effect_records_checks_refuse_rows_written_around_the_functions"),
@@ -745,6 +774,31 @@ MUST_PASS = frozenset(
         (_EFF, "test_a_refused_basis_path_is_never_repeated_by_its_error[postgres-lone-surrogate]"),
         (_EFF, "test_a_refused_basis_path_is_never_repeated_by_its_error[postgres-nul]"),
         (_EFF, "test_stated_limit_a_member_without_a_registration_misses_its_input_registered_again[postgres]"),
+        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-version-1]"),
+        (_PROV, "test_the_upgrade_changes_nothing_on_a_store_at_the_current_version"),
+        (_PROV, "test_the_upgrade_restores_a_changed_body_and_a_missing_function"),
+        (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was[from-version-1]"),
+        (_PROV, "test_two_concurrent_upgrades_both_end_at_the_current_version[from-version-1]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[no-version]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[version-0]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-later-version]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-later-versions-table]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-role-with-no-grant]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-role-that-does-not-exist]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[the-owner-in-place-of-the-role]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[the-owner-in-place-of-two-roles]"),
+        (_PROV, "test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted[from-version-1]"),
+        (_PROV, "test_the_upgrade_refuses_a_role_that_only_reaches_the_grant_another_way"),
+        (_PROV, "test_the_upgrade_leaves_a_grant_on_an_older_object_alone"),
+        (_PROV, "test_the_upgrade_refuses_a_default_privilege_on_a_function_it_creates_again[before-the-upgrade]"),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_on_a_function_it_creates_again"
+            "[to-a-step-of-the-upgrade]",
+        ),
+        (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-1]"),
+        (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-1]"),
+        (_REG, "test_a_store_that_lost_a_function_binds_again_after_the_upgrade"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

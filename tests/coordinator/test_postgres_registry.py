@@ -362,12 +362,18 @@ _PASSWORD = "pw-read-from-a-file"
 _PLAIN_DSN = "postgresql://ccs@127.0.0.1:1/ccs"
 
 
-def _bind_row(functions_present: bool = True, over_privileged: bool = False, token: str = str(UUID(int=5))) -> tuple:
-    """The bind statement's answer for a store this registry was written for,
-    holding incarnation ``token``, then whether every function it calls
-    resolves and whether the login holds more than the coordinator role, then
-    the server's fsync and synchronous_commit."""
-    return ("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, functions_present, over_privileged, "on", "on")
+def _bind_row(
+    functions_present: bool = True,
+    over_privileged: bool = False,
+    token: str = str(UUID(int=5)),
+    version: int = provisioning.SCHEMA_VERSION,
+) -> tuple:
+    """The bind statement's answer for a store at ``version``, the one this
+    registry was written for unless given, holding incarnation ``token``, then
+    whether every function it calls resolves and whether the login holds more
+    than the coordinator role, then the server's fsync and
+    synchronous_commit."""
+    return ("read committed", 1500, 3500, version, token, functions_present, over_privileged, "on", "on")
 
 
 @dataclass
@@ -410,11 +416,37 @@ def test_the_config_repr_shows_neither_the_dsn_nor_the_password() -> None:
         assert _PASSWORD not in text and "s3cret-password" not in text and _FAKE_DSN not in text
 
 
-def test_a_store_missing_a_function_this_registry_calls_is_refused() -> None:
-    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE) as raised:
-        _bind_probe()._check_session(_ScriptedConnection(row=_bind_row(functions_present=False)))  # noqa: SLF001
-    assert "provision" in str(raised.value)
-    assert "drop" not in str(raised.value).lower()
+def _bind_refusal(**changes) -> str:
+    with pytest.raises(pg_registry.PostgresBindingError) as raised:
+        _bind_probe()._check_session(_ScriptedConnection(row=_bind_row(**changes)))  # noqa: SLF001
+    return str(raised.value)
+
+
+# What rebuilding a store is called: advice to do it would lose the store's id
+# and rows, which the upgrade keeps.
+_REBUILD_RE = re.compile(r"drop|delet|wipe|provision", re.IGNORECASE)
+
+
+def test_a_store_missing_a_function_this_registry_calls_is_sent_to_the_upgrade() -> None:
+    refusal = _bind_refusal(functions_present=False)
+    assert _CATALOG_RULE in refusal
+    assert "render_upgrade_sql" in refusal and "--prepare-for-migration" in refusal
+    assert not _REBUILD_RE.search(refusal)
+
+
+def test_a_store_of_an_earlier_version_is_sent_to_the_upgrade() -> None:
+    refusal = _bind_refusal(version=provisioning.SCHEMA_VERSION - 1)
+    assert f"schema version {provisioning.SCHEMA_VERSION - 1}" in refusal
+    assert "render_upgrade_sql" in refusal and "--prepare-for-migration" in refusal
+    assert not _REBUILD_RE.search(refusal)
+
+
+def test_a_store_of_a_later_version_asks_for_a_newer_package() -> None:
+    """The upgrade script this package renders would refuse that store too."""
+    refusal = _bind_refusal(version=provisioning.SCHEMA_VERSION + 1)
+    assert "a later release upgraded this store: upgrade this package" in refusal
+    assert "render_upgrade_sql" not in refusal
+    assert not _REBUILD_RE.search(refusal)
 
 
 def test_more_privilege_than_the_coordinator_role_is_refused_only_when_required() -> None:
@@ -750,47 +782,72 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
         store.registry()
 
 
-@pytest.mark.real_substrate
-def test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it(store) -> None:
-    """A store the previous release provisioned is refused at bind, and the
-    refusal names the upgrade, never a rebuild; once upgraded it binds and
-    admits an effect record."""
-    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
-    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
-    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+_from_each_earlier_version = pytest.mark.parametrize("start", [1], ids=lambda version: f"from-version-{version}")
+
+
+def _recreate_at(store, version: int) -> str:
+    """The store provisioned afresh by the script kept for ``version``; the id
+    it was given."""
+    from tests.coordinator.test_postgres_provisioning import _kept_script  # noqa: PLC0415
 
     with store.owner() as conn:
         conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
-        conn.execute(_version_1_script(_SCHEMA))
-    with pytest.raises(PostgresBindingError, match="render_upgrade_sql") as refused:
-        store.registry()
-    assert not re.search(r"drop|delet|wipe|provision", str(refused.value), re.IGNORECASE)
+        conn.execute(_kept_script(version, _SCHEMA))
+        return _stored_incarnation(conn)
 
+
+def _stored_incarnation(conn) -> str:
+    (token,) = conn.execute(
+        f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
+        (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID),
+    ).fetchone()
+    return UUID(token).hex
+
+
+def _apply_upgrade(store) -> None:
     with store.owner() as conn:
         conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+
+
+@pytest.mark.real_substrate
+@_from_each_earlier_version
+def test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it(store, start: int) -> None:
+    """A store at an earlier version is refused at bind, and the refusal names
+    the upgrade; once upgraded it binds and admits an effect record."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+
+    _recreate_at(store, start)
+    with pytest.raises(PostgresBindingError, match="render_upgrade_sql"):
+        store.registry()
+
+    _apply_upgrade(store)
     assert isinstance(_effect_begin(store.registry(), key="after-the-upgrade"), EffectBeginAdmitted)
 
 
 @pytest.mark.real_substrate
-def test_an_upgrade_keeps_the_stores_incarnation_id(store) -> None:
-    """An upgraded store is the same store: the id the previous release's
-    store carried is the one the binding reports once it is upgraded, so a
+@_from_each_earlier_version
+def test_an_upgrade_keeps_the_stores_incarnation_id(store, start: int) -> None:
+    """An upgraded store is the same store: the id it carried at the earlier
+    version is the one the binding reports once it is upgraded, so a
     workspace pinned before the upgrade still starts on it."""
-    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+    incarnation = _recreate_at(store, start)
+    _apply_upgrade(store)
+    assert store.registry().store_incarnation == incarnation
 
+
+@pytest.mark.real_substrate
+def test_a_store_that_lost_a_function_binds_again_after_the_upgrade(store) -> None:
+    """A store at the current version that lacks a function is refused at
+    bind; the script the refusal names restores it and keeps the store's id."""
     with store.owner() as conn:
-        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
-        conn.execute(_version_1_script(_SCHEMA))
-        (token,) = conn.execute(
-            f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
-            (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID),
-        ).fetchone()
-        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
-    registry = store.registry()
-    try:
-        assert registry.store_incarnation == UUID(token).hex
-    finally:
-        registry.close()
+        incarnation = _stored_incarnation(conn)
+        conn.execute(f"DROP FUNCTION {_signature_of(_SCHEMA, 'record_foreign_write')}")
+    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE):
+        store.registry()
+
+    _apply_upgrade(store)
+    assert store.registry().store_incarnation == incarnation
 
 
 @pytest.mark.real_substrate
