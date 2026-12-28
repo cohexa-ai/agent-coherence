@@ -974,7 +974,10 @@ class EffectBeginRefused:
     carries: a member without a registration is found by its path alone, so
     its input deleted and registered again at the same path and version is
     not stale unless the version, or an owner generation the member carries,
-    also moved. Pass the registration the input was read under to see it.
+    also moved. Pass the registration the input was read under to see it. A
+    read of bytes that were not the content of its version reports a
+    registration that names no row, so passing it also refuses that read, from
+    any caller.
     """
 
     reason: str

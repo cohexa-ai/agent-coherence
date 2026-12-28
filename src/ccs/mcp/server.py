@@ -637,8 +637,9 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
         "owner_generation": owner_generation,
         "encoding": "utf-8",
     }
-    # Only when the coordinator reported one: a key with no value would read
-    # as a registration to pass in a basis.
+    # Only when the read has one: a key with no value would read as a
+    # registration to pass in a basis. Beside a ``null`` generation it can be one
+    # that names no row, which a begin refuses.
     registration = volume.last_read_registration
     if registration is not None:
         structured["registration"] = registration

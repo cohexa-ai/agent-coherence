@@ -533,22 +533,44 @@ _BASIS_STALE_ROW = (
 
 
 def test_the_guide_says_how_an_input_with_no_generation_gets_one(guide: str) -> None:
-    """The MCP begin refuses such an input and the library's and the HTTP
-    route's admit it, so each of those recipes has to say to build no member
-    from that read. Over HTTP the sign is not a missing number."""
+    """The MCP begin refuses such an input by its missing number. The library's
+    and the HTTP route's refuse the read, and only as far as it can be told, so
+    each of those recipes still says to build no member from it."""
     (row,) = _rows_starting(guide, "| `effect_basis_stale` | `reread_and_decide` |")
 
     assert row == _BASIS_STALE_ROW
     assert (
         "When `generation` is `None`, build no member from that read: the bytes may not be the content of the "
-        "version it returned, `effect_begin` never compares a `None` generation, and the begin would be admitted. "
-        "`reacquire()` and read again, or use `read_for_basis`, which refuses such a read."
+        "version it returned. `reacquire()` and read again, or use `read_for_basis`, which refuses such a read. "
+        "While the file holds an edit made outside the coordinator, reading again does not help: commit that "
+        "content through the volume, for example with `write`, or undo the edit, then read again."
     ) in _normalized(guide)
     assert (
         "build no member from a strict-mode deny, a `degraded` answer, or one that flags `\"hash_differs\": true` "
-        "(at the top level of a fresh answer, under `summary` on a stale one). A flagged answer still reports an "
-        "`owner_generation`, and a begin that names it is admitted."
+        "(at the top level of a fresh answer, under `summary` on a stale one). A flagged answer still reports a "
+        "version and an `owner_generation`. When your hash is not the hash of the recorded content, a begin that "
+        "names them is refused `effect_basis_stale`: from any session when it passes the `registration` that answer "
+        "reported, and without one only from the session that read."
     ) in _normalized(guide)
+    assert (
+        "Because the check compared the bytes, a `proceed` also settles a read whose `generation` is `None`: the "
+        "rule to build no member from it is for a begin without this check. Here `path` must be the file's own path "
+        "from the volume's root, since `check_basis`, unlike a read or a begin, follows no link and takes no "
+        "absolute path; the member `read_for_basis` returns already names the file so."
+    ) in _normalized(guide)
+
+
+def test_the_guide_lists_what_a_begin_does_not_see_of_a_read(guide: str) -> None:
+    """``tests/test_effect_unconfirmed_reads.py`` shows each of them admitted."""
+    section = guide.split("**A begin refuses a read of other bytes.**", 1)[1].split("```python", 1)[0]
+    listed = [_normalized(item) for item in re.split(r"\n- ", section.split("\n\nTo have the bytes", 1)[0])[1:]]
+    assert listed == [
+        "a member with no registration that another volume or process passes;",
+        "a member that carries the registration of another read: pass the one the same read reported;",
+        "a file the coordinator holds no content for, whose reads it cannot compare "
+        "(see [What the basis check does not do](#what-the-basis-check-does-not-do));",
+        "bytes that came from anywhere but this volume's reads.",
+    ]
 
 
 def test_the_guide_lists_each_write_that_is_not_checked(guide: str) -> None:

@@ -700,9 +700,13 @@ member without a registration, more than one record carries its path (pass
 the member's registration); or, when the member carries an owner generation,
 the generation moved with the version unchanged. Compared in the begin's
 atomic step, before the insert. Nothing was stored and the key stays fresh.
-The refusal carries no record and every stale member as the caller passed it,
-in request order, never only the first. Do not fire: re-read every input that
-moved, decide again, and begin again. A key that is already recorded answers
+The coordinator and ``CoherentVolume`` also answer it when they can tell that
+a member's read returned bytes that were not the content of the version it
+names: it carries the registration that read reported, or it carries none and
+the same session read it. The refusal
+carries no record and every stale member as the caller passed it, in request
+order, never only the first. Do not fire: re-read every input it lists, decide
+again, and begin again. A key that is already recorded answers
 by its record instead, whatever the basis.
 
 A member without a registration is found by its path alone, so it cannot see

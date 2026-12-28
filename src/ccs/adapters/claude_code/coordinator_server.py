@@ -279,6 +279,7 @@ from ccs.core.types import (
     check_payload_digest,
     check_settled_as,
 )
+from ccs.core.unconfirmed_reads import UnconfirmedReads, unconfirmed_registration
 
 logger = logging.getLogger(__name__)
 
@@ -1643,6 +1644,14 @@ class CoordinatorHTTPServer:
         self._stale_warned_pairs: set[tuple[UUID, UUID]] = set()
         self._stale_warned_pairs_lock = threading.Lock()
 
+        # Which versions each session read with bytes that were not their content,
+        # so an effect begin of the session can refuse a member that names one
+        # with no registration. Keyed by the session-level identity, since that
+        # is who begins, and the row. Process-local: at most one entry per
+        # session and row, lost on a restart.
+        self._unconfirmed_reads = UnconfirmedReads()
+        self._unconfirmed_reads_lock = threading.Lock()
+
         # #514: one entry per (agent, file) a strict stale-read deny was sent
         # to -- a pre-read deny on an INVALID row, or the strict pre-edit stale
         # deny. The agent's next Claude Code Read of the file is admitted when
@@ -2414,6 +2423,33 @@ class CoordinatorHTTPServer:
                 return True
             return False
 
+    def note_read_bytes(
+        self, session: UUID, artifact: Artifact, content_hash: str | None, *, observed: bool
+    ) -> None:
+        """Remember whether ``session`` read ``artifact`` with bytes that are
+        not its recorded content. A read with no hash says nothing.
+
+        Reads of one session can finish out of order, one the deadline cut
+        short among them, so a read of an earlier version than the marked one
+        changes nothing. A row's version only rises, and a file registered
+        again is another row."""
+        source = (session, artifact.id)
+        differs = _read_other_bytes(artifact, content_hash)
+        confirmed = observed and content_hash is not None and not differs
+        with self._unconfirmed_reads_lock:
+            marked = self._unconfirmed_reads.marked_version(source)
+            if marked is not None and marked > artifact.version:
+                return
+            self._unconfirmed_reads.note(source, artifact.version, differs=differs, confirmed=confirmed)
+
+    def is_unconfirmed_read(self, session: UUID, artifact_id: UUID, version: int) -> bool:
+        with self._unconfirmed_reads_lock:
+            return self._unconfirmed_reads.names((session, artifact_id), version)
+
+    def note_begin_refused(self, session: UUID, artifact_id: UUID, member: EffectBasisMember) -> None:
+        with self._unconfirmed_reads_lock:
+            self._unconfirmed_reads.refused((session, artifact_id), member.version, member.registration)
+
     def arm_stale_read_recovery(self, agent_id: UUID, artifact_id: UUID) -> None:
         """#514: record that a strict stale-read deny was sent to this pair, so
         its next Claude Code Read of the file can be admitted."""
@@ -3046,7 +3082,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 # it, since the seeded version then has no row behind it.
                 if want_registration:
                     first["registration"] = _reported_registration(
-                        seeded_pair[0] if seeded_pair is not None else None
+                        seeded_pair[0] if seeded_pair is not None else None, content_hash
                     )
                 return first
 
@@ -3100,6 +3136,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             now_unix=_now,
             policy_context=name.policy,
         )
+        coordinator.note_read_bytes(caller, artifact, content_hash, observed=not verify_only)
 
         if decision.holds_valid_grant:
             # Reader has a valid grant on the current version. Unit 6:
@@ -3200,7 +3237,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             if want_generation and decision.owner_generation is not None:
                 fresh["owner_generation"] = decision.owner_generation
             if want_registration:
-                fresh["registration"] = _reported_registration(artifact)
+                fresh["registration"] = _reported_registration(artifact, content_hash)
             return fresh
 
         # Stale: either first time this session sees the artifact OR they
@@ -3352,7 +3389,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         if want_registration:
             # Top-level beside the generation, from the snapshot that produced
             # summary.current_version.
-            resp["registration"] = _reported_registration(artifact)
+            resp["registration"] = _reported_registration(artifact, content_hash)
         if not verify_only:
             # KTD-J (Unit 8): bump the stale-warning emission counter +
             # mark the pair so a follow-up pre-read counts as a re-read. A
@@ -4553,15 +4590,23 @@ def _read_effect_record(body: dict, coordinator: CoordinatorHTTPServer) -> _Effe
 
 
 def _stored_member(
-    coordinator: CoordinatorHTTPServer, member: EffectBasisMember, name: RequestName
-) -> EffectBasisMember:
+    coordinator: CoordinatorHTTPServer, session: UUID, member: EffectBasisMember, name: RequestName
+) -> tuple[EffectBasisMember, UUID | None]:
     """``member`` under the name of the row its request name reaches, so the
     store finds the row the caller read whatever spelling it sent. A name
     that reaches no row keeps its tidied form and reads as stale. The
-    registration stays as sent."""
+    registration stays as sent, but a member that carries none and names a
+    version ``session`` last read with other bytes gets one that names no row:
+    the store then finds it stale, after the key's own record."""
     artifact_id = find_requested(coordinator, name)
     artifact = None if artifact_id is None else coordinator.registry.get_artifact(artifact_id)
-    return replace(member, path=name.name if artifact is None else artifact.name)
+    registration = member.registration
+    if registration is None and artifact_id is not None and coordinator.is_unconfirmed_read(
+        session, artifact_id, member.version
+    ):
+        registration = unconfirmed_registration()
+    path = name.name if artifact is None else artifact.name
+    return replace(member, path=path, registration=registration), artifact_id
 
 
 def _begin_answer(outcome: BeginOutcome, sent: Mapping[EffectBasisMember, EffectBasisMember]) -> dict:
@@ -4577,11 +4622,19 @@ def _act_effect_begin(
 ) -> dict:
     """Resolve the basis, then begin: the lookups run in the watched work, so
     they share the route's deadline and its degraded answer."""
-    sent = {_stored_member(coordinator, member, name): member for member, name in request.basis}
+    sent: dict[EffectBasisMember, EffectBasisMember] = {}
+    rows: dict[EffectBasisMember, UUID | None] = {}
+    for member, name in request.basis:
+        stored, artifact_id = _stored_member(coordinator, call.identity, member, name)
+        sent[stored], rows[stored] = member, artifact_id
     outcome = coordinator.service.effect_begin(
         request.caller.key, payload_digest=request.payload_digest, basis_members=list(sent),
         caller=call.identity, begun_at=_payloads.now_unix(), abort=call.abort,
     )
+    if isinstance(outcome, EffectBeginRefused):
+        for stale in outcome.stale_members:
+            if (artifact_id := rows.get(stale)) is not None:
+                coordinator.note_begin_refused(call.identity, artifact_id, stale)
     return _begin_answer(outcome, sent)
 
 
@@ -5899,7 +5952,24 @@ def _is_hook_read(body: dict) -> bool:
     return not any(field in body for field in _NOT_A_HOOK_READ_FIELDS)
 
 
-def _reported_registration(snapshot: Artifact | None) -> str | None:
+def _is_same_hash(sent: str, recorded: str) -> bool:
+    """Whether two content hashes name the same bytes. Compared by value: the
+    request door takes a hash in either case and with a trailing newline, and
+    the hook routes record it as sent."""
+    return sent.strip().lower() == recorded.strip().lower()
+
+
+def _read_other_bytes(artifact: Artifact, content_hash: str | None) -> bool:
+    """Whether a read hashed bytes other than the recorded content. Not the
+    answer's ``hash_differs``: the stale arm also flags a row that records no
+    content, which says nothing about the bytes."""
+    recorded = artifact.content_hash
+    if content_hash is None or not coordinator_holds_content_claim(recorded):
+        return False
+    return not _is_same_hash(content_hash, recorded)
+
+
+def _reported_registration(snapshot: Artifact | None, content_hash: str | None) -> str | None:
     """The registration an opted-in pre-read reports beside its version: the
     registration of the row the version was read from, so a basis recorded from
     this read can later tell that row from one registered in its place.
@@ -5910,9 +5980,13 @@ def _reported_registration(snapshot: Artifact | None) -> str | None:
     ``None`` when no row snapshot backs the version, or when the row records no
     content claim: the version then vouches for no bytes, and only a commit of
     the file records some, so a caller is told so rather than handed a token it
-    would record."""
+    would record. When the read hashed other bytes than the recorded content, a
+    registration that names no row: the caller holds bytes the version does not
+    vouch for, and nothing else in a basis member would say so."""
     if snapshot is None or not coordinator_holds_content_claim(snapshot.content_hash):
         return None
+    if _read_other_bytes(snapshot, content_hash):
+        return unconfirmed_registration()
     return row_registration(snapshot.id)
 
 
@@ -5921,10 +5995,9 @@ def _reads_the_recorded_bytes(artifact: Artifact, content_hash: str | None) -> b
     holds no content to compare with. A missing hash -- the file is gone -- is
     not the recorded content. One rule for a stale-arm read acknowledging the
     write that made it stale and for a strict reader being admitted (#514)."""
-    return (
-        not coordinator_holds_content_claim(artifact.content_hash)
-        or content_hash == artifact.content_hash
-    )
+    if not coordinator_holds_content_claim(artifact.content_hash):
+        return True
+    return content_hash is not None and _is_same_hash(content_hash, artifact.content_hash)
 
 
 def _regrant_unless_overtaken(
@@ -11093,14 +11166,14 @@ def decide_tracked_read(
     fresh_hash_differs = bool(
         caller_content_hash
         and coordinator_holds_content_claim(artifact.content_hash)
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
     # The STALE arm's mismatch predicate: the same comparison MINUS the
     # no-claim exclusion. Kept separate on purpose (see TrackedReadDecision).
     stale_hash_differs = bool(
         caller_content_hash
         and artifact.content_hash
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
 
     if holds_valid_grant:
