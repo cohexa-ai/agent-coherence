@@ -136,6 +136,23 @@ def test_a_copy_whose_broadcast_raised_part_way_is_fetched_again(strategy: str, 
     _assert_all_read_the_registry(core, item, tick=3)
 
 
+@pytest.mark.parametrize("strategy", ["eager", "broadcast"])
+def test_an_agent_that_never_read_the_item_drops_a_broadcast_that_raised(strategy: str) -> None:
+    """With no reader to signal, the coordinator has no state for this agent."""
+    log = _RaisesOnce(_Fault("content_audit_log", "broadcast", "newcomer"), _LogDown())
+    core = CoherenceAdapterCore(instance_id=str(uuid4()), strategy_name=strategy, content_audit_log=log)
+    for name in ("writer", "newcomer"):
+        core.register_agent(name)
+    item = core.register_artifact(name="plan.md", content="old").id
+    _read(core, item, "writer", tick=1)
+    log.armed = True
+    with pytest.raises(_LogDown):
+        _write(core, item, "new", tick=2)
+
+    assert core.registry.get_agent_state(item, core.agent_id_for("newcomer")) is None
+    assert not core.runtime("newcomer").cache.has_valid(item)
+
+
 @pytest.mark.parametrize("strategy", KEEPS_A_COPY)
 @pytest.mark.parametrize("verb", ["write", "write_cas"])
 def test_every_agent_reads_the_write_after_one_that_could_not_be_encoded(strategy: str, verb: str) -> None:
