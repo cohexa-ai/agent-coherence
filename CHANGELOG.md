@@ -428,10 +428,17 @@ policy does not cover, such as deletes and replication.
     how.
   - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
     timeout, a deadlock or a serialization failure, where it returned
-    `CasUnknown`: the server rolled the write back.
-  - **`CoherentObject.cas_write()`** returns `CasUnknown` for a 5xx other than 501
-    and 507, where it raised boto3's error, and for any error answered to a PUT that
-    boto3 had resent. `CasUnknown.error` holds the error.
+    `CasUnknown`: the server rolled the write back. An error that is not the
+    server's while the COMMIT is in flight, such as a deadline your own signal
+    handler raises, is `CasUnknown`, where it was a plain `CoherenceError`.
+  - **An interrupted Postgres write is rolled back.** After Ctrl-C the `UPDATE`
+    stayed in an open transaction. The next read showed the change and then rolled it
+    back, or the next write committed it.
+  - **`CoherentObject.cas_write()` and `cas_write_if_changed()`** return
+    `CasUnknown` for a 5xx other than 501 and 507, where they raised boto3's
+    `ClientError`, and for any error answered to a PUT that boto3 had resent. The
+    result's `error` holds boto3's error. Code that backs off on a `ClientError`
+    around these calls must check the result instead.
   - **The `ViewWedged` messages say what helps.** The one for a substrate that
     moved without the coordinator said to `reacquire()`, which does not clear that
     and can hide another client's write claim. It now says to `read()` once more

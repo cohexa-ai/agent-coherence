@@ -410,25 +410,38 @@ class CoherentRow:
         ``None`` when that read finds no row, an unusable version or the expected
         one, or fails), or
         :class:`~ccs.adapters.substrate.CasUnknown` (a driver operational failure
-        mid-write — the write may or may not be durable; reconcile via
-        :meth:`reconcile_after_unknown`).
+        mid-write, or any other error while the COMMIT was in flight that is no
+        answer of the server's, such as the caller's own deadline — the write may or
+        may not be durable; reconcile via :meth:`reconcile_after_unknown`).
         """
         expected_version = self._parse_token(expected_token)
         conn = self._conn()
         params = (new_bytes, artifact_ref, expected_version)
+        committing = False
         try:
             with conn.cursor() as cur:
                 cur.execute(self._update_sql, params)
                 row, rowcount = cur.fetchone(), cur.rowcount
+            committing = True
             conn.commit()
         except Exception as exc:  # noqa: BLE001 - re-raised typed/scrubbed below
             self._rollback_quietly(conn)
-            if getattr(exc, "sqlstate", None) in _ROLLED_BACK_SQLSTATES:
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate in _ROLLED_BACK_SQLSTATES:
                 return CasConflict()
-            if _is_unconfirmed_error(exc):
+            # Once COMMIT is sent, only the server can say that nothing landed: a
+            # caller's own deadline, raised by a signal handler, does not.
+            if _is_unconfirmed_error(exc) or (committing and sqlstate is None):
                 self._discard_owned_connection()
                 return CasUnknown(error=self._scrubbed(exc, "cas_write"))
             raise self._scrubbed(exc, "cas_write") from None
+        except BaseException:
+            # Ctrl-C: the driver lets the UPDATE finish, so it sits in an open
+            # transaction. The next read would show it and then roll it back, and the
+            # next write would commit it. Dropped first, in case a second one arrives.
+            self._discard_owned_connection()
+            self._rollback_quietly(conn)
+            raise
         if rowcount == 0:
             return CasConflict(current_token=self._token_after_refusal(artifact_ref, expected_version))
         if row is None:

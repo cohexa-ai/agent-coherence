@@ -354,6 +354,61 @@ def test_cas_write_unknown_on_operational_error_during_commit(
     assert isinstance(outcome, CasUnknown)
 
 
+@pytest.mark.parametrize("during", ["execute", "commit"])
+def test_an_interrupted_write_is_rolled_back_before_the_interrupt_goes_on(
+    fake_psycopg: types.ModuleType, during: str
+) -> None:
+    """The driver lets the UPDATE finish on Ctrl-C. Left in the open transaction,
+    the next read would show the change and then roll it back, and the next write
+    would commit it."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert conn.rolled_back == 1
+
+
+def test_an_interrupted_write_drops_an_owned_connection(fake_psycopg: types.ModuleType) -> None:
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_execute = KeyboardInterrupt()
+    row = CoherentRow(table="t", dsn="host=127.0.0.1 dbname=app")
+    row._connection = conn
+
+    with pytest.raises(KeyboardInterrupt):
+        row.cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert (row._connection, conn.rolled_back) == (None, 1)
+
+
+def test_a_deadline_of_the_caller_during_commit_leaves_the_write_unknown(fake_psycopg: types.ModuleType) -> None:
+    """A signal handler's own exception is no answer of the server's: once COMMIT
+    is sent, the write may have landed."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = TimeoutError("the caller's deadline")
+
+    assert isinstance(_row(conn).cas_write("k", expected_token="5", new_bytes=b"new"), CasUnknown)
+
+
+@pytest.mark.parametrize(
+    ("during", "sqlstate"),
+    [("execute", None), ("commit", "23505")],
+    ids=["deadline-before-commit", "commit-refused-by-the-server"],
+)
+def test_a_write_that_cannot_have_landed_still_raises(
+    fake_psycopg: types.ModuleType, during: str, sqlstate: str | None
+) -> None:
+    """The controls: nothing was committed yet, or the server said why it did not."""
+    failure = RuntimeError("no")
+    failure.sqlstate = sqlstate  # type: ignore[attr-defined]
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", failure)
+
+    with pytest.raises(CoherenceError, match="cas_write"):
+        _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+
 @pytest.mark.parametrize("sqlstate", ["40001", "40P01", "55P03", "57014"])
 @pytest.mark.parametrize("during", ["execute", "commit"])
 def test_a_write_the_server_rolled_back_is_a_conflict_not_an_unknown(

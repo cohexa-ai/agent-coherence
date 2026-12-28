@@ -374,6 +374,9 @@ own in each change tells them apart.
 6. Repeat steps 2 to 5 before every further try at the same change, whatever error
    the last one raised: a write that was not confirmed can still arrive.
 
+A `commit()` that you interrupt, with Ctrl-C for example, raises none of the errors
+above and may have landed too: take steps 2 to 6 before you make the change again.
+
 When it is the write itself that was not confirmed, the error's `__cause__` is the
 last error the store or its driver gave. A store that gives the same one every time is
 failing, not losing answers: stop and report it.
