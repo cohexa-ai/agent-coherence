@@ -147,8 +147,9 @@ def test_every_agent_reads_the_write_after_one_that_could_not_be_encoded(strateg
     _assert_all_read_the_registry(core, item, tick=4)
 
 
-def test_an_interrupt_during_a_write_leaves_no_old_copy() -> None:
-    core, item = _fail_a_write("lazy", "write", _Fault("state_log", "commit", "writer"), KeyboardInterrupt())
+@pytest.mark.parametrize("verb", ["write", "write_cas"])
+def test_an_interrupt_during_a_write_leaves_no_old_copy(verb: str) -> None:
+    core, item = _fail_a_write("lazy", verb, _Fault("state_log", "invalidate", "reader"), KeyboardInterrupt())
 
     _assert_all_read_the_registry(core, item, tick=3)
 
