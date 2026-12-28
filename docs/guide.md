@@ -1672,6 +1672,11 @@ The same `crash_recovery=` kwarg works on `LangGraphAdapter`, `CrewAIAdapter`,
 3. **Reclamation sweep.** The coordinator reclaims any M/E grant whose holder either:
    - has not heartbeated within `heartbeat_timeout_ticks`, or
    - has held the grant for at least `max_hold_ticks` (regardless of heartbeat).
+
+   A reclaim also drops that holder's cached copy, because the coordinator no
+   longer tells it about other agents' writes. Its next read or write of the
+   artifact fetches the current version first, which costs one fetch even when
+   nobody else has written.
 4. **Recovery after restart.** After a process restart or checkpoint reload, call
    `recover()` to invalidate the agent's stale local cache and re-seed its heartbeat:
    ```python
@@ -11367,7 +11372,10 @@ storage.
 `peer_mutated_since_read()` is conservative by design: it returns `True` when a peer
 has mutated the session since this agent's last read, **and** when this agent has never
 read yet (no baseline → "you must read first"). Call `get_items()` once to establish the
-baseline; after that it reports only genuine peer mutations.
+baseline. It also returns `True` when [crash recovery](#how-it-works) has reclaimed this
+agent's grant on the session, whether or not a peer has written, because the agent hears
+of no later write. Check it before this agent adds or removes items: its own change to
+the session sets the answer back to `False`, even if it never read the peer's.
 
 ### RunHooks lifecycle (optional)
 

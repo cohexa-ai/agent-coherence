@@ -23,6 +23,7 @@ from ccs.core.exceptions import (  # re-exported; langgraph-free export point
     CoherenceDegradedWarning,
     CoherenceTopologyWarning,
 )
+from ccs.core.states import MESIState
 from ccs.core.types import Artifact, FetchResponse
 from ccs.strategies.base import SyncStrategy
 from ccs.strategies.selector import build_strategy
@@ -227,6 +228,9 @@ class CoherenceAdapterCore:
 
         def _capture(artifact_id: UUID, agent_id: UUID, trigger: str) -> None:
             reclaimed.append((artifact_id, agent_id, trigger))
+            # Here, not after the sweep: this runs under the registry hold, so
+            # no peer can write before the holder's copy is dropped.
+            self._drop_reclaimed_copy(artifact_id, agent_id)
 
         try:
             self.coordinator.enforce_stable_grant_timeouts(
@@ -240,6 +244,7 @@ class CoherenceAdapterCore:
             # exc_info. The slot was claimed in Phase 1, so the failed sweep is
             # rate-limited (retry waits for the gate window, not every call).
             logger.exception("agent-coherence: sweep tick failed")
+            self._drop_unheld_copies()
             return
 
         # Phase 3: gate the one-shot per-instance diagnostic under the lock
@@ -263,6 +268,27 @@ class CoherenceAdapterCore:
                 },
             )
             logger.debug("sweep reclaimed (full tuples): %s", reclaimed)
+
+    def _drop_reclaimed_copy(self, artifact_id: UUID, agent_id: UUID) -> None:
+        """Make the reclaimed agent's next read fetch (no-op for an agent this
+        core did not register)."""
+        name = self._agent_names.get(agent_id)
+        binding = self._agents_by_name.get(name) if name is not None else None
+        if binding is not None:
+            binding.runtime.handle_reclaim(artifact_id)
+
+    def _drop_unheld_copies(self) -> None:
+        """Drop every copy the coordinator no longer counts, after a failed sweep.
+
+        A ``state_log`` that raises on a reclaim's own entry does so after the
+        grant is gone and before ``on_reclaim`` runs, so that one reclaim is
+        never reported.
+        """
+        for binding in list(self._agents_by_name.values()):
+            for artifact_id in binding.runtime.cache.entries():
+                state = self.registry.get_agent_state(artifact_id, binding.agent_id)
+                if state == MESIState.INVALID:
+                    binding.runtime.handle_reclaim(artifact_id)
 
     def read(self, *, agent_name: str, artifact_id: UUID, now_tick: int) -> FetchResponse:
         """Read artifact through one registered runtime."""

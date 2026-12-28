@@ -4608,9 +4608,9 @@ class CoordinatorService:
         method is adapter-only (SqliteArtifactRegistry).
 
         KTD7 — ``on_reclaim`` runs while the per-pair registry hold is HELD:
-        it must never block on other threads and may reach only into this
-        registry's own (reentrant) methods. Both shipped callbacks qualify (a
-        list append; ``record_preemption_notice``).
+        it must never block on other threads. It may change its caller's own
+        in-memory state, and otherwise reach only into this registry's own
+        (reentrant) methods.
 
         Returns the number of grants reclaimed.
         """

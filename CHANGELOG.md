@@ -403,6 +403,19 @@ policy does not cover, such as deletes and replication.
   and `access_count`. A delete now drops every agent's cached copy, the
   deleting agent's included, and also the copy of an agent whose write grant
   crash recovery had already reclaimed.
+- **An agent whose grant crash recovery reclaimed reads what others write
+  afterwards.** The reclaim left the agent's cached copy in use, and no later
+  write by another agent invalidated it. The agent kept reading its old value:
+  until it wrote the item itself under `lazy`, the default, and until the copy
+  expired under `lease` and `access_count`. On a default `CCSStore` it took an
+  agent that was the only one with a current copy of an item, such as its writer
+  before anyone else read it, and that then stayed silent for at least 120 store
+  operations or kept reading its copy for at least 900. A reclaim now drops that
+  agent's copy, so its next read fetches. This applies to `CCSStore`,
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed those writes; it now
+  returns `True` from the reclaim until the agent next reads or changes the
+  session, whether or not another agent wrote.
 - **A committed policy file is read with a size cap, and the text built from
   it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
   and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
