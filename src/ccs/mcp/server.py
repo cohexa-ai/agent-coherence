@@ -42,7 +42,9 @@ from ccs.adapters.coherent_volume import (
 from ccs.adapters.effect_gate import check_fence
 from ccs.cli._coherence_client import err, escape_nonprintable
 from ccs.coordinator.fold_merge import index_key_of
+from ccs.coordinator.registry_protocol import decide_effect_begin
 from ccs.core.basis import EffectBasisMember
+from ccs.core.effect_wire import BeginOutcome
 from ccs.core.exceptions import (
     HOLD_INPUT_VANISHED,
     BackendBindRefused,
@@ -179,10 +181,10 @@ _READ_DESC = (
     "swg_write_cas; KEEP BOTH version and owner_generation and pass them to "
     "swg_gate before any irreversible external action you decide from this "
     "read (owner_generation=null means the coordinator did not confirm the grant "
-    "for this read; swg_gate refuses it and says how to recover). The result also "
-    "carries registration, "
+    "for this read; swg_gate and swg_effect_begin refuse it and say how to recover). "
+    "The result also carries registration, "
     "the record the version was read from, when the coordinator reports one; pass "
-    "it with the version in a swg_effect_begin basis. When the path has a handoff record "
+    "it in a swg_effect_begin basis. When the path has a handoff record "
     "the result also carries handoff: the record as it concerns this session "
     "(role giver, successor or bystander, the two session_agent_ids, "
     "version_at_transfer, hold_shape, status, live); handoff_unknown=true "
@@ -460,14 +462,14 @@ _EFFECT_BEGIN_DESC = (
     "then /3 in its place, and a firing you found did not happen and cannot still happen no longer "
     "counts as fired; "
     "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
-    "carries (recover=check_key); effect_basis_stale, an input moved, and stale_members lists "
-    "each (recover=reread_and_decide); "
+    "carries (recover=check_key); effect_basis_stale, an input moved or has no "
+    "owner_generation, as stale_members lists (recover=reread_and_decide); "
     "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
     "is a retry key or one you were given, do not change it, whatever the next_step says: report "
     "it (recover=fix_input). Pass payload, the exact text you will send, which is hashed here as "
     "UTF-8 and never stored or logged, and basis, each input your decision read as swg_read "
-    "returned it: path and version, and owner_generation and registration when that read returned "
-    "them. A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a link "
+    "returned it: path, version, owner_generation, and registration when that read returned "
+    "it. A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a link "
     "inside the workspace names the file it links to. With no input of your own, swg_read the "
     "managed file the step depends on and pass that; if there is none, report it and ask which "
     "managed file to pass, since an empty basis is refused. An input read at version 0 is not "
@@ -626,8 +628,9 @@ def _do_read(volume: CoherentVolume, config: SessionConfig, path: str) -> CallTo
     # the version answers "is this value still current", the generation answers
     # "is the grant it was read under still standing". Both are what swg_gate
     # re-checks before an irreversible external action. ``null`` means the
-    # coordinator did not confirm one for this read; swg_gate refuses it with
-    # missing_comparand.
+    # coordinator did not confirm one for this read, and the bytes may not be the
+    # version's content; swg_gate refuses it with missing_comparand, and
+    # swg_effect_begin as a stale input.
     structured = {
         "content": text,
         "version": version,
@@ -978,10 +981,10 @@ def _do_withdraw(volume: CoherentVolume, config: SessionConfig, path: str) -> Ca
 
 @dataclass(frozen=True)
 class EffectBasisInput:
-    """One input your decision read, as swg_read returned it: path and
-    version, and owner_generation and registration when that read returned
-    them. Any other key is refused, so a misspelt one never drops out of the
-    check unseen."""
+    """One input your decision read, as swg_read returned it: path, version
+    and owner_generation, and registration when that read returned it. An
+    input whose owner_generation is null or left out is refused. Any other key
+    is refused, so a misspelt one never drops out of the check unseen."""
 
     __pydantic_config__: ClassVar[dict[str, str]] = {"extra": "forbid"}
 
@@ -1069,7 +1072,7 @@ def _basis_member_unmanaged(index: int) -> str:
 def _basis_member_bounds(index: int) -> str:
     return (
         f"basis member {index} is outside its bounds: its version must be a whole number from 1, "
-        "its owner_generation a whole number from 0 or null, and its registration the value "
+        "its owner_generation a whole number from 0, and its registration the value "
         "swg_read returned"
     )
 
@@ -1089,6 +1092,11 @@ def _effect_refusal(tool: str, key: str, outcome: EffectBeginRefused | EffectSet
             {name: value for name, value in member.to_wire().items() if name != "name_kind"}
             for member in stale
         ]
+    if any(member.owner_generation is None for member in stale):
+        detail += (
+            " A stale member whose owner_generation is null was passed without one, so the "
+            "coordinator did not confirm that what you read is the version it names."
+        )
     return effect_refusal_result(outcome.reason, detail, extra)
 
 
@@ -1130,6 +1138,20 @@ def _begun_text(durable: bool) -> str:
     )
 
 
+def _begin_or_refuse_unconfirmed(
+    volume: CoherentVolume, key: str, digest: str, members: tuple[EffectBasisMember, ...]
+) -> BeginOutcome:
+    """The begin's outcome, except that an input with no owner generation is
+    stale: its read may have returned bytes that are not the version it names,
+    and the coordinator never compares a generation it was not given. Such a
+    begin is not sent. The key's record still answers first, as it does at the
+    coordinator, so a retry learns that an earlier attempt may have fired."""
+    unconfirmed = tuple(member for member in members if member.owner_generation is None)
+    if not unconfirmed:
+        return volume.effect_begin(key, payload_digest=digest, basis_members=members)
+    return decide_effect_begin(volume.get_effect_record(key), digest, stale_members=unconfirmed)
+
+
 def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: EffectBeginCall) -> CallToolResult:
     """Record ``call.key`` before the agent fires the effect it names. Only
     the payload's digest leaves this process."""
@@ -1147,7 +1169,7 @@ def _do_effect_begin(volume: CoherentVolume, config: SessionConfig, call: Effect
     if not volume.is_attached:
         return effect_unavailable_result("coordinator unattached; cannot begin an effect", "begin")
     try:
-        outcome = volume.effect_begin(call.key, payload_digest=digest, basis_members=members)
+        outcome = _begin_or_refuse_unconfirmed(volume, call.key, digest, members)
     except CoherenceError as exc:
         return effect_deny_result(exc, "begin")
     if isinstance(outcome, EffectBeginRefused):

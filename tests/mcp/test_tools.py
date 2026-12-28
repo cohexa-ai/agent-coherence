@@ -997,7 +997,7 @@ def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
     assert "does not report generations" not in _flat(descriptions["swg_read"])
     assert (
         "owner_generation=null means the coordinator did not confirm the grant for "
-        "this read; swg_gate refuses it and says how to recover"
+        "this read; swg_gate and swg_effect_begin refuse it and say how to recover"
     ) in _flat(descriptions["swg_read"])
 
 
