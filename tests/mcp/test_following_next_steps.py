@@ -158,6 +158,7 @@ def test_too_many_conflicts_answer_a_stop_that_names_every_route(
 
     assert reasons == ["version_mismatch"] * MAX_CAS_CONFLICTS + ["cas_exhausted"]
     assert (last["recover"], last["retryable"]) == ("stop", False)
+    assert last["detail"] == f"{_PATH}: {MAX_CAS_CONFLICTS + 1} consecutive CAS conflicts in this session — stop"
     assert last["next_step"].startswith("Stop: nothing was written.")
     assert "swg_write included" in last["next_step"] and "start from a new swg_read" in last["next_step"]
     assert (tmp_path / _PATH).read_text() == _PEER

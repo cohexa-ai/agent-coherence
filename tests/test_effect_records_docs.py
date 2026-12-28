@@ -248,8 +248,8 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "report it to your user or host. After a `rejected` settle, stop: tell them that the effect was "
         "not fired and that this coordinator's store does not keep effect records across a restart. "
         "Begin the effect again only when they say the store is fixed, and then from its first key: the "
-        "fixed store may have lost these records, and only `effect_key_rejected` moves a begin on to the "
-        "next retry key. When you could not tell, do not begin it again, on a fixed store either, until "
+        "fixed store may have lost these records, and only `effect_key_rejected`, or a refusal's own "
+        "`next_step`, moves a begin on to the next retry key. When you could not tell, do not begin it again, on a fixed store either, until "
         "they say that it did not happen and cannot still happen. Even an admitted begin with `durable` "
         "`true` is not fired when you already fired the effect under that key or sent a settle for it, "
         "since its record was lost (a `rejected` one sent after `durable` `false` no longer counts once "
@@ -264,7 +264,7 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "of these. "
         "Every deny carries a `next_step`. When a begin or settle meets a refusal the other tools share "
         "(`coordinator_unavailable`, `internal_error`, a caller-principal refusal, or `invalid_path` for "
-        "a basis path), that step first says not to fire the effect. A settle answers `key` and the "
+        "a basis path, whose `detail` names the path), that step first says not to fire the effect. A settle answers `key` and the "
         "settled `state`. A basis path that is a link inside the workspace names the file it links to, "
         "the one `swg_read` reads through it, and `stale_members` still lists the path as you passed it."
     )
@@ -297,7 +297,8 @@ _LIBRARY_INPUT_INVALID_ROW = (
 #: FROZEN: the MCP row for a settle that a named reconciler alone may make, whole.
 _RECONCILER_ONLY_ROW = (
     "| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: "
-    "report the key, and begin it again only once you are told that it is settled |"
+    "do not fire the effect under any key, report the key, begin it again only once you are told that it is settled, "
+    "and then fire only as that begin answers |"
 )
 #: FROZEN: the MCP row for a key settled ``rejected``, whole.
 _KEY_REJECTED_ROW = (
@@ -522,9 +523,9 @@ def test_the_guide_gives_a_basis_its_bounds_and_an_unmanaged_input_to_the_user(g
 #: FROZEN: the MCP row for an input that moved or has no generation, whole.
 _BASIS_STALE_ROW = (
     "| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with "
-    "`owner_generation` `null` or left out. Nothing was recorded and the key is still unused. `swg_read` each "
-    "path `stale_members` lists, decide again and begin again with what that read returned, never with a number "
-    "from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a "
+    "`owner_generation` `null` or left out, or without the `registration` its read returned. Nothing was "
+    "recorded and the key is still unused. `swg_read` each path `stale_members` lists, decide again and begin "
+    "again with what that read returned, its `registration` included, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a "
     "peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every "
     "input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and "
     "the path. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its "
@@ -571,6 +572,101 @@ def test_the_guide_lists_what_a_begin_does_not_see_of_a_read(guide: str) -> None
         "(see [What the basis check does not do](#what-the-basis-check-does-not-do));",
         "bytes that came from anywhere but this volume's reads.",
     ]
+
+
+#: FROZEN: the MCP rows for a reworded payload, a key of another session and
+#: a refused gate, each whole. They say what the refusal's own step says.
+_MISMATCH_ROW = (
+    "| `effect_payload_mismatch` | `check_key` | the key is settled, with the `state` the deny carries, and "
+    "was begun with another payload, for another effect or for this one in other words. Other words alone do "
+    "not make it another effect. If the `state` is `rejected`, and you have the exact payload the key was "
+    "begun with, for this same effect and this same date or release, begin the key again with that payload, "
+    "once, and follow that answer unless it is this deny again. That resend only finds the key's record: a "
+    "retry key takes the payload the agent decides on now, from inputs it has just read. Otherwise a repeat "
+    "of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and "
+    "report the key. Report it too when you cannot tell whether it is a repeat: two effects given one key by "
+    "mistake answer the same, and a retry key begun for one of them is then lost to the other. Only once your "
+    "user or host says that the rejected record is of this same effect, and that it did not happen and cannot "
+    "still happen, begin it under its next retry key: the effect's first key plus `/2` for the first retry, "
+    "then `/3`. Report a retry key that would be over 255 bytes, never shorten it. Only an effect that is not "
+    "a repeat takes a new key |"
+)
+_NOT_OWNER_ROW = (
+    "| `effect_not_owner` | `stop_and_report` | another session began the key; a restarted server is another "
+    "session than the one that began its keys. With `state` `confirmed` or `rejected` the key is settled "
+    "already: if that is not the outcome you sent, do not fire its effect, and report the key and both "
+    "outcomes. With `unknown`, do not settle it from here or fire its effect under any key until you are told "
+    "that it is settled, and then only as a new begin of the key answers: report the key, whether you fired "
+    "it and what you know of its outcome. When the server that began it has stopped, only a named reconciler "
+    "settles it, so say that too |"
+)
+_GATE_STALE_ROW = (
+    "| `stale_view`, `reacquire` | `swg_gate` | for every `hold_cause` but the next row's: do not take the "
+    "external action, and do not start with `swg_reacquire`. `swg_read` every file the decision used, not only this one. Only if a read returns "
+    "`owner_generation` `null`, `swg_reacquire` once, then read every file again: a `swg_reacquire` or "
+    "`swg_write_cas` ends the other files' reads, for every caller of the server, so read every file again "
+    "after either one; files recovered one at a time and gated afterwards never all pass, and two callers "
+    "that each reacquire first can refuse each other for ever. Decide again, and gate each file with what its "
+    "last read returned. After a fourth round refused with this step, or when no file is at the path any more, stop and "
+    "report. An effect key begun for the action with `durable` `true` and not fired is settled `rejected` "
+    "when the agent stops, decides not to act or would now send another payload, unless another caller of the "
+    "server may hold it. Nothing is then fired under that key: to act after all, the agent begins its next "
+    "retry key once that settle answers `rejected`. This holds for every refusal of `swg_gate` |"
+)
+
+
+@pytest.mark.parametrize("row", [_MISMATCH_ROW, _NOT_OWNER_ROW, _GATE_STALE_ROW], ids=["mismatch", "owner", "gate"])
+def test_the_guide_gives_each_stop_its_end(guide: str, row: str) -> None:
+    """A stop with no end leaves allowed work undone for good, and one that
+    leaves out who decides sends two agents under two keys."""
+    lead = " |".join(row.split(" |")[:2]) + " |"
+    assert _rows_starting(guide, lead) == [row]
+
+
+def test_the_guide_says_what_a_restart_does_to_open_effect_keys(guide: str) -> None:
+    text = _normalized(guide)
+    assert (
+        "Before that report, unless the refused call was itself a `swg_effect_settle`, the agent settles once each "
+        "effect key it began whose outcome it knows and that no other caller of the server may hold: a coordinator "
+        "that was only slow still records it, and when the last of those settles is answered no restart is needed "
+        "for it, which the agent reports instead. Nothing is fired under a key settled after a begin "
+        "that answered `durable` `true`."
+    ) in text
+    assert (
+        "Its effect is not fired under any key until the agent is told that it is settled, that the store is fixed "
+        "(for a begin that answered `durable` `false`), or that the coordinator has no record of the key (for a begin "
+        "that was never admitted), and then only as a new begin of the key answers."
+    ) in text
+    assert (
+        "That restart also ends the sessions that began their effect keys, so have each server settle its keys "
+        "before you stop the one that hosts the coordinator."
+    ) in text
+
+
+#: FROZEN: sentences that send a reader to the recovery that ends, each beside
+#: one that does not.
+_RECOVERIES_THAT_END = {
+    "hold-table": "After a refused `swg_gate`, follow its `next_step` instead of the last column: a `swg_reacquire` ends "
+    "the reads of every other file the decision used",
+    "landing-commit": "read again, retrying for up to about a minute, with no `reacquire()`, which drops every hold and "
+    "can return the old content.",
+    "null-stays": "A `swg_reacquire` does not clear it in four cases: a file at version `0`, which is not managed; a "
+    "tracked file outside `SWG_MANAGED` that was edited outside the coordinator, until its content is committed through "
+    "the coordinator or the edit is undone; every file on a Python coordinator from before v0.17.0, which does not say "
+    "whether it records the file's content, until that coordinator is restarted on the installed version; and every file "
+    "on the Claude Code plugin's Node coordinator, which reports no generations.",
+    "cas-ends-reads": "A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does, "
+    "and ends the reads `swg_gate` relies on in the same way",
+    "refused-session": "neither this session nor the restarted one can settle them, only a "
+    "[named reconciler](#naming-a-reconciler).",
+    "reconciler-stop": "The stop cuts off every attached `CoherentVolume` and MCP server for good, so restart those "
+    "servers and build those volumes again; the reconciler settles the keys they left `unknown`.",
+}
+
+
+@pytest.mark.parametrize("sentence", _RECOVERIES_THAT_END.values(), ids=_RECOVERIES_THAT_END.keys())
+def test_the_guide_gives_the_recovery_that_ends(guide: str, sentence: str) -> None:
+    assert _normalized(guide).count(sentence) == 1
 
 
 def test_the_guide_lists_each_write_that_is_not_checked(guide: str) -> None:
