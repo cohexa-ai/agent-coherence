@@ -101,10 +101,24 @@ policy does not cover, such as deletes and replication.
   `SWG_MANAGED` that was edited outside the coordinator: there the `next_step`
   ends in a report, and the begin is refused until that content is committed
   through the coordinator, for example with `swg_write`, or the edit is undone.
-  `CoherentVolume.effect_begin` and `POST /hooks/effect-begin` are unchanged; the
-  guide now says to build no basis member from a `CoherentVolume` read whose
-  generation is `None`, or over HTTP from a pre-read that flags
-  `"hash_differs": true`.
+- **`CoherentVolume.effect_begin` and `POST /hooks/effect-begin` refuse a read of
+  bytes that are not the version it names.** In 0.17.0 and 0.17.1 a basis member
+  built from such a read, as the guide's recipe with
+  `read_with_version_generation` builds it, was admitted: a file edited outside
+  the coordinator, or a compare-and-swap whose disk write failed, could be
+  recorded as the reason for an effect that was decided on other content. The
+  begin now answers `effect_basis_stale`, stores nothing, and lists the member in
+  `stale_members`; a key that already has a record still answers by its record.
+  **What changes for a caller:** `last_read_registration`, and the
+  `registration` of a pre-read answer, name no record when the bytes read are not
+  the recorded content, so a basis check or commit built by hand from that read
+  holds with `basis_member_replaced`. A member with no registration is refused by
+  the volume, or over HTTP the session, that read the other bytes; after it reads
+  the right ones, that can refuse a sound member once, and reading again clears
+  it. A member with only a path and a version is still accepted. Not refused: such
+  a member passed by another session, and a file the coordinator holds no content
+  for. The guide shows how to have the bytes themselves compared first, with
+  `check_basis`.
 - **`CoherentVolume.get_effect_record()` raises `CoordinatorFailed` when the
   coordinator cut the read short or failed inside it.** It raised the base
   `CoherenceError`, so only the message said that the same read may be sent

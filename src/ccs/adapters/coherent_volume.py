@@ -183,6 +183,7 @@ from ccs.core.exceptions import (
 from ccs.core.fence import confirmed_generation
 from ccs.core.path_fold import FOLD_TABLE_UNICODE_VERSION, FoldProfile, tidy_path
 from ccs.core.types import EffectBeginRefused, EffectRecord
+from ccs.core.unconfirmed_reads import UnconfirmedReads, unconfirmed_registration
 
 logger = logging.getLogger(__name__)
 
@@ -1935,6 +1936,8 @@ class CoherentVolume:
         # read_handoff(), which is how the MCP read tool relays a read's
         # provenance without changing what the read calls return.
         self._read_handoffs: dict[str, dict] = {}
+        # Kept across a fork: the child may hold bytes its parent read.
+        self._unconfirmed_reads = UnconfirmedReads()
         # Every incarnation a request of this volume named whose end the
         # coordinator has not confirmed (#525). Each one that reached the
         # coordinator left records there; a re-mint ends those the volume no
@@ -2822,6 +2825,7 @@ class CoherentVolume:
                 },
             )
             self._note_read_handoff(rel, resp)
+            self._note_read_bytes(rel, resp, observe=True)
             hook_output = resp.get("hookSpecificOutput") if isinstance(resp, dict) else None
             denied = isinstance(hook_output, dict) and hook_output.get("permissionDecision") == "deny"
             self._last_read_denied = denied
@@ -4671,10 +4675,14 @@ class CoherentVolume:
         when the begin is sent, not when the read ran: a link retargeted since
         the read names another file, which only a member carrying the
         registration it was read under tells apart (a member from
-        :meth:`read_for_basis` names the file its read reached). The
-        coordinator records this volume's session as the owner, whichever
-        attempt of it begins the key, and the record names each member by the
-        row its name reached: the file's recorded name, or the key.
+        :meth:`read_for_basis` names the file its read reached). A member
+        whose read returned bytes that were not the content of the version it
+        names is stale: by the registration that read reported, or, for a
+        member that carries none, by what this volume remembers of its own
+        reads. The coordinator records this volume's session as the owner,
+        whichever attempt of it begins the key, and the record names each
+        member by the row its name reached: the file's recorded name, or the
+        key.
 
         Returns :class:`~ccs.core.types.EffectBeginAdmitted` (run the effect,
         then settle the key) or :class:`~ccs.core.types.EffectBeginRefused`
@@ -4712,6 +4720,9 @@ class CoherentVolume:
             }
             resp = self._post_effect_write(_EFFECT_BEGIN_ROUTE, body)
             outcome = _effect_write_answer(begin_outcome_from_wire, resp, _EFFECT_BEGIN_ROUTE)
+            if isinstance(outcome, EffectBeginRefused):
+                for member in outcome.stale_members:
+                    self._unconfirmed_reads.refused(self._key_of(member.path), member.version)
             return _stale_as_passed(outcome, passed_as)
 
     def effect_settle(self, key: str, *, settled_as: str, evidence_digest: str) -> SettleOutcome:
@@ -4785,7 +4796,11 @@ class CoherentVolume:
             if not isinstance(member, EffectBasisMember):
                 raise TypeError(f"basis_members must hold EffectBasisMember, got {type(member).__name__}")
             name = self._effect_member_name(member.path, index)
-            wire.append({**member.to_wire(), "path": name, "name_kind": self._basis_name_kind()})
+            sent = {**member.to_wire(), "path": name, "name_kind": self._basis_name_kind()}
+            if member.registration is None and self._unconfirmed_reads.names(self._key_of(name), member.version):
+                # The coordinator refuses it, after the key's own record.
+                sent["registration"] = unconfirmed_registration()
+            wire.append(sent)
             passed_as[name] = member
         return wire, passed_as
 
@@ -5343,9 +5358,11 @@ class CoherentVolume:
         call passed ``want_registration=True`` and the coordinator reported
         one. ``None`` otherwise: a call that did not ask, an answer with no
         registration (only the Python coordinator reports one) or a ``null``
-        one (it records no content for the file), and a read that raised. A
-        caller that names the read in an effect basis passes it as the
-        member's ``registration``."""
+        one (it records no content for the file), and a read that raised. When
+        the bytes read were not the content recorded for that version, a new
+        registration that names no row, whatever the coordinator reported, so
+        no basis that carries it is current. A caller that names the read in an
+        effect basis passes it as the member's ``registration``."""
         return self._last_read_registration
 
     def _note_read_handoff(self, rel: str, resp: object) -> None:
@@ -5355,6 +5372,16 @@ class CoherentVolume:
         handoff = resp.get("handoff") if isinstance(resp, dict) else None
         if isinstance(handoff, dict):
             self._read_handoffs[self._key_of(rel)] = handoff
+
+    def _note_read_bytes(self, rel: str, resp: object, *, observe: bool) -> None:
+        """Remember whether the coordinator said the bytes just read are its
+        content at the version it answered, for :meth:`effect_begin`."""
+        if not isinstance(resp, dict):
+            return
+        differs = self._pre_read_hash_differs(resp)
+        self._unconfirmed_reads.note(
+            self._key_of(rel), self._pre_read_version(resp), differs=differs, confirmed=observe and not differs
+        )
 
     def _settle_handoff(
         self, verb: Literal["accept", "decline", "withdraw"], path: str | os.PathLike[str]
@@ -6084,8 +6111,9 @@ class CoherentVolume:
 
         ``want_registration=True`` also asks the coordinator for the
         registration of the row the version was read from, which
-        :attr:`last_read_registration` then reports. Off, the request is the
-        one every other read sends, unchanged.
+        :attr:`last_read_registration` then reports, or one that names no row
+        when the bytes returned are not that version's content. Off, the
+        request is the one every other read sends, unchanged.
         """
         with self._single_op_guard():
             self._last_read_registration = None
@@ -6104,7 +6132,11 @@ class CoherentVolume:
             self._last_read_stale = result.stale_status
             if observe:
                 self._refuse_split_pair(result)
-            self._last_read_registration = result.registration
+            # Never ``None`` for bytes that are not the version's content: a
+            # member with no registration is one that did not ask.
+            self._last_read_registration = (
+                unconfirmed_registration() if want_registration and result.content_differs else result.registration
+            )
             return result.data, result.version, result.owner_generation
 
     def _read_with_version(
@@ -6211,6 +6243,7 @@ class CoherentVolume:
                 request["want_registration"] = True
             resp = self._post("/hooks/pre-read", request)
             self._note_read_handoff(_rel, resp)
+            self._note_read_bytes(_rel, resp, observe=observe)
             if isinstance(resp, dict):
                 if resp.get("degraded"):
                     self._fail_closed_or_degrade(
