@@ -1371,6 +1371,9 @@ store.put(("planner", "planner", "scratch"), "draft", {...})
 This convention is required. Namespaces with fewer than two elements raise
 `ValueError`.
 
+The artifact id keeps each scope label and the key apart, so `("a:b",)` and
+`("a", "b")` are different scopes.
+
 ---
 
 ## Strategies
