@@ -20,8 +20,10 @@ import hashlib
 import importlib.util
 import os
 import sys
+import traceback
 import types
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -330,6 +332,19 @@ def test_cas_write_unknown_on_operational_error_during_execute(
     assert conn.rolled_back >= 1
 
 
+def test_an_unknown_names_the_kind_of_error_and_nothing_the_driver_said(fake_psycopg: types.ModuleType) -> None:
+    """``commit()`` makes it the cause of what it raises, so it is scrubbed as every
+    other error of this binding is."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = fake_psycopg.OperationalError("lost postgresql://u:hunter2@db/app")  # type: ignore[attr-defined]
+
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert isinstance(outcome, CasUnknown)
+    assert "cas_write" in str(outcome.error) and "OperationalError" in str(outcome.error)
+    assert "hunter2" not in "".join(traceback.format_exception(outcome.error))
+
+
 def test_cas_write_unknown_on_operational_error_during_commit(
     fake_psycopg: types.ModuleType,
 ) -> None:
@@ -337,6 +352,95 @@ def test_cas_write_unknown_on_operational_error_during_commit(
     conn.raise_on_commit = fake_psycopg.OperationalError("connection reset")  # type: ignore[attr-defined]
     outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
     assert isinstance(outcome, CasUnknown)
+
+
+@pytest.mark.parametrize("during", ["execute", "commit"])
+def test_an_interrupted_write_is_rolled_back_before_the_interrupt_goes_on(
+    fake_psycopg: types.ModuleType, during: str
+) -> None:
+    """The driver lets the UPDATE finish on Ctrl-C. Left in the open transaction,
+    the next read would show the change and then roll it back, and the next write
+    would commit it."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert conn.rolled_back == 1
+
+
+def test_an_interrupted_write_drops_an_owned_connection(fake_psycopg: types.ModuleType) -> None:
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_execute = KeyboardInterrupt()
+    row = CoherentRow(table="t", dsn="host=127.0.0.1 dbname=app")
+    row._connection = conn
+
+    with pytest.raises(KeyboardInterrupt):
+        row.cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert (row._connection, conn.rolled_back) == (None, 1)
+
+
+def test_a_deadline_of_the_caller_during_commit_leaves_the_write_unknown(fake_psycopg: types.ModuleType) -> None:
+    """A signal handler's own exception is no answer of the server's: once COMMIT
+    is sent, the write may have landed."""
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = TimeoutError("the caller's deadline")
+
+    assert isinstance(_row(conn).cas_write("k", expected_token="5", new_bytes=b"new"), CasUnknown)
+
+
+@pytest.mark.parametrize(
+    ("during", "sqlstate"),
+    [("execute", None), ("commit", "23505")],
+    ids=["deadline-before-commit", "commit-refused-by-the-server"],
+)
+def test_a_write_that_cannot_have_landed_still_raises(
+    fake_psycopg: types.ModuleType, during: str, sqlstate: str | None
+) -> None:
+    """The controls: nothing was committed yet, or the server said why it did not."""
+    failure = RuntimeError("no")
+    failure.sqlstate = sqlstate  # type: ignore[attr-defined]
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", failure)
+
+    with pytest.raises(CoherenceError, match="cas_write"):
+        _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01", "55P03", "57014"])
+@pytest.mark.parametrize("during", ["execute", "commit"])
+def test_a_write_the_server_rolled_back_is_a_conflict_not_an_unknown(
+    fake_psycopg: types.ModuleType, during: str, sqlstate: str
+) -> None:
+    """A serialization failure, a deadlock, a lock timeout and a statement timeout
+    are the driver's operational errors too, but here the server answered, and its
+    answer says that nothing landed: the caller re-reads and tries again."""
+    refused = fake_psycopg.OperationalError("canceling statement")  # type: ignore[attr-defined]
+    refused.sqlstate = sqlstate
+    conn = _FakeConnection({"k": (b"old", 5)})
+    setattr(conn, f"raise_on_{during}", refused)
+
+    outcome = _row(conn).cas_write("k", expected_token="5", new_bytes=b"new")
+
+    assert outcome == CasConflict(current_token=None)
+    assert conn.rolled_back >= 1
+
+
+@pytest.mark.parametrize("sqlstate", ["57P01", "40003"])
+def test_a_server_that_ends_the_connection_leaves_the_write_unknown(
+    fake_psycopg: types.ModuleType, sqlstate: str
+) -> None:
+    """The control: an SQLSTATE alone does not say that the statement was rolled
+    back. A shutdown can end the connection after the commit was made durable, and
+    40003 says that its completion is not known."""
+    ended = fake_psycopg.OperationalError("terminating connection")  # type: ignore[attr-defined]
+    ended.sqlstate = sqlstate
+    conn = _FakeConnection({"k": (b"old", 5)})
+    conn.raise_on_commit = ended
+
+    assert isinstance(_row(conn).cas_write("k", expected_token="5", new_bytes=b"new"), CasUnknown)
 
 
 def test_cas_write_rejects_sentinel_token() -> None:
@@ -347,6 +451,21 @@ def test_cas_write_rejects_sentinel_token() -> None:
 def test_cas_write_rejects_non_integer_token() -> None:
     with pytest.raises(CoherenceError):
         _row(_FakeConnection({"k": (b"x", 5)})).cas_write("k", expected_token="abc", new_bytes=b"y")
+
+
+@pytest.mark.parametrize(
+    ("row", "quoted"), [((b"v", 0), "unconfirmed substrate version"), ((None, 3), "value column")]
+)
+def test_the_docs_sort_an_unusable_row_by_the_words_a_read_uses(row: tuple, quoted: str) -> None:
+    """After a commit that found the operand absent or unusable, these words are
+    what tells a row that is there from a store that cannot be reached."""
+    page = (Path(__file__).resolve().parents[2] / "docs/usage/byo-substrate.md").read_text()
+    (advice,) = [line for line in page.splitlines() if line.startswith("| `ViewWedged` that says")]
+
+    with pytest.raises(CoherenceError, match=quoted):
+        _row(_FakeConnection({"k": row})).read("k")
+
+    assert f"`{quoted}`" in advice
 
 
 # --- public write (typed exceptions at the caller surface) ------------------

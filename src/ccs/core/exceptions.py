@@ -1823,6 +1823,11 @@ class CommitUnconfirmed(CoherenceError):
     absent. A pessimistic ``write()`` is the exception: its bytes are already
     on disk, a read that refuses stale bytes refuses them until a write of the
     path is recorded, so write the path again, which records it either way.
+    A substrate ``commit()`` also raises it when its write did land and the
+    coordinator refused to record it, or did not say. Its message then says "The
+    change is made": do not make it again. Otherwise look for the change itself,
+    not for the exact bytes sent: a peer may have built on them. If it is not
+    there, make it again only if no other writer can have undone it on purpose.
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON
@@ -2291,10 +2296,10 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     its read and its CAS: recover with a fresh identity.
 
     ``current_version`` is authoritative when the coordinator itself reported it
-    (a bump-conflict). On a substrate-side CAS loss — where the coordinator was
-    not re-read — it is best-effort (the version observed at pre-read time); a
-    caller keys recovery on ``reacquire()`` (which re-reads fresh), not on the
-    numeric.
+    (a volume's refused compare-and-swap). On a substrate-side CAS loss — where
+    the coordinator was not re-read — it is best-effort (the version observed at
+    pre-read time); a caller keys recovery on ``reacquire()`` (which re-reads
+    fresh), not on the numeric.
 
     :attr:`captured_generation` and :attr:`owner_generation` are the
     coordinator refusal's pair, as on :class:`ConflictDetail`. Both are

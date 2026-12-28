@@ -176,6 +176,12 @@ def _is_unconfirmed_error(exc: BaseException) -> bool:
     return isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError))
 
 
+# A serialization failure, a deadlock, a lock timeout and a statement timeout. The
+# driver files them under its operational errors, but the server answered: it
+# rolled the statement back, so nothing landed.
+_ROLLED_BACK_SQLSTATES = frozenset({"40001", "40P01", "55P03", "57014"})
+
+
 # The reconciliation seam (:class:`ReconcileVerdict` / :class:`ReconcileDecision`)
 # is the UNIFIED type from ``ccs.adapters.substrate`` — one vocabulary shared with
 # the S3 arm so the cross-agent commit dispatches uniformly. This binding uses
@@ -398,27 +404,44 @@ class CoherentRow:
 
         Returns a typed outcome: :class:`~ccs.adapters.substrate.CasWritten` (the
         new token from ``RETURNING``), :class:`~ccs.adapters.substrate.CasConflict`
-        (``rowcount == 0`` — nothing landed; ``current_token`` is the version a
-        read after the refusal found, or ``None`` when that read finds no row, an
-        unusable version or the expected one, or fails), or
+        (``rowcount == 0``, or a lock or statement timeout, a deadlock or a
+        serialization failure the server rolled back — nothing landed;
+        ``current_token`` is the version a read after a zero ``rowcount`` found, or
+        ``None`` when that read finds no row, an unusable version or the expected
+        one, or fails), or
         :class:`~ccs.adapters.substrate.CasUnknown` (a driver operational failure
-        mid-write — the write may or may not be durable; reconcile via
-        :meth:`reconcile_after_unknown`).
+        mid-write, or any other error while the COMMIT was in flight that is no
+        answer of the server's, such as the caller's own deadline — the write may or
+        may not be durable; reconcile via :meth:`reconcile_after_unknown`).
         """
         expected_version = self._parse_token(expected_token)
         conn = self._conn()
         params = (new_bytes, artifact_ref, expected_version)
+        committing = False
         try:
             with conn.cursor() as cur:
                 cur.execute(self._update_sql, params)
                 row, rowcount = cur.fetchone(), cur.rowcount
+            committing = True
             conn.commit()
         except Exception as exc:  # noqa: BLE001 - re-raised typed/scrubbed below
             self._rollback_quietly(conn)
-            if _is_unconfirmed_error(exc):
+            sqlstate = getattr(exc, "sqlstate", None)
+            if sqlstate in _ROLLED_BACK_SQLSTATES:
+                return CasConflict()
+            # Once COMMIT is sent, only the server can say that nothing landed: a
+            # caller's own deadline, raised by a signal handler, does not.
+            if _is_unconfirmed_error(exc) or (committing and sqlstate is None):
                 self._discard_owned_connection()
-                return CasUnknown()
+                return CasUnknown(error=self._scrubbed(exc, "cas_write"))
             raise self._scrubbed(exc, "cas_write") from None
+        except BaseException:
+            # Ctrl-C: the driver lets the UPDATE finish, so it sits in an open
+            # transaction. The next read would show it and then roll it back, and the
+            # next write would commit it. Dropped first, in case a second one arrives.
+            self._discard_owned_connection()
+            self._rollback_quietly(conn)
+            raise
         if rowcount == 0:
             return CasConflict(current_token=self._token_after_refusal(artifact_ref, expected_version))
         if row is None:

@@ -97,7 +97,7 @@ from ccs.core.invariants import check_monotonic_version
 from ccs.core.states import MESIState
 from ccs.core.substrate import sha256_hex
 from ccs.core.types import ConflictDetail
-from ccs.testing.s3_local import LocalS3Client
+from ccs.testing.s3_local import LocalS3Client, S3LocalClientError
 
 OWNER = uuid.uuid4()
 
@@ -1640,6 +1640,95 @@ def test_transient_transport_failure_still_raises_then_resumes(
     (member,) = report.members
     assert member.outcome == RESTORE_OUTCOME_CONVERGED  # live still matches
     assert report.status == RESTORE_STATUS_CONCLUDED
+
+
+def _answered(code: str, status: int, *, resent: int) -> S3LocalClientError:
+    """An S3 error as boto3 raises it after it had sent the request ``resent`` times more."""
+    error = S3LocalClientError(code, "answered by the store")
+    error.response["ResponseMetadata"] = {"HTTPStatusCode": status, "RetryAttempts": resent}
+    return error
+
+
+class _RefusedPuts:
+    """S3 that answers every PUT with ``answer`` while it is set; reads still work.
+    ``lands_first`` applies the PUT before it answers, once."""
+
+    def __init__(self, inner: LocalS3Client) -> None:
+        self._inner = inner
+        self.answer: S3LocalClientError | None = None
+        self.lands_first = False
+
+    def put_object(self, **kwargs: Any) -> Any:
+        if self.answer is None:
+            return self._inner.put_object(**kwargs)
+        if self.lands_first:
+            self.lands_first = False
+            self._inner.put_object(**kwargs)
+        raise self.answer
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+@pytest.mark.parametrize("since_the_checkpoint", ["changed", "deleted"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(_answered("SlowDown", 503, resent=4), id="throttled"),
+        pytest.param(_answered("AccessDenied", 403, resent=1), id="resent-denied"),
+    ],
+)
+def test_an_object_restore_that_the_store_refuses_stays_open_and_resumes(
+    registry: ArtifactRegistry, service: CoordinatorService, since_the_checkpoint: str, answer: S3LocalClientError
+) -> None:
+    """An outage or a denied PUT is not an outcome of the restore. Concluded on
+    it, the checkpoint could never bring the object back: a concluded restore is
+    reported again, never driven again."""
+    inner, _obj = _s3()
+    inner.put_object(Bucket="demo", Key="cfg.json", Body=b"captured")
+    client = _RefusedPuts(inner)
+    versioner = _versioner(service)
+    versioner.add_object_member(CoherentObject("demo", client=client), "cfg.json")
+    checkpoint_id = versioner.checkpoint("refused").record.checkpoint_id
+    if since_the_checkpoint == "deleted":
+        inner.delete_object(Bucket="demo", Key="cfg.json")
+    else:
+        inner.put_object(Bucket="demo", Key="cfg.json", Body=b"later")
+
+    client.answer = answer
+    with pytest.raises(S3LocalClientError):
+        versioner.restore(checkpoint_id)
+    record = registry.get_checkpoint(checkpoint_id)
+    assert record is not None and record.restore_status == RESTORE_STATUS_IN_PROGRESS
+
+    client.answer = None
+    report = versioner.restore(checkpoint_id)
+
+    assert [member.outcome for member in report.members] == [RESTORE_OUTCOME_RESTORED]
+    assert inner.get_object(Bucket="demo", Key="cfg.json")["Body"].read() == b"captured"
+
+
+def test_an_object_restore_whose_resent_put_was_refused_does_not_say_that_nothing_was_written(
+    service: CoordinatorService,
+) -> None:
+    """The first copy of the PUT landed, its answer was lost, and S3 refused the
+    second. The object holds the captured bytes, and the report must not say that
+    the restore found them there: what it replaced would go unmentioned."""
+    inner, _obj = _s3()
+    inner.put_object(Bucket="demo", Key="cfg.json", Body=b"captured")
+    client = _RefusedPuts(inner)
+    versioner = _versioner(service)
+    versioner.add_object_member(CoherentObject("demo", client=client), "cfg.json")
+    checkpoint_id = versioner.checkpoint("resent").record.checkpoint_id
+    inner.put_object(Bucket="demo", Key="cfg.json", Body=b"later")
+    client.answer, client.lands_first = _answered("PreconditionFailed", 412, resent=1), True
+
+    (member,) = versioner.restore(checkpoint_id).members
+
+    assert inner.get_object(Bucket="demo", Key="cfg.json")["Body"].read() == b"captured"
+    assert member.outcome == RESTORE_OUTCOME_CONVERGED
+    assert member.detail.startswith("unconfirmed write reconciled"), member.detail
+    assert member.observation.state == RESTORE_OBSERVATION_NOT_RECORDED
 
 
 class _PathRefused(StructuralMemberRefused, ValueError):
