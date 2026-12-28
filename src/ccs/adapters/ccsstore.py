@@ -35,7 +35,7 @@ from ccs.agent.runtime import CCS_CONTENT_AUDIT_LOG_SCHEMA_VERSION
 from ccs.coordinator.service import CrashRecoveryConfig
 from ccs.core.exceptions import CoherenceDegradedWarning, CoherenceError
 from ccs.core.hashing import compute_content_hash
-from ccs.core.identity import artifact_uuid
+from ccs.core.identity import _artifact_name, artifact_uuid
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact
 
@@ -598,8 +598,7 @@ class CCSStore(BaseStore):
 
     def _ensure_artifact_registered(self, namespace: tuple[str, ...], key: str) -> uuid.UUID:
         scope = tuple(namespace[1:])
-        scope_str = ":".join(scope)
-        artifact_id = artifact_uuid(scope_str, key)
+        artifact_id = artifact_uuid(scope, key)
         scope_key = (scope, key)
 
         if scope_key in self._artifact_map:
@@ -609,7 +608,7 @@ class CCSStore(BaseStore):
             self._deleted_ids.discard(artifact_id)
 
         self.core.registry.register_artifact(
-            Artifact(id=artifact_id, name=f"{scope_str}:{key}", version=1),
+            Artifact(id=artifact_id, name=_artifact_name(scope, key), version=1),
             "",
         )
         self._artifact_map[scope_key] = artifact_id

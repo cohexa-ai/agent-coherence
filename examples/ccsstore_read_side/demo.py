@@ -118,7 +118,7 @@ def run_fixed_writeback() -> dict[str, Any]:
     store.get(REVIEWER, KEY)  # reviewer reads v1 (its stale basis)
     store.put(PLANNER, KEY, {"db": "postgres", "budget": "approved"})
 
-    aid = artifact_uuid("notes", KEY)
+    aid = artifact_uuid(("notes",), KEY)
 
     def apply_reviewer_edit(entry: Any) -> tuple[str, None]:
         # Invoked per attempt AFTER a fresh read — current is never stale here.
