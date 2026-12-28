@@ -13,7 +13,9 @@ from __future__ import annotations
 import errno
 import json
 import os
+import stat
 import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Sequence
@@ -592,3 +594,219 @@ def test_apply_without_fcntl_writes_silently_without_a_lock(
     assert _deny_entries(settings_path) == ["Bash(sudo *)"]
     assert "lock" not in capsys.readouterr().err
     assert not settings_path.with_name("settings.local.json.lock").exists()
+
+
+# ----------------------------------------------------------------------
+# What --apply leaves of the settings file's access
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def set_umask() -> Iterator[Callable[[int], int]]:
+    previous = os.umask(0o022)
+    try:
+        yield os.umask
+    finally:
+        os.umask(previous)
+
+
+def _mode(path: Path) -> str:
+    return oct(stat.S_IMODE(path.lstat().st_mode))
+
+
+def _names_beside(path: Path) -> list[str]:
+    return sorted(entry.name for entry in path.parent.iterdir())
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o077], ids=oct)
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o444, 0o664], ids=oct)
+def test_apply_keeps_the_settings_files_permission_bits(
+    workspace: Path, set_umask: Callable[[int], int], mode: int, umask: int,
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    settings_path.chmod(mode)
+    set_umask(umask)
+
+    rc = _apply(workspace)
+
+    assert (rc, _mode(settings_path)) == (0, oct(mode))
+    assert _deny_entries(settings_path) == ["Bash(sudo *)"]
+
+
+@pytest.mark.parametrize(
+    ("umask", "expected"), [(0o022, "0o644"), (0o002, "0o664"), (0o077, "0o600")], ids=["022", "002", "077"],
+)
+def test_apply_creates_the_settings_file_with_the_usual_mode(
+    workspace: Path, set_umask: Callable[[int], int], umask: int, expected: str,
+) -> None:
+    _write_claude_md(workspace, "Never use sudo.")
+    settings_path = workspace / ".claude" / "settings.local.json"
+    set_umask(umask)
+
+    rc = _apply(workspace)
+
+    assert (rc, _mode(settings_path)) == (0, expected)
+
+
+def test_apply_keeps_the_settings_files_group(workspace: Path, set_umask: Callable[[int], int]) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    # 65534 is how a container lists a group it has no number for; none is given to it.
+    others = [group for group in os.getgroups() if group not in (settings_path.stat().st_gid, 65534)]
+    if not others:
+        pytest.skip("this user has no second group to give a file to")
+    os.chown(settings_path, -1, others[0])
+    settings_path.chmod(0o640)
+
+    rc = _apply(workspace)
+
+    assert (rc, settings_path.stat().st_gid, _mode(settings_path)) == (0, others[0], "0o640")
+
+
+def test_apply_gives_the_new_file_its_access_before_any_content(
+    workspace: Path, set_umask: Callable[[int], int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    # Larger than a write buffer, so content written too early is in the file.
+    settings_path.write_text(json.dumps({"env": {"KEY": "x" * 4_000_000}}))
+    settings_path.chmod(0o640)
+    original = settings_path.stat()
+    seen: list[tuple[str, int, int]] = []
+
+    def record(fd: int, old: os.stat_result) -> None:
+        now = os.fstat(fd)
+        seen.append((oct(stat.S_IMODE(now.st_mode)), now.st_size, old.st_ino))
+
+    monkeypatch.setattr(coherence_migrate_rules, "take_access", record)
+
+    rc = _apply(workspace)
+
+    assert (rc, seen) == (0, [("0o600", 0, original.st_ino)])
+
+
+def test_apply_changes_nothing_when_the_access_cannot_be_kept(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+
+    def refuse(_fd: int, _old: os.stat_result) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(coherence_migrate_rules, "take_access", refuse)
+
+    rc = _apply(workspace)
+
+    assert rc == 2 and "could not write" in capsys.readouterr().err
+    assert settings_path.read_bytes() == _SEEDED_SETTINGS
+    assert _names_beside(settings_path) == ["settings.local.json", "settings.local.json.lock"]
+
+
+@pytest.mark.parametrize("raised", [OSError(errno.EIO, "injected"), KeyboardInterrupt()], ids=["error", "interrupt"])
+def test_apply_leaves_no_copy_behind_when_the_move_fails(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, raised: BaseException,
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise raised
+
+    monkeypatch.setattr(coherence_migrate_rules.os, "replace", fail)
+
+    if isinstance(raised, OSError):
+        assert _apply(workspace) == 2
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            _apply(workspace)
+
+    assert settings_path.read_bytes() == _SEEDED_SETTINGS
+    assert _names_beside(settings_path) == ["settings.local.json", "settings.local.json.lock"]
+
+
+def test_apply_leaves_no_copy_behind_when_the_settings_cannot_be_encoded(workspace: Path) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    settings_path.write_bytes(b'{"env": {"KEY": "\\ud800"}}')
+
+    with pytest.raises(UnicodeEncodeError):
+        _apply(workspace)
+
+    assert settings_path.read_bytes() == b'{"env": {"KEY": "\\ud800"}}'
+    assert _names_beside(settings_path) == ["settings.local.json", "settings.local.json.lock"]
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "dangling link"])
+def test_apply_leaves_what_is_at_the_old_temporary_name_alone(workspace: Path, kind: str) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    beside = settings_path.with_name("settings.local.json.tmp")
+    target = workspace / "other.txt"
+    if kind == "link":
+        target.write_text("mine")
+    if kind == "file":
+        beside.write_text("mine")
+    else:
+        beside.symlink_to(target)
+
+    rc = _apply(workspace)
+
+    assert (rc, _deny_entries(settings_path)) == (0, ["Bash(sudo *)"])
+    assert not settings_path.is_symlink() and beside.is_symlink() == (kind != "file")
+    if kind == "dangling link":
+        assert not target.exists()
+    else:
+        assert beside.read_text() == "mine"
+
+
+def test_apply_creates_its_temporary_file_exclusively(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    target = workspace / "other.txt"
+    target.write_text("mine")
+    beside = settings_path.with_name("settings.local.json.fixed.tmp")
+    beside.symlink_to(target)
+    monkeypatch.setattr(coherence_migrate_rules.secrets, "token_hex", lambda _size: "fixed")
+
+    rc = _apply(workspace)
+
+    assert (rc, target.read_text(), beside.is_symlink()) == (2, "mine", True)
+    assert settings_path.read_bytes() == _SEEDED_SETTINGS
+
+
+def test_apply_works_where_files_have_no_owner_or_group(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    settings_path.chmod(0o444)
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    for missing in ("fchown", "fchmod"):
+        monkeypatch.delattr(os, missing)
+
+    rc = _apply(workspace)
+
+    assert (rc, _deny_entries(settings_path)) == (0, ["Bash(sudo *)"])
+    assert _names_beside(settings_path) == ["settings.local.json"]
+
+
+def test_apply_keeps_the_bits_of_a_settings_file_reached_through_a_link(
+    workspace: Path, set_umask: Callable[[int], int],
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    target = settings_path.rename(workspace / "kept-elsewhere.json")
+    target.chmod(0o600)
+    settings_path.symlink_to(target)
+
+    rc = _apply(workspace)
+
+    assert (rc, _mode(settings_path), _deny_entries(settings_path)) == (0, "0o600", ["Bash(sudo *)"])
+    assert (_mode(target), target.read_bytes()) == ("0o600", _SEEDED_SETTINGS)
+
+
+def test_apply_refuses_a_link_at_the_lock_files_name(
+    workspace: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings_path = _seed_apply_workspace(workspace)
+    target = workspace / "made-by-the-lock"
+    settings_path.with_name("settings.local.json.lock").symlink_to(target)
+
+    rc = _apply(workspace)
+
+    assert rc == 2 and "ELOOP" in capsys.readouterr().err
+    assert not target.exists() and settings_path.read_bytes() == _SEEDED_SETTINGS

@@ -574,6 +574,18 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   returns `True` for each agent whose grant the change had taken. A write also
   no longer raises "dictionary changed size during iteration" after it has
   landed when another thread registers an agent meanwhile.
+- **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
+  bits.** It replaces `.claude/settings.local.json`. The new file now gets the
+  old one's read, write and execute bits before any content goes in, and its
+  group and owner where the system allows it. When the group cannot be kept, the
+  new file's group and everyone else get only the bits that both had. A settings
+  file that the command creates still gets the usual mode. The temporary file it
+  writes is always a new one with a random name, so no other file is written to.
+  It also exits `2`, changing nothing, when its lock file's name is a link or
+  when the new file cannot be given the old one's bits. The command keeps the
+  mode it finds, so check the file's mode once after upgrading if you had set it
+  yourself. Access control lists and extended attributes are not kept; set them
+  again where you use them.
 
 ### Security
 
