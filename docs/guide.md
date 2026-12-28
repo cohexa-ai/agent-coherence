@@ -879,9 +879,9 @@ start fails (see [Reclamation diagnostics](#reclamation-diagnostics)).
   one else: resume with the same controller, or take a new checkpoint. See
   [Who may restore a checkpoint](#who-may-restore-a-checkpoint-and-what-its-registration-accepts).
 - **The effect fence.** The hold vocabulary has an eighth reason,
-  `content_claim_absent`. Only the coordinator's fence over HTTP,
-  `POST /hooks/effect-fence`, new in this release, gives it; `gate()` and
-  `swg_gate` cannot. It holds an effect against an artifact whose content the
+  `content_claim_absent`. In 0.15.0 only the coordinator's fence over HTTP,
+  `POST /hooks/effect-fence`, new in that release, gave it; `gate()`,
+  `check_fence()` and `swg_gate` now give it too. It holds an effect against an artifact whose content the
   coordinator has never recorded, a case no surface held before. A re-read
   does not record a claim; a commit through the coordinator does, so commit the
   artifact, capture the comparands again (the commit moved the version), and
@@ -1013,7 +1013,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | The case | What happens | Holds when |
 |---|---|---|
 | A stalled worker is retried, the retry commits, then the first worker wakes up and writes. | `CoherentVolume.write()` raises `StaleView` and the MCP `swg_write` answers `stale_view`. Nothing is written. By default the Claude Code hooks admit the late edit. They deny it only in strict mode, on the files you opt in. | The file is a managed path. The stalled worker read it through the coordinator before it stalled, both workers write through the coordinator, and the retry runs under its own identity: its own `CoherentVolume` or its own MCP server process. `write()` and `swg_write` admit a write to a file the worker never read. |
-| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator since the read still gets `proceed`. The caller catches it by hashing the file again just before the call and comparing that hash with the one it read ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
+| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. A file whose content the coordinator has never recorded is held until someone writes it through the coordinator. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator since the read still gets `proceed`. The caller catches it by hashing the file again just before the call and comparing that hash with the one it read ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
@@ -1226,9 +1226,9 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 
 It's plain Python, so the same call drops into a LangGraph node, a CrewAI task, or a raw script unchanged.
 
-**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). One leg is not the same everywhere: only the HTTP route can report `content_claim_absent`, the case where the coordinator records no content claim for the artifact at all. The Python and MCP surfaces read a hash *comparison* rather than the coordinator's own record, so "the claim matches" and "there is no claim" reach them as one value. The inputs differ too. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
+**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). All three hold with `content_claim_absent` when the coordinator records no content for the file, because nothing can then confirm that it is unchanged; a write through the coordinator records it. The inputs differ. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
 
-**Scope, honestly.** The gate *orders* effects, it does not roll them back: it fires pre-effect and never undoes one, so for an escaping effect there's a residual re-read→fire window it narrows but can't close. It's single-host and cooperative — the agent opts in. Both comparands are fail-closed: an unconfirmed version (degraded read) or an unconfirmed generation (a strict-mode deny, or a coordinator that reports no generation, such as one older than v0.14.0) HOLDs rather than firing. For a pure *write* effect, use `vol.write_cas_at(path, expected_version, content)` directly, which is the atomic, no-window path. Gating several mutually-consistent inputs at once is a [snapshot-session](#multi-artifact-snapshot-sessions) operation on the coordinator, not this single-input wrapper. Run it: `python -m examples.effect_gate.main` (offline, deterministic, no keys), or add `--baseline` to see the stale fire it catches; `python -m examples.gate_effect_ordering.main` adds the reclaimed-lease act (version unchanged, authority revoked, deploy held).
+**Scope, honestly.** The gate *orders* effects, it does not roll them back: it fires pre-effect and never undoes one, so for an escaping effect there's a residual re-read→fire window it narrows but can't close. It's single-host and cooperative — the agent opts in. Both comparands are fail-closed: an unconfirmed version (degraded read) or an unconfirmed generation (a strict-mode deny, or a coordinator that reports no generation or does not say whether it records the file's content, as every one older than v0.17.0) HOLDs rather than firing. For a pure *write* effect, use `vol.write_cas_at(path, expected_version, content)` directly, which is the atomic, no-window path. Gating several mutually-consistent inputs at once is a [snapshot-session](#multi-artifact-snapshot-sessions) operation on the coordinator, not this single-input wrapper. Run it: `python -m examples.effect_gate.main` (offline, deterministic, no keys), or add `--baseline` to see the stale fire it catches; `python -m examples.gate_effect_ordering.main` adds the reclaimed-lease act (version unchanged, authority revoked, deploy held).
 
 ### Snapshot sessions in short
 
@@ -5230,9 +5230,9 @@ of `read_denied`.
 
 Each reason names who established it — the **coordinator**, from state only it
 can see, or the **caller**, from state only *it* can see — and each has its own
-recovery. They are not interchangeable: "re-read your bytes" and "call an
-operator" are different answers, and telling them apart is why some of these
-reasons exist.
+recovery. They are not interchangeable: "re-read your bytes", "write the file
+once" and "call an operator" are different answers, and telling them apart is
+why some of these reasons exist.
 
 | `reason` | Established by | What it means | How you clear it |
 |---|---|---|---|
@@ -5241,10 +5241,10 @@ reasons exist.
 | `read_denied` | the coordinator | it refused the re-validate read outright — this view is invalid (strict mode; on a strict-mode workspace this is how a reclaim usually surfaces) | reacquire, take a fresh read, re-decide, re-gate |
 | `grant_reclaimed` | the coordinator | both generations are confirmed and they differ: a sweep reclaimed the grant the decision was read under, while the version never moved | reacquire, re-decide, re-gate |
 | `grant_preempted` | the coordinator | neither comparand moved, yet the re-validate read was served without a standing grant — a peer's write-claim acquire took the grant with no commit behind it yet | reacquire. A bare re-ask holds again: the fence does not re-grant on the read it checks with |
-| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | prevent it: make a hashed pre-read the file's first touch (see [Capturing the comparands](#capturing-the-comparands)). Once a file has no claim, a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
+| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | prevent it: make a hashed pre-read the file's first touch (see [Capturing the comparands](#capturing-the-comparands)). Once a file has no claim, a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. In Python, `reacquire()`, check that the bytes it returns are what the file should hold, `write()` them once, then read, re-decide and re-gate; over MCP, follow the deny's `next_step`. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
 | `input_vanished` | **the coordinator or the caller** — see below | there is no establishable current state for the input | re-establish the input, then re-gate |
 | `version_unconfirmed` | the coordinator | it resolved no version at all: a degraded read, or one of the two degraded arms above | restore the coordinator's health, then re-gate. A re-read will not clear it |
-| `generation_unconfirmed` | **the coordinator or the caller** — see below | the residual bucket: no confirmed ownership generation | reacquire and re-gate **first** — that clears the recoverable forms. A hold that survives a *successful* reacquire is the last one: check the coordinator's version and restart it |
+| `generation_unconfirmed` | **the coordinator or the caller** — see below | the residual bucket: no confirmed ownership generation | reacquire and re-gate **first**, for up to about a minute — that clears the recoverable forms, a peer's compare-and-swap commit whose bytes are still landing among them. Do not write the file before that: the write can replace that commit. If it still holds after that, the bytes on disk may be an edit the coordinator never saw: check that they are what the file should hold, write them once through the coordinator, then read, re-decide and re-gate. A hold that survives that too is a coordinator too old to answer: check its version and restart it on the installed one |
 
 **`input_vanished` has two establishers, and both are in the contract.** They
 mean the same thing — there is no establishable current state for the input —
@@ -5271,10 +5271,15 @@ and they are established from opposite sides:
 `expected_generation: null` — its own read confirmed no generation. The
 coordinator establishes it when it cannot confirm one now: a degraded read, an
 out-of-band edit it could not confirm, or a coordinator too old to report
-generations at all. The bucket is deliberately *not* a clean
-permanent-versus-transient signal, which is why the recovery is retry-first and
-persistence across a *successful* reacquire is the signal that a person is
-needed.
+generations at all. `gate()` and `check_fence()` also hold here on a coordinator
+that reports a generation but does not say whether it records the file's content,
+which is every one from v0.14.0 to v0.16.x: they cannot tell a file with no
+recorded content from one whose bytes match. There `swg_read` answers
+`owner_generation` `null`, and `swg_gate` refuses that with `missing_comparand`
+instead. The bucket is deliberately *not* a clean
+permanent-versus-transient signal, which is why the recovery is retry-first.
+Persistence across about a minute of *successful* reacquires and then one checked
+write is the signal that a person is needed.
 
 **Which reason you get when several apply.** The legs are evaluated in a fixed
 order and the first match is the answer: `input_vanished`,
@@ -5302,12 +5307,11 @@ read still gets `proceed`. To catch it, hash the file again just before the
 call and compare that hash with the one you read (see
 [Capturing the comparands](#capturing-the-comparands)).
 
-One leg is not the same on each, and it matters: **only the HTTP route can
-answer `content_claim_absent`.** The Python and MCP surfaces read a
-*comparison* from the coordinator rather than its recorded hash, so "the claim
-matches" and "there is no claim at all" arrive there as one value, and they
-assume a claim exists. If your effect matters enough to fence, that is the leg
-to ask for over HTTP, together with the re-hash check above.
+All three answer `content_claim_absent` for a file the coordinator records no
+content for. The HTTP route reads the coordinator's record. `gate()` and
+`swg_gate` learn it from their own read, whose answer names the ownership
+generation and a `null` `registration` for such a file. Before this release they
+treated it as unchanged and proceeded, whatever the file held.
 
 The coordinator keeps advisory counts of how many fence calls it answered and
 how many of those held, as instrumentation for whoever runs it. They are
@@ -6368,7 +6372,8 @@ if volume.check_basis([used]).answer == "proceed":
     outcome = volume.effect_begin(key, payload_digest=payload_digest, basis_members=[member])
 ```
 
-The check also holds for a file with no recorded content. The begin then
+The check also holds for a file with no recorded content, which the begin alone
+accepts; `gate()` and `swg_gate` hold it too. The begin then
 refuses a version that moved after the check. Because the check compared the
 bytes, a `proceed` also settles a read whose `generation` is `None`: the rule to
 build no member from it is for a begin without this check. Here `path` must be
@@ -8958,7 +8963,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
 | `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. The ninth conflict in a row on one path answers `cas_exhausted`, and a file that cannot be read cleanly `view_wedged`: see **What `swg_write_cas` and `swg_read` answer** below. On a file outside `SWG_MANAGED` it does not see an edit made outside the server, and at version `0` it checks nothing. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does |
-| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands) |
+| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file: only a `swg_write` records it, and the deny's `next_step` says how to do that safely |
 | `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below. `guards_commit_landing` is `true` when the coordinator refuses a `swg_write` made while another session's compare-and-swap commit of the file is still reaching disk, `false` when it lets that write through, as the Claude Code plugin's coordinator does, and `null` when the server could not tell as it attached; never read `null` as `false`. The text result ends its second line with `guards_commit_landing=true`, `false` or `unknown` (for `null`) |
 | `swg_transfer` | Hands this session's claim on one or more paths to another session, named by that session's `session_agent_id`; see [From the MCP server](#from-the-mcp-server) |
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
@@ -8966,7 +8971,7 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
 | `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation`, which a begin refuses when it is `null` or left out, and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
 | `swg_effect_settle` | Records the outcome the agent found: `key`, `settled_as` (`confirmed` or `rejected`) and `evidence` (the proof of the outcome, as text, which the server hashes). Answers `key` and `state`. While the workspace names a reconciler, it stays listed and every call is refused `effect_reconciler_only` |
-| `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
+| `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
 
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
@@ -9259,7 +9264,8 @@ carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
 the `owner_generation` that `swg_read` returns for `swg_gate` and
 `swg_effect_begin`: a `null` there means the coordinator did not confirm the
-grant for that read. It may report no generations at all, the bytes read may
+grant for that read. It may report no generations at all, or not say whether it
+records the file's content (as before v0.17.0), the bytes read may
 not be the content of the version returned, or a peer's commit may have left
 this session's view invalid, which reading again does not clear and
 `swg_reacquire` does.
@@ -9274,6 +9280,7 @@ this session's view invalid, which reading again does not clear and
 | `view_wedged`, `wait_or_escalate` | `swg_write_cas` | nothing was written: the bytes on disk are not the content recorded for the path. Wait and `swg_read` as above; once it returns content, merge into that and `swg_write_cas` at its version. If the read is still refused after about a minute, `swg_reacquire`, merge into what it returns and `swg_write` that once. If `view_wedged` comes back, start again from the `swg_read`, and report the path if it keeps coming back |
 | `other_holder`, `wait_and_retry` | `swg_write_cas` | another agent holds the path, for up to 30 minutes. Do not resend every few seconds, since each refusal counts toward `cas_exhausted`. Poll `swg_status`, which does not count, waiting longer each time, until no other agent holds the path, then send the call again; after 30 minutes, stop and report |
 | `io_error`, `none` | `swg_read` | nothing was read. Do not write the path by any route, since nothing may refuse that write; read it again once the error is fixed |
+| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, and reading it again or a `swg_reacquire` alone does not change that. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate again. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it |
 | `io_error`, `none` | `swg_gate` | do not take the external action; call `swg_gate` again before acting once the error is fixed |
 | `io_error`, `none` | `swg_write` | the file was not changed. Once the error is fixed, `swg_read` the path, build the content from what it returns and `swg_write` that; for a file you were creating, send the same write again if the read answers `file_not_found` |
 | `io_error`, `none` | `swg_reacquire` | every hold is dropped. Do not write the path until a `swg_reacquire` of it succeeds, or answers `file_not_found` because the file was removed: a write made before that may not be refused, and can erase another agent's change |
@@ -11000,7 +11007,7 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 | `idempotency_key` | `str \| None` | Keyword-only. The key the effect's record is kept under (see [Keys](#keys) and [Input bounds](#input-bounds)). Pass it with `payload_digest`, or neither: one alone raises `ValueError`, and a value out of its bounds raises `EffectInputInvalid`, both before anything is read. |
 | `payload_digest` | `str \| None` | Keyword-only. The SHA-256 of the effect's payload as 64 lowercase hex digits; the payload never leaves the process. |
 
-Returns whatever `effect` returns; with `idempotency_key`, the key's `EffectRecord` in state `unknown` instead ([below](#with-a-key)). Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, or could not be confirmed.
+Returns whatever `effect` returns; with `idempotency_key`, the key's `EffectRecord` in state `unknown` instead ([below](#with-a-key)). Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, has no content recorded at the coordinator, or could not be confirmed.
 
 Branch on `hold_cause` rather than the message. It carries one of the
 published hold reasons — the same vocabulary, with the same meanings and the
@@ -11009,14 +11016,19 @@ same recoveries, that the coordinator answers with over HTTP: see
 and are never renamed, so match the whole value and treat one you do not
 recognise as a hold.
 
-One reason in that vocabulary this wrapper cannot raise: `content_claim_absent`.
-`gate()` reads a hash *comparison* from the coordinator rather than the hash it
-records, so "the claim matches" and "there is no claim at all" arrive here as
-one value and the wrapper assumes a claim exists. The
-[HTTP fence](#effect-fence-over-http) reads the coordinator's own record and is
-the surface that can answer that leg.
+**A file with no recorded content holds.** When the coordinator records no
+content for the file, nothing can say whether it changed, so `gate()` raises
+with `hold_cause` `content_claim_absent`, with and without a key, and keeps
+doing so until someone writes the file through the coordinator. That is a file
+the coordinator first met without its hash, as by a Bash command that reads it
+in a Claude Code session: see [Capturing the
+comparands](#capturing-the-comparands) for every way. Reading it again, or
+`reacquire()` alone, does not record it. To clear the hold, `reacquire()`, check
+that the bytes it returns are what the file should hold, `write()` them once,
+then read and decide again. That write moves the version, so every other reader
+of the file has to read it again.
 
-**Fail-closed comparands.** An unconfirmed version (`0` — a degraded read) or an unconfirmed generation (`None` — a coordinator deny, a degraded read, an out-of-band edit the coordinator could not confirm, an older coordinator daemon from before this release's generation reporting, or the Claude Code plugin's Node coordinator, which reports no generation at all) always HOLDs, so `gate()` on a volume attached to the Node coordinator holds every time. In particular, this gate against an older coordinator daemon HOLDs loudly rather than silently reverting to the generation-blind check — restart the coordinator on the current version to clear it.
+**Fail-closed comparands.** An unconfirmed version (`0` — a degraded read) or an unconfirmed generation (`None` — a coordinator deny, a degraded read, an out-of-band edit the coordinator could not confirm, an older coordinator daemon that reports no generation or does not say whether it records the file's content, as every one before v0.17.0, or the Claude Code plugin's Node coordinator, which reports no generation at all) always HOLDs, so `gate()` on a volume attached to the Node coordinator holds every time. In particular, this gate against an older coordinator daemon HOLDs loudly rather than silently reverting to a check blind to either — restart the coordinator on the current version to clear it.
 
 **Scope.** Escaping effects only — a pure *write* effect uses `volume.write_cas_at(path, expected_version, content)` directly. The gate *orders* effects and never rolls one back, so for an escaping effect there is a residual re-read→fire window it narrows but cannot close. Single-host and cooperative (the caller opts in). Gating several mutually-consistent inputs at once is a coordinator-side operation, not this single-input wrapper.
 

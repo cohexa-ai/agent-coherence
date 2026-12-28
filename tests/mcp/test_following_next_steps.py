@@ -13,10 +13,12 @@ coordinator only.
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import urllib.error
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -24,6 +26,7 @@ import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig
 from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.cli._coherence_client import post, resolve_endpoint
 from ccs.mcp.server import (
     MAX_CAS_CONFLICTS,
     _do_gate,
@@ -210,6 +213,73 @@ def test_a_wedged_view_is_cleared_by_the_reacquire_and_write_its_step_ends_with(
     assert still_refused["reason"] == "stale_view"
     assert (tmp_path / _PATH).read_text() == "base\nby hand\nmine\n"
     assert _do_read(connect(), config, _PATH).isError is False
+
+
+# --- a gate held because the file's content was never recorded -----------------
+
+
+def test_a_gate_held_on_unrecorded_content_proceeds_after_the_step_is_followed(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig
+) -> None:
+    """The acts the step names, in order, with a second file in the decision:
+    the reacquire ends the grant that one was read under, so it is read again
+    too, and then both gates proceed."""
+    other = "data/other.txt"
+    (tmp_path / other).write_text("other\n")
+    mine = connect()
+    shell_read = {"session_id": str(uuid4()), "command": f"cat {_PATH}"}  # another session's, and it sends no hash
+    assert post(resolve_endpoint(tmp_path), "/hooks/pre-bash", shell_read)["status"] == "fresh"
+
+    def read_and_gate() -> dict[str, dict]:
+        pairs = {path: _do_read(mine, config, path).structuredContent for path in (_PATH, other)}
+        return {
+            path: _do_gate(mine, config, path, read["version"], read["owner_generation"]).structuredContent
+            for path, read in pairs.items()
+        }
+
+    held = read_and_gate()
+    refused = held[_PATH]
+    assert (refused["reason"], refused["hold_cause"]) == ("stale_view", "content_claim_absent")
+    assert held[other]["decision"] == "proceed", "control: only the unrecorded file is held"
+
+    assert _do_reacquire(mine, config, _PATH).isError is False
+    assert read_and_gate()[_PATH]["hold_cause"] == "content_claim_absent", "a reacquire alone records nothing"
+    returned = _do_reacquire(mine, config, _PATH).structuredContent["content"]
+    assert _do_write(mine, config, _PATH, returned).isError is False
+    assert _do_release(mine, config, _PATH).isError is False
+    cleared = read_and_gate()
+
+    assert [answer.get("decision") for answer in cleared.values()] == ["proceed", "proceed"]
+    assert (tmp_path / _PATH).read_text() == _BASE
+
+
+def test_a_gate_held_while_another_session_edits_the_file_waits_for_its_commit(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig
+) -> None:
+    """An edit that is open is one way a file has no recorded content. Following
+    the step, the agent sees the holder and does not write: the write it would
+    make takes the file from that edit, whose own commit clears the hold."""
+    mine, endpoint = connect(), resolve_endpoint(tmp_path)
+    editor = {"session_id": str(uuid4()), "path": _PATH}
+    post(endpoint, "/hooks/pre-edit", {**editor, "tool_name": "Edit"})
+
+    def read_and_gate() -> dict:
+        read = _do_read(mine, config, _PATH).structuredContent
+        return _do_gate(mine, config, _PATH, read["version"], read["owner_generation"]).structuredContent
+
+    assert read_and_gate()["hold_cause"] == "content_claim_absent"
+    assert _do_status(mine, config).structuredContent["per_path"][_PATH]["held_by"] == "another_agent"
+    (tmp_path / _PATH).write_text(_PEER)
+    committed = post(endpoint, "/hooks/post-edit", {**editor, "success": True, "content_hash": _sha256(_PEER)})
+    assert committed["ok"] is True, "the wait took the file from the open edit"
+    assert _do_reacquire(mine, config, _PATH).isError is False
+
+    assert read_and_gate()["decision"] == "proceed"
+    assert (tmp_path / _PATH).read_text() == _PEER
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 # --- a disk error, and a failure no row knows ----------------------------------

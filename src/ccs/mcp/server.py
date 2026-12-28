@@ -73,6 +73,7 @@ from ccs.mcp.deny import (
     effect_refusal_result,
     effect_unavailable_result,
     effect_unmanaged_input_result,
+    gate_deny_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
@@ -227,7 +228,9 @@ _GATE_DESC = (
     "file moved OR the grant you read it under was reclaimed (the version alone "
     "cannot see a reclaim) OR a peer write-claim preempted your grant (which "
     "moves neither comparand — the gate re-checks that the grant still stands) "
-    "OR either comparand is unconfirmed. On a deny: do NOT "
+    "OR either comparand is unconfirmed. hold_cause=content_claim_absent means the "
+    "coordinator records no content for the file: only a swg_write records it, so "
+    "follow the deny's next_step. On a deny: do NOT "
     "take the action — swg_reacquire, re-read, re-decide." + _SCOPE_CLAUSE
 )
 _WRITE_DESC = (
@@ -706,7 +709,11 @@ def _do_gate(
             "then swg_read every file you decided from (a reacquire of one ends the "
             "grant on the others), re-decide from those bytes, and gate each file with "
             "both comparands its read returned. If owner_generation is still null, the "
-            "coordinator cannot confirm the grant: do not take the action; report it.",
+            "coordinator cannot confirm the grant: do not take the action; report it, and "
+            "name both possible causes: the file was changed outside the coordinator, which "
+            "one swg_write of its content, once checked, clears; or the coordinator does not "
+            "report what the gate needs, as one from before 0.17.0 until it is restarted on "
+            "the installed version, or the Claude Code plugin's own.",
         )
     try:
         check_fence(
@@ -729,8 +736,9 @@ def _do_gate(
         # (and the same reason vocabulary) as every other refusal on this
         # surface — the agent already knows how to read it. Never a soft
         # "false", and retry-then-escalate is the correct advice for all of
-        # them (see the hold_cause table in the guide).
-        result = deny_result(exc)
+        # them but the one no retry clears, which gets its own next step (see
+        # the hold_cause table in the guide).
+        result = gate_deny_result(exc)
         if cause is not None and isinstance(result.structuredContent, dict):
             # WHY it held, typed: the agent branches on a value, not on prose.
             result.structuredContent["hold_cause"] = cause
