@@ -2495,9 +2495,10 @@ A write also keeps the file's group and owner where the system allows it:
   another user as the owner. Otherwise the new file belongs to the user who
   wrote it, and a file with mode `0600` is then closed to its old owner.
 
-In a container, Linux can show a user or group of the host as `65534`
-(`nobody`). A write never gives a file to that number: such an owner or group is
-kept only when the new file already has it.
+In a container, Linux shows every user or group of the host that has no number
+there as the same number, by default `65534` (`nobody`). A write never gives a
+file to that number: such an owner or group is kept only when the new file
+already shows it.
 
 A write does not keep access control lists, extended attributes, or the
 set-user-ID and set-group-ID bits. The new file gets the access control list

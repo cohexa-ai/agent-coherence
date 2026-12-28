@@ -53,9 +53,10 @@ _NEW_FILE_MODE = 0o644
 # Until the replaced file's own group and mode are set, open to nobody else.
 _PRIVATE_MODE = 0o600
 _PERMISSION_BITS = 0o777
-# What Linux shows for a user or group that a container has no number for. The
-# number is also the container's own ``nobody``, so it is never handed on.
-_UNNAMED_ID = 65534
+# Linux shows one number for every user, and one for every group, that a
+# container has no number for. These settings hold it; this is the default.
+_KERNEL_SETTINGS = Path("/proc/sys/kernel")
+_DEFAULT_UNNAMED_ID = 65534
 # 64 random bits: a fresh staging name for every write.
 _STAGE_TOKEN_BYTES = 8
 
@@ -225,11 +226,21 @@ def _file_to_replace(parent_fd: int, leaf: str) -> os.stat_result | None:
     return info if stat.S_ISREG(info.st_mode) else None
 
 
+def _is_unnamed(number: int, setting: str) -> bool:
+    """Whether ``number`` stands for a user or group without one. It can also
+    be a real one in the container, usually ``nobody``, so a file is never
+    given to it."""
+    try:
+        return number == int((_KERNEL_SETTINGS / setting).read_text())
+    except (OSError, ValueError):
+        return number == _DEFAULT_UNNAMED_ID
+
+
 def _take_group(fd: int, group: int) -> bool:
     """Put the file ``fd`` in ``group`` and say whether it is there now. A new
     file gets its directory's group or the process's, and only a member or a
     privileged process may give it another."""
-    if os.fstat(fd).st_gid != group and group != _UNNAMED_ID:
+    if os.fstat(fd).st_gid != group and not _is_unnamed(group, "overflowgid"):
         with contextlib.suppress(OSError):
             os.fchown(fd, -1, group)
     return os.fstat(fd).st_gid == group
@@ -239,7 +250,7 @@ def _take_owner(fd: int, owner: int) -> None:
     """Give the file ``fd`` to ``owner`` when the system allows it, which it
     does for a privileged process only. Without this, such a process would lock
     the owner of a private file out of it."""
-    if os.fstat(fd).st_uid != owner and owner != _UNNAMED_ID:
+    if os.fstat(fd).st_uid != owner and not _is_unnamed(owner, "overflowuid"):
         with contextlib.suppress(OSError):
             os.fchown(fd, owner, -1)
 

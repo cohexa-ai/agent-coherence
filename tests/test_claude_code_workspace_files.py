@@ -584,6 +584,27 @@ def test_an_owner_and_group_the_system_cannot_name_are_not_copied(
     assert oct(_mode(root / "a" / "b" / staged)) == oct(0o600)
 
 
+@pytest.mark.parametrize(
+    "old, calls",
+    [((_OTHER_USER, _OTHER_GROUP), []), ((65534, 65534), ["-1 65534 0o600", "65534 -1 0o640"])],
+    ids=["the-set-numbers", "the-default"],
+)
+def test_the_number_shown_for_an_unnamed_owner_or_group_can_be_changed(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch, old: tuple[int, int], calls: list[str]
+) -> None:
+    """Linux has a setting for each. Once it is changed, ``65534`` is a user or
+    group like any other."""
+    (root / "overflowuid").write_text(f"{_OTHER_USER}\n")
+    (root / "overflowgid").write_text(f"{_OTHER_GROUP}\n")
+    monkeypatch.setattr(workspace_files, "_KERNEL_SETTINGS", root)
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    fake = _OwnerFake(monkeypatch, grants="user group", old=old)
+
+    stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert fake.calls == calls
+
+
 def test_a_group_the_new_file_already_has_keeps_its_bits(
     root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
