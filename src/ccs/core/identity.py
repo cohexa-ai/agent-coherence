@@ -1,23 +1,22 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Artifact identity helper — deterministic UUIDv5 over a structured name.
+"""Artifact identity: a deterministic UUIDv5 for a (scope, key) pair.
 
-Shared between CCSStore (coherence-protocol artifact registration) and the
-ccs-diagnose CLI (passive observation), so identity is content-free and
-collision-stable across the two surfaces. Originally inline at
-src/ccs/adapters/ccsstore.py:526; extracted here as part of Tier 2 Unit 1
-of the ccs-diagnose plan.
+CCSStore and ccs-diagnose both derive their artifact ids here, so a pair has
+the same id in either.
 
-Convention:
-    artifact_uuid(scope, key) -> uuid5(NAMESPACE_URL, "ccs-artifact:{scope}:{key}")
+A scope is a tuple of labels. The id is ``uuid5(NAMESPACE_URL, name)``, and the
+name has one of two forms:
 
-``scope`` is the already-joined string form of the artifact's scope tuple
-(e.g. ``"graph:thread"``); callers that hold a tuple should join with ``:``
-first. The helper does NOT escape ``:`` inside scope or key — collisions
-between ``(scope="a:b", key="c")`` and ``(scope="a", key="b:c")`` are
-possible. Callers must pick unambiguous scope/key shapes or accept the
-collision risk.
+- Plain, when the labels and the key are all non-empty and free of ``:``. It is
+  ``ccs-artifact:``, the labels joined with ``:``, then ``:`` and the key.
+- Length-prefixed, for any other pair. It is ``ccs-artifact-v2:``, then each
+  label and the key, each after its own length in UTF-8 bytes and a ``:``. The
+  scope ``("a:b",)`` with the key ``c`` gives ``ccs-artifact-v2:3:a:b1:c``.
+
+A name of either form reads back to one pair only, and no plain name starts
+with the prefix of the other form, so distinct pairs have distinct names.
 """
 
 from __future__ import annotations
@@ -27,19 +26,65 @@ import uuid
 __all__ = ["artifact_uuid"]
 
 
-def artifact_uuid(scope: str, key: str) -> uuid.UUID:
-    """Return a deterministic UUIDv5 for the given (scope, key) pair.
+def artifact_uuid(scope: str | tuple[str, ...], key: str) -> uuid.UUID:
+    """Return the deterministic UUIDv5 of a (scope, key) pair.
 
-    The UUID is derived from ``f"ccs-artifact:{scope}:{key}"`` under
-    ``uuid.NAMESPACE_URL``. Same inputs always yield the same UUID across
-    processes and machines.
+    The id is stable across processes on one release. Releases up to 0.17.1
+    supported a string scope only, and gave a tuple the id of its printed form.
+    They also gave a different id to a pair outside the plain form, which the
+    module describes, and to a string subclass that formats differently from its
+    value.
 
     Args:
-        scope: Already-joined scope string (e.g. ``"graph:thread"``). Empty
-            string is permitted; the helper does not validate the shape.
+        scope: The scope's labels as a tuple. A string is read as its
+            ``:``-separated labels, so ``"graph:thread"`` means
+            ``("graph", "thread")`` and ``""`` means ``("",)``. Pass the tuple
+            whenever a label may contain ``:``.
         key: Top-level state-key name or artifact identifier.
 
-    Returns:
-        A UUIDv5 deterministic in (scope, key).
+    A ``str`` subclass, such as a ``(str, Enum)`` member, is read by its string
+    value.
+
+    Raises:
+        TypeError: ``scope`` is neither a string nor a tuple, or a label or
+            ``key`` is not a string.
+        UnicodeEncodeError: A label or ``key`` holds a lone surrogate, which has
+            no UTF-8 form.
     """
-    return uuid.uuid5(uuid.NAMESPACE_URL, f"ccs-artifact:{scope}:{key}")
+    is_plain, text = _encode(scope, key)
+    prefix = "ccs-artifact:" if is_plain else "ccs-artifact-v2:"
+    return uuid.uuid5(uuid.NAMESPACE_URL, prefix + text)
+
+
+def _check_scope(scope: object) -> None:
+    """Raise ``TypeError`` unless ``scope`` is a string or a tuple of strings."""
+    if isinstance(scope, str):
+        return
+    if not isinstance(scope, tuple):
+        raise TypeError(
+            f"artifact scope must be a str or a tuple of str, not {type(scope).__name__}"
+        )
+    for label in scope:
+        if not isinstance(label, str):
+            raise TypeError(f"artifact scope label must be a str, not {type(label).__name__}")
+
+
+def _encode(scope: str | tuple[str, ...], key: str) -> tuple[bool, str]:
+    """Return whether the pair is plain, and its text in that form."""
+    _check_scope(scope)
+    if not isinstance(key, str):
+        raise TypeError(f"artifact key must be a str, not {type(key).__name__}")
+    # A subclass can override any method used below, so take its value first.
+    key = str.__str__(key)
+    if isinstance(scope, str):
+        labels = str.__str__(scope).split(":")
+    else:
+        labels = [str.__str__(label) for label in scope]
+    fields = (*labels, key)
+    if all(field and ":" not in field for field in fields):
+        return True, ":".join(labels) + ":" + key
+    return False, "".join(_length_prefixed(field) for field in fields)
+
+
+def _length_prefixed(field: str) -> str:
+    return str(len(field.encode("utf-8"))) + ":" + field
