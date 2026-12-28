@@ -1130,11 +1130,13 @@ class CoordinatedSubstrate:
         except CommitUnconfirmed as unknown:
             # Case 1: the substrate write is durable but the coordinator leg is
             # unknown. NEVER blind re-drive (it would conflict against the moved
-            # token). The leg's own message knows nothing of the substrate write.
+            # token). The leg's own message knows nothing of the substrate write. Its
+            # cause stays the direct cause here: a caller finds the transport's own
+            # error there, as when the leg's error was raised bare.
             raise CommitUnconfirmed(
                 f"{landed}, but whether the coordinator recorded it is not known. "
                 f"{_CHANGE_IS_MADE} The coordinator request's own error: {unknown}"
-            ) from unknown
+            ) from (unknown.__cause__ or unknown)
         except CoherenceError as refusal:
             raise CommitUnconfirmed(
                 f"{landed}, but the coordinator refused to record it, for example because "
