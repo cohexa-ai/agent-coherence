@@ -8,8 +8,9 @@ coordinator's state directory."""
 from __future__ import annotations
 
 import os
+import stat
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -425,3 +426,287 @@ def test_a_state_file_made_just_before_the_open_is_compared(root: Path, monkeypa
     monkeypatch.setattr(workspace_files, "_open_in", replace_then_open)
 
     _read_refused_as_state_file_link(root, "a/b/f.md")
+
+
+_OTHER_USER, _OTHER_GROUP = 54320, 54321
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.fixture
+def usual_umask() -> Iterator[None]:
+    previous = os.umask(0o022)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o644, 0o600, 0o444, 0o666], ids=oct)
+def test_a_write_keeps_the_mode_of_the_file_it_replaces(root: Path, usual_umask: None, mode: int) -> None:
+    """``0o666`` is past the umask: the old file's mode is kept, not masked again."""
+    target = root / "a" / "b" / "f.md"
+    target.chmod(mode)
+
+    _write(root, "a/b/f.md", b"new")
+
+    assert (target.read_bytes(), oct(_mode(target))) == (b"new", oct(mode))
+
+
+def test_a_new_file_takes_the_usual_mode_less_the_umask(root: Path) -> None:
+    previous = os.umask(0o027)
+    try:
+        _write(root, "a/b/new.md", b"new")
+    finally:
+        os.umask(previous)
+
+    assert oct(_mode(root / "a" / "b" / "new.md")) == oct(0o640)
+
+
+@pytest.mark.parametrize("data", [b"new", b""], ids=["content", "empty"])
+@pytest.mark.parametrize("mode", [0o4755, 0o2755], ids=oct)
+def test_a_write_drops_the_set_id_bits(root: Path, usual_umask: None, mode: int, data: bytes) -> None:
+    """As writing into the file in place does. An empty write puts nothing in
+    the new file, so the system does not clear the bits by itself."""
+    target = root / "a" / "b" / "f.md"
+    target.chmod(mode)
+
+    _write(root, "a/b/f.md", data)
+
+    assert oct(_mode(target)) == oct(0o755)
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o755], ids=oct)
+def test_the_staged_file_has_its_mode_before_any_content(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch, mode: int
+) -> None:
+    """Never more open than the file it replaces, from its creation on: a
+    descriptor opened while it was would go on reading the new content."""
+    (root / "a" / "b" / "f.md").chmod(mode)
+    seen: list[str] = []
+    real_open, real_write = os.open, os.write
+
+    def recording_open(path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if flags & os.O_CREAT:
+            seen.append(f"created {oct(stat.S_IMODE(os.fstat(fd).st_mode))}")
+        return fd
+
+    def recording_write(fd: int, data: bytes) -> int:
+        seen.append(f"written {oct(stat.S_IMODE(os.fstat(fd).st_mode))}")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(workspace_files.os, "open", recording_open)
+    monkeypatch.setattr(workspace_files.os, "write", recording_write)
+    stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert seen == ["created 0o600", f"written {oct(mode)}"]
+
+
+class _OwnerFake:
+    """The file ``f.md`` belongs to another user and group, and ``fchown``
+    grants what ``grants`` names, or with ``ignored`` succeeds and changes
+    nothing. What it was asked, with the mode the staged file had then, is in
+    ``calls``."""
+
+    def __init__(
+        self, monkeypatch: pytest.MonkeyPatch, grants: str = "", old: tuple[int, int] = (_OTHER_USER, _OTHER_GROUP)
+    ) -> None:
+        self.calls: list[str] = []
+        self._grants, self._old, self.given = grants, old, {}
+        self._stat, self._fstat = os.stat, os.fstat
+        for name in ("stat", "fstat", "fchown"):
+            monkeypatch.setattr(workspace_files.os, name, getattr(self, name))
+
+    def stat(self, path: object, *args: object, **kwargs: object) -> os.stat_result:
+        info = self._stat(path, *args, **kwargs)
+        return self._shown(info, *self._old) if path == "f.md" else info
+
+    def fstat(self, fd: int) -> os.stat_result:
+        info = self._fstat(fd)
+        return self._shown(info, self.given.get("user", info.st_uid), self.given.get("group", info.st_gid))
+
+    def fchown(self, fd: int, uid: int, gid: int) -> None:
+        self.calls.append(f"{uid} {gid} {oct(stat.S_IMODE(self._fstat(fd).st_mode))}")
+        name, value = ("group", gid) if uid == -1 else ("user", uid)
+        if self._grants == "ignored":
+            return
+        if name not in self._grants:
+            raise PermissionError(1, "Operation not permitted")
+        self.given[name] = value
+
+    @staticmethod
+    def _shown(info: os.stat_result, uid: int, gid: int) -> os.stat_result:
+        """A whole result: pytest calls ``os.fstat`` too, for its own files."""
+        return os.stat_result([*info[:4], uid, gid, *info[6:]])
+
+
+def test_a_write_keeps_the_files_group_and_owner(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The group is set while the file is still private, so its bits are never
+    another group's. The owner goes last: only the owner may set a mode."""
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    fake = _OwnerFake(monkeypatch, grants="user group")
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert fake.calls == [f"-1 {_OTHER_GROUP} 0o600", f"{_OTHER_USER} -1 0o640"]
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(0o640)
+
+
+def test_an_owner_that_cannot_be_kept_does_not_fail_the_write(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a privileged process may give a file to another user."""
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    _OwnerFake(monkeypatch, grants="group")
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(0o640)
+
+
+def test_an_owner_and_group_the_system_cannot_name_are_not_copied(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a container, ``65534`` can stand for a user and a group of the host
+    that have no number there. Giving the file to ``65534`` would work, and give
+    it to the container's own ``nobody``. No setting to read means the default."""
+    monkeypatch.setattr(workspace_files, "_KERNEL_SETTINGS", root / "absent")
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    fake = _OwnerFake(monkeypatch, grants="user group", old=(65534, 65534))
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert fake.calls == []
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(0o600)
+
+
+@pytest.mark.parametrize(
+    "old, calls",
+    [((_OTHER_USER, _OTHER_GROUP), []), ((65534, 65534), ["-1 65534 0o600", "65534 -1 0o640"])],
+    ids=["the-set-numbers", "the-default"],
+)
+def test_the_number_shown_for_an_unnamed_owner_or_group_can_be_changed(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch, old: tuple[int, int], calls: list[str]
+) -> None:
+    """Linux has a setting for each. Once it is changed, ``65534`` is a user or
+    group like any other."""
+    (root / "overflowuid").write_text(f"{_OTHER_USER}\n")
+    (root / "overflowgid").write_text(f"{_OTHER_GROUP}\n")
+    monkeypatch.setattr(workspace_files, "_KERNEL_SETTINGS", root)
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    fake = _OwnerFake(monkeypatch, grants="user group", old=old)
+
+    stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert fake.calls == calls
+
+
+def test_a_group_the_new_file_already_has_keeps_its_bits(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shared directory can give its own group to every new file, also one
+    that a container has no number for."""
+    (root / "a" / "b" / "f.md").chmod(0o660)
+    fake = _OwnerFake(monkeypatch, old=(_OTHER_USER, 65534))
+    fake.given["group"] = 65534
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(0o660)
+
+
+@pytest.mark.parametrize("grants", ["", "ignored"], ids=["refused", "ignored"])
+@pytest.mark.parametrize(
+    "mode, left",
+    [(0o640, 0o600), (0o660, 0o600), (0o750, 0o700), (0o664, 0o644), (0o755, 0o755), (0o604, 0o600)],
+    ids=oct,
+)
+def test_a_group_that_cannot_be_kept_opens_the_file_to_nobody_new(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch, mode: int, left: int, grants: str
+) -> None:
+    """The new file has another group, and the old group's members now count as
+    everyone else, so both get only what both had."""
+    (root / "a" / "b" / "f.md").chmod(mode)
+    _OwnerFake(monkeypatch, grants=grants)
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(left)
+
+
+def test_a_write_keeps_a_real_second_group(root: Path, usual_umask: None) -> None:
+    target = root / "a" / "b" / "f.md"
+    others = [group for group in os.getgroups() if group != target.stat().st_gid]
+    if not others:
+        pytest.skip("this user is in one group only")
+    os.chown(target, -1, others[0])
+    target.chmod(0o640)
+
+    _write(root, "a/b/f.md", b"new")
+
+    assert (target.stat().st_gid, oct(_mode(target))) == (others[0], oct(0o640))
+
+
+def test_a_mode_that_cannot_be_set_writes_nothing(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(_fd: int, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    (root / "a" / "b" / "f.md").chmod(0o640)
+    monkeypatch.setattr(workspace_files.os, "fchmod", refused)
+
+    with pytest.raises(PermissionError):
+        stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert os.listdir(root / "a" / "b") == ["f.md"]
+    assert (root / "a" / "b" / "f.md").read_bytes() == b"old"
+
+
+def test_a_mode_that_is_already_right_is_not_set_again(
+    root: Path, usual_umask: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filesystem that gives every file one mode can refuse any change."""
+    def refused(_fd: int, _mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    (root / "a" / "b" / "f.md").chmod(0o600)
+    monkeypatch.setattr(workspace_files.os, "fchmod", refused)
+
+    _write(root, "a/b/f.md", b"new")
+
+    assert (root / "a" / "b" / "f.md").read_bytes() == b"new"
+
+
+def test_a_link_at_the_files_name_lends_no_mode(root: Path, usual_umask: None) -> None:
+    """Neither its own, which some systems open to everyone, nor its target's."""
+    leaf = root / "a" / "b" / "f.md"
+    leaf.unlink()
+    (root / "elsewhere").touch(0o600)
+    leaf.symlink_to(root / "elsewhere")
+
+    staged = stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert oct(_mode(root / "a" / "b" / staged)) == oct(0o644)
+
+
+def test_a_mode_that_cannot_be_read_writes_nothing(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not knowing the old mode is not the same as having no old file."""
+    real_stat = os.stat
+
+    def failing_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        if path == "f.md":
+            raise OSError(5, "Input/output error")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(workspace_files.os, "stat", failing_stat)
+
+    with pytest.raises(OSError, match="Input/output"):
+        stage_workspace_file(root, "a/b/f.md", b"new")
+
+    assert os.listdir(root / "a" / "b") == ["f.md"]
