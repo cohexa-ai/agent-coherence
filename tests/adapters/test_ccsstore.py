@@ -239,6 +239,76 @@ def test_delete_sends_invalidation_to_peers_no_coherence_error() -> None:
     assert _get(store, ("reviewer", "shared"), "plan") is None
 
 
+@pytest.mark.parametrize("strategy", ["lazy", "lease", "access_count", "eager"])
+def test_the_deleting_agent_reads_the_value_a_peer_puts_back(strategy: str) -> None:
+    store = _store(strategy)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _delete(store, ("planner", "shared"), "plan")
+
+    for value in ({"v": 2}, {"v": 3}):
+        _put(store, ("reviewer", "shared"), "plan", value)
+        assert _get(store, ("planner", "shared"), "plan").value == value
+
+
+@pytest.mark.parametrize("deleter", ["planner", "reviewer"])
+def test_an_agent_that_only_read_the_item_reads_the_value_put_back(deleter: str) -> None:
+    store = _store()
+    _put(store, ("reviewer", "shared"), "plan", {"v": 1})
+    _get(store, ("planner", "shared"), "plan")  # planner caches a read copy
+
+    _delete(store, (deleter, "shared"), "plan")
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
+def test_a_delete_tells_every_agent_over_the_event_bus() -> None:
+    store = _store()
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _get(store, ("reviewer", "shared"), "plan")
+    plan = store.core.registry.get_artifact(artifact_uuid(("shared",), "plan"))
+
+    with patch.object(store.core.event_bus, "publish_invalidation") as publish:
+        _delete(store, ("planner", "shared"), "plan")
+
+    publish.assert_called_once()
+    (signal,), told = publish.call_args
+    assert (signal.artifact_id, signal.new_version) == (plan.id, plan.version)
+    assert set(told["recipients"]) == {store.core.agent_id_for(n) for n in ("planner", "reviewer")}
+
+
+def test_a_delete_leaves_the_other_items_cached() -> None:
+    events: list[StoreMetricEvent] = []
+    store = _store(on_metric=events.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _put(store, ("planner", "shared"), "notes", {"v": 1})
+    _get(store, ("reviewer", "shared"), "notes")
+
+    _delete(store, ("planner", "shared"), "plan")
+    events.clear()
+
+    for agent in ("planner", "reviewer"):
+        _get(store, (agent, "shared"), "notes")
+    assert [event.cache_hit for event in events] == [True, True]
+
+
+@pytest.mark.parametrize("deleter", ["planner", "reviewer"])
+def test_a_delete_drops_the_copy_of_an_agent_whose_grant_was_reclaimed(deleter: str) -> None:
+    from ccs.coordinator.service import CrashRecoveryConfig
+
+    store = _store(crash_recovery=CrashRecoveryConfig(heartbeat_timeout_ticks=4))
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    plan_id = artifact_uuid(("shared",), "plan")
+    for tick in range(8):  # planner stays silent until the sweep takes its grant
+        _put(store, ("other", "elsewhere"), "note", {"tick": tick})
+    assert store.core.registry.valid_holders(plan_id) == []
+
+    _delete(store, (deleter, "shared"), "plan")
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
 def test_delete_does_not_emit_metric_event() -> None:
     events: list[StoreMetricEvent] = []
     store = _store(on_metric=events.append)
