@@ -248,7 +248,7 @@ def test_content_claim_absent_and_generation_unconfirmed_stay_distinguishable() 
     is whether the preflight pre-read carried a ``content_hash``, i.e. whether
     the coordinator holds a content claim at all. Before ``content_claim_absent``
     existed these two answered the same thing, with the same hint and the same
-    retryability, for cases whose recovery differs: re-read your bytes, versus
+    retryability, for cases whose recovery differs: write the file once, versus
     check the daemon's version and call an operator.
 
     Asserting the request bodies are identical is what makes the pair a

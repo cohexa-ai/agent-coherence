@@ -9868,12 +9868,10 @@ def test_verdict_matches_the_live_pre_read_handler(
 # U4 — POST /hooks/effect-fence: the verdict route
 #
 # "May this irreversible effect still fire, and if not, WHY" asked over HTTP.
-# The route reads the registry directly, so it can answer the one leg the
-# in-process fence structurally cannot: the pre-read WIRE carries only
-# ``hash_differs`` (a comparison), never the coordinator's recorded hash, so
-# in-process "the claim matches" and "there is no claim at all" are one value
-# and the wrapper passes ``content_claim_present=True`` unconditionally. This
-# route passes the real answer, which is why the AE8 arms below live here.
+# The route reads the registry directly, so "the coordinator records no content"
+# is a fact it holds. The in-process fence learns the same fact from its
+# pre-read's ``null`` registration (tests/adapters/test_effect_gate_wrapper.py);
+# the AE8 arms below pin the route's own reading of it.
 #
 # Every test in this block is written against a coordinator whose state was
 # parked by hand, so each names ONE condition. The recurring hazard they exist
@@ -10062,20 +10060,18 @@ def test_ae5_zero_captured_version_holds_as_unconfirmed(served_decider) -> None:
 def test_ae8_no_content_claim_holds_under_its_own_reason(
     served_decider, recorded_hash: str, form: str,
 ) -> None:
-    """AE8, and the reason this route exists at all.
+    """AE8: a record with no content holds, under a reason of its own.
 
     Both comparands match, the grant stands, the read was not refused — every
-    leg the in-process fence can see says proceed. But the coordinator records
-    NO content hash, so it cannot vouch that the bytes in hand are the content
-    at that version. The in-process wrapper passes
-    ``content_claim_present=True`` unconditionally (its wire carries a
-    comparison, not the recorded hash) and therefore ADMITS here; this route
-    reads the registry and answers under ``content_claim_absent``.
+    other leg says proceed. But the coordinator records NO content hash, so it
+    cannot vouch that the bytes in hand are the content at that version. This
+    route reads the registry and answers under ``content_claim_absent``, as the
+    in-process fence does from its own read.
 
     The reason matters as much as the hold: falling into the residual
     ``generation_unconfirmed`` bucket would make this byte-identical on the
     wire to a degraded read, whose recovery is "re-read your bytes" rather
-    than "call an operator".
+    than "write the file once".
     """
     server, client = served_decider
     path = _u3a_warn_path("ae8-no-claim")
@@ -10983,6 +10979,24 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "Once a file has no claim, a re-read does not add one. A commit through the "
         "coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' "
         "hash), but it moves the version: capture the comparands again before you re-gate",
+    ),
+    (
+        "all three surfaces hold a file with no recorded content",
+        "All three answer `content_claim_absent` for a file the coordinator records no "
+        "content for.",
+    ),
+    (
+        "gate() on such a file holds until someone writes it",
+        "keeps doing so until someone writes the file through the coordinator",
+    ),
+    (
+        "how a Python caller clears that hold",
+        "`reacquire()`, check that the bytes it returns are what the file should hold, "
+        "`write()` them once, then read and decide again",
+    ),
+    (
+        "a coordinator that does not say whether it records content holds",
+        "does not say whether it records the file's content, as every one before v0.17.0",
     ),
 )
 

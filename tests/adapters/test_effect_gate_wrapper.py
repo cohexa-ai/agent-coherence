@@ -21,6 +21,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import copy
+import dataclasses
 import functools
 import gc
 import hashlib
@@ -65,6 +66,7 @@ from ccs.core.exceptions import (
     EFFECT_OUTCOME_UNKNOWN_REASON,
     EFFECT_PAYLOAD_MISMATCH_REASON,
     EFFECT_RECONCILER_ONLY_REASON,
+    HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_GENERATION_UNCONFIRMED,
     HOLD_GRANT_PREEMPTED,
     HOLD_GRANT_RECLAIMED,
@@ -797,17 +799,19 @@ class _StubVolume:
     arbitrary generation (7) is the default in version-focused tests so the
     version semantics stay isolated from the generation leg.
 
-    Both grant-state flags are declared in the CLASS BODY, the way
-    ``CoherentVolume`` declares them — the fence now refuses a volume that
-    reports neither, so a double that omits them is testing the refusal, not
-    the comparand legs. Subclasses below override them per read; the two
+    The three answers the fence needs beside the pair are declared in the CLASS
+    BODY, the way ``CoherentVolume`` declares them — the fence refuses a volume
+    that does not report one, so a double that omits it is testing the refusal,
+    not the comparand legs. Subclasses below override them per read; the
     refusal tests deliberately do NOT derive from this class."""
 
-    #: Whether the last read was refused by the coordinator (strict deny), and
-    #: whether it was served without a standing grant. False on every read here
-    #: unless a subclass says otherwise.
+    #: Whether the last read was refused by the coordinator (strict deny),
+    #: whether it was served without a standing grant, and whether the
+    #: coordinator said it records no content for the file. False on every read
+    #: here unless a subclass says otherwise.
     _last_read_denied: bool = False
     _last_read_stale: bool = False
+    _last_read_unrecorded: bool = False
 
     def __init__(self, reads: list) -> None:
         self._reads = list(reads)
@@ -821,6 +825,29 @@ class _StubVolume:
         if isinstance(item, Exception):
             raise item
         return item
+
+
+def test_an_unconfirmed_generation_hold_names_the_wait_before_the_write() -> None:
+    """A peer's commit that is recorded and still landing holds this way on a file
+    that is not strict, and nothing refuses a write() there: made at once, it
+    replaces the peer's bytes with the old ones and both calls report success."""
+    with pytest.raises(StaleView) as held:
+        gate(
+            _StubVolume([(b"cfg", 5, None), (b"cfg", 5, None)]),
+            "config.yaml",
+            decide=lambda _d: "decided",
+            effect=lambda x: x,
+        )
+
+    assert held.value.hold_cause == HOLD_GENERATION_UNCONFIRMED
+    text = str(held.value)
+    assert text[text.index("(reacquire") + 1 : -1] == (
+        "reacquire and re-decide, for up to about a minute: a peer's commit still landing "
+        "clears by itself; if it outlasts that, the file may have been changed outside the "
+        "coordinator: check the bytes reacquire() returns and write() them once; if it still "
+        "holds, the coordinator does not report what the gate needs: restart it on the current "
+        "version, or report it when it is the Claude Code plugin's own"
+    )
 
 
 def test_gate_fires_on_stub_unchanged() -> None:
@@ -1050,6 +1077,30 @@ def test_check_fence_refuses_a_volume_reporting_only_the_deny_flag() -> None:
         )
     assert fired == []
     assert not isinstance(exc.value, StaleView)
+
+
+def test_check_fence_refuses_a_volume_that_cannot_say_whether_content_is_recorded() -> None:
+    """A volume that reports the grant answers but not whether the coordinator
+    records the file's content is refused too: read with a default, the absent
+    answer would mean "recorded", and the effect would run on a file nothing
+    vouches for. The message names the one it is missing."""
+
+    class _ContentBlindVolume:
+        _last_read_denied = False
+        _last_read_stale = False
+
+        def read_with_version_generation(
+            self, path: str, *, observe: bool = True
+        ) -> tuple[bytes, int, int | None]:
+            return (b"cfg", 5, 7)
+
+    fired: list[str] = []
+    with pytest.raises(CoherenceError) as exc:
+        gate(_ContentBlindVolume(), "p", decide=lambda d: "go", effect=fired.append)
+
+    assert fired == []
+    assert not isinstance(exc.value, StaleView)
+    assert "(missing _last_read_unrecorded)" in str(exc.value)
 
 
 def test_grant_reclaimed_wins_when_lapsed_and_generation_both_moved() -> None:
@@ -1352,6 +1403,28 @@ def test_a_keyless_split_pair_hold_keeps_its_message_bytes() -> None:
     )
 
 
+def test_a_hold_on_unrecorded_content_names_the_write_that_clears_it() -> None:
+    """A reacquire does not record a file's content, so the hold does not name
+    the reacquire recovery: an agent following that one would go round for
+    ever."""
+
+    class _UnrecordedStub(_StubVolume):
+        _last_read_unrecorded = True
+
+    with pytest.raises(StaleView) as exc:
+        gate(_UnrecordedStub([(b"cfg", 5, 7), (b"cfg", 5, 7)]), "p", decide=lambda d: "go", effect=lambda x: x)
+
+    assert exc.value.hold_cause == HOLD_CONTENT_CLAIM_ABSENT
+    assert exc.value.reason == StaleView.reason
+    assert str(exc.value) == (
+        "effect held: p has no content recorded at the coordinator, so nothing "
+        "confirms it is unchanged since it was read at v5; effect not fired "
+        "(reading it again, or reacquire(), does not record it: reacquire(), "
+        "check that the bytes it returns are what the file should hold, write() "
+        "them once to record them, then read and re-decide)"
+    )
+
+
 def _wire(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
     """Record the route and payload of every request the volumes send from here on."""
     real_post = coherent_volume_module._coordinator_post
@@ -1368,14 +1441,13 @@ def _wire(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
 _PRE_READ = "/hooks/pre-read"
 
 
-def test_a_keyless_gate_sends_the_reads_it_always_sent(
+def test_a_keyless_gates_two_reads_ask_whether_the_content_is_recorded(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Without a key, neither read asks for the registration: the capture and
-    the verify read send the request every version read sends.
-
-    Prevents the keyed capture's opt-in reaching a caller that never passed a
-    key, and every duck-typed volume that cannot take the keyword."""
+    """Without a key, both reads still ask for the registration: its absence is
+    how the coordinator says it records no content for the file. The volume
+    asks by itself, so ``gate()`` passes no keyword a stand-in may not take,
+    and sends two requests, no more."""
     _seed(tmp_path)
     vol = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
     try:
@@ -1386,7 +1458,10 @@ def test_a_keyless_gate_sends_the_reads_it_always_sent(
 
         reads = [payload for route, payload in sent if route == _PRE_READ]
         assert [sorted(payload) for payload in reads] == [
-            ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"],
+            [
+                "agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation",
+                "want_registration",
+            ],
         ] * 2
     finally:
         stop_coordinator(tmp_path)
@@ -1659,26 +1734,381 @@ def test_the_begin_keeps_the_targets_registration_when_decide_reads_another_path
         stop_coordinator(tmp_path)
 
 
-def test_a_row_with_no_recorded_content_still_admits_with_no_registration(
-    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+# --- a file whose content the coordinator does not record ----------------------
+#
+# The coordinator can hold a row for a file and no content for it: the file was
+# first seen by something that sent no hash. Its answer then says no more about
+# the bytes than "I compared nothing", which read as "they match".
+
+
+#: How a file comes to have a row with no usable content hash: a shell read
+#: names it and sends none, or a first read sends the placeholder no real
+#: content hashes to.
+_FIRST_TOUCHES: dict[str, tuple[str, Callable[[str], dict[str, str]]]] = {
+    "none": ("/hooks/pre-bash", lambda rel: {"command": f"cat {rel}"}),
+    "placeholder": ("/hooks/pre-read", lambda rel: {"path": rel, "content_hash": "f" * 64}),
+}
+
+
+def _first_touch_without_content(tmp_path: Path, rel: str, form: str = "none") -> None:
+    """Put ``rel`` on disk and have another session register it with no content."""
+    (tmp_path / rel).write_bytes(b"u1")
+    route, body = _FIRST_TOUCHES[form]
+    answer = coherent_volume_module._coordinator_post(
+        resolve_endpoint(tmp_path), route, {"session_id": str(uuid4()), **body(rel)}
+    )
+    assert answer.get("status") == "fresh", answer
+
+
+def _gated_keyless(vol: CoherentVolume, rel: str, fired: list[str]) -> None:
+    gate(vol, rel, decide=lambda d: "send", effect=fired.append)
+
+
+def _gated_with_a_key(vol: CoherentVolume, rel: str, fired: list[str]) -> None:
+    gate(vol, rel, decide=lambda d: "send", effect=fired.append, **_KEYS)
+
+
+def _checked(vol: CoherentVolume, rel: str, fired: list[str]) -> None:
+    _data, version, generation = vol.read_with_version_generation(rel)
+    check_fence(vol, rel, expected_version=version, expected_generation=generation)
+    fired.append("send")
+
+
+_FENCES = {"gate": _gated_keyless, "gate-with-key": _gated_with_a_key, "check_fence": _checked}
+
+
+@pytest.mark.parametrize("fence", _FENCES)
+def test_the_fence_holds_a_file_whose_content_is_not_recorded(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str
 ) -> None:
-    """A file first seen through a shell read has a row with no recorded
-    content, so the coordinator reports no registration. The fence passes and
-    the begin is sent without one, found by its path."""
+    """The file did not change, and the hold is right all the same: the
+    coordinator records nothing that says so. The version and the generation
+    are confirmed and equal, so nothing else holds it."""
     vol = _keyed_volume(tmp_path, fast_cfg)
     try:
-        (tmp_path / _UNCLAIMED).write_bytes(b"u1")
-        seed = coherent_volume_module._coordinator_post(
-            resolve_endpoint(tmp_path), "/hooks/pre-bash",
-            {"session_id": str(uuid4()), "command": f"cat {_UNCLAIMED}"},
-        )
-        assert seed.get("status") == "fresh", seed
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+        fired: list[str] = []
+
+        with pytest.raises(StaleView) as held:
+            _FENCES[fence](vol, _UNCLAIMED, fired)
+
+        assert fired == []
+        assert (held.value.hold_cause, held.value.reason) == (HOLD_CONTENT_CLAIM_ABSENT, "stale_view")
+        assert held.value.current_version == held.value.expected_version == 1
+        assert held.value.current_generation == held.value.expected_generation == 0
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", ["gate", "gate-with-key"])
+def test_an_unrecorded_file_changed_during_decide_does_not_fire(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str
+) -> None:
+    """The effect this hold is for: the file changes outside the coordinator
+    between the read and the check, and the coordinator cannot say so."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+        fired: list[str] = []
+
+        def decide(data: bytes) -> str:
+            (tmp_path / _UNCLAIMED).write_bytes(b"changed outside")
+            return "send"
+
+        keys = _KEYS if fence == "gate-with-key" else {}
+        with pytest.raises(StaleView) as held:
+            gate(vol, _UNCLAIMED, decide=decide, effect=fired.append, **keys)
+
+        assert (fired, held.value.hold_cause) == ([], HOLD_CONTENT_CLAIM_ABSENT)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", _FENCES)
+def test_a_placeholder_hash_on_a_warn_path_holds_as_unrecorded_content(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str
+) -> None:
+    """The placeholder differs from every content, so the capture reports no
+    generation and hands the bytes over all the same. The hold names the
+    missing content: the recovery for an unconfirmed generation, a reacquire,
+    would never clear it."""
+    vol = CoherentVolume(tmp_path, config=fast_cfg)
+    try:
+        _seed(tmp_path)
+        coherent_volume_module._coordinator_post(resolve_endpoint(tmp_path), "/policy/track", {"paths": [_UNCLAIMED]})
+        _first_touch_without_content(tmp_path, _UNCLAIMED, "placeholder")
+        fired: list[str] = []
+
+        with pytest.raises(StaleView) as held:
+            _FENCES[fence](vol, _UNCLAIMED, fired)
+
+        assert (fired, held.value.hold_cause) == ([], HOLD_CONTENT_CLAIM_ABSENT)
+        assert held.value.expected_generation is None
+    finally:
+        stop_coordinator(tmp_path)
+
+
+#: What refuses each form on a managed path: the fence, or the capture read
+#: itself, which finds the placeholder to differ from the bytes on disk.
+_REFUSED_BY = {"none": HOLD_CONTENT_CLAIM_ABSENT, "placeholder": None}
+
+
+@pytest.mark.parametrize("form", _FIRST_TOUCHES)
+@pytest.mark.parametrize("fence", _FENCES)
+def test_only_a_write_clears_a_hold_on_unrecorded_content(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str, form: str
+) -> None:
+    """The recovery the hold names, in order. Reacquiring alone leaves it held;
+    one write of the bytes reacquire returned records them, and a new read then
+    passes."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED, form)
+        fired: list[str] = []
+
+        for _ in range(2):
+            returned = vol.reacquire(_UNCLAIMED)
+            with pytest.raises(StaleView) as held:
+                _FENCES[fence](vol, _UNCLAIMED, fired)
+            assert held.value.hold_cause == _REFUSED_BY[form]
+        assert returned == b"u1"
+        vol.write(_UNCLAIMED, returned)
+        _FENCES[fence](vol, _UNCLAIMED, fired)
+
+        assert fired == ["send"]
+        assert (tmp_path / _UNCLAIMED).read_bytes() == b"u1"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def _without_the_key(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    """Answer every pre-read without ``key``. Without ``registration`` it is a
+    coordinator older than that ask, which says nothing about whether it
+    records content. Without ``owner_generation`` it is one whose row was gone
+    before it could read it: it answers a version and a ``null`` registration."""
+    real_post = coherent_volume_module._coordinator_post
+
+    def older(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, payload, **kwargs)
+        return {k: v for k, v in answer.items() if k != key} if path == _PRE_READ else answer
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", older)
+
+
+@pytest.mark.parametrize("rel", [REL, _UNCLAIMED], ids=["recorded", "unrecorded"])
+@pytest.mark.parametrize("fence", _FENCES)
+def test_a_coordinator_that_does_not_say_whether_content_is_recorded_holds_as_unconfirmed(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, fence: str, rel: str
+) -> None:
+    """Cannot tell is neither answer: not a proceed, since the file may be one
+    with no content, and not ``content_claim_absent``, whose recovery is a
+    write that would change nothing here. It is the unconfirmed comparand, and
+    the read says so before any decision is made on it."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+        _without_the_key(monkeypatch, "registration")
+        fired: list[str] = []
+
+        assert vol.read_with_version_generation(rel)[2] is None
+        with pytest.raises(StaleView) as held:
+            _FENCES[fence](vol, rel, fired)
+
+        assert (fired, held.value.hold_cause) == ([], HOLD_GENERATION_UNCONFIRMED)
+        assert "does not report generations or whether it records the file's content" in str(held.value)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_null_registration_with_no_generation_does_not_say_the_content_is_unrecorded(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A coordinator with no row to read answers ``null`` too. Only the
+    generation shows there is a row, so without one this is cannot-tell."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+        _without_the_key(monkeypatch, "owner_generation")
+
+        with pytest.raises(StaleView) as held:
+            gate(vol, _UNCLAIMED, decide=lambda d: "send", effect=lambda x: x)
+
+        assert held.value.hold_cause == HOLD_GENERATION_UNCONFIRMED
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_keyed_hold_on_unrecorded_content_sends_no_begin_and_leaves_the_key_fresh(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A begin naming a file with no recorded content would be admitted, and
+    the key spent on an effect that did not run. So none is sent: the key has
+    no record, and the same key runs the effect once the content is recorded."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
         begins = _spy_begins(monkeypatch, vol)
 
+        with pytest.raises(StaleView) as held:
+            gate(vol, _UNCLAIMED, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+        assert held.value.hold_cause == HOLD_CONTENT_CLAIM_ABSENT
+        assert (held.value.key_state, held.value.begin_outcome) == (KEY_STATE_NOT_CHECKED, None)
+        assert begins == []
+        assert vol.get_effect_record(_KEY) is None
+
+        vol.write(_UNCLAIMED, vol.reacquire(_UNCLAIMED))
         record = gate(vol, _UNCLAIMED, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
 
-        assert [member.registration for member in begins[0]] == [None]
-        assert record.state == "unknown"
+        assert (record.key, record.state) == (_KEY, "unknown")
+        assert [member.registration for member in begins[0]] == [_registration(tmp_path, _UNCLAIMED)]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("said", [5, {}, "", False], ids=["number", "object", "empty", "false"])
+@pytest.mark.parametrize("fence", _FENCES)
+def test_a_registration_of_no_known_form_is_neither_answer(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, fence: str, said: object
+) -> None:
+    """Only a text names a registration and only ``null`` says that no content
+    is recorded. Anything else is cannot-tell, for a sound file too: read as
+    either answer it would fire, or send the caller to write a file whose
+    content is recorded."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        real_post = coherent_volume_module._coordinator_post
+
+        def malformed(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+            answer = real_post(endpoint, path, payload, **kwargs)
+            return {**answer, "registration": said} if path == _PRE_READ else answer
+
+        monkeypatch.setattr(coherent_volume_module, "_coordinator_post", malformed)
+        fired: list[str] = []
+
+        with pytest.raises(StaleView) as held:
+            _FENCES[fence](vol, REL, fired)
+
+        assert (fired, held.value.hold_cause) == ([], HOLD_GENERATION_UNCONFIRMED)
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("recorded", [None, "", "f" * 64], ids=["none", "empty", "placeholder"])
+@pytest.mark.parametrize("fence", _FENCES)
+def test_a_file_that_fired_while_recorded_holds_once_its_record_has_no_content(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str, recorded: str | None
+) -> None:
+    """Every form a row takes with no usable hash, on a row whose grant is this
+    volume's own, where the coordinator reports no difference for any of them."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        fired: list[str] = []
+        _gated_keyless(vol, REL, fired)
+        registry = lifecycle._SPAWNED_REGISTRY[str(tmp_path.resolve())].coordinator.registry
+        artifact_id = registry.lookup_artifact_id_by_name(REL)
+        row = dataclasses.replace(registry.get_artifact(artifact_id), content_hash=recorded)
+        registry.set_artifact_and_content(artifact_id, row, "")
+
+        for _ in range(2):
+            with pytest.raises(StaleView) as held:
+                _FENCES[fence](vol, REL, fired)
+            assert held.value.hold_cause == HOLD_CONTENT_CLAIM_ABSENT
+        assert fired == ["send"], "control: it fired while its content was recorded, and never after"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_file_the_gate_reads_first_fires_an_empty_one_too(tmp_path: Path, fast_cfg: LifecycleConfig) -> None:
+    """The gate's own read sends the hash, so a file nothing touched before it
+    is recorded by the gate itself and does not hold."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        (tmp_path / "data/new.txt").write_bytes(b"new")
+        (tmp_path / "data/empty.txt").write_bytes(b"")
+        fired: list[bytes] = []
+
+        for rel in ("data/new.txt", "data/empty.txt"):
+            gate(vol, rel, decide=lambda data: data, effect=fired.append)
+
+        assert fired == [b"new", b""]
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_refused_read_of_an_unrecorded_file_keeps_its_own_hold(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """A peer took the file for writing while ``decide`` ran, so the re-read is
+    refused. That hold comes first: its recovery, a reacquire, applies to it."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+
+        def a_peer_starts_an_edit(data: bytes) -> str:
+            coherent_volume_module._coordinator_post(
+                resolve_endpoint(tmp_path), "/hooks/pre-edit", {"session_id": str(uuid4()), "path": _UNCLAIMED}
+            )
+            return "send"
+
+        with pytest.raises(StaleView) as held:
+            gate(vol, _UNCLAIMED, decide=a_peer_starts_an_edit, effect=lambda x: x)
+
+        assert held.value.hold_cause == HOLD_READ_DENIED
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("fence", _FENCES)
+def test_an_edit_outside_the_coordinator_on_a_warn_path_is_cleared_by_one_checked_write(
+    tmp_path: Path, fast_cfg: LifecycleConfig, fence: str
+) -> None:
+    """The coordinator records content here, only not what is on disk, so this is
+    ``generation_unconfirmed``. A reacquire does not clear it and one write of
+    the checked bytes does: the order its recovery gives."""
+    vol = CoherentVolume(tmp_path, config=fast_cfg)
+    try:
+        _seed(tmp_path)
+        coherent_volume_module._coordinator_post(resolve_endpoint(tmp_path), "/policy/track", {"paths": [REL]})
+        vol.write(REL, b"config-v1")
+        (tmp_path / REL).write_bytes(b"changed outside")
+        fired: list[str] = []
+
+        for _ in range(2):
+            returned = vol.reacquire(REL)
+            with pytest.raises(StaleView) as held:
+                _FENCES[fence](vol, REL, fired)
+            assert held.value.hold_cause == HOLD_GENERATION_UNCONFIRMED
+        vol.write(REL, returned)
+        _FENCES[fence](vol, REL, fired)
+
+        assert (fired, (tmp_path / REL).read_bytes()) == (["send"], b"changed outside")
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_way_back_does_not_fire_a_key_that_already_has_a_record(
+    tmp_path: Path, fast_cfg: LifecycleConfig
+) -> None:
+    """The key's effect may have run. The hold on an unrecorded file comes
+    first and says that the key was not looked up; once the content is
+    recorded, the key's own record refuses the effect."""
+    vol = _keyed_volume(tmp_path, fast_cfg)
+    try:
+        gate(vol, REL, decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
+        fired: list[str] = []
+
+        with pytest.raises(StaleView) as held:
+            _gated_with_a_key(vol, _UNCLAIMED, fired)
+        assert (held.value.hold_cause, held.value.key_state) == (HOLD_CONTENT_CLAIM_ABSENT, KEY_STATE_NOT_CHECKED)
+
+        vol.write(_UNCLAIMED, vol.reacquire(_UNCLAIMED))
+        with pytest.raises(EffectNotRun) as refused:
+            _gated_with_a_key(vol, _UNCLAIMED, fired)
+        assert refused.value.key_state == KEY_STATE_RECORDED
+        assert refused.value.begin_outcome.reason == EFFECT_OUTCOME_UNKNOWN_REASON
+        assert fired == []
     finally:
         stop_coordinator(tmp_path)
 
@@ -6850,12 +7280,7 @@ def test_a_keyed_hold_on_a_read_with_no_registration_sends_no_begin(
     row read, so none is sent."""
     vol = _keyed_volume(tmp_path, fast_cfg)
     try:
-        (tmp_path / _UNCLAIMED).write_bytes(b"u1")
-        seed = coherent_volume_module._coordinator_post(
-            resolve_endpoint(tmp_path), "/hooks/pre-bash",
-            {"session_id": str(uuid4()), "command": f"cat {_UNCLAIMED}"},
-        )
-        assert seed.get("status") == "fresh", seed
+        _first_touch_without_content(tmp_path, _UNCLAIMED)
         peer = CoherentVolume(tmp_path, managed=("data/**",), config=fast_cfg)
         begins = _spy_begins(monkeypatch, vol)
 

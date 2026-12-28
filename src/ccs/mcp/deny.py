@@ -45,7 +45,8 @@ session's compare-and-swap still reaching disk; ``swg_write_cas`` through
 :func:`write_cas_deny_result`, whose unconfirmed commit names the committer's
 own way to put its bytes on disk; ``swg_read`` through
 :func:`read_deny_result`, whose stale view says to wait and read again before
-any reacquire; ``swg_release`` through
+any reacquire; ``swg_gate`` through :func:`gate_deny_result`, whose hold on a
+file with no recorded content says to write it once; ``swg_release`` through
 :func:`release_deny_result`, whose unconfirmed release is safe to send again;
 the handoff tools through :func:`handoff_deny_result`; and the effect tools
 through :func:`effect_deny_result`. Anything else falls to
@@ -89,6 +90,7 @@ from ccs.core.exceptions import (
     HANDOFF_SUCCESSOR_UNKNOWN_REASON,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
     HANDOFF_VERSION_UNCONFIRMED_REASON,
+    HOLD_CONTENT_CLAIM_ABSENT,
     OCC_CALLER_TRANSIENT_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
@@ -1033,6 +1035,40 @@ def read_deny_result(exc: BaseException) -> CallToolResult:
     like ``_TERMINALS``), which gets the read's own next step."""
     if type(exc) is StaleView:
         return _result(replace(_TERMINALS[StaleView], next_step=READ_STALE_VIEW_NEXT_STEP), str(exc))
+    return deny_result(exc)
+
+
+# A swg_gate hold on a file whose content the coordinator does not record. The
+# shared row's reacquire leaves it held, and so does every new read: only a
+# write records content. The holder comes first because an edit begun and never
+# committed is one way to such a file, and a write takes the file from it. The
+# hold is asked again after the wait, not the holder: a session keeps its hold
+# after its commit. The bytes are checked before the write because an outside
+# change to such a file was reported by nothing.
+GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
+    "Do not take the external action: the coordinator records no content for this file, so nothing "
+    "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "
+    "swg_write does. First call swg_status. If it shows the file held_by another_agent, an edit of it "
+    "is open and its commit records the content: do not write the file, which would take it from that "
+    "edit. Wait about a minute, swg_reacquire the path and go on from the swg_read below; if this hold "
+    "comes back, start again from the swg_status, and after 30 minutes of that stop and report it. If "
+    "no other agent holds the file, go on now. Call swg_reacquire on the path and check that what it "
+    "returns is what the file should hold. If it is not, if you cannot tell, if you may not write the "
+    "file, or if you cannot send its whole content back unchanged, stop and report it to your user or "
+    "host. Otherwise swg_write exactly what it returned, once, and swg_release the path. Then swg_read "
+    "every file you decided from, decide again, and call swg_gate on each with the values that read "
+    "returned. If one of these reads is still refused after about a minute, start again from the "
+    "swg_status."
+)
+
+
+def gate_deny_result(exc: BaseException) -> CallToolResult:
+    """:func:`deny_result` for ``swg_gate``, except a hold (exact type, like
+    ``_TERMINALS``) on a file with no recorded content, which gets the step
+    that records it and is not retryable: the same call answers the same."""
+    if type(exc) is StaleView and exc.hold_cause == HOLD_CONTENT_CLAIM_ABSENT:
+        held = replace(_TERMINALS[StaleView], retryable=False, next_step=GATE_CONTENT_NOT_RECORDED_NEXT_STEP)
+        return _result(held, str(exc))
     return deny_result(exc)
 
 

@@ -45,7 +45,9 @@ Honest scope:
   window is the same as without a key.
 
 The HOLD is *raised* (a drop-in guard). Recover with ``volume.reacquire(path)``
-for fresh bytes, then re-decide and re-gate.
+for fresh bytes, then re-decide and re-gate; two HOLDs need a ``write()`` first,
+and their messages say so: bytes the coordinator has not recorded, and a file
+whose content it does not record at all.
 """
 
 from __future__ import annotations
@@ -122,10 +124,10 @@ def gate(
        boundary. If either moved, the file vanished, or the coordinator could
        not confirm either comparand (a degraded read surfaces version ``0``; an
        older / denying / degraded coordinator surfaces generation ``None``),
-       the gate HOLDs: it raises ``StaleView`` carrying
-       ``expected_version`` / ``current_version`` and ``expected_generation`` /
-       ``current_generation``, and the effect NEVER runs on unconfirmed or
-       stale input. The generation leg is what catches the reclaim case: a
+       or the coordinator records no content for the file, the gate HOLDs: it
+       raises ``StaleView`` carrying ``expected_version`` / ``current_version``
+       and ``expected_generation`` / ``current_generation``, and the effect
+       NEVER runs on unconfirmed or stale input. The generation leg is what catches the reclaim case: a
        sweep reclaimed this holder's grant (its decision is a zombie's) while
        the bytes -- and so the version -- never moved. The re-read must also
        itself be served under a STANDING grant: a peer's pessimistic
@@ -181,8 +183,13 @@ def gate(
             because the bytes on disk are not the content at the coordinator's
             version (a peer's commit still reaching disk, an out-of-band edit,
             a commit whose disk write failed, or a write whose commit did not
-            reach the coordinator). The effect did not run.
-            Recover via ``volume.reacquire(path)`` then re-decide. A refusal
+            reach the coordinator), or the coordinator records no content for
+            the file. The effect did not run.
+            Recover via ``volume.reacquire(path)`` then re-decide. A file with
+            no recorded content (``hold_cause`` ``content_claim_absent``)
+            stays held until something writes it through the coordinator:
+            ``write()`` the bytes ``volume.reacquire(path)`` returned, once,
+            then re-decide. A refusal
             from a peer's commit clears once that commit lands, so retry that
             for up to about a minute, the commit-landing bound; if it outlasts
             that, re-reading will not clear it: ``write()`` the bytes
@@ -211,9 +218,10 @@ def gate(
             still be running, and to make sure it cannot run before any
             settle.
         InvariantViolationError: ``volume`` cannot report the grant state of
-            its reads, so the fence cannot answer its third leg for it (see
-            :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
-            duck-typed stand-in must declare both flags. Not a ``StaleView``,
+            its reads, or whether the file's content is recorded, so the fence
+            cannot answer for it (see :func:`_require_grant_state`). A
+            ``CoherentVolume`` always can; a duck-typed stand-in must declare
+            every flag that function names. Not a ``StaleView``,
             because no re-read can clear it -- but still under
             ``CoherenceError``, so an existing handler catches it.
 
@@ -434,19 +442,19 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
     ),
     # The coordinator records no content hash for this artifact at all, so it
     # cannot vouch that the bytes in hand are the content at the version it
-    # reports. Recovery is a fresh read, NOT an operator -- which is exactly why
-    # this does not share the residual bucket's prose.
+    # reports. No read records one; a write does -- which is exactly why this
+    # does not share the residual bucket's prose.
     HOLD_CONTENT_CLAIM_ABSENT: (
         lambda c: (
-            "has no recorded content claim at the coordinator (it cannot "
-            "vouch that these bytes are the content at this version)"
+            "has no content recorded at the coordinator, so nothing confirms "
+            "it is unchanged"
         )
     ),
     HOLD_GENERATION_UNCONFIRMED: (
         lambda c: (
             "has no confirmed ownership generation (degraded read, an "
             "unconfirmable out-of-band edit, or a coordinator that does not "
-            "report generations)"
+            "report generations or whether it records the file's content)"
         )
     ),
     # Version unchanged, both generations confirmed: the grant was reclaimed out
@@ -491,6 +499,26 @@ _HOLD_RECOVERIES: dict[str, str] = {
         "about a minute; only a hold that outlasts that is a change the "
         "coordinator has not recorded: then reacquire() and write() the bytes it "
         "returns, or your merge of them, to record them, then read and re-decide"
+    ),
+    # No version moves until a commit records the content, so a reacquire gives
+    # the same bytes and the same hold. The check comes before the write: with
+    # nothing recorded, an outside edit to this file went unreported.
+    HOLD_CONTENT_CLAIM_ABSENT: (
+        "reading it again, or reacquire(), does not record it: reacquire(), check "
+        "that the bytes it returns are what the file should hold, write() them "
+        "once to record them, then read and re-decide"
+    ),
+    # The wait comes first here too: on a file that is not strict, a commit still
+    # landing answers this way, and nothing refuses a write() of the old bytes
+    # over it. Two cases outlast the wait, told apart by what clears them: bytes
+    # changed outside the coordinator need a write, and a coordinator that
+    # never reports what the gate asks needs a restart on a current version.
+    HOLD_GENERATION_UNCONFIRMED: (
+        "reacquire and re-decide, for up to about a minute: a peer's commit still landing "
+        "clears by itself; if it outlasts that, the file may have been changed outside the "
+        "coordinator: check the bytes reacquire() returns and write() them once; if it still "
+        "holds, the coordinator does not report what the gate needs: restart it on the current "
+        "version, or report it when it is the Claude Code plugin's own"
     ),
 }
 _REACQUIRE_AND_RE_DECIDE = "reacquire and re-decide"
@@ -659,25 +687,34 @@ def _not_run(
     return exc
 
 
-#: The two answers the fence's third leg is MADE of: whether the coordinator
-#: REFUSED the re-validate read, and whether it served that read without a
-#: standing grant. A volume REPORTS both on its last read and the fence cannot
-#: derive either from the ``(version, owner_generation)`` pair -- which is
-#: precisely why a peer's write-claim preemption is invisible without them.
-_GRANT_STATE_FLAGS: tuple[str, str] = ("_last_read_denied", "_last_read_stale")
+#: The answers the fence needs beside the pair: whether the coordinator REFUSED
+#: the re-validate read, whether it served that read without a standing grant,
+#: and whether it records no content for the file. A volume REPORTS each on its
+#: last read and the fence cannot derive any from the ``(version,
+#: owner_generation)`` pair -- which is precisely why a peer's write-claim
+#: preemption, or an outside edit to a file with no recorded content, is
+#: invisible without them.
+_GRANT_STATE_FLAGS: tuple[str, ...] = (
+    "_last_read_denied",
+    "_last_read_stale",
+    "_last_read_unrecorded",
+)
 
 
 def _require_grant_state(volume: "CoherentVolume") -> None:
-    """Refuse a volume that cannot report the grant state of its last read.
+    """Refuse a volume that cannot report the grant state of its last read, or
+    whether the coordinator records content for the file it read.
 
-    These two were once read through a defaulting accessor, justified as
+    The first two were once read through a defaulting accessor, justified as
     compatibility for duck-typed volumes that predated the flags. That
     allowance is WITHDRAWN: an absent flag is indistinguishable from an
     affirmative "nothing was wrong", so it did not degrade the fence, it
     silently DELETED a leg -- the one that catches a peer's pessimistic
-    write-acquire, which moves NEITHER comparand. ``CoherentVolume`` declares
-    both in its class body, so every real instance carries them from
-    construction and nothing shipped reaches this raise.
+    write-acquire, which moves NEITHER comparand. The third is required for the
+    same reason: absent, it would read as "the content is recorded".
+    ``CoherentVolume`` declares all of them in its class body, so every real
+    instance carries them from construction and nothing shipped reaches this
+    raise.
 
     Typed INSIDE the coherence hierarchy on purpose, and that -- not the
     requirement itself -- is the compatibility that matters here: a bare
@@ -692,18 +729,19 @@ def _require_grant_state(volume: "CoherentVolume") -> None:
     reacquire loop that can never clear.
 
     Raises:
-        InvariantViolationError: the volume reports neither flag, or only one
-            of the two -- a half-equipped volume keeps the deny leg and loses
-            the preemption leg, which is the same fail-open wearing one flag.
+        InvariantViolationError: the volume does not report every flag -- a
+            half-equipped volume keeps some legs and loses the others, which is
+            the same fail-open wearing fewer flags.
     """
     missing = [name for name in _GRANT_STATE_FLAGS if not hasattr(volume, name)]
     if missing:
         raise InvariantViolationError(
             f"{type(volume).__name__} cannot report the grant state of its "
             f"reads (missing {', '.join(missing)}), so the effect fence cannot "
-            "see a write-claim preemption -- which moves neither the version "
-            "nor the ownership generation. Declare both flags and set them on "
-            "every read_with_version_generation()"
+            "see a write-claim preemption or a file with no recorded content -- "
+            "neither moves the version or the ownership generation. Declare "
+            f"{', '.join(_GRANT_STATE_FLAGS)} and set them on every "
+            "read_with_version_generation()"
         )
 
 
@@ -728,16 +766,18 @@ def check_fence(
 
     Returns None when the effect may proceed; raises otherwise -- including when
     either comparand is UNCONFIRMED, since firing on something the coordinator
-    never confirmed is precisely what this layer exists to prevent, and when
+    never confirmed is precisely what this layer exists to prevent, when
     the re-read itself was served WITHOUT a standing grant (a stale-status
-    re-grant), since a peer's write-claim preemption moves neither comparand. Same honest
-    boundary as :func:`gate`: the verdict is true as of THIS check, and the
-    caller's dispatch still follows it.
+    re-grant), since a peer's write-claim preemption moves neither comparand,
+    and when the coordinator records no content for the file, since then an
+    outside edit moves neither either. Same honest boundary as :func:`gate`: the
+    verdict is true as of THIS check, and the caller's dispatch still follows it.
 
-    A volume that cannot report the grant state of its reads is refused before
-    the re-validate read even runs (:func:`_require_grant_state`) -- typed
-    inside the coherence hierarchy, so a caller that catches a HOLD catches
-    this too rather than crashing on a bare ``AttributeError``.
+    A volume that cannot report the grant state of its reads, or whether the
+    content is recorded, is refused before the re-validate read even runs
+    (:func:`_require_grant_state`) -- typed inside the coherence hierarchy, so a
+    caller that catches a HOLD catches this too rather than crashing on a bare
+    ``AttributeError``.
     """
     comparands, reason = _fence_verdict(volume, path, (expected_version, expected_generation))
     if reason is not None:
@@ -778,12 +818,12 @@ def _fence_verdict(
         _, current_version, current_generation = volume.read_with_version_generation(
             path, observe=False
         )
-        # Read DIRECTLY, no default: _require_grant_state() above proved both
+        # Read DIRECTLY, no default: _require_grant_state() above proved the
         # flags exist, and a defaulting accessor is what silently admitted a
-        # volume that answers neither question.
+        # volume that answers none of the questions.
         denied = bool(volume._last_read_denied)
         # Whether that refusal said the bytes are not the content at that
-        # version (#405). Read with a default, unlike the two flags here: an
+        # version (#405). Read with a default, unlike the other flags here: an
         # absent flag can only change WHICH hold (read_denied for split_pair),
         # never turn a hold into a proceed, so a volume that predates it holds
         # exactly as it did.
@@ -798,6 +838,11 @@ def _fence_verdict(
         # check. A volume that does not report it never reaches here -- the
         # pair-only fallback that allowance produced WAS this leg's absence.
         lapsed = bool(volume._last_read_stale)
+        # Whether the coordinator records no content for the file. A coordinator
+        # that does not SAY is the third answer, neither of these two: the
+        # volume reports its generation as None, and the unconfirmed-comparand
+        # leg holds it.
+        unrecorded = bool(volume._last_read_unrecorded)
     except FileNotFoundError:
         # The input is GONE: the vanish sentinels, and no read to have been
         # refused or served grantless (the stale ``_last_read_*`` flags describe
@@ -808,15 +853,17 @@ def _fence_verdict(
         denied = False
         split = False
         lapsed = False
+        unrecorded = False
 
     # ONE classification, shared with the coordinator route: HOLD unless the
     # coordinator CONFIRMED an unchanged (version, generation) pair under a
-    # standing grant. Version 0 is the "could not resolve" sentinel (an
-    # older/degraded coordinator, or a degrade-mode volume whose read did not
-    # fail closed); generation None is its sibling (an older coordinator that
-    # predates this release's generation reporting, a strict-mode deny, or a
-    # degraded read). Firing on either would act on input the coordinator never
-    # confirmed. Treating an unconfirmed comparand as a HOLD keeps the gate
+    # standing grant, on a file whose content it records. Version 0 is the
+    # "could not resolve" sentinel (an older/degraded coordinator, or a
+    # degrade-mode volume whose read did not fail closed); generation None is
+    # its sibling (an older coordinator that does not report generations or
+    # whether it records the content, a strict-mode deny, or a degraded read).
+    # Firing on either would act on input the coordinator never confirmed.
+    # Treating an unconfirmed comparand as a HOLD keeps the gate
     # fail-closed by construction, independent of the volume's on_error mode --
     # and it is why this wrapper against a pre-fence coordinator HOLDs loudly
     # instead of silently reverting to the generation-blind check.
@@ -828,16 +875,10 @@ def _fence_verdict(
         read_refused=denied,
         split_pair=split,
         grant_did_not_stand=lapsed,
-        # HONEST LIMIT, in-process: the pre-read wire carries ``hash_differs``
-        # (a comparison) and never the coordinator's RECORDED hash, so this
-        # client cannot distinguish "the claim matches" from "there is no claim
-        # at all" -- both arrive as hash_differs=False. Passing True preserves
-        # the shipped verdict rather than HOLDing every gate on a blind spot;
-        # the coordinator route, which reads the recorded hash straight off the
-        # registry, calls ``coordinator_holds_content_claim`` and passes the
-        # real answer. Closing this leg in-process needs an additive wire field,
-        # not a client-side guess.
-        content_claim_present=True,
+        # The same question the coordinator route asks of the registry
+        # (``coordinator_holds_content_claim``), asked over the pre-read: no
+        # registration on a row that exists IS "no content recorded".
+        content_claim_present=not unrecorded,
     )
     return _Verdict(comparands, classify_hold(comparands))
 

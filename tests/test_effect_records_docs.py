@@ -832,9 +832,9 @@ _CHANGELOG_ENTRIES = {
         "begins a record and "
         "does not run the effect under it, as when the record is not durable, look for the effect at its target, "
         "whatever key it went under, before settling the key: the store that admitted the key may have lost an "
-        "earlier attempt that fired. Without the keywords, `gate()` is unchanged. The guide's "
-        "[`gate()`](docs/guide.md#with-a-key) section describes the states and what to do in each, and what a key "
-        "does not prove."
+        "earlier attempt that fired. Without the keywords, `gate()` still returns what `effect` returned and "
+        "keeps no record. The guide's [`gate()`](docs/guide.md#with-a-key) section describes the states and what "
+        "to do in each, and what a key does not prove."
     ),
     "`swg_effect_begin` no longer tells an agent to fire": (
         "- **`swg_effect_begin` no longer tells an agent to fire on a record that would not survive a restart.** "

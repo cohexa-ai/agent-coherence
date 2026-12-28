@@ -263,24 +263,24 @@ def test_read_for_basis_returns_the_bytes_and_the_member_the_coordinator_records
     assert _baseline(vol, _A) == _sha(b"a1")
 
 
-def test_the_version_reads_send_and_return_what_they_did_before(
+def test_only_the_generation_read_asks_for_the_registration(
     volumes: VolumeFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``read_with_version`` and ``read_with_version_generation`` send the same
-    pre-read as before the basis reads existed, without the registration
-    opt-in, and return the same shapes.
-
-    Prevents a version read whose request changed under its existing callers."""
+    """``read_with_version`` sends the pre-read it sent before the basis reads
+    existed. ``read_with_version_generation`` adds the registration opt-in and
+    nothing else: a ``null`` one is how the effect fence learns that the
+    coordinator records no content for the file. Both return what they did, and
+    ``last_read_registration`` still reports only what a caller asked for."""
     vol = volumes()
     sent = _wire(monkeypatch)
 
     assert vol.read_with_version(_A) == (b"a1", 1)
     assert vol.read_with_version_generation(_B) == (b"b1", 1, 0)
+    assert vol.last_read_registration is None
 
-    reads = [payload for route, payload in sent if route == _PRE_READ]
-    assert [sorted(payload) for payload in reads] == [
-        ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"],
-    ] * 2
+    reads = [sorted(payload) for route, payload in sent if route == _PRE_READ]
+    version_read = ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"]
+    assert reads == [version_read, [*version_read, "want_registration"]]
 
 
 def test_read_for_basis_of_an_untracked_file_raises_and_keeps_the_baseline(
