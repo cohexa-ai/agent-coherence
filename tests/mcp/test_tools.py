@@ -999,6 +999,11 @@ def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
         "owner_generation=null means the coordinator did not confirm the grant for "
         "this read; swg_gate and swg_effect_begin refuse it and say how to recover"
     ) in _flat(descriptions["swg_read"])
+    # Bytes that are not the version's content are not always refused.
+    assert (
+        "If the bytes on disk are not the content at the current version, the read is DENIED (reason=stale_view, "
+        "no version) or has owner_generation=null."
+    ) in _flat(descriptions["swg_read"])
 
 
 def test_the_gate_requires_both_comparands_before_it_runs() -> None:

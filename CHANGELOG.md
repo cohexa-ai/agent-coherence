@@ -86,7 +86,7 @@ policy does not cover, such as deletes and replication.
 ### Fixed
 
 - **`swg_effect_begin` refuses an input with no `owner_generation`.** For
-  about 5 seconds after a session's own commit, and for good on a tracked file
+  about 5 seconds after a session's own commit, and at any time on a tracked file
   outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of
   the version it names, with `owner_generation` `null`: after a compare-and-swap
   whose disk write failed, or an edit made outside the coordinator. A begin that
@@ -94,12 +94,21 @@ policy does not cover, such as deletes and replication.
   content the agent never saw. The begin now answers `effect_basis_stale` and
   lists the input in `stale_members`; a key that already has a record still
   answers by its record. **What changes for a caller:** a basis that passes only
-  `path` and `version` is refused, and so is the `null` that every `swg_read`
-  of a managed file returns after a peer's commit until the session reacquires,
-  which `swg_gate` already refused. The refusal's `next_step` gives the recovery:
-  `swg_reacquire`, then `swg_read` every input. `CoherentVolume.effect_begin`
-  and `POST /hooks/effect-begin` are unchanged; the guide now says to build no
-  basis member from a read whose generation is `None`.
+  `path` and `version` is refused, and so is the `null` that `swg_read` of a
+  managed file can return after a peer's commit, which `swg_gate` already
+  refused. The refusal's `next_step` gives the recovery: `swg_reacquire`, then
+  `swg_read` every input. That does not clear a tracked file outside
+  `SWG_MANAGED` that was edited outside the coordinator: there the `next_step`
+  ends in a report, and the begin is refused until that content is committed
+  through the coordinator, for example with `swg_write`, or the edit is undone.
+  `CoherentVolume.effect_begin` and `POST /hooks/effect-begin` are unchanged; the
+  guide now says to build no basis member from a `CoherentVolume` read whose
+  generation is `None`, or over HTTP from a pre-read that flags
+  `"hash_differs": true`.
+- **`CoherentVolume.get_effect_record()` raises `CoordinatorFailed` when the
+  coordinator cut the read short.** It raised the base `CoherenceError`, which
+  does not say that the same read may be sent again. `CoordinatorFailed` is a
+  subclass, so a handler for `CoherenceError` still catches it.
 - **`swg_effect_begin` no longer tells an agent to fire on a record that
   would not survive a restart.** Its answer for a `durable: false` admission
   said to fire the effect once now. It now says not to fire, to look for the

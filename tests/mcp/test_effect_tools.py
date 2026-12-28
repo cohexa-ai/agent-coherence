@@ -1039,13 +1039,13 @@ def _without_generation(basis: list[EffectBasisInput]) -> list[EffectBasisInput]
 def _commit_the_disk_refused(root: Path, vol: CoherentVolume) -> tuple[str, str]:
     """A compare-and-swap recorded as version 2 whose bytes never reached disk."""
     version = _do_read(vol, _config(root), PLAN).structuredContent["version"]
-    folder = (root / PLAN).parent
-    mode = folder.stat().st_mode
-    folder.chmod(0o555)
-    try:
+
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise OSError(28, "No space left on device")
+
+    with pytest.MonkeyPatch.context() as full_disk:
+        full_disk.setattr(vol, "_atomic_write", refuse)
         refused = _do_write_cas(vol, _config(root), {}, PLAN, version, "plan v2")
-    finally:
-        folder.chmod(mode)
     assert refused.structuredContent["reason"] == "io_error"
     return PLAN, "plan v1"
 
@@ -1180,19 +1180,33 @@ def test_a_coordinator_that_keeps_no_effect_records_says_so_when_an_input_has_no
     assert _answer(_begin_on(vol, workspace, basis))[0] == "effect_record_unsupported"
 
 
+def _cut_short(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """Answer ``route`` as a coordinator too busy to finish a read in time."""
+    real_post = coherent_volume_module._coordinator_post
+    monkeypatch.setattr(
+        coherent_volume_module, "_coordinator_post",
+        lambda endpoint, path, payload, **kwargs: {"ok": False, "degraded": True}
+        if path == route else real_post(endpoint, path, payload, **kwargs),
+    )
+
+
+@pytest.mark.parametrize("fail", [_http_500, _cut_short])
 def test_a_record_that_could_not_be_read_is_never_an_unused_key(
-    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, fail
 ) -> None:
     """``effect_basis_stale`` says that the key is still unused, which only
-    the key's record can tell. The failed read of it is scripted."""
+    the key's record can tell. The failed read of it is scripted. It ran
+    nothing, so the agent is told to make the call once more, not to stop
+    until a person answers."""
     vol = _vol(workspace, fast_cfg)
     basis = _without_generation(_basis_from_read(vol, workspace))
-    _http_500(monkeypatch, "/hooks/effect-record")
+    fail(monkeypatch, "/hooks/effect-record")
 
     refused = _begin_on(vol, workspace, basis).structuredContent
 
-    assert refused["reason"] != "effect_basis_stale"
+    assert (refused["reason"], refused["recover"]) == ("coordinator_failed", "stop_and_report")
     assert refused["next_step"].startswith("Do not fire the effect")
+    assert "Make the same call once more after a few seconds" in refused["next_step"]
 
 
 def test_the_stale_step_orders_the_reads_and_ends(workspace: Path, fast_cfg: LifecycleConfig) -> None:
@@ -1210,7 +1224,29 @@ def test_the_stale_step_orders_the_reads_and_ends(workspace: Path, fast_cfg: Lif
     )
     assert [step.count(words) > 0 for words in in_order] == [True] * len(in_order)
     assert [step.index(words) for words in in_order] == sorted(step.index(words) for words in in_order)
-    assert "do not leave one out, and do not take a number from an earlier read" in step
+    assert (
+        "do not leave one out unless your user or host says to, and do not take a number from an earlier read"
+    ) in step
+
+
+def test_the_stale_step_stops_an_agent_whose_input_was_deleted(workspace: Path, fast_cfg: LifecycleConfig) -> None:
+    """The read of a deleted file is refused with no step of its own, and
+    reading again never changes that."""
+    vol, peer = _vol(workspace, fast_cfg), _vol(workspace, fast_cfg)
+    config = _config(workspace)
+    basis = _basis_from_read(vol, workspace)
+    _basis_from_read(peer, workspace)
+    assert _do_write(peer, config, PLAN, "plan v2").isError is False
+    (workspace / PLAN).unlink()
+
+    step = _begin_on(vol, workspace, basis).structuredContent["next_step"]
+    read = _do_read(vol, config, PLAN).structuredContent
+
+    assert (read["reason"], "next_step" in read) == ("file_not_found", False)
+    assert (
+        "or a read is refused with no next_step (file_not_found: the file was deleted) or refused again after you "
+        "followed its next_step, stop: do not fire, and report the key and that path"
+    ) in step
 
 
 def test_the_begin_tool_says_that_an_input_with_no_generation_is_refused() -> None:

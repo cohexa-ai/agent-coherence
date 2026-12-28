@@ -511,8 +511,8 @@ def test_the_guide_gives_a_basis_its_bounds_and_an_unmanaged_input_to_the_user(g
     input and is admitted on a decision nobody checked."""
     assert _paragraph_starting(guide, _BASIS_LEAD) == (
         "`basis` takes 1 to 64 inputs, each file once, each with the version and `owner_generation` one "
-        "`swg_read` returned. An agent whose decision read nothing calls `swg_read` on the managed file the step depends on and "
-        "passes that. When there is none, it reports that and asks which managed file to pass, since an "
+        "`swg_read` returned. An agent whose decision read nothing calls `swg_read` on the managed file the "
+        "step depends on and passes that. When there is none, it reports that and asks which managed file to pass, since an "
         "empty basis is refused. A file that reads at version `0` is not managed: no begin accepts it "
         "and no `swg_gate` confirms it, so the agent reports it, and leaves it out of both only if its "
         "user or host says to."
@@ -524,17 +524,18 @@ _BASIS_STALE_ROW = (
     "| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with "
     "`owner_generation` `null` or left out. Nothing was recorded and the key is still unused. `swg_read` each "
     "path `stale_members` lists, decide again and begin again with what that read returned, never with a number "
-    "from an earlier read. When a read returns `owner_generation` `null`, as every read of a managed file does "
-    "after a peer's commit until this session reacquires, call `swg_reacquire` on that path, then `swg_read` every "
-    "input. If it stays `null` after two more tries, report the key and the path. A tracked file outside "
-    "`SWG_MANAGED` that was edited outside the coordinator stays `null` until its content is committed through "
-    "the coordinator |"
+    "from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a "
+    "peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every "
+    "input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and "
+    "the path. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its "
+    "content is committed through the coordinator or the edit is undone |"
 )
 
 
 def test_the_guide_says_how_an_input_with_no_generation_gets_one(guide: str) -> None:
-    """The MCP begin refuses such an input and the library's admits it, so the
-    library's own recipe has to say to build no member from that read."""
+    """The MCP begin refuses such an input and the library's and the HTTP
+    route's admit it, so each of those recipes has to say to build no member
+    from that read. Over HTTP the sign is not a missing number."""
     (row,) = _rows_starting(guide, "| `effect_basis_stale` | `reread_and_decide` |")
 
     assert row == _BASIS_STALE_ROW
@@ -542,6 +543,11 @@ def test_the_guide_says_how_an_input_with_no_generation_gets_one(guide: str) -> 
         "When `generation` is `None`, build no member from that read: the bytes may not be the content of the "
         "version it returned, `effect_begin` never compares a `None` generation, and the begin would be admitted. "
         "`reacquire()` and read again, or use `read_for_basis`, which refuses such a read."
+    ) in _normalized(guide)
+    assert (
+        "build no member from a strict-mode deny, a `degraded` answer, or one that flags `\"hash_differs\": true` "
+        "(at the top level of a fresh answer, under `summary` on a stale one). A flagged answer still reports an "
+        "`owner_generation`, and a begin that names it is admitted."
     ) in _normalized(guide)
 
 

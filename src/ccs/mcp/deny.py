@@ -1255,10 +1255,12 @@ EFFECT_BASIS_STALE_NEXT_STEP = (
     "enough for every path, and it drops every hold this session has), then swg_read every input "
     "of the basis. If a read is refused, follow its next_step, then swg_read every input again. "
     "Decide again from what those reads return, and begin again with the same key, passing each "
-    "input exactly as its own last read returned it: do not leave one out, and do not take a "
-    "number from an earlier read. If an owner_generation is still null, repeat from the "
-    "swg_reacquire at most twice more, then stop: do not fire, and report the key and that path "
-    "to your user or host."
+    "input exactly as its own last read returned it: do not leave one out unless your user or "
+    "host says to, and do not take a number from an earlier read. If an owner_generation is still "
+    "null, repeat from the swg_reacquire at most twice more. If it is null after that, or a read "
+    "is refused with no next_step (file_not_found: the file was deleted) or refused again after "
+    "you followed its next_step, stop: do not fire, and report the key and that path to your user "
+    "or host."
 )
 # Settle is the only effect call that answers effect_not_found, and an agent
 # settles after it fired: a record lost since its begin (a durable=false record
