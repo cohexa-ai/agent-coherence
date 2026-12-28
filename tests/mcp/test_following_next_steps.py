@@ -227,8 +227,9 @@ def test_a_gate_held_on_unrecorded_content_proceeds_after_the_step_is_followed(
     other = "data/other.txt"
     (tmp_path / other).write_text("other\n")
     mine = connect()
-    shell_read = {"session_id": str(uuid4()), "command": f"cat {_PATH}"}  # another session's, and it sends no hash
-    assert post(resolve_endpoint(tmp_path), "/hooks/pre-bash", shell_read)["status"] == "fresh"
+    endpoint, failed = resolve_endpoint(tmp_path), {"session_id": str(uuid4()), "path": _PATH}
+    assert post(endpoint, "/hooks/pre-edit", failed)["ok"] is True  # another session's edit, never committed
+    assert post(endpoint, "/hooks/post-edit", {**failed, "content_hash": None, "success": False})["ok"] is True
 
     def read_and_gate() -> dict[str, dict]:
         pairs = {path: _do_read(mine, config, path).structuredContent for path in (_PATH, other)}

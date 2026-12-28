@@ -229,7 +229,7 @@ _GATE_DESC = (
     "cannot see a reclaim) OR a peer write-claim preempted your grant (which "
     "moves neither comparand — the gate re-checks that the grant still stands) "
     "OR either comparand is unconfirmed. hold_cause=content_claim_absent means the "
-    "coordinator records no content for the file: only a swg_write records it, so "
+    "coordinator records no content for the file: only a commit records it now, so "
     "follow the deny's next_step. On a deny: do NOT "
     "take the action — swg_reacquire, re-read, re-decide." + _SCOPE_CLAUSE
 )

@@ -1039,12 +1039,13 @@ def read_deny_result(exc: BaseException) -> CallToolResult:
 
 
 # A swg_gate hold on a file whose content the coordinator does not record. The
-# shared row's reacquire leaves it held, and so does every new read: only a
-# write records content. The holder comes first because an edit begun and never
-# committed is one way to such a file, and a write takes the file from it. The
-# hold is asked again after the wait, not the holder: a session keeps its hold
-# after its commit. The bytes are checked before the write because an outside
-# change to such a file was reported by nothing.
+# shared row's reacquire leaves it held, and so does every new read: the read
+# before the gate records content when it can, so here only a write does. The
+# holder comes first because an edit begun and never committed is one way to
+# such a file, and a write takes the file from it. The hold is asked again
+# after the wait, not the holder: a session keeps its hold after its commit.
+# The bytes are checked before the write because an outside change to such a
+# file was reported by nothing.
 GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing "
     "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "

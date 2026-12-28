@@ -192,9 +192,10 @@ def test_gate_names_a_file_changed_outside_the_coordinator_a_split_pair(
 
 
 def _register_without_content(tmp_path: Path) -> None:
-    """Another session's shell read registers the file and sends no hash."""
-    body = {"session_id": str(uuid4()), "command": f"cat {REL}"}
-    assert _cc_post(resolve_endpoint(tmp_path), "/hooks/pre-bash", body).get("status") == "fresh"
+    """Another session's first edit of the file fails, so nothing records what it left."""
+    endpoint, edit = resolve_endpoint(tmp_path), {"session_id": str(uuid4()), "path": REL}
+    assert _cc_post(endpoint, "/hooks/pre-edit", edit).get("ok") is True
+    assert _cc_post(endpoint, "/hooks/post-edit", {**edit, "content_hash": None, "success": False}).get("ok") is True
 
 
 def test_gate_denies_a_file_whose_content_is_not_recorded_and_says_what_records_it(
@@ -214,7 +215,7 @@ def test_gate_denies_a_file_whose_content_is_not_recorded_and_says_what_records_
 
         res = _do_gate(vol, cfg, REL, version, generation)
 
-        assert (version, generation) == (1, 0), "control: both comparands are confirmed"
+        assert (version, generation) == (1, 1), "control: both comparands are confirmed"
         assert "registration" not in read.structuredContent
         assert res.isError is True
         assert {key: res.structuredContent[key] for key in ("reason", "hold_cause", "recover", "retryable")} == {

@@ -1935,6 +1935,30 @@ class SqliteExtended(RegistryBase, Protocol):
     ) -> UUID:
         ...
 
+    def record_first_content(
+        self, artifact_id: UUID, *, reader: UUID, content_hash: str
+    ) -> bool:
+        """Record the content of an artifact that has none recorded, from a
+        read, and return whether this call did. The version does not move.
+
+        Decided and written in one step. It records only when all of these hold,
+        because only then was no edit admitted that could have left part of
+        itself on disk, and no earlier version recorded:
+
+        - no content is recorded, so a recorded hash is never replaced;
+        - the artifact is at version 1, the one it was registered at;
+        - its owner generation is 0: no write claim was reclaimed, released or
+          handed off without a commit. Two ways a claim ends do not move it: a
+          peer's in-process ``fetch``, which no route of the coordinator makes,
+          and a store kept from before 0.14.1, where an edit that failed or was
+          stopped left it as it was;
+        - no agent holds a write claim, ``reader`` included;
+        - ``reader`` holds a read grant.
+
+        A store that cannot do this in one step returns ``False`` and records
+        nothing; a commit records the content there."""
+        ...
+
     def status_snapshot(
         self,
         *,

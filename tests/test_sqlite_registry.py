@@ -1874,6 +1874,8 @@ class TestReadOnlyMode:
                 ro.set_agent_state(uuid4(), uuid4(), MESIState.SHARED)
             with pytest.raises(ReadOnlyMutationError):
                 ro.remove_artifact(uuid4())
+            with pytest.raises(ReadOnlyMutationError):
+                ro.record_first_content(uuid4(), reader=uuid4(), content_hash="h")
 
     def test_read_only_needs_recovery_fault_injected(
         self, db_path: Path, monkeypatch
