@@ -722,19 +722,23 @@ def resolve_remote_endpoint(
     )
 
 
+def ca_file_setting(env: Mapping[str, str]) -> str | None:
+    """The path ``CCS_REMOTE_CA_FILE`` gives in ``env``, or None. The coordinator's
+    command reads it here too, so it trusts what a client trusts."""
+    return env.get("CCS_REMOTE_CA_FILE", "").strip() or None
+
+
 @dataclass(frozen=True)
 class RemoteCoordinatorConfig:
-    """Default-OFF gate for cross-host remote-coordinator mode.
+    """Default-OFF gate for remote coordinator mode.
 
     Absent the ``CCS_REMOTE_COORDINATOR`` env flag, :meth:`from_env` returns a
-    disabled config and every existing loopback-only behavior is byte-unchanged
-    — the cross-host relaxation never reaches local users.
+    disabled config and every existing loopback-only behavior is byte-unchanged.
 
     Secret channel: the bearer is read from a FILE whose path is given by
     ``CCS_REMOTE_SECRET_FILE`` — never inline in an env var, which would leak in
-    ``ps`` / ``docker inspect`` (the R7 security pass owns this). The file
-    mirrors the local ``hook.secret`` (mode 0600, mounted into the remote
-    container).
+    ``ps`` / ``docker inspect``. The file mirrors the local ``hook.secret`` (mode
+    0600, mounted into the remote container).
     """
 
     enabled: bool
@@ -742,7 +746,7 @@ class RemoteCoordinatorConfig:
     port: int | None = None
     secret: str | None = None
     #: ``"https"`` when ``CCS_REMOTE_TLS`` is truthy, else ``"http"`` (default).
-    #: Selects verified TLS on the resolved endpoint (Unit 1).
+    #: Selects verified TLS on the resolved endpoint.
     scheme: str = "http"
     #: Optional private-CA bundle PATH from ``CCS_REMOTE_CA_FILE`` (file-not-inline,
     #: mirroring ``CCS_REMOTE_SECRET_FILE``). Validated/read at request time.
@@ -750,7 +754,7 @@ class RemoteCoordinatorConfig:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> RemoteCoordinatorConfig:
-        """Parse the cross-host flag from the environment (default OFF)."""
+        """Parse remote coordinator mode from the environment (default OFF)."""
         env = os.environ if env is None else env
         if not is_setting_on(env, "CCS_REMOTE_COORDINATOR"):
             return cls(enabled=False)
@@ -760,14 +764,13 @@ class RemoteCoordinatorConfig:
         if port is not None and not (1 <= port <= 65535):
             port = None  # out of TCP range -> treat as unset (fail closed downstream)
         tls = is_setting_on(env, "CCS_REMOTE_TLS")
-        ca_file = (env.get("CCS_REMOTE_CA_FILE") or "").strip() or None
         return cls(
             enabled=True,
             host=host,
             port=port,
             secret=cls._read_secret(env),
             scheme="https" if tls else "http",
-            ca_file=ca_file,
+            ca_file=ca_file_setting(env),
         )
 
     @staticmethod

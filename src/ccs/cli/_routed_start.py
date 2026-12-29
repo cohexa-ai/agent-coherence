@@ -24,6 +24,7 @@ from ccs.adapters.claude_code.stale_worker import confirmed_worker_pid
 from ccs.cli._coherence_client import (
     CoordinatorEndpoint,
     build_tls_context,
+    ca_file_setting,
     refuse_served_authority,
     resolve_endpoint,
 )
@@ -80,18 +81,14 @@ def command_endpoint(root: Path, bind_host: str) -> CoordinatorEndpoint:
     endpoint = resolve_endpoint(root)
     if is_loopback_host(bind_host):
         return endpoint
-    return dataclasses.replace(endpoint, host=bind_host, scheme="https", ca_file=_own_ca_file())
-
-
-def _own_ca_file() -> str | None:
-    return os.environ.get("CCS_REMOTE_CA_FILE", "").strip() or None
+    return dataclasses.replace(endpoint, host=bind_host, scheme="https", ca_file=ca_file_setting(os.environ))
 
 
 def refuse_unverifiable_certificate(tls: TlsServerConfig, bind_host: str) -> None:
     """Raise what this command's own https request to the coordinator would
     raise, before there is one: a handshake in memory between the certificate
     and the client's own context."""
-    ca_file = _own_ca_file()
+    ca_file = ca_file_setting(os.environ)
     client_context = build_tls_context(ca_file)
     to_client, to_server = ssl.MemoryBIO(), ssl.MemoryBIO()
     client = client_context.wrap_bio(to_client, to_server, server_hostname=bind_host)

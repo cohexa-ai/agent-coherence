@@ -303,8 +303,6 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"Cross-host demo against coordinator at {remote.host}:{remote.port}")
 
         def make_ep():
-            # CCS_REMOTE_TLS and CCS_REMOTE_CA_FILE, as from_env read them: beyond
-            # loopback the bearer is sent only over verified https.
             return resolve_remote_endpoint(
                 remote.host,
                 remote.port,

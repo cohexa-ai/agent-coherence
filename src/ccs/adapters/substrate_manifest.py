@@ -21,7 +21,7 @@ Two guards are distinct from the coordinator's own remote-mode flags on purpose
   customer's internal RDS/Postgres is commonly RFC-1918). NOT
   ``CCS_REMOTE_COORDINATOR``.
 - ``CCS_SUBSTRATE_INSECURE`` — acknowledge a plaintext credential to a routable
-  host (an out-of-band-secured link). No setting of the coordinator's does this.
+  host (an out-of-band-secured link).
 
 The DNS resolver is an INJECTABLE seam (:data:`HostResolver`): the SSRF deny
 runs on the RESOLVED address(es), and injecting the resolver keeps validation

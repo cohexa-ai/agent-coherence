@@ -52,6 +52,7 @@ from pathlib import Path
 
 from ccs.adapters.claude_code.coordinator_pin import (
     PID_FILE_NAME,
+    PidFileLines,
     coordinator_lock_held,
     lines_of,
     read_pid_file,
@@ -100,10 +101,8 @@ def find_stale_worker(root: Path) -> StaleWorker | None:
     coordinator."""
     coherence_dir = root / ".coherence"
     lines = lines_of(read_pid_file(coherence_dir))
-    if lines.pid is None or lines.port is None or lines.backend is not None:
-        return None
     pid_file = coherence_dir / PID_FILE_NAME
-    if coordinator_lock_held(pid_file) is not True:
+    if lines.port is None or not _names_lock_holder(lines, pid_file):
         return None
     try:
         bind_host = _confirmed_bind_host(root, pid_file, lines.pid)
@@ -115,6 +114,12 @@ def find_stale_worker(root: Path) -> StaleWorker | None:
     return StaleWorker(lines.pid, lines.port)
 
 
+def _names_lock_holder(lines: PidFileLines, pid_file: Path) -> bool:
+    """True when ``server.pid`` names a pid, no other backend, and the workspace
+    lock is held."""
+    return lines.pid is not None and lines.backend is None and coordinator_lock_held(pid_file) is True
+
+
 def confirmed_worker_pid(root: Path) -> int | None:
     """The pid ``server.pid`` names while ``root``'s workspace lock is held,
     once it is confirmed as this workspace's detached coordinator, whether or
@@ -122,7 +127,7 @@ def confirmed_worker_pid(root: Path) -> int | None:
     coherence_dir = root / ".coherence"
     lines = lines_of(read_pid_file(coherence_dir))
     pid_file = coherence_dir / PID_FILE_NAME
-    if lines.pid is None or lines.backend is not None or coordinator_lock_held(pid_file) is not True:
+    if not _names_lock_holder(lines, pid_file):
         return None
     try:
         _confirmed_bind_host(root, pid_file, lines.pid)

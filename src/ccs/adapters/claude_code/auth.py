@@ -69,7 +69,7 @@ _BEARER_PREFIX = "Bearer "
 _HOST_ALLOWLIST: frozenset[str] = frozenset({"localhost", "127.0.0.1"})
 
 #: Env values that mean yes, here and in the client.
-_REMOTE_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_YES_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 #: Explicit private-range networks a remote coordinator may bind to. We
 #: range-check explicitly because ``ipaddress.is_private`` returns True for BOTH
@@ -130,15 +130,13 @@ def validate_bind_host(host: str) -> None:
         )
 
 
-#: Two settings that used to admit a bearer in the clear beyond loopback: one said
-#: that a TLS front stood ahead of the coordinator, one that the link was secured
-#: some other way. They admit nothing; a refusal names those still set.
+#: The settings that used to admit a bearer in the clear beyond loopback.
 _RETIRED_SERVE_SETTINGS = ("CCS_TLS_TERMINATED", "CCS_SERVE_INSECURE")
 
 
 def is_setting_on(env: Mapping[str, str], name: str) -> bool:
     """True when ``env`` sets ``name`` to one of the values that mean yes."""
-    return env.get(name, "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES
+    return env.get(name, "").strip().lower() in _YES_VALUES
 
 
 @functools.cache
@@ -178,10 +176,6 @@ def build_host_allowlist(bind_host: str) -> frozenset[str]:
     Always includes loopback; for a validated non-loopback bind it also admits
     that exact host. Validates ``bind_host`` (raises on a disallowed bind), so a
     coordinator constructed with a bad bind fails loud at construction.
-
-    This function only derives the allowlist from the address. Whether the bind
-    may serve the bearer is for :func:`assert_serve_transport_acknowledged`,
-    which the coordinator's construction calls as well.
     """
     validate_bind_host(bind_host)
     if is_loopback_host(bind_host):

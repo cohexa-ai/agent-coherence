@@ -17,6 +17,7 @@ nothing to tell the two apart.
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import re
 import ssl
@@ -112,7 +113,8 @@ def _why_not_opened(exc: OSError) -> str:
 
 def _first_certificate(fd: int, path: str) -> bytes:
     """The DER of the first certificate in the file: the one served."""
-    text = _read_all(fd).decode("ascii", errors="replace")
+    with io.FileIO(fd, closefd=False) as file:
+        text = file.readall().decode("ascii", errors="replace")
     block = _CERTIFICATE_BLOCK.search(text)
     if block is None or block[1] != "CERTIFICATE":
         raise TlsConfigError(f"the TLS certificate {path!r} holds no PEM certificate", path=path)
@@ -122,13 +124,6 @@ def _first_certificate(fd: int, path: str) -> bytes:
     except (ssl.SSLError, ValueError) as exc:
         raise TlsConfigError(f"the TLS certificate {path!r} is not a valid PEM certificate", path=path) from exc
     return der
-
-
-def _read_all(fd: int) -> bytes:
-    chunks = []
-    while chunk := os.read(fd, 1 << 16):
-        chunks.append(chunk)
-    return b"".join(chunks)
 
 
 def _refuse_self_issued(path: str, der: bytes) -> None:

@@ -738,7 +738,6 @@ def _run_prepare_for_migration(
         return 0
 
     try:
-        # Both the release POST and the shutdown poll below target its host.
         endpoint = command_endpoint(root, bind_host)
     except CoordinatorUnavailable as exc:
         # The pid file existed but the coordinator isn't reachable — it

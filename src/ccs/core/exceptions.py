@@ -1760,22 +1760,25 @@ class TlsVerificationFailed(CoherenceError):
 class TlsConfigError(CoherenceError):
     """A TLS file or setting is unusable, on the client or on the coordinator.
 
-    Raised at SSL-context build time. For a client, ``CCS_REMOTE_CA_FILE`` names a
-    path that is missing, unreadable, a symlink (refused without being followed —
-    a swapped trust anchor is the same attack class as a swapped bearer file), not
-    a regular file (a FIFO, socket, device or directory, refused without being
-    read), group/world-*writable*, empty of certificate text, not ASCII PEM, or
-    holding a certificate that is not a certificate authority.
+    For a client, ``CCS_REMOTE_CA_FILE`` names a path that is missing, unreadable, a
+    symlink (refused without being followed — a swapped trust anchor is the same
+    attack class as a swapped bearer file), not a regular file (a FIFO, socket,
+    device or directory, refused without being read), group/world-*writable*, empty
+    of certificate text, not ASCII PEM, or holding a certificate that is not a
+    certificate authority.
+
     For a coordinator, the certificate or key file fails the same checks, the key
     can be read by group or others, belongs to another certificate or needs a
-    passphrase, or the certificate is self-signed. Fails CLOSED with an actionable
-    message naming the path rather than surfacing a raw :class:`ssl.SSLError` /
-    :class:`OSError`. Also raised if the client's built context ever fails its own
-    hardening invariant (``check_hostname`` + ``CERT_REQUIRED``) — that guards
-    against a future edit silently weakening verification. Carries the file's
-    ``path`` (when applicable) and ``reason``. Unlike the snake_case ``reason`` token other classes in
-    this module carry, this ``reason`` is the human message, the same text as
-    ``str(exc)``: match this error by its type, never by ``reason``."""
+    passphrase, or the certificate is self-signed.
+
+    Fails CLOSED with an actionable message naming the path rather than surfacing a
+    raw :class:`ssl.SSLError` / :class:`OSError`. Also raised if the client's built
+    context ever fails its own hardening invariant (``check_hostname`` +
+    ``CERT_REQUIRED``) — that guards against a future edit silently weakening
+    verification. Carries the file's ``path`` (when applicable) and ``reason``.
+    Unlike the snake_case ``reason`` token other classes in this module carry, this
+    ``reason`` is the human message, the same text as ``str(exc)``: match this error
+    by its type, never by ``reason``."""
 
     def __init__(self, reason: str, *, path: str | None = None) -> None:
         super().__init__(reason)
