@@ -23,8 +23,9 @@ Two clients coordinate **one** centralized coordinator over the network.
 - **Not cross-host fencing, partition tolerance, or durability/HA.** Durability
   beyond SQLite's `synchronous=NORMAL` is a separate decision; partition behavior
   is undefined.
-- **Plaintext bearer token over a *trusted, encrypted* link** (e.g. WireGuard,
-  not a bare VPC). Production hardening would add mTLS + certificate rotation.
+- **One shared bearer secret, sent over https.** The coordinator proves itself
+  with a certificate; a client proves itself with the secret alone, so everyone
+  who holds it can act as any agent. Certificates are replaced by a restart.
   Single-user cooperative trust; no multi-tenant isolation.
 - **Reduces, doesn't eliminate.** The gate only sees writes that go *through* the
   coordinator. An un-coordinated open, a write to a path the coordinator doesn't
@@ -62,54 +63,58 @@ a concrete failure this library prevents in the with-coordination pass.
 ## 2. Over a private network (Linux netns or two VMs)
 
 The genuine non-loopback bind (and `verify_host`'s validated-bind branch) runs
-**only** here. Two ingredients:
+**only** here. Beyond loopback the coordinator serves https with a certificate and
+key you give it, and a client sends its bearer over nothing else. Host 1 below has
+the private-range address 10.0.0.1.
 
-**Host 1 — the coordinator**, bound to a private-range address and tracking the
-shared key:
+**Host 1 — the certificates.** Mint a throwaway CA and a certificate that names the
+address, in a directory outside the checkout, since one of the files is a private
+key. Certificates from a CA of your own work the same way:
 
 ```
-# Start a coordinator bound to a private-range interface (RFC-1918).
-CCS_REMOTE_COORDINATOR=1 agent-coherence-coordinator --bind-host 10.0.0.1
-# Track the shared key so it is versioned (tracked, not strict):
-agent-coherence-track shared.txt
-# Note the printed port and the secret file: <root>/.coherence/hook.secret
+bash examples/cross_host/mint_certs.sh ~/coordinator-tls 10.0.0.1
 ```
 
-**Host 2 — the demo client**, pointing at host 1 over the encrypted link:
+**Host 1 — the coordinator**, bound to that address, with a directory of its own as
+its root. Note the port it prints and the secret file,
+`~/coordinator/.coherence/hook.secret`:
+
+```
+mkdir -p ~/coordinator
+export CCS_REMOTE_COORDINATOR=1
+agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
+  --tls-cert ~/coordinator-tls/server.pem --tls-key ~/coordinator-tls/server.key
+```
+
+**Host 2 — the demo client.** Copy two files to it over a confidential channel such
+as `scp`: the secret file and `ca.pem`. The server's key stays on host 1.
 
 ```
 export CCS_REMOTE_COORDINATOR=1
 export CCS_REMOTE_HOST=10.0.0.1
 export CCS_REMOTE_PORT=<port from host 1>
-export CCS_REMOTE_SECRET_FILE=/path/to/mounted/hook.secret   # a regular file, one line of printable ASCII; provisioned out-of-band; never inline
-export CCS_REMOTE_INSECURE=1   # acknowledge the plaintext-HTTP bearer over your encrypted link (see Security boundary)
+export CCS_REMOTE_SECRET_FILE=/path/to/hook.secret   # a regular file, one line of printable ASCII; never inline
+export CCS_REMOTE_TLS=1                              # https, always verified
+export CCS_REMOTE_CA_FILE=/path/to/ca.pem            # a regular file; no symlink or pipe; not group/world-writable
 python examples/cross_host/main.py
 ```
 
-The client connects (never spawning a local coordinator), runs both clients (A
-and B), and exits `0` on a denied-then-recovered stale write. The same two roles
-run under the "Linux netns variant" below — set `CCS_REMOTE_INSECURE=1` there too.
+The client connects (never spawning a local coordinator), tracks the two keys, runs
+both clients (A and B), and exits `0` on a denied-then-recovered stale write. Without
+`CCS_REMOTE_TLS=1` it refuses to send its bearer to a non-loopback host.
 
-`CCS_REMOTE_HOST` is non-loopback, so the client **fails closed** and refuses to
-send its bearer over plaintext HTTP unless you set `CCS_REMOTE_INSECURE=1` — the
-explicit acknowledgement that *you* have secured the link out-of-band (the
-encrypted tunnel above). A loopback host needs no acknowledgement.
+A certificate that does not verify means the bearer is never sent. The endpoint here
+is an IP address, so the certificate must carry that address as a subject alternative
+name (`IP:10.0.0.1`), not only a DNS name, and on Python 3.13+ it must be RFC
+5280-strict; the script does both. The CA file holds the CA certificate only, never
+the server's own.
 
-**Or terminate TLS in front and skip the ack.** If a TLS-terminating proxy sits in
-front of the coordinator, point the client at it with verified https instead:
+To stop it, on host 1 (the command is a client too, so it needs the CA file):
 
 ```
-export CCS_REMOTE_TLS=1                                       # https with enforced certificate verification
-export CCS_REMOTE_CA_FILE=/path/to/private-ca.pem            # trust your private CA (fail-closed: a regular file with a certificate; no symlink or pipe; not group/world-writable)
-# CCS_REMOTE_INSECURE is NOT needed — a verified-https link satisfies the guard
+export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
+agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-for-migration
 ```
-
-Verification is fail-closed: an unverifiable certificate means the bearer is never
-sent. Because the endpoint here is an IP literal, the proxy's certificate must
-carry an IP subject alternative name (`subjectAltName = IP:10.0.0.1`) — a DNS-only
-certificate fails closed against an IP endpoint — and on Python 3.13+ it must be
-RFC 5280-strict. Use a private CA (not a self-signed certificate) and supply it via
-`CCS_REMOTE_CA_FILE`. See the Security boundary below.
 
 ### Docker (recommended — genuine cross-container, one command, verified)
 
@@ -126,8 +131,9 @@ bash examples/cross_host/docker/run.sh
 The coordinator binds to `172.28.0.2` (RFC-1918, validated) and serves; the client
 connects from a *separate container* with `Host: 172.28.0.2` — exercising the
 validated-bind allowlist branch for real, never spawning a local coordinator. The
-bearer secret + port travel via a shared `.coherence` volume. Exit `0` on a
-denied-then-recovered run (Scenario 1 deny + recover, Scenario 2 fire/hold).
+coordinator's container mints its certificates at each start and keeps the key; the
+CA certificate, the bearer secret and the port travel via shared volumes. Exit `0` on
+a denied-then-recovered run (Scenario 1 deny + recover, Scenario 2 fire/hold).
 
 ### Linux netns variant
 
@@ -143,34 +149,14 @@ the relaxed Host-allowlist still rejects (403) any non-bind host; `bind_host` is
 validated to RFC-1918/4193 (wildcard, loopback aliases, link-local, CGNAT, and
 public addresses are all rejected); the bearer secret is provisioned via a
 confidential channel (never an inline env var — it would leak in `ps` /
-`docker inspect`); and the link is encrypted.
+`docker inspect`); and beyond loopback it travels only over verified https.
 
-**Plaintext-bearer guard (fail-closed).** Without TLS the transport is plaintext
-HTTP — the coordinator terminates no TLS itself; encryption is *your* out-of-band
-responsibility (a WireGuard tunnel, a TLS-terminating proxy, or the isolated Docker
-bridge here). To stop a silent leak, the client **refuses to send the bearer to a
-non-loopback host** over plaintext. Two clean ways to satisfy it:
+**The coordinator** refuses to start on a non-loopback address without a certificate
+and key, and serves nothing but https there. It refuses a key that others can read,
+and a self-signed certificate.
 
-- **Verified https** — set `CCS_REMOTE_TLS=1` (see the Host-2 instructions above).
-  A verified-https connection satisfies the guard automatically; no
-  acknowledgement is needed. Certificate verification is enforced and fails
-  closed — the bearer is never sent over an unverifiable link — with no way to
-  turn verification off.
-- **`CCS_REMOTE_INSECURE=1`** — the narrow case: a *plaintext* link you have
-  secured yourself out-of-band. It *reduces* the silent-plaintext footgun; it does
-  not *guarantee* encryption.
+**The client** refuses to send its bearer to a non-loopback host over plain HTTP, and
+over https it sends it only once the certificate verifies. No setting turns either
+check off.
 
-Set the plaintext ack **narrowly** (per-invocation or per-compose-service), not in
-a persistent global shell profile — a forgotten global ack would
-blanket-acknowledge every future non-loopback host.
-
-**Coordinator-side bind guard (fail-closed).** A coordinator that binds beyond
-loopback now refuses to start unless the operator asserts either
-`CCS_TLS_TERMINATED=1` (a TLS-terminating front is present) or
-`CCS_SERVE_INSECURE=1` (an acknowledged insecure link). These are **operator
-assertions, not enforcement** — the coordinator cannot verify a proxy is really
-there or that the link is really encrypted; it records the posture and serves. This
-demo binds beyond loopback, so it sets `CCS_SERVE_INSECURE=1` (already wired into
-the Docker compose service). Set it **narrowly** (per-compose-service), never as a
-persistent global. This remote mode is experimental, demo-grade and
-default-off.
+This remote mode is experimental, demo-grade and default-off.

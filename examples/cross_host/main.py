@@ -18,10 +18,11 @@ Run modes:
     coordinator and runs both clients in one process — the mechanism smoke test,
     runnable anywhere. Proves the deny + recovery, NOT a real host boundary.
   - Cross-host: start a coordinator on host 1 bound to a private-range address,
-    track the shared key, then on host 2 set CCS_REMOTE_COORDINATOR=1,
-    CCS_REMOTE_HOST=<host1>, CCS_REMOTE_PORT=<port>, CCS_REMOTE_SECRET_FILE=<path>
-    and run this script. See README.md. The genuine non-loopback bind/Host check
-    runs only here (Linux netns/veth or two VMs).
+    with a certificate and key, then on host 2 set CCS_REMOTE_COORDINATOR=1,
+    CCS_REMOTE_HOST=<host1>, CCS_REMOTE_PORT=<port>, CCS_REMOTE_SECRET_FILE=<path>,
+    CCS_REMOTE_TLS=1 and CCS_REMOTE_CA_FILE=<path> and run this script, which
+    tracks the shared keys itself. See README.md. The genuine non-loopback
+    bind/Host check runs only here (Linux netns/veth or two VMs).
 
 CLI:
   - python examples/cross_host/main.py
@@ -302,11 +303,8 @@ def main(argv: list[str] | None = None) -> int:
         _log(f"Cross-host demo against coordinator at {remote.host}:{remote.port}")
 
         def make_ep():
-            # Thread the verified-TLS surface (CCS_REMOTE_TLS / CCS_REMOTE_CA_FILE,
-            # parsed by from_env) through to the endpoint. Without this, an https
-            # deployment would fall back to scheme="http" and the guard would
-            # refuse the non-loopback bearer — i.e. the documented TLS workflow
-            # (README "Or terminate TLS in front and skip the ack") could not run.
+            # CCS_REMOTE_TLS and CCS_REMOTE_CA_FILE, as from_env read them: beyond
+            # loopback the bearer is sent only over verified https.
             return resolve_remote_endpoint(
                 remote.host,
                 remote.port,

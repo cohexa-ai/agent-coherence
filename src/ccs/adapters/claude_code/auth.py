@@ -164,7 +164,7 @@ def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False
         for name in retired:
             warn_retired_setting(name)
         return
-    note = f"; {' and '.join(retired)} set here no longer admits it" if retired else ""
+    note = f"; set here, but retired and without effect: {', '.join(retired)}" if retired else ""
     raise ValueError(
         f"refusing to serve the coordinator bearer on {bind_host!r} over plain HTTP; give the coordinator "
         "a certificate and key with --tls-cert and --tls-key (or CCS_SERVE_TLS_CERT_FILE and "

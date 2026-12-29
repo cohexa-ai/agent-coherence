@@ -49,7 +49,7 @@ demo's exit-code contract.
 
 | Adapter | Substrate | Remote transport | Where |
 |---|---|---|---|
-| **`CoherentVolume`** | Files on a (local or shared) volume; per-key version held in the coordinator's registry | HTTP via the networked coordinator (`CCS_REMOTE_COORDINATOR=1`) | `src/ccs/adapters/coherent_volume.py` |
+| **`CoherentVolume`** | Files on a (local or shared) volume; per-key version held in the coordinator's registry | Verified https to the networked coordinator (`CCS_REMOTE_COORDINATOR=1`) | `src/ccs/adapters/coherent_volume.py` |
 | **`CCSStore`** | LangGraph `BaseStore` (KV) | In-process only; the same version-CAS surface, no transport change required | `src/ccs/adapters/ccsstore.py` |
 
 Both are first-class shipped adapters in the agent-coherence library. The

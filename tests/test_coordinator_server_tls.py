@@ -12,6 +12,7 @@ import logging
 import os
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 )
 from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
 from ccs.cli import _coherence_client as cc
-from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable
+from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, get
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
 from tests.tls_cert_helpers import (
     CA_EXTENSIONS,
@@ -437,3 +438,66 @@ def test_a_failed_handshake_is_logged_for_debugging_only(
         assert _until(lambda: _slots_held(server) == 0)
     handshakes = [record for record in caplog.records if "handshake" in record.getMessage()]
     assert [record.levelno for record in handshakes] == [logging.DEBUG]
+
+
+# ----------------------------------------------------------------------
+# The example's certificate script
+# ----------------------------------------------------------------------
+
+_EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "cross_host"
+
+
+def _mint(*args: str) -> subprocess.CompletedProcess[str]:
+    # The umask a shell usually has: the script must not depend on a stricter one.
+    return subprocess.run(
+        ["bash", str(_EXAMPLE / "mint_certs.sh"), *args], capture_output=True, text=True, umask=0o022
+    )
+
+
+@requires_openssl
+class TestExampleCertificates:
+    @pytest.fixture
+    def minted(self, tmp_path: Path) -> Path:
+        directory = tmp_path / "certs"
+        result = _mint(str(directory), "127.0.0.1", "10.0.0.5")
+        assert result.returncode == 0, result.stderr
+        return directory
+
+    def test_a_coordinator_serves_them_and_a_client_with_the_ca_accepts_them(
+        self, minted: Path, tmp_path: Path
+    ) -> None:
+        config = TlsServerConfig(str(minted / "server.pem"), str(minted / "server.key"))
+        with _serving(tmp_path / "root", config) as server:
+            assert _answers(_endpoint(server, Issued(minted / "ca.pem", minted / "none")))
+
+    def test_an_address_they_do_not_name_is_refused(self, tmp_path: Path) -> None:
+        directory = tmp_path / "certs"
+        assert _mint(str(directory), "10.0.0.5").returncode == 0
+        config = TlsServerConfig(str(directory / "server.pem"), str(directory / "server.key"))
+        with _serving(tmp_path / "root", config) as server, pytest.raises(TlsVerificationFailed):
+            get(_endpoint(server, Issued(directory / "ca.pem", directory / "none")), "/status")
+
+    def test_only_the_three_files_are_left_and_the_key_is_private(self, minted: Path) -> None:
+        modes = {entry.name: stat.S_IMODE(entry.lstat().st_mode) for entry in minted.iterdir()}
+        assert modes == {"ca.pem": 0o644, "server.pem": 0o644, "server.key": 0o600}
+        assert "PRIVATE KEY" not in (minted / "ca.pem").read_text()
+
+    def test_a_second_run_replaces_the_files(self, minted: Path) -> None:
+        before = (minted / "ca.pem").read_bytes()
+        assert _mint(str(minted), "127.0.0.1").returncode == 0
+        assert (minted / "ca.pem").read_bytes() != before
+        assert sorted(entry.name for entry in minted.iterdir()) == ["ca.pem", "server.key", "server.pem"]
+
+    @pytest.mark.parametrize("addresses", [(), ("coordinator.example",)], ids=["none", "a_name"])
+    def test_a_run_without_an_ip_address_changes_nothing(self, minted: Path, addresses: tuple[str, ...]) -> None:
+        before = {entry.name: entry.read_bytes() for entry in minted.iterdir()}
+        result = _mint(str(minted), *addresses)
+        assert result.returncode != 0 and result.stderr
+        assert {entry.name: entry.read_bytes() for entry in minted.iterdir()} == before
+
+
+@pytest.mark.parametrize("name", ["CCS_REMOTE_INSECURE", "CCS_SERVE_INSECURE", "CCS_TLS_TERMINATED"])
+def test_the_example_uses_no_retired_setting(name: str) -> None:
+    files = [path for path in _EXAMPLE.rglob("*") if path.is_file() and "__pycache__" not in path.parts]
+    assert files
+    assert [path.name for path in files if name in path.read_text(encoding="utf-8")] == []

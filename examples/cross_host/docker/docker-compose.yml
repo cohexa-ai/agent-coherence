@@ -1,7 +1,9 @@
-# Genuine cross-host demo (both scenarios): two containers (separate network
+# Remote coordinator demo (both scenarios): two containers (separate network
 # namespaces) on a private-range bridge, one centralized coordinator.
-#   coordinator (172.28.0.2) — binds beyond loopback, serves; the shared .coherence
-#                              volume carries the bearer secret + port to the client.
+#   coordinator (172.28.0.2) — mints its certificates, binds beyond loopback and
+#                              serves https; the shared .coherence volume carries
+#                              the bearer secret + port to the client, the ca
+#                              volume the CA certificate.
 #   client                   — connects to 172.28.0.2 (never spawns), runs the demo.
 # Run:  docker compose up --build --abort-on-container-exit --exit-code-from client
 services:
@@ -14,23 +16,12 @@ services:
         ipv4_address: 172.28.0.2
     volumes:
       - coordstate:/coord/.coherence
+      - ca:/ca
     environment:
-      # 172.28.0.2 is a routed (non-loopback) bind: the coordinator refuses to
-      # serve its bearer over plaintext HTTP unless the operator asserts a
-      # TLS-terminating front (CCS_TLS_TERMINATED) or acknowledges the insecure
-      # link (CCS_SERVE_INSECURE). Here the link is the isolated private-range
-      # Docker bridge — acknowledged explicitly, mirroring the client's
-      # CCS_REMOTE_INSECURE below. Symmetry with the fail-closed client guard.
       CCS_REMOTE_COORDINATOR: "1"
-      CCS_SERVE_INSECURE: "1"
     command:
-      - python
-      - -m
-      - ccs.cli.coherence_coordinator
-      - --_daemonized
-      - --root
-      - /coord
-      - --bind-host
+      - bash
+      - /app/examples/cross_host/docker/coordinator_entry.sh
       - 172.28.0.2
 
   client:
@@ -43,16 +34,17 @@ services:
       - cohnet
     volumes:
       - coordstate:/coord/.coherence:ro
+      - ca:/ca:ro
     environment:
-      # Also set in the image (Dockerfile ENV); declared here so the cross-host
+      # Also set in the image (Dockerfile ENV); declared here so the remote
       # intent is explicit and the demo never silently falls back to loopback.
       CCS_REMOTE_COORDINATOR: "1"
       CCS_REMOTE_HOST: 172.28.0.2
       CCS_REMOTE_SECRET_FILE: /coord/.coherence/hook.secret
-      # 172.28.0.2 is non-loopback: the client refuses to send its bearer over
-      # plaintext HTTP unless we acknowledge the link is secured out-of-band. Here
-      # that link is the isolated private-range Docker bridge — declared explicitly.
-      CCS_REMOTE_INSECURE: "1"
+      # The bearer goes to a non-loopback host only over https, once the
+      # coordinator's certificate verifies against this CA.
+      CCS_REMOTE_TLS: "1"
+      CCS_REMOTE_CA_FILE: /ca/ca.pem
     command:
       - python
       - /app/examples/cross_host/docker/client_entry.py
@@ -65,3 +57,4 @@ networks:
 
 volumes:
   coordstate:
+  ca:

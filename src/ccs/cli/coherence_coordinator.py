@@ -27,10 +27,11 @@ Pattern:
    child writes it inside :func:`ensure_coordinator`). Once the port is
    visible and TCP-reachable, parent prints it and exits 0.
 4. The child's stderr is ``/dev/null``. A start it refuses on its registry
-   backend, or on its certificate or key, leaves one line in ``.coherence/start-refusal`` (the child's pid
-   and the escaped message, mode 0600) and exits 2; the parent, which kept
-   the child's handle, prints that line as soon as the child has exited and
-   exits 2 instead of waiting out its port window.
+   backend, or on its certificate or key, leaves one line in
+   ``.coherence/start-refusal`` (the child's pid and the escaped message,
+   mode 0600) and exits 2; the parent, which kept the child's handle, prints
+   that line as soon as the child has exited and exits 2 instead of waiting
+   out its port window.
 
 The ``--_daemonized`` flag is intentionally underscore-prefixed: this is
 the internal worker mode, not part of the user-facing CLI contract.
