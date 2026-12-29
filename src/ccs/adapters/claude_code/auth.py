@@ -151,9 +151,9 @@ def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False
 
     A coordinator on a non-loopback ``bind_host`` is admitted only when it
     serves https itself (``has_tls``); otherwise :class:`ValueError`, the type
-    a refused ``bind_host`` has, names the ways to give a certificate. The address must already
-    have passed :func:`validate_bind_host`. On loopback no setting is read and
-    nothing is logged.
+    a refused ``bind_host`` has, names the ways to give a certificate. The
+    address must already have passed :func:`validate_bind_host`. On loopback no
+    setting is read and nothing is logged.
     """
     if is_loopback_host(bind_host):
         return
