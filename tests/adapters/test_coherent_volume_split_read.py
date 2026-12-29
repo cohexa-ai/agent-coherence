@@ -454,7 +454,8 @@ def test_a_plain_read_refused_through_a_slow_peer_commit_needs_one_reacquire_aft
 _ASKS_WHO_HOLDS_IT = (
     "can be another session's open edit, whose bytes reach disk before its commit, and a write() takes the file from "
     "it. Call reacquire(), which gives back this volume's own holds, then run agent-coherence-status --root ROOT, with "
-    "ROOT this volume's root. It may list the file in another spelling that opens it, under the path a link leads to, or "
+    "ROOT this volume's root (for a remote_endpoint volume, run it where its coordinator runs, with that coordinator's "
+    "root). It may list the file in another spelling that opens it, under the path a link leads to, or "
     "with the middle of a long path cut out. While it shows a session holding the file EXCLUSIVE or MODIFIED, or does not "
     "list the file, which means it cannot tell, wait and read again, and report it after 30 minutes. Otherwise the bytes "
     "on disk were never recorded"
