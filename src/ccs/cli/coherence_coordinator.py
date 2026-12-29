@@ -181,6 +181,7 @@ from ccs.cli._routed_start import (
     how_to_stop,
     refuse_unverifiable_certificate,
     serve_tls_config,
+    why_not_this_coordinator,
 )
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
@@ -254,11 +255,13 @@ _START_REFUSAL_MAX_BYTES = 65536
 @dataclasses.dataclass(frozen=True)
 class _Start:
     """What a port this invocation reports belongs to: the workspace, the
-    host its coordinator binds, and whether the port line is printed."""
+    host its coordinator binds, whether the port line is printed, and the
+    certificate and key it serves https with, if any."""
 
     root: Path
     bind_host: str
     quiet: bool
+    tls: TlsServerConfig | None = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -435,6 +438,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if port == -1:
             err("agent-coherence-coordinator: coordinator could not be spawned")
             return 2
+        start = _Start(root, args.bind_host, args.quiet, tls)
+        if _refuse_other_coordinator(start, port):
+            return 2
         if not args.quiet:
             print(f"port={port}", flush=True)
         return 0
@@ -443,7 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pid_file = root / ".coherence" / "server.pid"
     existing_port = running_coordinator_port(pid_file, LifecycleConfig(), bind_host=args.bind_host)
     if existing_port is not None:
-        return _report_port(_Start(root, args.bind_host, args.quiet), existing_port)
+        return _report_port(_Start(root, args.bind_host, args.quiet, tls), existing_port)
     # A worker spawned beside it would lose the lock and join a port nothing
     # listens on, so the start would only time out.
     stale = find_stale_worker(root)
@@ -511,11 +517,14 @@ def _precheck_start(root: Path) -> None:
 
 
 def _report_port(start: _Start, port: int) -> int:
-    """Print the port this invocation joined or started, and return 0. With
-    Postgres selected, only once the coordinator on it names Postgres in its
-    ``/status``: a spawner without the URL may have started it on SQLite,
-    which no pin shows, since Postgres never served there. Otherwise the
-    refusal is printed, with exit 2."""
+    """Print the port this invocation joined or started, and return 0. Beyond
+    loopback, only when the coordinator on it serves this start's certificate.
+    With Postgres selected, only once it names Postgres in its ``/status``: a
+    spawner without the URL may have started it on SQLite, which no pin shows,
+    since Postgres never served there. Otherwise the refusal is printed, with
+    exit 2."""
+    if _refuse_other_coordinator(start, port):
+        return 2
     if selected_backend_kind() == POSTGRES_BACKEND:
         try:
             check_joined_backend(_status_body(start, port))
@@ -531,6 +540,26 @@ def _report_port(start: _Start, port: int) -> int:
     if not start.quiet:
         print(f"port={port}", flush=True)
     return 0
+
+
+def _refuse_other_coordinator(start: _Start, port: int) -> bool:
+    """Whether a coordinator that does not serve this start's certificate, one
+    started before it, holds the address; if so, say so on stderr."""
+    if start.tls is None:
+        return False
+    try:
+        reason = why_not_this_coordinator((start.bind_host, port), start.tls)
+    except TlsConfigError as exc:  # the file changed since this start checked it
+        _print_refusal(exc)
+        return True
+    if reason is None:
+        return False
+    address = f"{start.bind_host}:{port}"
+    err(
+        f"agent-coherence-coordinator: the coordinator already on {address} {escape_nonprintable(reason)}. "
+        f"{how_to_stop(start.root, address)}, then start again"
+    )
+    return True
 
 
 #: What this command's own request raises when the client refuses to send it, or
@@ -935,7 +964,7 @@ def _spawn_detached(
         err(f"agent-coherence-coordinator: could not spawn detached worker: {exc}")
         return 2
 
-    exit_code = _await_detached_port(_Start(root, bind_host, quiet), child)
+    exit_code = _await_detached_port(_Start(root, bind_host, quiet, tls), child)
     if exit_code is not None:
         return exit_code
 

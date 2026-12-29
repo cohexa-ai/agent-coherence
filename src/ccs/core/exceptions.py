@@ -1711,27 +1711,24 @@ class RemoteAuthFailed(CoherenceError):
 
 
 class InsecureTransportRefused(CoherenceError):
-    """Refused to send a bearer token to a NON-loopback coordinator over plaintext
-    HTTP without an explicit operator acknowledgement (Phase-1.5 client-side guard).
+    """Refused to send a bearer token to a non-loopback coordinator over plain
+    HTTP.
 
-    The remote transport is always ``http://`` — encryption (WireGuard / a TLS
-    terminating proxy) is provided out-of-band by the operator, so there is no
-    in-band TLS signal. Rather than silently leak the bearer to a routed host, the
-    client fails LOUD and CLOSED: set ``CCS_REMOTE_INSECURE=1`` to acknowledge the
-    link is secured out-of-band, or point at a loopback host. This *reduces* the
-    silent-plaintext footgun; it does not *guarantee* the link is encrypted (the
-    ack is an operator assertion). The guard is evaluated once, when the endpoint is
-    minted (per process / instance) — not re-checked per request. Carries the
-    offending ``host``."""
+    Such a coordinator is reached over https with a verified certificate, and no
+    setting admits anything else. Raised where an endpoint is minted and again
+    at each request, before anything is sent. ``host`` is the refused host;
+    ``retired_setting`` names a setting that used to admit plaintext and is
+    still set, or is None."""
 
-    def __init__(self, host: str) -> None:
+    def __init__(self, host: str, *, retired_setting: str | None = None) -> None:
+        note = f"; {retired_setting} is set, but it is retired and no longer admits this" if retired_setting else ""
         super().__init__(
-            f"refusing to send a bearer token to non-loopback host {host!r} over "
-            "plaintext HTTP; set CCS_REMOTE_INSECURE=1 to acknowledge the link is "
-            "secured out-of-band (e.g. WireGuard / a TLS-terminating proxy), or use "
-            "a loopback coordinator"
+            f"refusing to send a bearer token to non-loopback host {host!r} over plain HTTP; set "
+            "CCS_REMOTE_TLS=1, and CCS_REMOTE_CA_FILE when the coordinator's certificate comes from a "
+            f"private CA, or use a coordinator on loopback{note}"
         )
         self.host = host
+        self.retired_setting = retired_setting
 
 
 class TlsVerificationFailed(CoherenceError):
@@ -2447,9 +2444,9 @@ class SubstrateInsecureTransport(ManifestError):
     A Postgres DSN with ``sslmode=disable``/unset (libpq silently downgrades to
     plaintext) or a boto3 ``endpoint_url=http://`` to a non-loopback host ships
     the credential in cleartext. Refused unless the operator sets the DISTINCT
-    ack ``CCS_SUBSTRATE_INSECURE`` (deliberately NOT ``CCS_REMOTE_INSECURE`` /
-    ``CCS_REMOTE_COORDINATOR`` — relaxing coordinator transport must not relax
-    substrate egress). Carries ``host`` and ``posture``; never the credential."""
+    ack ``CCS_SUBSTRATE_INSECURE`` (deliberately NOT ``CCS_REMOTE_COORDINATOR`` —
+    a setting of the coordinator must not relax substrate egress). Carries
+    ``host`` and ``posture``; never the credential."""
 
     def __init__(self, host: str, posture: str) -> None:
         super().__init__(

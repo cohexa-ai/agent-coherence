@@ -149,21 +149,19 @@ def test_coordinator_cli_has_bind_host_flag():
 
 
 # ---------------------------------------------------------------------------
-# Unit 3 (R5): coordinator-side routed-bind TLS/insecure-ack guard.
-#
-# Fail-closed symmetry with the client's #135 plaintext-bearer guard: a
-# non-loopback (private-range, already CCS_REMOTE_COORDINATOR-gated) bind must
-# either assert a TLS-terminating front (CCS_TLS_TERMINATED) or explicitly
-# acknowledge the insecure link (CCS_SERVE_INSECURE); otherwise construction
-# raises. Loopback binds read NEITHER env and are byte-unchanged.
+# A bind beyond loopback is admitted only with a certificate and key. The two
+# settings that used to admit plaintext there admit nothing, and loopback reads
+# neither.
 # ---------------------------------------------------------------------------
 
-from ccs.adapters.claude_code.auth import assert_serve_transport_acknowledged
+from ccs.adapters.claude_code.auth import assert_serve_transport_acknowledged, warn_retired_setting
 
 
-def _clear_serve_envs(monkeypatch):
+@pytest.fixture(autouse=True)
+def _clean_process(monkeypatch):
     monkeypatch.delenv("CCS_TLS_TERMINATED", raising=False)
     monkeypatch.delenv("CCS_SERVE_INSECURE", raising=False)
+    warn_retired_setting.cache_clear()
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
@@ -177,108 +175,61 @@ def test_serve_guard_loopback_reads_no_env(host, monkeypatch, caplog):
     assert caplog.records == []
 
 
-def test_serve_guard_admits_a_server_with_tls_and_reads_no_env(monkeypatch, caplog):
-    monkeypatch.setenv("CCS_TLS_TERMINATED", "1")
-    monkeypatch.setenv("CCS_SERVE_INSECURE", "1")
+RETIRED = ("CCS_TLS_TERMINATED", "CCS_SERVE_INSECURE")
+_retired_sets = pytest.mark.parametrize(
+    "retired", [(), RETIRED[:1], RETIRED[1:], RETIRED], ids=["none", "terminated", "insecure", "both"]
+)
+
+
+@_retired_sets
+def test_serve_guard_admits_a_routed_bind_that_serves_tls(retired, monkeypatch, caplog):
+    """Each retired setting still set is named once per process: a start that
+    waits for its store runs the guard many times."""
+    for name in retired:
+        monkeypatch.setenv(name, "1")
     with caplog.at_level("INFO"):
-        assert_serve_transport_acknowledged("10.0.0.5", has_tls=True)
+        for _ in range(3):
+            assert_serve_transport_acknowledged("10.0.0.5", has_tls=True)
+    assert [record.levelname for record in caplog.records] == ["WARNING"] * len(retired)
+    assert all(name in record.getMessage() for name, record in zip(retired, caplog.records, strict=True))
+
+
+@_retired_sets
+def test_serve_guard_refuses_a_routed_bind_without_tls(retired, monkeypatch, caplog):
+    for name in retired:
+        monkeypatch.setenv(name, "1")
+    with caplog.at_level("INFO"), pytest.raises(ValueError) as refused:
+        assert_serve_transport_acknowledged("10.0.0.5")
+    message = str(refused.value)
+    assert all(name in message for name in ("10.0.0.5", "--tls-cert", "--tls-key"))
+    assert [name for name in RETIRED if name in message] == list(retired)
     assert caplog.records == []
 
 
-def test_serve_guard_tls_terminated_logs_posture(monkeypatch, caplog):
-    """Private-range bind + CCS_TLS_TERMINATED=1 → passes with an INFO posture log."""
-    _clear_serve_envs(monkeypatch)
-    monkeypatch.setenv("CCS_TLS_TERMINATED", "1")
-    with caplog.at_level("INFO", logger="ccs.adapters.claude_code.auth"):
-        assert_serve_transport_acknowledged("10.0.0.5")  # no raise
-    assert any(r.levelname == "INFO" for r in caplog.records)
-    assert "CCS_TLS_TERMINATED" in caplog.text
-    assert "10.0.0.5" in caplog.text
-    # The bind host is named; the guard never logs a secret (there is none here).
-    assert not any(r.levelname == "WARNING" for r in caplog.records)
-
-
-def test_serve_guard_serve_insecure_logs_warning(monkeypatch, caplog):
-    """Private-range bind + CCS_SERVE_INSECURE=1 → passes with a WARNING."""
-    _clear_serve_envs(monkeypatch)
-    monkeypatch.setenv("CCS_SERVE_INSECURE", "1")
-    with caplog.at_level("WARNING", logger="ccs.adapters.claude_code.auth"):
-        assert_serve_transport_acknowledged("10.0.0.5")  # no raise
-    assert any(r.levelname == "WARNING" for r in caplog.records)
-    assert "CCS_SERVE_INSECURE" in caplog.text
-    assert "10.0.0.5" in caplog.text
-
-
-def test_serve_guard_neither_env_raises_and_names_both(monkeypatch):
-    """Private-range bind + neither env → raises; message names BOTH envs actionably."""
-    _clear_serve_envs(monkeypatch)
-    with pytest.raises(ValueError) as excinfo:
-        assert_serve_transport_acknowledged("10.0.0.5")
-    message = str(excinfo.value)
-    assert "CCS_TLS_TERMINATED" in message
-    assert "CCS_SERVE_INSECURE" in message
-    assert "10.0.0.5" in message
-
-
-def test_serve_guard_both_envs_assertion_wins_single_log(monkeypatch, caplog):
-    """Both envs set → passes; the TLS assertion wins the log (INFO, no WARNING)."""
-    _clear_serve_envs(monkeypatch)
-    monkeypatch.setenv("CCS_TLS_TERMINATED", "1")
-    monkeypatch.setenv("CCS_SERVE_INSECURE", "1")
-    with caplog.at_level("INFO", logger="ccs.adapters.claude_code.auth"):
-        assert_serve_transport_acknowledged("10.0.0.5")  # no raise
-    info_records = [r for r in caplog.records if r.levelname == "INFO"]
-    warn_records = [r for r in caplog.records if r.levelname == "WARNING"]
-    assert len(info_records) == 1  # single posture line, no double-warn
-    assert warn_records == []
-    assert "CCS_TLS_TERMINATED" in caplog.text
-
-
 @pytest.mark.parametrize("falsey", ["0", "false", "no", "off", "", "  ", "nope"])
-def test_serve_guard_falsey_values_behave_as_unset(falsey, monkeypatch):
-    """Falsey/empty values are treated as unset → private-range bind still raises."""
-    _clear_serve_envs(monkeypatch)
-    monkeypatch.setenv("CCS_TLS_TERMINATED", falsey)
-    monkeypatch.setenv("CCS_SERVE_INSECURE", falsey)
-    with pytest.raises(ValueError):
+def test_serve_guard_falsey_values_behave_as_unset(falsey, monkeypatch, caplog):
+    for name in RETIRED:
+        monkeypatch.setenv(name, falsey)
+    with caplog.at_level("INFO"):
+        assert_serve_transport_acknowledged("10.0.0.5", has_tls=True)
+    assert caplog.records == []
+    with pytest.raises(ValueError) as refused:
         assert_serve_transport_acknowledged("10.0.0.5")
+    assert not any(name in str(refused.value) for name in RETIRED)
 
 
-def test_coordinator_routed_bind_requires_serve_ack(tmp_path, monkeypatch):
-    """A routed bind with the cross-host flag on but NO transport ack raises at
-    construction — fail-closed symmetry with the client guard."""
+@_retired_sets
+def test_a_routed_coordinator_without_tls_is_not_constructed(retired, tmp_path, monkeypatch):
+    """Each retired setting used to let a routed bind answer a bearer sent in
+    the clear. Refused before the store opens."""
     monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
-    _clear_serve_envs(monkeypatch)
+    for name in retired:
+        monkeypatch.setenv(name, "1")
     from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 
-    with pytest.raises(ValueError, match="CCS_TLS_TERMINATED"):
+    with pytest.raises(ValueError, match="--tls-cert"):
         CoordinatorHTTPServer(tmp_path, bind_host="10.0.0.5")
-
-
-def test_coordinator_routed_bind_constructs_with_insecure_ack(tmp_path, monkeypatch):
-    """A routed bind constructs once CCS_SERVE_INSECURE acknowledges the link.
-
-    Uses 127.0.0.1 for the actual socket bind (port 0) so the test is
-    platform-agnostic, but drives the guard by pre-validating the routed host:
-    the guard path is exercised in the function-level tests above; here we assert
-    the routed construction path does not raise once the ack is present.
-    """
-    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
-    _clear_serve_envs(monkeypatch)
-    monkeypatch.setenv("CCS_SERVE_INSECURE", "1")
-    from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
-
-    # A private-range bind cannot open a real socket on most CI hosts, so we
-    # assert the guard admits it by construction up to the socket bind. The
-    # OSError from the unbindable address (if any) is distinct from the guard's
-    # ValueError; a ValueError here would mean the ack was not honored.
-    try:
-        server = CoordinatorHTTPServer(tmp_path, bind_host="10.0.0.5")
-    except ValueError:  # pragma: no cover - would signal the ack was ignored
-        raise
-    except OSError:
-        return  # address not assignable on this host — guard already passed
-    server.shutdown()
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

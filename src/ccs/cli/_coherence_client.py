@@ -36,9 +36,11 @@ from ccs.adapters.claude_code.auth import (
     CALLER_PRINCIPAL_HEADER,
     MintNonceUnavailable,
     ensure_mint_nonce,
+    is_setting_on,
     load_caller_principal,
     load_mint_nonce,
     store_caller_principal,
+    warn_retired_setting,
 )
 from ccs.adapters.claude_code.coordinator_pin import (
     NODE_BACKEND,
@@ -631,18 +633,17 @@ def _is_printable_ascii_line(text: str) -> bool:
     return text.isascii() and text.isprintable()
 
 
-#: Truthy env values that enable cross-host remote mode (mirrors the
-#: telemetry kill-switch parser). Everything else (incl. "" and "0") is OFF.
-_REMOTE_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+#: The setting that used to admit a bearer over plain HTTP beyond loopback.
+_RETIRED_CLIENT_SETTING = "CCS_REMOTE_INSECURE"
 
 
 def _is_loopback_transport_host(host: str) -> bool:
-    """True for hosts that may receive a bearer over plaintext HTTP WITHOUT an ack.
+    """True for hosts that may receive a bearer over plain HTTP.
 
     Broader than the Host-allowlist :func:`~ccs.adapters.claude_code.auth.is_loopback_host`:
     covers ``127.0.0.0/8`` and ``::1`` (via :mod:`ipaddress`) plus ``"localhost"``.
-    IPv4-mapped IPv6 forms (``::ffff:127.0.0.1``) are treated as NON-loopback and
-    require the ack: ``is_loopback`` for the mapped form varies across CPython patch
+    IPv4-mapped IPv6 forms (``::ffff:127.0.0.1``) are treated as NON-loopback:
+    ``is_loopback`` for the mapped form varies across CPython patch
     releases, so we classify it deterministically as non-loopback rather than depend
     on the stdlib version (fail-closed either way — genuine local dev uses
     ``127.0.0.1`` / ``::1``). A non-IP hostname (a name we cannot classify) is
@@ -661,40 +662,20 @@ def _is_loopback_transport_host(host: str) -> bool:
 
 
 def _guard_plaintext_bearer(host: str, env: Mapping[str, str], scheme: str = "http") -> None:
-    """Fail closed on a plaintext bearer to a non-loopback host (Phase-1.5 guard).
+    """Refuse to send a bearer beyond loopback over anything but https.
 
-    ``scheme == "https"`` is the verified-TLS positive signal (Unit 2): in THIS
-    client ``https`` ALWAYS means enforced certificate verification
-    (:func:`build_tls_context` has no insecure-https mode — the footgun rule), so
-    the bearer rides an in-band-trusted link. The guard passes at mint with NO ack
-    and NO warning, short-circuiting BEFORE the ack branch — the ack is irrelevant
-    when verification is enforced (an ``https`` endpoint with ``CCS_REMOTE_INSECURE``
-    also set emits no plaintext warning). This retires the permanent-
-    ``CCS_REMOTE_INSECURE=1`` wart for TLS-fronted deployments. If that "https ⇒
-    verified" invariant ever weakened, this positive signal would regress — it is
-    asserted in :func:`build_tls_context`.
-
-    The ``http`` path is byte-unchanged. The remote transport there is plaintext
-    (encryption is operator-provided out-of-band — WireGuard or a TLS-terminating
-    proxy), so there is no in-band TLS signal. For a non-loopback host the operator
-    must set ``CCS_REMOTE_INSECURE`` (truthy) to acknowledge the link is secured, or
-    the bearer is never sent (:class:`InsecureTransportRefused`). Reduces-not-
-    eliminates: it removes the SILENT plaintext-bearer footgun, not the operator's
-    duty to secure the link.
+    https here always means a verified certificate: :func:`build_tls_context`
+    has no other mode. Nothing else admits a non-loopback host, so
+    ``CCS_REMOTE_INSECURE``, which used to, is only named: in the refusal, and
+    beside https in one warning per process. Loopback reads no setting.
     """
-    if scheme == "https":
-        return
     if _is_loopback_transport_host(host):
         return
-    if env.get("CCS_REMOTE_INSECURE", "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES:
-        # Names host/posture only — never the bearer/secret value.
-        logger.warning(
-            "sending a bearer to non-loopback host %r over plaintext HTTP "
-            "(CCS_REMOTE_INSECURE acknowledged — ensure the link is encrypted)",
-            host,
-        )
-        return
-    raise InsecureTransportRefused(host)
+    is_retired_set = is_setting_on(env, _RETIRED_CLIENT_SETTING)
+    if scheme != "https":
+        raise InsecureTransportRefused(host, retired_setting=_RETIRED_CLIENT_SETTING if is_retired_set else None)
+    if is_retired_set:
+        warn_retired_setting(_RETIRED_CLIENT_SETTING)
 
 
 def resolve_remote_endpoint(
@@ -706,7 +687,7 @@ def resolve_remote_endpoint(
     ca_file: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> CoordinatorEndpoint:
-    """Build an endpoint for a REMOTE coordinator (cross-host demo).
+    """Build an endpoint for a REMOTE coordinator.
 
     Unlike :func:`resolve_endpoint`, this reads nothing from the local
     ``.coherence/`` directory — host, port, and the bearer secret are supplied
@@ -718,13 +699,10 @@ def resolve_remote_endpoint(
     changing any existing caller. ``scheme="https"`` selects the verified-TLS
     request path in :func:`_execute`.
 
-    Fail-closed transport guard: an ``https`` endpoint (verified TLS — there is no
-    insecure ``https`` mode) passes at mint with NO ack; for a plaintext ``http``
-    NON-loopback host the bearer is only sent when ``CCS_REMOTE_INSECURE`` (read
-    from ``env``, default ``os.environ``) is truthy — otherwise
-    :class:`InsecureTransportRefused` is raised (the ack acknowledges an
-    out-of-band-secured link). Loopback ``http`` is byte-unchanged. See
-    :func:`_guard_plaintext_bearer` for the verified-TLS positive signal (Unit 2).
+    A non-loopback host needs ``scheme="https"``; plain ``http`` to one raises
+    :class:`InsecureTransportRefused`, here and again at every request (see
+    :func:`_guard_plaintext_bearer`). ``env``, default ``os.environ``, is read
+    only to name a retired setting.
 
     ``secret`` must be printable ASCII text on one line; an empty one, or one
     with a line break, tab, other control character or non-ASCII character,
@@ -774,15 +752,14 @@ class RemoteCoordinatorConfig:
     def from_env(cls, env: dict[str, str] | None = None) -> RemoteCoordinatorConfig:
         """Parse the cross-host flag from the environment (default OFF)."""
         env = os.environ if env is None else env
-        flag = env.get("CCS_REMOTE_COORDINATOR", "").strip().lower()
-        if flag not in _REMOTE_TRUTHY_ENV_VALUES:
+        if not is_setting_on(env, "CCS_REMOTE_COORDINATOR"):
             return cls(enabled=False)
         host = (env.get("CCS_REMOTE_HOST") or "").strip() or None
         port_raw = (env.get("CCS_REMOTE_PORT") or "").strip()
         port = int(port_raw) if port_raw.isdigit() else None
         if port is not None and not (1 <= port <= 65535):
             port = None  # out of TCP range -> treat as unset (fail closed downstream)
-        tls = env.get("CCS_REMOTE_TLS", "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES
+        tls = is_setting_on(env, "CCS_REMOTE_TLS")
         ca_file = (env.get("CCS_REMOTE_CA_FILE") or "").strip() or None
         return cls(
             enabled=True,
@@ -863,8 +840,10 @@ def _read_remote_secret(secret_path: str) -> str:
 
 def _bearer_headers(endpoint: CoordinatorEndpoint) -> dict[str, str]:
     """The ``Authorization`` and ``Host`` headers of every request. A bearer
-    that is not printable ASCII text on one line is refused before anything is
-    sent, however the endpoint was built."""
+    that is not printable ASCII text on one line, or one for a non-loopback host
+    over plain HTTP, is refused before anything is sent, however the endpoint
+    was built."""
+    _guard_plaintext_bearer(endpoint.host, os.environ, endpoint.scheme)
     if not _is_printable_ascii_line(endpoint.bearer):
         raise CoordinatorUnavailable(
             "the coordinator bearer is not printable ASCII text on one line; nothing was sent",
@@ -1434,9 +1413,8 @@ def _build_opener(https_handler: urllib.request.HTTPSHandler | None) -> urllib.r
     through a proxy, loopback or remote. The default one reads ``http_proxy``
     and ``https_proxy`` (on macOS and Windows, the system settings when those are
     unset) and, with ``no_proxy`` unset, proxies loopback too, sending the bearer
-    to the proxy. A remote endpoint is the one host the operator configured and
-    secured the link to; a proxy is a hop that neither ``CCS_REMOTE_INSECURE``
-    nor https verification covers.
+    to the proxy. A remote endpoint is the one host the operator configured; a
+    proxy is a hop that https verification does not cover.
 
     ``https_handler`` must carry a verified-TLS context from
     :func:`build_tls_context`. Without one there is no https handler at all, so

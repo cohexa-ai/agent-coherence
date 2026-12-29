@@ -65,7 +65,7 @@ def test_request_host_header_follows_endpoint_host(monkeypatch, method):
         return {"ok": True}
 
     monkeypatch.setattr(cc, "_execute", fake_execute)
-    ep = CoordinatorEndpoint(port=8080, bearer="deadbeef", host="10.0.0.5")
+    ep = CoordinatorEndpoint(port=8080, bearer="deadbeef", host="10.0.0.5", scheme="https")
     if method == "get":
         cc.get(ep, "/status")
     else:
@@ -76,13 +76,9 @@ def test_request_host_header_follows_endpoint_host(monkeypatch, method):
 # --- resolve_remote_endpoint -----------------------------------------------
 
 def test_resolve_remote_endpoint_builds_endpoint():
-    # This test exercises endpoint plumbing for a REMOTE host, not the transport
-    # guard — acknowledge the (test-only) plaintext link so the mint is not refused.
-    ep = resolve_remote_endpoint(
-        "10.0.0.5", 8080, "s3cr3t", env={"CCS_REMOTE_INSECURE": "1"}
-    )
+    ep = resolve_remote_endpoint("10.0.0.5", 8080, "s3cr3t", scheme="https", env={})
     assert (ep.host, ep.port, ep.bearer) == ("10.0.0.5", 8080, "s3cr3t")
-    assert ep.base_url == "http://10.0.0.5:8080"
+    assert ep.base_url == "https://10.0.0.5:8080"
 
 
 @pytest.mark.parametrize("host,secret", [("", "s"), ("10.0.0.5", "")])

@@ -10,8 +10,11 @@ certificate and every check of the address see ``10.0.0.5``."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
+import struct
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -116,8 +119,8 @@ def _refused_line(capsys: pytest.CaptureFixture[str]) -> str:
     """The one line a refusal prints, with nothing on stdout."""
     captured = capsys.readouterr()
     assert captured.out == ""
-    [line] = captured.err.splitlines()
-    return line
+    assert len(captured.err.splitlines()) == 1, captured.err
+    return captured.err
 
 
 # ----------------------------------------------------------------------
@@ -416,3 +419,140 @@ def test_a_status_read_refused_after_the_start_names_the_cause_and_the_coordinat
     line = _refused_line(capsys)
     assert "TLS certificate verification failed" in line
     assert f"{ROUTED}:{serving}" in line and "`kill 4242`" in line
+
+
+# ----------------------------------------------------------------------
+# A coordinator that already answers on the address
+# ----------------------------------------------------------------------
+
+
+class _Answering:
+    """A peer on a loopback port that answers each connection with ``answer``,
+    then closes it, and keeps what it received."""
+
+    def __init__(self, answer: Callable[[socket.socket], None]) -> None:
+        self.received: list[bytes] = []
+        self._answer = answer
+        self._listener = socket.create_server((LOOPBACK, 0))
+        self.port: int = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                peer, _ = self._listener.accept()
+                with peer, contextlib.suppress(OSError):
+                    peer.settimeout(5)
+                    self.received.append(peer.recv(1 << 16))
+                    self._answer(peer)
+
+    def close(self) -> None:
+        # Closing alone does not wake a blocked accept on Linux.
+        with contextlib.suppress(OSError):
+            self._listener.shutdown(socket.SHUT_RDWR)
+        self._listener.close()
+        self._thread.join(timeout=5)
+
+
+@pytest.fixture
+def answering() -> Iterator[Callable[[Callable[[socket.socket], None]], _Answering]]:
+    peers: list[_Answering] = []
+
+    def start(answer: Callable[[socket.socket], None]) -> _Answering:
+        peers.append(_Answering(answer))
+        return peers[-1]
+
+    yield start
+    for peer in peers:
+        peer.close()
+
+
+def _reset(peer: socket.socket) -> None:
+    peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
+@pytest.mark.parametrize("mode", [(), ("--no-detach",)], ids=["detached", "in_process"])
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_start_refuses_beside_a_coordinator_with_another_certificate(
+    workspace: Path, certs: _Certs, tmp_path: Path, serving: int, spawns: _Spawns, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], confirmed: bool, mode: tuple[str, ...],
+) -> None:
+    """A renewed certificate is served only after a restart."""
+    monkeypatch.setattr(_routed_start, "confirmed_worker_pid", lambda _root: 4242 if confirmed else None)
+    renewed = issue(tmp_path, "renewed", server_extensions(f"IP:{ROUTED}"), issuer=certs.ca)
+    args = ["--bind-host", ROUTED, "--tls-cert", str(renewed.cert), "--tls-key", str(renewed.key)]
+    assert _run(workspace, *mode, *args) == 2
+    line = _refused_line(capsys)
+    assert f"{ROUTED}:{serving}" in line and str(renewed.cert) in line and "start again" in line
+    assert ("`kill 4242`" in line) is confirmed
+    assert ("could not be confirmed" in line) is not confirmed
+    assert spawns.argv == []
+
+
+def test_a_start_beside_a_coordinator_with_its_certificate_reports_the_port(
+    workspace: Path, certs: _Certs, serving: int, spawns: _Spawns, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _run(workspace, "--bind-host", ROUTED, *certs.flags) == 0
+    assert capsys.readouterr().out == f"port={serving}\n"
+    assert spawns.argv == []
+
+
+def _joined(workspace: Path, certs: _Certs, port: int) -> int:
+    start = coherence_coordinator._Start(workspace, ROUTED, False, certs.config)
+    return coherence_coordinator._report_port(start, port)
+
+
+@pytest.mark.parametrize("status", [b"HTTP/1.1 401 Unauthorized", b"HTTP/1.0 503 Busy"], ids=["401", "503"])
+def test_a_start_refuses_beside_a_coordinator_that_answers_plain_http(
+    workspace: Path, certs: _Certs, routed: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], answering: Callable[..., _Answering], status: bytes,
+) -> None:
+    monkeypatch.setattr(_routed_start, "confirmed_worker_pid", lambda _root: 4242)
+    peer = answering(lambda sock: sock.sendall(status + b"\r\nConnection: close\r\n\r\n"))
+    assert _joined(workspace, certs, peer.port) == 2
+    line = _refused_line(capsys)
+    assert "plain HTTP" in line and f"{ROUTED}:{peer.port}" in line and "`kill 4242`" in line
+    assert peer.received and not any(b"authorization" in sent.lower() for sent in peer.received)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [lambda sock: sock.sendall(b"\x15\x03\x03\x00\x02\x02\x28"), lambda _sock: None, _reset],
+    ids=["tls_alert", "closes", "resets"],
+)
+def test_an_answer_that_is_neither_leaves_the_start_as_it_was(
+    workspace: Path, certs: _Certs, routed: None, capsys: pytest.CaptureFixture[str],
+    answering: Callable[..., _Answering], answer: Callable[[socket.socket], None],
+) -> None:
+    """A coordinator with every slot taken closes the connection too, so this is
+    not read as a wrong one."""
+    peer = answering(answer)
+    assert _joined(workspace, certs, peer.port) == 0
+    assert capsys.readouterr().out == f"port={peer.port}\n"
+    assert peer.received and not any(b"authorization" in sent.lower() for sent in peer.received)
+
+
+def test_a_silent_peer_leaves_the_start_as_it_was(
+    workspace: Path, certs: _Certs, routed: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_routed_start, "_ANSWER_TIMEOUT_SEC", 0.2)
+    with socket.create_server((LOOPBACK, 0)) as silent:
+        assert _joined(workspace, certs, silent.getsockname()[1]) == 0
+
+
+@pytest.mark.parametrize("mode", [(), ("--no-detach",), ("--_daemonized",)], ids=["detached", "in_process", "worker"])
+@pytest.mark.parametrize("retired", ["CCS_TLS_TERMINATED", "CCS_SERVE_INSECURE"])
+def test_a_start_beyond_loopback_without_a_certificate_is_refused_at_once(
+    workspace: Path, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], retired: str, mode: tuple[str, ...],
+) -> None:
+    monkeypatch.setenv(retired, "1")
+    started: list[Path] = []
+    monkeypatch.setattr(coherence_coordinator, "ensure_coordinator", lambda root, **_kwargs: started.append(root) or -1)
+    assert _run(workspace, *mode, "--bind-host", ROUTED) == 2
+    assert started == []
+    line = _refused_line(capsys)
+    assert all(name in line for name in ("--tls-cert", "--tls-key", retired))
+    assert spawns.argv == []
+    assert not (workspace / ".coherence" / "state.db").exists()

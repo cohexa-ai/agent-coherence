@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import socket
 import ssl
 from pathlib import Path
 
 from ccs.adapters.claude_code.auth import is_loopback_host
-from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context, refuse_pasted_pem
+from ccs.adapters.claude_code.server_tls import (
+    TlsServerConfig,
+    first_certificate,
+    load_server_context,
+    refuse_pasted_pem,
+)
 from ccs.adapters.claude_code.stale_worker import confirmed_worker_pid
 from ccs.cli._coherence_client import (
     CoordinatorEndpoint,
@@ -27,6 +33,8 @@ _CERT_NAMES = ("--tls-cert", "CCS_SERVE_TLS_CERT_FILE")
 _KEY_NAMES = ("--tls-key", "CCS_SERVE_TLS_KEY_FILE")
 #: Passes over a handshake in memory. TLS 1.2 needs two, TLS 1.3 one.
 _HANDSHAKE_TURNS = 4
+#: How long the coordinator on an address may take over one answer.
+_ANSWER_TIMEOUT_SEC = 2.0
 
 
 def serve_tls_config(bind_host: str, cert_flag: str | None, key_flag: str | None) -> TlsServerConfig | None:
@@ -105,6 +113,46 @@ def _has_shaken_hands(side: ssl.SSLObject) -> bool:
     except ssl.SSLWantReadError:
         return False
     return True
+
+
+def why_not_this_coordinator(address: tuple[str, int], tls: TlsServerConfig) -> str | None:
+    """Why the coordinator that answers on ``address`` is not one that serves
+    ``tls``, or None. It is asked for its certificate, then, when it gives none,
+    for any answer to plain HTTP; no bearer is sent. An answer that is neither
+    is no reason: a coordinator with every slot taken just closes."""
+    served = _certificate_on(address)
+    if served is None:
+        return "speaks plain HTTP" if _answers_plain_http(address) else None
+    if served == first_certificate(tls):
+        return None
+    return f"serves another certificate than {tls.cert_file}, and a new one is served only after a restart"
+
+
+def _certificate_on(address: tuple[str, int]) -> bytes | None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Only compared with a file here, never trusted.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with (
+            socket.create_connection(address, timeout=_ANSWER_TIMEOUT_SEC) as connection,
+            context.wrap_socket(connection) as peer,
+        ):
+            return peer.getpeercert(binary_form=True)
+    except OSError:
+        return None
+
+
+def _answers_plain_http(address: tuple[str, int]) -> bool:
+    mark, answer = b"HTTP/", b""
+    try:
+        with socket.create_connection(address, timeout=_ANSWER_TIMEOUT_SEC) as connection:
+            connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            while len(answer) < len(mark) and (chunk := connection.recv(len(mark))):
+                answer += chunk
+    except OSError:
+        return False
+    return answer.startswith(mark)
 
 
 def how_to_stop(root: Path, address: str) -> str:

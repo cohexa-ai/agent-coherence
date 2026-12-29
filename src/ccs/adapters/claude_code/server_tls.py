@@ -73,6 +73,12 @@ def load_server_context(config: TlsServerConfig) -> ssl.SSLContext:
         return context
 
 
+def first_certificate(config: TlsServerConfig) -> bytes:
+    """The DER of the certificate a coordinator with ``config`` serves."""
+    with _opened(config.cert_file, "certificate", _WRITABLE_BY_OTHERS) as fd:
+        return _first_certificate(fd, config.cert_file)
+
+
 @contextlib.contextmanager
 def _opened(path: str, kind: str, refused_bits: int) -> Iterator[int]:
     """A descriptor of the regular file at ``path``, once none of

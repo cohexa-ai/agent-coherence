@@ -335,7 +335,8 @@ def ensure_coordinator_handle(
     - :class:`~ccs.core.exceptions.TlsConfigError` for a ``tls`` certificate or
       key it cannot serve with, and, before it creates or joins anything, for
       ``tls`` on a loopback ``bind_host``: a workspace's own clients speak
-      plain HTTP to its loopback coordinator.
+      plain HTTP to its loopback coordinator. A coordinator that already runs is
+      joined as it is, whatever it serves with.
     - :class:`RuntimeError` when the hook secret cannot be read or a thread
       cannot start.
 

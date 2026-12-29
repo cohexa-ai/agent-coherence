@@ -293,17 +293,15 @@ class TestFromEnvTlsPlumbing:
             8443,
             "s3cr3t",
             scheme="https",
-            env={"CCS_REMOTE_INSECURE": "1"},
+            env={},
         )
         assert ep.scheme == "https"
         assert ep.base_url == "https://10.0.0.5:8443"
 
     def test_resolve_remote_endpoint_defaults_preserve_http(self) -> None:
-        ep = resolve_remote_endpoint(
-            "10.0.0.5", 8080, "s3cr3t", env={"CCS_REMOTE_INSECURE": "1"}
-        )
+        ep = resolve_remote_endpoint("127.0.0.1", 8080, "s3cr3t", env={})
         assert ep.scheme == "http"
-        assert ep.base_url == "http://10.0.0.5:8080"
+        assert ep.base_url == "http://127.0.0.1:8080"
 
 
 # ===========================================================================
@@ -687,7 +685,7 @@ class TestFromEnvIntegration:
                 "s3cr3t",
                 scheme=cfg.scheme,
                 ca_file=cfg.ca_file,
-                env={"CCS_REMOTE_INSECURE": "1"},
+                env={},
             )
             assert ep.base_url == f"https://127.0.0.1:{srv.port}"
             assert cc.get(ep, "/status") == {"ok": True}
@@ -697,15 +695,15 @@ class TestFromEnvIntegration:
 
 
 # ===========================================================================
-# Regression: the cross-host demo's TLS resolution pattern (examples/cross_host/
-# main.py) must thread scheme/ca_file from from_env into resolve_remote_endpoint.
-# Pure-function (no socket) — pins the exact contract a review caught main.py
-# violating: an https routed host needs NO CCS_REMOTE_INSECURE ack.
+# Regression: the resolution pattern of examples/cross_host/main.py must thread
+# scheme/ca_file from from_env into resolve_remote_endpoint. Pure-function (no
+# socket) — pins the exact contract a review caught main.py violating: an https
+# routed host needs nothing else.
 # ===========================================================================
 
 
 class TestTlsSatisfiesGuardForRoutedHost:
-    def test_from_env_tls_routed_host_resolves_without_insecure_ack(self) -> None:
+    def test_from_env_tls_routed_host_resolves(self) -> None:
         cfg = RemoteCoordinatorConfig.from_env(
             env={
                 "CCS_REMOTE_COORDINATOR": "1",
@@ -716,7 +714,7 @@ class TestTlsSatisfiesGuardForRoutedHost:
         )
         assert cfg.scheme == "https"
         # Threaded (what main.py now does): the verified-TLS scheme satisfies the
-        # guard for a routed host with NO ack — resolves cleanly.
+        # guard for a routed host.
         ep = resolve_remote_endpoint(
             cfg.host, cfg.port, "s3cr3t", scheme=cfg.scheme, ca_file=cfg.ca_file, env={}
         )
@@ -725,7 +723,7 @@ class TestTlsSatisfiesGuardForRoutedHost:
 
     def test_dropping_the_scheme_thread_through_reproduces_the_bug(self) -> None:
         # The signature of the main.py bug: without scheme= the endpoint defaults
-        # to http, so a routed host without the ack is refused. This is exactly
+        # to http, so a routed host is refused. This is exactly
         # what a caller following the TLS docs would hit if the thread-through
         # were dropped — kept as a guard against regressing it.
         with pytest.raises(InsecureTransportRefused):
@@ -1112,10 +1110,10 @@ def test_a_routed_host_ignores_proxy_settings(
     # The no-proxy rule covers remote endpoints too, not only loopback: a proxy
     # that exempted loopback would still receive the bearer for a routed host.
     # 192.0.2.1 (TEST-NET-1) is never routed, so the direct attempt times out.
-    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy_recorder.port}")
+    monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{proxy_recorder.port}")
     monkeypatch.setattr(cc, "CLI_HTTP_TIMEOUT_SEC", 0.5)
-    _assert_a_stock_opener_uses_the_proxy(proxy_recorder, "http://192.0.2.1:8080/status")
-    ep = CoordinatorEndpoint(port=8080, bearer="s3cr3t", host="192.0.2.1")
+    _assert_a_stock_opener_uses_the_proxy(proxy_recorder, "https://192.0.2.1:8443/status")
+    ep = CoordinatorEndpoint(port=8443, bearer="s3cr3t", host="192.0.2.1", scheme="https")
     with pytest.raises(cc.CoordinatorUnavailable):
         cc.get(ep, "/status")
     assert proxy_recorder.connections == []
