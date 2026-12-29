@@ -37,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -1871,6 +1872,12 @@ class LivenessThresholds:
     transient_timeout: float
     heartbeat_timeout: float
     max_hold: float
+
+
+def is_store_threshold(value: object) -> bool:
+    """Whether a store that sweeps itself takes ``value`` as a threshold: a
+    finite number of at least one second, and not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value < math.inf
 
 
 @runtime_checkable

@@ -32,7 +32,6 @@ from __future__ import annotations
 import errno
 import io
 import logging
-import math
 import os
 import random
 import socket
@@ -59,7 +58,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
 from ccs.coordinator.liveness_clock import liveness_now
-from ccs.coordinator.registry_protocol import LivenessThresholds
+from ccs.coordinator.registry_protocol import LivenessThresholds, is_store_threshold
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
 from ccs.core.exceptions import BIND_CAUSE_CONFIG, BackendBindRefused
 
@@ -1153,13 +1152,18 @@ def _published_sweep_thresholds(cfg: LifecycleConfig) -> tuple[int | None, int |
 _SWEEP_THRESHOLD_SETTINGS = ("grant_heartbeat_timeout_sec", "grant_max_hold_sec", "transient_timeout_sec")
 
 
+def _is_waitable_interval(value: object) -> bool:
+    """Whether the sweep loop can wait ``value`` seconds between two passes."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= threading.TIMEOUT_MAX
+
+
 def _settings_that_stop_a_store_sweep(cfg: LifecycleConfig) -> tuple[str, ...]:
     """The settings, each with its value, that leave no sweep ending grants in
-    a Postgres store; empty when one does. The store takes only thresholds
-    that are finite and at least 1, and refuses each pass with any other. An
-    interval that is not above 0 starts no sweep, and an infinite one ends it."""
-    interval = () if 0 < cfg.sweep_interval_sec < math.inf else ("sweep_interval_sec",)
-    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if not 1 <= getattr(cfg, name) < math.inf)
+    a Postgres store; empty when one does. The store refuses each pass whose
+    thresholds :func:`is_store_threshold` does not accept. An interval that is
+    not above 0 starts no sweep, and one too long to wait for ends it."""
+    interval = () if _is_waitable_interval(cfg.sweep_interval_sec) else ("sweep_interval_sec",)
+    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if not is_store_threshold(getattr(cfg, name)))
     return tuple(f"{name} is {getattr(cfg, name)}" for name in interval + thresholds)
 
 

@@ -8,7 +8,6 @@ decided here from rows read earlier."""
 
 from __future__ import annotations
 
-import math
 from uuid import UUID
 
 from ccs.coordinator.postgres._connection import _ConnectionMixin
@@ -19,6 +18,7 @@ from ccs.coordinator.registry_protocol import (
     RECLAIM_TRIGGERS,
     SWEEP_NO_GRANT_TIME,
     LivenessThresholds,
+    is_store_threshold,
 )
 
 _CALL_CANDIDATES = "SELECT artifact_id, agent FROM {sch}.sweep_candidates(%s, %s, %s, %s)"
@@ -38,7 +38,7 @@ def _seconds(thresholds: LivenessThresholds) -> tuple[float, float, float]:
         "max_hold": thresholds.max_hold,
     }
     for name, value in values.items():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value < math.inf:
+        if not is_store_threshold(value):
             raise ValueError(f"{name} must be a finite number of at least 1 second, not {value!r}")
     return tuple(values.values())
 

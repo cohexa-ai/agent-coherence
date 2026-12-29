@@ -45,7 +45,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.adapters.base import CoherenceAdapterCore
-from ccs.adapters.claude_code import coordinator_server, fs_profile
+from ccs.adapters.claude_code import coordinator_server, fs_profile, lifecycle
 from ccs.adapters.claude_code.auth import load_secret
 from ccs.adapters.claude_code.backend_pin import (
     BackendPin,
@@ -1463,14 +1463,18 @@ _SWEEP_OFF: dict[str, tuple[str, float]] = {
     "transient_timeout": ("transient_timeout_sec", 0),
 }
 # On a Postgres store, also the values its sweep cannot use: it refuses a
-# threshold that is not finite, and no wait can last an infinite interval.
-_STORE_SWEEP_OFF: dict[str, tuple[str, float]] = {
+# threshold that is not a finite number, and no wait can last such an interval.
+_STORE_SWEEP_OFF: dict[str, tuple[str, float | None]] = {
     **_SWEEP_OFF,
     "interval_infinite": ("sweep_interval_sec", math.inf),
     "interval_nan": ("sweep_interval_sec", math.nan),
+    "interval_too_long_to_wait": ("sweep_interval_sec", 1e11),
+    "interval_none": ("sweep_interval_sec", None),
     "heartbeat_timeout_infinite": ("grant_heartbeat_timeout_sec", math.inf),
     "max_hold_infinite": ("grant_max_hold_sec", math.inf),
     "max_hold_nan": ("grant_max_hold_sec", math.nan),
+    "max_hold_none": ("grant_max_hold_sec", None),
+    "max_hold_bool": ("grant_max_hold_sec", True),
     "transient_timeout_nan": ("transient_timeout_sec", math.nan),
 }
 _A_DEAD_COORDINATORS_LINES = f"{_NO_SUCH_PID}\n65000\n"
@@ -1554,18 +1558,23 @@ def test_a_sqlite_start_serves_with_the_sweep_off(
 
 
 @pytest.mark.parametrize(
-    "settings",
+    ("settings", "reported"),
     [
-        {"sweep_interval_sec": 0, "grant_heartbeat_timeout_sec": None},
-        {"grant_max_hold_sec": math.inf},
+        ({"sweep_interval_sec": 0, "grant_heartbeat_timeout_sec": None}, (None, None)),
+        ({"grant_max_hold_sec": math.inf}, (600, math.inf)),
     ],
     ids=["sweep-off-and-no-timeout", "no-longest-hold"],
 )
 def test_a_sqlite_start_serves_with_settings_only_a_store_sweep_refuses(
-    settings: dict[str, float | None], select_backend: Callable[[str], None], tmp_path: Path
+    settings: dict[str, float | None],
+    reported: tuple[float | None, float | None],
+    select_backend: Callable[[str], None],
+    tmp_path: Path,
 ) -> None:
     select_backend(SQLITE_BACKEND)
-    handle = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(idle_shutdown_sec=0, **settings))
+    config = LifecycleConfig(idle_shutdown_sec=0, **settings)
+    assert lifecycle._published_sweep_thresholds(config) == reported
+    handle = ensure_coordinator_handle(tmp_path, config=config)
     try:
         assert handle is not None and handle.outcome is SpawnOutcome.BOUND
     finally:
