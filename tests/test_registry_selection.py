@@ -19,8 +19,11 @@ a test that starts a server sets the process's own through ``monkeypatch``.
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import re
@@ -37,12 +40,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from ccs.adapters.base import CoherenceAdapterCore
-from ccs.adapters.claude_code import coordinator_server, fs_profile
+from ccs.adapters.claude_code import coordinator_server, fs_profile, lifecycle
 from ccs.adapters.claude_code.auth import load_secret
 from ccs.adapters.claude_code.backend_pin import (
     BackendPin,
@@ -56,11 +59,21 @@ from ccs.adapters.claude_code.backend_pin import (
 )
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
-from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_handle, stop_coordinator
+from ccs.adapters.claude_code.lifecycle import (
+    LifecycleConfig,
+    SpawnOutcome,
+    ensure_coordinator_handle,
+    stop_coordinator,
+)
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.substrate import SubstrateCoordinatorSession
 from ccs.coordinator import backend_selection
-from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
+from ccs.coordinator.backend_contract import (
+    EFFECT_CLASSIFICATION,
+    MEMBER_CLASSIFICATION,
+    R18_LIVENESS_SOURCE,
+    LivenessSource,
+)
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
     SQLITE_BACKEND,
@@ -96,7 +109,7 @@ from ccs.core.exceptions import (
     CasRetryable,
     CoherenceError,
 )
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, EffectSettled
 from tests.coordinator import _pg_client_tools as pg_client_tools
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator._pg_client_tools import (
@@ -107,6 +120,7 @@ from tests.coordinator._pg_client_tools import (
     restore,
     scratch_database,
 )
+from tests.coordinator.test_postgres_provisioning import _kept_script
 from tests.workspace_pin_helpers import PINNED_STORE, pin_for
 
 _URL = "postgresql://app@db.invalid/ccs?sslmode=verify-full"
@@ -629,6 +643,7 @@ _DECLARATIONS = {
     "fold_index_profile": None,
     "complete": True,
     "is_principal_store_shared": False,
+    "liveness_record": R18_LIVENESS_SOURCE,
 }
 
 
@@ -772,6 +787,12 @@ _INCOMPLETE: dict[str, tuple[str, object]] = {
     "complete_one": ("complete", 1),
     "is_principal_store_shared_absent": ("is_principal_store_shared", _LEFT_OUT),
     "is_principal_store_shared_one": ("is_principal_store_shared", 1),
+    "liveness_record_absent": ("liveness_record", _LEFT_OUT),
+    "liveness_record_none": ("liveness_record", None),
+    "liveness_record_bare_source": ("liveness_record", LivenessSource.CALLER_TICKS),
+    "liveness_record_half_stated": (
+        "liveness_record", replace(R18_LIVENESS_SOURCE, survives_authority_failover=None),
+    ),
 }
 
 
@@ -1433,6 +1454,148 @@ def test_a_postgres_start_through_the_lifecycle_probes_its_disk_under_the_worksp
         stop_coordinator(tmp_path)
 
 
+# The settings that leave no sweep running, or one that ends nothing.
+_SWEEP_OFF: dict[str, tuple[str, float]] = {
+    "interval_zero": ("sweep_interval_sec", 0),
+    "interval_negative": ("sweep_interval_sec", -1),
+    "heartbeat_timeout": ("grant_heartbeat_timeout_sec", 0),
+    "max_hold": ("grant_max_hold_sec", 0),
+    "transient_timeout": ("transient_timeout_sec", 0),
+}
+# On a Postgres store, also the values its sweep cannot use: it refuses a
+# threshold that is not a finite number, and no wait can last such an interval.
+_STORE_SWEEP_OFF: dict[str, tuple[str, float | None]] = {
+    **_SWEEP_OFF,
+    "interval_infinite": ("sweep_interval_sec", math.inf),
+    "interval_nan": ("sweep_interval_sec", math.nan),
+    "interval_too_long_to_wait": ("sweep_interval_sec", 1e11),
+    "interval_none": ("sweep_interval_sec", None),
+    "heartbeat_timeout_infinite": ("grant_heartbeat_timeout_sec", math.inf),
+    "max_hold_infinite": ("grant_max_hold_sec", math.inf),
+    "max_hold_nan": ("grant_max_hold_sec", math.nan),
+    "max_hold_none": ("grant_max_hold_sec", None),
+    "max_hold_bool": ("grant_max_hold_sec", True),
+    "transient_timeout_nan": ("transient_timeout_sec", math.nan),
+}
+_A_DEAD_COORDINATORS_LINES = f"{_NO_SUCH_PID}\n65000\n"
+
+
+def _start_refused_with(root: Path, config: LifecycleConfig) -> BackendBindRefused:
+    try:
+        with pytest.raises(BackendBindRefused) as info:
+            ensure_coordinator_handle(root, config=config)
+    finally:
+        stop_coordinator(root)  # stops nothing unless the start served
+    return info.value
+
+
+def _lock_is_free(pid_file: Path) -> bool:
+    with pid_file.open("r+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("lines", ["", _A_DEAD_COORDINATORS_LINES], ids=["fresh", "after-a-dead-coordinator"])
+@pytest.mark.parametrize("case", _STORE_SWEEP_OFF)
+def test_postgres_start_refuses_disabled_sweep(
+    case: str, lines: str, select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    """Only the sweep ends the grant of an agent that went silent, so a store
+    several workspaces may use is not served without one. The refusal comes
+    before the coordinator is built, and leaves the lock and the pid file as
+    the start found them."""
+    setting, value = _STORE_SWEEP_OFF[case]
+    pid_file = tmp_path / ".coherence" / "server.pid"
+    pid_file.parent.mkdir(mode=0o700)
+    pid_file.write_text(lines)
+    select_backend(POSTGRES_BACKEND)
+
+    err = _start_refused_with(tmp_path, LifecycleConfig(**{setting: value}))
+
+    _assert_bind_refusal(err, BIND_CAUSE_CONFIG)
+    assert err.detail.count(f"{setting} is {value}") == 1 and "CCS_REGISTRY_URL" in err.detail
+    assert [other for other, _ in _SWEEP_OFF.values() if other != setting and other in err.detail] == []
+    assert pid_file.read_text() == lines and _lock_is_free(pid_file)
+    assert postgres_stub.constructed == [] and not pin_path(tmp_path).exists()
+
+
+def test_a_refused_start_names_every_setting_that_stops_the_sweep(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    err = _start_refused_with(tmp_path, LifecycleConfig(**dict(_SWEEP_OFF.values())))
+    assert [setting for setting, _ in _SWEEP_OFF.values() if setting not in err.detail] == []
+    assert postgres_stub.constructed == []
+
+
+def test_a_postgres_start_serves_at_the_smallest_settings_the_sweep_can_use(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    smallest = LifecycleConfig(
+        sweep_interval_sec=0.5, transient_timeout_sec=1, grant_heartbeat_timeout_sec=1, grant_max_hold_sec=1
+    )
+    handle = ensure_coordinator_handle(tmp_path, config=smallest)
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("case", _SWEEP_OFF)
+def test_a_sqlite_start_serves_with_the_sweep_off(
+    case: str, select_backend: Callable[[str], None], tmp_path: Path
+) -> None:
+    select_backend(SQLITE_BACKEND)
+    handle = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(idle_shutdown_sec=0, **dict([_SWEEP_OFF[case]])))
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("settings", "reported"),
+    [
+        ({"sweep_interval_sec": 0, "grant_heartbeat_timeout_sec": None}, (None, None)),
+        ({"grant_max_hold_sec": math.inf}, (600, math.inf)),
+    ],
+    ids=["sweep-off-and-no-timeout", "no-longest-hold"],
+)
+def test_a_sqlite_start_serves_with_settings_only_a_store_sweep_refuses(
+    settings: dict[str, float | None],
+    reported: tuple[float | None, float | None],
+    select_backend: Callable[[str], None],
+    tmp_path: Path,
+) -> None:
+    select_backend(SQLITE_BACKEND)
+    config = LifecycleConfig(idle_shutdown_sec=0, **settings)
+    assert lifecycle._published_sweep_thresholds(config) == reported
+    handle = ensure_coordinator_handle(tmp_path, config=config)
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_sweep_off_call_joins_the_postgres_coordinator_that_already_runs(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """The settings are the running coordinator's: a call that starts nothing
+    has no sweep to turn off."""
+    select_backend(POSTGRES_BACKEND)
+    started = ensure_coordinator_handle(tmp_path)
+    try:
+        joined = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(sweep_interval_sec=0))
+        assert started is not None and joined is not None
+        assert joined.outcome is SpawnOutcome.JOINED_SAME_PROCESS and joined.port == started.port
+    finally:
+        stop_coordinator(tmp_path)
+
+
 def _cannot_tell(reason: str) -> FoldProfileResult:
     return FoldProfileResult(profile="none", status="cannot_tell", reason=reason)
 
@@ -1840,7 +2003,7 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
         assert body["registry_backend"] == "postgres", tier
         # A literal, not the binding's constant: a schema move must be a
         # visible edit here, as it is in the SQLite bodies the corpus pins.
-        assert body["registry_schema_version"] == 2, tier
+        assert body["registry_schema_version"] == 3, tier
         assert "degraded" not in body, tier
     status, body = closed
     assert status == 200 and body["degraded"] is True, body
@@ -2019,6 +2182,102 @@ def test_the_guide_gives_the_query_the_live_test_reads_a_stores_id_with() -> Non
     guide = (Path(__file__).resolve().parents[1] / "docs" / "guide.md").read_text()
     query = _STORE_ID_SQL.format(schema="<schema>")
     assert " ".join(query.split()) + ";" in " ".join(guide.split())
+
+
+# --- live: a pinned start on its own store, upgraded -----------------------------
+
+
+def _pinned_at_version(store: AppRoleStore, version: int, root: Path) -> BackendPin:
+    """The store as an earlier build made it at ``version``, and ``root``
+    pinned to it. This build refuses such a store before it writes a pin, so
+    the pin is written here, with the id the store carries."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    script = _kept_script(version, store.schema, store.app_role)
+    store.run(f"DROP SCHEMA {store.schema} CASCADE", f"SET ROLE {store.owner_role}", script)
+    with psycopg.connect(store.owner_dsn) as conn:
+        (store_id,) = conn.execute(_STORE_ID_SQL.format(schema=store.schema)).fetchone()
+    return _pinned_to(root, store_id)
+
+
+def _upgrade_as_its_owner(store: AppRoleStore) -> None:
+    store.run(f"SET ROLE {store.owner_role}", provisioning.render_upgrade_sql(store.schema, store.app_role))
+
+
+_OPEN_KEY = "order-17"
+
+
+def _hold_a_file_and_begin_a_key(store: AppRoleStore, tenant: str) -> UUID:
+    """In a version-2 store: one agent holding ``CLAUDE.md``, its heartbeat
+    and grant stamped with the store's time now, so no sweep is due, and the
+    key it began and never settled. Returns the agent."""
+    agent, artifact = uuid4(), uuid4().hex
+    now = "floor(extract(epoch FROM clock_timestamp()))::bigint"
+    key_digest, empty = (hashlib.sha256(text).hexdigest() for text in (_OPEN_KEY.encode(), b"[]"))
+    store.run(
+        f"SET search_path = {store.schema}",
+        "INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash) "
+        f"VALUES ('{tenant}', '{artifact}', 'CLAUDE.md', 1, 0, 'h0')",
+        f"INSERT INTO anchor (tenant_id, artifact_id) VALUES ('{tenant}', '{artifact}')",
+        "INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation, granted_at_tick) "
+        f"VALUES ('{tenant}', '{artifact}', '{agent.hex}', 'EXCLUSIVE', 0, {now})",
+        f"INSERT INTO heartbeats (tenant_id, agent, last_tick) VALUES ('{tenant}', '{agent.hex}', {now})",
+        f"SELECT effect_begin_apply('{tenant}', '{_OPEN_KEY}', '{key_digest}', '{empty}', '{agent.hex}', '[]', "
+        f"'{empty}', 1.5, ARRAY[]::text[], ARRAY[]::text[], '[]'::jsonb)",
+    )
+    return agent
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_after_the_upgrade_serves_a_grant_and_settles_a_key_from_before_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A workspace pinned to a version-2 store is refused until the upgrade
+    is applied, and then starts on the same pin: the grant taken before is
+    still held, and the key begun before is settled by the agent that began
+    it."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        pin = _pinned_at_version(store, 2, tmp_path)
+        agent = _hold_a_file_and_begin_a_key(store, pin.tenant)
+        refused = _start_refused_with(tmp_path, LifecycleConfig())
+        _upgrade_as_its_owner(store)
+        handle = ensure_coordinator_handle(tmp_path)
+        try:
+            assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+            code, status = _status_tier_at(tmp_path, handle.port, "full")
+        finally:
+            stop_coordinator(tmp_path)
+        registry = open_selected_registry(read_backend_selection(), _arguments(tmp_path), tenant=pin.tenant)
+        try:
+            settled = registry.effect_settle(
+                _OPEN_KEY, settler=agent, settled_as="confirmed", evidence_digest="e" * 64, settled_at=2.5
+            )
+        finally:
+            registry.close()
+    assert refused.cause == BIND_CAUSE_STORE_REFUSED and "render_upgrade_sql" in refused.detail
+    assert (code, status["registry_schema_version"]) == (200, SCHEMA_VERSION)
+    assert [session["states"] for session in status["sessions"]] == [{"CLAUDE.md": "EXCLUSIVE"}]
+    assert isinstance(settled, EffectSettled) and settled.record.state == "confirmed"
+    assert read_pin(tmp_path) == pin
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_serves_once_its_version_1_store_is_upgraded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every step from the first version on, and the store is still the one
+    the pin names."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        pin = _pinned_at_version(store, 1, tmp_path)
+        _upgrade_as_its_owner(store)
+        assert _serve_one_read(tmp_path) == _FRESH_READ
+    assert read_pin(tmp_path) == pin
 
 
 def _a_tool_reporting(directory: Path, name: str, version_line: str) -> Path:

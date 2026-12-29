@@ -8,14 +8,14 @@ notices included."""
 
 from __future__ import annotations
 
-from ccs.coordinator.postgres._vocab import _format_functions, _format_tables
+from ccs.coordinator.postgres._vocab import SENTINEL_TENANT_ID, _format_functions, _format_tables
 
 _AGENT_TABLES_DDL = """\
--- Heartbeats: the highest tick each agent's callers sent, in the callers'
--- clock (the host's wall clock), never the server's. No foreign key: an agent
--- is not an artifact, so a removal leaves its heartbeat; a forget of the
--- agent removes it. The calling role may read this table: it holds no
--- secret, and every read names its tenant.
+-- Heartbeats: when each agent last sent one, in whole seconds of the store's
+-- clock, never a caller's. No foreign key: an agent is not an artifact, so a
+-- removal leaves its heartbeat; a forget of the agent removes it. The calling
+-- role may read this table: it holds no secret, and every read names its
+-- tenant.
 CREATE TABLE {sch}.heartbeats (
     tenant_id text NOT NULL,
     agent     text NOT NULL,
@@ -25,11 +25,11 @@ CREATE TABLE {sch}.heartbeats (
 );"""
 
 _AGENT_FUNCTIONS_DDL = """\
--- Keep the highest heartbeat tick an agent's callers sent: a lower tick, sent
--- late or by a caller whose clock runs behind, leaves the higher one. The
--- tick stored is the caller's, never the server's clock, since a sweep
--- compares it with a tick of its own. A missing agent or tick is refused
--- before anything is written.
+-- Stamp an agent's heartbeat with the store's clock, which is what a sweep
+-- compares it with. The caller's tick is ignored. The clock is read once the
+-- agent's row is held, so a heartbeat that waited behind another is never
+-- stamped earlier than it, and a stamp left ahead of the clock is replaced. A
+-- missing agent or tick is refused before anything is written.
 CREATE FUNCTION {sch}.record_heartbeat(
     p_tenant_id text,
     p_agent text,
@@ -46,14 +46,15 @@ BEGIN
         RAISE EXCEPTION 'ccs: no agent or tick for a heartbeat'
             USING ERRCODE = '{null_comparand}';
     END IF;
-    INSERT INTO heartbeats AS h (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, p_tick)
-        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = greatest(h.last_tick, excluded.last_tick);
+    INSERT INTO heartbeats (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, {store_clock})
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = {store_clock};
 END;
 $ccs$;
 
--- Record a reclamation's trigger and the caller's tick on one agent's row,
--- after the artifact's anchor. An artifact with no anchor, or an agent with
--- no row on it, changes nothing and raises nothing.
+-- Record a reclamation's trigger on one agent's row, stamped with the store's
+-- clock after the artifact's anchor. The caller's tick is ignored. An
+-- artifact with no anchor, or an agent with no row on it, changes nothing and
+-- raises nothing.
 CREATE FUNCTION {sch}.record_last_reclamation(
     p_tenant_id text,
     p_artifact_id text,
@@ -77,7 +78,7 @@ BEGIN
     IF NOT FOUND THEN
         RETURN;
     END IF;
-    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = p_tick
+    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = {store_clock}
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
 END;
 $ccs$;
@@ -94,7 +95,9 @@ $ccs$;
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
--- read, is never touched.
+-- read, is never touched here: the call leaves a mark, stamped with the
+-- store's clock, by which the sweep ends a SHARED one. The later stamp wins.
+-- The reserved tenant, which no sweep moves, gets no mark.
 CREATE FUNCTION {sch}.forget_agent(
     p_tenant_id text,
     p_agent text
@@ -144,6 +147,9 @@ BEGIN
     DELETE FROM heartbeats h WHERE h.tenant_id = p_tenant_id AND h.agent = p_agent;
     {lock_agent_notices}
     DELETE FROM pending_notices n WHERE n.tenant_id = p_tenant_id AND n.agent = p_agent;
+    INSERT INTO forgotten_agents AS f (tenant_id, agent, forgotten_at)
+        SELECT p_tenant_id, p_agent, {store_clock} WHERE p_tenant_id <> '{sentinel_tenant}'
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET forgotten_at = greatest(f.forgotten_at, excluded.forgotten_at);
     RETURN v_removed;
 END;
 $ccs$;"""
@@ -155,4 +161,4 @@ def render_agent_tables(sch: str) -> str:
 
 def render_agent_functions(sch: str) -> str:
     """The heartbeat, the reclamation record and the forget."""
-    return _format_functions(_AGENT_FUNCTIONS_DDL, sch)
+    return _format_functions(_AGENT_FUNCTIONS_DDL, sch, sentinel_tenant=SENTINEL_TENANT_ID)

@@ -20,6 +20,7 @@ import pytest
 
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
 from ccs.coordinator.registry import ArtifactRegistry
+from ccs.coordinator.registry_protocol import LivenessThresholds
 from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import STALE_READ_GENERATION_REASON, StaleReadGeneration
@@ -110,8 +111,9 @@ def _sweep_reclaim(reg, artifact_id, holder, *, tick: int) -> None:
     never heartbeats, so the sweep fires reclaim_heartbeat: owner_generation
     moves, the version does not."""
     reg.set_agent_state(artifact_id, holder, MESIState.EXCLUSIVE, trigger="write", tick=tick)
-    reclaimed = CoordinatorService(reg).enforce_stable_grant_timeouts(
-        current_tick=tick + 1, heartbeat_timeout_ticks=1, max_hold_ticks=1_000
+    reclaimed = CoordinatorService(reg).enforce_liveness(
+        current_tick=tick + 1,
+        thresholds=LivenessThresholds(transient_timeout=1_000, heartbeat_timeout=1, max_hold=1_000),
     )
     assert reclaimed == 1
 

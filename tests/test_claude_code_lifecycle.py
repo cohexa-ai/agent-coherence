@@ -14,6 +14,7 @@ import fcntl
 import http.client
 import multiprocessing as mp
 import os
+import random
 import select
 import shutil
 import signal
@@ -35,7 +36,7 @@ from typing import Optional
 import pytest
 
 import ccs
-from ccs.adapters.claude_code import coordinator_server, lifecycle, state_dir
+from ccs.adapters.claude_code import coordinator_server, foreign_write_detector, lifecycle, state_dir
 from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import (
@@ -1092,19 +1093,19 @@ def test_the_thresholds_are_withheld_exactly_when_the_service_refuses_them(
         assert published == (cfg.grant_heartbeat_timeout_sec, cfg.grant_max_hold_sec)
 
 
-class _OneSweepTick:
+class _SweepTicks:
     """The coordinator as :func:`lifecycle._sweep_loop` sees it, shutting down
-    after one tick. The loop reads ``shutting_down`` before its sleep and again
-    after it, then runs a tick; the third read is the first one after it."""
+    after ``ticks`` ticks. The loop reads ``shutting_down`` before its sleep
+    and again after it, then runs a tick: two reads a tick."""
 
-    def __init__(self, coordinator: CoordinatorHTTPServer) -> None:
+    def __init__(self, coordinator: CoordinatorHTTPServer, ticks: int = 1) -> None:
         self._coordinator = coordinator
-        self._reads = 0
+        self._reads_left = 2 * ticks
 
     @property
     def shutting_down(self) -> bool:
-        self._reads += 1
-        return self._reads > 2
+        self._reads_left -= 1
+        return self._reads_left < 0
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._coordinator, name)
@@ -1159,7 +1160,7 @@ def test_one_sweep_loop_tick_reclaims_a_stale_grant_exactly_when_status_reports_
 
         assert operator_view()[0]["states"] == {"plan.md": "EXCLUSIVE"}
 
-        lifecycle._sweep_loop(SimpleNamespace(coordinator=_OneSweepTick(entry.coordinator)), cfg)
+        lifecycle._sweep_loop(SimpleNamespace(coordinator=_SweepTicks(entry.coordinator)), cfg)
 
         row, reported = operator_view()
     finally:
@@ -1170,6 +1171,66 @@ def test_one_sweep_loop_tick_reclaims_a_stale_grant_exactly_when_status_reports_
     else:
         assert row["states"] == {"plan.md": "EXCLUSIVE"} and row["reclaimed"] == {}, row
         assert reported == (None, None)
+
+
+_REARM_TICKS = 40
+
+
+@pytest.fixture
+def driven_sweep(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
+    """What the real sweep loop did over ``_REARM_TICKS`` ticks: ``sleeps``,
+    what it asked for before each tick, and ``detections``, what it passed the
+    foreign-write pass. No time passes: the loop's own clock module is replaced,
+    so no other thread's sleep is touched."""
+    seen = SimpleNamespace(sleeps=[], detections=[], interval=8.0)
+    clock = SimpleNamespace(sleep=seen.sleeps.append, monotonic=time.monotonic, time=time.time)
+    monkeypatch.setattr(lifecycle, "time", clock)
+    monkeypatch.setattr(
+        foreign_write_detector, "run_detection_pass", lambda _coordinator, **kwargs: seen.detections.append(kwargs)
+    )
+    coordinator = CoordinatorHTTPServer(tmp_path, port=0)
+    try:
+        ticks = _SweepTicks(coordinator, _REARM_TICKS)
+        lifecycle._sweep_loop(SimpleNamespace(coordinator=ticks), replace(fast_cfg, sweep_interval_sec=seen.interval))
+    finally:
+        coordinator.shutdown()
+    return seen
+
+
+def test_sweeper_rearm_jitter_is_fresh(driven_sweep: SimpleNamespace) -> None:
+    """Coordinators started together do not keep sweeping together: each
+    sleep is a new draw between half the interval and all of it. Forty draws
+    also reach both halves of that range, so one that keeps to its top does
+    not pass."""
+    sleeps, interval = driven_sweep.sleeps, driven_sweep.interval
+    assert len(sleeps) == _REARM_TICKS
+    assert all(interval / 2 <= slept <= interval for slept in sleeps), sleeps
+    assert len(set(sleeps)) > _REARM_TICKS / 2, sleeps
+    assert min(sleeps) < 0.75 * interval < max(sleeps), sleeps
+
+
+def test_the_sweep_draws_do_not_follow_the_hosts_random_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The coordinator can run inside a program that seeds ``random``: two of
+    them must not sweep in step for it, and the program's own sequence must
+    not move."""
+    random.seed(7)
+    expected = random.random()
+    random.seed(7)
+    first = [lifecycle._next_sweep_delay(8.0) for _ in range(5)]
+    assert random.random() == expected
+    random.seed(7)
+    assert [lifecycle._next_sweep_delay(8.0) for _ in range(5)] != first
+
+
+def test_the_foreign_write_pass_is_sized_from_the_whole_interval(driven_sweep: SimpleNamespace) -> None:
+    """The longest sleep is the interval itself, so what the pass is given
+    does not follow the draw."""
+    interval = driven_sweep.interval
+    given = [(call["window_sec"], call["poll_budget_sec"], call["max_gap_sec"]) for call in driven_sweep.detections]
+    window = coordinator_server._SHARED_FOREIGN_DENY_LAG_WINDOW_SEC + interval
+    assert given == [(window, interval, 3 * interval)] * _REARM_TICKS
 
 
 def test_a_coordinator_built_without_lifecycle_holds_no_thresholds(
