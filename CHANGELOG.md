@@ -673,6 +673,12 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   adapters. On the last, `peer_mutated_since_read()` missed the later changes;
   it now returns `True` for them. `CCSStore` runs one call at a time and was not
   affected.
+- **An agent whose name several threads register at once reads what other agents
+  write.** Two of those threads could each set the agent up. It then read through
+  one setup while other agents' changes were announced to the other, so it kept
+  its first copy. A name is now set up once. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. `CCSStore` runs one call at a time and was not affected.
 - **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
   several threads acted as one agent, or another agent wrote under `eager` or
   `broadcast`, `make_content` could be given the new version of the agent's copy
