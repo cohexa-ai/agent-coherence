@@ -59,6 +59,9 @@ _REG = "tests.coordinator.test_postgres_registry"
 _PAR = "tests.coordinator.test_registry_parity"
 _SEL = "tests.test_registry_selection"
 _XPC = "tests.conformance.test_cross_process_coordinator"
+_TIER1 = "tests.conformance.test_pg_tier1"
+_LEGS = "tests.conformance.test_pg_three_leg_negative_controls"
+_FAN = "tests.conformance.test_pg_fan_in"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
 MUST_PASS = frozenset(
     {
@@ -394,6 +397,8 @@ MUST_PASS = frozenset(
         (_PAR, "test_a_reclamation_record_lands_on_a_present_row_and_a_missing_pair_is_a_no_op[postgres]"),
         (_PAR, "test_valid_holders_are_the_agents_not_invalid[postgres]"),
         (_REG, "test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses"),
+        (_REG, "test_forget_waits_for_a_notice_being_recorded_and_closes_no_cycle[committed]"),
+        (_REG, "test_forget_waits_for_a_notice_being_recorded_and_closes_no_cycle[rolled-back]"),
         (_REG, "test_a_null_liveness_argument_is_refused_before_any_write[forget-agent]"),
         (_REG, "test_a_null_liveness_argument_is_refused_before_any_write[heartbeat-agent]"),
         (_REG, "test_a_null_liveness_argument_is_refused_before_any_write[heartbeat-tick]"),
@@ -511,6 +516,7 @@ MUST_PASS = frozenset(
         (_REG, "test_a_reconnect_runs_both_bind_checks_again[insert_granted]"),
         (_REG, "test_a_call_after_close_is_refused"),
         (_REG, "test_two_coordinators_resolving_one_path_get_one_id"),
+        (_REG, "test_two_coordinators_waiting_on_one_new_name_get_one_id"),
         (_PAR, "test_artifacts_held_by_agent_filters_by_state[postgres]"),
         (_PAR, "test_a_prefix_lists_the_names_under_it_and_the_name_itself[postgres]"),
         (_PAR, "test_updated_at_is_a_float_and_none_for_an_unknown_artifact[postgres]"),
@@ -658,6 +664,25 @@ MUST_PASS = frozenset(
         (_XPC, "test_zombie_fence_version_unmoved_stale_read_generation_on_postgres"),
         (_XPC, "test_zombie_after_peer_commit_sees_version_mismatch_on_postgres"),
         (_XPC, "test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres"),
+        (_TIER1, "test_contenders_are_separate_processes"),
+        (_TIER1, "test_read_then_write_binding_is_caught"),
+        (_TIER1, "test_race_phantom_grant_insert_vs_committer[grant-first]"),
+        (_TIER1, "test_race_phantom_grant_insert_vs_committer[commit-first]"),
+        (_TIER1, "test_race_phantom_grant_insert_vs_committer[both-queued]"),
+        (_TIER1, "test_a_commit_cancelled_while_it_waits_for_the_anchor_moves_nothing"),
+        (_TIER1, "test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back"),
+        (_TIER1, "test_two_coordinators_can_both_be_told_a_file_is_free"),
+        (_TIER1, "test_a_handoff_through_a_second_coordinator_can_meet_the_givers_write"),
+        (_LEGS, "test_real_binding_passes_both_controls[version]"),
+        (_LEGS, "test_real_binding_passes_both_controls[fence]"),
+        (_LEGS, "test_real_binding_passes_both_controls[grant]"),
+        (_LEGS, "test_fence_only_mutant_loses_an_occ_update"),
+        (_LEGS, "test_cas_only_mutant_admits_reclaim_zombie"),
+        (_LEGS, "test_grantless_mutant_commits_over_a_live_grant"),
+        (_FAN, "test_n_sessions_one_artifact_exactly_one_winner[8]"),
+        (_FAN, "test_n_sessions_one_artifact_exactly_one_winner[16]"),
+        (_FAN, "test_fan_in_with_pessimistic_holder_all_losers_other_holder[EXCLUSIVE]"),
+        (_FAN, "test_fan_in_with_pessimistic_holder_all_losers_other_holder[MODIFIED]"),
         (_PROV, "test_effect_begin_apply_admits_once_and_answers_recorded_or_moved"),
         (_PROV, "test_effect_functions_refuse_malformed_input_and_write_nothing"),
         (_PROV, "test_effect_records_checks_refuse_rows_written_around_the_functions"),

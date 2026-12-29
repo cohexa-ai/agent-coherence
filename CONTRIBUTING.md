@@ -158,6 +158,9 @@ One more check, **Real Postgres**, runs on every pull request but is not
 required. It starts a Postgres server pinned by image digest and runs the
 `real_substrate` tests in `tests/adapters/test_coherent_row.py`,
 `tests/conformance/test_cross_process_coordinator.py`,
+`tests/conformance/test_pg_fan_in.py`,
+`tests/conformance/test_pg_three_leg_negative_controls.py`,
+`tests/conformance/test_pg_tier1.py`,
 `tests/conformance/test_tier_honesty.py`,
 `tests/coordinator/test_postgres_liveness.py`,
 `tests/coordinator/test_postgres_provisioning.py`,
@@ -181,10 +184,13 @@ and fail unless each is version 17, the server's own:
 docker run -d --name ccs-pg-local -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17.12-trixie
 until docker exec ccs-pg-local pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 python3 -m venv /tmp/ccs-pg-venv && /tmp/ccs-pg-venv/bin/pip install -e ".[dev,coherent-row]"
-CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py
+CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py
 python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```
+
+With that environment activated and `CCS_TEST_PG_DSN` set, `make conformance-pg`
+runs only the races between separate processes (about 20 seconds).
 
 To add a file to the job, name it in the job's pytest step and in the two
 lists that pin those files (`REAL_PG_FILES` in

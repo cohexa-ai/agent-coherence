@@ -675,6 +675,9 @@ jobs:
           --junitxml=real-postgres/junit.xml
           tests/adapters/test_coherent_row.py
           tests/conformance/test_cross_process_coordinator.py
+          tests/conformance/test_pg_fan_in.py
+          tests/conformance/test_pg_three_leg_negative_controls.py
+          tests/conformance/test_pg_tier1.py
           tests/conformance/test_tier_honesty.py
           tests/coordinator/test_postgres_liveness.py
           tests/coordinator/test_postgres_provisioning.py

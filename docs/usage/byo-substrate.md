@@ -449,6 +449,9 @@ starts a Postgres 17 server pinned by image digest, sets only
 pytest -m real_substrate -n 0 \
   tests/adapters/test_coherent_row.py \
   tests/conformance/test_cross_process_coordinator.py \
+  tests/conformance/test_pg_fan_in.py \
+  tests/conformance/test_pg_three_leg_negative_controls.py \
+  tests/conformance/test_pg_tier1.py \
   tests/conformance/test_tier_honesty.py \
   tests/coordinator/test_postgres_liveness.py \
   tests/coordinator/test_postgres_provisioning.py \
@@ -481,8 +484,12 @@ reads the run's JUnit report and fails the job unless:
   database, another schema or the same schema provisioned again, a pinned
   start on a store upgraded from schema version 1 or 2, and a store restored
   from a plain and a custom-format dump; see
-  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
-  cross-process coordinator cases run with the coordinator's state in Postgres;
+  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), five
+  cross-process coordinator cases run with the coordinator's state in Postgres,
+  and the races between separate processes, each with its own connection:
+  commits off one version, a commit against a new write grant, 8 and 16 sessions
+  on one artifact, and a control for each check of the commit decision, where a
+  store without that check admits the write the real one refuses;
 - **three tests skipped, each for its own reason:** the limited-role trigger
   test, which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and
   also lacks the table fixture it would need to pass with one:
