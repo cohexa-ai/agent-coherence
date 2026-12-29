@@ -82,6 +82,15 @@ gives each command.
   `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
   also run the new `assert_liveness_is_backend_sourced`, which takes grants and
   sweeps from a process whose clock is an hour out.
+- **The Postgres registry says what it does and what nobody checked.** The class
+  attribute `tier_record` on
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` can be read
+  without a store. It states the isolation level, the row that puts commits to
+  one file in order, the order in which a commit is refused, the timeouts of one
+  statement, the server settings that a commit's survival of a crash rests on,
+  and one provisional measurement with its setup. Its `exemptions` list what is
+  missing or was not tested. The types are in `ccs.coordinator.backend_contract`.
+  A backend of your own needs no such record.
 - **The conformance kit can race two connections to a database server.** It gave
   a backend with no store file one handle, whose own lock kept two writers apart,
   so a commit that reads and then writes could pass. A factory whose every call
@@ -127,6 +136,9 @@ gives each command.
   reason, are the store's clock**, where they were the coordinator host's. So is
   `tick` in the sweep's log line, which has none when the store's clock could
   not be read. On SQLite nothing changes.
+- **The backend contract names two constructions that look like the one atomic
+  step and are not:** one `UPDATE` guarded by the version, and a merge. It also
+  no longer says that a closed Postgres registry reconnects: it refuses the call.
 - **Sweep passes are spaced at random.** Each wait is between half of
   `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
   that started together do not keep reading one store together. A pass is never
