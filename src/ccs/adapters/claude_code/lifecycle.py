@@ -57,6 +57,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
+from ccs.coordinator.liveness_clock import liveness_now
 from ccs.coordinator.registry_protocol import LivenessThresholds
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
 from ccs.core.exceptions import BIND_CAUSE_CONFIG, BackendBindRefused
@@ -1206,13 +1207,26 @@ def _start_background_threads(entry: _SpawnedEntry, cfg: LifecycleConfig) -> Non
         idle_thread.start()
 
 
+def _sweep_time(coordinator: CoordinatorHTTPServer, now_tick: int) -> int | None:
+    """The time the sweep's log lines carry, on the clock ``/status`` shows a
+    reclaim's time on, or ``None`` when the store could not say. Best-effort:
+    a line without a time costs less than a sweep that did not run."""
+    try:
+        return int(liveness_now(coordinator.registry, now_tick))
+    except Exception as exc:  # noqa: BLE001 — a log field, best-effort
+        logger.debug("sweep: the store's clock could not be read: %s", exc)
+        return None
+
+
 def _report_sweep_reclaims(
     coordinator: CoordinatorHTTPServer,
     reclaims: list[tuple[UUID, UUID, str]],
-    now_tick: int,
+    swept_at: int | None,
 ) -> None:
     """Count and log each reclaim the sweep landed (#195). Best-effort per
-    entry: a failure for one never skips the rest, and never raises."""
+    entry: a failure for one never skips the rest, and never raises. With no
+    ``swept_at`` the line names no time."""
+    at_tick = "" if swept_at is None else f" tick={swept_at}"
     for artifact_id, agent_id, trigger in reclaims:
         try:
             coordinator.record_sweep_reclaim(trigger)
@@ -1226,9 +1240,9 @@ def _report_sweep_reclaims(
         # The agent id is the non-reversible uuid5 /status already publishes
         # (R6): no session id, no session name, in the log line either.
         logger.warning(
-            "sweep reclaimed grant: trigger=%s tick=%d agent_id=%s artifact=%s",
+            "sweep reclaimed grant: trigger=%s%s agent_id=%s artifact=%s",
             trigger,
-            now_tick,
+            at_tick,
             agent_id,
             label,
         )
@@ -1290,7 +1304,10 @@ def _sweep_stable_grants(
     # raising (a store error mid-walk) leaves the earlier reclaims durable.
     # They are counted and logged on the way out all the same; otherwise the
     # tick reads as quiet in exactly the case an operator most needs it not
-    # to. The exception still propagates to the caller unchanged.
+    # to. The exception still propagates to the caller unchanged. The time is
+    # read before the sweep, so a store that fails during it cannot leave the
+    # report waiting on that store.
+    swept_at = _sweep_time(coordinator, now_tick)
     try:
         reclaimed = coordinator.service.enforce_liveness(
             current_tick=now_tick,
@@ -1302,7 +1319,7 @@ def _sweep_stable_grants(
             on_reclaim=_on_reclaim,
         )
     finally:
-        _report_sweep_reclaims(coordinator, reclaims, now_tick)
+        _report_sweep_reclaims(coordinator, reclaims, swept_at)
     return reclaimed
 
 

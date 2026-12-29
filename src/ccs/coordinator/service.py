@@ -124,8 +124,8 @@ from ccs.core.types import (
     WorkspaceRestoreWrite,
 )
 
-from .backend_contract import LivenessSource
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
+from .liveness_clock import liveness_store, stamps_are_caller_ticks
 from .registry_protocol import (
     RELEASE_TRIGGER,
     SWEEP_NO_GRANT_TIME,
@@ -148,13 +148,6 @@ from .sqlite_registry import row_registration
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
 
 logger = logging.getLogger(__name__)
-
-# What a registry whose store sweeps must answer to, read off the protocol so a
-# method added there is looked for here.
-_LIVENESS_SWEEP_METHODS: tuple[str, ...] = tuple(
-    name for name in vars(LivenessSweepStore) if not name.startswith("_")
-)
-
 
 def _log_missing_grant_time(artifact_id: UUID, agent_id: UUID) -> None:
     logger.warning(
@@ -2854,6 +2847,8 @@ class CoordinatorService:
             }
             reclamation = self.registry.get_last_reclamation(agent_id, artifact_id)
             if reclamation is not None:
+                # On the clock the registry's stamps are on: the store's own
+                # where the store keeps the time.
                 trigger, reclaimed_at_tick = reclamation
                 raise CommitNotAllowed(
                     f"commit_not_allowed agent={agent_id} artifact={artifact_id} "
@@ -4593,7 +4588,7 @@ class CoordinatorService:
             LivenessSourceMismatch: the registry says its store keeps the time
                 and does not offer the store's sweep. Nothing was swept.
         """
-        if self._stamps_are_caller_ticks():
+        if stamps_are_caller_ticks(self.registry):
             self.enforce_transient_timeouts(current_tick=current_tick, timeout_ticks=thresholds.transient_timeout)
             return self.enforce_stable_grant_timeouts(
                 current_tick=current_tick,
@@ -4601,46 +4596,14 @@ class CoordinatorService:
                 max_hold_ticks=thresholds.max_hold,
                 on_reclaim=on_reclaim,
             )
-        return self._sweep_in_the_store(self._liveness_store(), thresholds, on_reclaim)
-
-    def _stamps_are_caller_ticks(self) -> bool:
-        """Whether the registry's stamps are its callers' ticks, as every
-        registry's are that does not declare otherwise. Read from the instance,
-        so a proxy that delegates attributes answers for what it wraps."""
-        record = self._registry_attribute("liveness_record")
-        return getattr(record, "source", None) is not LivenessSource.BACKEND_SOURCED
-
-    def _registry_attribute(self, name: str) -> object:
-        """``name`` as the registry instance has it, or ``None`` when it has
-        none. A read that fails says neither, so it is a mismatch: sweeping by
-        the wrong clock would be a guess."""
-        try:
-            return getattr(self.registry, name, None)
-        except Exception as exc:
-            raise LivenessSourceMismatch(
-                f"cannot tell how the registry in use ({type(self.registry).__name__}) keeps the time: "
-                f"reading its {name} failed"
-            ) from exc
+        return self._sweep_in_the_store(liveness_store(self.registry), thresholds, on_reclaim)
 
     def _require_caller_ticks(self, sweep: str) -> None:
-        if not self._stamps_are_caller_ticks():
+        if not stamps_are_caller_ticks(self.registry):
             raise LivenessSourceMismatch(
                 f"{sweep} compares stamps with a caller's tick, and the store of the registry in use "
                 f"({type(self.registry).__name__}) keeps the time: call enforce_liveness"
             )
-
-    def _liveness_store(self) -> LivenessSweepStore:
-        """The registry as a store that sweeps itself, or
-        :class:`LivenessSourceMismatch` before any call reaches it. Each method
-        is looked up on the instance: a runtime protocol's ``isinstance`` looks
-        past a proxy's ``__getattr__`` on Python 3.12 and later."""
-        missing = [name for name in _LIVENESS_SWEEP_METHODS if not callable(self._registry_attribute(name))]
-        if missing:
-            raise LivenessSourceMismatch(
-                f"the store of the registry in use ({type(self.registry).__name__}) keeps the time, and the "
-                f"registry does not offer its sweep: {', '.join(missing)} missing"
-            )
-        return self.registry
 
     def _sweep_in_the_store(
         self,

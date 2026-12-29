@@ -909,6 +909,10 @@ MUST_PASS = frozenset(
         (_LIVE, "test_a_mark_and_the_reads_it_ends_belong_to_one_tenant"),
         (_LIVE, "test_forgetting_twice_keeps_the_later_stamp"),
         (_LIVE, "test_a_refused_forget_leaves_no_mark_and_a_heartbeat_does_not_clear_one"),
+        (_LIVE, "test_the_operator_view_and_the_sweeps_log_are_on_the_stores_clock[host-behind]"),
+        (_LIVE, "test_the_operator_view_and_the_sweeps_log_are_on_the_stores_clock[host-ahead]"),
+        (_LIVE, "test_the_hooks_and_the_detection_pass_judge_a_write_in_flight_by_the_stores_clock[host-behind]"),
+        (_LIVE, "test_the_hooks_and_the_detection_pass_judge_a_write_in_flight_by_the_stores_clock[host-ahead]"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

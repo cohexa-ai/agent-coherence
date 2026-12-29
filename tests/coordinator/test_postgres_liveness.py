@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -44,11 +45,14 @@ from ccs.coordinator.registry_protocol import (
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable, CommitNotAllowed, ForgetRefused
 from ccs.core.states import MESIState, TransientState
+from ccs.core.substrate import sha256_hex
 from ccs.core.types import CommitAllEntry, ConflictDetail
 from tests.conformance import pg_spike_sql
-from tests.coordinator._pg_app_role import app_role_store
+from tests.coordinator._pg_app_role import app_role_store, owner_dsn
 from tests.coordinator.test_postgres_provisioning import _kept_script
 from tests.coordinator.test_postgres_registry import _wait_or_return
+from tests.pid_lock_helpers import write_coordinator_pid_file
+from tests.test_registry_selection import _folds_no_names, _hold_the_workspace_lock, _select_store
 
 _SCHEMA = "ccs_live_it"
 _TENANT = "tenant_one"
@@ -1108,3 +1112,146 @@ def test_the_sweep_loop_reclaims_the_silent_holder_and_keeps_the_beating_one(sto
         assert _pair(conn, *beating)[:3] == ("EXCLUSIVE", 0, None)
     assert counted == ["reclaim_heartbeat"]
     assert agents.peek_preemption_notice(silent[1], silent[0])[0] == coordinator_server.SWEEP_RECLAMATION_PREEMPTER_ID
+
+
+# --- live: a coordinator whose own clock is wrong --------------------------------------
+
+
+_HOUR, _DAY = 3_600, 86_400
+_ON_DISK = b"v1\nbytes nobody committed\n"
+# Two files the coordinator denies reads of, and two it only warns about.
+_STRICT_FILES = ("data/strict/active.md", "data/strict/quiet.md")
+_WARN_FILES = ("data/active.md", "data/quiet.md")
+
+
+@dataclass(frozen=True)
+class _Served:
+    """A coordinator serving from a real store, on a host whose clock is
+    ``skew`` seconds off the store's."""
+
+    server: object
+    store: object
+    tenant: str
+    skew: int
+
+    @contextmanager
+    def owner(self) -> Iterator:
+        import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+        with psycopg.connect(self.store.owner_dsn, autocommit=True) as conn:
+            yield conn
+
+    def ask(self, route: str, path: str, **body: object) -> dict:
+        from ccs.cli._coherence_client import post, resolve_endpoint  # noqa: PLC0415
+
+        return post(resolve_endpoint(self.server.coordinator_root), route, {"session_id": str(uuid4()), "path": path, **body})
+
+    def status(self) -> dict:
+        from ccs.cli._coherence_client import get, resolve_endpoint  # noqa: PLC0415
+
+        operator = {"Coherence-Local-Operator": "true"}
+        return get(resolve_endpoint(self.server.coordinator_root), "/status?detail=full", extra_headers=operator)
+
+    def peer_writing(self, path: str, beat_age: int) -> UUID:
+        """``path`` recorded, other bytes on disk, and a peer that took it for
+        a write and last sent a heartbeat ``beat_age`` seconds ago."""
+        recorded = (self.server.coordinator_root / path).read_bytes()
+        assert self.ask("/hooks/pre-read", path, content_hash=sha256_hex(recorded))["status"] == "fresh"
+        (self.server.coordinator_root / path).write_bytes(_ON_DISK)
+        artifact, peer = self.server.registry.lookup_artifact_id_by_name(path), uuid4()
+        self.server.registry.set_agent_state(artifact, peer, MESIState.EXCLUSIVE, trigger="write", tick=0)
+        with self.owner() as conn:
+            conn.execute(
+                f"INSERT INTO {self.store.schema}.heartbeats (tenant_id, agent, last_tick) "
+                f"VALUES (%s, %s, {_CLOCK} - %s::bigint)",
+                (self.tenant, peer.hex, beat_age),
+            )
+        return artifact
+
+
+@pytest.fixture(params=[-2 * _DAY, 2 * _DAY], ids=["host-behind", "host-ahead"])
+def served(request, tmp_path, monkeypatch) -> Iterator[_Served]:
+    """The coordinator over a git workspace, both of its clocks shifted."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    from ccs.adapters.claude_code import coordinator_server, hook_payloads  # noqa: PLC0415
+    from ccs.adapters.claude_code.backend_pin import read_pin  # noqa: PLC0415
+
+    _hold_the_workspace_lock(tmp_path)
+    (tmp_path / ".coherence/tracked.yaml").write_text("- data/**\n")
+    (tmp_path / ".coherence/strict_mode.yaml").write_text("- data/strict/**\n")
+    (tmp_path / "data/strict").mkdir(parents=True)
+    for path in (*_STRICT_FILES, *_WARN_FILES):
+        (tmp_path / path).write_bytes(b"v1\n")
+    identity = ("-c", "user.email=t@example.com", "-c", "user.name=t")
+    for command in (("init", "-q"), ("add", "data"), (*identity, "commit", "-qm", "seed")):
+        subprocess.run(["git", "-C", str(tmp_path), *command], check=True, capture_output=True)
+    shifted = int(time.time()) + request.param
+    monkeypatch.setattr(coordinator_server, "monotonic_seconds", lambda: shifted)
+    monkeypatch.setattr(hook_payloads, "now_unix", lambda: float(shifted))
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        server = coordinator_server.CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+        try:
+            server.serve_in_thread()
+            write_coordinator_pid_file(tmp_path / ".coherence", server.port, pid=os.getpid())
+            yield _Served(server, store, read_pin(tmp_path).tenant, request.param)
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.real_substrate
+def test_the_operator_view_and_the_sweeps_log_are_on_the_stores_clock(served, caplog) -> None:
+    """The view names the store's time, and lists a row that has only a
+    reclaim for a day by it. The sweep logs the same clock."""
+    from ccs.adapters.claude_code import lifecycle  # noqa: PLC0415
+
+    config = replace(lifecycle.LifecycleConfig(), transient_timeout_sec=600, grant_heartbeat_timeout_sec=600)
+    schema = served.store.schema
+    with served.owner() as conn:
+        silent = [_seed(conn, _Row(beat_age=_OLD, tenant=served.tenant), schema) for _ in range(2)]
+        before = _clock(conn)
+        with caplog.at_level(logging.WARNING, logger="ccs.adapters.claude_code.lifecycle"):
+            assert lifecycle._sweep_stable_grants(served.server, config, int(time.time()) + served.skew) == 2
+        conn.execute(
+            f"UPDATE {schema}.agent_states SET last_reclaim_tick = last_reclaim_tick - %s WHERE tenant_id = %s AND agent = %s",
+            (_DAY + _HOUR, served.tenant, silent[1][1].hex),
+        )
+        body = served.status()
+        after = _clock(conn)
+
+    logged = [int(tick) for tick in re.findall(r"sweep reclaimed grant: .*? tick=(\d+) ", caplog.text)]
+    assert len(logged) == 2 and all(before <= tick <= after for tick in logged), logged
+    assert type(body["store_clock_unix_ts"]) is int and before <= body["store_clock_unix_ts"] <= after
+    listed = {row["agent_id"]: row["reclaimed"] for row in body["sessions"]}
+    (cause,) = listed[str(silent[0][1])].values()
+    assert cause["trigger"] == "reclaim_heartbeat" and before <= cause["reclaimed_at_unix_ts"] <= after
+    assert str(silent[1][1]) not in listed
+
+
+@pytest.mark.real_substrate
+def test_the_hooks_and_the_detection_pass_judge_a_write_in_flight_by_the_stores_clock(served) -> None:
+    """A peer whose heartbeat the store has not yet seen grow old explains bytes
+    nobody committed, and one an hour quiet does not."""
+    from ccs.adapters.claude_code.foreign_write_detector import run_detection_pass  # noqa: PLC0415
+
+    # An hour ahead rather than now, so no slow run lets it fall quiet.
+    ages = (-_HOUR, _HOUR)
+    artifacts = [
+        served.peer_writing(path, age) for files in (_STRICT_FILES, _WARN_FILES) for path, age in zip(files, ages, strict=True)
+    ]
+    counted = run_detection_pass(
+        served.server, now_unix=time.time() + served.skew, window_sec=10.0, poll_budget_sec=30.0, stat_cache={},
+        reported_faults=set(), tick_clock={}, max_gap_sec=1_000_000.0,
+    )
+    denials = [
+        served.ask("/hooks/pre-read", path, content_hash=sha256_hex(_ON_DISK))["hookSpecificOutput"]["permissionDecisionReason"]
+        for path in _STRICT_FILES
+    ]
+    edits = [served.ask("/hooks/pre-edit", path) for path in _WARN_FILES]
+
+    assert counted == 4
+    outcomes = served.server.registry.foreign_write_totals()
+    assert [outcomes[artifact] for artifact in artifacts] == [{"lag_suppressed": 1}, {"foreign": 1}] * 2
+    assert ["another agent is writing" in reason for reason in denials] == [True, False], denials
+    assert [edit.get("disk_differs", False) for edit in edits] == [False, True], edits
