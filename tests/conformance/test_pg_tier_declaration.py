@@ -7,12 +7,21 @@ A declaration is only worth something if a change to it is noticed, so one test
 compares the whole record with a literal: a field added, removed or changed
 fails there. Others tie a field to the code it describes. None needs a
 database.
+
+What only a server can prove shows up here as a skip that names its tests. A
+plain ``pytest -q`` leaves those tests out, with ``CCS_TEST_PG_DSN`` set or
+not, and says nothing about them.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import runpy
+import subprocess
+import sys
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +29,7 @@ from ccs.coordinator.backend_contract import LivenessSource, Tier
 from ccs.coordinator.postgres._connection import _SQL_BIND_CHECK
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
 from ccs.core.substrate import DurabilityRegime
+from ccs.testing.process_harness import ProcessRaceHarness
 from tests.conformance import _pg_races as races
 from tests.test_ci_workflow_structure import REAL_PG_IMAGE
 
@@ -232,3 +242,84 @@ def test_nothing_holds_the_server_to_the_declared_durability_facts() -> None:
     }
     for function in ("commit_cas", "commit_cas_if_basis", "commit_all", "set_artifact_and_content"):
         assert "synchronous_commit" not in races.shipped_function(function, "ccs_legs")
+
+
+# --- what only a server can prove ---------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RACES = "tests/conformance/test_pg_tier1.py"
+_FAN_IN = "tests/conformance/test_pg_fan_in.py"
+_LEGS = "tests/conformance/test_pg_three_leg_negative_controls.py"
+_REGISTRY = "tests/coordinator/test_postgres_registry.py"
+_SHARED = "tests/coordinator/test_registry_parity.py"
+
+_PROVED_ON_A_SERVER = {
+    "one-winner-among-processes": (
+        f"{_RACES}::test_contenders_are_separate_processes",
+        f"{_FAN_IN}::test_n_sessions_one_artifact_exactly_one_winner",
+    ),
+    "a-holder-refuses-every-other-commit": (
+        f"{_FAN_IN}::test_fan_in_with_pessimistic_holder_all_losers_other_holder",
+    ),
+    "a-grant-lands-during-a-commit": (f"{_RACES}::test_race_phantom_grant_insert_vs_committer",),
+    "a-call-that-waited-is-judged-after-the-wait": (
+        f"{_RACES}::test_a_call_that_waited_for_a_preemption_is_judged_after_it",
+    ),
+    "a-basis-is-compared-inside-the-commit": (
+        f"{_SHARED}::test_peer_cannot_land_between_basis_compare_and_commit",
+        f"{_SHARED}::test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres",
+    ),
+    "a-reclaimed-writer-is-refused": (f"{_LEGS}::test_real_binding_passes_both_controls",),
+    "the-order-of-refusals": (
+        f"{_REGISTRY}::test_commit_cas_corruption_outranks_a_holder",
+        f"{_REGISTRY}::test_commit_cas_grant_leg_outranks_the_fence",
+    ),
+    "a-given-up-grant-moves-the-generation": (
+        f"{_SHARED}::test_epoch_moves_on_voluntary_release",
+        f"{_SHARED}::test_epoch_moves_on_handoff",
+    ),
+    "a-cancelled-commit-moves-nothing": (
+        f"{_RACES}::test_a_commit_cancelled_while_it_waits_for_the_anchor_moves_nothing",
+        f"{_RACES}::test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back",
+    ),
+    "the-stores-clock-decides-who-is-alive": (
+        f"{_SHARED}::test_no_callers_clock_decides_who_is_alive_on_postgres",
+    ),
+}
+
+
+def _must_pass() -> set[str]:
+    """The tests the Real Postgres job must pass, without their parameters."""
+    guard = runpy.run_path(str(_REPO_ROOT / "tools" / "real_postgres_guard.py"))
+    return {f"{module.replace('.', '/')}.py::{name.partition('[')[0]}" for module, name in guard["MUST_PASS"]}
+
+
+@pytest.mark.parametrize(("claim", "tests"), _PROVED_ON_A_SERVER.items(), ids=_PROVED_ON_A_SERVER)
+def test_a_claim_only_a_server_proves_is_exempt(claim: str, tests: tuple[str, ...]) -> None:
+    """Never passes. It fails when the Real Postgres job does not have to pass
+    a test named for the claim, and skips otherwise."""
+    unproved = set(tests) - _must_pass()
+    assert tests and not unproved, f"the Real Postgres job does not prove {claim}: {sorted(unproved)}"
+    harness = ProcessRaceHarness()
+    harness.declare_exemption(
+        subject=PostgresArtifactRegistry.__name__,
+        clause=claim,
+        reason=f"not proved here; set CCS_TEST_PG_DSN and run pytest -m real_substrate {' '.join(tests)}",
+    )
+    pytest.skip(harness.report()[0])
+
+
+def test_a_plain_run_passes_no_such_claim() -> None:
+    """Not with the variable set either, since the default selection leaves
+    the live tests out all the same."""
+    claims = f"{__file__}::{test_a_claim_only_a_server_proves_is_exempt.__name__}"
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-n", "0", "-p", "no:cacheprovider", "--color=no", claims],
+        cwd=_REPO_ROOT,
+        env={**os.environ, "CCS_TEST_PG_DSN": "postgresql://unused"},
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert run.stdout.splitlines()[-1].startswith(f"{len(_PROVED_ON_A_SERVER)} skipped"), run.stdout + run.stderr

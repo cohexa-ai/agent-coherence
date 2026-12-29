@@ -193,6 +193,11 @@ docker rm -f ccs-pg-local
 20 seconds. It needs the same server still running, that environment activated
 and `CCS_TEST_PG_DSN` exported.
 
+A plain `pytest -q` leaves all of these tests out. What only a server can show
+about the Postgres registry is counted there as skipped, and `pytest -q -rs`
+prints each such claim with the tests that prove it
+(`tests/conformance/test_pg_tier_declaration.py`).
+
 To add a file to the job, name it in the job's pytest step and in the two
 lists that pin those files (`REAL_PG_FILES` in
 `tests/test_ci_workflow_structure.py`, `JOB_FILES` in
