@@ -42,10 +42,13 @@ _MISSING_COMPARAND_DETAIL = (
     "swg_reacquire, then swg_read every file you decided from (a reacquire of one ends the grant "
     "on the others), re-decide from those bytes, and gate each file with both comparands its read "
     "returned. If owner_generation is still null, the coordinator cannot confirm the grant: do not "
-    "take the action; report it, and name both possible causes: the file was changed outside the "
+    "take the action; report it, and name the possible causes, which no swg_reacquire clears: the "
+    "file is at version 0, so it is not managed; it is not managed and was changed outside the "
     "coordinator, which one swg_write of its content, once checked, clears; or the coordinator does "
     "not report what the gate needs, as one from before 0.17.0 until it is restarted on the "
-    "installed version, or the Claude Code plugin's own."
+    "installed version, or the Claude Code plugin's own. Above version 0, another agent may instead "
+    "have written the file again after your swg_reacquire: before you report it, repeat from the "
+    "swg_reacquire, at most twice more."
 )
 
 
@@ -276,6 +279,9 @@ def test_gate_refuses_a_missing_authority_comparand_as_an_agent_error(
         assert res.structuredContent["recover"] == "reread"
         assert res.structuredContent["retryable"] is False
         assert res.structuredContent["detail"] == _MISSING_COMPARAND_DETAIL
+        # The refused read hands control back to a step that names either word,
+        # and a host may show this detail with nothing to tell it from a step.
+        assert [_MISSING_COMPARAND_DETAIL.count(word) for word in ("stale_view", "swg_status")] == [0, 0]
     finally:
         stop_coordinator(tmp_path)
 

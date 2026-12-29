@@ -1316,7 +1316,7 @@ pip install "agent-coherence[mcp]"
 
 The thirteen tools and the HTTP effect fence are listed, with every answer each one gives, in the [MCP server section](#stale-write-guard-fs-mcp-server).
 
-The server binds one workspace per session (`SWG_ROOT`, defaulting to its working directory; the whole workspace is guarded unless `SWG_MANAGED` — a comma-separated glob list — narrows it), rejects path traversal and any access to the coordinator's own state directory, and fails closed on IO errors. `SWG_ON_HELD=refuse` is opt-in refuse mode: `swg_write` then refuses a managed file another agent holds instead of taking it, and its refusal tells the agent how to wait; unset, it takes the file as before. A refuse-mode server whose coordinator cannot refuse prints one line and exits `2` rather than start ([details](#stale-write-guard-fs-mcp-server)). Denials come back as typed, machine-readable payloads — an agent can parse `recover: reacquire` and self-heal instead of retrying blindly. If the coordinator stops answering, every tool call answers `coordinator_unavailable` with `recover: stop_and_report`: the agent stops, writes nothing by another route, and reports that the server must be restarted ([details](#when-the-coordinator-does-not-answer)); in refuse mode the restarted server's writes can be refused by the old run's holds for about 10 minutes, or up to 30 on the Claude Code plugin's coordinator. If it fails while answering a read, or while releasing the write grant an earlier `swg_write` left held, the call answers `coordinator_failed`: the agent tries once more, then stops and reports; a write whose commit gets that answer, or an HTTP 5xx, may have landed, so it answers `commit_unconfirmed`, with `recover: write_again` for `swg_write`, whose bytes are already on disk ([details](#when-the-coordinator-answers-with-a-failure)). An agent gives a file back as soon as it finishes writing it with `swg_release`, and when the host ends the server normally, it closes its volume first, so the files it wrote are given back to other agents at once rather than after the coordinator's sweep. The first server started on a workspace with no coordinator running hosts the coordinator in its own process, so its exit, even a normal one, stops the coordinator for the other servers there. Run the red→green demo: `python -m examples.mcp_stale_write_guard.main` (offline, deterministic, no keys).
+The server binds one workspace per session (`SWG_ROOT`, defaulting to its working directory; the whole workspace is guarded unless `SWG_MANAGED` — a comma-separated glob list — narrows it), rejects path traversal and any access to the coordinator's own state directory, and fails closed on IO errors. `SWG_ON_HELD=refuse` is opt-in refuse mode: `swg_write` then refuses a managed file another agent holds instead of taking it, and its refusal tells the agent how to wait; unset, it takes the file as before. A refuse-mode server whose coordinator cannot refuse prints one line and exits `2` rather than start ([details](#stale-write-guard-fs-mcp-server)). Denials come back as typed, machine-readable payloads — an agent can parse `recover: reacquire` and self-heal instead of retrying blindly. If the coordinator stops answering, every tool call answers `coordinator_unavailable` with `recover: stop_and_report`: the agent stops, writes nothing by another route, and reports that the server must be restarted, unless `swg_status` then shows that the coordinator was only slow ([details](#when-the-coordinator-does-not-answer)); in refuse mode the restarted server's writes can be refused by the old run's holds for about 10 minutes, or up to 30 on the Claude Code plugin's coordinator. If it fails while answering a read, or while releasing the write grant an earlier `swg_write` left held, the call answers `coordinator_failed`: the agent tries once more, then stops and reports; a write whose commit gets that answer, or an HTTP 5xx, may have landed, so it answers `commit_unconfirmed`, with `recover: write_again` for `swg_write`, whose bytes are already on disk ([details](#when-the-coordinator-answers-with-a-failure)). An agent gives a file back as soon as it finishes writing it with `swg_release`, and when the host ends the server normally, it closes its volume first, so the files it wrote are given back to other agents at once rather than after the coordinator's sweep. The first server started on a workspace with no coordinator running hosts the coordinator in its own process, so its exit, even a normal one, stops the coordinator for the other servers there. Run the red→green demo: `python -m examples.mcp_stale_write_guard.main` (offline, deterministic, no keys).
 
 **Scope, honestly.** Same contract as the volume it wraps: single-host, managed paths, cooperative — it guards agents that route file access through the tools; it cannot see edits made around them. The next `swg_write` refuses to replace such an edit only in a managed file that this server read or wrote before the edit: see **What `swg_write` checks** in the [MCP server section](#stale-write-guard-fs-mcp-server).
 
@@ -4111,7 +4111,10 @@ and `gate()` and `swg_gate`, which read the file, hold it as `split_pair` (see
 [Hold reasons](#hold-reasons--the-published-vocabulary)).
 
 A refusal from another session's commit still reaching disk clears on its own:
-read again, retrying for up to about a minute. Until that commit lands, or the
+read again, retrying for up to about a minute, with no `reacquire()`, which drops
+every hold and can return the old content. Once the commit has landed, `read()`
+can be refused with another message, because this volume's view is no longer
+current: then call `reacquire()` and read again. Until that commit lands, or the
 minute passes, a plain `write()` of the file raises `CommitLanding`; a
 coordinator without that refusal admits the write, and the commit overwrites
 it when it lands. Only a refusal that outlasts the minute means the bytes on
@@ -5459,7 +5462,10 @@ Each reason names who established it — the **coordinator**, from state only it
 can see, or the **caller**, from state only *it* can see — and each has its own
 recovery. They are not interchangeable: "re-read your bytes", "write the file
 once" and "call an operator" are different answers, and telling them apart is
-why some of these reasons exist.
+why some of these reasons exist. After a refused `swg_gate`, follow its
+`next_step` instead of the last column: a `swg_reacquire` ends the reads of
+every other file the decision used (see the two `stale_view` rows of `swg_gate`
+in [What `swg_write_cas` and `swg_read` answer](#stale-write-guard-fs-mcp-server)).
 
 | `reason` | Established by | What it means | How you clear it |
 |---|---|---|---|
@@ -6454,7 +6460,7 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 | `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it. Settle the key only if you are the identity that began it, or the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (a paused or slow worker, or a call already sent, can still make it happen; see [Settling a key `rejected`](#settling-a-key-rejected)). A caller that did not begin the key leaves it to its owner, and acts as that identity only once the owner is known to have stopped (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
-| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
+| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect, or the same one with other payload bytes | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
 | `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). From a `CoherentVolume` or over HTTP, it is also the answer when the begin can tell that the read behind a member returned bytes that are not the content of the version it names: the member carries the registration that read reported, or it carries none and the same volume or session read it (see [From a `CoherentVolume`](#from-a-coherentvolume) for what a begin does not see). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh. While an input holds an edit made outside the coordinator, reading it again does not help: commit that content through the coordinator or undo the edit first |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
@@ -6761,7 +6767,10 @@ settings would then decide who may settle. To name one:
    `.coherence/effect-reconciler.json`.
 3. Restart the coordinator so that it reads the file:
    `agent-coherence-coordinator --prepare-for-migration` stops it, releasing
-   every write grant, and the next start reads the file.
+   every write grant, and the next start reads the file. The stop cuts off every
+   attached `CoherentVolume` and MCP server for good, so restart those servers
+   and build those volumes again; the reconciler settles the keys they left
+   `unknown`.
 4. Check that `agent-coherence-status --json` shows
    `"effect_reconciler_named": true`. Every `/status` view carries that flag,
    and none names the identity.
@@ -9195,10 +9204,10 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 |---|---|
 | `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Wait about a second and `swg_read` again, for up to about a minute, with no `swg_reacquire`, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it: `swg_reacquire` the path and `swg_write` what it returns, or your change merged into it, to record it. Two such reads are not denied: one within about 5 seconds of this session's own commit of the file, and one of a tracked file that is not managed. They return the bytes and the recorded version with `owner_generation` `null`, which `swg_gate` and `swg_effect_begin` refuse. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it, with the version and `owner_generation`, in a `swg_effect_begin` basis |
 | `swg_write` | Guarded write — a file that changed since this server last read or wrote it returns a typed `stale_view` deny with `recover: reacquire`, not a silent overwrite. Some writes are not checked: see **What `swg_write` checks** below. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
-| `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
+| `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one. `swg_gate` then refuses every other file read before it, by any caller of the server, until that file is read again |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
-| `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. The ninth conflict in a row on one path answers `cas_exhausted`, and a file that cannot be read cleanly `view_wedged`: see **What `swg_write_cas` and `swg_read` answer** below. On a file outside `SWG_MANAGED` it does not see an edit made outside the server, and at version `0` it checks nothing. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does |
-| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file and your `swg_read` could not record it, for example because an edit of the file ended without a commit: only a commit records it then, and the deny's `next_step` says how to do that safely |
+| `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. The ninth conflict in a row on one path answers `cas_exhausted`, and a file that cannot be read cleanly `view_wedged`: see **What `swg_write_cas` and `swg_read` answer** below. On a file outside `SWG_MANAGED` it does not see an edit made outside the server, and at version `0` it checks nothing. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does, and ends the reads `swg_gate` relies on in the same way |
+| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file and your `swg_read` could not record it, for example because an edit of the file ended without a commit: only a commit records it then, and the deny's `next_step` says how to do that safely. A `swg_reacquire` or `swg_write_cas` by any caller of the server ends the other files' reads too. After any other deny, read every file the decision used again, not one at a time: see the two `stale_view` rows of `swg_gate` below |
 | `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below. `guards_commit_landing` is `true` when the coordinator refuses a `swg_write` made while another session's compare-and-swap commit of the file is still reaching disk, `false` when it lets that write through, as the Claude Code plugin's coordinator does, and `null` when the server could not tell as it attached; never read `null` as `false`. The text result ends its second line with `guards_commit_landing=true`, `false` or `unknown` (for `null`) |
 | `swg_transfer` | Hands this session's claim on one or more paths to another session, named by that session's `session_agent_id`; see [From the MCP server](#from-the-mcp-server) |
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
@@ -9240,8 +9249,8 @@ dispatches: begin before it, settle once its outcome is known. Both are listed
 on every server, whether or not the workspace names a reconciler. The server
 hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256, so the
 agent never computes a digest; it never stores, sends or logs either text.
-Send the same `payload` text each time for one effect: another text is another
-digest. A text holding a lone surrogate has no UTF-8 form and is refused
+Send the same `payload` text each time for one effect, and pass that text on
+with the key: another text is another digest. A text holding a lone surrogate has no UTF-8 form and is refused
 `effect_input_invalid`. The key names this one effect, with the date or
 release it is for if the effect recurs, never the agent or the attempt, so
 that every agent given the same step uses the same key. Every retry starts
@@ -9283,7 +9292,8 @@ settle, stop: tell them that the effect was not fired and that this
 coordinator's store does not keep effect records across a restart. Begin the
 effect again only when they say the store is fixed, and then from its first
 key: the fixed store may have lost these records, and only
-`effect_key_rejected` moves a begin on to the next retry key. When you could
+`effect_key_rejected`, or a refusal's own `next_step`, moves a begin on to the
+next retry key. When you could
 not tell, do not begin it again, on a fixed store either, until they say that
 it did not happen and cannot still happen. Even an admitted begin with
 `durable` `true` is not fired when you already fired the effect under that key
@@ -9300,8 +9310,8 @@ begin refused because of the key's record, or because an input moved or has no
 `effect_basis_stale` the `stale_members` as passed; any other deny may carry
 none of these. Every deny carries a `next_step`. When a begin or settle meets a refusal the other tools
 share (`coordinator_unavailable`, `internal_error`, a caller-principal refusal,
-or `invalid_path` for a basis path), that step first says not to fire the
-effect. A settle answers `key` and the settled `state`. A basis path that is a
+or `invalid_path` for a basis path, whose `detail` names the path), that step
+first says not to fire the effect. A settle answers `key` and the settled `state`. A basis path that is a
 link inside the workspace names the file it links to, the one `swg_read` reads
 through it, and `stale_members` still lists the path as you passed it.
 
@@ -9310,11 +9320,11 @@ through it, and `stale_members` still lists the path as you passed it.
 | `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again until you are told that it is settled, and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when another caller of this server may hold the key, a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
 | `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and have not found, or been told by your user or host, that it did not happen and cannot still happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). Report a retry key that would be over 255 bytes, never shorten it |
-| `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
-| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with `owner_generation` `null` or left out. Nothing was recorded and the key is still unused. `swg_read` each path `stale_members` lists, decide again and begin again with what that read returned, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and the path. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its content is committed through the coordinator or the edit is undone |
+| `effect_payload_mismatch` | `check_key` | the key is settled, with the `state` the deny carries, and was begun with another payload, for another effect or for this one in other words. Other words alone do not make it another effect. If the `state` is `rejected`, and you have the exact payload the key was begun with, for this same effect and this same date or release, begin the key again with that payload, once, and follow that answer unless it is this deny again. That resend only finds the key's record: a retry key takes the payload the agent decides on now, from inputs it has just read. Otherwise a repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report the key. Report it too when you cannot tell whether it is a repeat: two effects given one key by mistake answer the same, and a retry key begun for one of them is then lost to the other. Only once your user or host says that the rejected record is of this same effect, and that it did not happen and cannot still happen, begin it under its next retry key: the effect's first key plus `/2` for the first retry, then `/3`. Report a retry key that would be over 255 bytes, never shorten it. Only an effect that is not a repeat takes a new key |
+| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with `owner_generation` `null` or left out, or without the `registration` its read returned. Nothing was recorded and the key is still unused. `swg_read` each path `stale_members` lists, decide again and begin again with what that read returned, its `registration` included, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and the path. When a begin of the key is refused this way a fourth time, stop too, and report the key and the inputs that keep moving. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its content is committed through the coordinator or the edit is undone |
 | `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key. Only when that begin answered `durable: false`, and you found, or were told, that the effect did not happen and cannot still happen, begin it again from its first key once your user or host says the store is fixed |
-| `effect_not_owner` | `stop_and_report` | another session began the key |
-| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: report the key, and begin it again only once you are told that it is settled |
+| `effect_not_owner` | `stop_and_report` | another session began the key; a restarted server is another session than the one that began its keys. With `state` `confirmed` or `rejected` the key is settled already: if that is not the outcome you sent, do not fire its effect, and report the key and both outcomes. With `unknown`, do not settle it from here or fire its effect under any key until you are told that it is settled, and then only as a new begin of the key answers: report the key, whether you fired it and what you know of its outcome. When the server that began it has stopped, only a named reconciler settles it, so say that too |
+| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: do not fire the effect under any key, report the key, begin it again only once you are told that it is settled, and then fire only as that begin answers |
 | `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries: if it is not the outcome you sent, do not settle again, and report the key |
 | `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value. Nothing was recorded: fix it and send the call again. When no `swg_read` returned the version `0` you sent, read the path, decide again from what it returns, and begin again with that. An input that `swg_read` returned at version `0` is not managed: do not change its version or leave it out, but report it. For a settle, do not fire the effect again, and send `settled_as` as exactly `confirmed` or `rejected`. When it names `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted |
 | `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |
@@ -9390,7 +9400,7 @@ server started with `SWG_ON_HELD=refuse`.
 | `coordinator_failed` | `reacquire`, `false` | refuse mode: an earlier attempt of this session still holds the path, because its release was not confirmed | no other agent holds it, so do not wait: `swg_reacquire` the path, which sends that release again, rebuild from its bytes, and `swg_write` once |
 | `coordinator_failed` | `stop_and_report`, `false` | the coordinator failed while answering the grant request: an HTTP `5xx`, the `503` of a drain, or, in refuse mode on this package's coordinator, `unavailable` (it could not decide in time) | the same call once more after a few seconds; if it fails the same way, stop and report that the coordinator is failing |
 | `coordinator_unavailable` | `stop_and_report`, `false` | refuse mode: the coordinator answered the grant request with neither an admit nor a refusal; nothing was written | the coordinator is running, so no restart: the same `swg_write` once more after a few seconds, then stop and report |
-| `coordinator_unavailable` | `stop_and_report`, `false` | no usable answer: the coordinator is gone or wedged | stop and report that the server must be restarted; if the detail says this write's bytes are on disk, then once it is back, `swg_reacquire` the path and compare its bytes with the ones the write sent: rebuild from them if they differ, since another agent has written the path, and `swg_write` them if they match, which records them; on a refuse-mode server, how long the restarted server can be refused by this one's grants (see **A coordinator that stops answering** below) |
+| `coordinator_unavailable` | `stop_and_report`, `false` | no usable answer: the coordinator is gone or wedged | stop; settle the keys and ask `swg_status` as **A coordinator that stops answering** below says; report that the server must be restarted or, when that status shows the coordinator was only slow, that no restart is needed, and then `swg_release` the path last; if the detail says this write's bytes are on disk, then once the server is back, `swg_reacquire` the path and compare its bytes with the ones the write sent: rebuild from them if they differ, since another agent has written the path, and `swg_write` them if they match, which records them; on a refuse-mode server, how long the restarted server can be refused by this one's grants (see **A coordinator that stops answering** below) |
 | `coordinator_unavailable` | `retry_later`, `false` | the server's volume never attached | none |
 | `commit_unconfirmed` | `write_again`, `false` | the commit got no answer, an HTTP `5xx` or the coordinator's failure envelope after the bytes reached disk, so they may be unrecorded | `swg_write` the path once more, with the same content or a change built from it, which records it either way; reading first does not help. If that fails the same way, stop and report |
 | `commit_preempted` | `reacquire_and_reconcile`, `false` | the write lost its grant before its commit was recorded: its bytes replaced the file unrecorded, and another agent may have written the file just before or since | do not send the write again yet. `swg_reacquire` the path, which drops every hold, and look for your change in what it returns. If it is not there, merge it in and `swg_write` that. If it is there, even beside newer changes, report that another agent's change to the path at about that time may be lost, since no tool returns it, then `swg_write` what `swg_reacquire` returned once, which records it. If `commit_preempted` keeps coming back, stop and report. The result also carries the generation pair below |
@@ -9499,12 +9509,16 @@ carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
 the `owner_generation` that `swg_read` returns for `swg_gate` and
 `swg_effect_begin`: a `null` there means the coordinator did not confirm the
-grant for that read. It may report no generations at all, or not say whether it
-records the file's content (as before v0.17.0), the bytes read may
-not be the content of the version returned, or a peer's commit may have left
-this session's view invalid, which reading again does not clear and
-`swg_reacquire` does.
-`swg_gate`'s `stale_view` hold is unchanged.
+grant for that read. The bytes read may not be the content of the version
+returned, or a peer's commit may have left this session's view invalid, which
+reading again does not clear and `swg_reacquire` does. A `swg_reacquire` does
+not clear it in four cases: a file at version `0`, which is not managed; a
+tracked file outside `SWG_MANAGED` that was edited outside the coordinator,
+until its content is committed through the coordinator or the edit is undone;
+every file on a Python coordinator from before v0.17.0, which does not say
+whether it records the file's content, until that coordinator is restarted on
+the installed version; and every file on the Claude Code plugin's Node
+coordinator, which reports no generations.
 
 **What `swg_write_cas` and `swg_read` answer.** These answers, and the
 `io_error` and `internal_error` of the other tools, each carry a `next_step`:
@@ -9512,10 +9526,11 @@ this session's view invalid, which reading again does not clear and
 | `reason`, `recover` | From | What `next_step` says |
 |---|---|---|
 | `stale_view`, `reacquire` | `swg_read` | no content was returned. Do not write the path yet, and do not `swg_reacquire` yet, which drops every hold. Wait about a second and `swg_read` again, for up to about a minute. If it is still refused then, `swg_reacquire`, `swg_write` what it returns, or your change merged into it, and `swg_read` again |
+| `stale_view`, `reacquire` | `swg_gate` | for every `hold_cause` but the next row's: do not take the external action, and do not start with `swg_reacquire`. `swg_read` every file the decision used, not only this one. Only if a read returns `owner_generation` `null`, `swg_reacquire` once, then read every file again: a `swg_reacquire` or `swg_write_cas` ends the other files' reads, for every caller of the server, so read every file again after either one; files recovered one at a time and gated afterwards never all pass, and two callers that each reacquire first can refuse each other for ever. Decide again, and gate each file with what its last read returned. After a fourth round refused with this step, or when no file is at the path any more, stop and report. An effect key begun for the action with `durable` `true` and not fired is settled `rejected` when the agent stops, decides not to act or would now send another payload, unless another caller of the server may hold it. Nothing is then fired under that key: to act after all, the agent begins its next retry key once that settle answers `rejected`. This holds for every refusal of `swg_gate` |
+| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it again or a `swg_reacquire` alone does not change that. When `swg_gate` refused other files too, follow this row before theirs: it ends by reading every file again. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate each file again, and act only when every one answers `proceed`. If the read of this file is still refused after about a minute, start again from the `swg_status`. If the read of another file is, `swg_reacquire` that file, `swg_write` what it returns, or your change merged into it, and `swg_read` every file again. When no file is at a path any more, do not take the action, and report it. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it. An effect key begun for the action and not fired is settled as in the row above |
 | `view_wedged`, `wait_or_escalate` | `swg_write_cas` | nothing was written: the bytes on disk are not the content recorded for the path. Wait and `swg_read` as above; once it returns content, merge into that and `swg_write_cas` at its version. If the read is still refused after about a minute, `swg_reacquire`, merge into what it returns and `swg_write` that once. If `view_wedged` comes back, start again from the `swg_read`, and report the path if it keeps coming back |
 | `other_holder`, `wait_and_retry` | `swg_write_cas` | another agent holds the path, for up to 30 minutes. Do not resend every few seconds, since each refusal counts toward `cas_exhausted`. Poll `swg_status`, which does not count, waiting longer each time, until no other agent holds the path, then send the call again; after 30 minutes, stop and report |
 | `io_error`, `none` | `swg_read` | nothing was read. Do not write the path by any route, since nothing may refuse that write; read it again once the error is fixed |
-| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it again or a `swg_reacquire` alone does not change that. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate again. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it |
 | `io_error`, `none` | `swg_gate` | do not take the external action; call `swg_gate` again before acting once the error is fixed |
 | `io_error`, `none` | `swg_write` | the file was not changed. Once the error is fixed, `swg_read` the path, build the content from what it returns and `swg_write` that; for a file you were creating, send the same write again if the read answers `file_not_found` |
 | `io_error`, `none` | `swg_reacquire` | every hold is dropped. Do not write the path until a `swg_reacquire` of it succeeds, or answers `file_not_found` because the file was removed: a write made before that may not be refused, and can erase another agent's change |
@@ -9530,9 +9545,21 @@ that — the session is bound under another nonce, or the claim hands back the
 principal that was just refused — the tool call answers `reason:
 caller_principal_absent`, `caller_principal_foreign` or
 `caller_principal_claimed` with `recover: restart_session` and
-`retryable: false`, and so does every `swg_write`, `swg_read` and `swg_gate`
-after it: no tool call in that server session can regain coordination, and a
-new server session claims its own principal. `swg_status` says so ahead of time
+`retryable: false`, and so does every `swg_write` and effect call after it,
+except that a refuse-mode `swg_write` of a session that holds no principal can
+answer `internal_error` instead.
+When the session holds a principal the coordinator refuses, `swg_read` and
+`swg_gate` answer it too; a session that holds none can still read and gate. No
+tool call in that server session can regain coordination, and a
+new server session claims its own principal. The `next_step` tells the agent to
+stop, and to report that the server must be restarted and which effect keys it
+began and has not settled: neither this session nor the restarted one can
+settle them, only a [named reconciler](#naming-a-reconciler). A write whose
+bytes the refusal says are on disk is built again from a `swg_reacquire` once
+the server is back, and written even when the change is already in them, which
+records them. The server's
+write grants stay too, until the coordinator takes them back, since it refuses
+this session's releases, the ones at its exit included. `swg_status` says so ahead of time
 as `principal_claim: refused`. When instead that claim is answered without
 binding (a redirect, an HTTP error status, or an answer that leaves the claim
 unconfirmed), the refusal is not yet settled: the tool call answers the same
@@ -9554,7 +9581,25 @@ usable answer from its coordinator, the tool call answers `reason:
 coordinator_unavailable` with `recover: stop_and_report` and
 `retryable: false`, and a `next_step` that tells the agent to stop, not to
 write the managed files by any other route, and to report that the server must
-be restarted. `swg_write`'s step adds that, for a write whose bytes are on
+be restarted. Before that report, unless the refused call was itself a
+`swg_effect_settle`, the agent settles once each effect key it began whose
+outcome it knows and that no other caller of the server may hold: a coordinator
+that was only slow still records it. Then, whatever those settles answer and
+with no key to settle too, it calls `swg_status`: when that answers
+`coordinator` `on` and a `per_path` that is not `null`, the coordinator was only
+slow and no restart is needed for it, which the agent reports instead. A
+`swg_effect_settle` that was itself refused this way is then sent once more;
+after a `swg_write` the agent also calls `swg_release` on the path last, since
+the write may have taken its write grant.
+Nothing is fired under a key settled after a begin that answered `durable`
+`true`. The restarted server cannot settle the keys the old one began, so the report names each key left unsettled,
+whether the agent fired it and what it knows of the outcome; after the restart
+only a [named reconciler](#naming-a-reconciler) settles it. Its effect is not
+fired under any key until the agent is told that it is settled, that the store
+is fixed (for a begin that answered `durable` `false`), or that the coordinator
+has no record of the key (for a begin that was never admitted), and then only as
+a new begin of the key answers.
+`swg_write`'s step adds that, for a write whose bytes are on
 disk, the agent `swg_reacquire`s the path once the server is back and writes
 those bytes again only if the file still holds them, rebuilding from what it
 returns otherwise: the restarted server has no record of what the agent read, so
@@ -9569,8 +9614,8 @@ quiet, and up to 30 minutes on the Claude Code plugin's, which takes back a
 `swg_write` whose grant request the coordinator answered with neither an admit
 nor a refusal answers the same `reason` and `recover` with another step: the
 coordinator is running, so it names one more try and no restart.
-While that coordinator stays down, every later tool call answers
-the same way, and the server never reaches a coordinator started after the old
+While that coordinator stays down, every later call that reads, writes, gates,
+reacquires, or begins or settles an effect answers the same way, and the server never reaches a coordinator started after the old
 one went away: the volume keeps the endpoint it attached to. A coordinator that
 is only too slow to answer within the client's timeout gets the same answer,
 although a later call might have gone through; stopping is the safe side of
@@ -9660,7 +9705,9 @@ denied across sessions; if the coordinator's session exits, peers fail closed.
 The first server started on a workspace where no coordinator runs hosts the
 coordinator in its own process, so when that server exits, even normally, the
 coordinator stops for its peers, whose next calls answer
-`coordinator_unavailable` until they are restarted; stop that server last. In
+`coordinator_unavailable` until they are restarted; stop that server last. That
+restart also ends the sessions that began their effect keys, so have each
+server settle its keys before you stop the one that hosts the coordinator. In
 refuse mode, the restarted peers can then be refused by the grants they held
 before, for the window **A coordinator that stops answering** gives. An agent
 that finishes writing a path gives it back with `swg_release`, so other
