@@ -833,6 +833,11 @@ MUST_PASS = frozenset(
         (_PAR, "test_no_callers_clock_decides_who_is_alive_on_postgres"),
         (_SEL, "test_a_pinned_start_after_the_upgrade_serves_a_grant_and_settles_a_key_from_before_it"),
         (_SEL, "test_a_pinned_start_serves_once_its_version_1_store_is_upgraded"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-missing-table]"),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-missing-table-at-version-2]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[provisioning]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-1]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-2]"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

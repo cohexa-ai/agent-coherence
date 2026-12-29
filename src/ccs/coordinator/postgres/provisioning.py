@@ -263,9 +263,7 @@ still ``unknown`` and returns whether it did. Both pin
 ``synchronous_commit`` on for their own transaction. CHECKs hold the digests
 to lowercase hex, the state to ``unknown``, ``confirmed`` or ``rejected``,
 and the settled fields present exactly when settled. No foreign key: a
-removal leaves the records, and nothing in the script prunes them. The table
-is created only when missing and the functions are created or replaced in
-place, so the same text upgrades a store of the previous version.
+removal leaves the records, and nothing in the script prunes them.
 
 Upgrading. :func:`render_upgrade_sql` moves a store at any earlier version to
 :data:`SCHEMA_VERSION`, in one transaction applied as this script is. Drain
@@ -277,11 +275,11 @@ second upgrade waits for the first and then finds the store at the new
 version. Before it changes anything it refuses, with
 :data:`UPGRADE_REFUSED_SQLSTATE`, a caller that does not own the schema, a
 store at no version it moves, a store that already has a table a later version
-adds, and a ``role`` the store's functions are not granted to by name: a
-superuser, a member of the granted role, or the owner in place of it would
-leave the coordinator's role without the functions the upgrade adds. A store
-whose functions are granted to several roles is upgraded for one of them, and
-the script is then run once for each other.
+adds or lacks one its own version has, and a ``role`` the store's functions are
+not granted to by name: a superuser, a member of the granted role, or the owner
+in place of it would leave the coordinator's role without the functions the
+upgrade adds. A store whose functions are granted to several roles is upgraded
+for one of them, and the script is then run once for each other.
 
 It then runs every version's step in order (:mod:`._upgrade_steps`: new tables,
 functions whose header changed dropped, stored data changed), whatever version
@@ -518,6 +516,11 @@ _HEADER = """\
 -- on the database, and no default privileges or event triggers grant on the
 -- schema, tables or functions it creates."""
 
+_SEARCH_PATH_DDL = """\
+-- Until this transaction ends, a name written without a schema below is found
+-- in pg_catalog only, whatever else is on the path.
+SET LOCAL search_path = pg_catalog, pg_temp;"""
+
 
 def _signatures(sch: str) -> list[str]:
     """Every function the script creates, as REVOKE and GRANT name it."""
@@ -564,18 +567,11 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_detection_uncoverable({_RECORD_UNCOVERABLE_ARG_TYPES})",
         f"{sch}.record_foreign_write({_RECORD_FOREIGN_WRITE_ARG_TYPES})",
         f"{sch}.clear_detection_edges({_CLEAR_EDGES_ARG_TYPES})",
-        *_effect_signatures(sch),
-        _SCHEMA_VERSION_SIG.format(sch=sch),
-    ]
-
-
-def _effect_signatures(sch: str) -> list[str]:
-    """The effect-record functions, as REVOKE and GRANT name them."""
-    return [
         f"{sch}.effect_read({_EFFECT_READ_ARG_TYPES})",
         f"{sch}.effect_basis_view({_EFFECT_BASIS_ARG_TYPES})",
         f"{sch}.effect_begin_apply({_EFFECT_BEGIN_ARG_TYPES})",
         f"{sch}.effect_settle_apply({_EFFECT_SETTLE_ARG_TYPES})",
+        _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
 
@@ -584,6 +580,12 @@ def _owner_only(sch: str) -> frozenset[str]:
     which every commit reaches through ``commit_cas``, so none skips the
     count of a refusal."""
     return frozenset({f"{sch}.{DECIDE_FUNCTION}({_ARBITRATION_ARG_TYPES})"})
+
+
+def _granted_signatures(sch: str, signatures: list[str]) -> list[str]:
+    """Those of ``signatures`` the coordinator's role may call."""
+    owner_only = _owner_only(sch)
+    return [sig for sig in signatures if sig not in owner_only]
 
 
 def _render_tables(sch: str) -> str:
@@ -645,8 +647,7 @@ def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
     tables, then USAGE."""
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
-    granted = [sig for sig in signatures if sig not in _owner_only(sch)]
-    executes = _executes(granted, grantee)
+    executes = _executes(_granted_signatures(sch, signatures), grantee)
     return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
 
 
@@ -658,7 +659,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     functions = _render_functions(sch, signatures)
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     grants = _render_grants(sch, role, signatures)
-    return f"{_HEADER}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
+    return f"{_HEADER}\n\n{_SEARCH_PATH_DDL}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
 
 
 _UPGRADE_HEADER = """\
@@ -682,10 +683,13 @@ _UPGRADE_GUARD_DDL = """\
 -- ends, then reads the version the first stamped.
 SELECT pg_catalog.pg_advisory_xact_lock({lock_key});
 
+{search_path}
+
 -- Refuse before changing anything unless the caller owns the schema, so the
 -- new objects are owned as provisioning's are; the store is at a version this
 -- script moves, with no table of a later one, which would not be this
--- script's to keep; and the role holds EXECUTE on commit_cas by a grant of
+-- script's to keep, and every table of its own, which nothing below would
+-- create; and the role holds EXECUTE on commit_cas by a grant of
 -- its own. A superuser may call it without one and a member of the granted
 -- role inherits it, but functions granted to either would not reach the role
 -- the coordinators use, and nor would functions left to the owner alone.
@@ -710,11 +714,18 @@ BEGIN
         RAISE EXCEPTION 'ccs: schema {sch} is at version %, which this upgrade does not move', v_version
             USING ERRCODE = '{upgrade_refused}';
     END IF;
-    SELECT t.name INTO v_name FROM (VALUES {step_tables}) AS t(version, name)
+    SELECT t.name INTO v_name FROM (VALUES {tables}) AS t(version, name)
         WHERE t.version > v_version AND pg_catalog.to_regclass('{sch}.' || t.name) IS NOT NULL
         ORDER BY t.version, t.name LIMIT 1;
     IF v_name IS NOT NULL THEN
         RAISE EXCEPTION 'ccs: schema {sch} is at version % but already has a table named %', v_version, v_name
+            USING ERRCODE = '{upgrade_refused}';
+    END IF;
+    SELECT t.name INTO v_name FROM (VALUES {tables}) AS t(version, name)
+        WHERE t.version <= v_version AND pg_catalog.to_regclass('{sch}.' || t.name) IS NULL
+        ORDER BY t.version, t.name LIMIT 1;
+    IF v_name IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: schema {sch} is at version % but has no table named %', v_version, v_name
             USING ERRCODE = '{upgrade_refused}';
     END IF;
     SELECT array_agg(r.rolname ORDER BY r.rolname <> current_user, r.rolname) INTO v_grantees
@@ -806,25 +817,31 @@ def _upgrade_lock_key(sch: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+def _tables(sch: str) -> list[tuple[int, str]]:
+    """Every table with the version that added it. The first version is
+    whatever no step adds."""
+    added = [(step.version, table) for step in UPGRADE_STEPS for table in step.tables]
+    later = {table for _, table in added}
+    created = re.findall(rf"^CREATE TABLE (?:IF NOT EXISTS )?{sch}\.(\w+) \(", _render_tables(sch), re.MULTILINE)
+    return [*((1, table) for table in created if table not in later), *added]
+
+
 def _granted_to_role(sch: str) -> list[tuple[str, str, str]]:
     """What the role holds on each object, as (kind, name, privilege)."""
-    functions = (sig for sig in _signatures(sch) if sig not in _owner_only(sch))
-    names = (sig.removeprefix(f"{sch}.").partition("(")[0] for sig in functions)
+    names = (sig.removeprefix(f"{sch}.").partition("(")[0] for sig in _granted_signatures(sch, _signatures(sch)))
     return [
         *(("table", table, "SELECT") for table in _READABLE_TABLES),
         *(("function", name, "EXECUTE") for name in names),
     ]
 
 
-def _recreate_functions(sch: str, role: str) -> str:
+def _recreate_functions(sch: str, grantee: str) -> str:
     """Every function but the version's, created or replaced in place, with
     the REVOKE and GRANT provisioning gives each."""
     signatures = _signatures(sch)[:-1]
     functions = re.sub("^CREATE FUNCTION ", "CREATE OR REPLACE FUNCTION ", _render_families(sch), flags=re.MULTILINE)
-    granted = [sig for sig in signatures if sig not in _owner_only(sch)]
-    return "\n\n".join(
-        (_UPGRADE_FUNCTIONS_HEADER, functions, _revokes(signatures), _executes(granted, _render_role(role)))
-    )
+    executes = _executes(_granted_signatures(sch, signatures), grantee)
+    return "\n\n".join((_UPGRADE_FUNCTIONS_HEADER, functions, _revokes(signatures), executes))
 
 
 def _sql_rows(rows: Iterable[tuple[int | str, ...]]) -> str:
@@ -839,7 +856,7 @@ def render_upgrade_sql(schema: str, role: str) -> str:
     version to :data:`SCHEMA_VERSION`, for a store whose functions are granted
     to ``role``. Raises ValueError on an unsafe schema or role name."""
     sch = _validate_schema(schema)
-    _render_role(role)
+    grantee = _render_role(role)
     fields = {
         "sch": sch,
         "version": SCHEMA_VERSION,
@@ -848,12 +865,12 @@ def render_upgrade_sql(schema: str, role: str) -> str:
         "found_setting": _UPGRADE_FOUND_SETTING,
         "upgrade_refused": UPGRADE_REFUSED_SQLSTATE,
     }
-    step_tables = [(step.version, table) for step in UPGRADE_STEPS for table in step.tables]
+    guard = {"lock_key": _upgrade_lock_key(sch), "search_path": _SEARCH_PATH_DDL, "tables": _sql_rows(_tables(sch))}
     slices = (
         _UPGRADE_HEADER.format(version=SCHEMA_VERSION),
-        _UPGRADE_GUARD_DDL.format(lock_key=_upgrade_lock_key(sch), step_tables=_sql_rows(step_tables), **fields),
+        _UPGRADE_GUARD_DDL.format(**guard, **fields),
         *(step.render(sch) for step in UPGRADE_STEPS),
-        _recreate_functions(sch, role),
+        _recreate_functions(sch, grantee),
         _UPGRADE_CHECK_DDL.format(allowed=_sql_rows(_granted_to_role(sch)), **fields),
         _UPGRADE_STAMP_DDL.format(sch=sch, version=SCHEMA_VERSION, version_sig=_SCHEMA_VERSION_SIG.format(sch=sch)),
     )

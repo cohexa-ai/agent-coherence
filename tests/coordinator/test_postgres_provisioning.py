@@ -633,6 +633,7 @@ def test_rendered_tables_declare_tenant_id_not_null() -> None:
 _V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
 _V2_GOLDEN = _GOLDEN.with_name("ccs_spike_v2.sql")
 _V2_SHA256 = "7336dde3edf9de717eccc1221a5adc1d9c3c0fbb0b15969a38f34a4323565848"
+_PINNED_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
 _KEPT_SCRIPTS = {1: _V1_GOLDEN, 2: _V2_GOLDEN, provisioning.SCHEMA_VERSION: _GOLDEN}
 # The versions a release carries: what a release rendered never changes again.
 _RELEASED_SCRIPTS = {2: _V2_GOLDEN}
@@ -766,21 +767,26 @@ def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_c
     statements = _top_level_statements(script)
 
     assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
-    assert [n for n, s in enumerate(statements) if s == "DO"] == [1, len(statements) - 2]
+    assert statements[1] == _PINNED_PATH
+    assert [n for n, s in enumerate(statements) if s == "DO"] == [2, len(statements) - 2]
     assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
     assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
     assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
     assert not _INTERNAL_LABEL_RE.search(script)
     assert script.isascii()
-    # Five refusals in the guard before any change, one in the check at the
+    # Six refusals in the guard before any change, one in the check at the
     # end, and none in between.
     guard, check = (body.group(0) for body in re.finditer(r"^DO \$ccs\$.*?^\$ccs\$;", script, re.DOTALL | re.MULTILINE))
     refusal = f"'{provisioning.UPGRADE_REFUSED_SQLSTATE}'"
-    assert (guard.count(refusal), check.count(refusal), script.count(refusal)) == (5, 1, 6)
+    assert (guard.count(refusal), check.count(refusal), script.count(refusal)) == (6, 1, 7)
     assert provisioning.UPGRADE_REFUSED_SQLSTATE not in _PRIVATE_CODES
     # One lock per schema: the same key for the same schema, another for another.
     assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
     assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
+
+
+def test_provisioning_pins_where_names_resolve_before_it_creates_anything() -> None:
+    assert _top_level_statements(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP))[0] == _PINNED_PATH
 
 
 def test_the_upgrade_locks_the_key_the_released_upgrade_locks() -> None:
@@ -2361,7 +2367,7 @@ def _stamp(value: str) -> str:
 # What the owner does to a version-1 store granted to the app role, the role
 # the upgrade then names, and the refusal it must get. A case that needs
 # another version starts from the one named in _REFUSED_FROM.
-_REFUSED_FROM = {"the-next-versions-table": 2}
+_REFUSED_FROM = {"the-next-versions-table": 2, "a-missing-table-at-version-2": 2}
 _REFUSED_UPGRADES = {
     "no-version": (_stamp("NULL::integer"), _IT_APP, "is at version <NULL>, which this upgrade does not move"),
     "version-0": (_stamp("0"), _IT_APP, "is at version 0, which this upgrade does not move"),
@@ -2373,6 +2379,14 @@ _REFUSED_UPGRADES = {
     "the-next-versions-table": (
         f"CREATE TABLE {_IT_ROLE_SCHEMA}.forgotten_agents (x integer)", _IT_APP,
         "is at version 2 but already has a table named forgotten_agents",
+    ),
+    "a-missing-table": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.conflict_counters", _IT_APP,
+        "is at version 1 but has no table named conflict_counters",
+    ),
+    "a-missing-table-at-version-2": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.effect_records", _IT_APP,
+        "is at version 2 but has no table named effect_records",
     ),
     "a-role-with-no-grant": ("SELECT 1", _IT_OTHER, f"role {_IT_OTHER} holds no EXECUTE of its own on commit_cas"),
     "a-role-that-does-not-exist": ("SELECT 1", _IT_MISSING, f"role {_IT_MISSING} holds no EXECUTE of its own"),
@@ -2390,9 +2404,10 @@ _REFUSED_UPGRADES = {
 @pytest.mark.parametrize("case", _REFUSED_UPGRADES)
 def test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for(pg_dsn, case: str) -> None:
     """A store at no version this script moves, one holding a later version's
-    table, or a role the store's functions are not granted to is refused
-    before anything changes. The last would leave the coordinator's role
-    without the functions the upgrade adds, on a store that still binds."""
+    table or lacking one of its own, or a role the store's functions are not
+    granted to is refused before anything changes. A store that lacks a table
+    would bind and fail on its first use, and the wrong role would leave the
+    coordinator's without the functions the upgrade adds."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     change, role, message = _REFUSED_UPGRADES[case]
@@ -2481,6 +2496,64 @@ def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn,
         _seed_role_artifact(cur)
         cur.execute("RESET ROLE")
         _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
+
+
+# Names the scripts use without a schema, each also defined in the test schema
+# with the argument types a call passes. Each raises when it runs.
+_SAME_NAMES = f"""
+CREATE SCHEMA {_IT_SCHEMA};
+GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO PUBLIC;
+CREATE FUNCTION {_IT_SCHEMA}.next_name(text[], name) RETURNS text[] LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: array_agg ran'; END $$;
+CREATE AGGREGATE {_IT_SCHEMA}.array_agg(name) (SFUNC = {_IT_SCHEMA}.next_name, STYPE = text[], INITCOND = '{{}}');
+CREATE FUNCTION {_IT_SCHEMA}.cardinality(text[]) RETURNS integer LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: cardinality ran'; END $$;
+CREATE FUNCTION {_IT_SCHEMA}.joined(text, oid) RETURNS text LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: || ran'; END $$;
+CREATE OPERATOR {_IT_SCHEMA}.|| (LEFTARG = text, RIGHTARG = oid, FUNCTION = {_IT_SCHEMA}.joined);
+CREATE FUNCTION {_IT_SCHEMA}.num_nulls(double precision, text, text) RETURNS integer LANGUAGE plpgsql IMMUTABLE
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: num_nulls ran'; END $$;
+"""
+
+
+def _references_to_the_test_schema(cur) -> list[tuple]:
+    """The constraints that were created calling a function of the test schema."""
+    cur.execute(
+        "SELECT d.classid::regclass::text, p.proname::text FROM pg_depend d JOIN pg_proc p "
+        "ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+        "WHERE p.pronamespace = %s::regnamespace AND d.classid = 'pg_constraint'::regclass",
+        (_IT_SCHEMA,),
+    )
+    return cur.fetchall()
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("start", [None, *_STARTS], ids=lambda start: f"from-version-{start}" if start else "provisioning")
+def test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path(pg_dsn, start: int | None) -> None:
+    """A name a script leaves without a schema is the built-in, also when the
+    session's path reaches another object of that name, and the session keeps
+    its path."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(_SAME_NAMES)
+        if start is None:
+            script = provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP)
+            assert _create_test_roles(cur), "cannot tell: the DSN may not create the test roles"
+            cur.execute(f"SET ROLE {_IT_OWNER}")
+        else:
+            script = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+            _own_role_store(cur, start)
+        cur.execute(f'SET search_path = "$user", {_IT_SCHEMA}, public')
+        with pytest.raises(psycopg.errors.RaiseException, match="test schema: array_agg ran"):
+            cur.execute("SELECT array_agg(rolname) FROM pg_roles")
+
+        cur.execute(script)
+
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _references_to_the_test_schema(cur) == []
+        cur.execute("SHOW search_path")
+        assert cur.fetchone() == (f'"$user", {_IT_SCHEMA}, public',)
 
 
 @pytest.mark.real_substrate
