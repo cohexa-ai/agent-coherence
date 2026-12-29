@@ -307,9 +307,9 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "whose atomicity with the grant comes from the write path's abort_guard "
         "hold, so it holds among the writers of one service. With a second "
         "coordinator on one Postgres tenant, which is not supported, another "
-        "grant can land between the check and this one: both writers are "
-        "admitted, the store keeps the later grant, and the other writer's "
-        "commit is refused. A backend that is to serve several coordinators "
+        "grant can land between the check and this one: both writers can be "
+        "admitted, and the store then keeps the later grant and refuses the "
+        "other writer's commit. A backend that is to serve several coordinators "
         "must check and grant in one call.",
     ),
     # ---- INDEPENDENT (base) -----------------------------------------------
@@ -734,7 +734,7 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "the writers of one service. With a second coordinator on one Postgres "
         "tenant, which is not supported, a handoff can land between this read "
         "and the giver's write grant: the giver is admitted, and neither it nor "
-        "its successor can commit until that grant ends. A backend that is to "
+        "its successor can commit until that grant or the handoff ends. A backend that is to "
         "serve several coordinators must read the record in the call that "
         "writes.",
     ),
@@ -1313,8 +1313,9 @@ class BackendTierRecord:
 
     locking_discipline: str
     """How commits and changes of an agent's state on one artifact are put in
-    order. It has to name a row that each of them writes, or locks for writing,
-    before it decides. An advisory lock alone is not such an anchor."""
+    order. It has to name what each of them writes, or locks for writing, in
+    the store before it decides: a row, or the whole store. An advisory lock
+    alone is not such an anchor."""
 
     granularity: str
     """What one decision covers."""

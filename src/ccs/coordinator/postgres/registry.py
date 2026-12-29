@@ -29,9 +29,9 @@ all three registry protocols. It also hosts the effect-outcome record, the
 separate ``EffectRecordStore`` capability: see Effect records below.
 
 Declaration. ``tier_record`` states how the store decides a commit, the server
-version and settings that was checked on, the bounds on a call, and, under
-``exemptions``, what this registry lacks or nobody tested. The bind does not
-read it.
+version and settings that was checked on, the bounds on one statement, and,
+under ``exemptions``, what this registry lacks or nobody tested. The bind does
+not read it.
 
 Selection. A coordinator builds this registry when ``CCS_REGISTRY_URL``
 selects Postgres (:mod:`ccs.coordinator.backend_selection`), with

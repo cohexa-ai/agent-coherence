@@ -137,8 +137,15 @@ gives each command.
   `tick` in the sweep's log line, which has none when the store's clock could
   not be read. On SQLite nothing changes.
 - **The backend contract names two constructions that look like the one atomic
-  step and are not:** one `UPDATE` guarded by the version, and a merge. It also
-  no longer says that a closed Postgres registry reconnects: it refuses the call.
+  step and are not:** one `UPDATE` guarded by the version, and a merge. They are
+  in `R9_ATOMIC_BOUNDARY.anti_patterns`. It also says that a Tier 1 backend
+  decides a version compare per file and never per workspace, and that
+  `abort_guard` orders the callers of one registry only, so what must hold
+  against another registry is decided inside the atomic step. It no longer says
+  that a closed Postgres registry reconnects: it refuses the call.
+- **The guide says that a pooler which shares server connections between
+  clients is not supported in front of the Postgres store.** The timeouts belong
+  to one server connection. Connect straight to the server.
 - **Sweep passes are spaced at random.** Each wait is between half of
   `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
   that started together do not keep reading one store together. A pass is never

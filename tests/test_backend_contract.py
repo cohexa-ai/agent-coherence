@@ -335,8 +335,8 @@ def test_r9_names_two_constructions_that_are_not_the_atomic_step() -> None:
     [
         ("abort_guard", "each call made inside it is a transaction of its own"),
         ("get_state_map", "a grant that would make a second writer is refused by a unique index"),
-        ("get_state_map", "both writers are admitted, the store keeps the later grant"),
-        ("get_transfer_record", "neither it nor its successor can commit until that grant ends"),
+        ("get_state_map", "both writers can be admitted, and the store then keeps the later grant"),
+        ("get_transfer_record", "neither it nor its successor can commit until that grant or the handoff ends"),
         ("close", "the Postgres registry opens no new connection for it"),
     ],
 )

@@ -120,8 +120,8 @@ _DECLARED = {
             "2 writers won 287 a second at full speed, and had a p99 of 176 ms at 10 cycles a second",
             "the other artifact had 2 writers at 10 cycles a second in all, and 90 writers were beside it",
             (
-                "20 seconds a run, so each p99 rests on 187 to 1983 cycles; one writer's run gave 206 once and 103 "
-                "once"
+                "20 seconds a run, and 24 for the 90 writers beside the other artifact, which gave the highest rate; "
+                "each p99 rests on 187 to 1983 cycles; one writer's run gave 206 once and 103 once"
             ),
         ),
     },
@@ -130,9 +130,10 @@ _DECLARED = {
             "a commit under a write grant, as one step",
             (
                 "It is several calls: one writes the new version, others end the readers' copies, and the last "
-                "marks its writer. The first checks the writer's claim and grant and compares no version. If a "
-                "later call is refused or its answer is lost, the version has moved, and the caller is told that "
-                "the write may have landed."
+                "marks its writer. The first refuses a writer whose claim is out of date or whose row is INVALID, "
+                "admits one left with a read copy or with no row, and compares no version. If a later call is "
+                "refused or its answer is lost, the version has moved. The coordinator tells its clients that the "
+                "write may have landed; the registry's own error speaks only for the call that failed."
             ),
         ),
         (
@@ -167,7 +168,7 @@ _DECLARED = {
             "two coordinators on one tenant, one of them handing a file off",
             (
                 "The giver check and the grant are separate calls, so the giver can be admitted after its handoff. "
-                "Neither side can commit until that grant ends."
+                "Neither side can commit until that grant or the handoff ends."
             ),
         ),
         (
@@ -316,7 +317,7 @@ def test_a_plain_run_passes_no_such_claim() -> None:
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-n", "0", "-p", "no:cacheprovider", "--color=no", claims],
         cwd=_REPO_ROOT,
-        env={**os.environ, "CCS_TEST_PG_DSN": "postgresql://unused"},
+        env={**os.environ, "CCS_TEST_PG_DSN": "postgresql://unused", "PYTEST_ADDOPTS": ""},
         capture_output=True,
         text=True,
         timeout=300,
