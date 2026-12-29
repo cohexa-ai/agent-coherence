@@ -196,8 +196,8 @@ and `CCS_TEST_PG_DSN` exported.
 `make pg-commit-budget` measures how often one file can be committed on that
 server, in about five minutes, and needs `pgbench` on `PATH` too. It prints the
 figures with the server's settings and never judges them. It fails when the
-store did not count each commit exactly once, or when it could not tell. CI
-does not run it.
+store's own count of the commits differs from pgbench's, or when it could not
+tell. CI does not run it.
 
 A plain `pytest -q` leaves all of these tests out. What only a server can show
 about the Postgres registry is counted there as skipped, and `pytest -q -rs`
