@@ -659,6 +659,27 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   returns `True` for each agent whose grant the change had taken. A write also
   no longer raises "dictionary changed size during iteration" after it has
   landed when another thread registers an agent meanwhile.
+- **An agent does not go back to an old copy that another thread has just
+  dropped.** A write by another agent, or a crash recovery reclaim, could land
+  on another thread while the agent was reading or writing the same item. The
+  agent then stored its older copy again after the drop. Under `eager` and
+  `broadcast` the next write by another agent corrected it. Under the others no
+  later write did: the agent read the old value until it wrote the item itself
+  under `lazy`, the default, and until the copy expired under `lease` and
+  `access_count`. A copy that a fetch or a write brings is now stored before
+  another agent's write or a reclaim can land, and a read answered from the copy
+  no longer puts back one that was dropped meanwhile. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed the later changes;
+  it now returns `True` for them. `CCSStore` runs one call at a time and was not
+  affected.
+- **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
+  several threads acted as one agent, or another agent wrote under `eager` or
+  `broadcast`, `make_content` could be given the new version of the agent's copy
+  while the text was still the old one. What it built on that text was accepted,
+  and the other update, also accepted, was gone without an error. The text is
+  now stored before its version. `make_content` can still see a text newer than
+  its version; that commit is refused and tried again.
 - **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
   bits.** It replaces `.claude/settings.local.json`. The new file now gets the
   old one's read, write and execute bits before any content goes in, and its
