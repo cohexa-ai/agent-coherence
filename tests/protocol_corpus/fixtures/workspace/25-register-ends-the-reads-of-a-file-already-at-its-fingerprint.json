@@ -1,6 +1,6 @@
 {
   "name": "workspace-restore-register-ends-the-reads-of-a-file-already-at-its-fingerprint",
-  "description": "The change the restore undid was made outside the coordinator: C's read recorded docs/plan.md at the very fingerprint the checkpoint captured, so B's registration finds it already registered. The member is `skipped`, no version moves, `status` is `empty_write_set` (commit_all never called) -- and C's read still ends (`invalidated: 1`), because C may hold the content the restore replaced and no commit would tell it. A retry answers `invalidated: 0`, because the member is recorded `restored` by then.",
+  "description": "The change the restore undid was made outside the coordinator: C's read recorded docs/plan.md at the very fingerprint the checkpoint captured, so B's registration finds it already registered. The member is `skipped`, no version moves, `status` is `empty_write_set` (commit_all never called) -- and C's read still ends (`invalidated: 1`), because C may hold the content the restore replaced and no commit would tell it.",
   "setup": {
     "tracked": [
       "docs/**"

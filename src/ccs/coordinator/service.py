@@ -3467,11 +3467,11 @@ class CoordinatorService:
         :meth:`registry.abort_guard`. Raises ``KeyError`` for an unknown
         (checkpoint, member) pair.
 
-        An outcome that is new to the row, and does not prove that nothing was
-        written, first ends the reads of what the file held before
-        (:meth:`end_reads_of_restored_file`). The row is what makes that happen
-        once per restore: the same outcome again ends none, and the ``None``
-        reset arms it for the next restore. ``reads_ended`` says the caller has
+        An outcome that does not prove that nothing was written first ends the
+        reads of what the file held before (:meth:`end_reads_of_restored_file`).
+        The same outcome again ends them again: a repeated request and a second
+        restore of the checkpoint look the same here, and a session asked to
+        read once too often loses nothing. ``reads_ended`` says the caller has
         ended them itself, as the restore engine does around its own write.
 
         ``controller`` (#191): as on
@@ -3494,7 +3494,7 @@ class CoordinatorService:
                 self._require_restore_controller(checkpoint_id, controller)
             wrote = restore_outcome is not None and restore_outcome not in RESTORE_OUTCOMES_PROVING_NO_WRITE
             if wrote and not reads_ended:
-                self._end_reads_of_written_member(checkpoint_id, member_path, restore_outcome)
+                self._end_reads_of_written_member(checkpoint_id, member_path)
             self.registry.set_checkpoint_member_restore(
                 checkpoint_id,
                 member_path,
@@ -3519,7 +3519,8 @@ class CoordinatorService:
 
         The restore engine calls this around its write. Before it, so that a run
         that stops once the bytes are down has told everyone. And after it, with
-        ``if_version`` set to the version the first call answered, for a session
+        ``if_version`` set to the version the first call answered (1 when there
+        was no record yet, the version a first read registers), for a session
         that read in between: a version that has moved since then was moved by a
         commit, which ended those reads itself, and whoever reads now, the
         committing source included, read the restored content.
@@ -3527,7 +3528,9 @@ class CoordinatorService:
         A read ends as its own session's release would end it
         (``RELEASE_TRIGGER``), at an unchanged version, so strict mode refuses
         the session's next edit until it reads again. MODIFIED ends too: that
-        edit has committed, and what its session does next is a new one.
+        edit has committed, and what its session does next is a new one, unless
+        the session had two edits of the file open at once. The second one's
+        commit is then refused; the state does not show that it is open.
         EXCLUSIVE stays, as a registration leaves it: that edit is admitted and
         may be landing, and refusing its commit would leave its bytes on disk
         unrecorded.
@@ -3555,26 +3558,19 @@ class CoordinatorService:
             version=artifact.version, signals=tuple(signal for signal in ended if signal is not None)
         )
 
-    def _end_reads_of_written_member(
-        self, checkpoint_id: str, member_path: str, outcome: str
-    ) -> None:
-        """End the reads of a member's file, unless its row holds ``outcome``
-        already or the member is no file the restore wrote: a substrate object,
-        whose key may be spelled like a file's path, or a member captured
-        absent, which has no fingerprint. Caller holds the abort guard and
-        records ``outcome`` next, so a stop in between ends them twice and never
-        leaves a session untold."""
-        row = next(
-            (row for row in self.registry.get_checkpoint_members(checkpoint_id) if row.member_path == member_path),
-            None,
-        )
-        if (
-            row is not None
-            and row.restore_outcome != outcome
-            and row.fingerprint is not None
-            and row.arbitration_tier != ArbitrationTier.NATIVE_CAS.value
-        ):
-            self.end_reads_of_restored_file(member_path, row.fingerprint)
+    def _end_reads_of_written_member(self, checkpoint_id: str, member_path: str) -> None:
+        """End the reads of a member's file, unless the member is no file the
+        restore wrote: a substrate object, whose key may be spelled like a
+        file's path, or a member captured absent, which has no fingerprint.
+        Caller holds the abort guard and records the outcome next, so a stop in
+        between never leaves a ``restored`` row whose readers nobody told."""
+        for row in self.registry.get_checkpoint_members(checkpoint_id):
+            if (
+                row.member_path == member_path
+                and row.fingerprint is not None
+                and row.arbitration_tier != ArbitrationTier.NATIVE_CAS.value
+            ):
+                self.end_reads_of_restored_file(member_path, row.fingerprint)
 
     def list_workspace_checkpoints(self) -> "list[CheckpointRecord]":
         """Every checkpoint header, ordered ``(created_at, checkpoint_id)``.
@@ -3691,10 +3687,8 @@ class CoordinatorService:
            version bump (exactly-once), and a member whose leg rode a
            coordinator-connected volume (its ``write_cas_at`` already
            committed) is never double-registered. A skipped member has no
-           commit to invalidate its readers. The engine has ended their reads
-           around its write; for a caller that recorded no outcome for the
-           member, they end here, and the member is recorded ``restored`` so
-           that a retry ends none.
+           commit to invalidate its readers. Their reads ended when the member
+           was recorded ``restored``; for a member that is not, they end here.
         3. The rest form ONE :meth:`commit_all` batch — ``expected_version``
            read here per member, ``content_hash`` = the fingerprint,
            ``content=None`` — under the D4 preconditions (the CONTROLLER must
@@ -3709,7 +3703,8 @@ class CoordinatorService:
            ``refused`` mapping each failing member path to its own typed
            :class:`ConflictDetail` — including ``stale_read_generation``, the
            fence rejecting a superseded controller's late apply. Nothing
-           mutates on a refusal (all-or-nothing).
+           commits on a refusal (all-or-nothing); the reads step 2 ended stay
+           ended.
 
         The per-member ``expected_version`` reads are sequential (no pinned
         cut): a racing commit between the read and the batch simply HELDs the
@@ -3789,7 +3784,7 @@ class CoordinatorService:
                 retry_of_own_registration=retry_of_own,
             )
 
-        ended = self._record_unrecorded_writes(checkpoint_id, entries, issued_at_tick, abort)
+        ended = self._end_reads_of_unrecorded_writes(checkpoint_id, entries, issued_at_tick, abort)
         skipped: list[str] = []
         batch: dict[UUID, CommitAllEntry] = {}
         path_by_artifact: dict[UUID, str] = {}
@@ -3877,30 +3872,28 @@ class CoordinatorService:
             retry_of_own_registration=retry_of_own,
         )
 
-    def _record_unrecorded_writes(
+    def _end_reads_of_unrecorded_writes(
         self,
         checkpoint_id: str,
         entries: "Sequence[WorkspaceRestoreWrite]",
         issued_at_tick: int,
         abort: threading.Event | None,
     ) -> tuple[InvalidationSignal, ...]:
-        """Record ``restored`` for each registered write whose member has no
-        outcome yet, ending the reads of what it replaced first. The engine
-        records every outcome before it registers, so this finds work only for
-        a caller that registers without recording."""
-        ended: list[InvalidationSignal] = []
+        """End the reads of what each registered write replaced, for a caller
+        that has not recorded the member ``restored``. The engine always has."""
         with self.registry.abort_guard(abort):
-            rows = {row.member_path: row for row in self.registry.get_checkpoint_members(checkpoint_id)}
-            for write in entries:
-                if rows[write.member_path].restore_outcome is not None:
-                    continue
-                ended += self.end_reads_of_restored_file(
+            outcomes = {
+                row.member_path: row.restore_outcome
+                for row in self.registry.get_checkpoint_members(checkpoint_id)
+            }
+            return tuple(
+                signal
+                for write in entries
+                if outcomes[write.member_path] != RESTORE_OUTCOME_RESTORED
+                for signal in self.end_reads_of_restored_file(
                     write.member_path, write.fingerprint, issued_at_tick=issued_at_tick
                 ).signals
-                self.registry.set_checkpoint_member_restore(
-                    checkpoint_id, write.member_path, restore_outcome=RESTORE_OUTCOME_RESTORED
-                )
-        return tuple(ended)
+            )
 
     def _claim_workspace_registration(
         self,

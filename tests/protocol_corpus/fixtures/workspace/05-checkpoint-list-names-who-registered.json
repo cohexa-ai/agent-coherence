@@ -1,6 +1,6 @@
 {
   "name": "workspace-checkpoint-list-names-who-registered",
-  "description": "#191 provenance over the wire: A takes a checkpoint naming B as receiver; B registers a restore of it. The listing then carries three DIFFERENT controller ids -- `owner` A, `receiver` B, `registered_by` B -- each preserved verbatim, so a row that credited the registration to A (the owner, which a pre-#191 reading might assume) fails. B registered without recording a member outcome first, so the member it registered lists as `restored` and the other one keeps `null`. `owner` is provenance and is never compared to the registering controller.",
+  "description": "#191 provenance over the wire: A takes a checkpoint naming B as receiver; B registers a restore of it. The listing then carries three DIFFERENT controller ids -- `owner` A, `receiver` B, `registered_by` B -- each preserved verbatim, so a row that credited the registration to A (the owner, which a pre-#191 reading might assume) fails. `owner` is provenance and is never compared to the registering controller.",
   "setup": {
     "tracked": [
       "docs/**"
@@ -89,7 +89,7 @@
               "arbitration_tier": "no-arbiter",
               "restore_tier": "restorable-unpinned",
               "pin_state": "unpinned",
-              "restore_outcome": "restored",
+              "restore_outcome": null,
               "deleted_at_restore": null
             },
             {

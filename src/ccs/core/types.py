@@ -208,7 +208,7 @@ class WorkspaceRegistrationResult:
       registered — ``skipped`` names the hash-identical members — or the
       caller handed no writes): **``commit_all`` was never called** (it raises
       on an empty write-set, by contract);
-    - ``refused`` — the batch was HELD: NOTHING mutated (all-or-nothing) and
+    - ``refused`` — the batch was HELD: NOTHING committed (all-or-nothing) and
       ``refused`` names each failing member's own typed
       :class:`ConflictDetail` (``version_mismatch`` / ``other_holder`` /
       ``stale_read_generation`` — the last is the read-generation fence
@@ -219,8 +219,8 @@ class WorkspaceRegistrationResult:
     the idempotency filter that makes crash-resumed registration exactly-once
     — a re-run of an already-landed registration re-answers without a second
     version bump. No commit invalidates the readers of such a member, so its
-    reads end here, once per restore, when the caller has not recorded the
-    member's outcome yet: ``signals`` carries those too, under every status.
+    reads end here unless the member is recorded ``restored``, which ended them:
+    ``signals`` carries those too, under every status.
 
     ``retry_of_own_registration`` (#191) is ``True`` when this controller had
     already claimed the checkpoint's registration before this call — the call

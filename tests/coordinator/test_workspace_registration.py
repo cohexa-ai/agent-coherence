@@ -1074,7 +1074,7 @@ def test_receiver_and_claim_survive_a_restart(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The reads a restore makes stale end, once, when no version moves for them
+# The reads a restore makes stale end when no version moves for them
 # ---------------------------------------------------------------------------
 
 _WRITE = WorkspaceRestoreWrite("notes/plan.md", FP_NEW)
@@ -1096,62 +1096,52 @@ def _record_outcome(service, checkpoint_id: str, outcome: str | None, **kwargs) 
     )
 
 
-def test_registering_recorded_content_ends_its_reads_once(service, registry) -> None:
+def test_registering_recorded_content_ends_its_reads(service, registry) -> None:
     """The change the restore undid was made outside the coordinator, so the
     file is skipped and its version stays: a session that read the undone
-    content still loses its read, and a retry takes nothing from one that has
-    read again."""
+    content still loses its read. The same registration later may be a second
+    restore of the checkpoint, after another such change, so it ends them too."""
     checkpoint_id = _mint_checkpoint(service)
     reader = uuid4()
     artifact = _file_read_by(service, registry, FP_NEW, reader)
 
-    first = service.register_workspace_restore(
-        checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,), issued_at_tick=7
-    )
+    for tick in (7, 9):
+        registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=tick)
+        result = service.register_workspace_restore(
+            checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,), issued_at_tick=tick
+        )
+        assert result.skipped == ("notes/plan.md",)
+        (signal,) = result.signals
+        assert (signal.victim_agent_id, signal.victim_state) == (reader, MESIState.SHARED)
+        assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
 
-    assert first.skipped == ("notes/plan.md",)
     assert registry.get_artifact(artifact.id).version == 1
-    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
-    (signal,) = first.signals
-    assert (signal.victim_agent_id, signal.victim_state) == (reader, MESIState.SHARED)
     (row,) = registry.get_checkpoint_members(checkpoint_id)
-    assert row.restore_outcome == RESTORE_OUTCOME_RESTORED
-
-    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=8)
-    again = service.register_workspace_restore(
-        checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,), issued_at_tick=9
-    )
-    assert again.skipped == ("notes/plan.md",) and again.signals == ()
-    assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
+    assert row.restore_outcome is None
 
 
 @pytest.mark.parametrize("recorded", ["", FP_OLD], ids=["no_hash", "other_content"])
-def test_a_registration_that_commits_ends_each_read_once(service, registry, recorded) -> None:
+def test_a_registration_that_commits_reports_each_read_once(service, registry, recorded) -> None:
     """A file first met by a shell command has no recorded hash. It commits, as
-    a file at other content does: each read is reported once, and the retry,
-    which finds the file at its fingerprint, ends none."""
+    a file at other content does, and its reads end before that commit."""
     checkpoint_id = _mint_checkpoint(service)
     reader = uuid4()
     artifact = _file_read_by(service, registry, recorded, reader)
 
-    first = service.register_workspace_restore(
+    result = service.register_workspace_restore(
         checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,)
     )
 
-    assert first.versions == {"notes/plan.md": 2}
-    assert [signal.victim_agent_id for signal in first.signals] == [reader]
-    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=8)
-    again = service.register_workspace_restore(
-        checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,)
-    )
-    assert again.skipped == ("notes/plan.md",) and again.signals == ()
-    assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
+    assert result.versions == {"notes/plan.md": 2}
+    assert [signal.victim_agent_id for signal in result.signals] == [reader]
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
 
 
-def test_recording_a_written_outcome_ends_the_reads_once(service, registry) -> None:
+def test_each_record_of_a_written_outcome_ends_the_reads(service, registry) -> None:
     """A client that writes the bytes itself records the outcome before it
-    registers. That record ends the reads; the same record again, and the
-    registration, end none; a reset arms it for the next restore."""
+    registers. That record ends the reads, so the registration ends none. The
+    same outcome again may be a second restore of the checkpoint, so it ends
+    them too; a reset ends none."""
     checkpoint_id = _mint_checkpoint(service)
     reader = uuid4()
     artifact = _file_read_by(service, registry, FP_NEW, reader)
@@ -1165,15 +1155,35 @@ def test_recording_a_written_outcome_ends_the_reads_once(service, registry) -> N
     _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
     assert held() == MESIState.INVALID
     read_again()
-    _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
     result = service.register_workspace_restore(
         checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,)
     )
     assert result.signals == () and held() == MESIState.SHARED
-    _record_outcome(service, checkpoint_id, None)
-    assert held() == MESIState.SHARED
     _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
     assert held() == MESIState.INVALID
+    read_again()
+    _record_outcome(service, checkpoint_id, None)
+    assert held() == MESIState.SHARED
+
+
+@pytest.mark.parametrize("outcome", sorted(RESTORE_MEMBER_OUTCOMES - {RESTORE_OUTCOME_RESTORED}))
+def test_a_registration_ends_the_reads_of_a_write_recorded_as_anything_else(
+    service, registry, outcome
+) -> None:
+    """Only ``restored`` says that the reads ended with this write. Any other
+    outcome is an earlier attempt's, and registering the member says it was
+    written after all."""
+    checkpoint_id = _mint_checkpoint(service)
+    reader = uuid4()
+    artifact = _file_read_by(service, registry, FP_NEW, reader)
+    _record_outcome(service, checkpoint_id, outcome, reads_ended=True)
+
+    result = service.register_workspace_restore(
+        checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,)
+    )
+
+    assert [signal.victim_agent_id for signal in result.signals] == [reader]
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
 
 
 @pytest.mark.parametrize("outcome", sorted(RESTORE_MEMBER_OUTCOMES))
@@ -1239,27 +1249,25 @@ def test_ending_reads_covers_a_file_with_no_recorded_content(service, registry) 
     assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
 
 
-def test_a_held_registration_ends_reads_once_across_its_retry(service, registry) -> None:
-    """Another member's holder refuses the batch. The file already at its
-    fingerprint has had its reads ended by then, the refusal reports them, and
-    the retry leaves a session that has read again alone."""
+def test_a_held_registration_still_ends_and_reports_reads(service, registry) -> None:
+    """Another member's holder refuses the batch, so nothing commits. The file
+    already at its fingerprint was put back all the same."""
     other = sha256_hex(b"new-doc")
     checkpoint_id = _mint_checkpoint(service, {"notes/plan.md": FP_NEW, "docs/readme.md": other})
     reader, holder = uuid4(), uuid4()
     artifact = _file_read_by(service, registry, FP_NEW, reader)
     blocked = service.register_artifact(name="docs/readme.md", content="", content_hash=FP_OLD)
     registry.set_agent_state(blocked.id, holder, MESIState.EXCLUSIVE, trigger="write", tick=1)
-    writes = (_WRITE, WorkspaceRestoreWrite("docs/readme.md", other))
 
-    held = service.register_workspace_restore(checkpoint_id=checkpoint_id, controller=OWNER, writes=writes)
+    held = service.register_workspace_restore(
+        checkpoint_id=checkpoint_id,
+        controller=OWNER,
+        writes=(_WRITE, WorkspaceRestoreWrite("docs/readme.md", other)),
+    )
+
     assert held.status is WORKSPACE_REGISTRATION_REFUSED
     assert [signal.victim_agent_id for signal in held.signals] == [reader]
-
-    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=8)
-    registry.set_agent_state(blocked.id, holder, MESIState.INVALID, trigger="invalidate", tick=9)
-    landed = service.register_workspace_restore(checkpoint_id=checkpoint_id, controller=OWNER, writes=writes)
-    assert landed.versions == {"docs/readme.md": 2} and landed.signals == ()
-    assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
 
 
 def test_ending_reads_again_stops_at_a_version_that_moved(service, registry) -> None:
@@ -1323,11 +1331,9 @@ def test_an_abandoned_request_ends_no_reads(service, registry) -> None:
     assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
 
 
-def test_a_stop_before_the_outcome_is_recorded_ends_the_reads_again(
-    service, registry, monkeypatch
-) -> None:
-    """Ended first, recorded second: a stop in between can end a read twice and
-    can never leave a session untold."""
+def test_reads_end_before_the_outcome_is_recorded(service, registry, monkeypatch) -> None:
+    """The other way round, a stop in between would leave a ``restored`` row
+    that a registration trusts, and readers nobody told."""
     checkpoint_id = _mint_checkpoint(service)
     reader = uuid4()
     artifact = _file_read_by(service, registry, FP_NEW, reader)
@@ -1335,14 +1341,7 @@ def test_a_stop_before_the_outcome_is_recorded_ends_the_reads_again(
     def stop(*args, **kwargs):
         raise RuntimeError("stopped before the row")
 
-    with monkeypatch.context() as patched:
-        patched.setattr(registry, "set_checkpoint_member_restore", stop)
-        with pytest.raises(RuntimeError, match="stopped before the row"):
-            _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
-    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
-    (row,) = registry.get_checkpoint_members(checkpoint_id)
-    assert row.restore_outcome is None
-
-    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=2)
-    _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
+    monkeypatch.setattr(registry, "set_checkpoint_member_restore", stop)
+    with pytest.raises(RuntimeError, match="stopped before the row"):
+        _record_outcome(service, checkpoint_id, RESTORE_OUTCOME_RESTORED)
     assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
