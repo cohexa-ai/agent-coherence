@@ -62,6 +62,16 @@ def test_contenders_are_separate_processes(store: races.RaceStore) -> None:
     assert store.rows(artifact).content_hash == answers[won].value[0].content_hash
 
 
+def test_a_race_that_nothing_held_back_is_refuted(store: races.RaceStore) -> None:
+    """Behind a lock that neither writer needs, the race ends while the lock
+    is held, and the runner fails it instead of returning its answers."""
+    artifact, unrelated = store.seed(), store.seed()
+    commits = [races.Commit(artifact, uuid4()) for _ in range(2)]
+
+    with pytest.raises(pytest.fail.Exception, match="refuted"):
+        races.race_behind(store, races.anchor_of(store, unrelated), commits)
+
+
 class _ReadsThenWrites(PostgresArtifactRegistry):
     """A binding that decides a commit on its own side: it reads the version,
     compares, and writes without asking the store to compare again."""

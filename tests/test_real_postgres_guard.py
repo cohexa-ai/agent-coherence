@@ -602,6 +602,7 @@ MUST_PASS = frozenset(
         (_XPC, "test_zombie_after_peer_commit_sees_version_mismatch_on_postgres"),
         (_XPC, "test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres"),
         (_TIER1, "test_contenders_are_separate_processes"),
+        (_TIER1, "test_a_race_that_nothing_held_back_is_refuted"),
         (_TIER1, "test_read_then_write_binding_is_caught"),
         (_TIER1, "test_race_phantom_grant_insert_vs_committer[grant-first]"),
         (_TIER1, "test_race_phantom_grant_insert_vs_committer[commit-first]"),
