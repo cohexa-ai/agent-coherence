@@ -3888,39 +3888,6 @@ def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(stor
     assert reg.granted_at_tick(agent, artifact) == stamped(reg, 2)
 
 
-@pytest.mark.real_substrate
-def test_a_read_granted_on_a_new_file_while_forget_waits_survives_it(store) -> None:
-    """Declared residual. A forget reads the agent's files once and then takes
-    their anchors. A read granted to the agent on a file it had no row on,
-    landing after that read and before the anchors, is left exactly as it
-    was, SHARED, while the forget removes the row it did read; on the SQLite
-    registry the forget is one transaction and leaves no such row. A write
-    grant landing there would be refused instead: the re-check reads every
-    row of the agent."""
-    reg, peer = store.registry(lock_timeout_ms=30000), store.registry()
-    known, fresh, agent = uuid4(), uuid4(), uuid4()
-    reg.register_artifact(_named(known, "known.md"), "")
-    reg.register_artifact(_named(fresh, "fresh.md"), "")
-    reg.set_agent_state(known, agent, MESIState.SHARED, trigger="fetch", tick=1)
-    results: list[object] = []
-    with _open_transaction(store) as holder:
-        holder.execute(
-            f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE tenant_id = %s AND artifact_id = %s",
-            (_TENANT, known.hex),
-        )
-        thread = _in_thread(results, lambda: reg.forget_agent(agent))
-        _require_wait(store, reg, thread, "the forget")
-        peer.set_agent_state(fresh, agent, MESIState.SHARED, trigger="fetch", tick=2)
-        with store.owner() as conn, conn.cursor() as cur:
-            granted = _agent(cur, fresh, agent)
-    thread.join(10)
-    assert results == [1]
-    assert granted is not None and granted[0] == "SHARED"
-    with store.owner() as conn, conn.cursor() as cur:
-        assert _agent(cur, known, agent) is None
-        assert _agent(cur, fresh, agent) == granted
-
-
 # Each liveness function's NULL arms: the call, and its arguments after the
 # tenant given the seeded artifact and agent. Sent straight to the function on
 # the binding's own connection, each must be refused before any write.

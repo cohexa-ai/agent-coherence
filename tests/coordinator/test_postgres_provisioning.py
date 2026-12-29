@@ -1424,7 +1424,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.get_caller_principal('t', 'i1')")
     assert cur.fetchone() == ("p1",)
     # A heartbeat and a reclamation record are written by their functions and
-    # read from their tables; a forget removes an agent's rows.
+    # read from their tables; a forget removes an agent's rows and marks it.
     before = _store_seconds(cur)
     cur.execute(f"SELECT {schema}.record_heartbeat('t', 'w', 7)")
     cur.execute(f"SELECT {schema}.record_last_reclamation('t', 'a1', 'w', 'reclaim_heartbeat', 8)")
@@ -1825,6 +1825,8 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         (tenant, artifact, sentinel_agent),
     )
     cur.execute(f"SELECT {_IT_SCHEMA}.forget_agent(%s, %s)", (tenant, sentinel_agent))
+    assert cur.fetchone() == (0,)
+    cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.forgotten_agents")
     assert cur.fetchone() == (0,)
     # A sweep lists nothing there and, with no anchor to take, moves nothing.
     cur.execute(f"SELECT * FROM {_IT_SCHEMA}.sweep_candidates(%s, 1, 1, 1)", (tenant,))

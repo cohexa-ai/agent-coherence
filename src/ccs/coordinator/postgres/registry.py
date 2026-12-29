@@ -203,7 +203,8 @@ row of the agent for a write grant, refusing on any. A grant landing on an
 artifact the agent already has a row on is therefore waited out and refuses
 the forget, or lands after it; the forget deletes and invalidates rows only on
 the artifacts whose anchors it took, and deletes the agent's heartbeat and
-every notice queued for it.
+every notice queued for it. It leaves a mark, the agent and the store's time,
+by which the sweep ends a SHARED grant that landed beside the forget.
 
 The sweep. The store decides each reclaim: ``sweep_candidates`` lists the pairs
 due, and ``sweep_pair`` judges one of them again under the artifact's anchor
@@ -318,7 +319,12 @@ and are stated here rather than lost:
   the forget read its rows, if it lands while the forget runs. A MODIFIED or
   EXCLUSIVE one either refuses the forget, when it committed before the
   write-holder check, or is left with no heartbeat, so the sweep reclaims it;
-  a SHARED one stays, still counted as a reader.
+  a SHARED one is counted as a reader until the next sweep ends it. The mark
+  that sweep reads stays at least 300 seconds, so a grant that first becomes
+  visible later than that is not ended.
+- An identity used again after it was forgotten loses its SHARED grants at
+  each sweep, for as long as it takes new ones between sweeps, and has to read
+  again. A forget is for an identity that never acts again.
 - Any holder of the coordinator role can recover the bound principal and
   mint nonce of every identity it names, since a claim of a bound identity
   returns the pair bound to it, and identities are readable in agent rows

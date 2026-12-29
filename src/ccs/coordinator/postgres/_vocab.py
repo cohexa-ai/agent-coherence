@@ -240,6 +240,12 @@ def _store_seconds(instant: str) -> str:
 _STORE_CLOCK_SQL = _store_seconds("clock_timestamp()")
 _CALL_START_SQL = _store_seconds("now()")
 
+# How long the mark of a forgotten agent stays at least, in seconds. A grant
+# asked for before the forget can become visible after it, and only the mark
+# says it is a leftover. Fixed in the stored function, never a parameter: a
+# caller that could send 0 would drop the marks.
+_FORGET_HORIZON_SEC = 300
+
 
 _TRIGGER_MEANINGS = (EPOCH_BUMP_TRIGGERS, SWEEP_RECLAIM_TRIGGERS, CLAIM_CAPTURE_TRIGGERS)
 

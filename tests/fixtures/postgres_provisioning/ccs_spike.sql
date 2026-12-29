@@ -1882,7 +1882,9 @@ $ccs$;
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
--- read, is never touched.
+-- read, is never touched here: the call leaves a mark, stamped with the
+-- store's clock, by which the sweep ends a SHARED one. The later stamp wins.
+-- The reserved tenant, which no sweep moves, gets no mark.
 CREATE FUNCTION ccs_spike.forget_agent(
     p_tenant_id text,
     p_agent text
@@ -1932,6 +1934,9 @@ BEGIN
     DELETE FROM heartbeats h WHERE h.tenant_id = p_tenant_id AND h.agent = p_agent;
     PERFORM pg_advisory_xact_lock(hashtextextended('preemption notice:' || p_tenant_id || ':' || p_agent, 0));
     DELETE FROM pending_notices n WHERE n.tenant_id = p_tenant_id AND n.agent = p_agent;
+    INSERT INTO forgotten_agents AS f (tenant_id, agent, forgotten_at)
+        SELECT p_tenant_id, p_agent, floor(extract(epoch FROM clock_timestamp()))::bigint WHERE p_tenant_id <> '__ccs_store__'
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET forgotten_at = greatest(f.forgotten_at, excluded.forgotten_at);
     RETURN v_removed;
 END;
 $ccs$;
@@ -1939,7 +1944,8 @@ $ccs$;
 -- The pairs a sweep would act on, in the order every batch shares. A pair is
 -- judged again before it is moved, so a listed pair may be left alone. The
 -- thresholds are seconds; a missing one, one that is not finite or one below
--- 1 is refused.
+-- 1 is refused. It first drops each mark of a forgotten agent that is past its
+-- horizon and that no row of the agent still needs.
 CREATE FUNCTION ccs_spike.sweep_candidates(
     p_tenant_id text,
     p_transient_sec double precision,
@@ -1959,10 +1965,22 @@ BEGIN
         RAISE EXCEPTION 'ccs: a sweep threshold is missing, not finite or below 1 second'
             USING ERRCODE = 'CC002';
     END IF;
+    DELETE FROM forgotten_agents f
+        WHERE f.tenant_id = p_tenant_id
+          AND floor(extract(epoch FROM now()))::bigint - f.forgotten_at >= 300
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = f.tenant_id AND s.agent = f.agent
+                AND (s.state = 'SHARED' OR s.transient_state IS NOT NULL
+                     OR (s.state IN ('MODIFIED', 'EXCLUSIVE')
+                         AND (s.granted_at_tick IS NULL
+                              OR s.granted_at_tick <= f.forgotten_at + 300)))
+          );
     RETURN QUERY
         SELECT s.artifact_id, s.agent
         FROM agent_states s
         LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        LEFT JOIN forgotten_agents f ON f.tenant_id = s.tenant_id AND f.agent = s.agent
         WHERE s.tenant_id = p_tenant_id
           AND CASE WHEN s.transient_state IS NOT NULL THEN
                        CASE WHEN floor(extract(epoch FROM now()))::bigint - s.transient_tick >= p_transient_sec THEN 'timeout' END
@@ -1971,6 +1989,7 @@ BEGIN
                                 THEN 'reclaim_heartbeat'
                             WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
                             WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                   WHEN s.state = 'SHARED' AND f.agent IS NOT NULL THEN 'forgotten'
                    END IS NOT NULL
         ORDER BY s.artifact_id COLLATE "C", s.agent COLLATE "C";
 END;
@@ -2020,10 +2039,12 @@ BEGIN
                              THEN 'reclaim_heartbeat'
                          WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
                          WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                WHEN s.state = 'SHARED' AND f.agent IS NOT NULL THEN 'forgotten'
                 END
         INTO v_verdict
         FROM agent_states s
         LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        LEFT JOIN forgotten_agents f ON f.tenant_id = s.tenant_id AND f.agent = s.agent
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
     -- What each trigger means, from the registry's own trigger sets. A verdict
     -- that is no trigger matches no row, so it moves nothing. The transition

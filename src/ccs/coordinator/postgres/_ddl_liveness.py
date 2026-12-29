@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from ccs.coordinator.postgres._vocab import (
     _CALL_START_SQL,
+    _FORGET_HORIZON_SEC,
     _HOLDER_STATES_SQL,
     NULL_COMPARAND_SQLSTATE,
     _format_functions,
@@ -21,7 +22,7 @@ from ccs.coordinator.postgres._vocab import (
     _indented,
     _sweep_trigger_rows,
 )
-from ccs.coordinator.registry_protocol import SWEEP_NO_GRANT_TIME
+from ccs.coordinator.registry_protocol import FORGOTTEN_TRIGGER, SWEEP_NO_GRANT_TIME
 
 _LIVENESS_TABLES_DDL = """\
 -- Forgotten agents: when each agent's records were last forgotten, by the
@@ -39,12 +40,14 @@ CREATE TABLE IF NOT EXISTS {sch}.forgotten_agents (
 # The pair's rows, joined for the judgement below.
 _JUDGED_ROWS_SQL = """\
 FROM agent_states s
-LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent"""
+LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+LEFT JOIN forgotten_agents f ON f.tenant_id = s.tenant_id AND f.agent = s.agent"""
 
 # What a sweep would do with one pair, or NULL to leave it. A pair in a
 # transient state is judged by that alone. A missing heartbeat is a stale one.
 # A write grant with no grant time cannot be judged by its age, so it is
-# reported, not reclaimed.
+# reported, not reclaimed. A SHARED copy is due only when its agent was
+# forgotten, never for its age or for a heartbeat its agent does not send.
 _VERDICT_SQL = f"""\
 CASE WHEN s.transient_state IS NOT NULL THEN
          CASE WHEN {_CALL_START_SQL} - s.transient_tick >= p_transient_sec THEN 'timeout' END
@@ -53,7 +56,25 @@ CASE WHEN s.transient_state IS NOT NULL THEN
                   THEN 'reclaim_heartbeat'
               WHEN s.granted_at_tick IS NULL THEN '{SWEEP_NO_GRANT_TIME}'
               WHEN {_CALL_START_SQL} - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+     WHEN s.state = 'SHARED' AND f.agent IS NOT NULL THEN '{FORGOTTEN_TRIGGER}'
      END"""
+
+# The marks nothing needs any more. A mark outlives its horizon while its agent
+# holds a SHARED copy, which the sweep will end; a pair in a transient state,
+# which can become one; or a write grant taken by the horizon, or at a time
+# nobody recorded, which a peer's read can turn into one.
+_DROP_SPENT_MARKS_SQL = f"""\
+DELETE FROM forgotten_agents f
+    WHERE f.tenant_id = p_tenant_id
+      AND {_CALL_START_SQL} - f.forgotten_at >= {_FORGET_HORIZON_SEC}
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_states s
+          WHERE s.tenant_id = f.tenant_id AND s.agent = f.agent
+            AND (s.state = 'SHARED' OR s.transient_state IS NOT NULL
+                 OR (s.state IN {_HOLDER_STATES_SQL}
+                     AND (s.granted_at_tick IS NULL
+                          OR s.granted_at_tick <= f.forgotten_at + {_FORGET_HORIZON_SEC})))
+      );"""
 
 # NaN sorts above infinity, so the upper bound refuses both.
 _CHECK_THRESHOLDS_SQL = f"""\
@@ -68,7 +89,8 @@ _LIVENESS_FUNCTIONS_DDL = """\
 -- The pairs a sweep would act on, in the order every batch shares. A pair is
 -- judged again before it is moved, so a listed pair may be left alone. The
 -- thresholds are seconds; a missing one, one that is not finite or one below
--- 1 is refused.
+-- 1 is refused. It first drops each mark of a forgotten agent that is past its
+-- horizon and that no row of the agent still needs.
 CREATE FUNCTION {sch}.sweep_candidates(
     p_tenant_id text,
     p_transient_sec double precision,
@@ -83,6 +105,7 @@ SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
     {check_thresholds}
+    {drop_spent_marks}
     RETURN QUERY
         SELECT s.artifact_id, s.agent
         {judged_rows}
@@ -156,6 +179,7 @@ def render_liveness_functions(sch: str) -> str:
         _LIVENESS_FUNCTIONS_DDL,
         sch,
         check_thresholds=_indented(_CHECK_THRESHOLDS_SQL, 4),
+        drop_spent_marks=_indented(_DROP_SPENT_MARKS_SQL, 4),
         judged_rows=_indented(_JUDGED_ROWS_SQL, 8),
         judged_verdict=_indented(_VERDICT_SQL, 11),
         listed_verdict=_indented(_VERDICT_SQL, 14),

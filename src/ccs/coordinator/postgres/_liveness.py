@@ -48,7 +48,9 @@ class _LivenessMixin(_ConnectionMixin):
 
     def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
         """The ``(artifact_id, agent_id)`` pairs :meth:`sweep_pair` would act
-        on now, in binary order of their keys, in one call."""
+        on now, in binary order of their keys, in one call. The store first
+        drops the marks of forgotten agents that nothing needs any more; a
+        call whose answer was lost may be made again."""
         params = (self._config.tenant, *_seconds(thresholds))
         rows = self._run(_Call(_Kind.READ, None, self._sql(_CALL_CANDIDATES), params))
         return [(UUID(hex=artifact), UUID(hex=agent)) for artifact, agent in rows]

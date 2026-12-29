@@ -8,7 +8,7 @@ notices included."""
 
 from __future__ import annotations
 
-from ccs.coordinator.postgres._vocab import _format_functions, _format_tables
+from ccs.coordinator.postgres._vocab import SENTINEL_TENANT_ID, _format_functions, _format_tables
 
 _AGENT_TABLES_DDL = """\
 -- Heartbeats: when each agent last sent one, in whole seconds of the store's
@@ -95,7 +95,9 @@ $ccs$;
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
--- read, is never touched.
+-- read, is never touched here: the call leaves a mark, stamped with the
+-- store's clock, by which the sweep ends a SHARED one. The later stamp wins.
+-- The reserved tenant, which no sweep moves, gets no mark.
 CREATE FUNCTION {sch}.forget_agent(
     p_tenant_id text,
     p_agent text
@@ -145,6 +147,9 @@ BEGIN
     DELETE FROM heartbeats h WHERE h.tenant_id = p_tenant_id AND h.agent = p_agent;
     {lock_agent_notices}
     DELETE FROM pending_notices n WHERE n.tenant_id = p_tenant_id AND n.agent = p_agent;
+    INSERT INTO forgotten_agents AS f (tenant_id, agent, forgotten_at)
+        SELECT p_tenant_id, p_agent, {store_clock} WHERE p_tenant_id <> '{sentinel_tenant}'
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET forgotten_at = greatest(f.forgotten_at, excluded.forgotten_at);
     RETURN v_removed;
 END;
 $ccs$;"""
@@ -156,4 +161,4 @@ def render_agent_tables(sch: str) -> str:
 
 def render_agent_functions(sch: str) -> str:
     """The heartbeat, the reclamation record and the forget."""
-    return _format_functions(_AGENT_FUNCTIONS_DDL, sch)
+    return _format_functions(_AGENT_FUNCTIONS_DDL, sch, sentinel_tenant=SENTINEL_TENANT_ID)

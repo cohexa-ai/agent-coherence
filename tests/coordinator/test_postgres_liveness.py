@@ -42,7 +42,7 @@ from ccs.coordinator.registry_protocol import (
     LivenessThresholds,
 )
 from ccs.coordinator.service import CoordinatorService
-from ccs.core.exceptions import CasRetryable, CommitNotAllowed
+from ccs.core.exceptions import CasRetryable, CommitNotAllowed, ForgetRefused
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import CommitAllEntry, ConflictDetail
 from tests.conformance import pg_spike_sql
@@ -382,13 +382,14 @@ def test_a_write_grant_with_no_grant_time_is_reported_not_reclaimed(store, caplo
         assert _pair(conn, artifact, agent) == before
 
 
-# A threshold's field, and the row whose stamp for it is ``age`` seconds old
-# with every other stamp fresh.
-_EDGES: dict[str, Callable[[int], _Row]] = {
-    "transient_timeout": lambda age: _Row(transient_age=age),
-    "heartbeat_timeout": lambda age: _Row(beat_age=age),
-    "max_hold": lambda age: _Row(grant_age=age),
+# A threshold's field, a row whose stamps are all fresh, and the stamp the
+# threshold is compared with.
+_EDGES: dict[str, tuple[_Row, str, str]] = {
+    "transient_timeout": (_Row(transient_age=0), "agent_states", "transient_tick"),
+    "heartbeat_timeout": (_Row(), "heartbeats", "last_tick"),
+    "max_hold": (_Row(), "agent_states", "granted_at_tick"),
 }
+_LATE_IN_A_SECOND = "SELECT pg_sleep(mod(1.55 - mod(extract(epoch FROM clock_timestamp()), 1), 1)::float8)"
 
 
 @pytest.mark.real_substrate
@@ -397,15 +398,18 @@ def test_a_pair_falls_due_at_its_threshold_and_not_a_second_before(store, field:
     """Judged by the store's clock, read before and after: a run in which it
     moved on in between cannot tell the two apart, so it is made again. Each
     run starts late in a second, where a clock rounded to the nearest second
-    instead of down would call the younger pair due."""
+    instead of down would call the younger pair due, so only the calls that
+    judge are made from there."""
     reg = store.registry()
-    threshold = 100
-    thresholds = replace(_THRESHOLDS, **{field: threshold})
+    row, table, stamp = _EDGES[field]
+    thresholds = replace(_THRESHOLDS, **{field: 100})
+    age = f"UPDATE {_SCHEMA}.{table} SET {stamp} = {_CLOCK} - CASE agent WHEN %s THEN 100 ELSE 99 END WHERE agent IN (%s, %s)"
     with store.owner() as conn:
         for _attempt in range(20):
-            conn.execute("SELECT pg_sleep(mod(1.6 - mod(extract(epoch FROM clock_timestamp()), 1), 1)::float8)")
+            due, early = _seed(conn, row), _seed(conn, row)
+            conn.execute(_LATE_IN_A_SECOND)
             before = _clock(conn)
-            due, early = _seed(conn, _EDGES[field](threshold)), _seed(conn, _EDGES[field](threshold - 1))
+            conn.execute(age, (due[1].hex, due[1].hex, early[1].hex))
             listed = reg.sweep_candidates(thresholds)
             answers = [reg.sweep_pair(*pair, thresholds) for pair in (early, due)]
             if _clock(conn) == before:
@@ -865,6 +869,202 @@ def test_a_stamp_from_a_clock_that_ran_ahead_lasts_only_until_the_next_heartbeat
         assert reg.sweep_pair(artifact, agent, _THRESHOLDS) is None
         conn.execute(f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - 600")
         assert reg.sweep_pair(artifact, agent, _THRESHOLDS) == "reclaim_heartbeat"
+
+
+# --- live: what a forget leaves behind -----------------------------------------------------
+
+
+_HORIZON = 300  # seconds a mark outlives its forget, at least
+
+_MARK = f"""INSERT INTO {_SCHEMA}.forgotten_agents (tenant_id, agent, forgotten_at) VALUES (%s, %s, {_CLOCK} - %s::bigint)
+    ON CONFLICT (tenant_id, agent) DO UPDATE SET forgotten_at = excluded.forgotten_at"""
+
+
+def _mark(conn, agent: UUID, age: int, tenant: str = _TENANT) -> None:
+    """The mark a forget ``age`` seconds ago would have left."""
+    conn.execute(_MARK, (tenant, agent.hex, age))
+
+
+def _marks(conn, tenant: str = _TENANT) -> dict[str, int]:
+    """When each agent of the tenant was last forgotten."""
+    return dict(conn.execute(f"SELECT agent, forgotten_at FROM {_SCHEMA}.forgotten_agents WHERE tenant_id = %s", (tenant,)))
+
+
+def _sweep(reg: PostgresArtifactRegistry) -> list[str | None]:
+    """One whole sweep: each listed pair judged once."""
+    return [reg.sweep_pair(*pair, _THRESHOLDS) for pair in reg.sweep_candidates(_THRESHOLDS)]
+
+
+def _read(reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> object:
+    return reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=7)
+
+
+@pytest.mark.real_substrate
+def test_sweep_reclaims_the_shared_row_forget_left(store) -> None:
+    """A forget reads the agent's files once and then takes their anchors. A
+    read granted to the agent on a file it had no row on, landing after that,
+    survives the forget; the next sweep ends it, and moves no generation,
+    records no reclaim and leaves no notice. The mark that says so is stamped
+    when the forget went on, not when it began to wait."""
+    reg, peer = _patient(store), store.registry()
+    with store.owner() as conn:
+        known, agent = _seed(conn, _Row(state="SHARED"))
+        fresh, _other = _seed(conn, _Row(state="SHARED"))
+        with _holding(store, _LOCK_ANCHOR, (_TENANT, known.hex)) as blocker:
+            asked = _Asked(lambda: reg.forget_agent(agent))
+            _require_wait(store, _pid(reg), asked)
+            waiting = _clock(conn)
+            _read(peer, fresh, agent)
+            time.sleep(1.1)
+            released = _clock(conn)
+            blocker.commit()
+        assert asked.answer() == 1
+        assert released > waiting, "cannot tell: the wait ended in the second it began"
+        assert released <= _marks(conn)[agent.hex] <= _clock(conn)
+        assert _pair(conn, fresh, agent).state == "SHARED"
+
+        assert _sweep(reg) == ["forgotten"]
+        assert _pair(conn, fresh, agent) == _Pair("INVALID", 0, None, None, None, None)
+        assert _rows(conn)["pending_notices"] == []
+        assert _sweep(reg) == []
+
+
+@pytest.mark.real_substrate
+def test_sweep_reclaims_a_read_that_waited_for_the_forget_itself(store) -> None:
+    """The other order: the read asks for a file the forget holds, waits, and
+    lands once the forget is over, on a row the forget removed."""
+    reg = _patient(store)
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(state="SHARED"))
+        with _holding(store, f"SELECT {_SCHEMA}.forget_agent(%s, %s)", (_TENANT, agent.hex)) as forgetting:
+            asked = _Asked(lambda: _read(reg, artifact, agent))
+            _require_wait(store, _pid(reg), asked)
+            forgetting.commit()
+        asked.answer()
+        assert _pair(conn, artifact, agent).state == "SHARED"
+        assert _sweep(reg) == ["forgotten"]
+        assert _pair(conn, artifact, agent) == _Pair("INVALID", 0, None, None, None, None)
+
+
+@pytest.mark.real_substrate
+def test_sweep_keeps_a_session_committers_shared_row(store) -> None:
+    """A committer that never sent a heartbeat is no forgotten agent, so its
+    reads stay whoever else in the tenant is forgotten."""
+    reg = store.registry()
+    with store.owner() as conn:
+        artifact, committer = _seed(conn, _Row(state="SHARED", beat_age=None))
+        reg.forget_agent(uuid4())
+        assert _sweep(reg) == [] and len(_marks(conn)) == 1
+        assert _pair(conn, artifact, committer).state == "SHARED"
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize(
+    ("mark_age", "row", "stays"),
+    [
+        (_HORIZON - 5, None, True),
+        (_HORIZON, None, False),
+        (_HORIZON, _Row(state="INVALID"), False),
+        (_HORIZON, _Row(state="SHARED"), True),
+        (_HORIZON, _Row(state="INVALID", transient_age=0), True),
+        (900, _Row(grant_age=900 - _HORIZON), True),
+        (900, _Row(state="MODIFIED", grant_age=900 - _HORIZON), True),
+        (900, _Row(grant_age=900 - _HORIZON - 5), False),
+        (900, _Row(grant_age=None), True),
+    ],
+    ids=[
+        "young", "at-the-horizon", "only-an-invalid-copy", "still-reading", "mid-transition",
+        "granted-by-the-horizon", "modified-by-the-horizon", "granted-after-it", "no-grant-time",
+    ],
+)
+def test_a_mark_goes_at_its_horizon_unless_the_agent_still_holds_what_it_guards(
+    store, mark_age: int, row: _Row | None, stays: bool
+) -> None:
+    """A write grant taken by the horizon keeps the mark, for a peer's read can
+    still turn it into a read nothing else would end. One taken later is a
+    returning agent's own, and one with no grant time cannot say which."""
+    reg = store.registry()
+    with store.owner() as conn:
+        _artifact, agent = _seed(conn, row) if row else (None, uuid4())
+        _mark(conn, agent, mark_age)
+        reg.sweep_candidates(_THRESHOLDS)
+        assert (agent.hex in _marks(conn)) is stays
+
+
+@pytest.mark.real_substrate
+def test_a_write_grant_taken_just_after_the_forget_is_ended_once_a_peer_makes_it_a_read(store) -> None:
+    """The agent's last edit lands just after the forget, with a heartbeat, on
+    a file nobody else wants, and outlives the horizon. A peer's read then
+    leaves the agent a reader, which only the mark can still end."""
+    reg = store.registry()
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(grant_age=_HORIZON + 10))
+        _mark(conn, agent, _HORIZON + 11)
+        assert _sweep(reg) == [] and agent.hex in _marks(conn)
+
+        reg.set_agent_state(artifact, agent, MESIState.SHARED, trigger="fetch", tick=7)
+        assert _sweep(reg) == ["forgotten"]
+        assert _pair(conn, artifact, agent)[:3] == ("INVALID", 0, None)
+        assert _sweep(reg) == [] and _marks(conn) == {}
+
+
+@pytest.mark.real_substrate
+def test_a_forgotten_identity_used_again_loses_each_read_at_the_next_sweep(store) -> None:
+    """Declared limit. An identity that was ended and is used again keeps its
+    mark for as long as it reads between sweeps, long past the horizon, and
+    every sweep ends its reads, which it then takes again."""
+    reg = store.registry()
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(state="INVALID"))
+        _mark(conn, agent, 10 * _HORIZON)
+        for _ in range(2):
+            _read(reg, artifact, agent)
+            assert _sweep(reg) == ["forgotten"]
+            assert _pair(conn, artifact, agent).state == "INVALID" and agent.hex in _marks(conn)
+
+
+@pytest.mark.real_substrate
+def test_a_mark_and_the_reads_it_ends_belong_to_one_tenant(store) -> None:
+    """The same identity in two tenants is two agents: a sweep of one tenant
+    neither ends the other's reads nor drops its marks."""
+    here, there = store.registry(), store.registry(_OTHER_TENANT)
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(state="SHARED"))
+        _mark(conn, agent, 2 * _HORIZON, _OTHER_TENANT)
+        assert _sweep(here) == [] and agent.hex in _marks(conn, _OTHER_TENANT)
+        assert _pair(conn, artifact, agent).state == "SHARED"
+        assert _sweep(there) == [] and _marks(conn, _OTHER_TENANT) == {}
+
+
+@pytest.mark.real_substrate
+def test_forgetting_twice_keeps_the_later_stamp(store) -> None:
+    reg, agent = store.registry(), uuid4()
+    with store.owner() as conn:
+        _mark(conn, agent, 100)
+        before = _clock(conn)
+        assert reg.forget_agent(agent) == 0
+        assert before <= _marks(conn)[agent.hex] <= _clock(conn)
+        _mark(conn, agent, -100)
+        ahead = _marks(conn)
+        assert reg.forget_agent(agent) == 0
+        assert _marks(conn) == ahead
+
+
+@pytest.mark.real_substrate
+def test_a_refused_forget_leaves_no_mark_and_a_heartbeat_does_not_clear_one(store) -> None:
+    reg = store.registry()
+    with store.owner() as conn:
+        _artifact, holder = _seed(conn)
+        with pytest.raises(ForgetRefused):
+            reg.forget_agent(holder)
+        assert _marks(conn) == {}
+
+        agent = uuid4()
+        reg.forget_agent(agent)
+        marked = _marks(conn)
+        reg.record_heartbeat(agent, 7)
+        reg.sweep_candidates(_THRESHOLDS)
+        assert _marks(conn) == marked and list(marked) == [agent.hex]
 
 
 # --- live: the coordinator's own loop -----------------------------------------------------

@@ -77,6 +77,7 @@ class _AgentMixin(_ConnectionMixin):
         while the agent holds a write grant anywhere. A row that records a
         sweep reclaim stays, INVALID; the heartbeat goes. A row granted on an
         artifact the agent had no row on, landing while the call ran, is left
-        as it is (see the registry module's docstring)."""
+        for the sweep, which ends it by the mark this call leaves (see the
+        registry module's docstring)."""
         ((removed,),) = self._mutate(_CALL_FORGET, agent_id, (_key(agent_id),))
         return removed

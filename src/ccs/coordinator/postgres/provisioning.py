@@ -190,14 +190,19 @@ reclamation record is written on one agent's row after the artifact's anchor,
 a no-op when the anchor or the row is missing. Those two, a grant's stamp and
 a transient's are the server's clock, in whole seconds since the epoch, read
 after any wait for the anchor. Each function still takes the caller's tick
-and neither stores nor compares it. The heartbeat table is keyed by tenant
-and agent, with no foreign key,
-so a removal leaves it. ``forget_agent`` reads the artifacts the agent has
-rows on, takes their anchors in binary order, then refuses if any row of the
-agent is MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those
-anchored artifacts, except one that records a sweep reclaim, which it keeps as
-INVALID, and deletes the agent's heartbeat and queued notices. A row granted
-on another artifact while it ran is left as it is.
+and neither stores nor compares it. The heartbeat table is keyed by tenant and
+agent, with no foreign key, so a removal leaves it.
+
+Forgetting. ``forget_agent`` reads the artifacts the agent has rows on, takes
+their anchors in binary order, then refuses if any row of the agent is
+MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those anchored
+artifacts, except one that records a sweep reclaim, which it keeps as INVALID,
+and deletes the agent's heartbeat and queued notices. A row granted on another
+artifact while it ran is left for the sweep: the call records the agent and
+the server's time in ``forgotten_agents``, the later time winning, except in
+the reserved tenant. ``sweep_candidates`` drops that mark once it is 300
+seconds old and the agent has no SHARED row, no row in a transient state, and
+no write grant that began before the mark was 300 seconds old.
 
 The sweep. ``sweep_candidates`` lists the pairs of an artifact and an agent a
 sweep would act on, and ``sweep_pair`` judges one of them again under the
@@ -206,7 +211,8 @@ artifact's anchor and moves it to INVALID when it is due, through
 transaction or not at all. Both judge with one rendered expression, in this
 order: a pair in a transient state by its transient timeout alone; otherwise a
 MODIFIED or EXCLUSIVE pair by the agent's heartbeat, a missing one being
-stale, and then by how long it has held. They compare the stamps the store
+stale, and then by how long it has held; otherwise a SHARED pair is due when
+its agent is marked as forgotten. They compare the stamps the store
 keeps with the store's clock as it stood when the call began, so call each in
 a transaction of its own. The thresholds are parameters, in seconds; one that
 is missing, not finite or below 1 is refused with
