@@ -40,7 +40,7 @@ from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION, render_provis
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact
-from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness, RaceResult, run_in_subprocess
+from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness, run_in_subprocess
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 
 TENANT = "races"
@@ -112,19 +112,19 @@ class Rows(NamedTuple):
 
 @dataclass(frozen=True)
 class RaceStore:
-    """One provisioned schema and its coordinator role."""
+    """One provisioned schema, its coordinator role, and the binding that its
+    registries use."""
 
     roles: AppRoleStore
+    binding: type[PostgresArtifactRegistry] = PostgresArtifactRegistry
 
-    def opener(
-        self, name: str = "", binding: type[PostgresArtifactRegistry] = PostgresArtifactRegistry, **config: int
-    ) -> Callable[[], PostgresArtifactRegistry]:
+    def opener(self, name: str = "", **config: int) -> Callable[[], PostgresArtifactRegistry]:
         """A picklable call that binds as the coordinator's role, its
         connection named ``name``."""
         waits = {"lock_timeout_ms": _PATIENT_MS, "statement_timeout_ms": _PATIENT_MS, **config}
         dsn = self.roles.url(application_name=name) if name else self.roles.url()
         return partial(
-            binding,
+            self.binding,
             PostgresRegistryConfig(dsn=dsn, schema=self.roles.schema, tenant=TENANT, require_app_role=True, **waits),
         )
 
@@ -233,7 +233,8 @@ class Answer(NamedTuple):
 @dataclass(frozen=True)
 class Commit:
     """Read the artifact, wait this contender's delay, and commit off the
-    version read."""
+    version read. The content hash is the committer's own id, so the stored
+    hash names the writer whose content is the current one."""
 
     artifact: UUID
     agent: UUID
@@ -285,19 +286,17 @@ def assert_one_winner(got: Sequence[Answer]) -> int:
     return winners[0]
 
 
-def answers(result: RaceResult) -> list[Any]:
-    """Every contender's value, or the first contender's own error."""
-    for outcome in result.outcomes:
-        if outcome.error is not None:
-            raise outcome.error
-    return [outcome.value for outcome in result.outcomes]
-
-
-def run(specs: list[ContenderSpec]) -> list[Answer]:
-    """Each contender in a process of its own, every one through the barrier."""
+def run(specs: list[ContenderSpec]) -> list[Any]:
+    """What each contender returned, from a process of its own. One that
+    raises breaks the barrier for the others, so its error is the one raised
+    here and theirs only when there is no other."""
     if len(specs) == 1:
         return [run_in_subprocess(specs[0])]
-    return answers(ProcessRaceHarness().race(specs))
+    result = ProcessRaceHarness().race(specs)
+    errors = [outcome.error for outcome in result.errors]
+    if errors:
+        raise min(errors, key=lambda error: "BrokenBarrierError" in error.exc_repr)
+    return [outcome.value for outcome in result.outcomes]
 
 
 # --- the forced order --------------------------------------------------------------------
@@ -357,19 +356,14 @@ def write_grant_to(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     )
 
 
-def race_behind(
-    store: RaceStore,
-    hold: Hold,
-    calls: Sequence[Call],
-    binding: type[PostgresArtifactRegistry] = PostgresArtifactRegistry,
-) -> list[Answer]:
+def race_behind(store: RaceStore, hold: Hold, calls: Sequence[Call]) -> list[Answer]:
     """Each call from a process of its own, all of them seen waiting behind
     ``hold`` before it commits. Answers come back in the order of ``calls``."""
     tag = f"race_{uuid4().hex[:12]}"
     names = [f"{tag}_{place}" for place in range(len(calls))]
     # The held lock forces the overlap. The delays only vary who arrives when.
     specs = [
-        ContenderSpec(contend, (store.opener(name, binding), call), delay_seconds=0.01 * place)
+        ContenderSpec(contend, (store.opener(name), call), delay_seconds=0.01 * place)
         for place, (name, call) in enumerate(zip(names, calls, strict=True))
     ]
     # The pool is the outer block, so a failure drops the lock before it waits

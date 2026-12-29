@@ -7,8 +7,8 @@ A commit passes three legs: the expected version is current, no other agent
 holds the artifact for writing, and the committer's claim was not reclaimed.
 For each leg one race, forced into its harmful order, runs on the shipped store
 and on a store whose decision lacks that leg and nothing else. The shipped
-store refuses the write; the other admits it, by value. So the refusal comes
-from the leg, and a store that lost one would fail here.
+store refuses the write and the other admits it. So the refusal comes from the
+leg, and a store that lost one would fail here.
 
 The contenders are separate processes on the shipped binding, bound as the
 coordinator's own role. The live tests need ``CCS_TEST_PG_DSN`` and the
@@ -161,7 +161,7 @@ _CONTROLS = {
 @pytest.mark.parametrize("control", _CONTROLS.values(), ids=_CONTROLS)
 def test_real_binding_passes_both_controls(store: races.RaceStore, control: Control) -> None:
     """The shipped store refuses each write, and the refused writer changes
-    nothing but the count of its refusal."""
+    neither the artifact nor any agent's state."""
     control.holds(control.race(store))
 
 

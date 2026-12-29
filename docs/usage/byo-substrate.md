@@ -486,10 +486,13 @@ reads the run's JUnit report and fails the job unless:
   from a plain and a custom-format dump; see
   [the guide](../guide.md#keeping-coordinator-state-in-postgres)), five
   cross-process coordinator cases run with the coordinator's state in Postgres,
-  and the races between separate processes, each with its own connection:
+  and the races between separate processes on the coordinator's Postgres store:
   commits off one version, a commit against a new write grant, 8 and 16 sessions
-  on one artifact, and a control for each check of the commit decision, where a
-  store without that check admits the write the real one refuses;
+  on one artifact, a commit ended by the statement timeout, and a control for
+  each check of the commit decision, where a store without that check admits the
+  write the real one refuses. These races test the store. Running more than one
+  coordinator on a tenant is not supported, and two of the tests only record
+  what happens then;
 - **three tests skipped, each for its own reason:** the limited-role trigger
   test, which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and
   also lacks the table fixture it would need to pass with one:

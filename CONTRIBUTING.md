@@ -189,8 +189,9 @@ python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```
 
-With that environment activated and `CCS_TEST_PG_DSN` set, `make conformance-pg`
-runs only the races between separate processes (about 20 seconds).
+`make conformance-pg` runs only the races between separate processes, in about
+20 seconds. It needs the same server still running, that environment activated
+and `CCS_TEST_PG_DSN` exported.
 
 To add a file to the job, name it in the job's pytest step and in the two
 lists that pin those files (`REAL_PG_FILES` in

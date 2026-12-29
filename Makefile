@@ -20,7 +20,7 @@ PG_CONFORMANCE_FILES := tests/conformance/test_pg_fan_in.py tests/conformance/te
 # that lacks either is refused here instead of passing with nothing run.
 conformance-pg:  ## Race separate processes on a throwaway Postgres; needs CCS_TEST_PG_DSN and psycopg
 	@test -n "$$CCS_TEST_PG_DSN" || { echo "ERROR: set CCS_TEST_PG_DSN to the owner DSN of a Postgres you can throw away"; exit 1; }
-	@python -c 'import psycopg' || { echo "ERROR: psycopg is missing: install the coherent-row extra"; exit 1; }
+	@python -c 'import psycopg' || { echo "ERROR: python on PATH cannot import psycopg: activate an environment with the coherent-row extra"; exit 1; }
 	python -m pytest -v -rs -m real_substrate -n 0 $(PG_CONFORMANCE_FILES)
 
 TLA2TOOLS := formal/tla/lib/tla2tools.jar

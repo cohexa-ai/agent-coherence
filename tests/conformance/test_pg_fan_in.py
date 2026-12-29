@@ -48,9 +48,9 @@ def _all_commit_at_once(store: races.RaceStore, artifact: UUID, agents: list[UUI
 
 @pytest.mark.parametrize("count", [8, 16])
 def test_n_sessions_one_artifact_exactly_one_winner(store: races.RaceStore, count: int) -> None:
-    """Every session read version 1 and commits off it. One wins version 2;
-    each of the others is told so once and leaves nothing else behind, and an
-    artifact beside this one does not move."""
+    """Every session read version 1 and commits off it. One wins version 2.
+    Each of the others is told so and leaves two counts behind, its refusal
+    and its turn at the anchor. An artifact beside this one does not move."""
     agents = _sessions(count)
     artifact, beside = (store.seed(MESIState.SHARED, agents) for _ in range(2))
     before, untouched = store.rows(artifact), store.rows(beside)
@@ -75,8 +75,9 @@ def test_n_sessions_one_artifact_exactly_one_winner(store: races.RaceStore, coun
 @pytest.mark.parametrize("held", [MESIState.EXCLUSIVE, MESIState.MODIFIED], ids=lambda state: state.name)
 def test_fan_in_with_pessimistic_holder_all_losers_other_holder(store: races.RaceStore, held: MESIState) -> None:
     """Seven sessions commit while an eighth, in this process, holds the
-    artifact for writing. All seven are refused and nothing moves, so the
-    round has no winner until the holder commits, and then the holder wins."""
+    artifact for writing. All seven are refused, and only the counts of their
+    refusals and of turns at the anchor move. The round has no winner until
+    the holder commits, and that commit wins."""
     holder, *others = _sessions(8)
     artifact = store.seed(held, [holder])
     before = store.rows(artifact)

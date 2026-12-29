@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from ccs.core.types import ConflictDetail
+from ccs.testing.process_harness import ContenderError, ContenderSpec
 from tests.conformance import _pg_races as races
 
 _HOLDER = 100
@@ -34,11 +35,11 @@ def _seen_in_turn(*looks: set[str]) -> Callable[[], set[str]]:
 
 
 def test_the_wait_goes_on_until_every_contender_is_seen() -> None:
-    looks = _seen_in_turn(set(), {"first"}, _BOTH)
+    looks = _seen_in_turn(set(), {"first"}, _BOTH, {"a look too many"})
 
     races.require_all_waiting(looks, _BOTH, _race(done=False))
 
-    assert looks() == _BOTH
+    assert looks() == {"a look too many"}, "it let go before it saw both"
 
 
 def test_one_contender_of_two_cannot_tell() -> None:
@@ -58,6 +59,20 @@ def test_a_race_that_failed_reports_its_own_error() -> None:
     race = SimpleNamespace(done=lambda: True, result=raises)
     with pytest.raises(ConnectionError, match="no such server"):
         races.require_all_waiting(set, _BOTH, race)
+
+
+def _meets_the_others(ctx: Any) -> None:
+    ctx.barrier_wait()
+
+
+def _finds_no_server(_: Any) -> None:
+    raise ConnectionError("no such server")
+
+
+def test_a_contender_that_fails_is_reported_ahead_of_those_it_left_waiting() -> None:
+    """Its failure breaks the barrier for the others, whatever their order."""
+    with pytest.raises(ContenderError, match="no such server"):
+        races.run([ContenderSpec(_meets_the_others), ContenderSpec(_finds_no_server)])
 
 
 @pytest.mark.parametrize(

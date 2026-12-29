@@ -3,9 +3,11 @@
 
 """Races between processes on the Postgres store, through its binding.
 
-Every waiting contender is a process with its own registry, bound as the
-coordinator's own role. The order each test's name claims is forced and seen
-from the server's side before anything may go on.
+In a race every contender is a process with its own registry, bound as the
+coordinator's own role, and the server shows all of them waiting before any may
+go on. Two groups differ. The timeout tests make their one commit in this
+process. The tests with two coordinators run each in a process of its own and
+order their steps with a barrier.
 
 The scenarios both registries share run in ``tests/coordinator/test_registry_parity.py``;
 there both writers of a race use one registry. These races have one each, so
@@ -42,19 +44,19 @@ def store() -> Iterator[races.RaceStore]:
         yield fresh
 
 
-def _two_writers(store: races.RaceStore, binding: type[PostgresArtifactRegistry]) -> tuple[UUID, list[races.Answer]]:
+def _two_writers(store: races.RaceStore) -> tuple[UUID, list[races.Answer]]:
     """Two writers read version 1, one of them is delayed, and both commit.
     Each has read before either may write, since every write waits for the
     artifact's anchor."""
     artifact = store.seed()
     commits = [races.Commit(artifact, uuid4()) for _ in range(2)]
-    return artifact, races.race_behind(store, races.anchor_of(store, artifact), commits, binding)
+    return artifact, races.race_behind(store, races.anchor_of(store, artifact), commits)
 
 
 def test_contenders_are_separate_processes(store: races.RaceStore) -> None:
     """Two processes commit off one version: one wins, and the other is told
     the version it lost to."""
-    artifact, answers = _two_writers(store, PostgresArtifactRegistry)
+    artifact, answers = _two_writers(store)
 
     assert len({os.getpid(), *(answer.pid for answer in answers)}) == 3
     won = races.assert_one_winner(answers)
@@ -90,7 +92,7 @@ class _ReadsThenWrites(PostgresArtifactRegistry):
 def test_read_then_write_binding_is_caught(store: races.RaceStore) -> None:
     """The race the shipped binding passes fails one that decides on its own
     side: both writers are told they won, and one of them lost its content."""
-    artifact, answers = _two_writers(store, _ReadsThenWrites)
+    artifact, answers = _two_writers(replace(store, binding=_ReadsThenWrites))
 
     with pytest.raises(AssertionError, match="2 of 2 writers were told they won"):
         races.assert_one_winner(answers)
@@ -117,8 +119,8 @@ def _expect_commit_first(rows: races.Rows, committer: UUID, newcomer: UUID) -> N
 def test_race_phantom_grant_insert_vs_committer(store: races.RaceStore, order: str) -> None:
     """An agent with no row on the artifact is granted the write while a
     commit is in flight. A grant that lands first refuses the commit, which
-    then changes nothing but its refusal's count. A commit that lands first
-    keeps version 2 and ends as a reader, and the grant follows."""
+    then changes neither the artifact nor any agent's state. A commit that
+    lands first keeps version 2 and ends as a reader, and the grant follows."""
     artifact, committer, newcomer = store.seed(), uuid4(), uuid4()
     commit, grant = races.Commit(artifact, committer), races.WriteGrant(artifact, newcomer)
     if order == "grant-first":
