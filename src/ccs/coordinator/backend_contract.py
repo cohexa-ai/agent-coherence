@@ -18,7 +18,8 @@ this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
 single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
 classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
-IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`), the
+IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`) and what
+one backend declares at its tier (:class:`BackendTierRecord`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
 R14, R15).
@@ -50,6 +51,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from typing import NamedTuple
+
+from ccs.core.substrate import DurabilityRegime
 
 # ---------------------------------------------------------------------------
 # R8 — member classification enum + map
@@ -1224,6 +1228,143 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
         ),
     ),
 }
+
+
+class Exemption(NamedTuple):
+    """Something a backend's record does not cover, and why."""
+
+    clause: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SessionBounds:
+    """How long one statement sent to a backend behind a connection may take. A
+    registry call can send more than one."""
+
+    lock_timeout_ms: int
+    """The longest one wait for a lock may take: it bounds the caller that waits."""
+
+    statement_timeout_ms: int
+    """The longest one statement may run, its waits included: it bounds the
+    caller that holds the lock."""
+
+    connect_timeout_s: int
+
+    tcp: tuple[tuple[str, int], ...]
+    """The keepalive and unanswered-send settings, as the driver is given them."""
+
+    needs_direct_connection: bool
+    """Whether the two timeouts hold only on a server connection the registry
+    keeps to itself, so not through a pooler that shares it."""
+
+
+@dataclass(frozen=True)
+class ThroughputBudget:
+    """How often one artifact was written in one measurement, and the setup it
+    came from. The figures are neither a limit nor a promise, and nothing fails
+    when a run is slower. A cycle is one read and one commit off it, and a win
+    is a cycle whose commit landed."""
+
+    non_goal: str
+    writers: int
+    offered_cycles_per_s: tuple[int, int]
+    """The lowest and the highest rate offered, by all writers together."""
+    cycle_p50_ms: float
+    cycle_p99_ms: tuple[float, float]
+    """The lowest and the highest p99 over those rates."""
+    full_speed_writers: tuple[int, ...]
+    full_speed_cycles_per_s: tuple[int, int]
+    """The range one artifact reached with no pause between cycles, at each
+    count in ``full_speed_writers``."""
+    full_speed_wins_per_s: tuple[tuple[int, float], ...]
+    """Wins with no pause between cycles, as (writers, wins)."""
+    neighbour_p99_ms: tuple[float, float]
+    """The p99 on another artifact: alone, and beside one written at full speed."""
+    provisional: bool
+    conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BackendTierRecord:
+    """What one backend declares at its tier: how it decides a commit, the setup
+    that was checked, and what was not.
+
+    A commit here is one that names the version it read: ``commit_cas``,
+    ``commit_cas_if_basis`` and each member of ``commit_all``.
+
+    A registry class carries its own as the class attribute ``tier_record``, so
+    it is read without a store. The bind gate requires none. :class:`Tier` says
+    what a tier may claim. A record claims only what it states, and
+    ``exemptions`` names what the tier asks for and this backend lacks, or what
+    nobody checked. ``None`` means that nobody measured the value, except where
+    a field says otherwise. Code may read any field; the longer strings are for
+    people."""
+
+    tier: Tier
+
+    engine: str
+    engine_version: str
+    """The version the registry's tests run on. A value measured on another
+    setup names that setup beside it, as ``throughput.conditions`` does."""
+
+    isolation_level: str
+    """The isolation level every call runs at."""
+
+    locking_discipline: str
+    """How commits and changes of an agent's state on one artifact are put in
+    order. It has to name a row that each of them writes, or locks for writing,
+    before it decides. An advisory lock alone is not such an anchor."""
+
+    granularity: str
+    """What one decision covers."""
+
+    leg_order: tuple[str, ...]
+    """The refusals of ``commit_cas``, in the order they are checked; each member
+    of ``commit_all`` is checked in the same order. ``commit_cas_if_basis`` first
+    answers that its basis moved, and a commit under a write grant has refusals
+    of its own."""
+
+    holder_check: str
+    """How another agent's write grant is found. ``predicate``: one query finds
+    any other holder, whatever the number of agents. ``bounded_enumeration``:
+    each possible holder is named in the call, up to ``holder_check_limit``.
+    Neither word names a lock: ``locking_discipline`` says what keeps a new
+    holder out."""
+
+    holder_check_limit: int | None
+    """The most holders one check can name. ``None``: no limit."""
+
+    holder_key: str
+    """What the holder check reads."""
+
+    time_regime: str | None
+    """``clock_authoritative`` when the backend's own clock decides that a grant
+    ended, ``counter_authoritative`` when it has none and a counter decides.
+    ``None``: its callers' clock does. A commit compares no time under any."""
+
+    caller_timed: tuple[str, ...]
+    """What still carries the caller's time, stored as sent."""
+
+    server_nodes_tested: int
+    """How many database servers had to hold a commit before it was
+    acknowledged, in the setup that was tested."""
+
+    durability_regime: DurabilityRegime
+    """What an acknowledged commit survives while ``durability_facts`` hold."""
+
+    durability_facts: tuple[str, ...]
+    """The server settings ``durability_regime`` rests on."""
+
+    post_state_visible_before_durable: tuple[tuple[str, bool | None], ...]
+    """For each way a commit can be cut off, whether another connection can read
+    its result before the result is durable."""
+
+    session: SessionBounds | None
+    """``None``: the backend is behind no connection."""
+
+    throughput: ThroughputBudget | None
+    exemptions: tuple[Exemption, ...]
 
 
 # ---------------------------------------------------------------------------

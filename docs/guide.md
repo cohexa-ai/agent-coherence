@@ -4739,7 +4739,9 @@ Any other libpq key may stay in the URL, such as `port`, `sslcert` or
 keepalive settings (`keepalives`, `keepalives_idle`, `keepalives_interval`,
 `keepalives_count`) and `tcp_user_timeout`, which replace any value for them in
 the URL. A session whose timeouts did not take, such as one through a pooler that drops startup options, is
-refused, and so is a session that does not run at READ COMMITTED.
+refused, and so is a session that does not run at READ COMMITTED. Connect
+straight to the server: the timeouts belong to one server connection, so a
+pooler that shares server connections between clients is not supported.
 
 ### Provisioning the store
 
@@ -5067,6 +5069,14 @@ them in `store_clock_unix_ts`; see
   coordinator's failure envelope, which every library client raises as
   `CommitUnconfirmed` (the write may have landed, so re-read first), and
   `/status` answers degraded.
+- **Commits to one file go one at a time.** Each takes its turn on one row in
+  the store, so more writers on one file mean more refused commits, not commits
+  in parallel.
+- **What was checked.** The store's tests run on one Postgres 17 server. A
+  coordinator does not refuse another version. The class attribute
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry.tier_record`
+  states how the store decides a commit, which server settings a commit's
+  survival of a crash rests on and, under `exemptions`, what was not tested.
 - **A lost store answer on a grant can leave a file held.** When the answer to
   a store call is lost, the call may or may not have landed. The commit routes
   answer that as outcome unknown, which every library client raises as

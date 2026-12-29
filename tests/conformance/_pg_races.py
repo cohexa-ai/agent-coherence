@@ -74,11 +74,16 @@ FENCE_LEG = """\
 """
 
 
-def shipped_decision(schema: str) -> str:
-    """The commit decision's statement, cut from the script the library renders."""
+def shipped_function(name: str, schema: str) -> str:
+    """One function's statement, cut from the script the library renders."""
     script = render_provisioning_sql(schema, "ccs_app")
-    start = script.index(f"CREATE FUNCTION {schema}.{DECIDE_FUNCTION}(")
+    start = script.index(f"CREATE FUNCTION {schema}.{name}(")
     return script[start : script.index("$ccs$;", start) + len("$ccs$;")]
+
+
+def shipped_decision(schema: str) -> str:
+    """The commit decision's statement."""
+    return shipped_function(DECIDE_FUNCTION, schema)
 
 
 def decision_without(leg: str, schema: str) -> str:

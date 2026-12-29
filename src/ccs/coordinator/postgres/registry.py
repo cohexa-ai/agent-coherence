@@ -28,6 +28,11 @@ extended reads and the status snapshot among them, so the class satisfies
 all three registry protocols. It also hosts the effect-outcome record, the
 separate ``EffectRecordStore`` capability: see Effect records below.
 
+Declaration. ``tier_record`` states how the store decides a commit, the server
+version and settings that was checked on, the bounds on a call, and, under
+``exemptions``, what this registry lacks or nobody tested. The bind does not
+read it.
+
 Selection. A coordinator builds this registry when ``CCS_REGISTRY_URL``
 selects Postgres (:mod:`ccs.coordinator.backend_selection`), with
 ``require_app_role`` set and under the tenant the workspace pin names. A bind
@@ -369,6 +374,7 @@ from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
 from ccs.coordinator.postgres._sessions import _reap_handle as _reap_handle
 from ccs.coordinator.postgres._sessions import _session_key as _session_key
 from ccs.coordinator.postgres._snapshot import _SnapshotMixin
+from ccs.coordinator.postgres._tier_record import POSTGRES_TIER_RECORD
 from ccs.coordinator.postgres._transfers import _TransferMixin
 from ccs.coordinator.postgres._wire import PostgresBindingError, PostgresRegistryConfig
 from ccs.coordinator.postgres._wire import _Call as _Call
@@ -415,6 +421,9 @@ class PostgresArtifactRegistry(
     # The store decides each reclaim by its own clock, so the service calls its
     # sweep and refuses the two passes that compare stamps with a caller's tick.
     liveness_record = BACKEND_SOURCED_LIVENESS
+    # What this binding declares at its tier. A plain class attribute, so it is
+    # read without a store.
+    tier_record = POSTGRES_TIER_RECORD
     # The two attributes the coordinator's server reads beyond the registry
     # protocols: this registry holds no single-writer lock, so names stay
     # exact, and keeps no fold index. Plain class attributes, never
