@@ -20,50 +20,51 @@ full command-line toolset, and the API reference.
 
 1. [Installation](#installation)
 2. [Upgrading from 0.18.0](#upgrading-from-0180)
-3. [Upgrading from 0.17.0](#upgrading-from-0170)
-4. [Upgrading from 0.16.1](#upgrading-from-0161)
-5. [Upgrading from 0.15.0](#upgrading-from-0150)
-6. [Upgrading from 0.14.1](#upgrading-from-0141)
-7. [Quick start](#quick-start)
-8. [Limits and boundaries](#limits-and-boundaries)
-9. [What it guarantees](#what-it-guarantees)
-10. [The surfaces in short](#the-surfaces-in-short)
-11. [Namespace convention](#namespace-convention)
-12. [Strategies](#strategies)
-13. [Observability](#observability)
-14. [State transitions log](#state-transitions-log)
-15. [Content audit log](#content-audit-log)
-16. [Crash recovery](#crash-recovery)
-17. [Version retention and read-at-version](#version-retention-and-read-at-version)
-18. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
-19. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
-20. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
-21. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
-22. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
-23. [Effect fence over HTTP](#effect-fence-over-http)
-24. [Basis check](#basis-check)
-25. [Effect-outcome record](#effect-outcome-record)
-26. [Caller principal](#caller-principal)
-27. [Targeted grant handoff](#targeted-grant-handoff)
-28. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
-29. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
+3. [Upgrading from 0.17.1](#upgrading-from-0171)
+4. [Upgrading from 0.17.0](#upgrading-from-0170)
+5. [Upgrading from 0.16.1](#upgrading-from-0161)
+6. [Upgrading from 0.15.0](#upgrading-from-0150)
+7. [Upgrading from 0.14.1](#upgrading-from-0141)
+8. [Quick start](#quick-start)
+9. [Limits and boundaries](#limits-and-boundaries)
+10. [What it guarantees](#what-it-guarantees)
+11. [The surfaces in short](#the-surfaces-in-short)
+12. [Namespace convention](#namespace-convention)
+13. [Strategies](#strategies)
+14. [Observability](#observability)
+15. [State transitions log](#state-transitions-log)
+16. [Content audit log](#content-audit-log)
+17. [Crash recovery](#crash-recovery)
+18. [Version retention and read-at-version](#version-retention-and-read-at-version)
+19. [Coherent workspace (`CoherentVolume`)](#coherent-workspace-coherentvolume)
+20. [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)
+21. [BYO substrate bindings (`CoherentRow`, `CoherentObject`)](#byo-substrate-bindings-coherentrow-coherentobject)
+22. [Workspace versioning & restore (`WorkspaceVersioner`)](#workspace-versioning--restore-workspaceversioner)
+23. [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions)
+24. [Effect fence over HTTP](#effect-fence-over-http)
+25. [Basis check](#basis-check)
+26. [Effect-outcome record](#effect-outcome-record)
+27. [Caller principal](#caller-principal)
+28. [Targeted grant handoff](#targeted-grant-handoff)
+29. [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)
+30. [Acquire-or-fail on `pre-edit`](#acquire-or-fail-on-pre-edit)
     - [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)
-30. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
-31. [Inline benchmark mode](#inline-benchmark-mode)
-32. [Telemetry](#telemetry)
-33. [Graceful degradation](#graceful-degradation)
-34. [Examples](#examples)
-35. [Real-workload benchmarks](#real-workload-benchmarks)
-36. [Benchmarking your own workload](#benchmarking-your-own-workload)
-37. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
-38. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
-39. [Replay (v0.8.2+)](#replay-v082)
-40. [Evidence export verification](#evidence-export-verification)
-41. [Command-line tools](#command-line-tools)
-42. [API reference](#api-reference)
-43. [Low-level adapter API](#low-level-adapter-api)
-44. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
-45. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
+31. [`stale-write-guard-fs` MCP server](#stale-write-guard-fs-mcp-server)
+32. [Inline benchmark mode](#inline-benchmark-mode)
+33. [Telemetry](#telemetry)
+34. [Graceful degradation](#graceful-degradation)
+35. [Examples](#examples)
+36. [Real-workload benchmarks](#real-workload-benchmarks)
+37. [Benchmarking your own workload](#benchmarking-your-own-workload)
+38. [`ccs-diagnose` — detect stale reads](#ccs-diagnose--detect-stale-reads)
+39. [Conflict-outcome counters — how often did it actually fire?](#conflict-outcome-counters--how-often-did-it-actually-fire)
+40. [Replay (v0.8.2+)](#replay-v082)
+41. [Evidence export verification](#evidence-export-verification)
+42. [Command-line tools](#command-line-tools)
+43. [API reference](#api-reference)
+44. [Low-level adapter API](#low-level-adapter-api)
+45. [CrewAI and AutoGen adapters](#crewai-and-autogen-adapters)
+46. [OpenAI Agents SDK adapter (experimental)](#openai-agents-sdk-adapter-experimental)
 
 ---
 
@@ -212,6 +213,50 @@ workspaces on the store through these steps together:
 After a stop without a drain, stamps written before the upgrade are off by the
 difference between the host's clock and the store's: a heartbeat until the
 agent's next one, a grant time until that hold ends.
+
+---
+
+## Upgrading from 0.17.1
+
+This release keeps registry schema 11, so a 0.17.1 store in
+`.coherence/state.db` opens as it is and needs no migration. A store in
+Postgres takes [the script above](#upgrade-the-store-in-postgres). Upgrade the
+coordinator and its clients together, and pair it with plugin 0.8.1. Read
+[Upgrading from 0.18.0](#upgrading-from-0180) too. Coming from 0.17.0, read
+[Upgrading from 0.17.0](#upgrading-from-0170) as well; from 0.16.1 or earlier,
+read [Upgrading from 0.16.1](#upgrading-from-0161) first and back up
+`.coherence/`.
+
+What a 0.17.1 user can notice:
+
+- **A committed policy file is read only up to 64 KiB.** A `tracked.yaml`,
+  `ignored.yaml` or `strict_mode.yaml` past that, or past the alias and `%TAG`
+  bounds, loads as no entries and counts as one rejected pattern. Check the
+  rejected count on the Policy line of `agent-coherence-status` after
+  upgrading.
+- **Gates hold on a file whose content was never recorded.** `gate()`,
+  `check_fence()` and `swg_gate` hold with `hold_cause`
+  `content_claim_absent` until the file is written through the coordinator.
+  Against a Python coordinator from before 0.17.0 they hold on every file, so
+  restart a running coordinator on this version when you upgrade its clients.
+- **The next hashed read records a file's content.** A file first met without
+  a hash, such as one a Bash command read, now has its content recorded by the
+  next read that sends one. A later change made outside the coordinator is
+  then reported, and in strict mode `write_cas()`, `write_cas_at()`, a
+  one-file `atomic_publish()` and `swg_write_cas` refuse it.
+- **A workspace restore ends the reads of the files it writes.** A session
+  that had read such a file reads it again before its next edit. A restore
+  store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended`.
+- **A `CoherentVolume` write keeps the file's permission bits.** It fails,
+  leaving the file as it was, when it cannot read or set them.
+- **The S3 bucket policy `conditional_write_bucket_policy` emits has
+  changed.** If you applied it, regenerate it and the writer IAM policy, as the
+  [walkthrough](usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  shows.
+
+The [CHANGELOG](../CHANGELOG.md) has the full upgrade note and every change,
+including the Security entries.
 
 ---
 
@@ -1439,7 +1484,9 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+**`v0.18.0` released — `gate()` takes an idempotency key, gates hold on a file whose content was never recorded, and an agent no longer keeps reading content that has since changed.** `gate(..., idempotency_key=, payload_digest=)` returns the key's record, and runs the effect only under a durable record begun before it, so a retry under the same key is told what the key holds. `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it. `agent-coherence-action-lookback` counts past actions that fired after a declared input changed between decision and fire. Agents no longer keep reading, or building on, an old copy after a write raises, when threads share an agent, or after a workspace restore. A committed policy file is read only up to 64 KiB. The registry schema is unchanged; see [Upgrading from 0.17.1](#upgrading-from-0171).
+
+This builds on 0.17.1: **`v0.17.1` — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
 
 This builds on 0.17.0:
 
@@ -10612,7 +10659,7 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
-| `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; step 0 of the evaluation runbook; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
+| `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
 | `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
@@ -10988,8 +11035,8 @@ Designed for CI gating; runs on every push. The companion script `tools/check_re
 
 ### `agent-coherence-action-lookback`
 
-`agent-coherence-action-lookback` is step 0 of the evaluation runbook. From
-two exports you already have, it counts how often an action fired after an
+From two exports you already have, `agent-coherence-action-lookback` counts
+how often an action fired after an
 input it depended on changed between the decision and the fire. It reads the
 two CSV files, prints one JSON report of counts, and does nothing else: it
 uses only the Python standard library, opens no network connection and writes

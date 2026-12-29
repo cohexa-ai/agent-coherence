@@ -6,53 +6,6 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
-**Upgrade note:** the Python coordinator now reads a committed policy file
-(`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
-64 KiB (65536 bytes). A larger file loads as no entries and counts as one
-rejected pattern naming it. So does a file whose text is longer than 65536
-characters with each alias (`*name`) written out as the string it stands for,
-and one that declares its own tag handle with a `%TAG` directive. Track and
-untrack refuse such a file with HTTP 400, and a volume or session start
-refuses it, or a merge that would take a policy file past 64 KiB, with
-`PolicyFileRefused` (`kind` `policy_file_unloadable`), writing nothing. An
-entry that is not a string is now recorded by its type name, such as `<int>`.
-After upgrading, check the rejected count on the Policy line of
-`agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
-a strict path whose tracked entry was in it at the next coordinator start.
-The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
-you applied it, regenerate it with the same `prefix/*` your writer IAM policy
-uses, not the `"*"` default. On the covered keys it refuses every whole-object
-write (a put, a multipart completion or a copy) that sends neither `If-Match`
-nor `If-None-Match`, among them AWS log deliveries
-(CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
-Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
-refuses every browser-form upload, so move those writers out of the covered
-keys first. Then merge it into the bucket policy as the
-[walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
-shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
-the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
-now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
-policy does not cover, such as deletes and replication.
-`gate()`, `check_fence()` and the MCP `swg_gate` now hold on a file whose
-content the coordinator has never recorded, with and without a key, and keep
-holding until someone writes the file through the coordinator. The read before
-the gate records the content where it can, so expect the hold (`hold_cause`
-`content_claim_absent`) on a file whose first edit through the coordinator was
-started and never committed, and, on a coordinator that keeps its state in
-Postgres, on every file a session first read with a shell command or named in
-its read set. One write clears it (if another session is editing the file,
-wait for its commit instead), and that write moves the file's version, so
-every other session that read the file has to read it again. All three also
-hold on every file against a Python coordinator from before 0.17.0, which does
-not say whether it records a file's content, so restart a running coordinator
-on this version when you upgrade its clients, and read again what you read
-before the restart: a read after it can record other content at the version you
-hold. As before, they hold on every file against the Node coordinator the
-Claude Code plugin runs by default, which reports no ownership generation; no
-write and no restart clears that. Against both, `gate()` and `check_fence()`
-hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
-`owner_generation` that `swg_read` returns there with `missing_comparand`.
-
 **Upgrade note for a store in Postgres:** the store moves from schema version 2
 to 3. Nothing upgrades it for you, and a start on an older store is refused
 (`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
@@ -99,53 +52,6 @@ the default SQLite store needs no migration.
   `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
   also run the new `assert_liveness_is_backend_sourced`, which takes grants and
   sweeps from a process whose clock is an hour out.
-- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the
-  key's record, never the effect's value.** With both, the effect runs only
-  under a record of the key begun before it with the read it was decided
-  from, and only when that record is durable; the call returns the record in
-  state `unknown`, for you to settle once you know the effect's outcome. When
-  the effect does not run, `EffectNotRun` (new in `ccs.core.exceptions`) or
-  the hold's `StaleView` says what the key holds in `key_state`, one of
-  `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a
-  begin only after a forward move of the version or the ownership generation,
-  which stores nothing. With a key, `effect` must do its work when called: a
-  coroutine, generator or async generator function is refused before
-  anything is read; when a plain function returns one of those objects or
-  another awaitable that is not a future or a task, `gate()` raises
-  `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
-  generator or async generator first, so one nothing started never runs, and
-  the cleanup of a started one gets `GeneratorExit` up to eight times. The
-  `TypeError` says whether `gate()` closed the object or some of it may still
-  be running, as with an awaitable that has only `__await__`, an object
-  another thread is running, or a coroutine it was awaiting that the function
-  also kept and whose cleanup had to wait. If it may, make sure it cannot run
-  before you settle the key. The guide lists what `gate()` does not see.
-  When the call begins a record and does not run the effect under it, as when
-  the record is not durable, look for the effect at its target, whatever key
-  it went under, before settling the key: the store that admitted the key may
-  have lost an earlier attempt that fired. Without the keywords, `gate()` still
-  returns what `effect` returned and keeps no record. The guide's
-  [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
-  do in each, and what a key does not prove.
-- **`agent-coherence-action-lookback` counts past actions that fired after a
-  declared input changed between decision and fire.** It is step 0 of the
-  evaluation runbook. It reads two CSV exports, fired actions and input
-  changes, and prints one JSON report of counts: actions that fired after a
-  declared input changed, by input; actions with no declared input changed;
-  "cannot tell" by reason wherever a timestamp or the change history cannot
-  answer; and repeats on one operation ID. You declare the inputs (`--input`,
-  `--global-input`) and the span the changes export covers
-  (`--history-since`, `--history-until`); without a span, a missing change
-  history makes the result "cannot tell", never "unchanged". The report names
-  no operation ID, record key or input name unless you pass `--include-names`.
-  The command uses only the standard library, opens no network connection and
-  writes no file. It exits `0` when the report was written, whatever the
-  counts, `1` on an internal error, `2` on a usage error and `4` when an input
-  file cannot be read. The guide's
-  [`agent-coherence-action-lookback`](docs/guide.md#agent-coherence-action-lookback)
-  section describes the files, flags, report and reasons, and
-  [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
-  in for each action before a run.
 
 ### Changed
 
@@ -176,6 +82,142 @@ the default SQLite store needs no migration.
   granted to an identity while the coordinator was forgetting it could stay
   listed for good. The store now remembers an ended identity for at least 300
   seconds, and the sweep ends such a read.
+- **An agent whose name several threads register at once reads what other agents
+  write.** Two of those threads could each set the agent up. It then read through
+  one setup while other agents' changes were announced to the other, so it kept
+  its first copy. A name is now set up once. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. `CCSStore` runs one call at a time and was not affected.
+
+## [0.18.0] - 2026-12-29
+
+**`gate()` takes an idempotency key and returns that key's record; `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it; `agent-coherence-action-lookback` counts past actions that fired after an input changed; and a write that raises, threads that share an agent, or a workspace restore no longer leave an agent reading, or building on, content that has since changed.**
+
+**Upgrade note:** the registry schema is unchanged (11), and so is the Postgres
+store's (2), so a 0.17.1 store opens as it is and needs no migration. From
+0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/`
+before the first start. Upgrade the coordinator and its clients together, and
+pair this release with plugin 0.8.1, which reads policy files with the same
+bounds. The Python coordinator now reads a committed policy file
+(`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
+64 KiB (65536 bytes). A larger file loads as no entries and counts as one
+rejected pattern naming it. So does a file whose text is longer than 65536
+characters with each alias (`*name`) written out as the string it stands for,
+and one that declares its own tag handle with a `%TAG` directive. Track and
+untrack refuse such a file with HTTP 400, and a volume or session start
+refuses it, or a merge that would take a policy file past 64 KiB, with
+`PolicyFileRefused` (`kind` `policy_file_unloadable`), writing nothing. An
+entry that is not a string is now recorded by its type name, such as `<int>`.
+After upgrading, check the rejected count on the Policy line of
+`agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
+a strict path whose tracked entry was in it at the next coordinator start.
+The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
+you applied it, regenerate it with the same `prefix/*` your writer IAM policy
+uses, not the `"*"` default. On the covered keys it refuses every whole-object
+write (a put, a multipart completion or a copy) that sends neither `If-Match`
+nor `If-None-Match`, among them AWS log deliveries
+(CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
+Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
+refuses every browser-form upload, so move those writers out of the covered
+keys first. Then merge it into the bucket policy as the
+[walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
+the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
+now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
+policy does not cover, such as deletes and replication.
+`gate()`, `check_fence()` and the MCP `swg_gate` now hold on a file whose
+content the coordinator has never recorded, with and without a key, and keep
+holding until someone writes the file through the coordinator. The read before
+the gate records the content where it can, so expect the hold (`hold_cause`
+`content_claim_absent`) on a file whose first edit through the coordinator was
+started and never committed, and, on a coordinator that keeps its state in
+Postgres, on every file a session first read with a shell command or named in
+its read set. One write clears it (if another session is editing the file,
+wait for its commit instead), and that write moves the file's version, so
+every other session that read the file has to read it again. All three also
+hold on every file against a Python coordinator from before 0.17.0, which does
+not say whether it records a file's content, so restart a running coordinator
+on this version when you upgrade its clients, and read again what you read
+before the restart: a read after it can record other content at the version you
+hold. As before, they hold on every file against the Node coordinator the
+Claude Code plugin runs by default, which reports no ownership generation; no
+write and no restart clears that. Against both, `gate()` and `check_fence()`
+hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
+`owner_generation` that `swg_read` returns there with `missing_comparand`.
+Also check these, where they apply to you (each is under **Fixed**):
+
+- A file first met without a hash, such as one a Bash command read, now has
+  its content recorded by the next read that sends one. From then on, a change
+  made to it outside the coordinator is reported, and in strict mode
+  `write_cas()`, `write_cas_at()`, a one-file `atomic_publish()` and
+  `swg_write_cas` refuse it.
+- A volume class of your own passed to `gate()` or `check_fence()` must keep
+  `_last_read_unrecorded`.
+- A restore store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended` on
+  `set_workspace_checkpoint_member_restore`. A repeated
+  `POST /workspace/restore/register` can answer with `invalidated` above 0.
+- A write through `CoherentVolume` keeps the file's permission bits, and fails,
+  leaving the file as it was, when it cannot read or set them.
+- `agent-coherence-migrate-rules --apply` exits `2`, changing nothing, when its
+  lock file's name is a link or when the new settings file cannot be given the
+  old one's permission bits.
+- After a write raises, the other agents' copies are dropped, so their next
+  read fetches. While a `state_log` or `content_audit_log` callback keeps
+  raising, that read can raise too, where it used to answer from the old copy.
+
+### Added
+
+- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the
+  key's record, never the effect's value.** With both, the effect runs only
+  under a record of the key begun before it with the read it was decided
+  from, and only when that record is durable; the call returns the record in
+  state `unknown`, for you to settle once you know the effect's outcome. When
+  the effect does not run, `EffectNotRun` (new in `ccs.core.exceptions`) or
+  the hold's `StaleView` says what the key holds in `key_state`, one of
+  `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a
+  begin only after a forward move of the version or the ownership generation,
+  which stores nothing. With a key, `effect` must do its work when called: a
+  coroutine, generator or async generator function is refused before
+  anything is read; when a plain function returns one of those objects or
+  another awaitable that is not a future or a task, `gate()` raises
+  `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
+  generator or async generator first, so one nothing started never runs, and
+  the cleanup of a started one gets `GeneratorExit` up to eight times. The
+  `TypeError` says whether `gate()` closed the object or some of it may still
+  be running, as with an awaitable that has only `__await__`, an object
+  another thread is running, or a coroutine it was awaiting that the function
+  also kept and whose cleanup had to wait. If it may, make sure it cannot run
+  before you settle the key. The guide lists what `gate()` does not see.
+  When the call begins a record and does not run the effect under it, as when
+  the record is not durable, look for the effect at its target, whatever key
+  it went under, before settling the key: the store that admitted the key may
+  have lost an earlier attempt that fired. Without the keywords, `gate()` still
+  returns what `effect` returned and keeps no record. The guide's
+  [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
+  do in each, and what a key does not prove.
+- **`agent-coherence-action-lookback` counts past actions that fired after a
+  declared input changed between decision and fire.** It reads two CSV
+  exports, fired actions and input
+  changes, and prints one JSON report of counts: actions that fired after a
+  declared input changed, by input; actions with no declared input changed;
+  "cannot tell" by reason wherever a timestamp or the change history cannot
+  answer; and repeats on one operation ID. You declare the inputs (`--input`,
+  `--global-input`) and the span the changes export covers
+  (`--history-since`, `--history-until`); without a span, a missing change
+  history makes the result "cannot tell", never "unchanged". The report names
+  no operation ID, record key or input name unless you pass `--include-names`.
+  The command uses only the standard library, opens no network connection and
+  writes no file. It exits `0` when the report was written, whatever the
+  counts, `1` on an internal error, `2` on a usage error and `4` when an input
+  file cannot be read. The guide's
+  [`agent-coherence-action-lookback`](docs/guide.md#agent-coherence-action-lookback)
+  section describes the files, flags, report and reasons, and
+  [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
+  in for each action before a run.
+
+### Fixed
+
 - **`gate()`, `check_fence()` and `swg_gate` hold on a file whose content the
   coordinator has never recorded.** The coordinator holds no content for a file
   it first met without a hash: a Bash command that reads it in a Claude Code
