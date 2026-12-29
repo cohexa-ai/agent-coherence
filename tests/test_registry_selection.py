@@ -23,6 +23,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import re
@@ -1461,6 +1462,17 @@ _SWEEP_OFF: dict[str, tuple[str, float]] = {
     "max_hold": ("grant_max_hold_sec", 0),
     "transient_timeout": ("transient_timeout_sec", 0),
 }
+# On a Postgres store, also the values its sweep cannot use: it refuses a
+# threshold that is not finite, and no wait can last an infinite interval.
+_STORE_SWEEP_OFF: dict[str, tuple[str, float]] = {
+    **_SWEEP_OFF,
+    "interval_infinite": ("sweep_interval_sec", math.inf),
+    "interval_nan": ("sweep_interval_sec", math.nan),
+    "heartbeat_timeout_infinite": ("grant_heartbeat_timeout_sec", math.inf),
+    "max_hold_infinite": ("grant_max_hold_sec", math.inf),
+    "max_hold_nan": ("grant_max_hold_sec", math.nan),
+    "transient_timeout_nan": ("transient_timeout_sec", math.nan),
+}
 _A_DEAD_COORDINATORS_LINES = f"{_NO_SUCH_PID}\n65000\n"
 
 
@@ -1483,7 +1495,7 @@ def _lock_is_free(pid_file: Path) -> bool:
 
 
 @pytest.mark.parametrize("lines", ["", _A_DEAD_COORDINATORS_LINES], ids=["fresh", "after-a-dead-coordinator"])
-@pytest.mark.parametrize("case", _SWEEP_OFF)
+@pytest.mark.parametrize("case", _STORE_SWEEP_OFF)
 def test_postgres_start_refuses_disabled_sweep(
     case: str, lines: str, select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
 ) -> None:
@@ -1491,7 +1503,7 @@ def test_postgres_start_refuses_disabled_sweep(
     several workspaces may use is not served without one. The refusal comes
     before the coordinator is built, and leaves the lock and the pid file as
     the start found them."""
-    setting, value = _SWEEP_OFF[case]
+    setting, value = _STORE_SWEEP_OFF[case]
     pid_file = tmp_path / ".coherence" / "server.pid"
     pid_file.parent.mkdir(mode=0o700)
     pid_file.write_text(lines)
@@ -1500,7 +1512,7 @@ def test_postgres_start_refuses_disabled_sweep(
     err = _start_refused_with(tmp_path, LifecycleConfig(**{setting: value}))
 
     _assert_bind_refusal(err, BIND_CAUSE_CONFIG)
-    assert f"{setting} is {value}" in err.detail and "CCS_REGISTRY_URL" in err.detail
+    assert err.detail.count(f"{setting} is {value}") == 1 and "CCS_REGISTRY_URL" in err.detail
     assert [other for other, _ in _SWEEP_OFF.values() if other != setting and other in err.detail] == []
     assert pid_file.read_text() == lines and _lock_is_free(pid_file)
     assert postgres_stub.constructed == [] and not pin_path(tmp_path).exists()
@@ -1515,12 +1527,45 @@ def test_a_refused_start_names_every_setting_that_stops_the_sweep(
     assert postgres_stub.constructed == []
 
 
+def test_a_postgres_start_serves_at_the_smallest_settings_the_sweep_can_use(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    smallest = LifecycleConfig(
+        sweep_interval_sec=0.5, transient_timeout_sec=1, grant_heartbeat_timeout_sec=1, grant_max_hold_sec=1
+    )
+    handle = ensure_coordinator_handle(tmp_path, config=smallest)
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
 @pytest.mark.parametrize("case", _SWEEP_OFF)
 def test_a_sqlite_start_serves_with_the_sweep_off(
     case: str, select_backend: Callable[[str], None], tmp_path: Path
 ) -> None:
     select_backend(SQLITE_BACKEND)
     handle = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(idle_shutdown_sec=0, **dict([_SWEEP_OFF[case]])))
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"sweep_interval_sec": 0, "grant_heartbeat_timeout_sec": None},
+        {"grant_max_hold_sec": math.inf},
+    ],
+    ids=["sweep-off-and-no-timeout", "no-longest-hold"],
+)
+def test_a_sqlite_start_serves_with_settings_only_a_store_sweep_refuses(
+    settings: dict[str, float | None], select_backend: Callable[[str], None], tmp_path: Path
+) -> None:
+    select_backend(SQLITE_BACKEND)
+    handle = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(idle_shutdown_sec=0, **settings))
     try:
         assert handle is not None and handle.outcome is SpawnOutcome.BOUND
     finally:

@@ -32,6 +32,7 @@ from __future__ import annotations
 import errno
 import io
 import logging
+import math
 import os
 import random
 import socket
@@ -1129,47 +1130,53 @@ def _sweep_enabled(cfg: LifecycleConfig) -> bool:
     return cfg.sweep_interval_sec > 0
 
 
-_SWEEP_THRESHOLD_SETTINGS = ("grant_heartbeat_timeout_sec", "grant_max_hold_sec", "transient_timeout_sec")
-
-
-def _settings_that_stop_the_sweep(cfg: LifecycleConfig) -> tuple[str, ...]:
-    """The settings, each with its value, that leave no sweep enforcing the
-    configured thresholds; empty when one does.
-
-    A threshold below 1 makes every stable-grant pass raise (each pass logs
-    it), so nothing enforces the pair. So does a transient timeout below 1:
-    :func:`_sweep_loop` runs the transient pass first in the same ``try``, it
-    raises, and the stable-grant pass never runs.
-    """
-    interval = () if _sweep_enabled(cfg) else ("sweep_interval_sec",)
-    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if getattr(cfg, name) < 1)
-    return tuple(f"{name} is {getattr(cfg, name)}" for name in interval + thresholds)
-
-
 def _published_sweep_thresholds(cfg: LifecycleConfig) -> tuple[int | None, int | None]:
     """The (heartbeat timeout, max hold) pair the coordinator reports as
     enforced (#187), or ``(None, None)`` when no sweep enforces them.
 
     Decides only what to publish; :func:`_start_background_threads` still
-    starts the sweep whenever :func:`_sweep_enabled` holds.
+    starts the sweep whenever :func:`_sweep_enabled` holds. A threshold below
+    1 makes every stable-grant pass raise (each pass logs it), so nothing
+    enforces the configured pair and neither value is reported. So does a
+    transient timeout below 1: :func:`_sweep_loop` runs the transient pass
+    first in the same ``try``, it raises, and the stable-grant pass never runs.
     """
-    if _settings_that_stop_the_sweep(cfg):
+    if not _sweep_enabled(cfg):
+        return None, None
+    if cfg.grant_heartbeat_timeout_sec < 1 or cfg.grant_max_hold_sec < 1:
+        return None, None
+    if cfg.transient_timeout_sec < 1:
         return None, None
     return cfg.grant_heartbeat_timeout_sec, cfg.grant_max_hold_sec
+
+
+_SWEEP_THRESHOLD_SETTINGS = ("grant_heartbeat_timeout_sec", "grant_max_hold_sec", "transient_timeout_sec")
+
+
+def _settings_that_stop_a_store_sweep(cfg: LifecycleConfig) -> tuple[str, ...]:
+    """The settings, each with its value, that leave no sweep ending grants in
+    a Postgres store; empty when one does. The store takes only thresholds
+    that are finite and at least 1, and refuses each pass with any other. An
+    interval that is not above 0 starts no sweep, and an infinite one ends it."""
+    interval = () if 0 < cfg.sweep_interval_sec < math.inf else ("sweep_interval_sec",)
+    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if not 1 <= getattr(cfg, name) < math.inf)
+    return tuple(f"{name} is {getattr(cfg, name)}" for name in interval + thresholds)
 
 
 def _refuse_postgres_without_a_sweep(cfg: LifecycleConfig) -> None:
     """Refuse (cause ``config``) a start that selects Postgres with a sweep
     that is off or ends nothing. On SQLite that start serves, as it always has.
     Reads only which backend is selected: the build checks the selection."""
-    stopping = _settings_that_stop_the_sweep(cfg)
-    if not stopping or selected_backend_kind() != POSTGRES_BACKEND:
+    if selected_backend_kind() != POSTGRES_BACKEND:
+        return
+    stopping = _settings_that_stop_a_store_sweep(cfg)
+    if not stopping:
         return
     raise BackendBindRefused(
         BIND_CAUSE_CONFIG,
         f"{REGISTRY_URL_ENV} selects Postgres, where only the sweep ends the grant of an agent that went "
         f"silent, and the coordinator's settings stop the sweep: {', '.join(stopping)}; set the interval "
-        "above 0 and each threshold to 1 or more",
+        "above 0 and each threshold to 1 or more, all of them finite",
     )
 
 
