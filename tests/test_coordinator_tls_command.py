@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+from ccs.adapters.claude_code import coordinator_server
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.adapters.claude_code.server_tls import TlsServerConfig
 from ccs.cli import _coherence_client as cc
@@ -322,6 +323,23 @@ def test_a_drain_that_refuses_the_certificate_says_how_to_stop_the_coordinator(
     assert ("`kill 4242`" in line) is confirmed
     assert ("could not be confirmed" in line) is not confirmed
     assert f"{ROUTED}:{port}" in line
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_drain_that_meets_plain_http_says_how_to_stop_the_coordinator(
+    workspace: Path, routed: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    confirmed: bool,
+) -> None:
+    """An earlier release can still be serving on the address."""
+    monkeypatch.setattr(coordinator_server, "assert_serve_transport_acknowledged", lambda *_args, **_kwargs: None)
+    port = ensure_coordinator(workspace, config=RUN_ONCE, bind_host=ROUTED)
+    monkeypatch.setattr(_routed_start, "confirmed_worker_pid", lambda _root: 4242 if confirmed else None)
+
+    assert _drain(workspace) == 2
+    line = _refused_line(capsys)
+    assert "plain HTTP" in line and f"{ROUTED}:{port}" in line
+    assert ("`kill 4242`" in line) is confirmed
+    assert ("could not be confirmed" in line) is not confirmed
 
 
 def test_a_drain_with_an_unusable_ca_file_prints_one_line(

@@ -128,6 +128,16 @@ def why_not_this_coordinator(address: tuple[str, int], tls: TlsServerConfig) -> 
     return f"serves another certificate than {tls.cert_file}, and a new one is served only after a restart"
 
 
+def why_https_failed(root: Path, endpoint: CoordinatorEndpoint) -> str | None:
+    """Why this command's https request to ``endpoint`` got no answer, and how
+    to go on, when ``root``'s coordinator speaks plain HTTP there: one started
+    by an earlier release. None for any other cause."""
+    if endpoint.scheme != "https" or not _answers_plain_http((endpoint.host, endpoint.port)):
+        return None
+    address = f"{endpoint.host}:{endpoint.port}"
+    return f"the coordinator on {address} speaks plain HTTP. {how_to_stop(root, address)}"
+
+
 def _certificate_on(address: tuple[str, int]) -> bytes | None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # Only compared with a file here, never trusted.

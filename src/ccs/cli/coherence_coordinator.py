@@ -182,6 +182,7 @@ from ccs.cli._routed_start import (
     how_to_stop,
     refuse_unverifiable_certificate,
     serve_tls_config,
+    why_https_failed,
     why_not_this_coordinator,
 )
 from ccs.coordinator.backend_selection import (
@@ -770,6 +771,10 @@ def _run_prepare_for_migration(
         err(f"agent-coherence-coordinator: prepare-for-migration: {escape_nonprintable(str(exc))}{hint}")
         return 2
     except CoordinatorUnavailable as exc:
+        plain_http = why_https_failed(root, endpoint)
+        if plain_http is not None:
+            err(f"agent-coherence-coordinator: prepare-for-migration: {plain_http}")
+            return 2
         stale = find_stale_worker(root)
         if stale is not None and stale.confirmed:
             return 0 if _end_stale_worker(root, stale, quiet=quiet) else 2
