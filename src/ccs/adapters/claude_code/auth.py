@@ -68,10 +68,10 @@ chance to make progress before we re-poll."""
 _BEARER_PREFIX = "Bearer "
 _HOST_ALLOWLIST: frozenset[str] = frozenset({"localhost", "127.0.0.1"})
 
-#: Truthy env values that opt into cross-host mode (mirrors the client flag).
+#: Env values that mean yes, here and in the client.
 _REMOTE_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
-#: Explicit private-range networks a cross-host coordinator may bind to. We
+#: Explicit private-range networks a remote coordinator may bind to. We
 #: range-check explicitly because ``ipaddress.is_private`` returns True for BOTH
 #: ``0.0.0.0`` and loopback aliases (e.g. 127.0.0.2) — admitting either would
 #: defeat the bind guard. Loopback, link-local (169.254/16) and CGNAT (100.64/10)
@@ -85,7 +85,7 @@ _PRIVATE_V6_NET = ipaddress.ip_network("fc00::/7")
 
 
 def _remote_flag_enabled() -> bool:
-    """True when CCS_REMOTE_COORDINATOR opts into cross-host mode (default OFF)."""
+    """True when CCS_REMOTE_COORDINATOR opts into remote coordinator mode (default OFF)."""
     return is_setting_on(os.environ, "CCS_REMOTE_COORDINATOR")
 
 
@@ -104,18 +104,18 @@ def validate_bind_host(host: str) -> None:
     """Validate a coordinator bind address (raise ``ValueError`` if disallowed).
 
     Loopback (localhost / 127.0.0.1) is always allowed. Any other address
-    requires the cross-host opt-in (``CCS_REMOTE_COORDINATOR``) AND must be an
-    explicit RFC-1918/4193 private-range IP. ``0.0.0.0`` / wildcard, loopback
-    aliases (127.0.0.2), link-local (169.254/16), CGNAT (100.64/10) and public
-    addresses are all rejected — binding to any of them would expose the
-    coordinator beyond the intended private network.
+    requires the opt-in to remote coordinator mode (``CCS_REMOTE_COORDINATOR``)
+    AND must be an explicit RFC-1918/4193 private-range IP. ``0.0.0.0`` /
+    wildcard, loopback aliases (127.0.0.2), link-local (169.254/16), CGNAT
+    (100.64/10) and public addresses are all rejected — binding to any of them
+    would expose the coordinator beyond the intended private network.
     """
     if is_loopback_host(host):
         return
     if not _remote_flag_enabled():
         raise ValueError(
             f"refusing to bind the coordinator to {host!r} beyond loopback; set "
-            "CCS_REMOTE_COORDINATOR to opt into cross-host mode"
+            "CCS_REMOTE_COORDINATOR to opt into remote coordinator mode"
         )
     try:
         ip = ipaddress.ip_address(host)

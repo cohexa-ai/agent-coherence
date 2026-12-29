@@ -188,3 +188,26 @@ def test_a_volume_given_a_plaintext_endpoint_sends_nothing(
     endpoint = CoordinatorEndpoint(port=8080, bearer="secret", host="10.0.0.5")
     with pytest.raises(InsecureTransportRefused):
         CoherentVolume(tmp_path, on_error="strict", remote_endpoint=endpoint)
+
+
+# ----------------------------------------------------------------------
+# The documentation
+# ----------------------------------------------------------------------
+
+_DOCS = Path(__file__).resolve().parents[1] / "docs"
+_RETIRED = ("CCS_REMOTE_INSECURE", "CCS_SERVE_INSECURE", "CCS_TLS_TERMINATED")
+
+
+@pytest.mark.parametrize(
+    "name", ["--tls-cert", "--tls-key", "CCS_SERVE_TLS_CERT_FILE", "CCS_SERVE_TLS_KEY_FILE", *_RETIRED]
+)
+def test_the_guide_names_every_setting(name: str) -> None:
+    assert name in (_DOCS / "guide.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("document", ["guide.md", "security.md"])
+def test_a_retired_setting_is_named_only_as_one_that_does_nothing(document: str) -> None:
+    paragraphs = (_DOCS / document).read_text(encoding="utf-8").split("\n\n")
+    naming = [paragraph for paragraph in paragraphs if any(name in paragraph for name in _RETIRED)]
+    assert naming
+    assert [p for p in naming if "no longer do" not in p.replace("\n", " ") and "admit nothing" not in p] == []
