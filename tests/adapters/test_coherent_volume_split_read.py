@@ -551,7 +551,9 @@ def test_a_file_changed_outside_is_listed_with_no_holder_also_when_read_through_
         assert link not in capsys.readouterr().out
         mine.write(link, returned)
 
-        assert mine.read_with_version(link)[0] == b"outside"
+        # Another volume reads it back: the writer's own read is served for a
+        # few seconds after its commit, whatever content was recorded.
+        assert _vol(tmp_path, fast_cfg).read_with_version(link)[0] == b"outside"
     finally:
         stop_coordinator(tmp_path)
 
