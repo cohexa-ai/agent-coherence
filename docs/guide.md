@@ -11505,8 +11505,8 @@ The backend conformance kit ships in the package as
 this repository runs the same scenarios against an installed wheel. Each
 scenario is a function that takes a `RegistryFactory`: an object you write
 that opens a fresh registry of your backend when called, closes everything it
-opened in `close_all()`, and reports `db_path` (the shared store a second
-handle opens, or `None` when there is none). The kit imports and runs without
+opened in `close_all()`, and reports `db_path` (the file that every call opens,
+or `None` when there is none). The kit imports and runs without
 pytest; `pip install 'agent-coherence[conformance]'` adds it for your own
 test runner.
 
@@ -11525,13 +11525,24 @@ def test_one_writer_wins(tmp_path):
 - `assert_*` scenarios are MUST-MATCH: every backend must give the same
   answer. `assert_declared_*` scenarios take your backend's own declaration,
   such as `RestartDeclaration.SURVIVES` or `LOST`, and check that it behaves
-  as declared.
+  as declared. `SURVIVES_HASH_ONLY` is for a store that keeps hashes, not
+  bodies, as the Postgres registry does: a session still names the version it
+  pinned once the store was opened again, and your own store serves the bytes.
 - The kit's own `SqliteFactory` and `InMemoryFactory` run the shipped
   registries. `SqliteFactory` opens its handles on one store without the
   store's single-writer lock, which would refuse the second handle, so the
   concurrency scenarios check what the store's own transactions decide.
 - The concurrency scenarios race two handles in one process. They do not
-  race processes.
+  race processes. A factory with no `db_path` gets one handle, whose own lock
+  then keeps the two writers apart, so a commit that reads and then writes can
+  pass. If every call of your factory opens the same store, as with a database
+  server, set `opens_one_store = True` on it.
+- `assert_peer_cannot_land_between_basis_compare_and_commit` has to stop a
+  commit between its basis compare and its write. A backend that does both in
+  one call to its store offers `hold_basis_write(target)` on its factory: a
+  context manager that holds what a write to `target` waits for, and yields a
+  call that says whether a commit waits there now. Hold no more than that. A
+  hold that also keeps the other writer off lets a broken backend pass.
 - A backend class says whose clock its stored times are on, in the class
   attribute `liveness_record`. Import the record from
   `ccs.coordinator.backend_contract`: `R18_LIVENESS_SOURCE` for a backend that

@@ -73,14 +73,6 @@ Left out, with the reason each cannot run on the binding as written:
   in-memory registry or one SQLite file, or reopen one. The binding's own
   tests race two registration claimants and two coordinators resolving one
   path.
-- The kit's restart-survival scenario: its surviving branch needs a store
-  file and served bytes, and the binding is hash-only, so a session read goes
-  to the data plane. The binding's own tests read one session from two
-  registries.
-- The kit's scenario that a peer cannot land between the basis compare and
-  the commit: it wraps the registry's named compare step, and the binding
-  compares inside the store's commit function, which has no such step. The
-  binding's own tests race basis commits on each other's basis.
 - ``test_a_restart_forgets_no_committer_on_its_own``,
   ``test_a_forget_that_fails_partway_changes_nothing`` and
   ``test_a_read_only_registry_refuses_to_forget``: they build SQLite
@@ -484,6 +476,8 @@ class _PostgresArm:
     """Mints binding registries that log in as the coordinator's own role."""
 
     store: AppRoleStore
+    # Every call binds the same tenant of the one schema, so the kit races two handles.
+    opens_one_store: bool = True
     _handles: list[Any] = field(default_factory=list)
 
     @property
@@ -505,6 +499,19 @@ class _PostgresArm:
         """A new handle bound to the same tenant, the first one closed."""
         registry.close()
         return self()
+
+    @contextmanager
+    def hold_basis_write(self, target: UUID) -> Iterator[Callable[[], bool]]:
+        """Hold the target's artifact row, which a commit needs for its write
+        alone: its basis is compared by then, under every member's anchor. The
+        owner holds it, since the registries' own role may lock no row."""
+        import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+        owner = partial(psycopg.connect, self.store.owner_dsn)
+        with owner(autocommit=True) as monitor, owner() as holder:
+            holder.execute(f"SELECT 1 FROM {self.store.schema}.artifacts WHERE artifact_id = %s FOR UPDATE", (target.hex,))
+            waits_there = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))"
+            yield lambda: monitor.execute(waits_there, (holder.info.backend_pid,)).fetchone()[0]
 
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
@@ -582,18 +589,29 @@ def test_forget_agent_forgets_only_an_ended_identity(registry_factory: Any) -> N
     kit.assert_forget_agent_forgets_only_an_ended_identity(registry_factory)
 
 
-# These two race writers on handles of their own, and the SQLite arm's
+# These three race writers on handles of their own, and the SQLite arm's
 # handles share one file, whose single-writer lock would refuse the second:
 # as in the shipped-backends suite, they run without it, so what they prove is
 # what the store's own transactions arbitrate.
 @pytest.mark.usefixtures("two_writer_store")
 def test_cas_arbitration_one_winner(registry_factory: Any) -> None:
     kit.assert_cas_arbitration_one_winner(registry_factory)
+    assert len(registry_factory._handles) == 2, "the two writers shared one handle"
 
 
 @pytest.mark.usefixtures("two_writer_store")
 def test_single_writer_under_contention(registry_factory: Any) -> None:
     kit.assert_single_writer_under_contention(registry_factory)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_peer_cannot_land_between_basis_compare_and_commit(registry_factory: Any) -> None:
+    kit.assert_peer_cannot_land_between_basis_compare_and_commit(registry_factory)
+
+
+def test_declared_restart_survival(registry_factory: Any) -> None:
+    """Neither registry of this module keeps bodies."""
+    kit.assert_declared_restart_survival(registry_factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
 
 
 def test_fence_rejects_superseded_read_generation(registry_factory: Any) -> None:
@@ -655,6 +673,29 @@ def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     backend that has one."""
     with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+
+
+def test_every_kit_scenario_runs_here() -> None:
+    """A scenario added to the kit runs on the Postgres registry too."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert [name for name in vars(kit) if name.startswith("assert_") and f"kit.{name}(" not in source] == []
+
+
+@pytest.mark.real_substrate
+def test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hold stops a commit where a peer can still land: held any wider, it
+    would keep the peer off itself, and pass a binding that reads the basis in
+    one call and commits the target in a later one."""
+    from ccs.coordinator.postgres.registry import PostgresArtifactRegistry  # noqa: PLC0415
+
+    def reads_then_commits(self: Any, basis: Mapping[UUID, int], *args: Any, **cas: Any) -> Any:
+        assert all(self.get_artifact(member).version == version for member, version in basis.items())
+        return self.commit_cas(*args, **cas)
+
+    monkeypatch.setattr(PostgresArtifactRegistry, "commit_cas_if_basis", reads_then_commits)
+    with _postgres_arm() as factory:
+        with pytest.raises(AssertionError, match="landed between the basis compare and the commit"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------

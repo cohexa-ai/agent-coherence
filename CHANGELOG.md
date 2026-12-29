@@ -82,6 +82,16 @@ gives each command.
   `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
   also run the new `assert_liveness_is_backend_sourced`, which takes grants and
   sweeps from a process whose clock is an hour out.
+- **The conformance kit can race two connections to a database server.** It gave
+  a backend with no store file one handle, whose own lock kept two writers apart,
+  so a commit that reads and then writes could pass. A factory whose every call
+  opens the same store now sets `opens_one_store = True` and gets a second one.
+  With `hold_basis_write(target)` it can also run the scenario that stops a
+  commit between its basis compare and its write. A backend that keeps hashes and
+  no bodies declares `RestartDeclaration.SURVIVES_HASH_ONLY`. All three are
+  optional: a factory written for an earlier release runs as before. The guide's
+  [Backend conformance kit](docs/guide.md#backend-conformance-kit) section
+  describes them.
 
 ### Changed
 

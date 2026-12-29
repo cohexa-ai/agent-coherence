@@ -68,18 +68,19 @@ deleted row's registration never resolves again);
 :func:`assert_moved_basis_reports_every_move_and_writes_nothing` (every moved or
 vanished id reported, the target's too whether or not it is a member, and
 nothing written); and
-:func:`assert_peer_cannot_land_between_basis_compare_and_commit`, which starts a
-peer writer from the registry's named basis-compare step (``_compare_basis``)
-and requires it to land only after the commit. On SQLite the peer writes
-through a second handle, so only a compare inside the commit's own transaction
-holds it off.
+:func:`assert_peer_cannot_land_between_basis_compare_and_commit`, which stops
+the commit between its compare and its write, starts a peer writer there and
+requires it to land only after the commit. Where a second handle opens the same
+store the peer writes through one, so only a compare inside the commit's own
+transaction holds it off.
 
 **BACKEND-DEFINED** (``assert_declared_*`` functions taking a
 :class:`RegistryFactory` AND a :class:`RestartDeclaration`): behaviors the
 contract explicitly lets backends DIVERGE on — restart survival, sweep timing.
 The function asserts the arm behaves *as ITS OWN declaration says* — the caller
-passes ``RestartDeclaration.SURVIVES`` for sqlite and ``RestartDeclaration.LOST``
-for in-memory, and the SAME function verifies each against its own declared
+passes ``RestartDeclaration.SURVIVES`` for sqlite, ``RestartDeclaration.LOST``
+for in-memory and ``RestartDeclaration.SURVIVES_HASH_ONLY`` for a store that
+keeps no bodies, and the SAME function verifies each against its own declared
 disposition. Because the signature REQUIRES a per-arm declaration, a
 backend-defined scenario is structurally incapable of asserting cross-arm
 identity — that is the mechanism that keeps the split honest (a reviewer cannot
@@ -133,6 +134,7 @@ from ccs.core.exceptions import (
     SESSION_INVALIDATED_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
+    CasRetryable,
     ForgetRefused,
     SessionInvalidated,
     StaleReadGeneration,
@@ -142,6 +144,7 @@ from ccs.core.types import (
     Artifact,
     CommitAllEntry,
     ConflictDetail,
+    DataPlaneDeferredRead,
     FetchRequest,
     MultiCommitConflict,
     MultiCommitResult,
@@ -196,11 +199,19 @@ class RegistryFactory(Protocol):
     ``None`` (a fresh in-memory instance is a fresh, empty store — the declared
     restart-loss).
 
-    A factory may also offer ``reopen(registry)``, which closes a registry it
-    minted and returns a new one on the same store. It is not a member here, so
-    a factory without it still satisfies the protocol: only
-    :func:`assert_declared_liveness_source_matches_contract` calls it, and
-    without it reports that part as not applicable.
+    A factory may also offer three members. None is declared here, so a factory
+    without them still satisfies the protocol.
+
+    - ``reopen(registry)`` closes a registry it minted and returns a new one on
+      the same store, as after a restart.
+    - ``opens_one_store = True`` says that every call opens the same store, for
+      a store with no file to put in ``db_path``. Without it such a factory
+      gets one handle, and the scenarios that race two writers then prove what
+      that handle's own lock orders, never what the store arbitrates.
+    - ``hold_basis_write(target)`` stops a commit under a basis between its
+      compare and its write, for a store that does both in one call: a context
+      manager that holds what a write to ``target`` waits for and a compare
+      does not, and yields a call that says whether a commit waits there now.
     """
 
     def __call__(self) -> object:
@@ -301,6 +312,11 @@ class SqliteFactory:
 # ---------------------------------------------------------------------------
 
 
+def _opens_one_store(factory: RegistryFactory) -> bool:
+    """Whether every call of ``factory`` opens the same store."""
+    return getattr(factory, "opens_one_store", factory.db_path is not None)
+
+
 def _register(
     reg: object, artifact_id: UUID, *, version: int = 1, name: str = "plan.md"
 ) -> Artifact:
@@ -337,7 +353,7 @@ def assert_cas_arbitration_one_winner(factory: RegistryFactory) -> None:
     Only the correctness property is a hard assert; "did the threads overlap" is a
     ``RuntimeWarning`` (a constrained runner may serialize)."""
     writer_reg = factory()
-    peer_reg = factory() if factory.db_path is not None else writer_reg
+    peer_reg = factory() if _opens_one_store(factory) else writer_reg
     artifact_id = uuid4()
     _register(writer_reg, artifact_id, version=1)
 
@@ -413,7 +429,7 @@ def assert_single_writer_under_contention(factory: RegistryFactory) -> None:
     assertion fails on it. The failure message NAMES the missing tuple element
     (grant arbitration / other_holder)."""
     reg = factory()
-    peer_reg = factory() if factory.db_path is not None else reg
+    peer_reg = factory() if _opens_one_store(factory) else reg
     artifact_id = uuid4()
     _register(reg, artifact_id, version=1)
 
@@ -2226,11 +2242,12 @@ _BASIS_PEER_BOUND = 10.0
 
 
 def _cas_retrying_a_locked_store(reg: object, artifact_id: UUID, outcome: list[object]) -> None:
-    """The peer's compare-and-swap, on its own thread and (SQLite) its own
-    handle. A write lock held past the store's busy timeout raises ``database
-    is locked``, which a slow runner can reach while the basis commit holds its
-    transaction open; the peer retries that until a bound, so the scenario
-    observes ordering rather than the timeout."""
+    """The peer's compare-and-swap, on its own thread and, where the factory
+    opens one store, its own handle. A lock held past the store's own timeout
+    raises ``database is locked`` on SQLite and ``CasRetryable`` from a
+    database server, which a slow runner can reach while the basis commit is
+    stopped; the peer retries both until a bound, so the scenario observes
+    ordering rather than the timeout."""
     deadline = time.monotonic() + _BASIS_PEER_BOUND
     while True:
         try:
@@ -2240,76 +2257,117 @@ def _cas_retrying_a_locked_store(reg: object, artifact_id: UUID, outcome: list[o
                 )
             )
             return
-        except sqlite3.OperationalError as exc:
-            busy = (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
+        except (sqlite3.OperationalError, CasRetryable) as exc:
+            busy = isinstance(exc, CasRetryable) or (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
             if not busy or time.monotonic() >= deadline:
                 outcome.append(exc)
                 return
 
 
+_LANDED_IN_WINDOW = (
+    "a peer writer landed between the basis compare and the commit: the compare does "
+    "not run inside the commit's own transaction, so the target can commit on a basis "
+    "that has already moved"
+)
+
+
+def _wait_until(is_true: Callable[[], bool]) -> None:
+    """Return once ``is_true``, or when the bound has passed."""
+    deadline = time.monotonic() + _BASIS_PEER_BOUND
+    while not is_true() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+def _answer(call: Callable[[], object], answers: list[object]) -> None:
+    """On a thread of its own: keep what ``call`` returned or raised."""
+    try:
+        answers.append(call())
+    except Exception as exc:  # noqa: BLE001 - the scenario reports it
+        answers.append(exc)
+
+
+@contextmanager
+def _stopped_after_the_compare(reg: object, _target: UUID) -> Iterator[Callable[[], bool]]:
+    """``hold_basis_write`` for a registry whose commit runs a named compare
+    step (``_compare_basis``): the commit waits as that step returns."""
+    real_compare = getattr(reg, "_compare_basis", None)
+    assert real_compare is not None, (
+        f"{type(reg).__name__} has no _compare_basis step to stop its commit at: its factory must offer "
+        "hold_basis_write(target)"
+    )
+    compared, go_on = threading.Event(), threading.Event()
+
+    def compare_then_wait(comparands: object) -> object:
+        moved = real_compare(comparands)
+        compared.set()
+        go_on.wait(_BASIS_PEER_BOUND)
+        return moved
+
+    reg._compare_basis = compare_then_wait  # type: ignore[attr-defined]  # noqa: SLF001
+    try:
+        yield compared.is_set
+    finally:
+        go_on.set()
+        del reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001
+
+
 def assert_peer_cannot_land_between_basis_compare_and_commit(factory: RegistryFactory) -> None:
     """The basis compare and the target's compare-and-swap are one step
-    (MUST-MATCH). A peer writer starts the moment the registry's named compare
-    step (``_compare_basis``) returns and is given ``_BASIS_WINDOW_WAIT``
-    seconds to commit a non-target member. It must still be waiting when that
-    window ends; the target then wins on the basis it was compared against, and
-    the peer lands afterwards.
+    (MUST-MATCH). The commit is stopped between the two, by the factory's
+    ``hold_basis_write`` or else as the registry's named compare step
+    (``_compare_basis``) returns, and a peer writer is given
+    ``_BASIS_WINDOW_WAIT`` seconds to commit a non-target member. It must still
+    be waiting when that window ends; the target then wins on the basis it was
+    compared against, and the peer lands afterwards.
 
-    On SQLite the peer writes through a SECOND handle on the same store, so the
-    registry lock does not hold it off: only a compare that runs inside the
-    commit's own ``BEGIN IMMEDIATE`` does. A backend that compares in a
-    separate read and commits in a later transaction lets the peer land in
-    between, and its commit then lands on a basis that has already moved. The
-    in-memory arm runs both writers on one registry, where its lock is the
-    serialization."""
+    Where a second handle opens the same store the peer writes through one, so
+    the registry lock does not hold it off: only a compare that runs inside the
+    commit's own transaction does. A backend that compares in a separate read
+    and commits in a later transaction lets the peer land in between, and its
+    commit then lands on a basis that has already moved. The in-memory arm runs
+    both writers on one registry, where its lock is the serialization."""
     reg = factory()
-    peer_reg = factory() if factory.db_path is not None else reg
+    peer_reg = factory() if _opens_one_store(factory) else reg
     member, target = uuid4(), uuid4()
     _register(reg, member, version=1, name="brief.md")
     _register(reg, target, version=1, name="approvals.md")
-
-    peer_outcome: list[object] = []
-    peer = threading.Thread(
-        target=_cas_retrying_a_locked_store, args=(peer_reg, member, peer_outcome), daemon=True
+    committed, landed = _race_a_stopped_basis_commit(factory, (reg, peer_reg), (member, target))
+    assert isinstance(committed, tuple) and committed[0].version == 2, (
+        f"the target must win on the unmoved basis, got {committed!r}"
     )
-    seam: dict[str, object] = {"fired": 0, "landed_in_window": None}
-    real_compare = reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001 - the named seam
-
-    def compare_then_start_peer(comparands: object) -> object:
-        moved = real_compare(comparands)
-        seam["fired"] = int(seam["fired"]) + 1  # type: ignore[call-overload]
-        if seam["fired"] == 1:
-            peer.start()
-            peer.join(timeout=_BASIS_WINDOW_WAIT)
-            seam["landed_in_window"] = not peer.is_alive()
-        return moved
-
-    reg._compare_basis = compare_then_start_peer  # type: ignore[attr-defined]  # noqa: SLF001
-    try:
-        result = reg.commit_cas_if_basis(  # type: ignore[attr-defined]
-            {member: 1}, target, uuid4(), expected_version=1, content_hash=_hash("approved"), tick=5
-        )
-    finally:
-        del reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001
-        if peer.is_alive():
-            peer.join(timeout=_BASIS_PEER_BOUND)
-
-    assert seam["fired"] == 1, (
-        "the commit never ran its named basis-compare step, so the peer was never started"
-    )
-    assert seam["landed_in_window"] is False, (
-        "a peer writer landed between the basis compare and the commit: the compare does "
-        "not run inside the commit's own transaction, so the target can commit on a basis "
-        "that has already moved"
-    )
-    assert isinstance(result, tuple) and result[0].version == 2, (
-        f"the target must win on the unmoved basis, got {result!r}"
-    )
-    assert not peer.is_alive(), "the peer writer never landed after the commit"
-    assert len(peer_outcome) == 1 and isinstance(peer_outcome[0], tuple), (
-        f"the peer's own commit must land after the basis commit, got {peer_outcome!r}"
-    )
+    assert isinstance(landed, tuple), f"the peer's own commit must land after the basis commit, got {landed!r}"
     assert reg.get_artifact(member).version == 2  # type: ignore[attr-defined]
+
+
+def _race_a_stopped_basis_commit(
+    factory: RegistryFactory, regs: tuple[object, object], ids: tuple[UUID, UUID]
+) -> tuple[object, object]:
+    """Stop the target's commit between its compare and its write, start the
+    member's writer there, and let the commit go on once the window has ended:
+    what each of the two answered."""
+    (reg, peer_reg), (member, target) = regs, ids
+    commit = partial(
+        reg.commit_cas_if_basis,  # type: ignore[attr-defined]
+        {member: 1}, target, uuid4(), expected_version=1, content_hash=_hash("approved"), tick=5,
+    )
+    committed: list[object] = []
+    landed: list[object] = []
+    committer = threading.Thread(target=_answer, args=(commit, committed), daemon=True)
+    peer = threading.Thread(target=_cas_retrying_a_locked_store, args=(peer_reg, member, landed), daemon=True)
+    hold = getattr(factory, "hold_basis_write", None) or partial(_stopped_after_the_compare, reg)
+    with hold(target) as is_stopped:
+        committer.start()
+        _wait_until(lambda: is_stopped() or bool(committed))
+        peer.start()
+        peer.join(_BASIS_WINDOW_WAIT)
+        stayed = is_stopped() and not committed
+        landed_in_window = any(isinstance(answer, tuple) for answer in landed)
+    for thread in (committer, peer):
+        thread.join(_BASIS_PEER_BOUND)
+    assert stayed, f"cannot tell: the commit did not stay between its basis compare and its write: {committed!r}"
+    assert not landed_in_window, _LANDED_IN_WINDOW
+    assert committed and landed, "one of the two writers never answered after the window ended"
+    return committed[0], landed[0]
 
 
 # ===========================================================================
@@ -2331,6 +2389,11 @@ class RestartDeclaration(Enum):
     store on a fresh handle still finds the session cut and serves the owner's
     pinned bytes. The Tier-1 durability disposition (sqlite)."""
 
+    SURVIVES_HASH_ONLY = "survives_hash_only"
+    """The session cut and its owner survive, as under ``SURVIVES``, but the
+    store keeps hashes, not bodies: the owner's read names the pinned version
+    and its hash, and the bytes are the caller's to fetch."""
+
     LOST = "lost"
     """The backend is process-scoped: a fresh instance is a fresh, empty store —
     the session cut is GONE and a read fails closed. This is the HONEST in-memory
@@ -2344,26 +2407,46 @@ def assert_declared_restart_survival(
     """Restart survival (BACKEND-DEFINED). Begin a session, then simulate a
     "restart" and assert the arm behaves as ``declaration`` says:
 
-    - ``SURVIVES`` (durable arm): re-open the SAME db file on a FRESH handle; the
+    - ``SURVIVES`` (durable arm): re-open the SAME store on a FRESH handle; the
       session cut is still readable AND the owner can still serve the pinned bytes
-      (identity survived). Requires ``factory.db_path`` (a shared store to re-open).
+      (identity survived). Requires a factory whose calls open one store.
+    - ``SURVIVES_HASH_ONLY`` (durable arm that keeps no bodies): the same, but the
+      owner's read answers with the pinned version and its hash. The factory's
+      ``reopen``, when it has one, closes the first handle before that read.
     - ``LOST`` (process-scoped arm): a FRESH instance has NO pins — the cut is
       ``None`` and a read FAILS CLOSED (``session_invalidated``), never live HEAD.
       The declared loss is asserted AS DECLARED — not treated as a regression.
 
     This function NEVER compares the two arms to each other. Each arm is checked
     only against the disposition it declared — that is the structural split."""
-    if declaration is RestartDeclaration.SURVIVES:
-        _assert_restart_survives(factory)
-    else:
+    if declaration is RestartDeclaration.LOST:
         _assert_restart_lost(factory)
+        return
+    _assert_restart_survived(_pinned_read_after_a_restart(factory, declaration), declaration)
 
 
-def _assert_restart_survives(factory: RegistryFactory) -> None:
-    db_path = factory.db_path
-    assert db_path is not None, (
-        "a SURVIVES declaration requires a durable store to re-open; this arm "
-        "exposes no db_path (it is process-scoped and cannot declare SURVIVES)"
+def _assert_restart_survived(served: object, declaration: RestartDeclaration) -> None:
+    """The owner's pinned read after the restart is what the arm declared."""
+    if declaration is RestartDeclaration.SURVIVES_HASH_ONLY:
+        assert isinstance(served, DataPlaneDeferredRead), (
+            f"declared SURVIVES_HASH_ONLY but the owner's read after restart answered {served!r}, not the "
+            "pinned version with its bytes left to the caller"
+        )
+        named = (served.version, served.content_hash)
+        assert named == (1, "h"), f"the owner's read after restart named {named!r}, not the pinned version and its hash"
+        return
+    assert isinstance(served, VersionedContent), (
+        "declared SURVIVES but the owner could not serve the pinned bytes after "
+        "restart — the durable pin was not intact"
+    )
+    assert served.content == "SURVIVOR-V1"
+
+
+def _pinned_read_after_a_restart(factory: RegistryFactory, declaration: RestartDeclaration) -> object:
+    """What the owner of a session reads through it once the store was opened again."""
+    assert _opens_one_store(factory), (
+        "a declaration that sessions survive requires a durable store to re-open; this arm "
+        "has no db_path and no opens_one_store (it is process-scoped and can only declare LOST)"
     )
     reg1 = factory()
     artifact_id = UUID(int=0xF00D5E55)
@@ -2374,19 +2457,15 @@ def _assert_restart_survives(factory: RegistryFactory) -> None:
     assert isinstance(session, SnapshotSession)
     token = session.session_token
 
-    # The "restart": a SECOND handle on the SAME store (the durable pin persisted).
-    reg2 = factory()
-    svc2 = CoordinatorService(reg2)
+    # The "restart": a new handle on the SAME store (the durable pin persisted).
+    # Under SURVIVES the first handle stays open, as the released scenario had it.
+    reopen = getattr(factory, "reopen", None) if declaration is RestartDeclaration.SURVIVES_HASH_ONLY else None
+    svc2 = CoordinatorService(reopen(reg1) if reopen else factory())
     assert svc2.registry.get_session_cut(token) == {artifact_id: 1}, (
-        "declared SURVIVES but the session cut did NOT survive a re-open — the "
+        "declared to survive but the session cut did NOT survive a re-open — the "
         "durable session_meta / pins did not re-home"
     )
-    served = svc2.session_read(token, artifact_id, caller=owner)
-    assert isinstance(served, VersionedContent), (
-        "declared SURVIVES but the owner could not serve the pinned bytes after "
-        "restart — the durable pin was not intact"
-    )
-    assert served.content == "SURVIVOR-V1"
+    return svc2.session_read(token, artifact_id, caller=owner)
 
 
 def _assert_restart_lost(factory: RegistryFactory) -> None:
