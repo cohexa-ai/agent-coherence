@@ -175,15 +175,29 @@ def test_an_interrupt_during_a_write_leaves_no_old_copy(verb: str) -> None:
 
 
 @pytest.mark.parametrize("verb", ["write", "write_cas"])
-def test_an_interrupt_between_the_new_version_and_the_new_text(verb: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The writer's cache entry gets its new version first and its text second."""
+def test_an_interrupt_between_the_new_text_and_the_new_version(verb: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The writer's copy gets its new text first and its version second."""
     core, item = _shared_item()
     with monkeypatch.context() as patch:
-        patch.setattr(core.runtime("writer"), "_record_content_view", Mock(side_effect=KeyboardInterrupt))
+        patch.setattr(core.runtime("writer").cache, "put", Mock(side_effect=KeyboardInterrupt))
         with pytest.raises(KeyboardInterrupt):
             _write(core, item, "interrupted", tick=2, verb=verb)
 
     assert core.registry.get_content(item) == "interrupted"
+    _assert_all_read_the_registry(core, item, tick=3)
+
+
+@pytest.mark.parametrize("verb", ["write", "write_cas"])
+def test_an_interrupt_between_the_registrys_new_text_and_its_new_version(
+    verb: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registry that keeps old versions records one between the two."""
+    core, item = _shared_item(retain_versions=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(core.registry, "_capture_version", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            _write(core, item, "interrupted", tick=2, verb=verb)
+
     _assert_all_read_the_registry(core, item, tick=3)
 
 
