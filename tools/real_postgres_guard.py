@@ -680,6 +680,7 @@ MUST_PASS = frozenset(
         (_LEGS, "test_fence_only_mutant_loses_an_occ_update"),
         (_LEGS, "test_cas_only_mutant_admits_reclaim_zombie"),
         (_LEGS, "test_grantless_mutant_commits_over_a_live_grant"),
+        (_LEGS, "test_a_single_update_commits_over_a_live_grant"),
         (_FAN, "test_n_sessions_one_artifact_exactly_one_winner[8]"),
         (_FAN, "test_n_sessions_one_artifact_exactly_one_winner[16]"),
         (_FAN, "test_fan_in_with_pessimistic_holder_all_losers_other_holder[EXCLUSIVE]"),

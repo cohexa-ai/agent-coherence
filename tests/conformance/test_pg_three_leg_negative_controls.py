@@ -10,6 +10,9 @@ and on a store whose decision lacks that leg and nothing else. The shipped
 store refuses the write and the other admits it. So the refusal comes from the
 leg, and a store that lost one would fail here.
 
+One more control replaces the whole decision with the single UPDATE that the
+backend contract warns of.
+
 The contenders are separate processes on the shipped binding, bound as the
 coordinator's own role. The live tests need ``CCS_TEST_PG_DSN`` and the
 ``coherent-row`` extra; those that read the shipped statement need neither.
@@ -221,3 +224,66 @@ def test_grantless_mutant_commits_over_a_live_grant(store: races.RaceStore) -> N
     rows = ended.rows
     assert (rows.version, rows.writer, rows.won_versions) == (2, committer, [2])
     assert (rows.states, rows.refusals) == ({committer: "SHARED", holder: "INVALID"}, {})
+
+
+# --- the decision as one statement ----------------------------------------------------------
+
+# The version check and the holder check in one UPDATE: the contract's first
+# anti-pattern.
+_SINGLE_UPDATE = """\
+BEGIN
+    UPDATE artifacts a
+        SET version = a.version + 1, content_hash = p_content_hash, last_writer_id = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id AND a.version = p_expected_version
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id
+                AND s.agent <> p_agent AND s.state IN ('MODIFIED', 'EXCLUSIVE'))
+        RETURNING a.version, a.name, a.size_tokens INTO current_version, artifact_name, artifact_size_tokens;
+    outcome := CASE WHEN FOUND THEN 'win' ELSE 'other_holder' END;
+    current_version := coalesce(current_version, p_expected_version);
+    invalidated := '{}';
+END;
+"""
+
+
+def _decide_by_a_single_update(store: races.RaceStore) -> None:
+    """Replace the body of the store's commit decision with one UPDATE."""
+    header, _ = races.shipped_decision(store.roles.schema).split("AS $ccs$\n")
+    statement = f"{header}AS $ccs$\n{_SINGLE_UPDATE}$ccs$;"
+    with store.owner() as conn:
+        conn.execute(statement.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1))
+
+
+def _a_commit_behind_a_grant_that_locks_the_artifact(store: races.RaceStore) -> Ended:
+    """As behind any new grant, with the artifact's row locked too: a single
+    UPDATE writes no anchor, so that row is what it can be made to wait for."""
+    committer, holder = uuid4(), uuid4()
+    artifact = store.seed()
+    grant = races.write_grant_to(store, artifact, holder)
+    hold = races.Hold(
+        f"{grant.statement} FROM {store.roles.schema}.artifacts WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+        (*grant.params, races.TENANT, artifact.hex),
+    )
+    answers = races.race_behind(store, hold, [races.Commit(artifact, committer)])
+    return Ended(answers, store.rows(artifact), (committer, holder))
+
+
+@pytest.mark.real_substrate
+def test_a_single_update_commits_over_a_live_grant(store: races.RaceStore) -> None:
+    """A grant lands while the commit waits. The shipped decision refuses the
+    commit. One UPDATE refuses it too when the grant was there before it
+    started, and lands it when the grant landed while it waited."""
+    _the_new_holder_keeps_its_grant(_a_commit_behind_a_grant_that_locks_the_artifact(store))
+
+    _decide_by_a_single_update(store)
+    held = store.seed(MESIState.EXCLUSIVE, [uuid4()])
+    with store.registry() as registry:
+        late = registry.commit_cas(held, uuid4(), expected_version=1, content_hash="late")
+    assert late == ConflictDetail("other_holder", 1)
+
+    ended = _a_commit_behind_a_grant_that_locks_the_artifact(store)
+    (committer, holder), (answer,) = ended.agents, ended.answers
+    assert races.is_win(answer)
+    rows = ended.rows
+    assert (rows.version, rows.writer, rows.states) == (2, committer, {holder: "EXCLUSIVE"})
