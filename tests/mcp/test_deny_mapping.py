@@ -1798,9 +1798,9 @@ _KEYS_A_RESTART_STRANDS = (
 #: FROZEN: the settle that goes before it, and what its answer can show.
 _SETTLE_FIRST = (
     "Before you report, call swg_effect_settle once for each effect key whose begin here was admitted and "
-    "that you have not settled, if you know its outcome and no other caller of this server may hold it: a "
-    "coordinator that was only slow still records it, and one that is gone changes nothing. Then, whatever "
-    "those settles answer, and with no key to settle too, call swg_status: if it answers coordinator=on and a "
+    "that you have not settled, if you know its outcome, no answer told you not to settle it again, and no "
+    "other caller of this server may hold it: a coordinator that was only slow still records it, and one that "
+    "is gone changes nothing. Then, whatever those settles answer, and with no key to settle too, call swg_status: if it answers coordinator=on and a "
     "per_path that is not null, the coordinator was only slow: report that, and that no restart is needed for it, since a restart would "
     "strand the other callers' keys. Never fire under a key you settled after durable=true."
 )

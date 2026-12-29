@@ -211,8 +211,8 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   and to name the others in its report. The agent then asks `swg_status`: when
   the coordinator answers there with its tracked paths, it was only slow and no
   restart is needed. A `swg_effect_settle` refused this way is then sent once
-  more, and after a `swg_write` the agent releases the path, whose write grant no
-  restart gives back. A refused session (`recover:
+  more, and after a `swg_write` the agent releases the path, since the write may
+  have taken its write grant. A refused session (`recover:
   restart_session`) now carries a `next_step` with the same report, from every
   tool that can answer it. `effect_not_owner` says what to do when the key is
   already settled, when it is not, and when the server restarted.

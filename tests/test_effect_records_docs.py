@@ -645,6 +645,20 @@ def test_the_guide_gives_each_stop_its_end(guide: str, row: str) -> None:
     assert _rows_starting(guide, lead) == [row]
 
 
+def test_every_guide_text_that_orders_a_restart_first_asks_whether_the_coordinator_was_only_slow(guide: str) -> None:
+    """A restart of a coordinator that answers strands every open key, so the
+    row and the overview must not order it where the refusal does not."""
+    (row,) = _rows_starting(guide, "| `coordinator_unavailable` | `stop_and_report`, `false` | no usable answer: the coordinator is gone")
+    assert (
+        "stop; settle the keys and ask `swg_status` as **A coordinator that stops answering** below says; report "
+        "that the server must be restarted or, when that status shows the coordinator was only slow, that no "
+        "restart is needed, and then `swg_release` the path last;"
+    ) in row
+    assert (
+        "reports that the server must be restarted, unless `swg_status` then shows that the coordinator was only slow"
+    ) in _normalized(guide)
+
+
 def test_the_guide_says_what_a_restart_does_to_open_effect_keys(guide: str) -> None:
     text = _normalized(guide)
     assert (
