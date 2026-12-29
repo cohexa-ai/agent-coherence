@@ -77,4 +77,20 @@ CREATE TABLE IF NOT EXISTS {sch}.effect_records (
     CHECK (state = 'unknown' OR num_nulls(settled_at, settled_by, evidence_digest) = 0)
 );"""
 
-UPGRADE_STEPS = (UpgradeStep(version=2, tables=("effect_records",), ddl=_EFFECT_RECORDS_V2),)
+_FORGOTTEN_AGENTS_V3 = """\
+-- Forgotten agents: when each agent's records were last forgotten, by the
+-- store's clock, so a sweep can end a SHARED grant that landed while the
+-- forget ran. No foreign key: an agent is not an artifact. The calling role
+-- cannot read this table.
+CREATE TABLE IF NOT EXISTS {sch}.forgotten_agents (
+    tenant_id    text NOT NULL,
+    agent        text NOT NULL,
+    forgotten_at bigint NOT NULL,
+    PRIMARY KEY (tenant_id, agent),
+    CHECK (tenant_id <> '__ccs_store__')
+);"""
+
+UPGRADE_STEPS = (
+    UpgradeStep(version=2, tables=("effect_records",), ddl=_EFFECT_RECORDS_V2),
+    UpgradeStep(version=3, tables=("forgotten_agents",), ddl=_FORGOTTEN_AGENTS_V3),
+)

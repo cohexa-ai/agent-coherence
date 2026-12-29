@@ -55,6 +55,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     CoordinatorHTTPServer,
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
+from ccs.coordinator.registry_protocol import LivenessThresholds
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
 
 logger = logging.getLogger(__name__)
@@ -1183,7 +1184,12 @@ def _report_sweep_reclaims(
 def _sweep_stable_grants(
     coordinator: CoordinatorHTTPServer, cfg: LifecycleConfig, now_tick: int
 ) -> int:
-    """One stable-grant sweep pass, with its reclaims made observable (#195).
+    """One sweep over the transients and grants, with its reclaims made
+    observable (#195).
+
+    ``CoordinatorService.enforce_liveness`` picks the sweep the registry's
+    stamps call for: the two passes at ``now_tick``, the transient one first,
+    or the store's own.
 
     ADV-004: each reclaim records a preemption notice for the victim under
     ``SWEEP_RECLAMATION_PREEMPTER_ID``, so its eventual post-edit gets the
@@ -1192,7 +1198,7 @@ def _sweep_stable_grants(
     #195: each reclaim is also logged and counted
     (``sweep_reclaims_total`` / ``sweep_reclaims_by_trigger``), so a tick that
     pulled a live grant no longer reads as a quiet tick. Both happen AFTER
-    ``enforce_stable_grant_timeouts`` returns: its ``on_reclaim`` runs inside
+    ``enforce_liveness`` returns: its ``on_reclaim`` runs inside
     the per-pair registry hold (KTD7 — no blocking on other threads), so the
     callback only records the notice and appends to a local list; the log
     handler's lock and the counter lock are taken outside the hold. WARNING,
@@ -1206,7 +1212,7 @@ def _sweep_stable_grants(
     costs the tick its remaining passes. It runs in a ``finally``, so reclaims
     that landed before a mid-walk exception are still counted and logged.
 
-    Returns the reclaimed count, as ``enforce_stable_grant_timeouts`` does.
+    Returns the reclaimed count, as ``enforce_liveness`` does.
     """
     from ccs.adapters.claude_code.coordinator_server import (
         SWEEP_RECLAMATION_PREEMPTER_ID,
@@ -1233,10 +1239,13 @@ def _sweep_stable_grants(
     # tick reads as quiet in exactly the case an operator most needs it not
     # to. The exception still propagates to the caller unchanged.
     try:
-        reclaimed = coordinator.service.enforce_stable_grant_timeouts(
+        reclaimed = coordinator.service.enforce_liveness(
             current_tick=now_tick,
-            heartbeat_timeout_ticks=cfg.grant_heartbeat_timeout_sec,
-            max_hold_ticks=cfg.grant_max_hold_sec,
+            thresholds=LivenessThresholds(
+                transient_timeout=cfg.transient_timeout_sec,
+                heartbeat_timeout=cfg.grant_heartbeat_timeout_sec,
+                max_hold=cfg.grant_max_hold_sec,
+            ),
             on_reclaim=_on_reclaim,
         )
     finally:
@@ -1248,8 +1257,9 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
     """Periodic sweep: transient → stable grant → notice eviction →
     transfer-record eviction.
 
-    Order matters per R4: transient sweep first so the stable sweep does
-    not race entries that are mid-protocol. F2 notice eviction and the
+    Order matters: transients are judged before stable grants
+    (:func:`_sweep_stable_grants` runs both), so a stable sweep does not
+    race entries that are mid-protocol. F2 notice eviction and the
     #185 transfer-record eviction last — both are pure storage reclaims
     and don't interact with grants (a live record is never evicted).
 
@@ -1302,10 +1312,6 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
         # session ceiling need; monotonic resets on reboot and would break those.
         now_tick = monotonic_seconds()
         try:
-            coordinator.service.enforce_transient_timeouts(
-                current_tick=now_tick,
-                timeout_ticks=cfg.transient_timeout_sec,
-            )
             _sweep_stable_grants(coordinator, cfg, now_tick)
             # SB-17 / TX-1 Unit 5 / R4: the session-liveness sweep — a SEPARATE
             # axis from the grant sweep above (a snapshot session holds no MESI

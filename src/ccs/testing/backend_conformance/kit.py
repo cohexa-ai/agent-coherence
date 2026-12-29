@@ -118,7 +118,7 @@ from uuid import UUID, uuid4
 from ccs.coordinator import sqlite_registry as _sqlite_registry_module
 from ccs.coordinator.backend_contract import R18_LIVENESS_SOURCE, LivenessSourceObligation
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import BasisMoved, TransferRequest
+from ccs.coordinator.registry_protocol import BasisMoved, LivenessThresholds, TransferRequest
 from ccs.coordinator.service import CoordinatorService, ReleaseRequest
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import (
@@ -1929,7 +1929,9 @@ def _seed_ended_identity(reg: object, svc: CoordinatorService) -> _EndedIdentity
     _read_as(svc, world.peer, world.read)
     _read_as(svc, world.ended, world.read)
     svc.write(agent_id=world.ended, artifact_id=world.reclaimed, issued_at_tick=2)
-    swept = svc.enforce_stable_grant_timeouts(current_tick=10, heartbeat_timeout_ticks=5, max_hold_ticks=1_000)
+    swept = svc.enforce_liveness(
+        current_tick=10, thresholds=LivenessThresholds(transient_timeout=1_000, heartbeat_timeout=5, max_hold=1_000)
+    )
     assert swept == 1, f"scenario precondition: the sweep reclaims one grant, reclaimed {swept}"
     _read_as(svc, world.peer, world.reclaimed)
     reread = _read_as(svc, world.ended, world.reclaimed)

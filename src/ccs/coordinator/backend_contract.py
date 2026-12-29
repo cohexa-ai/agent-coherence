@@ -48,7 +48,7 @@ boundary), R10 (tiers), R11 (state inventory), R12 (epoch monotonicity), R13
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 # ---------------------------------------------------------------------------
@@ -1362,15 +1362,38 @@ each item's ``location`` / ``consequence``."""
 # ---------------------------------------------------------------------------
 
 
+class LivenessSource(Enum):
+    """Whose clock a registry's heartbeat, grant and transient stamps are on."""
+
+    CALLER_TICKS = "caller_ticks"
+    """The caller sends each instant and the registry stores it as sent. The
+    coordinator sweeps by comparing those stamps with a tick of its own."""
+
+    BACKEND_SOURCED = "backend_sourced"
+    """The backend stamps each instant with its own clock and ignores the one a
+    caller sends. The backend decides each reclaim
+    (:class:`~ccs.coordinator.registry_protocol.LivenessSweepStore`); a sweep
+    that compares its stamps with a caller's tick is refused."""
+
+
 @dataclass(frozen=True)
 class LivenessSourceObligation:
     """R18 — a conforming backend (or the coordinator above it) MUST supply an
-    authoritative time/lease source. Frozen documentation record."""
+    authoritative time/lease source. Each registry class declares its own
+    record as the class attribute ``liveness_record``. Only ``source`` and
+    ``survives_authority_failover`` are read by code; the rest is prose.
+
+    ``survives_authority_failover`` states whether the declared source stays
+    authoritative when the node that keeps it is replaced by another. A backend
+    declares ``True`` only when it can show that no stamp written before the
+    change is judged against an earlier clock after it."""
 
     requirement: str
     conforming_sources: tuple[str, ...]
     non_conforming: str
     shipped_source: str
+    source: LivenessSource
+    survives_authority_failover: bool
 
 
 R18_LIVENESS_SOURCE = LivenessSourceObligation(
@@ -1396,7 +1419,22 @@ R18_LIVENESS_SOURCE = LivenessSourceObligation(
         "does not conform for the HA claim until a re-home supplies an "
         "authoritative source."
     ),
+    source=LivenessSource.CALLER_TICKS,
+    survives_authority_failover=False,
 )
+"""The record of the registries that keep their callers' ticks: in memory and
+SQLite."""
+
+BACKEND_SOURCED_LIVENESS = replace(
+    R18_LIVENESS_SOURCE,
+    shipped_source=(
+        "The store's own clock, read inside the store's functions. The store also "
+        "decides each reclaim, in the transaction that moves the owner generation. "
+        "One node keeps that clock."
+    ),
+    source=LivenessSource.BACKEND_SOURCED,
+)
+"""The record of a registry whose store keeps the time."""
 
 
 # ---------------------------------------------------------------------------

@@ -163,6 +163,7 @@ from ccs.core.types import (
     check_settled_as,
 )
 
+from .backend_contract import R18_LIVENESS_SOURCE
 from .fold_merge import (
     FOLD_MERGE_TRIGGER,
     FoldBucket,
@@ -1475,6 +1476,8 @@ class SqliteArtifactRegistry:
     # properties: Python 3.11's protocol ``isinstance`` reads properties.
     complete = True
     is_principal_store_shared = False
+    # Its stamps are its callers' ticks. Every backend declares its own.
+    liveness_record = R18_LIVENESS_SOURCE
 
     def __init__(
         self,

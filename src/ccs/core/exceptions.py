@@ -2150,6 +2150,16 @@ class EffectRecordUnsupported(CoherenceError):
     reason = EFFECT_RECORD_UNSUPPORTED_REASON
 
 
+class LivenessSourceMismatch(CoherenceError):
+    """A sweep and its registry disagree about whose clock the registry's stamps
+    are on, so nothing was swept. Either a pass that judges by a caller's tick
+    was called on a registry whose store keeps the time, or the registry says
+    its store keeps the time and does not offer the store's sweep. Never
+    answered by falling back to the caller's clock: that would reclaim a live
+    holder, or never reclaim a dead one, by the difference between two clocks.
+    Message only, so it pickles whole across a process boundary."""
+
+
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
     digest, the basis members, an identity, the settled state, the evidence

@@ -7,12 +7,13 @@
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
 ``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
-the session reads ``session_cut`` and ``session_owner``, the sweep's
+the session reads ``session_cut`` and ``session_owner``, the session sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
 and ``get_caller_principal``, ``record_heartbeat``,
-``record_last_reclamation`` and ``forget_agent``,
+``record_last_reclamation`` and ``forget_agent``, the sweep's
+``sweep_candidates`` and ``sweep_pair``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
 ``pop_pending_notices`` and ``evict_stale_notices``, and
 ``record_detection_tick``, ``record_detection_uncoverable``,
@@ -75,7 +76,8 @@ identity already bound returns the principal and mint nonce bound to it. So
 any role holding EXECUTE can recover the principal and mint nonce of every
 identity it names; the unreadable table stops only a table-wide read. Nor
 is the effect-record table: a record comes back only from ``effect_read``,
-which takes its key, and nothing lists keys. The
+which takes its key, and nothing lists keys. Nor are the marks of forgotten
+agents, which only the sweep functions use. The
 SELECT the role does hold is table-wide, across tenants. The tenant, agent and state a
 caller passes are taken as given, never checked against the caller, so grant
 EXECUTE only to the coordinator's own role.
@@ -195,6 +197,23 @@ anchored artifacts, except one that records a sweep reclaim, which it keeps as
 INVALID, and deletes the agent's heartbeat and queued notices. A row granted
 on another artifact while it ran is left as it is.
 
+The sweep. ``sweep_candidates`` lists the pairs of an artifact and an agent a
+sweep would act on, and ``sweep_pair`` judges one of them again under the
+artifact's anchor and moves it to INVALID when it is due, through
+``set_agent_state``, so the owner generation and the state move in one
+transaction or not at all. Both judge with one rendered expression, in this
+order: a pair in a transient state by its transient timeout alone; otherwise a
+MODIFIED or EXCLUSIVE pair by the agent's heartbeat, a missing one being
+stale, and then by how long it has held. They compare the stamps the store
+keeps with the store's clock as it stood when the call began, so call each in
+a transaction of its own. The thresholds are parameters, in seconds; one that
+is missing, not finite or below 1 is refused with
+:data:`NULL_COMPARAND_SQLSTATE`. What each trigger does to the owner
+generation and the reclaim record is rendered from the registries' own trigger
+sets, so a change to one changes a stored function and the version with it. A
+commit compares nothing with a clock: a holder past every threshold commits
+until a sweep has moved its pair.
+
 Notices. ``pending_notices`` queues at most one preemption notice per agent
 and artifact, in the caller's clock, and its foreign key to the artifact
 refuses a notice for an artifact the tenant does not have and takes an
@@ -273,8 +292,9 @@ fails the script and has to be provisioned again.
 
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
-transfers, the artifact lifecycle, caller principals, liveness and agent
-records, notices, foreign-write detection, conflict counts, effect records)
+transfers, the artifact lifecycle, caller principals, heartbeats and agent
+records, the sweep, notices, foreign-write detection, conflict counts, effect
+records)
 over the shared names in ``_vocab``, and joined here in a fixed order;
 :func:`_signatures` lists every function once, in the order REVOKE and GRANT
 name them, and GRANT leaves out the owner's own.
@@ -313,6 +333,7 @@ from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_effects import render_effect_functions, render_effect_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
+from ccs.coordinator.postgres._ddl_liveness import render_liveness_functions, render_liveness_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
@@ -355,6 +376,8 @@ from ccs.coordinator.postgres._vocab import (
     _SESSION_LIST_ARG_TYPES,
     _SESSION_READ_ARG_TYPES,
     _SET_TRANSIENT_ARG_TYPES,
+    _SWEEP_CANDIDATES_ARG_TYPES,
+    _SWEEP_PAIR_ARG_TYPES,
     _TRANSFER_ARG_TYPES,
     _TRANSFER_PATHS_ARG_TYPES,
     _TRANSFER_STATUS_ARG_TYPES,
@@ -523,6 +546,8 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_heartbeat({_HEARTBEAT_ARG_TYPES})",
         f"{sch}.record_last_reclamation({_RECLAMATION_ARG_TYPES})",
         f"{sch}.forget_agent({_FORGET_ARG_TYPES})",
+        f"{sch}.sweep_candidates({_SWEEP_CANDIDATES_ARG_TYPES})",
+        f"{sch}.sweep_pair({_SWEEP_PAIR_ARG_TYPES})",
         f"{sch}.record_preemption_notice({_RECORD_NOTICE_ARG_TYPES})",
         f"{sch}.pop_preemption_notice({_POP_NOTICE_ARG_TYPES})",
         f"{sch}.pop_pending_notices({_POP_NOTICES_ARG_TYPES})",
@@ -565,6 +590,7 @@ def _render_tables(sch: str) -> str:
         render_principal_tables(sch),
         render_effect_tables(sch),
         render_agent_tables(sch),
+        render_liveness_tables(sch),
         render_notice_tables(sch),
         render_detection_tables(sch),
         render_counter_tables(sch),
@@ -592,6 +618,7 @@ def _render_families(sch: str) -> str:
         render_principal_functions(sch),
         render_effect_functions(sch),
         render_agent_functions(sch),
+        render_liveness_functions(sch),
         render_notice_functions(sch),
         render_detection_functions(sch),
     )

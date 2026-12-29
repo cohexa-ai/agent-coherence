@@ -38,11 +38,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import provisioning
+from ccs.coordinator.postgres import _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
+from ccs.coordinator.registry_protocol import ForeignWriteDetection, LivenessSweepStore, RegistryBase, SqliteExtended
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -593,8 +593,9 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read a binding module sends names the binding's tenant, except
-    the bind check, which reads the sentinel's reserved tenant; every function
-    call passes the tenant as its first argument."""
+    the bind check, which reads the sentinel's reserved tenant, and the store's
+    clock, which reads nothing the store keeps; every function call passes the
+    tenant as its first argument."""
     constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
     statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
     calls = {f"{module}.{name}": value for module, name, value in constants if name.startswith("_CALL_")}
@@ -602,6 +603,9 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
     for where, (name, sql) in statements.items():
         if name == "_SQL_BIND_CHECK":
             assert "tenant_id = %s" in sql
+            continue
+        if name == "_SQL_STORE_CLOCK":
+            assert sql == f"SELECT {_vocab._STORE_CLOCK_SQL}"  # noqa: SLF001 - the vocabulary's own fragment
             continue
         assert re.search(r"\btenant_id = %s", sql), where
     for where, sql in calls.items():
@@ -668,7 +672,10 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
 
 @pytest.mark.parametrize(
     "member",
-    sorted(set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
+    sorted(
+        set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS
+        | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
+    ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
     reg = _unbound()
@@ -782,7 +789,7 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
         store.registry()
 
 
-_from_each_earlier_version = pytest.mark.parametrize("start", [1], ids=lambda version: f"from-version-{version}")
+_from_each_earlier_version = pytest.mark.parametrize("start", [1, 2], ids=lambda version: f"from-version-{version}")
 
 
 def _recreate_at(store, version: int) -> str:

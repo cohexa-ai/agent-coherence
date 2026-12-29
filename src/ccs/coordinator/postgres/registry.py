@@ -45,7 +45,7 @@ guard and the core reads (``_connection``), the conflict counts and callbacks
 counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
-(``_agents``), preemption notices (``_notices``), foreign-write detection
+(``_agents``), the sweep (``_liveness``), preemption notices (``_notices``), foreign-write detection
 (``_detection``), effect records (``_effects``), and the extended reads and
 the status snapshot (``_snapshot``). This module adds the constructor and the transfer
 decision, looked up here on every transfer.
@@ -104,8 +104,6 @@ lost:
   commit is refused.
 - A grant refused with ``OtherHolder`` leaves the path's earlier writes
   (transients, peers moved to INVALID) for the transient sweep to clear.
-- A sweep re-reads and then reclaims in separate calls, so a grant renewed in
-  between can be reclaimed; the fence then refuses the victim's next commit.
 - A transfer record's status write relabels whatever record the path holds
   when it runs. When another host supersedes the record between a caller's
   read and its status write (settling a handoff, or labelling it after an
@@ -202,6 +200,15 @@ artifact the agent already has a row on is therefore waited out and refuses
 the forget, or lands after it; the forget deletes and invalidates rows only on
 the artifacts whose anchors it took, and deletes the agent's heartbeat and
 every notice queued for it.
+
+The sweep. The store decides each reclaim: ``sweep_candidates`` lists the pairs
+due, and ``sweep_pair`` judges one of them again under the artifact's anchor
+and moves it, the owner generation and the state in that one call. A grant
+renewed or a heartbeat sent before the call reads the pair is seen, and a pair
+is judged by the store's clock, never by an instant this process sends. The
+class declares this in ``liveness_record``, so the coordinator service calls
+these members and refuses its own two passes over this registry. A holder past
+every threshold still commits until a sweep has moved its pair.
 
 Notices. A preemption notice is queued per agent and artifact and replaced
 only by a strictly newer one; a pop returns an agent's notices newest first,
@@ -339,6 +346,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
+from ccs.coordinator.backend_contract import BACKEND_SOURCED_LIVENESS
 from ccs.coordinator.postgres._agents import _AgentMixin
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
@@ -346,6 +354,7 @@ from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
 from ccs.coordinator.postgres._effects import _EffectMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
+from ccs.coordinator.postgres._liveness import _LivenessMixin
 from ccs.coordinator.postgres._notices import _NoticeMixin
 from ccs.coordinator.postgres._principals import _PrincipalMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
@@ -380,6 +389,7 @@ class PostgresArtifactRegistry(
     _TransferMixin,
     _PrincipalMixin,
     _AgentMixin,
+    _LivenessMixin,
     _NoticeMixin,
     _DetectionMixin,
     _EffectMixin,
@@ -394,6 +404,9 @@ class PostgresArtifactRegistry(
     # identity a service found unbound can be bound without that service
     # binding it; the service reads this once and caches bound answers only.
     is_principal_store_shared = True
+    # The store decides each reclaim by its own clock, so the service calls its
+    # sweep and refuses the two passes that compare stamps with a caller's tick.
+    liveness_record = BACKEND_SOURCED_LIVENESS
     # The two attributes the coordinator's server reads beyond the registry
     # protocols: this registry holds no single-writer lock, so names stay
     # exact, and keeps no fold index. Plain class attributes, never

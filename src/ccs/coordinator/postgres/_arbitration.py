@@ -133,7 +133,9 @@ _COMMIT_TRIGGER = "commit"
 @dataclass(frozen=True)
 class _TransitionFlags:
     """What a transition's trigger means, decided here from the shipped
-    trigger sets so the store never keeps a second copy of them."""
+    trigger sets and passed with each call, so the store keeps no copy of
+    them. A sweep is the one exception: it is decided in the store, which
+    holds what its own triggers mean (``_vocab._sweep_trigger_rows``)."""
 
     bumps_epoch: bool
     reclaims: bool

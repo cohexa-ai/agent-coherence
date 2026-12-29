@@ -78,6 +78,7 @@ from ccs.core.exceptions import (
     EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
+    LivenessSourceMismatch,
     OccCallerTransientError,
     OtherHolder,
     RegistryLockTimeout,
@@ -123,14 +124,19 @@ from ccs.core.types import (
     WorkspaceRestoreWrite,
 )
 
+from .backend_contract import LivenessSource
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
 from .registry_protocol import (
     RELEASE_TRIGGER,
+    SWEEP_NO_GRANT_TIME,
+    SWEEP_RECLAIM_TRIGGERS,
     BasisMoved,
     BasisRow,
     CheckpointMember,
     CheckpointRecord,
     EffectRecordStore,
+    LivenessSweepStore,
+    LivenessThresholds,
     RegistryBase,
     SqliteExtended,
     TransferRecord,
@@ -142,6 +148,20 @@ from .sqlite_registry import row_registration
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
 
 logger = logging.getLogger(__name__)
+
+# What a registry whose store sweeps must answer to, read off the protocol so a
+# method added there is looked for here.
+_LIVENESS_SWEEP_METHODS: tuple[str, ...] = tuple(
+    name for name in vars(LivenessSweepStore) if not name.startswith("_")
+)
+
+
+def _log_missing_grant_time(artifact_id: UUID, agent_id: UUID) -> None:
+    logger.warning(
+        "sweep: M/E holder has no granted_at slot; skipping max-hold check agent=%s artifact=%s",
+        agent_id,
+        artifact_id,
+    )
 
 
 # v0.9.0 transitional first-use warning — see
@@ -4547,8 +4567,127 @@ class CoordinatorService:
             raise ValueError("now_tick must be >= 0")
         self.registry.record_heartbeat(agent_id, now_tick)
 
+    def enforce_liveness(
+        self,
+        *,
+        current_tick: int,
+        thresholds: LivenessThresholds,
+        on_reclaim: Optional[Callable[[UUID, UUID, str], None]] = None,
+    ) -> int:
+        """One sweep over every grant, by the clock the registry's stamps are on.
+
+        A registry that keeps its callers' ticks runs the two passes,
+        :meth:`enforce_transient_timeouts` and then
+        :meth:`enforce_stable_grant_timeouts`, at ``current_tick``. One whose
+        store keeps the time (``liveness_record``) has the store judge and move
+        each pair instead (:class:`~ccs.coordinator.registry_protocol.LivenessSweepStore`),
+        and ``current_tick`` is not used. A registry that declares nothing runs
+        the two passes.
+
+        ``on_reclaim`` is as on :meth:`enforce_stable_grant_timeouts`: once per
+        reclaimed write grant, under the pair's hold. Returns how many write
+        grants were reclaimed. An expired transient, or a forgotten agent's
+        leftover read, is ended but neither reported nor counted.
+
+        Raises:
+            LivenessSourceMismatch: the registry says its store keeps the time
+                and does not offer the store's sweep. Nothing was swept.
+        """
+        if self._stamps_are_caller_ticks():
+            self.enforce_transient_timeouts(current_tick=current_tick, timeout_ticks=thresholds.transient_timeout)
+            return self.enforce_stable_grant_timeouts(
+                current_tick=current_tick,
+                heartbeat_timeout_ticks=thresholds.heartbeat_timeout,
+                max_hold_ticks=thresholds.max_hold,
+                on_reclaim=on_reclaim,
+            )
+        return self._sweep_in_the_store(self._liveness_store(), thresholds, on_reclaim)
+
+    def _stamps_are_caller_ticks(self) -> bool:
+        """Whether the registry's stamps are its callers' ticks, as every
+        registry's are that does not declare otherwise. Read from the instance,
+        so a proxy that delegates attributes answers for what it wraps."""
+        record = self._registry_attribute("liveness_record")
+        return getattr(record, "source", None) is not LivenessSource.BACKEND_SOURCED
+
+    def _registry_attribute(self, name: str) -> object:
+        """``name`` as the registry instance has it, or ``None`` when it has
+        none. A read that fails says neither, so it is a mismatch: sweeping by
+        the wrong clock would be a guess."""
+        try:
+            return getattr(self.registry, name, None)
+        except Exception as exc:
+            raise LivenessSourceMismatch(
+                f"cannot tell how the registry in use ({type(self.registry).__name__}) keeps the time: "
+                f"reading its {name} failed"
+            ) from exc
+
+    def _require_caller_ticks(self, sweep: str) -> None:
+        if not self._stamps_are_caller_ticks():
+            raise LivenessSourceMismatch(
+                f"{sweep} compares stamps with a caller's tick, and the store of the registry in use "
+                f"({type(self.registry).__name__}) keeps the time: call enforce_liveness"
+            )
+
+    def _liveness_store(self) -> LivenessSweepStore:
+        """The registry as a store that sweeps itself, or
+        :class:`LivenessSourceMismatch` before any call reaches it. Each method
+        is looked up on the instance: a runtime protocol's ``isinstance`` looks
+        past a proxy's ``__getattr__`` on Python 3.12 and later."""
+        missing = [name for name in _LIVENESS_SWEEP_METHODS if not callable(self._registry_attribute(name))]
+        if missing:
+            raise LivenessSourceMismatch(
+                f"the store of the registry in use ({type(self.registry).__name__}) keeps the time, and the "
+                f"registry does not offer its sweep: {', '.join(missing)} missing"
+            )
+        return self.registry
+
+    def _sweep_in_the_store(
+        self,
+        store: LivenessSweepStore,
+        thresholds: LivenessThresholds,
+        on_reclaim: Optional[Callable[[UUID, UUID, str], None]],
+    ) -> int:
+        """Ask the store for the pairs that are due, then to judge and move
+        each one, under this registry's hold as the two passes do. The hold
+        keeps this process's other calls out until ``on_reclaim`` has run."""
+        reclaimed = 0
+        for artifact_id, agent_id in store.sweep_candidates(thresholds):
+            with self.registry.abort_guard():
+                answer = store.sweep_pair(artifact_id, agent_id, thresholds)
+                if answer == SWEEP_NO_GRANT_TIME:
+                    _log_missing_grant_time(artifact_id, agent_id)
+                if answer not in SWEEP_RECLAIM_TRIGGERS:
+                    continue
+                self._report_reclaim(on_reclaim, (artifact_id, agent_id, answer))
+                reclaimed += 1
+        return reclaimed
+
+    def _report_reclaim(
+        self, on_reclaim: Optional[Callable[[UUID, UUID, str], None]], reclaim: tuple[UUID, UUID, str]
+    ) -> None:
+        """Hand one landed reclaim to ``on_reclaim``, then check the artifact
+        still has one writer. In that order: a check that raises still leaves
+        this pair reclaimed (each pair commits on its own), and a reclaim the
+        registry records must not go without its notice, count or log line
+        (#195). A callback that raises is logged and does not stop the sweep."""
+        artifact_id, agent_id, trigger = reclaim
+        if on_reclaim is not None:
+            try:
+                on_reclaim(artifact_id, agent_id, trigger)
+            except Exception:  # noqa: BLE001 — telemetry surface, best-effort
+                logger.exception(
+                    "on_reclaim callback raised for agent=%s artifact=%s trigger=%s", agent_id, artifact_id, trigger
+                )
+        self._validate_single_writer(artifact_id)
+
     def enforce_transient_timeouts(self, *, current_tick: int, timeout_ticks: int) -> int:
-        """Force expired transient entries to INVALID as fail-safe recovery."""
+        """Force expired transient entries to INVALID as fail-safe recovery.
+
+        Judges by ``current_tick``, so a registry whose store keeps the time
+        refuses it with :class:`LivenessSourceMismatch`: call
+        :meth:`enforce_liveness`."""
+        self._require_caller_ticks("enforce_transient_timeouts")
         if timeout_ticks < 1:
             raise ValueError("timeout_ticks must be >= 1")
 
@@ -4612,8 +4751,13 @@ class CoordinatorService:
         in-memory state, and otherwise reach only into this registry's own
         (reentrant) methods.
 
+        Judges by ``current_tick``, so a registry whose store keeps the time
+        refuses it with :class:`LivenessSourceMismatch`: call
+        :meth:`enforce_liveness`.
+
         Returns the number of grants reclaimed.
         """
+        self._require_caller_ticks("enforce_stable_grant_timeouts")
         if heartbeat_timeout_ticks < 1:
             raise ValueError("heartbeat_timeout_ticks must be >= 1")
         if max_hold_ticks < 1:
@@ -4663,11 +4807,7 @@ class CoordinatorService:
                         # M∪E holder without granted_at inside the hold — a real
                         # inconsistency now, not a mid-renewal read: skip and log
                         # so operators can investigate.
-                        logger.warning(
-                            "sweep: M/E holder has no granted_at slot; skipping max-hold check "
-                            "agent=%s artifact=%s",
-                            agent_id, artifact_id,
-                        )
+                        _log_missing_grant_time(artifact_id, agent_id)
                         continue
                     if (current_tick - granted_at) >= max_hold_ticks:
                         trigger = "reclaim_max_hold"
@@ -4688,22 +4828,7 @@ class CoordinatorService:
                     tick=current_tick,
                     content_hash=None,
                 )
-                # The callback fires once the reclaim is durable and BEFORE the
-                # single-writer check: a check that raises still leaves this
-                # pair reclaimed (each pair commits on its own), and a reclaim
-                # the registry records must not go without its notice, count
-                # or log line (#195).
-                if on_reclaim is not None:
-                    # Best-effort: a notice-recording failure must not stop the sweep
-                    # (the reclamation itself already landed in the registry).
-                    try:
-                        on_reclaim(artifact_id, agent_id, trigger)
-                    except Exception:  # noqa: BLE001 — telemetry surface, best-effort
-                        logger.exception(
-                            "on_reclaim callback raised for agent=%s artifact=%s trigger=%s",
-                            agent_id, artifact_id, trigger,
-                        )
-                self._validate_single_writer(artifact_id)
+                self._report_reclaim(on_reclaim, (artifact_id, agent_id, trigger))
                 reclaimed += 1
 
         return reclaimed

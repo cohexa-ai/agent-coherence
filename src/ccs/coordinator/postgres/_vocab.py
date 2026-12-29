@@ -15,7 +15,16 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from ccs.coordinator.registry_protocol import FOREIGN_WRITE_OUTCOMES, HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
+from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    EPOCH_BUMP_TRIGGERS,
+    FOREIGN_WRITE_OUTCOMES,
+    FORGOTTEN_TRIGGER,
+    HANDOFF_TRIGGER,
+    RECLAIM_TRIGGERS,
+    SWEEP_RECLAIM_TRIGGERS,
+    TRANSFER_ENDED_STATUSES,
+)
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
@@ -109,7 +118,7 @@ DECIDE_FUNCTION = "decide_commit_cas"
 # data. Under a version no release carries yet, applying the upgrade script
 # again installs a new function or a changed body, never a changed header or
 # table.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
 # Postgres uses, so no server error can be mistaken for one of these.
@@ -169,6 +178,8 @@ _GET_PRINCIPAL_ARG_TYPES = "text, text"
 _HEARTBEAT_ARG_TYPES = "text, text, bigint"
 _RECLAMATION_ARG_TYPES = "text, text, text, text, bigint"
 _FORGET_ARG_TYPES = "text, text"
+_SWEEP_CANDIDATES_ARG_TYPES = "text, double precision, double precision, double precision"
+_SWEEP_PAIR_ARG_TYPES = "text, text, text, double precision, double precision, double precision"
 _RECORD_NOTICE_ARG_TYPES = "text, text, text, text, double precision"
 _POP_NOTICE_ARG_TYPES = "text, text, text"
 _POP_NOTICES_ARG_TYPES = "text, text, bigint"
@@ -215,6 +226,35 @@ def _indented(sql: str, indent: int) -> str:
     """``sql`` for a placeholder ``indent`` spaces in."""
     first, *rest = sql.splitlines()
     return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
+def _store_seconds(instant: str) -> str:
+    """The SQL ``instant`` as the whole unix seconds every stamp is kept in,
+    rounded down as Python's ``int(time.time())`` is; a bare cast rounds up
+    from the half second."""
+    return f"floor(extract(epoch FROM {instant}))::bigint"
+
+
+# The store's clock as it is read, and as it stood when the call's transaction
+# began.
+_STORE_CLOCK_SQL = _store_seconds("clock_timestamp()")
+_CALL_START_SQL = _store_seconds("now()")
+
+
+_TRIGGER_MEANINGS = (EPOCH_BUMP_TRIGGERS, SWEEP_RECLAIM_TRIGGERS, CLAIM_CAPTURE_TRIGGERS)
+
+
+def _sweep_trigger_rows(indent: int) -> str:
+    """What each trigger a sweep moves a pair under means, as the rows of a
+    VALUES list: the trigger, then whether it moves the owner generation,
+    records a reclaim, and captures a read claim. The store holds this copy of
+    the shipped sets because a sweep is decided there, so a change to a set
+    changes a stored function and needs the next :data:`SCHEMA_VERSION`."""
+    rows = (
+        (f"'{trigger}'", *(str(trigger in means).lower() for means in _TRIGGER_MEANINGS))
+        for trigger in sorted(RECLAIM_TRIGGERS | {FORGOTTEN_TRIGGER})
+    )
+    return _indented(",\n".join(f"({', '.join(row)})" for row in rows), indent)
 
 
 # Every name the functions render that is the same in every schema: outcomes,

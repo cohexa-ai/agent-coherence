@@ -271,6 +271,18 @@ CREATE TABLE ccs_spike.heartbeats (
     CHECK (tenant_id <> '__ccs_store__')
 );
 
+-- Forgotten agents: when each agent's records were last forgotten, by the
+-- store's clock, so a sweep can end a SHARED grant that landed while the
+-- forget ran. No foreign key: an agent is not an artifact. The calling role
+-- cannot read this table.
+CREATE TABLE IF NOT EXISTS ccs_spike.forgotten_agents (
+    tenant_id    text NOT NULL,
+    agent        text NOT NULL,
+    forgotten_at bigint NOT NULL,
+    PRIMARY KEY (tenant_id, agent),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
 -- The preemption notices queued for each agent: at most one per artifact,
 -- naming who preempted the agent there and when, in the caller's clock (the
 -- host's wall clock), never the server's. The foreign key refuses a notice
@@ -1915,6 +1927,115 @@ BEGIN
 END;
 $ccs$;
 
+-- The pairs a sweep would act on, in the order every batch shares. A pair is
+-- judged again before it is moved, so a listed pair may be left alone. The
+-- thresholds are seconds; a missing one, one that is not finite or one below
+-- 1 is refused.
+CREATE FUNCTION ccs_spike.sweep_candidates(
+    p_tenant_id text,
+    p_transient_sec double precision,
+    p_heartbeat_sec double precision,
+    p_max_hold_sec double precision
+)
+RETURNS TABLE (artifact_id text, agent text)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF NOT coalesce(p_transient_sec >= 1 AND p_transient_sec < 'Infinity'
+                    AND p_heartbeat_sec >= 1 AND p_heartbeat_sec < 'Infinity'
+                    AND p_max_hold_sec >= 1 AND p_max_hold_sec < 'Infinity', false) THEN
+        RAISE EXCEPTION 'ccs: a sweep threshold is missing, not finite or below 1 second'
+            USING ERRCODE = 'CC002';
+    END IF;
+    RETURN QUERY
+        SELECT s.artifact_id, s.agent
+        FROM agent_states s
+        LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        WHERE s.tenant_id = p_tenant_id
+          AND CASE WHEN s.transient_state IS NOT NULL THEN
+                       CASE WHEN floor(extract(epoch FROM now()))::bigint - s.transient_tick >= p_transient_sec THEN 'timeout' END
+                   WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN
+                       CASE WHEN h.last_tick IS NULL OR floor(extract(epoch FROM now()))::bigint - h.last_tick >= p_heartbeat_sec
+                                THEN 'reclaim_heartbeat'
+                            WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
+                            WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                   END IS NOT NULL
+        ORDER BY s.artifact_id COLLATE "C", s.agent COLLATE "C";
+END;
+$ccs$;
+
+-- Judge one pair under its artifact's anchor and move it to INVALID when it
+-- is due, the owner generation and the state in one transaction. The pair is
+-- read after the wait for the anchor, so a grant, a release or a heartbeat
+-- that landed during the wait is seen; it is judged by the clock at the start
+-- of the call, so the wait itself never makes a stamp look old. Returns the
+-- trigger it moved the pair under, 'no_grant_time' for a write grant with
+-- no grant time, which it leaves as it is, or NULL when it left the pair
+-- alone, as it does for an artifact with no anchor. Thresholds as for
+-- sweep_candidates.
+CREATE FUNCTION ccs_spike.sweep_pair(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_transient_sec double precision,
+    p_heartbeat_sec double precision,
+    p_max_hold_sec double precision
+)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_now bigint := floor(extract(epoch FROM now()))::bigint;
+    v_verdict text;
+BEGIN
+    IF NOT coalesce(p_transient_sec >= 1 AND p_transient_sec < 'Infinity'
+                    AND p_heartbeat_sec >= 1 AND p_heartbeat_sec < 'Infinity'
+                    AND p_max_hold_sec >= 1 AND p_max_hold_sec < 'Infinity', false) THEN
+        RAISE EXCEPTION 'ccs: a sweep threshold is missing, not finite or below 1 second'
+            USING ERRCODE = 'CC002';
+    END IF;
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    SELECT CASE WHEN s.transient_state IS NOT NULL THEN
+                    CASE WHEN floor(extract(epoch FROM now()))::bigint - s.transient_tick >= p_transient_sec THEN 'timeout' END
+                WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN
+                    CASE WHEN h.last_tick IS NULL OR floor(extract(epoch FROM now()))::bigint - h.last_tick >= p_heartbeat_sec
+                             THEN 'reclaim_heartbeat'
+                         WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
+                         WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                END
+        INTO v_verdict
+        FROM agent_states s
+        LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
+    -- What each trigger means, from the registry's own trigger sets. A verdict
+    -- that is no trigger matches no row, so it moves nothing.
+    PERFORM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, v_now,
+                            t.bumps_epoch, t.reclaims, t.captures_claim, false, true)
+        FROM (VALUES
+            ('forgotten', false, false, false),
+            ('reclaim_heartbeat', true, true, false),
+            ('reclaim_max_hold', true, true, false),
+            ('timeout', true, false, false)
+        ) AS t(trigger, bumps_epoch, reclaims, captures_claim)
+        WHERE t.trigger = v_verdict;
+    IF v_verdict = 'timeout' THEN
+        UPDATE agent_states s SET transient_state = NULL, transient_tick = NULL
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
+    END IF;
+    RETURN v_verdict;
+END;
+$ccs$;
+
 -- Queue a notice that p_preempter preempted p_agent on the artifact at
 -- p_preempted_at, under the agent's notice lock. A queued notice is replaced
 -- only by a strictly newer one, so a late or same-instant preemption leaves
@@ -2197,7 +2318,7 @@ LANGUAGE sql
 IMMUTABLE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
-AS $ccs$ SELECT 2 $ccs$;
+AS $ccs$ SELECT 3 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
@@ -2233,6 +2354,8 @@ REVOKE ALL ON FUNCTION ccs_spike.get_caller_principal(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_last_reclamation(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.forget_agent(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.sweep_candidates(text, double precision, double precision, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.sweep_pair(text, text, text, double precision, double precision, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, text, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) FROM PUBLIC;
@@ -2289,6 +2412,8 @@ GRANT EXECUTE ON FUNCTION ccs_spike.get_caller_principal(text, text) TO CURRENT_
 GRANT EXECUTE ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_last_reclamation(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.forget_agent(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.sweep_candidates(text, double precision, double precision, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.sweep_pair(text, text, text, double precision, double precision, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, text, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) TO CURRENT_USER;

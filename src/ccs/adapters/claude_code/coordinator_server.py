@@ -414,7 +414,7 @@ SWEEP_RECLAMATION_PREEMPTER_ID: UUID = uuid5(
 )
 
 #: #195: the triggers the STABLE-grant sweep reclaims under
-#: (``CoordinatorService.enforce_stable_grant_timeouts``). The keys of the
+#: (``CoordinatorService.enforce_liveness``). The keys of the
 #: ``sweep_reclaims_by_trigger`` counter and the values ``/status?detail=full``
 #: reports under ``sessions[].reclaimed[path].trigger``: every reclaim trigger
 #: but the transient sweep's ``timeout``, which records no reclamation slot.
@@ -2208,7 +2208,7 @@ class CoordinatorHTTPServer:
     def record_sweep_reclaim(self, trigger: str) -> None:
         """#195: count one stable-grant reclaim by its trigger
         (``reclaim_heartbeat`` / ``reclaim_max_hold``). Called by the sweep
-        loop after ``enforce_stable_grant_timeouts`` returns, never from inside
+        loop after ``enforce_liveness`` returns, never from inside
         its per-pair registry hold. A trigger outside the seeded pair is still
         counted (in the total and under its own key) rather than dropped: a
         reclaim the counter cannot name is still a reclaim."""

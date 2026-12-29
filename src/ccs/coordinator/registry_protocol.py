@@ -471,6 +471,15 @@ EPOCH_BUMP_TRIGGERS: frozenset[str] = RECLAIM_TRIGGERS | frozenset(
 # refreshes the ex-holder's captured generation. Renaming the trigger without
 # updating this would silently disable capture on reads.
 CLAIM_CAPTURE_TRIGGERS: frozenset[str] = frozenset({"fetch"})
+# FORGOTTEN_TRIGGER: the trigger a sweep ends a forgotten agent's leftover
+# SHARED grant under, on a backend that sweeps in its store. In none of the
+# sets above on purpose: a SHARED grant is no write claim, so ending one moves
+# no epoch, records no reclaim, and is neither notified nor counted as one.
+FORGOTTEN_TRIGGER: str = "forgotten"
+# SWEEP_NO_GRANT_TIME: what a store's sweep answers for a MODIFIED or EXCLUSIVE
+# pair with no grant time, which it cannot judge by age and leaves as it is. An
+# answer, never a trigger: nothing is moved under it.
+SWEEP_NO_GRANT_TIME: str = "no_grant_time"
 
 
 # ---------------------------------------------------------------------------
@@ -1846,6 +1855,54 @@ class EffectRecordStore(Protocol):
         (``not_attempted`` is never stored). A plain read. A key outside the
         effect key bound raises :class:`~ccs.core.exceptions.EffectInputInvalid`,
         which never repeats the key."""
+        ...
+
+
+@dataclass(frozen=True)
+class LivenessThresholds:
+    """How long each kind of grant may go on before a sweep ends it: a
+    transient state since it was entered, a MODIFIED or EXCLUSIVE grant since
+    its holder's last heartbeat, and the same grant since it was taken. In the
+    unit of the registry's own stamps, seconds on every shipped one. Carried as
+    given and checked where they are used, so an unusable grant threshold does
+    not stop a caller-tick registry's transient pass, which runs first."""
+
+    transient_timeout: float
+    heartbeat_timeout: float
+    max_hold: float
+
+
+@runtime_checkable
+class LivenessSweepStore(Protocol):
+    """The sweep of a backend whose store keeps the time, deliberately NOT
+    part of :class:`RegistryBase` or :class:`SqliteExtended`, for the reason
+    :class:`EffectRecordStore` gives.
+
+    A backend that declares
+    :attr:`~ccs.coordinator.backend_contract.LivenessSource.BACKEND_SOURCED`
+    liveness stamps heartbeats and grants with its own clock, so a caller
+    cannot judge them by a tick of its own: the store decides each reclaim, in
+    one atomic step with the epoch bump. The service looks each method up on
+    the instance rather than by ``isinstance``, so a proxy that delegates
+    attributes keeps working on every Python version.
+    """
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        """The ``(artifact_id, agent_id)`` pairs a sweep would act on now."""
+        ...
+
+    def sweep_pair(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> str | None:
+        """Judge one pair again by the store's clock and, when it is due, move
+        it to INVALID, bumping the epoch in the same atomic step. A pair in a
+        transient state is judged by the transient timeout alone; otherwise a
+        MODIFIED or EXCLUSIVE pair by its heartbeat, a missing one being stale,
+        then by how long it has held. Returns the trigger it moved the pair
+        under, :data:`SWEEP_NO_GRANT_TIME`, or ``None`` when it left the pair,
+        an artifact removed meanwhile included."""
+        ...
+
+    def store_clock(self) -> int:
+        """The store's clock now, in the unit of its stamps."""
         ...
 
 
