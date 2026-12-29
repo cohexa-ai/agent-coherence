@@ -160,6 +160,20 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   - a substrate key first registered by a commit that lost follows the same
     rule: in strict mode, a later change to it made outside the coordinator
     raises `ViewWedged`.
+- **A refused `swg_read` no longer tells an agent to write over another
+  agent's open edit.** An edit that is open has its bytes on disk before its
+  commit, so another agent's `swg_read` of the file is refused with
+  `stale_view`. After about a minute, the `swg_read` description told that
+  agent to `swg_write` what `swg_reacquire` returned. Unless the server runs
+  with `SWG_ON_HELD=refuse`, that write took the file: the half-done bytes were
+  recorded, and the editing agent's own commit was refused. The description
+  and the refusal's `next_step` now say to call `swg_status` first. While
+  another agent holds the file, or `swg_status` cannot tell, the agent does not
+  write it: it reads again each minute, and reports it after 30 minutes. The
+  read returns content once the edit is committed. The `view_wedged` step of
+  `swg_write_cas`, the `swg_gate` step for a file with no recorded content and
+  the guide say the same. Refusal reasons, recover verbs, `retryable` values
+  and what each tool accepts are unchanged.
 - **A workspace restore now ends the reads of content it replaced when that
   content came from outside the coordinator.** Such a restore puts back the
   content the coordinator has on record, so the file's version did not move and

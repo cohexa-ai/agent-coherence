@@ -231,7 +231,8 @@ def test_a_round_with_a_file_edited_outside_ends_when_the_first_step_records_tha
         assert _do_release(server, config, _FIRST).isError is False
         assert _do_read(server, config, _SECOND).structuredContent["reason"] == "stale_view"
 
-    assert "If the read of another file is, swg_reacquire that file, swg_write what it returns" in refused["next_step"]
+    assert "Once no other agent holds it, swg_reacquire that file, swg_write what it returns" in refused["next_step"]
+    assert "held_by" not in _do_status(server, config).structuredContent["per_path"][_SECOND]
     _write_back(server, config, _SECOND)
     first, second = _read(server, config, _FIRST), _read(server, config, _SECOND)
     assert [_gate(server, config, _FIRST, first), _gate(server, config, _SECOND, second)] == ["proceed", "proceed"]

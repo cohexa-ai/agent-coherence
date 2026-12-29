@@ -216,6 +216,114 @@ def test_a_wedged_view_is_cleared_by_the_reacquire_and_write_its_step_ends_with(
     assert _do_read(connect(), config, _PATH).isError is False
 
 
+# --- bytes on disk that another agent's open edit put there --------------------
+
+
+class _Editor:
+    """Another agent's edit through the hook routes: opened, half its bytes on
+    disk, and then committed, or left when its turn ends."""
+
+    def __init__(self, root: Path, rel: str = _PATH) -> None:
+        self._endpoint, self._target = resolve_endpoint(root), root / rel
+        self._session = {"session_id": str(uuid4())}
+        self._edit = {**self._session, "path": rel, "tool_name": "Edit"}
+        assert post(self._endpoint, "/hooks/pre-edit", self._edit)["ok"] is True
+        self._target.write_text(_HALF)
+
+    def commit(self) -> dict:
+        self._target.write_text(_PEER)
+        return post(self._endpoint, "/hooks/post-edit", {**self._edit, "success": True, "content_hash": _sha256(_PEER)})
+
+    def end_turn(self) -> None:
+        assert post(self._endpoint, "/hooks/session-stop", self._session)["ok"] is True
+
+
+_HALF = "base\npe"
+
+
+def _holder(volume: CoherentVolume, config: SessionConfig, rel: str = _PATH) -> str | None:
+    status = _do_status(volume, config).structuredContent
+    assert status["held"] is not None, "null means cannot tell"
+    return status["per_path"][rel].get("held_by")
+
+
+def _swap(volume: CoherentVolume, config: SessionConfig) -> dict:
+    return _do_write_cas(volume, config, {}, _PATH, 1, _MINE).structuredContent
+
+
+def _reread(volume: CoherentVolume, config: SessionConfig) -> dict:
+    return _do_read(volume, config, _PATH).structuredContent
+
+
+_MEETS_AN_OPEN_EDIT = pytest.mark.parametrize(
+    ("call", "reason"), [(_reread, "stale_view"), (_swap, "view_wedged")], ids=["read", "compare-and-swap"]
+)
+
+
+@_MEETS_AN_OPEN_EDIT
+def test_a_refusal_over_an_open_edit_is_cleared_by_that_edits_own_commit(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig,
+    call: Callable[[CoherentVolume, SessionConfig], dict], reason: str,
+) -> None:
+    """The step looks at the holder before it writes: the agent waits, the
+    other one's commit is accepted, and the read returns what it committed.
+    That agent still holds the file then, so the wait must end on the read and
+    not on the holder."""
+    mine = connect()
+    assert _reread(mine, config)["version"] == 1
+    editor = _Editor(tmp_path)
+
+    refused = call(mine, config)
+    assert refused["reason"] == reason
+    assert "If it shows the file held_by another_agent" in refused["next_step"]
+    assert _holder(mine, config) == "another_agent"
+    assert editor.commit()["ok"] is True, "the wait took the file from the open edit"
+
+    assert _reread(mine, config)["content"] == _PEER
+    assert _holder(mine, config) == "another_agent"
+
+
+@_MEETS_AN_OPEN_EDIT
+def test_writing_back_what_an_open_edit_left_on_disk_takes_the_file_from_it(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig,
+    call: Callable[[CoherentVolume, SessionConfig], dict], reason: str,
+) -> None:
+    """What the step warns of: the half-done bytes become a commit, and the
+    editor's own commit is refused."""
+    mine = connect()
+    assert _reread(mine, config)["version"] == 1
+    editor = _Editor(tmp_path)
+    assert call(mine, config)["reason"] == reason
+
+    returned = _do_reacquire(mine, config, _PATH).structuredContent["content"]
+    assert returned == _HALF
+    assert _do_write(mine, config, _PATH, returned).isError is False
+
+    refused = editor.commit()
+    assert refused["ok"] is False and refused["reason"].startswith("commit_not_allowed")
+
+
+@_MEETS_AN_OPEN_EDIT
+def test_an_edit_left_without_a_commit_no_longer_holds_the_file_and_its_bytes_are_recorded(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig,
+    call: Callable[[CoherentVolume, SessionConfig], dict], reason: str,
+) -> None:
+    """The way out when no commit comes: the grant goes, the read stays
+    refused, and the acts the step ends with clear it."""
+    mine = connect()
+    assert _reread(mine, config)["version"] == 1
+    editor = _Editor(tmp_path)
+    assert call(mine, config)["reason"] == reason
+    editor.end_turn()
+
+    assert _holder(mine, config) is None
+    assert _reread(mine, config)["reason"] == "stale_view"
+    returned = _do_reacquire(mine, config, _PATH).structuredContent["content"]
+    assert _do_write(mine, config, _PATH, returned).isError is False
+
+    assert _reread(mine, config)["content"] == _HALF
+
+
 # --- a gate held because the file's content was never recorded -----------------
 
 

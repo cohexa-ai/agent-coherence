@@ -742,6 +742,11 @@ def test_the_write_description_says_where_commit_landing_is_answered() -> None:
 _EARLY_RULES = (
     ("swg_read", "KEEP BOTH version and owner_generation and pass them to swg_gate"),
     ("swg_read", "it can be overwritten by that commit when it lands"),
+    (
+        "swg_read",
+        "While it shows the file held_by another_agent, or held is null, do not write the file, which would take it "
+        "from an edit that may be open",
+    ),
     ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
     ("swg_write", "build from what that returns, never from an older read"),
     ("swg_write", "until that commit lands swg_read answers stale_view"),
@@ -1295,7 +1300,9 @@ def test_no_text_calls_every_retryable_false_a_stop_or_sends_a_refused_read_to_r
     assert "swg_reacquire, then swg_read again" not in descriptions["swg_read"]
     waiting, lasting = descriptions["swg_read"].split("If it stays denied past that,", 1)
     assert "with no swg_reacquire, whatever recover and detail say" in waiting
-    assert "swg_reacquire, swg_write what it returns" in lasting
+    holder_first, recording = lasting.split("swg_reacquire, swg_write what it returns", 1)
+    assert "swg_status" in holder_first and "report it after 30 minutes" in holder_first
+    assert "then swg_read" in recording
 
 
 def test_an_answer_the_server_builds_itself_with_an_unexplained_verb_is_given_a_next_step() -> None:

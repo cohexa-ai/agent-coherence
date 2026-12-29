@@ -623,20 +623,44 @@ _GATE_UNRECORDED_ROW = (
     "before theirs: it ends by reading every file again. Call `swg_status` first. If it shows the file `held_by` "
     "`another_agent`, an edit of it is open and its commit records the content: do not write the file, which would "
     "take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is "
-    "still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what "
+    "still there after 30 minutes. When `held` is `null`, `swg_status` cannot tell who holds the file: treat it as "
+    "held. If no other agent holds it: `swg_reacquire`, check that what it returns is what "
     "the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file "
     "decided from, decide again and gate each file again, and act only when every one answers `proceed`. If the read "
     "of this file is still refused after about a minute, start again from the `swg_status`. If the read of another "
-    "file is, `swg_reacquire` that file, `swg_write` what it returns, or your change merged into it, and `swg_read` "
+    "file is, call `swg_status` for that file too: while another agent holds it, or `held` is `null`, do not write "
+    "it, but wait about a minute and read it again, and report it after 30 minutes. Once no other agent holds it, "
+    "`swg_reacquire` that file, `swg_write` what it returns, or your change merged into it, and `swg_read` "
     "every file again. When no file is at a path any more, do not take the action, and report it. If the content is "
     "wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back "
     "unchanged, stop and report it. An effect key begun for the action and not fired is settled as in the row above |"
 )
 
 
+_READ_STALE_ROW = (
+    "| `stale_view`, `reacquire` | `swg_read` | no content was returned. Do not write the path yet, and do not "
+    "`swg_reacquire` yet, which drops every hold. Wait about a second and `swg_read` again, for up to about a minute. "
+    "If it is still refused then, call `swg_status`. While it shows the file `held_by` `another_agent`, or `held` is "
+    "`null`, which means it cannot tell, an edit of the file may be open: do not write the file, which would take it "
+    "from that edit. Wait about a minute and `swg_read` again, and after 30 minutes of that, stop and report it. The "
+    "holder may be the agent's own Claude Code session, if it edited the file with its own file tools this turn: "
+    "that one lets go when the turn ends, so report it instead of waiting. Once no other agent holds the file, or the user "
+    "or host says that edit is over, `swg_reacquire`, `swg_write` what it returns, or your change merged into it, "
+    "and `swg_read` again |"
+)
+_WEDGED_ROW = (
+    "| `view_wedged`, `wait_or_escalate` | `swg_write_cas` | nothing was written: the bytes on disk are not the "
+    "content recorded for the path. Wait and `swg_read` as above; once it returns content, merge into that and "
+    "`swg_write_cas` at its version. If the read is still refused after about a minute, look at `swg_status` and wait "
+    "for another agent's open edit as in the `swg_read` row. Once no other agent holds the file, `swg_reacquire`, "
+    "merge into what it returns and `swg_write` that once. If `view_wedged` comes back, start again from the "
+    "`swg_read`, and report the path if it keeps coming back |"
+)
+
+
 @pytest.mark.parametrize(
-    "row", [_MISMATCH_ROW, _NOT_OWNER_ROW, _GATE_STALE_ROW, _GATE_UNRECORDED_ROW],
-    ids=["mismatch", "owner", "gate", "gate-unrecorded"],
+    "row", [_MISMATCH_ROW, _NOT_OWNER_ROW, _GATE_STALE_ROW, _GATE_UNRECORDED_ROW, _READ_STALE_ROW, _WEDGED_ROW],
+    ids=["mismatch", "owner", "gate", "gate-unrecorded", "read", "compare-and-swap"],
 )
 def test_the_guide_gives_each_stop_its_end(guide: str, row: str) -> None:
     """A stop with no end leaves allowed work undone for good, and one that

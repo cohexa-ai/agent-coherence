@@ -1922,14 +1922,17 @@ _GATE_UNRECORDED_STEP = (
     "First call swg_status. If it shows the file held_by another_agent, an edit of it is open and its commit "
     "records the content: do not write the file, which would take it from that edit. Wait about a minute, "
     "swg_reacquire the path and go on from the swg_read below; if this hold comes back, start again from the "
-    "swg_status, and after 30 minutes of that stop and report it. If no other agent holds the file, go on "
+    "swg_status, and after 30 minutes of that stop and report it. If held is null, swg_status cannot tell "
+    "who holds the file: treat it as held. If no other agent holds the file, go on "
     "now. Call swg_reacquire on the path and check that what it returns is what the file should hold. If it "
     "is not, if you cannot tell, if you may not write the file, or if you cannot send its whole content back "
     "unchanged, stop and report it to your user or host. Otherwise swg_write exactly what it returned, once, "
     "and swg_release the path. Then swg_read every file you decided from, decide again, and call swg_gate on "
     "each with the values that read returned; act only when every one answers proceed. If the read "
     "of this file is still refused after about a minute, start again from the swg_status. If the read of another "
-    "file is, swg_reacquire that file, swg_write what it returns, or your change merged into it, and swg_read "
+    "file is, call swg_status for that file too. While another agent holds it, or held is null, do not write it: "
+    "wait about a minute and read it again, and after 30 minutes of that stop and report it. Once no other agent "
+    "holds it, swg_reacquire that file, swg_write what it returns, or your change merged into it, and swg_read "
     "every file again. If a read is refused with no next_step (file_not_found: no file is at that path), do not "
     "take the action, and report it." + _UNFIRED_KEY_RULE
 )
@@ -2017,6 +2020,13 @@ def test_a_key_that_is_not_this_callers_to_fire_answers_its_whole_step(reason: s
 
 
 #: FROZEN: the acts each step orders, in the order it orders them.
+#: What a step says before it records bytes another agent's open edit may have
+#: put on disk. ``held`` null is no answer, so it counts as held.
+_WAITS_FOR_AN_OPEN_EDIT = (
+    "call swg_status", "held_by another_agent", "or held is null", "do not write the file",
+    "Wait about a minute and swg_read again", "after 30 minutes of that, stop and report",
+    "Once held is not null and no other agent holds the file",
+)
 _STEPS_IN_ORDER = {
     "a preempted write reports the loss before it records": (
         deny_result(CommitPreempted("p")),
@@ -2026,7 +2036,7 @@ _STEPS_IN_ORDER = {
     "a wedged compare-and-swap waits, then reacquires and writes": (
         deny_result(ViewWedged("p")),
         ("Nothing was written", "swg_read it, again for up to about a minute", "swg_write_cas at the version",
-         "still refused", "call swg_reacquire", "swg_write that once",
+         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "call swg_reacquire", "swg_write that once",
          "answers view_wedged again, do not swg_write: start again from the swg_read", "stop and report"),
     ),
     "too many conflicts stop every route": (
@@ -2036,7 +2046,7 @@ _STEPS_IN_ORDER = {
     "a refused read waits before it reacquires": (
         read_deny_result(StaleView("p")),
         ("No content was returned", "Do not write the path yet", "do not call swg_reacquire yet", "swg_read again",
-         "still refused", "call swg_reacquire", "swg_write what it returns"),
+         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "call swg_reacquire", "swg_write what it returns"),
     ),
     "a gate held on unrecorded content checks the bytes before it records them": (
         gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)),
@@ -2079,7 +2089,7 @@ def test_a_refused_read_yields_only_to_the_steps_that_say_what_to_do_about_it() 
 
     assert winners - {"READ_STALE_VIEW_NEXT_STEP"} == {
         "COMMIT_LANDING_NEXT_STEP", "WRITE_CAS_UNCONFIRMED_NEXT_STEP", "WRITE_CAS_IO_ERROR_NEXT_STEP",
-        "GATE_CONTENT_NOT_RECORDED_NEXT_STEP", "HANDOFF_REFUSALS handoff_not_held",
+        "GATE_CONTENT_NOT_RECORDED_NEXT_STEP", "VIEW_WEDGED_NEXT_STEP", "HANDOFF_REFUSALS handoff_not_held",
         *(f"HANDOFF_UNCONFIRMED_NEXT_STEPS {verb}" for verb in ("transfer", "accept", "decline", "withdraw")),
     }
 
