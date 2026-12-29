@@ -8748,7 +8748,8 @@ def _handle_workspace_restore_register(
       - WIN → ``{ok: true, status, detail, versions: {path: v}, skipped,
         refused: {path: reason}, invalidated, coordinator_epoch}`` (``status``
         from the closed WORKSPACE_REGISTRATION set; ``refused`` non-empty only
-        on ``status == "refused"`` — nothing mutated then, all-or-nothing),
+        on ``status == "refused"`` — nothing committed then, all-or-nothing;
+        ``invalidated`` counts the reads that ended, under every status),
         plus ``retry_of_own_registration: true`` only when this session's
         controller had already claimed the checkpoint
       - unknown checkpoint → ``{ok: false, reason: "checkpoint_unknown"}``

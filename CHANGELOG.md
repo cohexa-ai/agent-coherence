@@ -159,9 +159,29 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
     ask a gate first;
   - a substrate key first registered by a commit that lost follows the same
     rule: in strict mode, a later change to it made outside the coordinator
-    raises `ViewWedged`;
-  - a workspace restore that puts back the recorded content registers nothing
-    for that file, so a session that read the content it replaced is not told.
+    raises `ViewWedged`.
+- **A workspace restore now ends the reads of content it replaced when that
+  content came from outside the coordinator.** Such a restore puts back the
+  content the coordinator has on record, so the file's version did not move and
+  no session was told: one that had read the replaced content kept its read, and
+  its next edit was admitted, in strict mode too. Each session holding a file
+  now loses its read when a restore writes that file. Strict mode refuses its
+  next edit until it reads the file again, and warn mode warns at its next read,
+  as after a commit. A restore that finds the file already right ends no read.
+  **What changes for a caller:**
+  - a session that had read only the captured content is asked to read again as
+    well;
+  - a client that writes the files itself ends their reads each time it
+    registers a member that is not recorded `restored`, and each time it records
+    one `restored`, `held_unconfirmed` or `target_lost`. A request sent twice
+    asks the readers again, so `POST /workspace/restore/register` can answer a
+    retry with `invalidated` above 0;
+  - a restore store of your own passed to `WorkspaceVersioner` must add
+    `end_reads_of_restored_file` and accept `reads_ended` on
+    `set_workspace_checkpoint_member_restore`.
+
+  Not stopped: an edit admitted before the restore, and a compare-and-swap write
+  that is checked by version alone.
 - **A read no longer ends the same session's edit of the file.** When one
   session sent a read and an edit of one file at the same time, the read could
   finish last and turn the edit's write claim into a read grant. The edit then
