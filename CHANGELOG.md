@@ -6,8 +6,82 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
+**Upgrade note for a store in Postgres:** the store moves from schema version 2
+to 3. Nothing upgrades it for you, and a start on an older store is refused
+(`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
+workspace on the store, drain each one with `agent-coherence-coordinator
+--prepare-for-migration`, check that no coordinator is still connected, take a
+dump, then apply the script `render_upgrade_sql` renders, as the store's owner.
+An earlier release refuses the upgraded store, so the dump is the only way
+back. The guide's
+[Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
+gives each command. The same script takes a store from 0.17.x. A workspace on
+the default SQLite store needs no migration.
+
+### Added
+
+- **On Postgres, the store's clock decides which grants have gone stale.** The
+  store stamps each heartbeat, grant and reclaim with its own clock and judges
+  each grant the sweep ends by it, so a coordinator host whose clock is wrong
+  neither ends the grant of an agent that is still sending requests nor keeps
+  that of one that stopped. The operator view of `/status` carries the store's
+  time in a new key, `store_clock_unix_ts`: compare the grant and heartbeat
+  times with it, not with your own clock. A SQLite-backed coordinator and a
+  degraded answer never send the key. The guide's
+  [The store keeps the time](docs/guide.md#the-store-keeps-the-time) section
+  has the limits.
+- **`render_upgrade_sql` upgrades a Postgres store from any earlier schema
+  version in one run**, in one transaction, keeping every row and the store's
+  id. It refuses, changing nothing, a caller that does not own the schema, a
+  login the store was not provisioned for and a store that lacks a table of its
+  version. It replaces every function, so it also repairs a store that lacks
+  one, other than `schema_version` or `commit_cas`. A second run changes
+  nothing.
+- **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
+  registry's times are on:** the two passes there were, on a registry that
+  keeps its callers' ticks, or the store's own sweep. It takes the three
+  timeouts as `thresholds`, a `LivenessThresholds` from
+  `ccs.coordinator.registry_protocol`.
+- **The conformance kit checks whose clock a backend's times are on.** A
+  registry class states it in the class attribute `liveness_record`, and
+  `assert_declared_liveness_source_matches_contract` checks the class against
+  that record, also after opening the store again when your factory has a
+  `reopen(registry)`. **What changes for a backend of your own:** a class with
+  no record now fails that scenario. One that stores the ticks its callers send
+  adds one line, `liveness_record = R18_LIVENESS_SOURCE`, imported from
+  `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
+  also run the new `assert_liveness_is_backend_sourced`, which takes grants and
+  sweeps from a process whose clock is an hour out.
+
+### Changed
+
+- **A start that selects Postgres is refused when its settings leave no sweep**
+  (`BackendBindRefused`, cause `config`): `sweep_interval_sec` is `0`, or
+  `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or
+  `grant_max_hold_sec` is below `1`, or one of the four is not finite. Only the
+  sweep ends the grant of an agent that went silent. Set the interval above `0`
+  and each of the three to `1` or more. Such a start still serves on SQLite.
+- **On the Postgres registry, `enforce_transient_timeouts` and
+  `enforce_stable_grant_timeouts` raise `LivenessSourceMismatch`** (new in
+  `ccs.core.exceptions`) and sweep nothing: they judge by the caller's clock.
+  A `CoordinatorService` you run yourself on that registry calls
+  `enforce_liveness` instead.
+- **On Postgres, `granted_at_unix_ts`, `last_heartbeat_unix_ts` and
+  `reclaimed_at_unix_ts` in `/status`, and `at_tick` in a refused commit's
+  reason, are the store's clock**, where they were the coordinator host's. So is
+  `tick` in the sweep's log line, which has none when the store's clock could
+  not be read. On SQLite nothing changes.
+- **Sweep passes are spaced at random.** Each wait is between half of
+  `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
+  that started together do not keep reading one store together. A pass is never
+  later than before.
+
 ### Fixed
 
+- **On Postgres, ending an identity no longer leaves a read behind.** A read
+  granted to an identity while the coordinator was forgetting it could stay
+  listed for good. The store now remembers an ended identity for at least 300
+  seconds, and the sweep ends such a read.
 - **An agent whose name several threads register at once reads what other agents
   write.** Two of those threads could each set the agent up. It then read through
   one setup while other agents' changes were announced to the other, so it kept

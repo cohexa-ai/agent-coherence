@@ -476,14 +476,9 @@ def test_sweep_loop_uses_wall_clock_basis() -> None:
     coord = SimpleNamespace()
 
     class _Svc:
-        def enforce_transient_timeouts(self, *, current_tick, timeout_ticks):
-            captured["transient"] = current_tick
-            return 0
-
-        def enforce_stable_grant_timeouts(
-            self, *, current_tick, heartbeat_timeout_ticks, max_hold_ticks, on_reclaim
-        ):
-            captured["grant"] = current_tick
+        def enforce_liveness(self, *, current_tick, thresholds, on_reclaim):
+            captured["grants"] = current_tick
+            captured["thresholds"] = thresholds
             return 0
 
         def enforce_session_liveness(self, *, current_tick, heartbeat_timeout_ticks):
@@ -520,8 +515,9 @@ def test_sweep_loop_uses_wall_clock_basis() -> None:
     # Wall-clock basis (shared with the heartbeat seeds) — NOT monotonic.
     assert abs(captured["session"] - int(time.time())) <= 2
     assert abs(captured["session"] - int(time.monotonic())) > 1_000_000
-    # All three sweeps ride ONE now_tick per iteration.
-    assert captured["transient"] == captured["grant"] == captured["session"]
+    # Both sweeps ride ONE now_tick per iteration.
+    assert captured["grants"] == captured["session"]
+    assert captured["thresholds"] == LivenessThresholds(transient_timeout=5, heartbeat_timeout=120, max_hold=300)
 
 
 # ----------------------------------------------------------------------
@@ -1077,7 +1073,7 @@ def test_basis_route_without_bearer_is_401(coordinator, route: str) -> None:
 # ----------------------------------------------------------------------
 
 from ccs.adapters.claude_code import foreign_write_detector as _detector  # noqa: E402
-from ccs.coordinator.registry_protocol import TransferRequest  # noqa: E402
+from ccs.coordinator.registry_protocol import LivenessThresholds, TransferRequest  # noqa: E402
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: E402
 from ccs.core.states import MESIState  # noqa: E402
 from ccs.core.types import Artifact  # noqa: E402
@@ -1090,10 +1086,7 @@ class _OneTickService:
     def __init__(self, coordinator: SimpleNamespace) -> None:
         self._coordinator = coordinator
 
-    def enforce_transient_timeouts(self, **_kwargs) -> int:
-        return 0
-
-    def enforce_stable_grant_timeouts(self, **_kwargs) -> int:
+    def enforce_liveness(self, **_kwargs) -> int:
         return 0
 
     def enforce_session_liveness(self, **_kwargs) -> int:

@@ -15,7 +15,16 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
-from ccs.coordinator.registry_protocol import FOREIGN_WRITE_OUTCOMES, HANDOFF_TRIGGER, TRANSFER_ENDED_STATUSES
+from ccs.coordinator.registry_protocol import (
+    CLAIM_CAPTURE_TRIGGERS,
+    EPOCH_BUMP_TRIGGERS,
+    FOREIGN_WRITE_OUTCOMES,
+    FORGOTTEN_TRIGGER,
+    HANDOFF_TRIGGER,
+    RECLAIM_TRIGGERS,
+    SWEEP_RECLAIM_TRIGGERS,
+    TRANSFER_ENDED_STATUSES,
+)
 from ccs.core.exceptions import (
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
@@ -91,9 +100,9 @@ _OUTCOME_FIELDS = {
 }
 
 
-# Function names a binding uses. Their names and parameter names are final
-# once anything binds to them: renaming a function means DROP and CREATE, which
-# resets its privileges to PUBLIC.
+# Function names a binding uses. Replacing a function in place cannot rename
+# it, nor change a parameter's name or default, or the result: such a change
+# needs a step of the upgrade that drops the function first (_upgrade_steps).
 ARBITRATION_FUNCTION = "commit_cas"
 GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
@@ -103,9 +112,13 @@ SCHEMA_VERSION_FUNCTION = "schema_version"
 # ARBITRATION_FUNCTION, which counts its refusals, so none can skip the count.
 DECIDE_FUNCTION = "decide_commit_cas"
 
-# What schema_version() returns. Raise it whenever a change to the rendered
-# script would break a binding written against the previous one.
-SCHEMA_VERSION = 2
+# What schema_version() returns. Once a release carries a version, any change to
+# the script rendered for it takes the next number, with a step of the upgrade
+# (_upgrade_steps) for a new table, a function whose header changed, or stored
+# data. Under a version no release carries yet, applying the upgrade script
+# again installs a new function or a changed body, never a changed header or
+# table.
+SCHEMA_VERSION = 3
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
 # Postgres uses, so no server error can be mistaken for one of these.
@@ -118,8 +131,9 @@ REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 EFFECT_INPUT_SQLSTATE = "CC008"
 # The upgrade script's own refusal: a caller that does not own the schema, a
-# store at a version the upgrade does not move, or a grant that reaches a role
-# other than the one named. No function the binding calls raises it.
+# store it does not move, a role the store's functions are not granted to, or a
+# new object that grants more than provisioning does. No function the binding
+# calls raises it.
 UPGRADE_REFUSED_SQLSTATE = "CC009"
 
 # The counter column each foreign-write outcome is kept in, named from the
@@ -164,6 +178,8 @@ _GET_PRINCIPAL_ARG_TYPES = "text, text"
 _HEARTBEAT_ARG_TYPES = "text, text, bigint"
 _RECLAMATION_ARG_TYPES = "text, text, text, text, bigint"
 _FORGET_ARG_TYPES = "text, text"
+_SWEEP_CANDIDATES_ARG_TYPES = "text, double precision, double precision, double precision"
+_SWEEP_PAIR_ARG_TYPES = "text, text, text, double precision, double precision, double precision"
 _RECORD_NOTICE_ARG_TYPES = "text, text, text, text, double precision"
 _POP_NOTICE_ARG_TYPES = "text, text, text"
 _POP_NOTICES_ARG_TYPES = "text, text, bigint"
@@ -212,6 +228,41 @@ def _indented(sql: str, indent: int) -> str:
     return "\n".join([first, *(" " * indent + line for line in rest)])
 
 
+def _store_seconds(instant: str) -> str:
+    """The SQL ``instant`` as the whole unix seconds every stamp is kept in,
+    rounded down as Python's ``int(time.time())`` is; a bare cast rounds up
+    from the half second."""
+    return f"floor(extract(epoch FROM {instant}))::bigint"
+
+
+# The store's clock as it is read, and as it stood when the call's transaction
+# began.
+_STORE_CLOCK_SQL = _store_seconds("clock_timestamp()")
+_CALL_START_SQL = _store_seconds("now()")
+
+# How long the mark of a forgotten agent stays at least, in seconds. A grant
+# asked for before the forget can become visible after it, and only the mark
+# says it is a leftover. Fixed in the stored function, never a parameter: a
+# caller that could send 0 would drop the marks.
+_FORGET_HORIZON_SEC = 300
+
+
+_TRIGGER_MEANINGS = (EPOCH_BUMP_TRIGGERS, SWEEP_RECLAIM_TRIGGERS, CLAIM_CAPTURE_TRIGGERS)
+
+
+def _sweep_trigger_rows(indent: int) -> str:
+    """What each trigger a sweep moves a pair under means, as the rows of a
+    VALUES list: the trigger, then whether it moves the owner generation,
+    records a reclaim, and captures a read claim. The store holds this copy of
+    the shipped sets because a sweep is decided there, so a change to a set
+    changes a stored function and needs the next :data:`SCHEMA_VERSION`."""
+    rows = (
+        (f"'{trigger}'", *(str(trigger in means).lower() for means in _TRIGGER_MEANINGS))
+        for trigger in sorted(RECLAIM_TRIGGERS | {FORGOTTEN_TRIGGER})
+    )
+    return _indented(",\n".join(f"({', '.join(row)})" for row in rows), indent)
+
+
 # Every name the functions render that is the same in every schema: outcomes,
 # private SQLSTATEs, triggers and fixed state lists.
 _FUNCTION_FIELDS = {
@@ -245,6 +296,7 @@ _FUNCTION_FIELDS = {
     "holder_states": _HOLDER_STATES_SQL,
     "lock_agent_notices": _NOTICE_LOCK_SQL,
     "schema_version": SCHEMA_VERSION,
+    "store_clock": _STORE_CLOCK_SQL,
 }
 
 

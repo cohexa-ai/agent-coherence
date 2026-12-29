@@ -56,7 +56,9 @@ CREATE TABLE {sch}.artifacts (
 -- state holds one of the four stable state names, so a short code such as
 -- 'M' fails loudly instead of slipping past the index below; transient_state,
 -- when set, one of the six transient names. A grant into MODIFIED or
--- EXCLUSIVE records its tick; a sweep reclaim records its cause beside it.
+-- EXCLUSIVE records its time; a sweep reclaim records its cause and time
+-- beside it; a transient records when it was marked. Each of these is in whole
+-- seconds of the store's clock, never a caller's.
 CREATE TABLE {sch}.agent_states (
     tenant_id             text NOT NULL,
     artifact_id           text NOT NULL,
@@ -526,9 +528,11 @@ $ccs$;
 --   * taking MODIFIED or EXCLUSIVE, or a read claim from outside them,
 --     captures the owner generation as the agent's claim; nothing else
 --     touches the claim;
---   * taking MODIFIED or EXCLUSIVE records the grant tick and clears the
---     reclaim cause; leaving them drops the tick;
+--   * taking MODIFIED or EXCLUSIVE records the grant's time and clears the
+--     reclaim cause; leaving them drops the time;
 --   * any state but INVALID, when observed, records the version seen.
+-- Both times are the store's clock, read once the anchor is held, so a call
+-- that waited is stamped when it went on. The caller's tick is ignored.
 -- Returns win, other_holder (another agent holds the artifact for writing;
 -- it is never demoted) or not_held (a commit's promotion of an agent that no
 -- longer holds the artifact for writing), with the claim and owner generation
@@ -563,6 +567,7 @@ DECLARE
     v_prior_trigger text;
     v_prior_tick bigint;
     v_prior_observed bigint;
+    v_now bigint;
     v_prev_me boolean;
     v_new_me boolean;
     v_granted bigint;
@@ -586,6 +591,7 @@ BEGIN
         LEFT JOIN agent_states s
           ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    v_now := {store_clock};
     v_prev_me := coalesce(v_prior IN {holder_states}, false);
     v_new_me := p_state IN {holder_states};
 
@@ -604,14 +610,14 @@ BEGIN
     IF (v_new_me AND NOT v_prev_me) OR (p_captures_claim AND p_state <> 'INVALID' AND NOT v_prev_me) THEN
         captured_generation := owner_gen;
     END IF;
-    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN p_tick
+    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN v_now
                       WHEN v_prev_me AND NOT v_new_me THEN NULL
                       ELSE v_prior_granted END;
     v_reclaim_trigger := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
                               WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_trigger
                               ELSE v_prior_trigger END;
     v_reclaim_tick := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
-                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_tick
+                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN v_now
                            ELSE v_prior_tick END;
     v_observed := CASE WHEN p_state <> 'INVALID' AND p_observed THEN v_version ELSE v_prior_observed END;
 
@@ -698,8 +704,10 @@ $ccs$;"""
 
 _TRANSIENT_FUNCTIONS_DDL = """\
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
--- Marking creates an INVALID row when the agent has none; a missing artifact
--- is a loud error. Clearing a missing artifact or row changes nothing.
+-- A mark is stamped with the store's clock once the anchor is held, whatever
+-- tick the caller sent. Marking creates an INVALID row when the agent has
+-- none; a missing artifact is a loud error. Clearing a missing artifact or row
+-- changes nothing.
 CREATE FUNCTION {sch}.set_agent_transient(
     p_tenant_id text,
     p_artifact_id text,
@@ -721,7 +729,7 @@ BEGIN
             USING ERRCODE = '{missing_artifact}';
     END IF;
     INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, transient_state, transient_tick)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, p_tick)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, {store_clock})
         ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET transient_state = excluded.transient_state, transient_tick = excluded.transient_tick;
 END;

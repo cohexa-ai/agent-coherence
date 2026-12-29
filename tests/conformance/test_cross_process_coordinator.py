@@ -579,9 +579,11 @@ def postgres_workspace(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator
 
 
 @pytest.fixture
-def postgres_workspace_no_sweep(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
-    """``coordinator_workspace_no_sweep`` on the store."""
-    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0, heartbeat_timeout_sec=600), postgres_store)
+def postgres_workspace_quiet_sweep(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
+    """``coordinator_workspace_no_sweep`` on the store. A Postgres start with
+    the sweep off is refused, so this one sweeps and finds nothing due: its
+    shortest threshold is far past any run."""
+    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0.2, heartbeat_timeout_sec=600), postgres_store)
     stop_coordinator(tmp_path)
 
 
@@ -613,16 +615,16 @@ def _run_on_postgres(on_postgres: _OnPostgres, scenario: Callable[[Path], None])
 
 @pytest.mark.real_substrate
 def test_two_client_processes_racing_commits_exactly_one_wins_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _racing_commits_exactly_one_wins)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _racing_commits_exactly_one_wins)
 
 
 @pytest.mark.real_substrate
 def test_pessimistic_holder_blocks_occ_committer_with_other_holder_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _holder_blocks_occ_committer)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _holder_blocks_occ_committer)
 
 
 @pytest.mark.real_substrate
@@ -639,9 +641,9 @@ def test_zombie_after_peer_commit_sees_version_mismatch_on_postgres(postgres_wor
 
 @pytest.mark.real_substrate
 def test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _killed_coordinator_answers_typed_unavailable)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _killed_coordinator_answers_typed_unavailable)
 
 
 # ---------------------------------------------------------------------------

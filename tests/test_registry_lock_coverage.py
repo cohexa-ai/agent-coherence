@@ -250,7 +250,7 @@ def test_concurrent_fetch_and_write_never_leave_two_write_holders(registry) -> N
 import inspect
 from types import SimpleNamespace
 
-from ccs.coordinator.registry_protocol import CheckpointRecord
+from ccs.coordinator.registry_protocol import CheckpointRecord, LivenessThresholds
 from ccs.core.states import TransientState
 
 # The ONLY members allowed to skip the lock: accessors of fields assigned once
@@ -262,6 +262,7 @@ EXEMPT_MEMBERS = frozenset({
     "retention_meta",     # _retain_versions/_retention_policy: constructor-final
     "complete",                   # sqlite: a class constant, never assigned
     "is_principal_store_shared",  # sqlite: a class constant, never assigned
+    "liveness_record",            # a class constant, never assigned
 })
 
 # The Postgres registry's members that answer without reaching its store, so
@@ -293,7 +294,7 @@ INMEM_SURFACE = frozenset({
     "get_session_meta", "get_state_map", "get_transfer_record", "get_transient_map",
     "get_transient_tick", "get_version_record", "granted_at_tick",
     "has_artifact", "instance_id", "last_heartbeat_tick",
-    "last_observed_version_for", "list_checkpoints",
+    "last_observed_version_for", "list_checkpoints", "liveness_record",
     "record_detection_tick", "record_detection_uncoverable",
     "record_foreign_write", "record_heartbeat",
     "record_last_reclamation", "register_artifact", "release_session",
@@ -414,6 +415,9 @@ def _synth_value(param: inspect.Parameter):
         return ["synth.md"]
     if name == "abort":
         return None
+    if name == "thresholds":
+        # Checked before the lock, like `basis`.
+        return LivenessThresholds(transient_timeout=1, heartbeat_timeout=1, max_hold=1)
     if "UUID" in ann or name.endswith("agent_id") or name.endswith("artifact_id") or name == "owner":
         return uuid4()
     if "float" in ann:
@@ -479,6 +483,7 @@ def test_exemptions_are_only_the_immutable_accessors() -> None:
         "retention_meta",
         "complete",
         "is_principal_store_shared",
+        "liveness_record",
     }
 
 

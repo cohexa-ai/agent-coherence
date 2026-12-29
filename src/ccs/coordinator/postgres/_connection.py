@@ -80,6 +80,14 @@ _SQL_BIND_CHECK = (
     "OR pg_catalog.has_table_privilege(m.oid, c.oid, 'trigger')))))), "
     "current_setting('fsync'), current_setting('synchronous_commit')"
 )
+# What the owner of a store this registry refuses does next. The drain comes
+# first because the version is checked only when a coordinator connects.
+_UPGRADE_ADVICE = (
+    "stop every coordinator on the store (agent-coherence-coordinator --prepare-for-migration in each "
+    "workspace), then apply the script render_upgrade_sql renders"
+)
+_NEWER_STORE_ADVICE = "a later release upgraded this store: upgrade this package"
+
 _OVER_PRIVILEGED = (
     "the login has more privilege than the coordinator role is granted: bind as a login that is not a "
     "superuser, does not switch to another role, and holds, itself or through any role it may switch to, "
@@ -243,7 +251,7 @@ class _ConnectionMixin:
         """Refuse a store missing a function this registry calls, and, when
         the config requires the coordinator role, a login holding more."""
         if not functions_present:
-            raise PostgresBindingError("the store lacks a function this registry calls: provision it again")
+            raise PostgresBindingError(f"the store lacks a function this registry calls: {_UPGRADE_ADVICE}")
         if over_privileged and self._config.require_app_role:
             raise PostgresBindingError(_OVER_PRIVILEGED)
 
@@ -251,8 +259,8 @@ class _ConnectionMixin:
         if isolation != "read committed":
             raise PostgresBindingError(f"the session runs at {isolation}, not READ COMMITTED")
         if version != SCHEMA_VERSION:
-            upgrade = " (apply the script render_upgrade_sql renders to move it)" if version < SCHEMA_VERSION else ""
-            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}{upgrade}")
+            advice = _UPGRADE_ADVICE if version < SCHEMA_VERSION else _NEWER_STORE_ADVICE
+            raise PostgresBindingError(f"schema version {version}, this registry needs {SCHEMA_VERSION}; {advice}")
         if token is None:
             raise PostgresBindingError("the store has no incarnation id")
         incarnation = _incarnation_hex(token)

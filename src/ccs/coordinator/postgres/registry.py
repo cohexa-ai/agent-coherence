@@ -45,7 +45,7 @@ guard and the core reads (``_connection``), the conflict counts and callbacks
 counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
-(``_agents``), preemption notices (``_notices``), foreign-write detection
+(``_agents``), the sweep (``_liveness``), preemption notices (``_notices``), foreign-write detection
 (``_detection``), effect records (``_effects``), and the extended reads and
 the status snapshot (``_snapshot``). This module adds the constructor and the transfer
 decision, looked up here on every transfer.
@@ -104,8 +104,6 @@ lost:
   commit is refused.
 - A grant refused with ``OtherHolder`` leaves the path's earlier writes
   (transients, peers moved to INVALID) for the transient sweep to clear.
-- A sweep re-reads and then reclaims in separate calls, so a grant renewed in
-  between can be reclaimed; the fence then refuses the victim's next commit.
 - A transfer record's status write relabels whatever record the path holds
   when it runs. When another host supersedes the record between a caller's
   read and its status write (settling a handoff, or labelling it after an
@@ -179,18 +177,22 @@ store, so a coordinator service keeps only bound answers in its cache and
 reads the store again for an identity it last found unbound; a principal
 bound through one coordinator is then honoured by every other.
 
-Clocks. Heartbeat, reclamation and grant ticks are the caller's, the host's
-wall clock, stored as sent and never stamped by the server, since a sweep
-compares them with its own tick. Transfer-record, checkpoint and notice
-times, and detection tick and note times, are the caller's too, stored as
+Clocks. Heartbeat, grant, reclamation and transient stamps are the store's
+clock, in whole seconds since the epoch, read inside the store's function
+after any wait for the artifact's anchor. The tick a caller passes to those
+members must be an int and is neither stored nor compared. Effect-record
+times, the tick a session was created at, transfer-record, checkpoint and
+notice times, and detection tick and note times are the caller's, stored as
 sent. ``artifacts.updated_at`` is the server's clock:
 ``get_artifact_updated_at`` and ``status_snapshot`` answer it in seconds
 since the epoch, and transfer-record eviction ages a record from the later
 of its own time and that one, so it compares the caller's cutoff with the
 server's clock too.
 
-Liveness and agent records. A heartbeat keeps the highest tick an agent's
-callers sent. A reclamation record is written on the agent's row after the
+Liveness and agent records. A heartbeat stores the time the store took it, so
+a stamp from a clock that ran ahead lasts only until the agent's next one. A
+grant's stamp is the start of the unbroken hold: going from EXCLUSIVE to
+MODIFIED keeps it. A reclamation record is written on the agent's row after the
 artifact's anchor, and a missing artifact or row makes it a no-op.
 ``valid_holders`` lists the agents that are not INVALID, in binary order of
 their keys.
@@ -201,7 +203,17 @@ row of the agent for a write grant, refusing on any. A grant landing on an
 artifact the agent already has a row on is therefore waited out and refuses
 the forget, or lands after it; the forget deletes and invalidates rows only on
 the artifacts whose anchors it took, and deletes the agent's heartbeat and
-every notice queued for it.
+every notice queued for it. It leaves a mark, the agent and the store's time,
+by which the sweep ends a SHARED grant that landed beside the forget.
+
+The sweep. The store decides each reclaim: ``sweep_candidates`` lists the pairs
+due, and ``sweep_pair`` judges one of them again under the artifact's anchor
+and moves it, the owner generation and the state in that one call. A grant
+renewed or a heartbeat sent before the call reads the pair is seen, and a pair
+is judged by the store's clock, never by an instant this process sends. The
+class declares this in ``liveness_record``, so the coordinator service calls
+these members and refuses its own two passes over this registry. A holder past
+every threshold still commits until a sweep has moved its pair.
 
 Notices. A preemption notice is queued per agent and artifact and replaced
 only by a strictly newer one; a pop returns an agent's notices newest first,
@@ -272,9 +284,10 @@ READ COMMITTED, a schema whose ``schema_version()`` is not the one this
 module was written for, a session whose ``lock_timeout`` and
 ``statement_timeout`` are not the configured ones (a pooler that drops
 startup options), a store in which any function the provisioning script
-creates does not resolve, which must be provisioned again, and, after the
-first bind, a store whose incarnation id has changed. The function list is
-the script's own, read at bind. With ``require_app_role`` set in the
+creates does not resolve, which the upgrade script puts back unless it is
+one of the two that script starts from, and, after the first bind, a store
+whose incarnation id has changed. The function list is the script's own,
+read at bind. With ``require_app_role`` set in the
 configuration, it also refuses a login with more privilege than the
 provisioning script grants the coordinator role: a superuser login, a
 session whose role differs from its login (set through the URL's options or
@@ -286,7 +299,7 @@ select privilege on any column of a table the script does not let the
 coordinator role read. The schema's tables are read from the catalog, so a
 table added after provisioning is covered. A dev store whose
 function bodies differ under the same signatures, at the same schema
-version, passes the check: provision dev stores again after an upgrade. The
+version, passes the check: the upgrade script replaces every body. The
 timeouts are connection options, so they bound the bind check itself; a
 lock or statement timeout there raises ``CasRetryable``. Keys are
 ``UUID.hex``, as the SQLite registry stores them, and states are stored by
@@ -307,7 +320,12 @@ and are stated here rather than lost:
   the forget read its rows, if it lands while the forget runs. A MODIFIED or
   EXCLUSIVE one either refuses the forget, when it committed before the
   write-holder check, or is left with no heartbeat, so the sweep reclaims it;
-  a SHARED one stays, still counted as a reader.
+  a SHARED one is counted as a reader until the next sweep ends it. The mark
+  that sweep reads stays at least 300 seconds, so a grant that first becomes
+  visible later than that is not ended.
+- An identity used again after it was forgotten loses its SHARED grants at
+  each sweep, for as long as it takes new ones between sweeps, and has to read
+  again. A forget is for an identity that never acts again.
 - Any holder of the coordinator role can recover the bound principal and
   mint nonce of every identity it names, since a claim of a bound identity
   returns the pair bound to it, and identities are readable in agent rows
@@ -316,11 +334,8 @@ and are stated here rather than lost:
   principals have no such protection, and closing this needs a store-side
   check that never returns a principal to a caller lacking it, a change to
   the principal members.
-- Liveness across hosts is not claimed. Heartbeat ticks come from each
-  host's clock, so with clocks apart the host whose clock runs ahead pins an
-  agent's tick, and a sweep on a host ahead of the heartbeat's host reclaims
-  early. Choosing one time source for the sweep is outside this binding.
-- Notice times come from each host's clock too, so with clocks apart the
+- One coordinator per tenant; more than one is not supported in this release.
+- Notice times come from the calling host's clock, so with clocks apart the
   replacement rule and eviction compare times from different clocks.
 - Detection by more than one observer is not claimed. Every coordinator on a
   tenant shares one edge per artifact, so a host whose tree is clean can
@@ -339,6 +354,7 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
+from ccs.coordinator.backend_contract import BACKEND_SOURCED_LIVENESS
 from ccs.coordinator.postgres._agents import _AgentMixin
 from ccs.coordinator.postgres._arbitration import _ArbitrationMixin
 from ccs.coordinator.postgres._arbitration import _TransitionFlags as _TransitionFlags
@@ -346,6 +362,7 @@ from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
 from ccs.coordinator.postgres._effects import _EffectMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
+from ccs.coordinator.postgres._liveness import _LivenessMixin
 from ccs.coordinator.postgres._notices import _NoticeMixin
 from ccs.coordinator.postgres._principals import _PrincipalMixin
 from ccs.coordinator.postgres._sessions import SessionHandle, _SessionMixin
@@ -380,6 +397,7 @@ class PostgresArtifactRegistry(
     _TransferMixin,
     _PrincipalMixin,
     _AgentMixin,
+    _LivenessMixin,
     _NoticeMixin,
     _DetectionMixin,
     _EffectMixin,
@@ -394,6 +412,9 @@ class PostgresArtifactRegistry(
     # identity a service found unbound can be bound without that service
     # binding it; the service reads this once and caches bound answers only.
     is_principal_store_shared = True
+    # The store decides each reclaim by its own clock, so the service calls its
+    # sweep and refuses the two passes that compare stamps with a caller's tick.
+    liveness_record = BACKEND_SOURCED_LIVENESS
     # The two attributes the coordinator's server reads beyond the registry
     # protocols: this registry holds no single-writer lock, so names stay
     # exact, and keeps no fold index. Plain class attributes, never

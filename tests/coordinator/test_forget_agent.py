@@ -30,6 +30,7 @@ from ccs.coordinator.sqlite_registry import ReadOnlyMutationError, SqliteArtifac
 from ccs.core.exceptions import ForgetRefused, WatchdogAbandoned
 from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact, EffectFired
+from tests.coordinator._liveness_stamps import stamped
 
 _RECLAIM_TRIGGER = "reclaim_heartbeat"
 
@@ -136,7 +137,7 @@ def test_forgetting_leaves_every_other_identitys_records(registry: object) -> No
     registry.forget_agent(ended)  # type: ignore[attr-defined]
 
     assert _records_of(registry, peer, [read, taken]) == before
-    assert registry.last_heartbeat_tick(peer) == 7  # type: ignore[attr-defined]
+    assert registry.last_heartbeat_tick(peer) == stamped(registry, 7)  # type: ignore[attr-defined]
     if _queues_notices(registry):
         assert registry.peek_preemption_notice(peer, taken) == (ended, 1.0)  # type: ignore[attr-defined]
 
@@ -192,7 +193,7 @@ def test_a_row_that_records_a_reclaim_stays(registry: object) -> None:
     assert registry.forget_agent(ended) == 1  # type: ignore[attr-defined]
 
     assert _rows_of(registry, ended, [reclaimed, plain]) == {reclaimed: MESIState.INVALID, plain: None}
-    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, 2)  # type: ignore[attr-defined]
+    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, stamped(registry, 2))  # type: ignore[attr-defined]
 
 
 def test_a_reclaim_row_the_identity_read_again_stays_as_invalid(registry: object) -> None:
@@ -210,14 +211,14 @@ def test_a_reclaim_row_the_identity_read_again_stays_as_invalid(registry: object
     registry.set_agent_state(reclaimed, peer, MESIState.SHARED, trigger="fetch", tick=3)  # type: ignore[attr-defined]
     registry.set_agent_state(reclaimed, ended, MESIState.SHARED, trigger="fetch", tick=4)  # type: ignore[attr-defined]
     registry.set_agent_state(peer_file, peer, MESIState.SHARED, trigger="fetch", tick=4)  # type: ignore[attr-defined]
-    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, 2), (  # type: ignore[attr-defined]
+    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, stamped(registry, 2)), (  # type: ignore[attr-defined]
         "precondition: a read after a reclaim keeps the reclaim record"
     )
 
     assert registry.forget_agent(ended) == 0  # type: ignore[attr-defined]
 
     assert registry.get_agent_state(reclaimed, ended) == MESIState.INVALID  # type: ignore[attr-defined]
-    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, 2)  # type: ignore[attr-defined]
+    assert registry.get_last_reclamation(ended, reclaimed) == (_RECLAIM_TRIGGER, stamped(registry, 2))  # type: ignore[attr-defined]
     assert registry.valid_holders(reclaimed) == [peer]  # type: ignore[attr-defined]
     assert registry.get_agent_state(reclaimed, peer) == MESIState.SHARED  # type: ignore[attr-defined]
 
@@ -243,7 +244,7 @@ def test_an_identity_that_holds_a_write_grant_is_not_forgotten(registry: object,
 
     assert _records_of(registry, holder, [writing, reading]) == before
     assert _rows_of(registry, holder, [writing, reading]) == {writing: held, reading: MESIState.SHARED}
-    assert registry.last_heartbeat_tick(holder) == 3  # type: ignore[attr-defined]
+    assert registry.last_heartbeat_tick(holder) == stamped(registry, 3)  # type: ignore[attr-defined]
     if _queues_notices(registry):
         assert registry.peek_preemption_notice(holder, reading) == (preempter, 1.0)  # type: ignore[attr-defined]
 
