@@ -478,8 +478,9 @@ reads the run's JUnit report and fails the job unless:
   it, including the shared registry contract run against that binding, the
   selection tests (a coordinator started with its state in Postgres, its
   workspace pin and its start refusals, among them a pinned start on another
-  database, another schema or the same schema provisioned again, and a store
-  restored from a plain and a custom-format dump; see
+  database, another schema or the same schema provisioned again, a pinned
+  start on a store upgraded from schema version 1 or 2, and a store restored
+  from a plain and a custom-format dump; see
   [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
   cross-process coordinator cases run with the coordinator's state in Postgres;
 - **three tests skipped, each for its own reason:** the limited-role trigger

@@ -352,8 +352,10 @@ operator view only; the other views carry just the reclaim counts
 reclaim are in the operator view only too: each tracked artifact's
 `owner_generation`, the write grants each session holds and when each began
 (`sessions[].grants`), each session's last heartbeat
-(`sessions[].last_heartbeat_unix_ts`), and the sweep's two thresholds
-(`grant_heartbeat_timeout_sec`, `grant_max_hold_sec`). The default `minimal`
+(`sessions[].last_heartbeat_unix_ts`), the sweep's two thresholds
+(`grant_heartbeat_timeout_sec`, `grant_max_hold_sec`) and, when the coordinator
+keeps its state in Postgres, the store's clock (`store_clock_unix_ts`), which a
+degraded answer leaves out. The default `minimal`
 view reports `agent_name` as `null`, the workspace root as `.` (both
 `coordinator_root` and `policy_summary.coordinator_root`) and the pattern
 counts without the patterns. It still lists each tracked path relative to the
