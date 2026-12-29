@@ -188,6 +188,24 @@ def test_an_interrupt_between_the_new_text_and_the_new_version(verb: str, monkey
 
 
 @pytest.mark.parametrize("verb", ["write", "write_cas"])
+def test_a_read_after_an_interrupt_between_the_new_text_and_the_new_version(
+    verb: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another thread of the writer can read before the adapter drops the copy."""
+    core, item = _shared_item()
+    runtime = core.runtime("writer")
+    new = {"write": {"content": "interrupted"}, "write_cas": {"make_content": lambda _entry: ("interrupted", None)}}
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.cache, "put", Mock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            getattr(runtime, verb)(item, now_tick=2, **new[verb])
+
+    answer = runtime.read(item, now_tick=2)
+
+    assert (answer.version, answer.content) == (2, "interrupted")
+
+
+@pytest.mark.parametrize("verb", ["write", "write_cas"])
 def test_an_interrupt_between_the_registrys_new_text_and_its_new_version(
     verb: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

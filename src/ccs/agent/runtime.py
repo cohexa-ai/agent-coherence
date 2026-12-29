@@ -482,11 +482,16 @@ class AgentRuntime:
         newer one. The other order would let ``write_cas`` derive from the old
         text and commit over the new version. Both go in under the cache's lock,
         which ``put_if_unchanged`` waits for, so a read from the copy does not
-        answer the old version with the new text.
+        answer the old version with the new text. An interrupt between the two
+        drops the copy for the same reason.
         """
         with self.cache.lock:
-            self._content_by_artifact[entry.artifact_id] = content
-            self.cache.put(entry.artifact_id, entry)
+            try:
+                self._content_by_artifact[entry.artifact_id] = content
+                self.cache.put(entry.artifact_id, entry)
+            except BaseException:
+                self.cache.invalidate(entry.artifact_id)
+                raise
 
     def _record_content_view(
         self,
