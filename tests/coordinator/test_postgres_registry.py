@@ -898,7 +898,7 @@ def test_bind_refuses_a_store_missing_a_function_it_calls(store) -> None:
 
 @pytest.mark.real_substrate
 def test_the_owner_binds_unless_the_coordinator_role_is_required(store) -> None:
-    """Every other live test binds as the owner DSN's superuser, which owns
+    """The tests on ``store`` bind as the owner DSN's superuser, which owns
     the schema: that still binds by default, and is refused once the
     registry requires the coordinator's own role."""
     store.registry().close()

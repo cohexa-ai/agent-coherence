@@ -23,9 +23,13 @@ store's clock. This module's own tests take a stamp's expected value from
 ``_liveness_stamps``, which says which is which apart from those declarations.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
-(psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
-each test and drops it afterwards, so run it with ``-n 0`` against a server no
-other run is using.
+(psycopg) is installed. Each test gets a schema and roles of its own from
+``_pg_app_role``, dropped afterwards. Its registries log in as the role the
+provisioning script grants to, and the bind refuses any login that holds more,
+so a member that needs a right the script does not grant fails here. What a
+test reads or writes past the registry goes through the owner DSN. Run it with
+``-n 0`` on a database no other run is using: every test changes that
+database's grants, and Postgres refuses two such changes at once.
 
 The SQLite suite has no registry-level session tests outside the conformance
 kit; the binding's own session tests are in ``test_postgres_registry.py``.
@@ -203,8 +207,8 @@ racing handles.
 from __future__ import annotations
 
 import importlib
-import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import product
@@ -221,12 +225,12 @@ from ccs.core.types import Artifact, EffectBeginRefused
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
 from tests.coordinator._liveness_stamps import stamped
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 from tests.effect_basis_helpers import BasisInput, current_basis
 from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 
-_SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
 
 _COLLECTED = {
@@ -477,25 +481,23 @@ class _SqliteArm:
 
 @dataclass
 class _PostgresArm:
-    """Mints binding registries on a freshly provisioned schema."""
+    """Mints binding registries that log in as the coordinator's own role."""
 
-    dsn: str
+    store: AppRoleStore
     _handles: list[Any] = field(default_factory=list)
 
-    def __post_init__(self) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
-        from ccs.coordinator.postgres import provisioning  # noqa: PLC0415
-
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
-        with psycopg.connect(self.dsn) as conn:
-            conn.execute(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
-
-    def __call__(self) -> Any:
+    @property
+    def _open(self) -> Callable[[], Any]:
+        """What opens one registry on the store, in this process or another."""
         from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
-        handle = PostgresArtifactRegistry(PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT))
+        config = PostgresRegistryConfig(
+            dsn=self.store.url(), schema=self.store.schema, tenant=_TENANT, require_app_role=True
+        )
+        return partial(PostgresArtifactRegistry, config)
+
+    def __call__(self) -> Any:
+        handle = self._open()
         self._handles.append(handle)
         return handle
 
@@ -507,46 +509,47 @@ class _PostgresArm:
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
         back in it as its owner."""
-        from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
-
-        config = PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT)
-        return kit.StoreClockArm(partial(PostgresArtifactRegistry, config), self._set_heartbeat_back)
+        return kit.StoreClockArm(self._open, self._set_heartbeat_back)
 
     def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
         import psycopg  # noqa: PLC0415 - the live arm needs the extra
 
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
+        with psycopg.connect(self.store.owner_dsn, autocommit=True) as conn:
             conn.execute(
-                f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
+                f"UPDATE {self.store.schema}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
                 (seconds, _TENANT, agent_id.hex),
             )
 
     def close_all(self) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
         for handle in self._handles:
             handle.close()
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
 
     @property
     def db_path(self) -> Path | None:
         return None
 
 
-def _postgres_arm() -> _PostgresArm:
-    dsn = os.environ.get("CCS_TEST_PG_DSN")
-    if not dsn:
-        pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the Postgres arm of the parity suite")
-    pytest.importorskip("psycopg", reason="the Postgres arm needs the coherent-row extra")
-    return _PostgresArm(dsn)
+@contextmanager
+def _postgres_arm() -> Iterator[_PostgresArm]:
+    """The arm on a store of its own, its registries closed before the store
+    and its roles are dropped."""
+    with app_role_store(owner_dsn()) as store:
+        factory = _PostgresArm(store)
+        try:
+            yield factory
+        finally:
+            factory.close_all()
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.real_substrate)])
 def registry_factory(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]:
     """A factory of registries for one backend, closed and cleaned up after
     the test. It is a conformance-kit factory, so kit scenarios take it."""
-    factory = _SqliteArm(tmp_path) if request.param == "sqlite" else _postgres_arm()
+    if request.param == "postgres":
+        with _postgres_arm() as factory:
+            yield factory
+        return
+    factory = _SqliteArm(tmp_path)
     try:
         yield factory
     finally:
@@ -650,11 +653,8 @@ def test_declared_liveness_source_matches_contract(registry_factory: Any) -> Non
 def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     """The kit's own scenario for a store that keeps the time, on the shipped
     backend that has one."""
-    factory = _postgres_arm()
-    try:
+    with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
-    finally:
-        factory.close_all()
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------
@@ -1201,11 +1201,17 @@ class TestEffectRecordContract(_SharedEffectRecordContract):
 
 
 def _effect_row_count(registry: Any) -> int:
-    """How many effect records the store holds, read past the verbs."""
+    """How many effect records the store holds, read past the verbs. The
+    binding's role may not read that table, so its owner does."""
     from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
 
-    table = "effect_records" if isinstance(registry, SqliteArtifactRegistry) else f"{_SCHEMA}.effect_records"
-    return registry._conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: SLF001
+    if isinstance(registry, SqliteArtifactRegistry):
+        return registry._conn.execute("SELECT count(*) FROM effect_records").fetchone()[0]  # noqa: SLF001
+    import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+    with psycopg.connect(owner_dsn()) as conn:
+        schema = registry._config.schema  # noqa: SLF001
+        return conn.execute(f"SELECT count(*) FROM {schema}.effect_records").fetchone()[0]
 
 
 @pytest.fixture
