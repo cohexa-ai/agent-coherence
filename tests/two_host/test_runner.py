@@ -123,6 +123,19 @@ def test_a_leg_is_refused_when_a_host_is_about_to_stop(
         _hosts.check_time_left([here], 300)
 
 
+@pytest.mark.parametrize("fails", ["the archive", "the answer"])
+def test_a_failed_upload_leaves_no_directory(
+    fails: str, here: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / ("home" if fails == "the archive" else "a home")
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    data = b"no archive" if fails == "the archive" else _hosts.archive("HEAD")[0]
+    with pytest.raises(HostFailed if fails == "the archive" else Refused):
+        _hosts.ship(here, data)
+    assert list((home / "two-host-runs").iterdir()) == []
+
+
 def test_only_a_directory_of_a_run_is_removed(here: Host) -> None:
     kept, made = Path(here.folder) / "kept", Path(here.folder) / "two-host-runs" / ("0badc0de" * 2)
     for folder in (kept, made):

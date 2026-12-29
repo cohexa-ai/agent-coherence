@@ -13,6 +13,7 @@ word, since pytest prints the values of a failed check.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import ipaddress
 import json
@@ -259,6 +260,12 @@ def remove(hosts: Iterable[Host]) -> None:
 def ship(host: Host, data: bytes) -> Host:
     """The host with a new private directory for this run that holds the tree."""
     name = f"two-host-runs/{secrets.token_hex(8)}"
-    made = host.run(f"umask 077 && mkdir -p ~/{name}/tree && tar -C ~/{name}/tree -xf - && cd ~/{name} && pwd -P", data)
-    folder = _own_folder(made.decode().rstrip("\n"))
+    unpack = f"umask 077 && mkdir -p ~/{name}/tree && tar -C ~/{name}/tree -xf - && cd ~/{name} && pwd -P"
+    try:
+        folder = _own_folder(host.run(unpack, data).decode().rstrip("\n"))
+    except CannotTell:
+        # Nobody else learns of the directory. A host that is gone keeps it.
+        with contextlib.suppress(HostFailed):
+            host.run(f"rm -rf ~/{name}")
+        raise
     return replace(host, folder=folder, tree=f"{folder}/tree")
