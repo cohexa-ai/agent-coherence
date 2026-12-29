@@ -44,8 +44,9 @@ standing or its bytes on disk, or meets a refuse-mode answer or another
 session's compare-and-swap still reaching disk; ``swg_write_cas`` through
 :func:`write_cas_deny_result`, whose unconfirmed commit names the committer's
 own way to put its bytes on disk; ``swg_read`` through
-:func:`read_deny_result`, whose stale view says to wait and read again before
-any reacquire; ``swg_gate`` through :func:`gate_deny_result`, whose stale view
+:func:`read_deny_result`, whose stale view says to wait and read again, and
+then to look at who holds the file, before any reacquire;
+``swg_gate`` through :func:`gate_deny_result`, whose stale view
 says to read every input again before any reacquire, or, for a file with no
 recorded content, to write it once; ``swg_release`` through
 :func:`release_deny_result`, whose unconfirmed release is safe to send again;
@@ -342,14 +343,40 @@ COMMIT_PREEMPTED_NEXT_STEP = (
     "commit_preempted keeps coming back, stop and report that."
 )
 
+# What to do before writing over bytes the coordinator did not record. An edit
+# another agent has open puts its bytes on disk before its commit, and a
+# displace-mode swg_write takes the file from it: those half-done bytes become
+# a commit, and the editor's own commit is refused (measured on both
+# coordinators). A holder may have committed already, and nothing tells the two
+# apart, so both are waited out by reading: a hold outlasts its commit. The
+# wait ends in a report because the Node coordinator takes back a stopped
+# agent's grant only when an opted-in write asks for the path. swg_status lists
+# a file only under its own path, and a refused read names none, so the step
+# says where a file read by another name is; a name that opens a different file,
+# as on a disk that tells letter case apart, is not one of them. No digits: the
+# commit-landing step carries these words too, and there a number reads as a
+# version.
+_WAIT_FOR_AN_OPEN_EDIT = (
+    "call swg_status. If it shows the file, in any spelling that opens it or under the path a link "
+    "leads to, held_by another_agent, or held is null, which means it cannot tell, an edit of the "
+    "file may be open: do not write the file by any route, which would take it from that edit. Wait "
+    "about a minute and swg_read again; while it stays refused, start again from the swg_status, and "
+    "after half an hour of that, stop and report it to your user or host. If you edited the file with your "
+    "own file tools this turn, the holder may be your own Claude Code session, which lets go when "
+    "your turn ends: report it instead of waiting. Once held is not null and no other agent holds "
+    "the file, or your user or host says that edit is over, "
+)
+
 # A compare-and-swap that could not read the file it was to compare with. It
-# clears by itself only while a peer's commit is landing; over bytes nobody
-# recorded, only a reacquire and a plain write clear it.
+# clears by itself while a peer's commit is landing or its edit is open; over
+# bytes nobody will record, only a reacquire and a plain write clear it.
 VIEW_WEDGED_NEXT_STEP = (
     "Nothing was written: the bytes on disk are not the content recorded for this path. Wait about "
     "a second and swg_read it, again for up to about a minute; once it returns content, merge your "
     "change into that and swg_write_cas at the version that read returned. If the read is still "
-    "refused after that, call swg_reacquire, merge your change into what it returns, and swg_write "
+    "refused after that, "
+    + _WAIT_FOR_AN_OPEN_EDIT
+    + "call swg_reacquire, merge your change into what it returns, and swg_write "
     "that once; if that is refused, follow that refusal. If swg_write_cas answers view_wedged "
     "again, do not swg_write: start again from the swg_read, and if it keeps coming back, stop and "
     "report the path to your user or host."
@@ -910,8 +937,10 @@ WRITE_STALE_VIEW_NEXT_STEP = (
 # every other route forbidden (nothing refuses the agent's own tools, and the
 # landing rename overwrites them), and the bound in words as the
 # coordinator's COMMIT_LANDING_TTL_SEC, a test keeps the two in step. Past it
-# a plain write heals a commit that never reached disk, the same rule the
-# read tool's description gives. No number appears: one reads as a version.
+# the refused read may be another agent's open edit instead, and that read's own
+# step hands back to this one, so this one asks who holds the file too, in the
+# same words, before the plain write that records what is on disk. No number
+# appears: one reads as a version.
 COMMIT_LANDING_RECOVER = "read_then_merge"
 COMMIT_LANDING_NEXT_STEP = (
     "Nothing was written and no write grant was taken: another session's compare-and-swap "
@@ -926,9 +955,10 @@ COMMIT_LANDING_NEXT_STEP = (
     "anywhere else, such as swg_status or an earlier read. swg_write_cas drops every hold "
     "this session has, on every path, as swg_reacquire does. This refusal lasts until the "
     "commit lands, and never longer than about a minute: if swg_read still answers "
-    "stale_view after about a minute of this, that commit never reached disk, so call "
-    "swg_reacquire on the path, merge your change into the bytes it returns, and swg_write "
-    "that once, which heals the file. The committing session can be this server's previous "
+    "stale_view after about a minute of this, "
+    + _WAIT_FOR_AN_OPEN_EDIT
+    + "call swg_reacquire on the path, merge your change into the bytes it returns, and "
+    "swg_write that once, which heals the file. The committing session can be this server's previous "
     "run, if this server restarted within the last minute: a restarted server is a new "
     "session, so its own earlier commit refuses it too, for at most about a minute."
 )
@@ -1085,14 +1115,18 @@ REACQUIRE_IO_ERROR_NEXT_STEP = (
 
 # A swg_read that returned no content. Its shared row says to reacquire, which
 # drops every hold and, while a peer's commit is still landing, hands back the
-# old bytes; reading again clears that case and costs nothing.
+# old bytes; reading again clears that case and costs nothing. An agent that
+# only reads must not end another agent's edit, so the holder comes before the
+# write.
 READ_STALE_VIEW_NEXT_STEP = (
     "No content was returned: the bytes on disk are not the content recorded for this path. Do not "
     "write the path yet, and do not call swg_reacquire yet, which drops every hold this session "
     "has. Wait about a second and swg_read again, for up to about a minute. If it is still refused "
-    "then, call swg_reacquire, swg_write what it returns, or your change merged into it, and "
-    "swg_read again. If the next_step that sent you here names stale_view or swg_status, follow "
-    "that one instead."
+    "then, "
+    + _WAIT_FOR_AN_OPEN_EDIT
+    + "call swg_reacquire, swg_write what it returns, or your change merged into it, and swg_read "
+    "again. If the next_step that sent you here names stale_view or swg_status, follow that one "
+    "instead."
 )
 
 
@@ -1150,23 +1184,29 @@ def read_deny_result(exc: BaseException) -> CallToolResult:
 # swg_reacquire", which this one needs, and both end by reading every file.
 # A read of another file that stays refused is cleared here, by name: that
 # read's own step yields to any step that names swg_status, as this one does.
+# So this one asks who holds that file too.
 GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing "
     "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "
     "swg_write does. If swg_gate refused other files too, follow this step before theirs: it ends "
-    "by reading every file again. First call swg_status. If it shows the file held_by "
-    "another_agent, an edit of it is open and its commit records the content: do not write the "
-    "file, which would take it from that edit. Wait about a minute, swg_reacquire the path and go "
-    "on from the swg_read below; if this hold comes back, start again from the swg_status, and "
-    "after 30 minutes of that stop and report it. If no other agent holds the file, go on now. "
+    "by reading every file again. First call swg_status. If it shows the file, in any spelling that "
+    "opens it or under the path a link leads to, held_by another_agent, an edit of it is open and its commit "
+    "records the content: do not write the file, which would take it from that edit. Wait about a "
+    "minute, swg_reacquire the path and go on from the swg_read below; if this hold comes back, "
+    "start again from the swg_status, and after 30 minutes of that stop and report it. If held is "
+    "null, swg_status cannot tell who holds the file: treat it as held. If no other agent holds "
+    "the file, go on now. "
     "Call swg_reacquire on the path and check that what it returns is what the file should hold. "
     "If it is not, if you cannot tell, if you may not write the file, or if you cannot send its "
     "whole content back unchanged, stop and report it to your user or host. Otherwise swg_write "
     "exactly what it returned, once, and swg_release the path. Then swg_read every file you "
     "decided from, decide again, and call swg_gate on each with the values that read returned; act "
     "only when every one answers proceed. If the read of this file is still refused after about a "
-    "minute, start again from the swg_status. If the read of another file is, swg_reacquire that "
-    "file, swg_write what it returns, or your change merged into it, and swg_read every file again. "
+    "minute, start again from the swg_status. If the read of another file is, look that file up "
+    "in swg_status the same way. While another agent holds it, or held is null, do not write it: "
+    "wait about a minute and read it again, and after 30 minutes of that stop and report it. Once "
+    "no other agent holds it, swg_reacquire that file, swg_write what it returns, or your change "
+    "merged into it, and swg_read every file again. "
     "If a read is refused with no next_step (file_not_found: no file is at that path), do not take "
     "the action, and report it." + _SETTLE_AN_UNFIRED_KEY
 )

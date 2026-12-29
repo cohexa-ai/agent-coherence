@@ -1409,9 +1409,19 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 # model's retry loop sees identical text each attempt (KTD-P).
 # "About a minute" is the commit-landing bound (COMMIT_LANDING_TTL_SEC, #670),
 # which a test pins: within it a peer's commit still reaching disk may yet
-# land, and past it a refusal is bytes no commit will replace. Its last
-# sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
-# since a committer re-reading after a CommitUnconfirmed meets this refusal.
+# land, and past it a refusal is another session's open edit or bytes no commit
+# will replace. The reacquire() comes before the look at who holds the file
+# because this text cannot name the caller's own agent_id, and
+# agent-coherence-status marks no row as the caller's: a caller could wait on
+# its own hold. The command is given the root because without one it asks about
+# the git root of the current folder, and a coordinator it does not find is an
+# empty list, not "nobody holds the file". After the reacquire() the file is
+# always listed, but under its own path, which the table cuts in the middle to
+# fit the terminal, so the text says what else the row can look like. The option
+# is written as two words because the Claude Code plugin's command of the same
+# name reads only that form. The last sentences give the committer's own branch,
+# as _OWN_CAS_UNLANDED_BRANCH does, since a committer re-reading after a
+# CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
     "stale read refused: the bytes on disk are not the content the coordinator "
     "records at its current version, so no version is returned for them. A "
@@ -1422,12 +1432,22 @@ _SPLIT_READ_DENY_REASON = (
     "current: then call reacquire() and read again. Until that commit "
     "lands, or that minute passes, a plain write() of the file is refused with "
     "CommitLanding; a coordinator without that guard admits it, and the commit "
-    "overwrites it when it lands. Only a refusal that outlasts the minute means "
-    "the bytes on disk were never recorded (an out-of-band edit, a commit whose "
-    "disk write failed, or a write() whose commit did not reach the "
-    "coordinator), and reading again does not clear it: call reacquire(), "
-    "write() the bytes it returned, or your merge of them, to record them, and "
-    "read again. If your own compare-and-swap of this file raised CommitUnconfirmed, "
+    "overwrites it when it lands. A refusal that outlasts the minute can be "
+    "another session's open edit, whose bytes reach disk before its commit, and "
+    "a write() takes the file from it. Call reacquire(), which gives back this "
+    "volume's own holds, then run agent-coherence-status --root ROOT, with ROOT "
+    "this volume's root (for a remote_endpoint volume, run it where its "
+    "coordinator runs, with that coordinator's root). It may list the file in "
+    "another spelling that opens it, "
+    "under the path a link leads to, or with the middle of a long path cut out. "
+    "While it shows a session holding the file EXCLUSIVE or MODIFIED, or does not "
+    "list the file, which means it cannot tell, wait and read again, "
+    "and report it after 30 minutes. Otherwise the bytes on disk were never recorded (an "
+    "out-of-band edit, a commit whose disk write failed, or a write() whose "
+    "commit did not reach the coordinator), and reading again does not clear it: "
+    "call reacquire(), write() the bytes it returned, or your merge of them, to "
+    "record them, and read again. If your own compare-and-swap of this file "
+    "raised CommitUnconfirmed, "
     "a read that returns bytes that are neither yours nor exactly the bytes "
     "your change was based on means someone else committed: merge your change "
     "into them and compare-and-swap at the version that read returned. While "

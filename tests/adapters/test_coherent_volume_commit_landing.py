@@ -53,7 +53,7 @@ from ccs.core.exceptions import (
     StaleView,
     ViewWedged,
 )
-from tests.coordinator_helpers import recorded_version, serve_in_process
+from tests.coordinator_helpers import recorded_version, serve_in_process, write_holders
 
 _T = "data/counter.txt"
 _O = "data/other.txt"
@@ -692,15 +692,21 @@ def test_a_peer_following_the_refusal_and_the_split_pair_text_heals(
 ) -> None:
     """A peer told ``CommitLanding`` does what its text says: wait, read with a
     version, and compare-and-swap at it. The read is refused as a split pair,
-    whose text says to reacquire and keep reading until the bound, and past it
-    to write the reacquired bytes, or a merge of them. That write is admitted,
-    and the file is coordinated again."""
+    whose text says to keep reading until the bound, and past it to reacquire,
+    to look at who holds the file and, when no session does, to write the
+    reacquired bytes, or a merge of them. A commit whose bytes never landed
+    leaves no holder to wait for, so that write comes; it is admitted, and the
+    file is coordinated again."""
     monkeypatch.setattr(commit_landing_module, "COMMIT_LANDING_TTL_SEC", _SHORT_BOUND_SEC)
     peer = desk.volume()
     _unlanded_commit(desk, monkeypatch)
     with pytest.raises(CommitLanding) as refused:
         peer.write(_T, b"merged")
     assert "read_with_version()" in str(refused.value)
+    assert str(refused.value).endswith(
+        "follow the message of that refusal: the bytes on disk can be another session's open edit, and a plain "
+        "write() takes the file from it."
+    ), "the write past the bound is the refused read's to give: it asks who holds the file first"
     told_at = time.monotonic()
     deadline = told_at + _SHORT_BOUND_SEC + _WAIT_SEC
     healed = False
@@ -712,8 +718,9 @@ def test_a_peer_following_the_refusal_and_the_split_pair_text_heals(
         except StaleView as split:
             assert split.reason == _SPLIT_PAIR
             assert "reacquire()" in str(split)
-            reacquired = peer.reacquire(_T)
             if time.monotonic() - told_at > _SHORT_BOUND_SEC:
+                reacquired = peer.reacquire(_T)
+                assert write_holders(desk.server, _T) == set(), "a holder would keep the peer from the write"
                 peer.write(_T, reacquired + b" merged")
                 healed = True
             continue

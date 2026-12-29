@@ -99,7 +99,7 @@ def test_message_tells_the_caller_what_to_do() -> None:
         assert name in message
     assert "wait about a second" in message.lower()
     assert "read_with_version()" in message
-    assert "heals" in message
+    assert "follow the message of that refusal" in message, "past the bound, whether to write depends on who holds the file"
 
 
 def test_message_states_the_bound_from_the_constant() -> None:

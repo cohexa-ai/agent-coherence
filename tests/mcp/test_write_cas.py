@@ -472,14 +472,13 @@ def test_read_description_names_the_write_recovery_for_a_lasting_refusal() -> No
 def test_read_description_says_which_coordinator_refuses_a_write_made_sooner() -> None:
     """A write made while a peer's commit is still reaching disk is refused
     ``commit_landing`` on this package's coordinator and is overwritten
-    without that guard, as on the Claude Code plugin's coordinator. The last
+    without that guard, as on the Claude Code plugin's coordinator. One
     sentence says both, and where ``swg_status`` tells them apart. Prevents a
     description that is false on one coordinator or the other."""
-    last = " ".join(_READ_DESC.split(" SINGLE-HOST", 1)[0].split()).rsplit(". ", 1)[-1]
+    (sentence,) = [each for each in " ".join(_READ_DESC.split()).split(". ") if "refused with commit_landing" in each]
 
-    for words in ("commit_landing", "this package's coordinator", "the Claude Code plugin's",
-                  "overwritten", "guards_commit_landing"):
-        assert words in last, (words, last)
+    for words in ("this package's coordinator", "the Claude Code plugin's", "overwritten", "guards_commit_landing"):
+        assert words in sentence, (words, sentence)
 
 
 def test_read_description_names_a_write_whose_commit_did_not_reach_the_coordinator() -> None:
