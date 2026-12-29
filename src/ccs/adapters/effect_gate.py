@@ -185,19 +185,32 @@ def gate(
             a commit whose disk write failed, or a write whose commit did not
             reach the coordinator), or the coordinator records no content for
             the file. The effect did not run.
-            Recover via ``volume.reacquire(path)`` then re-decide. A file with
-            no recorded content (``hold_cause`` ``content_claim_absent``)
-            stays held until a commit records it. While
+            Recover via ``volume.reacquire(path)`` then re-decide, except in
+            the cases below. When its ``reason`` is ``split_pair``, as it usually is
+            while a peer's commit still reaches disk, call ``gate()`` again for
+            up to about a minute, the commit-landing bound, with no
+            ``reacquire()``, which drops every hold and can return the old
+            content. Once that commit has landed, a HOLD means this volume's
+            view is no longer current: then reacquire and re-decide. If the
+            refusal outlasts the minute, re-reading will not clear it:
+            ``write()`` the bytes ``volume.reacquire(path)`` returned (or a
+            merge of them) to record them, then re-decide. When its
+            ``hold_cause`` is ``content_claim_absent``, the file has no
+            recorded content and stays held until a commit records it. While
             ``agent-coherence-status`` shows a session holding the file
             EXCLUSIVE or MODIFIED, wait and gate again: that edit's commit
             records it, and a ``write()`` would take the file from it.
             Otherwise ``volume.reacquire(path)``, check that the bytes are what
-            the file should hold, ``write()`` them once, then re-decide. A
-            refusal from a peer's commit clears once that commit lands, so retry that
-            for up to about a minute, the commit-landing bound; if it outlasts
-            that, re-reading will not clear it: ``write()`` the bytes
-            ``volume.reacquire(path)`` returned (or a merge of them) to record
-            them, then re-decide. With a key, a HOLD this gate raised carries
+            the file should hold, ``write()`` them once, then re-decide. When
+            its ``hold_cause`` is ``generation_unconfirmed``, reacquire and
+            re-decide for up to about a minute only, since a peer's commit
+            still landing clears by itself. If it outlasts that, the file may
+            have been changed outside the coordinator: check the bytes
+            ``volume.reacquire(path)`` returns, ``write()`` them once, then
+            re-decide. If it still holds, the coordinator does not report what
+            the gate needs: restart it on the current version, or report it
+            when it is the Claude Code plugin's own.
+            With a key, a HOLD this gate raised carries
             ``key_state``, one of :data:`~ccs.core.exceptions.KEY_STATES`, and
             ``begin_outcome``, the begin's answer when one was sent; a
             ``StaleView`` from the capture read or from ``decide`` carries

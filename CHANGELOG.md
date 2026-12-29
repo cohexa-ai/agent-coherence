@@ -178,6 +178,71 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   Code plugin's Node coordinator), `commit()` raises `CommitUnconfirmed` with
   "The change is made" in its message: the bytes are in the store, so do not
   make the change again.
+- **A refused `swg_gate` says how to recover every input together.** Its
+  `stale_view` refusal, the server instructions and the tool descriptions told
+  an agent to call `swg_reacquire` first. A `swg_reacquire`, or a
+  `swg_write_cas` of any file, ends the reads `swg_gate` relies on for every
+  other file, for every caller of the server. Two inputs recovered one at a time
+  and gated afterwards never both passed, and two callers that each reacquired
+  first could refuse each other for ever. The refusal now carries a `next_step`:
+  read every input again, reacquire once only if a read returns
+  `owner_generation` `null`, then read them all again, decide again and gate
+  each file, and stop after a fourth refused round. The hold on a file with no
+  recorded content (`content_claim_absent`) keeps its own procedure, which goes
+  first when several files were refused, since it ends by reading every input
+  again, and now says how to clear a refused read of another file, which it
+  used to answer by starting over without end. Both also say to settle
+  `rejected` an effect key begun for the action and never fired. The server
+  instructions and the begin, settle and gate descriptions now say never to fire
+  under a key you settled after `durable` `true`, which could send the effect a
+  second time beside an agent on the next retry key.
+  `effect_reconciler_only` now says not to fire the effect under any key until
+  the key is settled. The
+  `missing_comparand` refusal names the cases a `swg_reacquire` does not clear,
+  a coordinator from before 0.17.0 among them, and repeats the recovery at most
+  twice more before the agent reports. This entry changes no `reason`,
+  `recover`, `retryable` or `hold_cause`.
+- **The MCP server's restart advice says what a restart does to effect keys.** A
+  restarted server is a new session, and only the session that began a key
+  settles it, so a restart left every open key to a reconciler, and no refusal
+  said so. When the coordinator is gone, `coordinator_unavailable` from every
+  tool but `swg_effect_settle` now tells the agent to settle first each key
+  whose outcome it knows, which a coordinator that was only slow still records,
+  and to name the others in its report. The agent then asks `swg_status`: when
+  the coordinator answers there with its tracked paths, it was only slow and no
+  restart is needed. A `swg_effect_settle` refused this way is then sent once
+  more, and after a `swg_write` the agent releases the path, since the write may
+  have taken its write grant. A refused session (`recover:
+  restart_session`) now carries a `next_step` with the same report, from every
+  tool that can answer it. `effect_not_owner` says what to do when the key is
+  already settled, when it is not, and when the server restarted.
+- **`effect_payload_mismatch` no longer strands a step whose payload was
+  reworded.** It told an agent to stop and report on a key settled `rejected`,
+  with no way on. An agent that has the exact payload the key was begun with now
+  begins the key once more with it and follows that answer. Otherwise it still
+  stops and reports, and the refusal now says when the next retry key may be
+  begun: once a person says that the rejected record is of this effect, and that
+  it did not happen and cannot still happen.
+- **Three refusal details say what they left out.** The detail of an
+  `invalid_path` begin names the basis path it refuses. The refusal of a read
+  while another session's commit reaches disk, from `CoherentVolume` and
+  `swg_read`, says to read again with no `reacquire()`, which drops every hold
+  and can return the old content, and says when one is needed. The
+  `cas_exhausted` detail no longer names a planned version.
+- **`effect_basis_stale` from `swg_effect_begin` names an input passed without
+  its `registration`.** After a `swg_read` refused because the file was edited
+  outside the coordinator, and one that succeeds once the edit is undone, a
+  begin that passes the second read's `version` and `owner_generation` without
+  its `registration` is refused. The refusal named only an input that moved or
+  that had no `owner_generation`. Its `next_step`, the tool's description and
+  the guide now name this cause too, and the `next_step` says to pass the
+  `registration` the last read returned. The `next_step` also stops an agent
+  whose inputs keep moving after a fourth refused begin of the key.
+- **`effect_input_invalid` from `swg_effect_begin` says not to shorten a retry
+  key.** Its `next_step` told an agent to fix the input and send the call again.
+  For a retry key over 255 bytes, or a key the agent was given, that made
+  another key, whose begin is admitted, so the effect could run under two keys.
+  It now says to report such a key and not to fire.
 - **`swg_effect_begin` refuses an input with no `owner_generation`.** For
   about 5 seconds after a session's own commit, and at any time on a tracked file
   outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of
