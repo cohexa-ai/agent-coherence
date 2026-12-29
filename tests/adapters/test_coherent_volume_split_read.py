@@ -453,9 +453,10 @@ def test_a_plain_read_refused_through_a_slow_peer_commit_needs_one_reacquire_aft
 
 _ASKS_WHO_HOLDS_IT = (
     "can be another session's open edit, whose bytes reach disk before its commit, and a write() takes the file from "
-    "it. Call reacquire(), which gives back this volume's own holds: while agent-coherence-status then shows a session "
-    "holding the file EXCLUSIVE or MODIFIED, wait and read again, and report it after 30 minutes. Otherwise the bytes "
-    "on disk were never recorded"
+    "it. Call reacquire(), which gives back this volume's own holds, then run agent-coherence-status with --root set to "
+    "this volume's root. While it shows a session holding the file EXCLUSIVE or MODIFIED, in any spelling that opens it "
+    "or under the path a link leads to, or does not list the file, which means it cannot tell, wait and read again, and "
+    "report it after 30 minutes. Otherwise the bytes on disk were never recorded"
 )
 
 
@@ -508,9 +509,10 @@ def test_a_read_refused_over_an_open_edit_asks_who_holds_the_file_before_the_wri
 def test_the_callers_own_hold_is_gone_after_the_reacquire_the_refusal_names(
     tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``agent-coherence-status`` does not say which session is the caller's.
-    A caller that looked before its ``reacquire()`` would take its own hold
-    for another session's edit and wait on itself."""
+    """The refusal cannot name the caller's own ``agent_id``, and
+    ``agent-coherence-status`` marks no row as the caller's. A caller that
+    looked before its ``reacquire()`` could take its own hold for another
+    session's edit and wait on itself."""
     target = _seed(tmp_path)
     mine = _vol(tmp_path, fast_cfg)
     try:
@@ -523,6 +525,59 @@ def test_the_callers_own_hold_is_gone_after_the_reacquire_the_refusal_names(
         assert not _is_held(tmp_path, capsys)
     finally:
         stop_coordinator(tmp_path)
+
+
+def test_a_file_changed_outside_is_listed_with_no_holder_also_when_read_through_a_link(
+    tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The refusal says to wait while the file is not listed. A caller that
+    read it through a link finds it under its own path, with nobody holding it,
+    so that rule does not keep it from the write that records the bytes."""
+    target = _seed(tmp_path)
+    link = f"{Path(_PATH).parent}/link.md"
+    (tmp_path / link).symlink_to(target.name)
+    mine = _vol(tmp_path, fast_cfg)
+    try:
+        mine.read_with_version(link)
+        target.write_bytes(b"outside")
+        with pytest.raises(StaleView) as refused:
+            mine.read_with_version(link)
+        assert refused.value.reason == _SPLIT_PAIR
+
+        returned = mine.reacquire(link)
+        assert not _is_held(tmp_path, capsys)
+        assert coherence_status.main(["--root", str(tmp_path)]) == 0
+        assert link not in capsys.readouterr().out
+        mine.write(link, returned)
+
+        assert mine.read_with_version(link)[0] == b"outside"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_status_command_that_found_no_coordinator_does_not_list_the_file_an_edit_holds(
+    tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Asked about another folder, ``agent-coherence-status`` exits 0 and shows
+    no session. That is not "nobody holds the file", so the refusal names the
+    root to ask about, and says to wait while the file is not listed."""
+    root, elsewhere = tmp_path / "work", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    _seed(root)
+    mine = _vol(root, fast_cfg)
+    try:
+        mine.read_with_version(_PATH)
+        edit = {"session_id": str(uuid4()), "path": _PATH, "tool_name": "Edit"}
+        assert post(resolve_endpoint(root), "/hooks/pre-edit", edit)["ok"] is True
+        capsys.readouterr()
+
+        assert coherence_status.main(["--root", str(elsewhere)]) == 0
+
+        assert _PATH not in capsys.readouterr().out
+        assert _is_held(mine.root, capsys)
+    finally:
+        stop_coordinator(root)
 
 
 def test_gate_refused_through_a_slow_peer_commit_needs_one_reacquire_after_it_lands(

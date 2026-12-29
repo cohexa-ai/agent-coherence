@@ -1411,10 +1411,14 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 # which a test pins: within it a peer's commit still reaching disk may yet
 # land, and past it a refusal is another session's open edit or bytes no commit
 # will replace. The reacquire() comes before the look at who holds the file
-# because agent-coherence-status does not say which session is the caller's: a
-# caller would wait on its own hold. Its last
-# sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
-# since a committer re-reading after a CommitUnconfirmed meets this refusal.
+# because this text cannot name the caller's own agent_id, and
+# agent-coherence-status marks no row as the caller's: a caller could wait on
+# its own hold. The command is given the root because without one it asks about
+# the git root of the current folder, and a coordinator it does not find is an
+# empty list, not "nobody holds the file". After the reacquire() the file is
+# always listed, under its own path. The last sentences give the committer's
+# own branch, as _OWN_CAS_UNLANDED_BRANCH does, since a committer re-reading
+# after a CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
     "stale read refused: the bytes on disk are not the content the coordinator "
     "records at its current version, so no version is returned for them. A "
@@ -1428,9 +1432,11 @@ _SPLIT_READ_DENY_REASON = (
     "overwrites it when it lands. A refusal that outlasts the minute can be "
     "another session's open edit, whose bytes reach disk before its commit, and "
     "a write() takes the file from it. Call reacquire(), which gives back this "
-    "volume's own holds: while agent-coherence-status then shows a session "
-    "holding the file EXCLUSIVE or MODIFIED, wait and read again, and report it "
-    "after 30 minutes. Otherwise the bytes on disk were never recorded (an "
+    "volume's own holds, then run agent-coherence-status with --root set to this "
+    "volume's root. While it shows a session holding the file EXCLUSIVE or "
+    "MODIFIED, in any spelling that opens it or under the path a link leads to, "
+    "or does not list the file, which means it cannot tell, wait and read again, "
+    "and report it after 30 minutes. Otherwise the bytes on disk were never recorded (an "
     "out-of-band edit, a commit whose disk write failed, or a write() whose "
     "commit did not reach the coordinator), and reading again does not clear it: "
     "call reacquire(), write() the bytes it returned, or your merge of them, to "

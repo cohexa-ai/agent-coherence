@@ -352,13 +352,16 @@ COMMIT_PREEMPTED_NEXT_STEP = (
 # wait ends in a report because the Node coordinator takes back a stopped
 # agent's grant only when an opted-in write asks for the path. swg_status lists
 # a file only under its own path, and a refused read names none, so the step
-# says where a file read by another name is.
+# says where a file read by another name is; a name that opens a different file,
+# as on a disk that tells letter case apart, is not one of them. No digits: the
+# commit-landing step carries these words too, and there a number reads as a
+# version.
 _WAIT_FOR_AN_OPEN_EDIT = (
-    "call swg_status. If it shows the file, in any spelling or under the path a link leads to, "
-    "held_by another_agent, or held is null, which means it cannot tell, an edit of the file may "
-    "be open: do not write the file by any route, which would take it from that edit. Wait about a "
-    "minute and swg_read again; while it stays refused, start again from the swg_status, and after "
-    "30 minutes of that, stop and report it to your user or host. If you edited the file with your "
+    "call swg_status. If it shows the file, in any spelling that opens it or under the path a link "
+    "leads to, held_by another_agent, or held is null, which means it cannot tell, an edit of the "
+    "file may be open: do not write the file by any route, which would take it from that edit. Wait "
+    "about a minute and swg_read again; while it stays refused, start again from the swg_status, and "
+    "after half an hour of that, stop and report it to your user or host. If you edited the file with your "
     "own file tools this turn, the holder may be your own Claude Code session, which lets go when "
     "your turn ends: report it instead of waiting. Once held is not null and no other agent holds "
     "the file, or your user or host says that edit is over, "
@@ -934,8 +937,10 @@ WRITE_STALE_VIEW_NEXT_STEP = (
 # every other route forbidden (nothing refuses the agent's own tools, and the
 # landing rename overwrites them), and the bound in words as the
 # coordinator's COMMIT_LANDING_TTL_SEC, a test keeps the two in step. Past it
-# a plain write heals a commit that never reached disk, the same rule the
-# read tool's description gives. No number appears: one reads as a version.
+# the refused read may be another agent's open edit instead, and that read's own
+# step hands back to this one, so this one asks who holds the file too, in the
+# same words, before the plain write that records what is on disk. No number
+# appears: one reads as a version.
 COMMIT_LANDING_RECOVER = "read_then_merge"
 COMMIT_LANDING_NEXT_STEP = (
     "Nothing was written and no write grant was taken: another session's compare-and-swap "
@@ -950,9 +955,10 @@ COMMIT_LANDING_NEXT_STEP = (
     "anywhere else, such as swg_status or an earlier read. swg_write_cas drops every hold "
     "this session has, on every path, as swg_reacquire does. This refusal lasts until the "
     "commit lands, and never longer than about a minute: if swg_read still answers "
-    "stale_view after about a minute of this, that commit never reached disk, so call "
-    "swg_reacquire on the path, merge your change into the bytes it returns, and swg_write "
-    "that once, which heals the file. The committing session can be this server's previous "
+    "stale_view after about a minute of this, "
+    + _WAIT_FOR_AN_OPEN_EDIT
+    + "call swg_reacquire on the path, merge your change into the bytes it returns, and "
+    "swg_write that once, which heals the file. The committing session can be this server's previous "
     "run, if this server restarted within the last minute: a restarted server is a new "
     "session, so its own earlier commit refuses it too, for at most about a minute."
 )
@@ -1183,8 +1189,8 @@ GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing "
     "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "
     "swg_write does. If swg_gate refused other files too, follow this step before theirs: it ends "
-    "by reading every file again. First call swg_status. If it shows the file, in any spelling or "
-    "under the path a link leads to, held_by another_agent, an edit of it is open and its commit "
+    "by reading every file again. First call swg_status. If it shows the file, in any spelling that "
+    "opens it or under the path a link leads to, held_by another_agent, an edit of it is open and its commit "
     "records the content: do not write the file, which would take it from that edit. Wait about a "
     "minute, swg_reacquire the path and go on from the swg_read below; if this hold comes back, "
     "start again from the swg_status, and after 30 minutes of that stop and report it. If held is "

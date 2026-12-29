@@ -23,6 +23,7 @@ from uuid import uuid4
 import pytest
 
 import ccs.adapters.coherent_volume as coherent_volume_module
+import ccs.core.commit_landing as commit_landing_module
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig
 from ccs.adapters.coherent_volume import CoherentVolume
@@ -340,10 +341,47 @@ def test_a_file_read_through_a_link_is_held_under_the_path_the_link_leads_to(
 
     refused = _do_read(mine, config, link).structuredContent
     assert refused["reason"] == "stale_view" and _PATH not in str(refused)
-    assert "the file, in any spelling or under the path a link leads to, held_by" in refused["next_step"]
+    assert "the file, in any spelling that opens it or under the path a link leads to, held_by" in refused["next_step"]
     status = _do_status(mine, config).structuredContent
     assert status["held"] is not None and link not in status["per_path"]
     assert status["per_path"][_PATH]["held_by"] == "another_agent"
+
+
+@pytest.mark.parametrize("writes_over_it", [False, True], ids=["waits", "writes"])
+def test_a_write_refused_for_a_landing_commit_asks_who_holds_the_file_before_it_heals(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig,
+    monkeypatch: pytest.MonkeyPatch, writes_over_it: bool,
+) -> None:
+    """A commit's bytes never reach disk, and while this agent waits for them
+    another one opens an edit. The refused read hands the agent back to the
+    refused write's step, so that step has to look at the holder too: an agent
+    that waits reads what the edit committed, and one that writes at the end of
+    the minute takes the file from it."""
+    mine, lost = connect(), connect()
+
+    def disk_full(target: Path, data: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(lost, "_atomic_write", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        lost.write_cas_at(_PATH, lost.read_with_version(_PATH)[1], b"never on disk")
+    refused = _do_write(mine, config, _PATH, _MINE).structuredContent
+    assert refused["reason"] == "commit_landing"
+    editor = _Editor(tmp_path)
+
+    reread = _reread(mine, config)
+    assert reread["reason"] == "stale_view"
+    assert "names stale_view or swg_status, follow that one" in reread["next_step"]
+    assert "held_by another_agent" in refused["next_step"], "the step the read hands back to"
+    assert _holder(mine, config) == "another_agent"
+    monkeypatch.setattr(commit_landing_module, "COMMIT_LANDING_TTL_SEC", 0.0)  # the minute is over
+    if writes_over_it:
+        returned = _do_reacquire(mine, config, _PATH).structuredContent["content"]
+        assert _do_write(mine, config, _PATH, returned).isError is False
+
+    assert editor.commit()["ok"] is not writes_over_it
+    if not writes_over_it:
+        assert _reread(mine, config)["content"] == _PEER
 
 
 # --- a gate held because the file's content was never recorded -----------------

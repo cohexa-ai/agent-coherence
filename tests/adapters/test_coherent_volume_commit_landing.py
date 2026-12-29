@@ -701,6 +701,10 @@ def test_a_peer_following_the_refusal_and_the_split_pair_text_heals(
     with pytest.raises(CommitLanding) as refused:
         peer.write(_T, b"merged")
     assert "read_with_version()" in str(refused.value)
+    assert str(refused.value).endswith(
+        "follow the message of that refusal: the bytes on disk can be another session's open edit, and a plain "
+        "write() takes the file from it."
+    ), "the write past the bound is the refused read's to give: it asks who holds the file first"
     told_at = time.monotonic()
     deadline = told_at + _SHORT_BOUND_SEC + _WAIT_SEC
     healed = False

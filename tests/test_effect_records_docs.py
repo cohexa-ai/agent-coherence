@@ -624,7 +624,7 @@ _GATE_UNRECORDED_ROW = (
     "action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it "
     "again or a `swg_reacquire` alone does not change that. When `swg_gate` refused other files too, follow this row "
     "before theirs: it ends by reading every file again. Call `swg_status` first. If it shows the file, in any "
-    "spelling or under the path a link leads to, `held_by` `another_agent`, an edit of it is open and its commit "
+    "spelling that opens it or under the path a link leads to, `held_by` `another_agent`, an edit of it is open and its commit "
     "records the content: do not write the file, which would take it from that edit; wait about a minute, "
     "`swg_reacquire`, read and gate again, and report it if the hold is "
     "still there after 30 minutes. When `held` is `null`, `swg_status` cannot tell who holds the file: treat it as "
@@ -645,8 +645,8 @@ _GATE_UNRECORDED_ROW = (
 _READ_STALE_ROW = (
     "| `stale_view`, `reacquire` | `swg_read` | no content was returned. Do not write the path yet, and do not "
     "`swg_reacquire` yet, which drops every hold. Wait about a second and `swg_read` again, for up to about a minute. "
-    "If it is still refused then, call `swg_status`. While it shows the file, in any spelling or under the path a link "
-    "leads to, `held_by` `another_agent`, or `held` is `null`, which means it cannot tell, an edit of the file may "
+    "If it is still refused then, call `swg_status`. While it shows the file, in any spelling that opens it or under the "
+    "path a link leads to, `held_by` `another_agent`, or `held` is `null`, which means it cannot tell, an edit of the file may "
     "be open: do not write the file, which would take it from that edit. Wait about a minute and `swg_read` again, "
     "and after 30 minutes of that, stop and report it. The "
     "holder may be the agent's own Claude Code session, if it edited the file with its own file tools this turn: "
@@ -718,18 +718,35 @@ def test_the_guide_says_what_a_restart_does_to_open_effect_keys(guide: str) -> N
 _RECOVERIES_THAT_END = {
     "hold-table": "After a refused `swg_gate`, follow its `next_step` instead of the last column: a `swg_reacquire` ends "
     "the reads of every other file the decision used",
-    "read-holder": "If it stays denied past that, call `swg_status`: while it shows the file, in any spelling or under "
-    "the path a link leads to, `held_by` `another_agent`, or `held` is `null`, an edit of the file may be open, so do "
+    "read-holder": "If it stays denied past that, call `swg_status`: while it shows the file, in any spelling that "
+    "opens it or under the path a link leads to, `held_by` `another_agent`, or `held` is `null`, an edit of the file may be open, so do "
     "not write it, which would take it from that edit; wait about a minute and read again, and report it after 30 "
     "minutes. Otherwise the bytes on disk were never recorded",
     "open-edit": "A refusal that outlasts the minute can be another session's open edit, whose bytes reach disk before "
-    "its commit, and a `write()` takes the file from it. Call `reacquire()`, which gives back this volume's own holds: "
-    "while `agent-coherence-status` then shows a session holding the file `EXCLUSIVE` or `MODIFIED`, wait and read "
-    "again, and report it after 30 minutes. Otherwise the bytes on disk were never recorded",
+    "its commit, and a `write()` takes the file from it. Call `reacquire()`, which gives back this volume's own holds, "
+    "then run `agent-coherence-status` with `--root` set to this volume's root. While it shows a session holding the "
+    "file `EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link leads to, or does not list "
+    "the file, which means it cannot tell, wait and read again, and report it after 30 minutes. Otherwise the bytes on disk were never recorded",
     "open-edit-gate": "A hold that outlasts that can be another session's open edit, and a `write()` takes the file from "
-    "it: reacquire, which gives back this volume's own holds, and while `agent-coherence-status` then shows a session "
-    "holding the file `EXCLUSIVE` or `MODIFIED`, wait and re-gate, and report it after 30 minutes. Otherwise it is a "
+    "it: reacquire, which gives back this volume's own holds, then run `agent-coherence-status` with `--root` set to "
+    "this volume's root. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that "
+    "opens it or under the path a link leads to, or does not list the file, which means it cannot tell, wait and "
+    "re-gate, and report it after 30 minutes. Otherwise it is a "
     "change the coordinator has not recorded",
+    "open-edit-unrecorded": "Run `agent-coherence-status` with `--root` set to this volume's root. While it shows a "
+    "session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link leads "
+    "to, or does not list the file, which means it cannot tell, wait and gate again, and report it after 30 minutes: "
+    "an open edit's commit records the content, and a write would take the file from that edit. Otherwise, to clear "
+    "the hold, `reacquire()`",
+    "landing-commit-then-an-edit": "If reads are still refused after 60 seconds, another session may have an edit of "
+    "the file open, and a `write()` would take the file from it. Follow the refused read's message",
+    "landing-commit-over-mcp": "after 60 seconds of refused reads, a look at `swg_status` and a wait while another "
+    "agent holds the file or `held` is `null`, and only otherwise `swg_reacquire`, merge and `swg_write` once",
+    "landing-commit-row": "If `swg_read` still answers `stale_view` after about a minute, call `swg_status`. While it "
+    "shows the file, in any spelling that opens it or under the path a link leads to, `held_by` `another_agent`, or "
+    "`held` is `null`, an edit of the file may be open: do not write it, which would take it from that edit, but wait "
+    "about a minute and `swg_read` again, and report it after 30 minutes. Otherwise the bytes on disk were never "
+    "recorded: `swg_reacquire`",
     "landing-commit": "read again, retrying for up to about a minute, with no `reacquire()`, which drops every hold and "
     "can return the old content.",
     "null-stays": "A `swg_reacquire` does not clear it in four cases: a file at version `0`, which is not managed; a "

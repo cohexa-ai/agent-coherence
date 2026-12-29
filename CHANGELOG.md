@@ -8,6 +8,26 @@ Alpha — APIs may change before `v1.0`.
 
 ### Fixed
 
+- **A refused read no longer tells an agent to write over another agent's open
+  edit.** An edit that is open has its bytes on disk before its commit, so
+  another agent's `swg_read` of the file is refused with `stale_view`. After
+  about a minute, the `swg_read` description and the refusal's text told that
+  agent to write what `swg_reacquire` returned. Unless the server runs with
+  `SWG_ON_HELD=refuse`, that write took the file: the half-done bytes were
+  recorded, and the editing agent's own commit was refused. The texts now say to
+  find out who holds the file first, with `swg_status`. While another agent
+  holds it, or `swg_status` cannot tell, the agent does not write it: it reads
+  again each minute, and reports it after 30 minutes. The read returns content
+  once the edit is committed. The `view_wedged` step of `swg_write_cas`, the
+  `swg_gate` step for a file with no recorded content, and the step of a write
+  refused while another commit's bytes are still to reach disk say the same.
+  `CoherentVolume`'s `split_pair` read refusal and the `split_pair` hold of
+  `gate()` gave the same advice. They now say to look at
+  `agent-coherence-status --root` first, after a `reacquire()` that gives back
+  the caller's own holds, and to wait while a session holds the file or the file
+  is not listed. The message of `CommitLanding` sends a caller whose reads are
+  still refused after 60 seconds to that text. Refusal reasons, recover verbs,
+  `retryable` values and what each call accepts are unchanged.
 - **An agent whose name several threads register at once reads what other agents
   write.** Two of those threads could each set the agent up. It then read through
   one setup while other agents' changes were announced to the other, so it kept
@@ -199,23 +219,6 @@ Also check these, where they apply to you (each is under **Fixed**):
   - a substrate key first registered by a commit that lost follows the same
     rule: in strict mode, a later change to it made outside the coordinator
     raises `ViewWedged`.
-- **A refused read no longer tells an agent to write over another agent's open
-  edit.** An edit that is open has its bytes on disk before its commit, so
-  another agent's `swg_read` of the file is refused with `stale_view`. After
-  about a minute, the `swg_read` description and the refusal's text told that
-  agent to write what `swg_reacquire` returned. Unless the server runs with
-  `SWG_ON_HELD=refuse`, that write took the file: the half-done bytes were
-  recorded, and the editing agent's own commit was refused. The texts now say to
-  find out who holds the file first, with `swg_status`. While another agent
-  holds it, or `swg_status` cannot tell, the agent does not write it: it reads
-  again each minute, and reports it after 30 minutes. The read returns content
-  once the edit is committed. The `view_wedged` step of `swg_write_cas` and the
-  `swg_gate` step for a file with no recorded content say the same.
-  `CoherentVolume`'s `split_pair` read refusal and the `split_pair` hold of
-  `gate()` gave the same advice; they now say to look at
-  `agent-coherence-status` first, after a `reacquire()` that gives back the
-  caller's own holds. Refusal reasons, recover verbs, `retryable` values and what
-  each call accepts are unchanged.
 - **A workspace restore now ends the reads of content it replaced when that
   content came from outside the coordinator.** Such a restore puts back the
   content the coordinator has on record, so the file's version did not move and

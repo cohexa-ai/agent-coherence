@@ -1076,7 +1076,8 @@ def test_the_commit_landing_next_step_stands_alone_and_bounds_the_wait():
     names no version, no issue and no library call.
 
     Prevents an agent that polls forever, resends its write, writes through
-    its own file tools, or compare-and-swaps at a version it never read."""
+    its own file tools, compare-and-swaps at a version it never read, or
+    writes over an edit another agent opened while it waited."""
     words = write_deny_result(CommitLanding("data/x", 3, 42), "refuse").structuredContent["next_step"]
 
     for phrase in _COMMIT_LANDING_PHRASES:
@@ -1087,7 +1088,9 @@ def test_the_commit_landing_next_step_stands_alone_and_bounds_the_wait():
              "heals the file"]
     assert [words.find(step) for step in steps] == sorted(words.find(step) for step in steps)
     heal = words[words.index("still answers stale_view after about a minute"):words.index("heals the file")]
-    assert "swg_reacquire" in heal and "swg_write that once" in heal, heal
+    (wait,) = _WAITS_FOR_AN_OPEN_EDIT
+    assert wait in heal, "past the minute the file may hold another agent's open edit"
+    assert "swg_write that once" in heal[heal.index(wait) + len(wait):], heal
     assert re.search(r"\d", words) is None, "a number in the words reads as a version to write at"
     assert "#" not in words
     for forbidden in _WRITE_FORBIDDEN:
@@ -1920,8 +1923,8 @@ _GATE_UNRECORDED_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing confirms "
     "it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one swg_write does. If "
     "swg_gate refused other files too, follow this step before theirs: it ends by reading every file again. "
-    "First call swg_status. If it shows the file, in any spelling or under the path a link leads to, held_by "
-    "another_agent, an edit of it is open and its commit "
+    "First call swg_status. If it shows the file, in any spelling that opens it or under the path a link leads "
+    "to, held_by another_agent, an edit of it is open and its commit "
     "records the content: do not write the file, which would take it from that edit. Wait about a minute, "
     "swg_reacquire the path and go on from the swg_read below; if this hold comes back, start again from the "
     "swg_status, and after 30 minutes of that stop and report it. If held is null, swg_status cannot tell "
@@ -2026,11 +2029,11 @@ def test_a_key_that_is_not_this_callers_to_fire_answers_its_whole_step(reason: s
 #: edit may have put on disk. Each condition keeps an agent from writing over
 #: that edit, or from waiting for ever, so a lost one is a lost commit or a stop.
 _WAITS_FOR_AN_OPEN_EDIT = (
-    "call swg_status. If it shows the file, in any spelling or under the path a link leads to, held_by "
-    "another_agent, or held is null, which means it cannot tell, an edit of the file may be open: do not write the "
+    "call swg_status. If it shows the file, in any spelling that opens it or under the path a link leads to, "
+    "held_by another_agent, or held is null, which means it cannot tell, an edit of the file may be open: do not write the "
     "file by any route, which would take it from that edit. Wait about a minute and swg_read again; while it stays "
-    "refused, start again from the swg_status, and after 30 minutes of that, stop and report it to your user or "
-    "host. If you edited the file with your own file tools this turn, the holder may be your own Claude Code "
+    "refused, start again from the swg_status, and after half an hour of that, stop and report it to your user "
+    "or host. If you edited the file with your own file tools this turn, the holder may be your own Claude Code "
     "session, which lets go when your turn ends: report it instead of waiting. Once held is not null and no other "
     "agent holds the file, or your user or host says that edit is over, call swg_reacquire",
 )

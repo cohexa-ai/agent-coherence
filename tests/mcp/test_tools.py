@@ -744,8 +744,8 @@ _EARLY_RULES = (
     ("swg_read", "it can be overwritten by that commit when it lands"),
     (
         "swg_read",
-        "While it shows the file, in any spelling or under the path a link leads to, held_by another_agent, or held is "
-        "null, do not write the file, which would take it from an edit that may be open",
+        "While it shows the file, in any spelling that opens it or under the path a link leads to, held_by "
+        "another_agent, or held is null, do not write the file, which would take it from an edit that may be open",
     ),
     ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
     ("swg_write", "build from what that returns, never from an older read"),

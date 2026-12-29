@@ -193,7 +193,7 @@ _READ_DESC = (
     "disk clears on its own: wait about a second and swg_read again, for up to about a minute, with no "
     "swg_reacquire, whatever recover and detail say. If it "
     "stays denied past that, call swg_status. While it shows the file, in any "
-    "spelling or under the path a link leads to, held_by another_agent, or held "
+    "spelling that opens it or under the path a link leads to, held_by another_agent, or held "
     "is null, do not write the file, which would take it from an edit that may "
     "be open: wait about a minute and swg_read again, and report it after 30 "
     "minutes. Otherwise the bytes on disk were never recorded (an out-of-band "

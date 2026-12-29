@@ -1662,8 +1662,9 @@ class CommitLanding(StaleView):
             "of this file has not reached disk yet. Do not mix plain write() with compare-and-swap "
             "writes (write_cas, write_cas_at, atomic_publish, commit_if_basis) on one file. "
             "Wait about a second, then read_with_version() and write_cas_at() at the version that read "
-            f"returns. If reads still refuse after {COMMIT_LANDING_TTL_SEC:g} seconds, the commit never "
-            "reached disk and a plain write() heals it."
+            f"returns. If reads still refuse after {COMMIT_LANDING_TTL_SEC:g} seconds, follow the message "
+            "of that refusal: the bytes on disk can be another session's open edit, and a plain write() "
+            "takes the file from it."
         )
         self.path = path
         self.committed_version = committed_version
