@@ -121,19 +121,24 @@ every coordinator on it stopped. See
 
 What a 0.18.0 user can notice:
 
-- **With Postgres, the store's clock decides who is alive.** `/status` gives
-  `granted_at_unix_ts`, `last_heartbeat_unix_ts` and `reclaimed_at_unix_ts` by
-  the store's clock, no longer by the coordinator host's, and the operator view
-  adds `store_clock_unix_ts`, the time to compare them with. See
+- **With Postgres, the store's clock decides when a grant has gone stale.**
+  `/status` gives `granted_at_unix_ts`, `last_heartbeat_unix_ts` and
+  `reclaimed_at_unix_ts` by the store's clock, no longer by the coordinator
+  host's, and the operator view adds `store_clock_unix_ts`, the time to compare
+  them with. See
   [The store keeps the time](#the-store-keeps-the-time).
 - **With Postgres, a start whose sweep is off is refused.** Only the sweep ends
   the grant of an agent that went silent, so a `LifecycleConfig` with
   `sweep_interval_sec` at `0`, or with one of its three timeouts below `1`, gets
-  `BackendBindRefused` with cause `config`. With SQLite such a start serves, as
-  before.
+  `BackendBindRefused` with cause `config`. So does one with any of the four
+  not finite. With SQLite such a start serves, as before.
 - **Sweep passes are no longer evenly spaced,** on either store. Each wait is
   drawn at random between half of `sweep_interval_sec` and all of it, so by
   default a pass comes 2.5 to 5 s after the last one, never later than before.
+- **With Postgres, a `CoordinatorService` you run yourself sweeps with
+  `enforce_liveness`.** `enforce_transient_timeouts` and
+  `enforce_stable_grant_timeouts` raise `LivenessSourceMismatch` there and end
+  nothing. The Postgres [Limits](#limits) show the call.
 - **A registry backend you write must say whose clock its times are on.** The
   [conformance kit](#backend-conformance-kit) now fails a class that declares
   no `liveness_record`.
@@ -175,7 +180,8 @@ workspaces on the store through these steps together:
 
 4. **Take a dump of the store,** as under
    [The workspace pin](#the-workspace-pin), "Moving or restoring a store". It
-   is the only way back.
+   is the only way back: to go back, restore it as described there and install
+   the release you ran before in every workspace.
 
 5. **Render the script and apply it as the owner,** whole and in one
    transaction, for the schema and the login the store was provisioned with:
@@ -190,6 +196,15 @@ workspaces on the store through these steps together:
 
    A failure anywhere leaves the store as it was, and a second run changes
    nothing. Never split the script, and never send it with parameters.
+
+   A script that prints nothing and does not end is waiting for another
+   session, usually an earlier run that was never committed. As the
+   administrator, this names the session to look at, in `blocked_by`:
+
+   ```sql
+   SELECT pid, pg_blocking_pids(pid) AS blocked_by FROM pg_stat_activity
+    WHERE cardinality(pg_blocking_pids(pid)) > 0;
+   ```
 
 6. **Start again.** The next start of each workspace serves from the upgraded
    store. There is no step back: an earlier release refuses it.
@@ -4569,10 +4584,12 @@ The upgrade keeps every row and the store's id. A store that a later release
 upgraded is refused too: upgrade this package. So is a store that lacks a
 function this release calls. A store provisioned from an unreleased
 development build can pass with function bodies that differ under the same
-names. For both, apply the same script by the same steps: it puts back each
-missing function and replaces every function's body, on a store already at
-version 3 too. On a development store whose functions take other parameters it
-fails and changes nothing; only a new store helps there. Provisioning is no
+names. For both, apply the same script by the same steps: it replaces every
+function's body and puts back a missing function, on a store already at version
+3 too. It needs two functions to start, `schema_version` and `commit_cas`, and
+cannot put those back. On a development store that lacks a table of its version,
+or whose functions differ in parameter names, defaults or result, it fails and
+changes nothing; only a new store helps there. Provisioning is no
 substitute for an upgrade: it makes a new store with a new id, so every
 workspace pinned to the old one is then refused `store_refused` (see
 [The workspace pin](#the-workspace-pin)): drain each one and remove its pin,
@@ -4622,12 +4639,24 @@ restored with `psql` or `pg_restore`, keeps the store's id, so a workspace
 pinned to the original starts on the copy. Before the dump, drain every
 workspace pinned to the store (`agent-coherence-coordinator
 --prepare-for-migration` in each), and start none of them until the copy is
-selected. Restore under the same schema name into an empty database where the
-owner role and the coordinator's login exist, and retire the original. Never serve from both
-copies: a start on either passes the check, and each would hold what the other
-does not. A restore also takes the coordination state back to the dump: what
-was recorded after it is gone. To read a store's id, run this as the
-coordinator's login, with your schema's name:
+selected. The coordinator's login cannot read every table, so dump as the
+administrator, with your database and schema:
+
+```bash
+pg_dump -d coherence -n ccs -f ccs-store.sql
+```
+
+Restore under the same schema name into an empty database where the owner role
+and the coordinator's login exist, and retire the original:
+
+```bash
+psql -d coherence_restored -v ON_ERROR_STOP=1 --single-transaction -f ccs-store.sql
+```
+
+Never serve from both copies: a start on either passes the check, and each would
+hold what the other does not. A restore also takes the coordination state back
+to the dump: what was recorded after it is gone. To read a store's id, run this
+as the coordinator's login, with your schema's name:
 
 ```sql
 SELECT replace(commit_token, '-', '') FROM <schema>.artifacts
@@ -4671,7 +4700,7 @@ Where the refusal reaches you:
 
 | `cause` | When | What to do |
 |---|---|---|
-| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; the password file breaks a rule; or the coordinator's settings leave no sweep to end the grant of an agent that went silent (`sweep_interval_sec` is `0`, or `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or `grant_max_hold_sec` is below `1`) | Fix what the line names. For the sweep, in the `LifecycleConfig` of whatever starts the coordinator, set `sweep_interval_sec` above `0` and each of the three to `1` or more. |
+| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; the password file breaks a rule; or the coordinator's settings leave no sweep to end the grant of an agent that went silent (`sweep_interval_sec` is `0`, or `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or `grant_max_hold_sec` is below `1`, or one of the four is not finite) | Fix what the line names. For the sweep, in the `LifecycleConfig` of whatever starts the coordinator, set `sweep_interval_sec` above `0` and each of the three to `1` or more, all finite. |
 | `driver_missing` | Postgres is selected and the driver is not installed | `pip install "agent-coherence[coherent-row]"` |
 | `state_log` | A coordinator you build in your own process with a state-log sink while Postgres is selected: the Postgres store feeds no state log | Build it without the sink, or unset `CCS_REGISTRY_URL`. |
 | `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres | Set the variables, or [switch back to SQLite](#switching-stores). |
@@ -4751,8 +4780,9 @@ time the coordinator sends, and the sweep asks the store which grants are due
 and has it judge each one by that clock. So a coordinator on a host whose clock
 is wrong, or is set while it runs, neither ends the grant of an agent that is
 still sending requests nor keeps that of one that stopped. The times in the
-operator view of `/status` are the store's too, with the store's time now
-beside them in `store_clock_unix_ts`; see
+operator view of `/status` are the store's too, except a handoff's
+`created_at_unix_ts`, which is the coordinator's. The store's time now is beside
+them in `store_clock_unix_ts`; see
 [Reading when the sweep will reclaim a grant](#reading-when-the-sweep-will-reclaim-a-grant).
 
 - **The coordinator still runs the sweep.** The store ends nothing by itself.
@@ -4763,9 +4793,14 @@ beside them in `store_clock_unix_ts`; see
   with SQLite.
 - **The server's own clock is trusted.** If it jumps, every age jumps with it:
   forward, live grants can end early; back, silent ones are kept longer.
-- **Some comparisons still use the coordinator's clock,** such as how long
-  after a commit its bytes may still be on their way to disk, and the times in
-  its own messages.
+- **Some comparisons still use the coordinator's clock:** the lease and the
+  longest age of a [snapshot session](#multi-artifact-snapshot-sessions), and
+  how long after a commit its bytes may still be on their way to disk. So a
+  clock there that jumps ahead by a session's lease ends the sessions that send
+  nothing before the next pass.
+- **The coordinator's own messages carry its own time.** In a "Concurrent edit
+  detected" note, "detected at" is the coordinator's time and "since" is the
+  store's.
 
 ### What keeps using SQLite or memory
 
@@ -4841,7 +4876,17 @@ beside them in `store_clock_unix_ts`; see
   running coordinator checks neither. On a service of your own over the Postgres
   binding, run the sweep with `enforce_liveness`: `enforce_transient_timeouts`
   and `enforce_stable_grant_timeouts` judge by the caller's clock and raise
-  `LivenessSourceMismatch` there.
+  `LivenessSourceMismatch` there. With the coordinator's default timeouts, one
+  pass is:
+
+  ```python
+  from ccs.coordinator.registry_protocol import LivenessThresholds
+
+  service.enforce_liveness(
+      current_tick=int(time.time()),  # needed, and not used on Postgres
+      thresholds=LivenessThresholds(transient_timeout=60, heartbeat_timeout=600, max_hold=1800),
+  )
+  ```
 
 ## BYO substrate bindings (`CoherentRow`, `CoherentObject`)
 

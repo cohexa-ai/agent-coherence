@@ -4557,7 +4557,8 @@ class CoordinatorService:
         return signals
 
     def record_heartbeat(self, *, agent_id: UUID, now_tick: int) -> None:
-        """Record an agent's heartbeat tick (R12: max(prev, incoming))."""
+        """Record an agent's heartbeat: ``now_tick`` as max(prev, incoming), or
+        the store's own time on a registry whose store keeps it."""
         if now_tick < 0:
             raise ValueError("now_tick must be >= 0")
         self.registry.record_heartbeat(agent_id, now_tick)

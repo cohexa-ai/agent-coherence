@@ -59,16 +59,17 @@ to 3. Nothing upgrades it for you, and a start on an older store is refused
 workspace on the store, drain each one with `agent-coherence-coordinator
 --prepare-for-migration`, check that no coordinator is still connected, take a
 dump, then apply the script `render_upgrade_sql` renders, as the store's owner.
-There is no step back: an earlier release refuses the upgraded store. The
-guide's [Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
+An earlier release refuses the upgraded store, so the dump is the only way
+back. The guide's
+[Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
 gives each command. The same script takes a store from 0.17.x. A workspace on
 the default SQLite store needs no migration.
 
 ### Added
 
-- **On Postgres, the store's clock decides which agents are alive.** The store
-  stamps each heartbeat, grant and reclaim with its own clock and judges each
-  grant the sweep ends by it, so a coordinator host whose clock is wrong
+- **On Postgres, the store's clock decides which grants have gone stale.** The
+  store stamps each heartbeat, grant and reclaim with its own clock and judges
+  each grant the sweep ends by it, so a coordinator host whose clock is wrong
   neither ends the grant of an agent that is still sending requests nor keeps
   that of one that stopped. The operator view of `/status` carries the store's
   time in a new key, `store_clock_unix_ts`: compare the grant and heartbeat
@@ -78,14 +79,16 @@ the default SQLite store needs no migration.
   has the limits.
 - **`render_upgrade_sql` upgrades a Postgres store from any earlier schema
   version in one run**, in one transaction, keeping every row and the store's
-  id. It refuses, changing nothing, a caller that does not own the schema and a
-  login the store was not provisioned for, and it replaces every function, so
-  it also repairs a store that lacks one. A second run changes nothing.
+  id. It refuses, changing nothing, a caller that does not own the schema, a
+  login the store was not provisioned for and a store that lacks a table of its
+  version. It replaces every function, so it also repairs a store that lacks
+  one, other than `schema_version` or `commit_cas`. A second run changes
+  nothing.
 - **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
   registry's times are on:** the two passes there were, on a registry that
-  keeps its callers' ticks, or the store's own sweep. On the Postgres registry,
-  `enforce_transient_timeouts` and `enforce_stable_grant_timeouts` now raise
-  `LivenessSourceMismatch` (new in `ccs.core.exceptions`) and sweep nothing.
+  keeps its callers' ticks, or the store's own sweep. It takes the three
+  timeouts as `thresholds`, a `LivenessThresholds` from
+  `ccs.coordinator.registry_protocol`.
 - **The conformance kit checks whose clock a backend's times are on.** A
   registry class states it in the class attribute `liveness_record`, and
   `assert_declared_liveness_source_matches_contract` checks the class against
@@ -149,9 +152,14 @@ the default SQLite store needs no migration.
 - **A start that selects Postgres is refused when its settings leave no sweep**
   (`BackendBindRefused`, cause `config`): `sweep_interval_sec` is `0`, or
   `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or
-  `grant_max_hold_sec` is below `1`. Only the sweep ends the grant of an agent
-  that went silent. Set the interval above `0` and each of the three to `1` or
-  more. Such a start still serves on SQLite.
+  `grant_max_hold_sec` is below `1`, or one of the four is not finite. Only the
+  sweep ends the grant of an agent that went silent. Set the interval above `0`
+  and each of the three to `1` or more. Such a start still serves on SQLite.
+- **On the Postgres registry, `enforce_transient_timeouts` and
+  `enforce_stable_grant_timeouts` raise `LivenessSourceMismatch`** (new in
+  `ccs.core.exceptions`) and sweep nothing: they judge by the caller's clock.
+  A `CoordinatorService` you run yourself on that registry calls
+  `enforce_liveness` instead.
 - **On Postgres, `granted_at_unix_ts`, `last_heartbeat_unix_ts` and
   `reclaimed_at_unix_ts` in `/status`, and `at_tick` in a refused commit's
   reason, are the store's clock**, where they were the coordinator host's. So is
@@ -161,6 +169,9 @@ the default SQLite store needs no migration.
   `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
   that started together do not keep reading one store together. A pass is never
   later than before.
+- **The provisioning and upgrade scripts for a Postgres store set their
+  transaction's `search_path` to `pg_catalog`,** so a name they do not qualify
+  is found there whatever the session's own path is.
 
 ### Fixed
 

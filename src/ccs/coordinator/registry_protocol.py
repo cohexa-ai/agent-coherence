@@ -690,8 +690,9 @@ def acquire_by_deadline(lock: Any, deadline: float | None) -> None:
 
 #: ``status_snapshot``'s grant detail (#187): each pair's recorded grant tick,
 #: ``{artifact_id: {agent_id: granted_at_tick}}``, then each agent's last
-#: heartbeat tick, ``{agent_id: last_tick}``. Both are ticks as their writers
-#: recorded them: whole unix seconds on the HTTP coordinator.
+#: heartbeat tick, ``{agent_id: last_tick}``. Both are as the registry stamped
+#: them, from its callers' ticks or its store's clock: whole unix seconds on
+#: the HTTP coordinator.
 GrantDetail: TypeAlias = tuple[dict[UUID, dict[UUID, int]], dict[UUID, int]]
 
 

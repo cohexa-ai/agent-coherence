@@ -331,8 +331,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "record_heartbeat",
         MemberClass.INDEPENDENT,
         "base",
-        "Records a grant-holder's liveness tick (max(prev, incoming)). A liveness "
-        "INPUT the same-lock sweep reads, but written on its own outside any "
+        "Records that an agent is alive: the caller's tick, as max(prev, incoming), "
+        "where liveness_record says the registry keeps its callers' ticks, or the "
+        "backend's own time where it says the backend keeps the time. A liveness "
+        "INPUT the sweep reads, but written on its own outside any "
         "atomic mutation — individually durable, not part of the boundary. Its "
         "authoritative-source obligation is R18, not atomicity.",
     ),
