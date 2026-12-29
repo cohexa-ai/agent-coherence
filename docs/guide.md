@@ -107,6 +107,48 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 ---
 
+## Upgrading from 0.17.1
+
+This release keeps registry schema 11 and Postgres store schema 2, so a 0.17.1
+store opens as it is and needs no migration. Upgrade the coordinator and its
+clients together, and pair it with plugin 0.8.1. Coming from 0.17.0, read
+[Upgrading from 0.17.0](#upgrading-from-0170) as well; from 0.16.1 or earlier,
+read [Upgrading from 0.16.1](#upgrading-from-0161) first and back up
+`.coherence/`.
+
+What a 0.17.1 user can notice:
+
+- **A committed policy file is read only up to 64 KiB.** A `tracked.yaml`,
+  `ignored.yaml` or `strict_mode.yaml` past that, or past the alias and `%TAG`
+  bounds, loads as no entries and counts as one rejected pattern. Check the
+  rejected count on the Policy line of `agent-coherence-status` after
+  upgrading.
+- **Gates hold on a file whose content was never recorded.** `gate()`,
+  `check_fence()` and `swg_gate` hold with `hold_cause`
+  `content_claim_absent` until the file is written through the coordinator.
+  Against a Python coordinator from before 0.17.0 they hold on every file, so
+  restart a running coordinator on this version when you upgrade its clients.
+- **The next hashed read records a file's content.** A file first met without
+  a hash, such as one a Bash command read, now has its content recorded by the
+  next read that sends one. A later change made outside the coordinator is
+  then reported, and in strict mode `write_cas()`, `write_cas_at()`, a
+  one-file `atomic_publish()` and `swg_write_cas` refuse it.
+- **A workspace restore ends the reads of the files it writes.** A session
+  that had read such a file reads it again before its next edit. A restore
+  store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended`.
+- **A `CoherentVolume` write keeps the file's permission bits.** It fails,
+  leaving the file as it was, when it cannot read or set them.
+- **The S3 bucket policy `conditional_write_bucket_policy` emits has
+  changed.** If you applied it, regenerate it and the writer IAM policy, as the
+  [walkthrough](usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  shows.
+
+The [CHANGELOG](../CHANGELOG.md) has the full upgrade note and every change,
+including the Security entries.
+
+---
+
 ## Upgrading from 0.17.0
 
 This release keeps registry schema 11, so a 0.17.0 store opens as it is and
@@ -1331,7 +1373,9 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+**`v0.18.0` released — `gate()` takes an idempotency key, gates hold on a file whose content was never recorded, and an agent no longer keeps reading content that has since changed.** `gate(..., idempotency_key=, payload_digest=)` returns the key's record, and runs the effect only under a durable record begun before it, so a retry under the same key is told what the key holds. `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it. `agent-coherence-action-lookback` counts past actions that fired after a declared input changed between decision and fire. Agents no longer keep reading, or building on, an old copy after a write raises, when threads share an agent, or after a workspace restore. A committed policy file is read only up to 64 KiB. The registry schema is unchanged; see [Upgrading from 0.17.1](#upgrading-from-0171).
+
+This builds on 0.17.1: **`v0.17.1` — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
 
 This builds on 0.17.0:
 

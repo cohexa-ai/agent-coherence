@@ -4,9 +4,16 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
-## [Unreleased]
+## [0.18.0] - 2026-12-29
 
-**Upgrade note:** the Python coordinator now reads a committed policy file
+**`gate()` takes an idempotency key and returns that key's record; `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it; `agent-coherence-action-lookback` counts past actions that fired after an input changed; and a write that raises, threads that share an agent, or a workspace restore no longer leave an agent reading, or building on, content that has since changed.**
+
+**Upgrade note:** the registry schema is unchanged (11), and so is the Postgres
+store's (2), so a 0.17.1 store opens as it is and needs no migration. From
+0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/`
+before the first start. Upgrade the coordinator and its clients together, and
+pair this release with plugin 0.8.1, which reads policy files with the same
+bounds. The Python coordinator now reads a committed policy file
 (`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
 64 KiB (65536 bytes). A larger file loads as no entries and counts as one
 rejected pattern naming it. So does a file whose text is longer than 65536
@@ -52,6 +59,27 @@ Claude Code plugin runs by default, which reports no ownership generation; no
 write and no restart clears that. Against both, `gate()` and `check_fence()`
 hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
 `owner_generation` that `swg_read` returns there with `missing_comparand`.
+Also check these, where they apply to you (each is under **Fixed**):
+
+- A file first met without a hash, such as one a Bash command read, now has
+  its content recorded by the next read that sends one. From then on, a change
+  made to it outside the coordinator is reported, and in strict mode
+  `write_cas()`, `write_cas_at()`, a one-file `atomic_publish()` and
+  `swg_write_cas` refuse it.
+- A volume class of your own passed to `gate()` or `check_fence()` must keep
+  `_last_read_unrecorded`.
+- A restore store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended` on
+  `set_workspace_checkpoint_member_restore`. A repeated
+  `POST /workspace/restore/register` can answer with `invalidated` above 0.
+- A write through `CoherentVolume` keeps the file's permission bits, and fails,
+  leaving the file as it was, when it cannot read or set them.
+- `agent-coherence-migrate-rules --apply` exits `2`, changing nothing, when its
+  lock file's name is a link or when the new settings file cannot be given the
+  old one's permission bits.
+- After a write raises, the other agents' copies are dropped, so their next
+  read fetches. While a `state_log` or `content_audit_log` callback keeps
+  raising, that read can raise too, where it used to answer from the old copy.
 
 ### Added
 
