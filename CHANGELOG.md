@@ -112,8 +112,8 @@ Also check these, where they apply to you (each is under **Fixed**):
   [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
   do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
-  declared input changed between decision and fire.** It is step 0 of the
-  evaluation runbook. It reads two CSV exports, fired actions and input
+  declared input changed between decision and fire.** It reads two CSV
+  exports, fired actions and input
   changes, and prints one JSON report of counts: actions that fired after a
   declared input changed, by input; actions with no declared input changed;
   "cannot tell" by reason wherever a timestamp or the change history cannot

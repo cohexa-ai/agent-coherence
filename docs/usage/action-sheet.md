@@ -1,7 +1,7 @@
 # Action sheet
 
 Fill in one sheet for each action before you run
-`agent-coherence-action-lookback`, step 0 of the evaluation runbook. The sheet
+`agent-coherence-action-lookback`. The sheet
 records what the run needs: which inputs to declare, where each one's history
 lives and over what span, and what the export's times mean. Keep it with the
 run's report. The guide's
