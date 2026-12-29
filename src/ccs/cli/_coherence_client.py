@@ -469,10 +469,12 @@ def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
     NO cert-verification off-switch — ``CERT_NONE`` / ``check_hostname=False`` is
     unrepresentable through any parameter (the footgun rule).
 
-    - ``create_default_context`` (secure defaults on 3.11+: ``CERT_REQUIRED`` +
-      ``check_hostname`` + ``VERIFY_X509_STRICT``); with ``cadata`` from an
-      exclusive private-CA bundle when ``ca_file`` is given, else the system
-      trust store.
+    - ``create_default_context`` (secure defaults: ``CERT_REQUIRED`` +
+      ``check_hostname``, and ``VERIFY_X509_STRICT`` from Python 3.13 on); with
+      ``cadata`` from an exclusive private-CA bundle when ``ca_file`` is given,
+      else the system trust store.
+    - ``ca_file`` may hold only certificate-authority certificates. Anything else
+      in it is a server's own certificate, trusted without an authority.
     - The TLS floor is pinned to 1.2 explicitly (do not rely on the default).
     - ``OP_NO_RENEGOTIATION`` is intentionally NOT set (mTLS forward-compat).
     - Hardening invariant asserted: if ``check_hostname`` or ``CERT_REQUIRED``
@@ -490,6 +492,15 @@ def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
             f"({exc})",
             path=ca_file,
         ) from exc
+
+    stored = ctx.cert_store_stats()
+    if ca_file and stored["x509"] != stored["x509_ca"]:
+        raise TlsConfigError(
+            f"CCS_REMOTE_CA_FILE {ca_file!r} holds a certificate that is not a certificate "
+            "authority; it must hold only the CA that signed the coordinator's certificate, "
+            "never that certificate itself",
+            path=ca_file,
+        )
 
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     # IP-literal endpoints: OpenSSL matches IP SANs natively; disabling the
@@ -1371,7 +1382,42 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._refuse(req, fp, code, msg, headers)
 
 
-def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirector:
+def refuse_served_authority(host: str, served: bytes | None, context: ssl.SSLContext) -> None:
+    """Refuse a coordinator that presents a certificate the CA file holds:
+    ``served`` is its DER, ``context`` one that :func:`build_tls_context` built
+    from a CA file. That file names who vouches for the coordinator, and a
+    certificate in both places vouches for itself."""
+    if served in context.get_ca_certs(binary_form=True):
+        raise TlsVerificationFailed(
+            host, "the coordinator presented a certificate that the CA file itself holds, not one its CA signed"
+        )
+
+
+class _PrivateCaConnection(http.client.HTTPSConnection):
+    """An https connection that sends nothing to a coordinator presenting a
+    certificate from its own CA file (:func:`refuse_served_authority`)."""
+
+    def __init__(self, host: str, *, context: ssl.SSLContext, **kwargs: Any) -> None:
+        super().__init__(host, context=context, **kwargs)
+        self._ca_context = context
+
+    def connect(self) -> None:
+        super().connect()
+        refuse_served_authority(self.host, self.sock.getpeercert(binary_form=True), self._ca_context)
+
+
+class _PrivateCaHandler(urllib.request.HTTPSHandler):
+    """The https handler for an endpoint with a CA file."""
+
+    def __init__(self, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._ca_context = context
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_PrivateCaConnection, req, context=self._ca_context)
+
+
+def _build_opener(https_handler: urllib.request.HTTPSHandler | None) -> urllib.request.OpenerDirector:
     """A private opener that goes straight to the endpoint and refuses every 3xx.
 
     Assembled by hand, not with ``urllib.request.build_opener``: that adds a
@@ -1392,9 +1438,9 @@ def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirect
     secured the link to; a proxy is a hop that neither ``CCS_REMOTE_INSECURE``
     nor https verification covers.
 
-    An ``HTTPSHandler`` is added only for ``context``, the verified-TLS context
-    from :func:`build_tls_context`. Without one there is no https handler at all,
-    so an https request cannot fall back to a default context: it fails as an
+    ``https_handler`` must carry a verified-TLS context from
+    :func:`build_tls_context`. Without one there is no https handler at all, so
+    an https request cannot fall back to a default context: it fails as an
     unknown URL type.
     """
     handlers: list[urllib.request.BaseHandler] = [
@@ -1404,8 +1450,8 @@ def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirect
         _NoRedirectHandler(),
         urllib.request.HTTPErrorProcessor(),
     ]
-    if context is not None:
-        handlers.append(urllib.request.HTTPSHandler(context=context))
+    if https_handler is not None:
+        handlers.append(https_handler)
     opener = urllib.request.OpenerDirector()
     for handler in handlers:
         opener.add_handler(handler)
@@ -1452,8 +1498,8 @@ def _get_shared_opener(*, system_tls: bool) -> urllib.request.OpenerDirector:
         with _SHARED_OPENERS_LOCK:
             opener = _shared_openers.get(system_tls)
             if opener is None:
-                context = build_tls_context() if system_tls else None
-                opener = _shared_openers[system_tls] = _build_opener(context)
+                handler = urllib.request.HTTPSHandler(context=build_tls_context()) if system_tls else None
+                opener = _shared_openers[system_tls] = _build_opener(handler)
     return opener
 
 
@@ -1466,7 +1512,7 @@ def _execute(req: urllib.request.Request) -> dict[str, Any]:
             # Built per request, never shared: build_tls_context re-validates
             # and re-reads the CA bundle each time, so a swapped, loosened or
             # rotated trust anchor is caught by the very next request.
-            opener = _build_opener(build_tls_context(ca_file))
+            opener = _build_opener(_PrivateCaHandler(build_tls_context(ca_file)))
         else:
             opener = _get_shared_opener(system_tls=True)
     else:

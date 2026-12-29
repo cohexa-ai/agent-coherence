@@ -60,7 +60,7 @@ from ccs.core.exceptions import (
     TlsVerificationFailed,
 )
 from tests.coherence_link_helpers import call_beside_fifo
-from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, issue, requires_openssl, server_extensions
+from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, Issued, issue, requires_openssl, server_extensions
 
 # ===========================================================================
 # Pure-function tests (no sockets) — always run.
@@ -500,6 +500,96 @@ class TestHttpsRequestPath:
             assert srv.handler_cls.seen_authorizations == []
         finally:
             srv.shutdown()
+
+
+def _own_authority(directory: Path) -> Issued:
+    """A server certificate that signs itself and may sign others: every check
+    the ``ssl`` module makes accepts it when it is also the trust anchor."""
+    return issue(
+        directory,
+        "own",
+        [
+            "subjectKeyIdentifier=hash",
+            "authorityKeyIdentifier=keyid:always",
+            "basicConstraints=critical,CA:TRUE",
+            "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+    )
+
+
+def _pem_file(path: Path, *certificates: Issued) -> str:
+    path.write_bytes(b"".join(certificate.cert.read_bytes() for certificate in certificates))
+    path.chmod(0o644)
+    return str(path)
+
+
+@requires_openssl
+class TestTheCaFileHoldsTheAuthorityOnly:
+    """The CA file may hold only certificate-authority certificates, and the
+    certificate the server presents must not be one of them."""
+
+    @staticmethod
+    def _get(served: Issued, ca_file: str, seen: list[str | None]) -> None:
+        """One request to a server presenting ``served``, which adds the
+        ``Authorization`` it sees to ``seen``."""
+        srv = _start_tls_server(
+            _CertBundle(ca_pem=Path(ca_file), server_cert=served.cert, server_key=served.key),
+            _make_handler_class(),
+        )
+        endpoint = CoordinatorEndpoint(
+            port=srv.port, bearer="s3cr3t", host="127.0.0.1", scheme="https", ca_file=ca_file
+        )
+        try:
+            cc.get(endpoint, "/status")
+        finally:
+            srv.shutdown()
+            seen.extend(srv.handler_cls.seen_authorizations)
+
+    @pytest.mark.parametrize("beside_a_ca", [False, True])
+    def test_a_server_certificate_in_the_ca_file_is_refused(self, tmp_path: Path, beside_a_ca: bool) -> None:
+        pinned = issue(tmp_path, "pinned", ["basicConstraints=critical,CA:FALSE", "subjectAltName=IP:127.0.0.1"])
+        authorities = [issue(tmp_path, "ca", CA_EXTENSIONS)] if beside_a_ca else []
+        ca_file = _pem_file(tmp_path / "bundle.pem", *authorities, pinned)
+        seen: list[str | None] = []
+        with pytest.raises(TlsConfigError) as refused:
+            self._get(pinned, ca_file, seen)
+        assert refused.value.path == ca_file
+        assert repr(ca_file) in str(refused.value)
+        assert seen == []
+
+    @pytest.mark.parametrize("beside_a_ca", [False, True])
+    def test_a_server_that_presents_its_own_authority_is_refused(self, tmp_path: Path, beside_a_ca: bool) -> None:
+        own = _own_authority(tmp_path)
+        authorities = [issue(tmp_path, "ca", CA_EXTENSIONS)] if beside_a_ca else []
+        seen: list[str | None] = []
+        with pytest.raises(TlsVerificationFailed) as refused:
+            self._get(own, _pem_file(tmp_path / "bundle.pem", *authorities, own), seen)
+        assert refused.value.host == "127.0.0.1"
+        assert seen == []
+
+    @pytest.mark.parametrize("extra", ["none", "another_ca", "the_ca_again", "an_unrelated_server_authority"])
+    def test_a_certificate_the_ca_signed_is_accepted(self, tmp_path: Path, extra: str) -> None:
+        ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+        beside = {
+            "none": lambda: [],
+            "another_ca": lambda: [issue(tmp_path, "other", CA_EXTENSIONS)],
+            "the_ca_again": lambda: [ca],
+            "an_unrelated_server_authority": lambda: [_own_authority(tmp_path)],
+        }[extra]()
+        server = issue(tmp_path, "server", server_extensions(), issuer=ca)
+        seen: list[str | None] = []
+        self._get(server, _pem_file(tmp_path / "bundle.pem", *beside, ca), seen)
+        assert seen == ["Bearer s3cr3t"]
+
+    def test_a_server_that_sends_its_intermediate_is_accepted(self, tmp_path: Path) -> None:
+        ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+        intermediate = issue(tmp_path, "intermediate", CA_EXTENSIONS, issuer=ca)
+        server = issue(tmp_path, "server", server_extensions(), issuer=intermediate)
+        chain = Issued(Path(_pem_file(tmp_path / "chain.pem", server, intermediate)), server.key)
+        seen: list[str | None] = []
+        self._get(chain, str(ca.cert), seen)
+        assert seen == ["Bearer s3cr3t"]
 
 
 @requires_openssl

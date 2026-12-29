@@ -1740,8 +1740,8 @@ class TlsVerificationFailed(CoherenceError):
 
     Raised when a verified-TLS request fails certificate validation — a wrong /
     untrusted signing CA, a hostname/IP-SAN mismatch (e.g. a DNS-only cert on an
-    IP-literal endpoint), an expired cert, or any other
-    :class:`ssl.SSLCertVerificationError`. The client *always* verifies (there is
+    IP-literal endpoint), an expired cert, a cert that the client's CA file itself
+    holds, or any other :class:`ssl.SSLCertVerificationError`. The client *always* verifies (there is
     no insecure ``https`` mode), so this fails LOUD and CLOSED: the bearer is NOT
     retried over plaintext and no request body reaches the peer — the handshake
     dies before the HTTP exchange. Distinct from :class:`CoordinatorUnavailable`
@@ -1767,7 +1767,8 @@ class TlsConfigError(CoherenceError):
     path that is missing, unreadable, a symlink (refused without being followed —
     a swapped trust anchor is the same attack class as a swapped bearer file), not
     a regular file (a FIFO, socket, device or directory, refused without being
-    read), group/world-*writable*, empty of certificate text, or not ASCII PEM.
+    read), group/world-*writable*, empty of certificate text, not ASCII PEM, or
+    holding a certificate that is not a certificate authority.
     For a coordinator, the certificate or key file fails the same checks, the key
     can be read by group or others, belongs to another certificate or needs a
     passphrase, or the certificate is self-signed. Fails CLOSED with an actionable
