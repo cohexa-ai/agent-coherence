@@ -1799,10 +1799,17 @@ _KEYS_A_RESTART_STRANDS = (
 _SETTLE_FIRST = (
     "Before you report, call swg_effect_settle once for each effect key whose begin here was admitted and "
     "that you have not settled, if you know its outcome and no other caller of this server may hold it: a "
-    "coordinator that was only slow still records it, and one that is gone changes nothing. Then, with a key "
-    "to settle or without one, call swg_status: if it answers coordinator=on and a per_path that is not null, "
-    "the coordinator was only slow: report that, and that no restart is needed for it, since a restart would "
+    "coordinator that was only slow still records it, and one that is gone changes nothing. Then, whatever "
+    "those settles answer, and with no key to settle too, call swg_status: if it answers coordinator=on and a "
+    "per_path that is not null, the coordinator was only slow: report that, and that no restart is needed for it, since a restart would "
     "strand the other callers' keys. Never fire under a key you settled after durable=true."
+)
+#: FROZEN: the same check in a settle's own refusal. That settle was never sent.
+_SETTLE_ONCE_MORE_IF_SLOW = (
+    "Before you report, call swg_status: if it answers coordinator=on and a per_path that is not null, the "
+    "coordinator was only slow: send this settle once more, unless you already have, and follow its answer; if "
+    "it is refused this way again, report the key. Report too that no restart is needed for it, since a restart "
+    "would strand the keys this server began."
 )
 _RESTARTS = {
     "coordinator-gone": CoordinatorUnreachable("gone"),
@@ -1848,7 +1855,7 @@ def test_a_settle_refused_before_a_restart_still_says_to_stop_and_report() -> No
 
     _assert_in_order(effect_deny_result(gone, "settle").structuredContent["next_step"], (
         "Stop: this server got no usable answer", "Do not write the managed files by any other route",
-        "they must restart this MCP server", _KEYS_A_RESTART_STRANDS,
+        "they must restart this MCP server", _SETTLE_ONCE_MORE_IF_SLOW, _KEYS_A_RESTART_STRANDS,
     ))
     for verb in ("begin", "settle"):
         assert "report it to your user or host" in effect_deny_result(refused, verb).structuredContent["next_step"]

@@ -9378,11 +9378,13 @@ write the managed files by any other route, and to report that the server must
 be restarted. Before that report, unless the refused call was itself a
 `swg_effect_settle`, the agent settles once each effect key it began whose
 outcome it knows and that no other caller of the server may hold: a coordinator
-that was only slow still records it. Then, with a key to settle or without one,
-it calls `swg_status`: when that answers `coordinator` `on` and a `per_path`
-that is not `null`, the coordinator was only slow and no restart is needed for
-it, which the agent reports instead; after a `swg_write` it also calls
-`swg_release` on the path last, since the write may have taken its write grant.
+that was only slow still records it. Then, whatever those settles answer and
+with no key to settle too, it calls `swg_status`: when that answers
+`coordinator` `on` and a `per_path` that is not `null`, the coordinator was only
+slow and no restart is needed for it, which the agent reports instead. A
+`swg_effect_settle` that was itself refused this way is then sent once more;
+after a `swg_write` the agent also calls `swg_release` on the path last, since
+the write may have taken its write grant.
 Nothing is fired under a key settled after a begin that answered `durable`
 `true`. The restarted server cannot settle the keys the old one began, so the report names each key left unsettled,
 whether the agent fired it and what it knows of the outcome; after the restart

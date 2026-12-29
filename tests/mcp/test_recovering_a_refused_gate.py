@@ -416,6 +416,33 @@ def test_a_settle_sent_after_a_read_that_timed_out_is_recorded_and_the_server_wo
     assert _do_read(server, config, _FIRST).isError is False
 
 
+def test_a_settle_that_was_never_sent_is_recorded_when_it_is_sent_once_more(
+    connect: Callable[[], CoherentVolume], config: SessionConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settle answers ``coordinator_unavailable`` only when it never left, so
+    sending it again cannot settle twice. A restart instead would leave the key
+    to a reconciler, although the coordinator answers."""
+    server = connect()
+    assert _begin(server, config, _KEY, "charge 100") == "unknown"
+    real_post = coherent_volume_module._coordinator_post
+    busy = iter([True])
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        if path == "/hooks/effect-settle" and next(busy, False):
+            raise CoordinatorUnavailable("connection refused", never_sent=True)
+        return real_post(endpoint, path, payload, **kwargs)
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+    settle = EffectSettleCall(_KEY, "confirmed", "receipt 42")
+
+    refused = _do_effect_settle(server, settle).structuredContent
+    status = _do_status(server, config).structuredContent
+
+    assert (refused["reason"], status["coordinator"]) == ("coordinator_unavailable", "on")
+    assert "send this settle once more, unless you already have" in refused["next_step"]
+    assert _do_effect_settle(server, settle).structuredContent["state"] == "confirmed"
+
+
 def test_a_coordinator_that_is_gone_does_not_answer_the_status_as_a_slow_one_does(
     connect: Callable[[], CoherentVolume], config: SessionConfig, workspace: Path
 ) -> None:

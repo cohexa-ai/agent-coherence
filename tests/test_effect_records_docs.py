@@ -650,9 +650,10 @@ def test_the_guide_says_what_a_restart_does_to_open_effect_keys(guide: str) -> N
     assert (
         "Before that report, unless the refused call was itself a `swg_effect_settle`, the agent settles once each "
         "effect key it began whose outcome it knows and that no other caller of the server may hold: a coordinator "
-        "that was only slow still records it. Then, with a key to settle or without one, it calls `swg_status`: when "
-        "that answers `coordinator` `on` and a `per_path` that is not `null`, the coordinator was only slow and no "
-        "restart is needed for it, which the agent reports instead; after a `swg_write` it also calls `swg_release` "
+        "that was only slow still records it. Then, whatever those settles answer and with no key to settle too, it "
+        "calls `swg_status`: when that answers `coordinator` `on` and a `per_path` that is not `null`, the coordinator "
+        "was only slow and no restart is needed for it, which the agent reports instead. A `swg_effect_settle` that was "
+        "itself refused this way is then sent once more; after a `swg_write` the agent also calls `swg_release` "
         "on the path last, since the write may have taken its write grant. Nothing is fired under a key settled after a begin "
         "that answered `durable` `true`."
     ) in text

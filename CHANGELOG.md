@@ -208,10 +208,11 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   said so. When the coordinator is gone, `coordinator_unavailable` from every
   tool but `swg_effect_settle` now tells the agent to settle first each key
   whose outcome it knows, which a coordinator that was only slow still records,
-  and to name the others in its report. It then asks `swg_status`: when the
-  coordinator answers there, it was only slow, no restart is needed, and after a
-  `swg_write` the agent releases the path, whose write grant no restart gives
-  back. A refused session (`recover:
+  and to name the others in its report. The agent then asks `swg_status`: when
+  the coordinator answers there with its tracked paths, it was only slow and no
+  restart is needed. A `swg_effect_settle` refused this way is then sent once
+  more, and after a `swg_write` the agent releases the path, whose write grant no
+  restart gives back. A refused session (`recover:
   restart_session`) now carries a `next_step` with the same report, from every
   tool that can answer it. `effect_not_owner` says what to do when the key is
   already settled, when it is not, and when the server restarted.

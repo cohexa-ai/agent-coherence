@@ -168,8 +168,9 @@ COORDINATOR_UNREACHABLE_NEXT_STEP = (
 # A restarted server is a new session, and only the session that began an effect
 # key settles it. A coordinator that was only slow still records a settle
 # sent after this refusal, so the other tools' refusals ask for one first. The
-# settle tool's own refusal only reports: one that ordered another settle would
-# send the agent round again for the same key. The settle is for admitted keys
+# settle tool's own refusal does not: it asks for the same settle once more, and
+# only when the status answers, or the agent would go round again for the same
+# key. The settle is for admitted keys
 # alone: one of a key with no record answers effect_not_found, whose step
 # forbids a begin that would still be admitted. The status, and no settle's
 # answer, says whether the coordinator was only slow, since an agent may have
@@ -179,10 +180,10 @@ _SETTLE_BEFORE_THE_RESTART = (
     " Before you report, call swg_effect_settle once for each effect key whose begin here was "
     "admitted and that you have not settled, if you know its outcome and no other caller of this "
     "server may hold it: a coordinator that was only slow still records it, and one that is gone "
-    "changes nothing. Then, with a key to settle or without one, call swg_status: if it answers "
-    "coordinator=on and a per_path that is not null, the coordinator was only slow: report that, "
-    "and that no restart is needed for it, since a restart would strand the other callers' keys. "
-    "Never fire under a key you settled after durable=true."
+    "changes nothing. Then, whatever those settles answer, and with no key to settle too, call "
+    "swg_status: if it answers coordinator=on and a per_path that is not null, the coordinator was "
+    "only slow: report that, and that no restart is needed for it, since a restart would strand the "
+    "other callers' keys. Never fire under a key you settled after durable=true."
 )
 _KEYS_A_RESTART_STRANDS = (
     " The restarted server cannot settle an effect key this one began: name in the report each key "
@@ -197,7 +198,17 @@ _KEYS_A_RESTART_STRANDS = (
 COORDINATOR_GONE_NEXT_STEP = (
     COORDINATOR_UNREACHABLE_NEXT_STEP + _SETTLE_BEFORE_THE_RESTART + _KEYS_A_RESTART_STRANDS
 )
-COORDINATOR_GONE_FOR_SETTLE_NEXT_STEP = COORDINATOR_UNREACHABLE_NEXT_STEP + _KEYS_A_RESTART_STRANDS
+# This answer means that the settle never left, so it can be sent again. Once:
+# a coordinator that answers its status and takes no settle gets no third one.
+_SETTLE_ONCE_MORE_IF_SLOW = (
+    " Before you report, call swg_status: if it answers coordinator=on and a per_path that is not "
+    "null, the coordinator was only slow: send this settle once more, unless you already have, and "
+    "follow its answer; if it is refused this way again, report the key. Report too that no restart "
+    "is needed for it, since a restart would strand the keys this server began."
+)
+COORDINATOR_GONE_FOR_SETTLE_NEXT_STEP = (
+    COORDINATOR_UNREACHABLE_NEXT_STEP + _SETTLE_ONCE_MORE_IF_SLOW + _KEYS_A_RESTART_STRANDS
+)
 
 # The coordinator answered a read, or the volume's release of an earlier write
 # grant before a CAS or a reacquire (#401), with its failure envelope (#259) or
