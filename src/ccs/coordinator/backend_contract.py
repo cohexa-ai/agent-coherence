@@ -255,8 +255,12 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "commit_cas / invalidate / release_to_reader). It is the boundary's "
         "serialization + fail-shut "
         "seam: a watchdog-aborted mutation fails closed at the write lock instead "
-        "of landing as a phantom write. A backend re-homing the boundary must "
-        "provide the equivalent atomic-or-abort envelope. Its keyword-only "
+        "of landing as a phantom write. It orders the callers of one registry "
+        "and no others: on the Postgres registry it holds that registry's own "
+        "lock, and each call made inside it is a transaction of its own. So a "
+        "backend must provide the same envelope for its own callers, and must "
+        "decide inside one atomic step whatever has to hold against a writer "
+        "that uses another registry on the store. Its keyword-only "
         "deadline bounds the wait for that envelope (#238): past it the guard "
         "raises RegistryLockTimeout having run nothing, so a request-thread "
         "read answers without the registry instead of blocking on a peer's "
@@ -288,12 +292,21 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "atomic mutation loop of write/commit (to invalidate peers) and by the "
         "same-lock sweep to enumerate M/E holders and re-check single-writer. Its "
         "consistency with the concurrent grant transitions is what the boundary "
-        "serializes; a backend must serve it inside the same atomic step. "
+        "serializes: on the in-memory and SQLite registries the caller's "
+        "abort_guard hold does it. The Postgres registry answers this call in a "
+        "statement of its own and decides again under the artifact's anchor: "
+        "commit_cas reads the holders there, and a grant that would make a second "
+        "writer is refused by a unique index. A backend must decide inside its "
+        "atomic step, whatever this call answered. "
         "An opted-in write's holder check (write(..., if_unheld=True)) also "
         "reads it before the first state write: a service-layer precondition "
-        "whose atomicity with the grant comes from reading it inside the write "
-        "path's abort_guard hold, so a cross-host backend must re-home that read "
-        "into the same critical section as the grant it decides.",
+        "whose atomicity with the grant comes from the write path's abort_guard "
+        "hold, so it holds among the writers of one service. With a second "
+        "coordinator on one Postgres tenant, which is not supported, another "
+        "grant can land between the check and this one: both writers are "
+        "admitted, the store keeps the later grant, and the other writer's "
+        "commit is refused. A backend that is to serve several coordinators "
+        "must check and grant in one call.",
     ),
     # ---- INDEPENDENT (base) -----------------------------------------------
     MemberContract(
@@ -713,9 +726,13 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "Non-mutating; a lock-only select that serves a read-only open. "
         "The giver fence built on it is a service-layer precondition, not a "
         "registry leg: its atomicity with the write comes from the service "
-        "reading it inside the write path's abort_guard hold, so a cross-host "
-        "backend must re-home that read into the same critical section as the "
-        "write it fences.",
+        "reading it inside the write path's abort_guard hold, so it holds among "
+        "the writers of one service. With a second coordinator on one Postgres "
+        "tenant, which is not supported, a handoff can land between this read "
+        "and the giver's write grant: the giver is admitted, and neither it nor "
+        "its successor can commit until that grant ends. A backend that is to "
+        "serve several coordinators must read the record in the call that "
+        "writes.",
     ),
     # ---- INDEPENDENT / READ_ONLY (sqlite_extended) ------------------------
     MemberContract(
@@ -772,10 +789,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
         "networked backend's equivalent is disconnect, outside the boundary. "
-        "The SQLite registry's close is terminal. The Postgres registry's "
-        "drops its connection and its next call reconnects, so a call made "
-        "after close, such as one from a handler that outlived a shutdown "
-        "drain, still reaches the store.",
+        "It is terminal on both registries that have it. A later call that needs "
+        "the store raises, such as one from a handler that outlived a shutdown "
+        "drain: the Postgres registry opens no new connection for it, so it "
+        "cannot write to the store.",
     ),
     MemberContract(
         "peek_preemption_notice",
@@ -1030,6 +1047,9 @@ class AtomicBoundary:
     liveness_eviction_note: str
     """Precision on where liveness eviction sits relative to the atomic RMW."""
 
+    anti_patterns: tuple[str, ...]
+    """Constructions that look like the one atomic step and are not."""
+
 
 R9_ATOMIC_BOUNDARY = AtomicBoundary(
     tuple_elements=(
@@ -1094,6 +1114,27 @@ R9_ATOMIC_BOUNDARY = AtomicBoundary(
         "(Tier-1 may) or preserves the separate-sweep semantics WITH an equivalent "
         "serialization guarantee."
     ),
+    anti_patterns=(
+        "A single UPDATE guarded by the version (UPDATE ... WHERE version = ?), "
+        "with the other checks added to the same statement. Its version check is "
+        "atomic: an UPDATE that waited for the row checks its conditions again on "
+        "the row as it now is. A check that reads another row, or this one again "
+        "in a subquery, is not atomic. At READ COMMITTED it reads the snapshot the "
+        "statement started with (PostgreSQL 18 manual, 13.2.1), and moving it into "
+        "a WITH part changes nothing, since all parts share that snapshot (7.8.4). "
+        "So the holder check misses a grant that landed while the statement "
+        "waited, and the check for a reclaimed claim misses a reclaim wherever it "
+        "reads a generation that way. The write then lands over a live grant, as "
+        "test_a_single_update_commits_over_a_live_grant shows in "
+        "tests/conformance/test_pg_three_leg_negative_controls.py. Instead, have "
+        "every such call write one shared row first, and decide in the statements "
+        "after it.",
+        "A merge in place of the decision: a CRDT, or last writer wins per field, "
+        "for the version, the grant state or the owner generation. Each of the "
+        "three would get a winner of its own, and those can be different writers, "
+        "so the result can be a state that no writer proposed. Merging content is "
+        "another matter, and this contract does not speak of it.",
+    ),
 )
 
 
@@ -1150,7 +1191,8 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
             "The R9 boundary as ONE atomic RMW (multi-key transaction / atomic "
             "script): version-CAS + grant arbitration + read-generation fence "
             "arbitrated together, plus the same-lock liveness sweep semantics and "
-            "the durable snapshot-session surface."
+            "the durable snapshot-session surface. A version CAS is decided per "
+            "artifact, never per workspace, and a refused one moves nothing."
         ),
         guarantee_parity=(
             "Full SingleWriter + NoStaleApply parity with the shipped registry, "
