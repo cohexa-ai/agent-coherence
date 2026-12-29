@@ -207,7 +207,7 @@ workspaces on the store through these steps together:
    ```
 
 6. **Start again.** The next start of each workspace serves from the upgraded
-   store. There is no step back: an earlier release refuses it.
+   store. An earlier release refuses it, so the dump is the only way back.
 
 After a stop without a drain, stamps written before the upgrade are off by the
 difference between the host's clock and the store's: a heartbeat until the
@@ -4797,10 +4797,11 @@ them in `store_clock_unix_ts`; see
 - **The server's own clock is trusted.** If it jumps, every age jumps with it:
   forward, live grants can end early; back, silent ones are kept longer.
 - **Some comparisons still use the coordinator's clock:** the lease and the
-  longest age of a [snapshot session](#multi-artifact-snapshot-sessions), and
-  how long after a commit its bytes may still be on their way to disk. So a
-  clock there that jumps ahead by a session's lease ends the sessions that send
-  nothing before the next pass.
+  longest age of a [snapshot session](#multi-artifact-snapshot-sessions), how
+  long after a commit its bytes may still be on their way to disk, and how long
+  an ended handoff's record and a notice nobody read are kept. So a clock there
+  that jumps ahead by a session's lease ends the sessions that send nothing
+  before the next pass.
 - **The coordinator's own messages carry its own time.** In a "Concurrent edit
   detected" note, "detected at" is the coordinator's time and "since" is the
   store's.
@@ -4883,6 +4884,8 @@ them in `store_clock_unix_ts`; see
   pass is:
 
   ```python
+  import time
+
   from ccs.coordinator.registry_protocol import LivenessThresholds
 
   service.enforce_liveness(

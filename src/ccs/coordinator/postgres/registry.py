@@ -284,9 +284,10 @@ READ COMMITTED, a schema whose ``schema_version()`` is not the one this
 module was written for, a session whose ``lock_timeout`` and
 ``statement_timeout`` are not the configured ones (a pooler that drops
 startup options), a store in which any function the provisioning script
-creates does not resolve, which the upgrade script puts back, and, after the
-first bind, a store whose incarnation id has changed. The function list is
-the script's own, read at bind. With ``require_app_role`` set in the
+creates does not resolve, which the upgrade script puts back unless it is
+one of the two that script starts from, and, after the first bind, a store
+whose incarnation id has changed. The function list is the script's own,
+read at bind. With ``require_app_role`` set in the
 configuration, it also refuses a login with more privilege than the
 provisioning script grants the coordinator role: a superuser login, a
 session whose role differs from its login (set through the URL's options or
