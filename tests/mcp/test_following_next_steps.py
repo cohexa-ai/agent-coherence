@@ -275,7 +275,7 @@ def test_a_refusal_over_an_open_edit_is_cleared_by_that_edits_own_commit(
 
     refused = call(mine, config)
     assert refused["reason"] == reason
-    assert "If it shows the file held_by another_agent" in refused["next_step"]
+    assert "held_by another_agent" in refused["next_step"]
     assert _holder(mine, config) == "another_agent"
     assert editor.commit()["ok"] is True, "the wait took the file from the open edit"
 
@@ -321,7 +321,29 @@ def test_an_edit_left_without_a_commit_no_longer_holds_the_file_and_its_bytes_ar
     returned = _do_reacquire(mine, config, _PATH).structuredContent["content"]
     assert _do_write(mine, config, _PATH, returned).isError is False
 
-    assert _reread(mine, config)["content"] == _HALF
+    # Another server's read: the writer's own is served for some seconds after
+    # its commit, whatever is recorded.
+    assert _reread(connect(), config).get("content") == _HALF
+
+
+def test_a_file_read_through_a_link_is_held_under_the_path_the_link_leads_to(
+    tmp_path: Path, connect: Callable[[], CoherentVolume], config: SessionConfig
+) -> None:
+    """``swg_status`` has no entry for the name the agent read, and the refusal
+    names no other, so the step says where the file is listed. An agent that
+    looks only for its own name finds no holder and writes over the edit."""
+    link = "data/link.md"
+    (tmp_path / link).symlink_to(Path(_PATH).name)
+    mine = connect()
+    assert _do_read(mine, config, link).structuredContent["version"] == 1
+    _Editor(tmp_path)
+
+    refused = _do_read(mine, config, link).structuredContent
+    assert refused["reason"] == "stale_view" and _PATH not in str(refused)
+    assert "the file, in any spelling or under the path a link leads to, held_by" in refused["next_step"]
+    status = _do_status(mine, config).structuredContent
+    assert status["held"] is not None and link not in status["per_path"]
+    assert status["per_path"][_PATH]["held_by"] == "another_agent"
 
 
 # --- a gate held because the file's content was never recorded -----------------

@@ -191,10 +191,15 @@ def gate(
             up to about a minute, the commit-landing bound, with no
             ``reacquire()``, which drops every hold and can return the old
             content. Once that commit has landed, a HOLD means this volume's
-            view is no longer current: then reacquire and re-decide. If the
-            refusal outlasts the minute, re-reading will not clear it:
-            ``write()`` the bytes ``volume.reacquire(path)`` returned (or a
-            merge of them) to record them, then re-decide. When its
+            view is no longer current: then reacquire and re-decide. A refusal
+            that outlasts the minute can be another session's open edit, and a
+            ``write()`` takes the file from it: call ``volume.reacquire(path)``,
+            which gives back this volume's own holds, and while
+            ``agent-coherence-status`` then shows a session holding the file
+            EXCLUSIVE or MODIFIED, wait and gate again, and report it after 30
+            minutes. Otherwise re-reading will not clear it: ``write()`` the
+            bytes ``volume.reacquire(path)`` returned (or a merge of them) to
+            record them, then re-decide. When its
             ``hold_cause`` is ``content_claim_absent``, the file has no
             recorded content and stays held until a commit records it. While
             ``agent-coherence-status`` shows a session holding the file
@@ -508,13 +513,20 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
 _HOLD_RECOVERIES: dict[str, str] = {
     # The wait comes first, as on the read refusal for the same answer: a
     # write() made while a peer's commit is still to land preempts it, or is
-    # overwritten when it lands. "About a minute" is the commit-landing bound
-    # (#670), the longest a compare-and-swap commit's bytes may take to land.
+    # overwritten when it lands. An edit another session has open outlasts the
+    # wait, and a write() would take the file from it; the reacquire() before
+    # that check leaves no hold of the caller's own to wait on. "About a
+    # minute" is the commit-landing bound (#670), the longest a
+    # compare-and-swap commit's bytes may take to land.
     HOLD_SPLIT_PAIR: (
         "a peer's write still landing clears by itself, so re-gate for up to "
-        "about a minute; only a hold that outlasts that is a change the "
-        "coordinator has not recorded: then reacquire() and write() the bytes it "
-        "returns, or your merge of them, to record them, then read and re-decide"
+        "about a minute; a hold that outlasts that can be another session's open "
+        "edit, and a write() takes the file from it: reacquire(), which gives back "
+        "this volume's own holds, and while agent-coherence-status then shows a "
+        "session holding the file EXCLUSIVE or MODIFIED, wait and re-gate, and "
+        "report it after 30 minutes; otherwise it is a change the coordinator has "
+        "not recorded: write() the bytes reacquire() returns, or your merge of "
+        "them, to record them, then read and re-decide"
     ),
     # A read that can record the content has done so by now. For the rest no
     # version moves until a commit records it, so a reacquire gives the same

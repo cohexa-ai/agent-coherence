@@ -1668,10 +1668,10 @@ _SETTLE_INPUT_INVALID_STEP = (
 _UNMANAGED_INPUT_STEP = (
     "Do not fire the effect: nothing was recorded. If no swg_read returned this version 0, swg_read the "
     "path, decide again from what it returns, and begin again with that. An input that swg_read returned "
-    "at version 0 is not managed, so the coordinator does not check it and no begin accepts it. Do not change its version, "
-    "and do not leave it out on your own: report it to your user or host, and send the begin again "
-    "without it only if they say so. An empty basis is refused, so if it is your only input, ask them which managed file to "
-    "swg_read and pass instead."
+    "at version 0 is not managed, so the coordinator does not check it and no begin accepts it. Do not change its "
+    "version, and do not leave it out on your own: report it to your user or host, and send the begin again "
+    "without it only if they say so. An empty basis is refused, so if it is your only input, ask them which managed "
+    "file to swg_read and pass instead."
 )
 
 
@@ -1800,8 +1800,9 @@ _SETTLE_FIRST = (
     "Before you report, call swg_effect_settle once for each effect key whose begin here was admitted and "
     "that you have not settled, if you know its outcome, no answer told you not to settle it again, and no "
     "other caller of this server may hold it: a coordinator that was only slow still records it, and one that "
-    "is gone changes nothing. Then, whatever those settles answer, and with no key to settle too, call swg_status: if it answers coordinator=on and a "
-    "per_path that is not null, the coordinator was only slow: report that, and that no restart is needed for it, since a restart would "
+    "is gone changes nothing. Then, whatever those settles answer, and with no key to settle too, call swg_status: "
+    "if it answers coordinator=on and a per_path that is not null, the coordinator was only slow: report that, and "
+    "that no restart is needed for it, since a restart would "
     "strand the other callers' keys. Never fire under a key you settled after durable=true."
 )
 #: FROZEN: the same check in a settle's own refusal. That settle was never sent.
@@ -1919,7 +1920,8 @@ _GATE_UNRECORDED_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing confirms "
     "it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one swg_write does. If "
     "swg_gate refused other files too, follow this step before theirs: it ends by reading every file again. "
-    "First call swg_status. If it shows the file held_by another_agent, an edit of it is open and its commit "
+    "First call swg_status. If it shows the file, in any spelling or under the path a link leads to, held_by "
+    "another_agent, an edit of it is open and its commit "
     "records the content: do not write the file, which would take it from that edit. Wait about a minute, "
     "swg_reacquire the path and go on from the swg_read below; if this hold comes back, start again from the "
     "swg_status, and after 30 minutes of that stop and report it. If held is null, swg_status cannot tell "
@@ -1930,8 +1932,9 @@ _GATE_UNRECORDED_STEP = (
     "and swg_release the path. Then swg_read every file you decided from, decide again, and call swg_gate on "
     "each with the values that read returned; act only when every one answers proceed. If the read "
     "of this file is still refused after about a minute, start again from the swg_status. If the read of another "
-    "file is, call swg_status for that file too. While another agent holds it, or held is null, do not write it: "
-    "wait about a minute and read it again, and after 30 minutes of that stop and report it. Once no other agent "
+    "file is, look that file up in swg_status the same way. While another agent holds it, or held is null, do not "
+    "write it: wait about a minute and read it again, and after 30 minutes of that stop and report it. Once no other "
+    "agent "
     "holds it, swg_reacquire that file, swg_write what it returns, or your change merged into it, and swg_read "
     "every file again. If a read is refused with no next_step (file_not_found: no file is at that path), do not "
     "take the action, and report it." + _UNFIRED_KEY_RULE
@@ -2019,14 +2022,19 @@ def test_a_key_that_is_not_this_callers_to_fire_answers_its_whole_step(reason: s
     assert effect_refusal_result(reason, "d", {}).structuredContent["next_step"] == step
 
 
-#: FROZEN: the acts each step orders, in the order it orders them.
-#: What a step says before it records bytes another agent's open edit may have
-#: put on disk. ``held`` null is no answer, so it counts as held.
+#: FROZEN whole: what a step says before it records bytes another agent's open
+#: edit may have put on disk. Each condition keeps an agent from writing over
+#: that edit, or from waiting for ever, so a lost one is a lost commit or a stop.
 _WAITS_FOR_AN_OPEN_EDIT = (
-    "call swg_status", "held_by another_agent", "or held is null", "do not write the file",
-    "Wait about a minute and swg_read again", "after 30 minutes of that, stop and report",
-    "Once held is not null and no other agent holds the file",
+    "call swg_status. If it shows the file, in any spelling or under the path a link leads to, held_by "
+    "another_agent, or held is null, which means it cannot tell, an edit of the file may be open: do not write the "
+    "file by any route, which would take it from that edit. Wait about a minute and swg_read again; while it stays "
+    "refused, start again from the swg_status, and after 30 minutes of that, stop and report it to your user or "
+    "host. If you edited the file with your own file tools this turn, the holder may be your own Claude Code "
+    "session, which lets go when your turn ends: report it instead of waiting. Once held is not null and no other "
+    "agent holds the file, or your user or host says that edit is over, call swg_reacquire",
 )
+#: FROZEN: the acts each step orders, in the order it orders them.
 _STEPS_IN_ORDER = {
     "a preempted write reports the loss before it records": (
         deny_result(CommitPreempted("p")),
@@ -2036,7 +2044,7 @@ _STEPS_IN_ORDER = {
     "a wedged compare-and-swap waits, then reacquires and writes": (
         deny_result(ViewWedged("p")),
         ("Nothing was written", "swg_read it, again for up to about a minute", "swg_write_cas at the version",
-         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "call swg_reacquire", "swg_write that once",
+         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "swg_write that once",
          "answers view_wedged again, do not swg_write: start again from the swg_read", "stop and report"),
     ),
     "too many conflicts stop every route": (
@@ -2046,7 +2054,7 @@ _STEPS_IN_ORDER = {
     "a refused read waits before it reacquires": (
         read_deny_result(StaleView("p")),
         ("No content was returned", "Do not write the path yet", "do not call swg_reacquire yet", "swg_read again",
-         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "call swg_reacquire", "swg_write what it returns"),
+         "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "swg_write what it returns"),
     ),
     "a gate held on unrecorded content checks the bytes before it records them": (
         gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)),

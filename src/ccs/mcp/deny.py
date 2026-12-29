@@ -350,16 +350,18 @@ COMMIT_PREEMPTED_NEXT_STEP = (
 # coordinators). A holder may have committed already, and nothing tells the two
 # apart, so both are waited out by reading: a hold outlasts its commit. The
 # wait ends in a report because the Node coordinator takes back a stopped
-# agent's grant only when an opted-in write asks for the path.
+# agent's grant only when an opted-in write asks for the path. swg_status lists
+# a file only under its own path, and a refused read names none, so the step
+# says where a file read by another name is.
 _WAIT_FOR_AN_OPEN_EDIT = (
-    "call swg_status. If it shows the file held_by another_agent, or held is null, which means it "
-    "cannot tell, an edit of the file may be open: do not write the file by any route, which would "
-    "take it from that edit. Wait about a minute and swg_read again; while it stays refused, start "
-    "again from the swg_status, and after 30 minutes of that, stop and report it to your user or "
-    "host. If you edited the file with your own file tools this turn, the holder may be your own "
-    "Claude Code session, which lets go when your turn ends: report it instead of waiting. Once "
-    "held is not null and no other agent holds the file, or your user or host says that edit is "
-    "over, "
+    "call swg_status. If it shows the file, in any spelling or under the path a link leads to, "
+    "held_by another_agent, or held is null, which means it cannot tell, an edit of the file may "
+    "be open: do not write the file by any route, which would take it from that edit. Wait about a "
+    "minute and swg_read again; while it stays refused, start again from the swg_status, and after "
+    "30 minutes of that, stop and report it to your user or host. If you edited the file with your "
+    "own file tools this turn, the holder may be your own Claude Code session, which lets go when "
+    "your turn ends: report it instead of waiting. Once held is not null and no other agent holds "
+    "the file, or your user or host says that edit is over, "
 )
 
 # A compare-and-swap that could not read the file it was to compare with. It
@@ -1181,23 +1183,24 @@ GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing "
     "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "
     "swg_write does. If swg_gate refused other files too, follow this step before theirs: it ends "
-    "by reading every file again. First call swg_status. If it shows the file held_by "
-    "another_agent, an edit of it is open and its commit records the content: do not write the "
-    "file, which would take it from that edit. Wait about a minute, swg_reacquire the path and go "
-    "on from the swg_read below; if this hold comes back, start again from the swg_status, and "
-    "after 30 minutes of that stop and report it. If held is null, swg_status cannot tell who holds "
-    "the file: treat it as held. If no other agent holds the file, go on now. "
+    "by reading every file again. First call swg_status. If it shows the file, in any spelling or "
+    "under the path a link leads to, held_by another_agent, an edit of it is open and its commit "
+    "records the content: do not write the file, which would take it from that edit. Wait about a "
+    "minute, swg_reacquire the path and go on from the swg_read below; if this hold comes back, "
+    "start again from the swg_status, and after 30 minutes of that stop and report it. If held is "
+    "null, swg_status cannot tell who holds the file: treat it as held. If no other agent holds "
+    "the file, go on now. "
     "Call swg_reacquire on the path and check that what it returns is what the file should hold. "
     "If it is not, if you cannot tell, if you may not write the file, or if you cannot send its "
     "whole content back unchanged, stop and report it to your user or host. Otherwise swg_write "
     "exactly what it returned, once, and swg_release the path. Then swg_read every file you "
     "decided from, decide again, and call swg_gate on each with the values that read returned; act "
     "only when every one answers proceed. If the read of this file is still refused after about a "
-    "minute, start again from the swg_status. If the read of another file is, call swg_status for "
-    "that file too. While another agent holds it, or held is null, do not write it: wait about a "
-    "minute and read it again, and after 30 minutes of that stop and report it. Once no other agent "
-    "holds it, swg_reacquire that file, swg_write what it returns, or your change merged into it, "
-    "and swg_read every file again. "
+    "minute, start again from the swg_status. If the read of another file is, look that file up "
+    "in swg_status the same way. While another agent holds it, or held is null, do not write it: "
+    "wait about a minute and read it again, and after 30 minutes of that stop and report it. Once "
+    "no other agent holds it, swg_reacquire that file, swg_write what it returns, or your change "
+    "merged into it, and swg_read every file again. "
     "If a read is refused with no next_step (file_not_found: no file is at that path), do not take "
     "the action, and report it." + _SETTLE_AN_UNFIRED_KEY
 )

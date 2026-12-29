@@ -1409,7 +1409,10 @@ def _unrecorded_write_state(rel: str, *, wrote: bool, grant_confirmed: bool) -> 
 # model's retry loop sees identical text each attempt (KTD-P).
 # "About a minute" is the commit-landing bound (COMMIT_LANDING_TTL_SEC, #670),
 # which a test pins: within it a peer's commit still reaching disk may yet
-# land, and past it a refusal is bytes no commit will replace. Its last
+# land, and past it a refusal is another session's open edit or bytes no commit
+# will replace. The reacquire() comes before the look at who holds the file
+# because agent-coherence-status does not say which session is the caller's: a
+# caller would wait on its own hold. Its last
 # sentences give the committer's own branch, as _OWN_CAS_UNLANDED_BRANCH does,
 # since a committer re-reading after a CommitUnconfirmed meets this refusal.
 _SPLIT_READ_DENY_REASON = (
@@ -1422,12 +1425,17 @@ _SPLIT_READ_DENY_REASON = (
     "current: then call reacquire() and read again. Until that commit "
     "lands, or that minute passes, a plain write() of the file is refused with "
     "CommitLanding; a coordinator without that guard admits it, and the commit "
-    "overwrites it when it lands. Only a refusal that outlasts the minute means "
-    "the bytes on disk were never recorded (an out-of-band edit, a commit whose "
-    "disk write failed, or a write() whose commit did not reach the "
-    "coordinator), and reading again does not clear it: call reacquire(), "
-    "write() the bytes it returned, or your merge of them, to record them, and "
-    "read again. If your own compare-and-swap of this file raised CommitUnconfirmed, "
+    "overwrites it when it lands. A refusal that outlasts the minute can be "
+    "another session's open edit, whose bytes reach disk before its commit, and "
+    "a write() takes the file from it. Call reacquire(), which gives back this "
+    "volume's own holds: while agent-coherence-status then shows a session "
+    "holding the file EXCLUSIVE or MODIFIED, wait and read again, and report it "
+    "after 30 minutes. Otherwise the bytes on disk were never recorded (an "
+    "out-of-band edit, a commit whose disk write failed, or a write() whose "
+    "commit did not reach the coordinator), and reading again does not clear it: "
+    "call reacquire(), write() the bytes it returned, or your merge of them, to "
+    "record them, and read again. If your own compare-and-swap of this file "
+    "raised CommitUnconfirmed, "
     "a read that returns bytes that are neither yours nor exactly the bytes "
     "your change was based on means someone else committed: merge your change "
     "into them and compare-and-swap at the version that read returned. While "

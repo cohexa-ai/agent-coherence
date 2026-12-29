@@ -21,13 +21,17 @@ from __future__ import annotations
 import threading
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.effect_gate import check_fence, gate
+from ccs.cli import coherence_status
+from ccs.cli._coherence_client import post, resolve_endpoint
 from ccs.core.exceptions import CasVersionConflict, CoherenceError, StaleView, ViewWedged
+from ccs.core.hashing import compute_content_hash
 
 _PATH = "data/counter.txt"
 _WAIT_SEC = 10.0
@@ -443,6 +447,80 @@ def test_a_plain_read_refused_through_a_slow_peer_commit_needs_one_reacquire_aft
         ) in advice
         assert reader.reacquire(_PATH) == b"1"
         assert reader.read(_PATH) == b"1"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+_ASKS_WHO_HOLDS_IT = (
+    "can be another session's open edit, whose bytes reach disk before its commit, and a write() takes the file from "
+    "it. Call reacquire(), which gives back this volume's own holds: while agent-coherence-status then shows a session "
+    "holding the file EXCLUSIVE or MODIFIED, wait and read again, and report it after 30 minutes. Otherwise the bytes "
+    "on disk were never recorded"
+)
+
+
+def _is_held(root: Path, capsys: pytest.CaptureFixture[str]) -> bool:
+    """What ``agent-coherence-status`` shows for the file, as a person reads it."""
+    capsys.readouterr()
+    assert coherence_status.main(["--root", str(root)]) == 0
+    states = [line.split()[-1] for line in capsys.readouterr().out.splitlines() if line.strip().startswith(_PATH)]
+    assert states, "the file is not listed at all"
+    return bool({"EXCLUSIVE", "MODIFIED"} & set(states))
+
+
+@pytest.mark.parametrize("writes_over_it", [False, True], ids=["waits", "writes"])
+def test_a_read_refused_over_an_open_edit_asks_who_holds_the_file_before_the_write(
+    tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str], writes_over_it: bool
+) -> None:
+    """Another session's edit has bytes on disk and no commit yet. A caller
+    that waits lets that commit through and reads it; one that writes what
+    ``reacquire()`` returned takes the file, and the commit is refused."""
+    target = _seed(tmp_path)
+    mine = _vol(tmp_path, fast_cfg)
+    try:
+        mine.read_with_version(_PATH)
+        endpoint = resolve_endpoint(tmp_path)
+        edit = {"session_id": str(uuid4()), "path": _PATH, "tool_name": "Edit"}
+        assert post(endpoint, "/hooks/pre-edit", edit)["ok"] is True
+        target.write_bytes(b"half")
+        with pytest.raises(StaleView) as refused:
+            mine.read_with_version(_PATH)
+        assert _ASKS_WHO_HOLDS_IT in " ".join(str(refused.value).split())
+
+        returned = mine.reacquire(_PATH)
+        assert returned == b"half" and _is_held(tmp_path, capsys)
+        with pytest.raises(StaleView):
+            gate(mine, _PATH, decide=lambda data: data, effect=lambda data: pytest.fail(f"fired on {data!r}"))
+        if writes_over_it:
+            mine.write(_PATH, returned)
+        target.write_bytes(b"done")
+        committed = post(
+            endpoint, "/hooks/post-edit", {**edit, "success": True, "content_hash": compute_content_hash("done")}
+        )
+
+        assert committed["ok"] is not writes_over_it, committed
+        if not writes_over_it:
+            assert mine.read_with_version(_PATH)[0] == b"done"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_the_callers_own_hold_is_gone_after_the_reacquire_the_refusal_names(
+    tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``agent-coherence-status`` does not say which session is the caller's.
+    A caller that looked before its ``reacquire()`` would take its own hold
+    for another session's edit and wait on itself."""
+    target = _seed(tmp_path)
+    mine = _vol(tmp_path, fast_cfg)
+    try:
+        mine.write(_PATH, b"mine")
+        assert _is_held(tmp_path, capsys)
+
+        target.write_bytes(b"outside")
+        assert mine.reacquire(_PATH) == b"outside"
+
+        assert not _is_held(tmp_path, capsys)
     finally:
         stop_coordinator(tmp_path)
 

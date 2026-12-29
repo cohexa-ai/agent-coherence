@@ -744,8 +744,8 @@ _EARLY_RULES = (
     ("swg_read", "it can be overwritten by that commit when it lands"),
     (
         "swg_read",
-        "While it shows the file held_by another_agent, or held is null, do not write the file, which would take it "
-        "from an edit that may be open",
+        "While it shows the file, in any spelling or under the path a link leads to, held_by another_agent, or held is "
+        "null, do not write the file, which would take it from an edit that may be open",
     ),
     ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
     ("swg_write", "build from what that returns, never from an older read"),
@@ -1301,7 +1301,11 @@ def test_no_text_calls_every_retryable_false_a_stop_or_sends_a_refused_read_to_r
     waiting, lasting = descriptions["swg_read"].split("If it stays denied past that,", 1)
     assert "with no swg_reacquire, whatever recover and detail say" in waiting
     holder_first, recording = lasting.split("swg_reacquire, swg_write what it returns", 1)
-    assert "swg_status" in holder_first and "report it after 30 minutes" in holder_first
+    assert "call swg_status" in holder_first
+    assert (
+        "wait about a minute and swg_read again, and report it after 30 minutes. Otherwise the bytes on disk were "
+        "never recorded"
+    ) in holder_first, "the recovery is for a file nobody holds"
     assert "then swg_read" in recording
 
 

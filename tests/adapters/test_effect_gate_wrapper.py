@@ -1397,9 +1397,13 @@ def test_a_keyless_split_pair_hold_keeps_its_message_bytes() -> None:
         "whose disk write failed, or a write whose commit did not reach the "
         "coordinator) since it was read at v5; effect not fired (a peer's write "
         "still landing clears by itself, so re-gate for up to about a minute; "
-        "only a hold that outlasts that is a change the coordinator has not "
-        "recorded: then reacquire() and write() the bytes it returns, or your "
-        "merge of them, to record them, then read and re-decide)"
+        "a hold that outlasts that can be another session's open edit, and a "
+        "write() takes the file from it: reacquire(), which gives back this "
+        "volume's own holds, and while agent-coherence-status then shows a "
+        "session holding the file EXCLUSIVE or MODIFIED, wait and re-gate, and "
+        "report it after 30 minutes; otherwise it is a change the coordinator has "
+        "not recorded: write() the bytes reacquire() returns, or your merge of "
+        "them, to record them, then read and re-decide)"
     )
 
 
