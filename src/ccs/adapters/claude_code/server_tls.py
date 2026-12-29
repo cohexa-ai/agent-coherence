@@ -69,6 +69,9 @@ def load_server_context(config: TlsServerConfig) -> ssl.SSLContext:
         # SSLKEYLOGFILE names.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # No session is resumed: a connection carries one request. A ticket that a
+        # client leaves unread turns its close into a reset.
+        context.num_tickets = 0
         _load_pair(context, config, (cert_fd, key_fd))
         return context
 

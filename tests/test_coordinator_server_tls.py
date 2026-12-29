@@ -247,6 +247,19 @@ class TestUnfinishedHandshakes:
         assert _until(lambda: _slots_held(https_coordinator) == 0, 0.8), "the slot waited for the read timeout"
         assert capfd.readouterr().err == ""
 
+    @pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3], ids=lambda v: v.name)
+    def test_a_client_that_leaves_after_the_handshake_is_not_reported_as_an_error(
+        self, https_coordinator: CoordinatorHTTPServer, certs: _Certs, capfd: pytest.CaptureFixture[str],
+        version: ssl.TLSVersion,
+    ) -> None:
+        """A client that refuses the certificate it was shown leaves there."""
+        context = ssl.create_default_context(cafile=str(certs.ca.cert))
+        context.minimum_version = context.maximum_version = version
+        with _connect(https_coordinator) as raw, context.wrap_socket(raw, server_hostname="127.0.0.1"):
+            pass
+        assert _until(lambda: _slots_held(https_coordinator) == 0, 0.8)
+        assert capfd.readouterr().err == ""
+
     def test_a_silent_peer_does_not_hold_up_the_stop(
         self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
     ) -> None:
