@@ -206,40 +206,39 @@ def _refusal(call: Callable[[], object]) -> type[Exception] | None:
     return None
 
 
+def _persist(registry: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> None:
+    """Write version 2 as the coordinator does, with the agent's own id for a hash."""
+    landing = Artifact(id=artifact, name=f"{artifact.hex}.md", version=2, content_hash=agent.hex)
+    registry.set_artifact_and_content(artifact, landing, "", last_writer=agent, fence_agent_id=agent)
+
+
+def _promote(registry: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> None:
+    registry.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="commit")
+
+
 class _Late(NamedTuple):
     """The call that comes too late, how the store refuses it, and the
     versions that landed once the next writer has committed too."""
 
-    call: str
+    send: Callable[[PostgresArtifactRegistry, UUID, UUID], None]
     refused_with: type[Exception]
     won_versions: list[int]
 
 
-_PERSIST = _Late("set_artifact_and_content", CommitNotAllowed, [2])
-_PROMOTION = _Late("set_agent_state", CommitUnconfirmed, [2, 3])
+_PERSIST = _Late(_persist, CommitNotAllowed, [2])
+_PROMOTION = _Late(_promote, CommitUnconfirmed, [2, 3])
 
 
 @dataclass(frozen=True)
 class _LateCall:
-    """One call of the agent's commit of version 2, sent as the coordinator
-    sends it. The content hash is the agent's own id."""
+    """One call of the agent's commit, in a process of its own."""
 
+    send: Callable[[PostgresArtifactRegistry, UUID, UUID], None]
     artifact: UUID
     agent: UUID
-    call: str
 
     def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> type[Exception] | None:
-        send = self._persist if self.call == _PERSIST.call else self._promote
-        return _refusal(lambda: send(registry))
-
-    def _persist(self, registry: PostgresArtifactRegistry) -> None:
-        landing = Artifact(id=self.artifact, name=f"{self.artifact.hex}.md", version=2, content_hash=self.agent.hex)
-        registry.set_artifact_and_content(
-            self.artifact, landing, "", last_writer=self.agent, fence_agent_id=self.agent
-        )
-
-    def _promote(self, registry: PostgresArtifactRegistry) -> None:
-        registry.set_agent_state(self.artifact, self.agent, MESIState.MODIFIED, trigger="commit")
+        return _refusal(lambda: self.send(registry, self.artifact, self.agent))
 
 
 def _write_and_commit(service: CoordinatorService, artifact: UUID, agent: UUID) -> None:
@@ -267,9 +266,9 @@ def test_a_call_that_waited_for_a_preemption_is_judged_after_it(store: races.Rac
     artifact = store.seed(MESIState.EXCLUSIVE, [preempted])
     with store.registry() as registry:
         if late is _PROMOTION:
-            assert _LateCall(artifact, preempted, _PERSIST.call)(None, registry) is None
+            _persist(registry, artifact, preempted)
         taken = races.write_grant_taken_from(store, artifact, preempted)
-        (answer,) = races.race_behind(store, taken, [_LateCall(artifact, preempted, late.call)])
+        (answer,) = races.race_behind(store, taken, [_LateCall(late.send, artifact, preempted)])
         _write_and_commit(CoordinatorService(registry), artifact, following)
 
     assert answer.value is late.refused_with
@@ -373,7 +372,7 @@ def test_a_handoff_through_a_second_coordinator_can_meet_the_givers_write(store:
     """Today, and in a setup that is not supported: a coordinator checks that
     the agent handed nothing off, the agent's handoff lands through a second
     one, and the first admits the agent's write all the same. Neither side can
-    commit then, until that write grant ends."""
+    commit then, until that write grant or the handoff ends."""
     giver, successor = uuid4(), uuid4()
     artifact = store.seed(MESIState.EXCLUSIVE, [giver])
 

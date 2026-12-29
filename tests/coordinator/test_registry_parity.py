@@ -486,7 +486,9 @@ class _PostgresArm:
         from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
         config = PostgresRegistryConfig(
-            dsn=self.store.url(), schema=self.store.schema, tenant=_TENANT, require_app_role=True
+            dsn=self.store.url(), schema=self.store.schema, tenant=_TENANT, require_app_role=True,
+            # A held commit has to outlast the kit's window on a slow runner too.
+            lock_timeout_ms=30_000, statement_timeout_ms=30_000,
         )
         return partial(PostgresArtifactRegistry, config)
 
@@ -519,13 +521,10 @@ class _PostgresArm:
         return kit.StoreClockArm(self._open, self._set_heartbeat_back)
 
     def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
-        with psycopg.connect(self.store.owner_dsn, autocommit=True) as conn:
-            conn.execute(
-                f"UPDATE {self.store.schema}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
-                (seconds, _TENANT, agent_id.hex),
-            )
+        self.store.run(
+            f"UPDATE {self.store.schema}.heartbeats SET last_tick = last_tick - {seconds} "
+            f"WHERE tenant_id = '{_TENANT}' AND agent = '{agent_id.hex}'"
+        )
 
     def close_all(self) -> None:
         for handle in self._handles:
@@ -693,6 +692,8 @@ def test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres(monkeypatch: 
         return self.commit_cas(*args, **cas)
 
     monkeypatch.setattr(PostgresArtifactRegistry, "commit_cas_if_basis", reads_then_commits)
+    # The peer lands well inside it. A slow server must not close the window first.
+    monkeypatch.setattr(kit, "_BASIS_WINDOW_WAIT", 5.0)
     with _postgres_arm() as factory:
         with pytest.raises(AssertionError, match="landed between the basis compare and the commit"):
             kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
