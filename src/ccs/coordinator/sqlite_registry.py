@@ -5604,10 +5604,22 @@ class SqliteArtifactRegistry:
         if held is not None:
             raise forget_refusal(agent_id, UUID(hex=held[0]))
         removed = self._conn.execute(
-            "DELETE FROM agent_states WHERE agent_id = ? AND last_reclaim_trigger IS NULL",
+            """
+            DELETE FROM agent_states
+            WHERE agent_id = ? AND last_reclaim_trigger IS NULL
+              AND NOT EXISTS (SELECT 1 FROM artifacts AS a
+                              WHERE a.id = agent_states.artifact_id AND a.version = 1
+                                AND (a.content_hash IS NULL OR a.content_hash = '')
+                                AND a.owner_generation = agent_states.read_generation
+                                AND NOT EXISTS (SELECT 1 FROM agent_states AS other
+                                                WHERE other.artifact_id = a.id
+                                                  AND other.agent_id != agent_states.agent_id
+                                                  AND other.read_generation = a.owner_generation))
+            """,
             (agent_id.hex,),
         ).rowcount
-        # The rows left record a reclaim. One the identity read again is
+        # The rows left record a reclaim, or are the last sign of an edit that
+        # record_first_content refuses on. One the identity read again is
         # SHARED; an ended identity reads nothing, so it stays as the record only.
         self._conn.execute(
             "UPDATE agent_states SET state = ? WHERE agent_id = ? AND state != ?",
@@ -5676,7 +5688,8 @@ class SqliteArtifactRegistry:
         self, artifact_id: UUID, *, reader: UUID, content_hash: str
     ) -> bool:
         """See :meth:`SqliteExtended.record_first_content`. One UPDATE decides
-        and writes, so no commit or claim can land in between. ``updated_at``
+        and writes, so no commit or claim can land in between. A set
+        ``read_generation`` marks an agent that took a write claim. ``updated_at``
         and the last writer stay: nobody wrote the file."""
         self._guard_writable()
         with self._lock:
@@ -5690,7 +5703,8 @@ class SqliteArtifactRegistry:
                                 AND s.state = 'SHARED')
                   AND NOT EXISTS (SELECT 1 FROM agent_states AS s
                                   WHERE s.artifact_id = artifacts.id
-                                    AND s.state IN ('MODIFIED', 'EXCLUSIVE'))
+                                    AND (s.state IN ('MODIFIED', 'EXCLUSIVE')
+                                         OR s.read_generation IS NOT NULL))
                 """,
                 (content_hash, artifact_id.hex, reader.hex),
             )

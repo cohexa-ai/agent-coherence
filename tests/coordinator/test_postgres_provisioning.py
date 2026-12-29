@@ -268,6 +268,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.register_artifact(text, text, text, bigint, text, bigint)",
         f"{schema}.remove_artifact(text, text)",
         f"{schema}.resolve_or_register(text, text, text, text)",
+        f"{schema}.record_first_content(text, text, text, text)",
         f"{schema}.bind_caller_principal(text, text, text, text)",
         f"{schema}.get_caller_principal(text, text)",
         f"{schema}.record_heartbeat(text, text, bigint)",
@@ -331,6 +332,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "record_first_content",
         "bind_caller_principal",
         "get_caller_principal",
         "record_heartbeat",
@@ -594,6 +596,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "record_first_content",
         "bind_caller_principal",
         "get_caller_principal",
         "record_heartbeat",
@@ -1219,7 +1222,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
             "effect_read", "effect_settle_apply", "evict_stale_notices",
             "evict_transfer_records",
             "forget_agent", "get_caller_principal", "pop_pending_notices", "pop_preemption_notice",
-            "record_detection_tick", "record_detection_uncoverable", "record_foreign_write", "record_heartbeat",
+            "record_detection_tick", "record_detection_uncoverable", "record_first_content", "record_foreign_write",
+            "record_heartbeat",
             "record_last_reclamation", "record_preemption_notice", "register_artifact",
             "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
             "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
@@ -1292,7 +1296,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
             "effect_read", "effect_settle_apply", "evict_stale_notices",
         "evict_transfer_records", "forget_agent",
         "get_caller_principal", "pop_pending_notices", "pop_preemption_notice", "record_detection_tick",
-        "record_detection_uncoverable", "record_foreign_write", "record_heartbeat", "record_last_reclamation",
+        "record_detection_uncoverable", "record_first_content", "record_foreign_write", "record_heartbeat",
+        "record_last_reclamation",
         "record_preemption_notice", "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
         "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
         "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
@@ -1438,6 +1443,14 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.resolve_or_register('t', 'a3', 'a2.md', 'h')")
     assert cur.fetchone() == ("a2",)
     cur.execute(f"SELECT {schema}.remove_artifact('t', 'a2')")
+    # A first content is recorded by its function, for a reader's own grant.
+    cur.execute(f"SELECT {schema}.resolve_or_register('t', 'a4', 'a4.md', '')")
+    cur.execute(f"SELECT {schema}.set_agent_state('t', 'a4', 'r', 'SHARED')")
+    cur.execute(f"SELECT {schema}.record_first_content('t', 'a4', 'r', 'h-read')")
+    assert cur.fetchone() == (True,)
+    cur.execute(f"SELECT content_hash FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a4'")
+    assert cur.fetchone() == ("h-read",)
+    cur.execute(f"SELECT {schema}.remove_artifact('t', 'a4')")
     cur.execute(f"SELECT artifact_id FROM {schema}.artifacts WHERE tenant_id = 't'")
     assert cur.fetchall() == [("a1",)]
     # A principal is bound and read back only through its functions, by
@@ -1557,6 +1570,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.register_artifact('t', 'x', 'x', 1, 'h', NULL)",
         f"SELECT {schema}.remove_artifact('t', 'a1')",
         f"SELECT {schema}.resolve_or_register('t', 'x', 'x', 'h')",
+        f"SELECT {schema}.record_first_content('t', 'a1', 'w', 'h')",
         f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p', 'n')",
         f"SELECT {schema}.get_caller_principal('t', 'i1')",
         f"SELECT {schema}.record_heartbeat('t', 'x', 1)",
@@ -2595,7 +2609,7 @@ def test_the_upgrade_leaves_a_grant_on_an_older_object_alone(pg_dsn) -> None:
 
 
 # A version, and a table and a function its upgrade adds.
-_ADDED_TO = {1: ("effect_records", "effect_basis_view"), 2: ("forgotten_agents", "sweep_candidates")}
+_ADDED_TO = {1: ("effect_records", "effect_basis_view"), 2: ("forgotten_agents", "record_first_content")}
 
 
 @pytest.mark.real_substrate

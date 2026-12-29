@@ -10,8 +10,8 @@ script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 the session reads ``session_cut`` and ``session_owner``, the session sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
-``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
-and ``get_caller_principal``, ``record_heartbeat``,
+``remove_artifact``, ``resolve_or_register`` and ``record_first_content``,
+``bind_caller_principal`` and ``get_caller_principal``, ``record_heartbeat``,
 ``record_last_reclamation`` and ``forget_agent``, the sweep's
 ``sweep_candidates`` and ``sweep_pair``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
@@ -178,7 +178,9 @@ can hold, so the anchors and the name locks never wait on each other in a
 cycle. A name's owner generation starts at 0 and, once the name is removed,
 continues one above the last generation it reached, whatever id registers
 it next; a removed id is never registered again. Both records sit in tables
-the role cannot read, and nothing in the script prunes them.
+the role cannot read, and nothing in the script prunes them. The content of an
+artifact registered without any is recorded by a commit, or from a read by
+``record_first_content``.
 
 Caller principals. The first principal and mint nonce claimed for an
 identity in a tenant are bound and never rebound or deleted. A bind inserts
@@ -198,13 +200,16 @@ agent, with no foreign key, so a removal leaves it.
 Forgetting. ``forget_agent`` reads the artifacts the agent has rows on, takes
 their anchors in binary order, then refuses if any row of the agent is
 MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those anchored
-artifacts, except one that records a sweep reclaim, which it keeps as INVALID,
-and deletes the agent's heartbeat and queued notices. A row granted on another
-artifact while it ran is left for the sweep: the call records the agent and
-the server's time in ``forgotten_agents``, the later time winning, except in
-the reserved tenant. ``sweep_candidates`` drops that mark once it is 300
-seconds old and the agent has no SHARED row, no row in a transient state, and
-no write grant that began before the mark was 300 seconds old.
+artifacts, except two kinds, which it keeps as INVALID: one that records a
+sweep reclaim, and, on an artifact at version 1 with no content recorded, the
+last one whose read generation is still the owner generation, which
+``record_first_content`` refuses on. It also deletes the agent's heartbeat and
+queued notices. A row granted on another artifact while it ran is left for the
+sweep: the call records the agent and the server's time in
+``forgotten_agents``, the later time winning, except in the reserved tenant.
+``sweep_candidates`` drops that mark once it is 300 seconds old and the agent
+has no SHARED row, no row in a transient state, and no write grant that began
+before the mark was 300 seconds old.
 
 The sweep. ``sweep_candidates`` lists the pairs of an artifact and an agent a
 sweep would act on, and ``sweep_pair`` judges one of them again under the
@@ -365,6 +370,7 @@ from ccs.coordinator.postgres._vocab import (
     _EFFECT_READ_ARG_TYPES,
     _EFFECT_SETTLE_ARG_TYPES,
     _EVICT_ARG_TYPES,
+    _FIRST_CONTENT_ARG_TYPES,
     _FORGET_ARG_TYPES,
     _GET_PRINCIPAL_ARG_TYPES,
     _HEARTBEAT_ARG_TYPES,
@@ -556,6 +562,7 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.register_artifact({_REGISTER_ARG_TYPES})",
         f"{sch}.remove_artifact({_REMOVE_ARG_TYPES})",
         f"{sch}.resolve_or_register({_RESOLVE_ARG_TYPES})",
+        f"{sch}.record_first_content({_FIRST_CONTENT_ARG_TYPES})",
         f"{sch}.bind_caller_principal({_BIND_PRINCIPAL_ARG_TYPES})",
         f"{sch}.get_caller_principal({_GET_PRINCIPAL_ARG_TYPES})",
         f"{sch}.record_heartbeat({_HEARTBEAT_ARG_TYPES})",

@@ -679,34 +679,56 @@ def _record_first(registry: Any, artifact_id: UUID, reader: UUID, content_hash: 
     return answered, registry.get_artifact(artifact_id).content_hash or None
 
 
-def test_a_read_records_the_first_content_on_sqlite_and_never_on_postgres(
-    registry_factory: Any, registry: Any
-) -> None:
-    """The stated difference between the stores. SQLite records the hash once,
-    at the version, generation, writer and time the artifact has, and never
-    replaces it. Postgres records nothing, so a gate there holds on the file
-    until a commit."""
+def test_a_read_records_the_first_content_once(registry: Any) -> None:
+    """The first read that sends a hash records it, at the version,
+    generation, writer and time the artifact has, whatever is held on another
+    artifact. No later read replaces it."""
     artifact_id, reader = _with_no_content(registry)
+    registry.set_agent_state(_registered(registry, "other.md"), uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=1)
     before = registry.get_artifact_and_generation(artifact_id)
     written = (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id))
-    records = isinstance(registry_factory, _SqliteArm)
 
-    assert _record_first(registry, artifact_id, reader) == ((True, "h-read") if records else (False, None))
-    assert _record_first(registry, artifact_id, reader, "h-later") == (False, "h-read" if records else None)
+    assert _record_first(registry, artifact_id, reader) == (True, "h-read")
+    assert _record_first(registry, artifact_id, reader, "h-later") == (False, "h-read")
     after = registry.get_artifact_and_generation(artifact_id)
     assert (after[0].version, after[1]) == (before[0].version, before[1]) == (1, 0)
     assert (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id)) == written
 
 
+def _end_a_claim(registry: Any, artifact_id: UUID) -> None:
+    """One write claim granted, then released without a commit, by an agent
+    forgotten since: only the owner generation still tells."""
+    editor = uuid4()
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="invalidate", tick=3)
+    assert registry.forget_agent(editor) == 1
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["not-edited-since", "edited-since"])
+def test_a_name_registered_again_takes_its_first_content_until_it_is_edited(registry: Any, edited: bool) -> None:
+    """A store may start a name it removed above owner generation 0. What
+    refuses the read's hash is a claim that ended since the registration, not
+    the number the name continues from."""
+    removed = registry.resolve_or_register("again.md", "h0")
+    _end_a_claim(registry, removed)
+    registry.remove_artifact(removed)
+    artifact_id, reader = _with_no_content(registry, "again.md")
+    if edited:
+        _end_a_claim(registry, artifact_id)
+
+    assert _record_first(registry, artifact_id, reader) == ((False, None) if edited else (True, "h-read"))
+
+
 @pytest.mark.parametrize("why", [
     "no-read-grant", "a-revoked-grant", "another-agents-claim", "a-modified-claim", "the-readers-own-claim",
-    "a-reclaimed-claim", "a-released-claim", "a-later-version", "an-unknown-artifact",
+    "a-reclaimed-claim", "a-released-claim", "a-claim-a-fetch-ended", "a-take-over-cut-off", "a-later-version",
+    "an-unknown-artifact",
 ])
 def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version(registry: Any, why: str) -> None:
     artifact_id, reader = _with_no_content(registry)
     editor = reader if why == "the-readers-own-claim" else uuid4()
     if why == "no-read-grant":
-        reader = uuid4()
+        _, reader = _with_no_content(registry, "the-only-one-it-read.md")
     elif why == "a-revoked-grant":
         registry.set_agent_state(artifact_id, reader, MESIState.INVALID, trigger="write", tick=2)
     elif why == "a-later-version":
@@ -722,8 +744,65 @@ def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_ver
         if why in ("a-reclaimed-claim", "a-released-claim"):
             trigger = "reclaim_heartbeat" if why == "a-reclaimed-claim" else "invalidate"
             registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger=trigger, tick=3)
+        elif why == "a-claim-a-fetch-ended":
+            registry.set_agent_state(artifact_id, editor, MESIState.SHARED, trigger="fetch", tick=3)
+        elif why == "a-take-over-cut-off":
+            # A take-over ends the claim it replaces and then grants its own,
+            # in two calls. This is the state between them.
+            registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+            assert registry.get_owner_generation(artifact_id) == 0
 
     assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
+@pytest.mark.parametrize("read_again", [False, True], ids=["ended-at-once", "read-again-first"])
+def test_forgetting_the_editor_a_cut_off_take_over_displaced_keeps_the_sign_of_its_edit(
+    registry: Any, read_again: bool
+) -> None:
+    """The take-over ended the edit and then stopped. The editor's row is all
+    that shows an edit was open, so it stays, as INVALID, and no read records
+    what the edit left on disk."""
+    artifact_id, reader = _with_no_content(registry)
+    editor = uuid4()
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+    if read_again:
+        registry.set_agent_state(artifact_id, editor, MESIState.SHARED, trigger="first_read", tick=4)
+
+    assert registry.forget_agent(editor) == 0
+
+    assert registry.get_agent_state(artifact_id, editor) == MESIState.INVALID
+    assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
+def test_forgetting_displaced_editors_keeps_only_the_last_sign_of_an_edit(registry: Any) -> None:
+    """While the agent that took the file over is there, its own row shows the
+    edit, and the ended one's goes. Once its claim is cut off too, its row is
+    the last sign and stays."""
+    artifact_id, reader = _with_no_content(registry)
+    first, second = uuid4(), uuid4()
+    registry.set_agent_state(artifact_id, first, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, first, MESIState.INVALID, trigger="write", tick=3)
+    registry.set_agent_state(artifact_id, second, MESIState.EXCLUSIVE, trigger="write", tick=3)
+    assert registry.forget_agent(first) == 1
+    assert registry.get_agent_state(artifact_id, first) is None
+
+    registry.set_agent_state(artifact_id, second, MESIState.INVALID, trigger="write", tick=4)
+    assert registry.forget_agent(second) == 0
+    assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
+@pytest.mark.parametrize("version, content_hash", [(1, "h0"), (2, None)], ids=["content-recorded", "a-later-version"])
+def test_forgetting_a_displaced_editor_leaves_no_row_once_content_or_a_version_is_recorded(
+    registry: Any, version: int, content_hash: str | None
+) -> None:
+    artifact_id, editor = uuid4(), uuid4()
+    registry.register_artifact(Artifact(id=artifact_id, name="a.md", version=version, content_hash=content_hash), "")
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+
+    assert registry.forget_agent(editor) == 1
+    assert registry.get_agent_state(artifact_id, editor) is None
 
 
 def test_a_late_heartbeat_never_moves_the_stamp_back(registry: Any) -> None:

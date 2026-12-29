@@ -1518,8 +1518,8 @@ BEGIN
         RAISE EXCEPTION 'ccs: the name % is registered already', p_name
             USING ERRCODE = 'CC006';
     END IF;
-    SELECT coalesce(max(r.last_owner_generation) + 1, 0) INTO v_generation
-        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name;
+    v_generation := (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name);
     INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, size_tokens,
                            updated_at)
         VALUES (p_tenant_id, p_artifact_id, p_name, p_version, v_generation, p_content_hash, p_size_tokens, now());
@@ -1608,12 +1608,61 @@ BEGIN
         RETURN v_found;
     END IF;
     INSERT INTO anchor (tenant_id, artifact_id) VALUES (p_tenant_id, p_new_artifact_id);
-    SELECT coalesce(max(r.last_owner_generation) + 1, 0) INTO v_generation
-        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name;
+    v_generation := (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name);
     INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, size_tokens,
                            updated_at)
         VALUES (p_tenant_id, p_new_artifact_id, p_name, 1, v_generation, p_content_hash, NULL, now());
     RETURN p_new_artifact_id;
+END;
+$ccs$;
+
+-- Record the content of an artifact that has none, from a read, and return
+-- whether this call did. The anchor comes first, as for every writer, so a
+-- claim, a commit or a removal in flight is waited out and then seen. An owner
+-- generation past the one the artifact was registered at means that a write
+-- claim was reclaimed, released or handed off since. A read_generation is set
+-- on every agent that holds a claim, and stays when a take-over cut off
+-- half-way ends it without moving the owner generation. Either may have left
+-- part of an edit on disk. The last writer and the update time stay, since
+-- nobody wrote the artifact.
+CREATE FUNCTION ccs_spike.record_first_content(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_content_hash text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_artifact_id IS NULL OR p_agent IS NULL OR p_content_hash IS NULL THEN
+        RAISE EXCEPTION 'ccs: no id, reader or hash for a first content'
+            USING ERRCODE = 'CC002';
+    END IF;
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    UPDATE artifacts a SET content_hash = p_content_hash
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+          AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+          AND a.owner_generation = (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+              FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = a.name)
+          AND EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id
+                AND s.agent = p_agent AND s.state = 'SHARED'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.read_generation IS NOT NULL
+          );
+    RETURN FOUND;
 END;
 $ccs$;
 
@@ -1881,8 +1930,11 @@ $ccs$;
 -- follows, in a statement of its own that sees what such a grant committed,
 -- over every row of the agent: a MODIFIED or EXCLUSIVE row anywhere refuses
 -- the call, which then changes nothing. Otherwise the rows on the anchored
--- artifacts go, except one that records a sweep reclaim, which stays,
--- INVALID. The agent's heartbeat goes, and every notice queued for it, under
+-- artifacts go, except two kinds, which stay, INVALID: one that records a
+-- sweep reclaim, and, on an artifact at version 1 with no content recorded,
+-- the last one whose read generation is still the owner generation, which
+-- record_first_content refuses on.
+-- The agent's heartbeat goes, and every notice queued for it, under
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
@@ -1930,7 +1982,18 @@ BEGIN
     END IF;
     DELETE FROM agent_states s
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
-          AND s.last_reclaim_trigger IS NULL;
+          AND s.last_reclaim_trigger IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM artifacts a
+              WHERE a.tenant_id = s.tenant_id AND a.artifact_id = s.artifact_id
+                AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+                AND a.owner_generation = s.read_generation
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_states o
+                    WHERE o.tenant_id = a.tenant_id AND o.artifact_id = a.artifact_id
+                      AND o.agent <> s.agent AND o.read_generation = a.owner_generation
+                )
+          );
     GET DIAGNOSTICS v_removed = ROW_COUNT;
     UPDATE agent_states s SET state = 'INVALID'
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
@@ -2383,6 +2446,7 @@ REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PU
 REVOKE ALL ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.remove_artifact(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.record_first_content(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.get_caller_principal(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) FROM PUBLIC;
@@ -2441,6 +2505,7 @@ GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO C
 GRANT EXECUTE ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.remove_artifact(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.record_first_content(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.get_caller_principal(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) TO CURRENT_USER;

@@ -25,6 +25,7 @@ _SQL_ARTIFACT_BY_NAME = "SELECT artifact_id FROM {sch}.artifacts WHERE tenant_id
 _CALL_REGISTER = "SELECT {sch}.register_artifact(%s, %s, %s, %s, %s, %s)"
 _CALL_REMOVE = "SELECT {sch}.remove_artifact(%s, %s)"
 _CALL_RESOLVE = "SELECT {sch}.resolve_or_register(%s, %s, %s, %s)"
+_CALL_FIRST_CONTENT = "SELECT {sch}.record_first_content(%s, %s, %s, %s)"
 
 
 class _LifecycleMixin(_ConnectionMixin):
@@ -67,11 +68,14 @@ class _LifecycleMixin(_ConnectionMixin):
         return UUID(hex=found)
 
     def record_first_content(self, artifact_id: UUID, *, reader: UUID, content_hash: str) -> bool:
-        """Records nothing and returns ``False``: no function of the store can
-        record a hash only where none is recorded, so on this store a read never
-        adds content to an artifact registered without any; a commit does."""
-        del artifact_id, reader, content_hash
-        return False
+        """Record ``content_hash`` on an artifact registered without one, from
+        a read by ``reader``, and return whether this call did. Decided and
+        written in one call under the artifact's anchor, on the conditions
+        :meth:`SqliteExtended.record_first_content` lists. False, writing
+        nothing, when one is not met or the store does not have the artifact."""
+        params = (_key(artifact_id), _key(reader), content_hash)
+        ((recorded,),) = self._mutate(_CALL_FIRST_CONTENT, artifact_id, params)
+        return bool(recorded)
 
     def remove_artifact(self, artifact_id: UUID) -> None:
         """Remove the artifact with its agent rows, commit tokens and transfer

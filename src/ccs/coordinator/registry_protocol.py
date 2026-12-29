@@ -1432,6 +1432,12 @@ class RegistryBase(Protocol):
         an identity that has ended reads nothing and must stop counting as a
         reader of that file.
 
+        A registry that records content from a read keeps one more, INVALID
+        too: on an artifact at version 1 with no content recorded, the last row
+        whose ``read_generation`` is still the owner generation. It can be all
+        that shows an edit was open there, which is what
+        :meth:`SqliteExtended.record_first_content` refuses on.
+
         Refused with :func:`forget_refusal`'s
         :class:`~ccs.core.exceptions.ForgetRefused` (a ``ValueError``),
         deleting nothing, while the identity holds any EXCLUSIVE or MODIFIED
@@ -2012,13 +2018,23 @@ class SqliteExtended(RegistryBase, Protocol):
 
         - no content is recorded, so a recorded hash is never replaced;
         - the artifact is at version 1, the one it was registered at;
-        - its owner generation is 0: no write claim was reclaimed, released or
-          handed off without a commit. Two ways a claim ends do not move it: a
-          peer's in-process ``fetch``, which no route of the coordinator makes,
-          and a store kept from before 0.14.1, where an edit that failed or was
-          stopped left it as it was;
-        - no agent holds a write claim, ``reader`` included;
+        - its owner generation is the one it was registered at, which is 0
+          unless the store continues the generation of a name removed before: no
+          write claim was reclaimed, released or handed off without a commit
+          since;
+        - no agent holds a write claim, ``reader`` included, and none has a
+          ``read_generation``, which every claim sets. It shows a claim that
+          ended and left the owner generation as it was: by a take-over that
+          stopped before its own grant, or by a peer's in-process ``fetch``.
+          :meth:`RegistryBase.forget_agent` keeps the last row that has it;
         - ``reader`` holds a read grant.
+
+        An agent's own in-process ``fetch`` sets ``read_generation`` too, and
+        nothing tells it from a claim, so it refuses as well. No route of the
+        coordinator makes one. Two claims are not seen once they have ended
+        with the owner generation unmoved: one from before 0.9.1, which set
+        none, and one whose agent a release up to 0.18.0 forgot, which deleted
+        the row.
 
         A store that cannot do this in one step returns ``False`` and records
         nothing; a commit records the content there."""

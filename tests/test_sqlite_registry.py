@@ -3727,3 +3727,15 @@ class TestRefusedOpenClosesItsConnection:
             with pytest.raises(SchemaVersionError) as refused:
                 SqliteArtifactRegistry(db_path, read_only=True)
         assert refused.value.found_version == 99
+
+
+def test_a_claim_granted_before_claims_were_marked_keeps_a_read_from_recording(db_path: Path) -> None:
+    """A store kept from before 0.9.1 can hold a write claim whose agent has
+    no ``read_generation``. The claim itself still refuses the read's hash."""
+    with SqliteArtifactRegistry(db_path) as reg:
+        artifact_id, reader = reg.resolve_or_register("old.md", ""), uuid4()
+        reg.set_agent_state(artifact_id, reader, MESIState.SHARED, trigger="first_read", tick=1)
+        reg.set_agent_state(artifact_id, uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=2)
+        reg._conn.execute("UPDATE agent_states SET read_generation = NULL")
+
+        assert reg.record_first_content(artifact_id, reader=reader, content_hash="h-read") is False

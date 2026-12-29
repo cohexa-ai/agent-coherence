@@ -74,8 +74,11 @@ class _AgentMixin(_ConnectionMixin):
         of its rows went, in one call. It takes the anchor of every artifact
         the agent has a row on, so it waits out any grant on one of them, and
         raises :class:`~ccs.core.exceptions.ForgetRefused`, changing nothing,
-        while the agent holds a write grant anywhere. A row that records a
-        sweep reclaim stays, INVALID; the heartbeat goes. A row granted on an
+        while the agent holds a write grant anywhere. Two kinds of row stay,
+        INVALID: one that records a sweep reclaim, and the last sign of an edit
+        on an artifact with no content recorded, as
+        :meth:`~ccs.coordinator.registry_protocol.RegistryBase.forget_agent`
+        says. The heartbeat goes. A row granted on an
         artifact the agent had no row on, landing while the call ran, is left
         for the sweep, which ends it by the mark this call leaves (see the
         registry module's docstring)."""

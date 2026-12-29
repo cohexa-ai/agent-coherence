@@ -1056,11 +1056,15 @@ def _pre_read(server: CoordinatorHTTPServer) -> tuple[int, dict[str, object]]:
 def _pre_read_at(root: Path, port: int) -> tuple[int, dict[str, object]]:
     """One pre-read of a tracked file from the coordinator serving ``root``
     on ``port``."""
-    body = json.dumps({"session_id": str(uuid4()), "path": "CLAUDE.md", "content_hash": "0" * 64}).encode()
+    return _post_at(root, port, "/hooks/pre-read", {"path": "CLAUDE.md", "content_hash": "0" * 64})
+
+
+def _post_at(root: Path, port: int, route: str, body: dict[str, object]) -> tuple[int, dict[str, object]]:
+    """``body`` posted to ``route`` of the coordinator serving ``root`` on
+    ``port``, from a session of its own unless it names one."""
+    data = json.dumps({"session_id": str(uuid4()), **body}).encode()
     return _answer(
-        urllib.request.Request(
-            f"http://127.0.0.1:{port}/hooks/pre-read", data=body, method="POST", headers=_hook_headers(root)
-        )
+        urllib.request.Request(f"http://127.0.0.1:{port}{route}", data=data, method="POST", headers=_hook_headers(root))
     )
 
 
@@ -1976,6 +1980,38 @@ def test_a_postgres_start_through_the_lifecycle_classifies_a_disk_that_folds_not
     assert answer == (200, {"status": "fresh", "version": 1})
     assert read_pin(tmp_path) is not None
     assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_postgres_backed_gate_proceeds_once_a_read_has_sent_the_files_hash(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file first read without its hash has no content recorded, and the
+    gate holds on it. The next read sends the hash, and the gate proceeds on
+    the version and generation that same read reported."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    _hold_the_workspace_lock(tmp_path)
+    reader = {"session_id": str(uuid4()), "path": "CLAUDE.md"}
+    verdicts = []
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+        try:
+            server.serve_in_thread()
+            for sent in (None, "a" * 64):
+                asked = {**reader, "content_hash": sent, "want_owner_generation": True}
+                _, read = _post_at(tmp_path, server.port, "/hooks/pre-read", asked)
+                gate = {
+                    **reader,
+                    "content_hash": "a" * 64,
+                    "expected_version": read["version"],
+                    "expected_generation": read["owner_generation"],
+                }
+                verdicts.append(_post_at(tmp_path, server.port, "/hooks/effect-fence", gate))
+        finally:
+            server.shutdown()
+    assert verdicts == [(200, {"verdict": "hold", "reason": "content_claim_absent"}), (200, {"verdict": "proceed"})]
 
 
 @pytest.mark.real_substrate
