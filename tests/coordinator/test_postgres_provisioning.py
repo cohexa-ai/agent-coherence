@@ -628,14 +628,19 @@ def test_rendered_tables_declare_tenant_id_not_null() -> None:
 # --- the upgrade from an earlier version, as rendered text ----------------------
 
 # Provisioning scripts kept byte for byte, each for the ``ccs_spike`` schema and
-# the provisioning user. v0.17.0 and v0.17.1 render version 2. Only development
-# builds rendered version 1, and the upgrade still serves a store they made.
+# the provisioning user. v0.17.0 and v0.17.1 render the first version 2 script;
+# the one after it also sets the search_path. Only development builds rendered
+# version 1, and the upgrade still serves a store they made.
 _V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
+_V2_FIRST_GOLDEN = _GOLDEN.with_name("ccs_spike_v2_first.sql")
 _V2_GOLDEN = _GOLDEN.with_name("ccs_spike_v2.sql")
-_V2_SHA256 = "7336dde3edf9de717eccc1221a5adc1d9c3c0fbb0b15969a38f34a4323565848"
+_V2_SHA256 = {
+    _V2_FIRST_GOLDEN: "7336dde3edf9de717eccc1221a5adc1d9c3c0fbb0b15969a38f34a4323565848",
+    _V2_GOLDEN: "ebd50ef02e058f7d6d4d9a9fa97ac8c615558f5b3dd7ed1b387a336b60d490a2",
+}
 _PINNED_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
 _KEPT_SCRIPTS = {1: _V1_GOLDEN, 2: _V2_GOLDEN, provisioning.SCHEMA_VERSION: _GOLDEN}
-# The versions a release carries: what a release rendered never changes again.
+# The versions a release carries, each with the script its newest release renders.
 _RELEASED_SCRIPTS = {2: _V2_GOLDEN}
 # The earlier versions an upgrade starts from.
 _STARTS = tuple(version for version in sorted(_KEPT_SCRIPTS) if version < provisioning.SCHEMA_VERSION)
@@ -644,7 +649,11 @@ _from_each_start = pytest.mark.parametrize("start", _STARTS, ids=lambda version:
 
 def _kept_script(version: int, schema: str, role: str = provisioning._PROVISIONING_ROLE) -> str:
     """The script kept for ``version``, for ``schema`` and granted to ``role``."""
-    script = re.sub(r"\bccs_spike\b", schema, _KEPT_SCRIPTS[version].read_text(encoding="utf-8"))
+    return _script_kept_at(_KEPT_SCRIPTS[version], schema, role)
+
+
+def _script_kept_at(golden: Path, schema: str, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    script = re.sub(r"\bccs_spike\b", schema, golden.read_text(encoding="utf-8"))
     return script.replace(provisioning._PROVISIONING_ROLE, _grantee(role))
 
 
@@ -660,8 +669,18 @@ def _with_an_extra_step(monkeypatch, step: _upgrade_steps.UpgradeStep) -> None:
     monkeypatch.setattr(provisioning, "UPGRADE_STEPS", (*_upgrade_steps.UPGRADE_STEPS, step))
 
 
-def test_the_kept_version_2_script_is_the_one_v0_17_released() -> None:
-    assert hashlib.sha256(_V2_GOLDEN.read_bytes()).hexdigest() == _V2_SHA256
+def test_the_kept_version_2_scripts_never_change() -> None:
+    assert {golden: hashlib.sha256(golden.read_bytes()).hexdigest() for golden in _V2_SHA256} == _V2_SHA256
+
+
+def test_the_two_version_2_scripts_differ_only_by_the_search_path_setting() -> None:
+    """The setting ends with the script's transaction, so a store made by
+    either script holds the same objects under the same version."""
+    later, setting = _V2_GOLDEN.read_text(encoding="utf-8"), f"{_PINNED_PATH};\n\n"
+    before, _, after = later.partition(setting)
+    before, _, comment = before.rpartition("\n\n")
+    assert all(line.startswith("-- ") for line in comment.splitlines())
+    assert f"{before}\n\n{after}" == _V2_FIRST_GOLDEN.read_text(encoding="utf-8")
 
 
 def test_a_released_version_still_renders_the_script_it_was_released_with() -> None:
@@ -685,7 +704,7 @@ def test_a_kept_script_granted_to_a_role_reads_as_the_module_renders_it() -> Non
 def _version_2_effect_family() -> tuple[str, str, list[str]]:
     """The effect records' table, functions and privilege lines as version 2's
     kept script holds them."""
-    script = _V2_GOLDEN.read_text(encoding="utf-8")
+    script = _V2_FIRST_GOLDEN.read_text(encoding="utf-8")
     table = script[script.index("-- Effect records: ") : script.index("\n);", script.index("effect_records (")) + 3]
     last = _function_ddl(script, "effect_settle_apply")
     functions = script[script.index("-- The record for one key") : script.index(last) + len(last)]
@@ -695,11 +714,11 @@ def _version_2_effect_family() -> tuple[str, str, list[str]]:
 
 
 def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
-    """Version 2's script is version 1's with the effect family added and the
-    version moved, nothing else, and the step to version 2 adds that family's
+    """The first version 2 script is version 1's with the effect family added
+    and the version moved, nothing else, and the step to version 2 adds that family's
     table word for word."""
     table, functions, lines = _version_2_effect_family()
-    version_1 = _V2_GOLDEN.read_text(encoding="utf-8").replace(f"{table}\n\n", "").replace(f"{functions}\n\n", "")
+    version_1 = _V2_FIRST_GOLDEN.read_text(encoding="utf-8").replace(f"{table}\n\n", "").replace(f"{functions}\n\n", "")
     for line in lines:
         assert version_1.count(f"{line}\n") == 1, line
         version_1 = version_1.replace(f"{line}\n", "")
@@ -2182,14 +2201,18 @@ def _own_role_store(cur, version: int) -> None:
 
 
 @pytest.mark.real_substrate
-@_from_each_start
-def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn, start: int) -> None:
+@pytest.mark.parametrize(
+    ("start", "golden"),
+    [*((version, _KEPT_SCRIPTS[version]) for version in _STARTS), (2, _V2_FIRST_GOLDEN)],
+    ids=[*(f"from-version-{version}" for version in _STARTS), "from-the-first-version-2"],
+)
+def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn, start: int, golden: Path) -> None:
     """A store with rows in every table moves to the current version with
     every row and its id kept, the tables later versions add empty, and the
     same catalog as a store provisioned fresh."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    _apply(pg_dsn, _script_kept_at(golden, _IT_SCHEMA))
     _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     added = {table: [] for step in _upgrade_steps.UPGRADE_STEPS if step.version > start for table in step.tables}
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:

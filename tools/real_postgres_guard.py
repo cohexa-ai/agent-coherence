@@ -858,6 +858,7 @@ MUST_PASS = frozenset(
         (_LIVE, "test_a_session_past_its_lease_commits_until_it_is_reaped"),
         (_LIVE, "test_the_sweep_loop_reclaims_the_silent_holder_and_keeps_the_beating_one"),
         (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-version-2]"),
+        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-the-first-version-2]"),
         (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was[from-version-2]"),
         (_PROV, "test_two_concurrent_upgrades_both_end_at_the_current_version[from-version-2]"),
         (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[the-next-versions-table]"),
