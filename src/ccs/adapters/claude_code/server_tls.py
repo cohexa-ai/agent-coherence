@@ -31,10 +31,15 @@ from ccs.adapters.claude_code.regular_file import LinkRefused, NotRegularFile, o
 from ccs.core.exceptions import TlsConfigError
 
 _PEM_MARK = "-----BEGIN"
+# A key or certificate on one line without its PEM header, or a whole PEM file in
+# base64: the first characters are those of a DER sequence, or of "-----".
+_BARE_BASE64 = re.compile(r"(?:M[A-P]|LS0tLS1)[A-Za-z0-9+/]{38,}={0,2}")
 # OpenSSL serves the first block with any of its certificate labels, and reads one
 # only where it starts a line: a block that is commented out or indented is skipped.
+# It takes a longer line in pieces of 254 characters, each a line to it.
 _CERTIFICATE_BLOCK = re.compile(
-    r"^-----BEGIN ([A-Z0-9 ]*CERTIFICATE)-----.*?^-----END \1-----", re.DOTALL | re.MULTILINE
+    r"^(?:[^\n]{254})*(?P<pem>-----BEGIN (?P<label>[A-Z0-9 ]*CERTIFICATE)-----.*?^-----END (?P=label)-----)",
+    re.DOTALL | re.MULTILINE,
 )
 #: OpenSSL's reasons for a key that is not the certificate's. It says there is no
 #: certificate when the two are of different types.
@@ -62,7 +67,8 @@ class TlsServerConfig:
 def refuse_pasted_pem(value: str, setting: str) -> None:
     """Refuse a certificate or key given where the path of its file belongs.
     The message names ``setting`` only: ``value`` may be a private key."""
-    if "\n" in value or "\r" in value or _PEM_MARK in value:
+    on_one_line = "".join(value.split()).strip("\"'")
+    if "\n" in value or "\r" in value or _PEM_MARK in value or _BARE_BASE64.fullmatch(on_one_line):
         raise TlsConfigError(f"{setting} holds a certificate or a key; give the path of the file instead")
 
 
@@ -125,10 +131,10 @@ def _first_certificate(fd: int, path: str) -> bytes:
     with io.FileIO(fd, closefd=False) as file:
         text = file.readall().removeprefix(codecs.BOM_UTF8).decode("ascii", errors="replace")
     block = _CERTIFICATE_BLOCK.search(text)
-    if block is None or block[1] != "CERTIFICATE":
+    if block is None or block["label"] != "CERTIFICATE":
         raise TlsConfigError(f"the TLS certificate {path!r} holds no PEM certificate", path=path)
     try:
-        der = ssl.PEM_cert_to_DER_cert(block[0])
+        der = ssl.PEM_cert_to_DER_cert(block["pem"])
         ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_verify_locations(cadata=der)
     except (ssl.SSLError, ValueError) as exc:
         raise TlsConfigError(f"the TLS certificate {path!r} is not a valid PEM certificate", path=path) from exc

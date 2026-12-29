@@ -7,6 +7,7 @@ cannot be used is refused before the store opens."""
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import logging
 import os
@@ -264,7 +265,8 @@ class TestUnfinishedHandshakes:
     ) -> None:
         """A client that refuses the certificate it was shown leaves there."""
         context = ssl.create_default_context(cafile=str(certs.ca.cert))
-        context.minimum_version = context.maximum_version = version
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.maximum_version = version
         with _connect(https_coordinator) as raw, context.wrap_socket(raw, server_hostname="127.0.0.1"):
             pass
         assert _until(lambda: _slots_held(https_coordinator) == 0, 0.8)
@@ -304,6 +306,7 @@ def _refusal(root: Path, config: TlsServerConfig) -> TlsConfigError:
 
 def _served_certificate(server: CoordinatorHTTPServer) -> bytes | None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     with _connect(server) as raw, context.wrap_socket(raw) as peer:
@@ -316,6 +319,10 @@ def _commented_out(pem: bytes) -> bytes:
 
 def _indented(pem: bytes) -> bytes:
     return b"".join(b"  " + line for line in pem.splitlines(keepends=True))
+
+
+def _behind_255_characters(pem: bytes) -> bytes:
+    return b"#" * 255 + pem
 
 
 def _copied(source: Path, target: Path, mode: int) -> str:
@@ -417,7 +424,7 @@ class TestFiles:
         assert refusal.path == str(own.cert)
         assert "self-signed" in str(refusal)
 
-    @pytest.mark.parametrize("disguise", [_commented_out, _indented])
+    @pytest.mark.parametrize("disguise", [_commented_out, _indented, _behind_255_characters])
     def test_a_block_the_server_skips_does_not_vouch_for_the_one_it_serves(
         self, tmp_path: Path, certs: _Certs, disguise: Callable[[bytes], bytes]
     ) -> None:
@@ -425,11 +432,20 @@ class TestFiles:
         own.cert.write_bytes(disguise(certs.server.cert.read_bytes()) + own.cert.read_bytes())
         assert "self-signed" in str(_refusal(tmp_path / "workspace", _config(own)))
 
-    def test_a_self_signed_certificate_under_another_label_is_refused(self, tmp_path: Path, certs: _Certs) -> None:
-        """OpenSSL serves the first block with any of its certificate labels."""
+    @pytest.mark.parametrize(
+        "written",
+        [lambda pem: pem.replace(b" CERTIFICATE-", b" TRUSTED CERTIFICATE-"), lambda pem: b"#" * 254 + pem,
+         lambda pem: b"#" * 508 + pem],
+        ids=["other_label", "behind_254_characters", "behind_508_characters"],
+    )
+    def test_a_self_signed_certificate_only_the_server_finds_first_is_refused(
+        self, tmp_path: Path, certs: _Certs, written: Callable[[bytes], bytes]
+    ) -> None:
+        """OpenSSL serves the first block with any of its certificate labels, and
+        takes a line in pieces of 254 characters."""
         own = issue(tmp_path, "own", ["subjectAltName=IP:127.0.0.1"])
-        relabelled = own.cert.read_bytes().replace(b" CERTIFICATE-", b" TRUSTED CERTIFICATE-")
-        own.cert.write_bytes(relabelled + certs.server.cert.read_bytes())
+        own.cert.write_bytes(written(own.cert.read_bytes()) + certs.server.cert.read_bytes())
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(own.cert, own.key)
         assert _refusal(tmp_path / "workspace", _config(own)).path == str(own.cert)
 
     @pytest.mark.parametrize("before", [_commented_out, _indented, lambda _pem: b"\xef\xbb\xbf"],
@@ -473,18 +489,33 @@ class TestFiles:
             assert _answers(_endpoint(server, certs.ca))
 
 
+# The shortest key there is in PEM: an Ed25519 key of zeros.
+_KEY_BODY = "MC4CAQAwBQYDK2VwBCIEI" + "A" * 43
+_KEY_PEM = f"-----BEGIN PRIVATE KEY-----\n{_KEY_BODY}\n-----END PRIVATE KEY-----\n"
+
+
 @pytest.mark.parametrize("field", ["cert_file", "key_file"])
 @pytest.mark.parametrize(
     "pasted",
-    ["-----BEGIN PRIVATE KEY-----\nMIIBVgIBADAN\n-----END PRIVATE KEY-----\n", "-----BEGIN PRIVATE KEY----- MIIBVgIBADAN",
-     "MIIBVgIBADAN\nMIIBVgIBADAN"],
-    ids=["pem", "pem_on_one_line", "body_only"],
+    [_KEY_PEM, _KEY_PEM.replace("\n", " "), f"{_KEY_BODY}\n{_KEY_BODY}", _KEY_BODY, f'"{_KEY_BODY}"',
+     f"{_KEY_BODY} {_KEY_BODY}==", base64.b64encode(_KEY_PEM.encode()).decode()],
+    ids=["pem", "pem_on_one_line", "body", "body_on_one_line", "body_in_quotes", "body_joined_by_spaces", "pem_in_base64"],
 )
 def test_a_pasted_key_is_refused_and_not_repeated(field: str, pasted: str) -> None:
     paths = {"cert_file": "/certs/server.pem", "key_file": "/certs/server.key", field: pasted}
     with pytest.raises(TlsConfigError) as raised:
         TlsServerConfig(**paths)
-    assert "MIIBVgIBADAN" not in f"{raised.value} {raised.value.reason} {raised.value.path}"
+    shown = f"{raised.value} {raised.value.reason} {raised.value.path}"
+    assert not any(part.strip('"') in shown for part in pasted.split())
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["MAINTAINED/certificates/production/coordinator/server.key", "./MAINTAINED/certificates/production/coordinator/key",
+     "/MAINTAINED/certificates/production/coordinator/key", "MC/key"],
+)
+def test_a_path_is_not_taken_for_a_key(path: str) -> None:
+    assert TlsServerConfig("/certs/server.pem", path).key_file == path
 
 
 def test_the_files_can_be_given_as_path_objects() -> None:
