@@ -33,6 +33,7 @@ import errno
 import io
 import logging
 import os
+import random
 import socket
 import stat
 import sys
@@ -55,8 +56,10 @@ from ccs.adapters.claude_code.coordinator_server import (
     CoordinatorHTTPServer,
 )
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
 from ccs.coordinator.registry_protocol import LivenessThresholds
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
+from ccs.core.exceptions import BIND_CAUSE_CONFIG, BackendBindRefused
 
 logger = logging.getLogger(__name__)
 
@@ -157,8 +160,10 @@ class LifecycleConfig:
     #: 0 disables idle shutdown (tests, long-running benchmarks).
     idle_shutdown_sec: float = 900.0
 
-    #: How often the idle-shutdown watcher and grant-timeout sweep tick.
-    #: 0 disables the sweep entirely.
+    #: How often the idle-shutdown watcher ticks, and the longest wait between
+    #: two sweeps: each wait is a new draw from the upper half of this. 0
+    #: disables the sweep entirely, which a coordinator on Postgres refuses to
+    #: start with.
     sweep_interval_sec: float = 5.0
 
     #: F2 hardening — orphan preemption notices older than this are
@@ -196,6 +201,8 @@ class LifecycleConfig:
     #: part here). Generous so a thinking session is never reclaimed under
     #: interactive load. #187: the coordinator reports them on ``/status``
     #: only while a sweep enforces them (:func:`_published_sweep_thresholds`).
+    #: Below 1, no sweep ends anything: a coordinator on Postgres refuses to
+    #: start, as it does for ``transient_timeout_sec``.
     grant_heartbeat_timeout_sec: int = 600
     grant_max_hold_sec: int = 1800
 
@@ -314,6 +321,12 @@ def ensure_coordinator_handle(
       not a directory, or holds a symlink, FIFO, socket or device directly
       inside it (#498). No retry clears it: a person replaces the link or
       mounts a directory at ``.coherence``.
+    - :class:`~ccs.core.exceptions.BackendBindRefused` when it cannot serve
+      from the backend the environment selects; its ``cause`` says why. With
+      cause ``config``, that includes a start that selects Postgres while
+      ``config`` leaves no sweep to end a silent agent's grant: it is refused
+      before the coordinator is built, with the pid file as it was. A call
+      that joins a running coordinator is not checked.
     - :class:`~ccs.coordinator.sqlite_registry.SchemaVersionError` when the
       store open refuses the store. Its ``reason`` says why; its
       :class:`~ccs.coordinator.sqlite_registry.CrossRuntimeSchemaError`
@@ -470,6 +483,8 @@ def ensure_coordinator_handle(
             # #488: the first call after the flock, inside the try: an interrupt
             # delivered as it returns must reach the cleanup below.
             cold_start_start = time.monotonic()
+            # Before the pid file is emptied, so a refused start changes nothing.
+            _refuse_postgres_without_a_sweep(cfg)
             # #348: a binder that exited without stop_coordinator (SIGTERM,
             # crash, reboot) leaves its '<pid>\n<port>\n' behind. Empty the
             # file before the slow build so a call that loses the flock polls,
@@ -1113,24 +1128,62 @@ def _sweep_enabled(cfg: LifecycleConfig) -> bool:
     return cfg.sweep_interval_sec > 0
 
 
+_SWEEP_THRESHOLD_SETTINGS = ("grant_heartbeat_timeout_sec", "grant_max_hold_sec", "transient_timeout_sec")
+
+
+def _settings_that_stop_the_sweep(cfg: LifecycleConfig) -> tuple[str, ...]:
+    """The settings, each with its value, that leave no sweep enforcing the
+    configured thresholds; empty when one does.
+
+    A threshold below 1 makes every stable-grant pass raise (each pass logs
+    it), so nothing enforces the pair. So does a transient timeout below 1:
+    :func:`_sweep_loop` runs the transient pass first in the same ``try``, it
+    raises, and the stable-grant pass never runs.
+    """
+    interval = () if _sweep_enabled(cfg) else ("sweep_interval_sec",)
+    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if getattr(cfg, name) < 1)
+    return tuple(f"{name} is {getattr(cfg, name)}" for name in interval + thresholds)
+
+
 def _published_sweep_thresholds(cfg: LifecycleConfig) -> tuple[int | None, int | None]:
     """The (heartbeat timeout, max hold) pair the coordinator reports as
     enforced (#187), or ``(None, None)`` when no sweep enforces them.
 
     Decides only what to publish; :func:`_start_background_threads` still
-    starts the sweep whenever :func:`_sweep_enabled` holds. A threshold below
-    1 makes every stable-grant pass raise (each pass logs it), so nothing
-    enforces the configured pair and neither value is reported. So does a
-    transient timeout below 1: :func:`_sweep_loop` runs the transient pass
-    first in the same ``try``, it raises, and the stable-grant pass never runs.
+    starts the sweep whenever :func:`_sweep_enabled` holds.
     """
-    if not _sweep_enabled(cfg):
-        return None, None
-    if cfg.grant_heartbeat_timeout_sec < 1 or cfg.grant_max_hold_sec < 1:
-        return None, None
-    if cfg.transient_timeout_sec < 1:
+    if _settings_that_stop_the_sweep(cfg):
         return None, None
     return cfg.grant_heartbeat_timeout_sec, cfg.grant_max_hold_sec
+
+
+def _refuse_postgres_without_a_sweep(cfg: LifecycleConfig) -> None:
+    """Refuse (cause ``config``) a start that selects Postgres with a sweep
+    that is off or ends nothing. On SQLite that start serves, as it always has.
+    Reads only which backend is selected: the build checks the selection."""
+    stopping = _settings_that_stop_the_sweep(cfg)
+    if not stopping or selected_backend_kind() != POSTGRES_BACKEND:
+        return
+    raise BackendBindRefused(
+        BIND_CAUSE_CONFIG,
+        f"{REGISTRY_URL_ENV} selects Postgres, where only the sweep ends the grant of an agent that went "
+        f"silent, and the coordinator's settings stop the sweep: {', '.join(stopping)}; set the interval "
+        "above 0 and each threshold to 1 or more",
+    )
+
+
+# The operating system's source, not the shared generator: the coordinator can
+# run inside a program that seeds ``random``, where two of them would draw the
+# same waits and every draw would move that program's own sequence.
+_SWEEP_DELAYS = random.SystemRandom()
+
+
+def _next_sweep_delay(interval_sec: float) -> float:
+    """How long to wait before the next sweep: a new draw between half the
+    interval and all of it, so coordinators that started together do not keep
+    reading the store together. Never longer than the interval, which the
+    foreign-write pass is sized from."""
+    return _SWEEP_DELAYS.uniform(interval_sec / 2, interval_sec)
 
 
 def _start_background_threads(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
@@ -1297,7 +1350,7 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
     detection_tick_clock: dict[str, float] = {}
 
     while not coordinator.shutting_down:
-        time.sleep(cfg.sweep_interval_sec)
+        time.sleep(_next_sweep_delay(cfg.sweep_interval_sec))
         if coordinator.shutting_down:
             break
         # The sweep tick MUST share the basis the heartbeat handlers seed from

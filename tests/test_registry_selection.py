@@ -19,6 +19,7 @@ a test that starts a server sets the process's own through ``monkeypatch``.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import os
@@ -56,7 +57,12 @@ from ccs.adapters.claude_code.backend_pin import (
 )
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.fs_profile import FoldProfileResult
-from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_handle, stop_coordinator
+from ccs.adapters.claude_code.lifecycle import (
+    LifecycleConfig,
+    SpawnOutcome,
+    ensure_coordinator_handle,
+    stop_coordinator,
+)
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.substrate import SubstrateCoordinatorSession
 from ccs.coordinator import backend_selection
@@ -1441,6 +1447,95 @@ def test_a_postgres_start_through_the_lifecycle_probes_its_disk_under_the_worksp
         assert handle is not None and handle.outcome is SpawnOutcome.BOUND
         assert stand_in_disk.lock_states == ["held"]
         assert read_pin(tmp_path) is not None
+    finally:
+        stop_coordinator(tmp_path)
+
+
+# The settings that leave no sweep running, or one that ends nothing.
+_SWEEP_OFF: dict[str, tuple[str, float]] = {
+    "interval_zero": ("sweep_interval_sec", 0),
+    "interval_negative": ("sweep_interval_sec", -1),
+    "heartbeat_timeout": ("grant_heartbeat_timeout_sec", 0),
+    "max_hold": ("grant_max_hold_sec", 0),
+    "transient_timeout": ("transient_timeout_sec", 0),
+}
+_A_DEAD_COORDINATORS_LINES = f"{_NO_SUCH_PID}\n65000\n"
+
+
+def _start_refused_with(root: Path, config: LifecycleConfig) -> BackendBindRefused:
+    try:
+        with pytest.raises(BackendBindRefused) as info:
+            ensure_coordinator_handle(root, config=config)
+    finally:
+        stop_coordinator(root)  # stops nothing unless the start served
+    return info.value
+
+
+def _lock_is_free(pid_file: Path) -> bool:
+    with pid_file.open("r+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("lines", ["", _A_DEAD_COORDINATORS_LINES], ids=["fresh", "after-a-dead-coordinator"])
+@pytest.mark.parametrize("case", _SWEEP_OFF)
+def test_postgres_start_refuses_disabled_sweep(
+    case: str, lines: str, select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    """Only the sweep ends the grant of an agent that went silent, so a store
+    several workspaces may use is not served without one. The refusal comes
+    before the coordinator is built, and leaves the lock and the pid file as
+    the start found them."""
+    setting, value = _SWEEP_OFF[case]
+    pid_file = tmp_path / ".coherence" / "server.pid"
+    pid_file.parent.mkdir(mode=0o700)
+    pid_file.write_text(lines)
+    select_backend(POSTGRES_BACKEND)
+
+    err = _start_refused_with(tmp_path, LifecycleConfig(**{setting: value}))
+
+    _assert_bind_refusal(err, BIND_CAUSE_CONFIG)
+    assert f"{setting} is {value}" in err.detail and "CCS_REGISTRY_URL" in err.detail
+    assert [other for other, _ in _SWEEP_OFF.values() if other != setting and other in err.detail] == []
+    assert pid_file.read_text() == lines and _lock_is_free(pid_file)
+    assert postgres_stub.constructed == [] and not pin_path(tmp_path).exists()
+
+
+def test_a_refused_start_names_every_setting_that_stops_the_sweep(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, tmp_path: Path
+) -> None:
+    select_backend(POSTGRES_BACKEND)
+    err = _start_refused_with(tmp_path, LifecycleConfig(**dict(_SWEEP_OFF.values())))
+    assert [setting for setting, _ in _SWEEP_OFF.values() if setting not in err.detail] == []
+    assert postgres_stub.constructed == []
+
+
+@pytest.mark.parametrize("case", _SWEEP_OFF)
+def test_a_sqlite_start_serves_with_the_sweep_off(
+    case: str, select_backend: Callable[[str], None], tmp_path: Path
+) -> None:
+    select_backend(SQLITE_BACKEND)
+    handle = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(idle_shutdown_sec=0, **dict([_SWEEP_OFF[case]])))
+    try:
+        assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_a_sweep_off_call_joins_the_postgres_coordinator_that_already_runs(
+    select_backend: Callable[[str], None], postgres_stub: _Calls, stand_in_disk: _Disk, tmp_path: Path
+) -> None:
+    """The settings are the running coordinator's: a call that starts nothing
+    has no sweep to turn off."""
+    select_backend(POSTGRES_BACKEND)
+    started = ensure_coordinator_handle(tmp_path)
+    try:
+        joined = ensure_coordinator_handle(tmp_path, config=LifecycleConfig(sweep_interval_sec=0))
+        assert started is not None and joined is not None
+        assert joined.outcome is SpawnOutcome.JOINED_SAME_PROCESS and joined.port == started.port
     finally:
         stop_coordinator(tmp_path)
 
