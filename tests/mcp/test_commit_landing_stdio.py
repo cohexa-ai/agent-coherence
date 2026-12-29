@@ -363,6 +363,9 @@ async def _heal_after_the_bound(workspace: _Workspace, logs: Path, monkeypatch: 
             read = await b.call("swg_read", path=X)
             reads += 1
             assert read.is_error and _flags(read) == _STALE_VIEW, read.structured
+        status = await b.status()
+        assert status["held"] is not None, "null means cannot tell"
+        assert "held_by" not in status["per_path"][X], "a holder would keep the agent from the write"
         fresh = await b.call("swg_reacquire", path=X)
         assert fresh.structured["content"] == _SEED
         healed = await b.call("swg_write", path=X, content=fresh.structured["content"] + _LINE)
@@ -374,9 +377,9 @@ def test_a_commit_that_never_lands_is_healed_by_swg_write_once_reads_outlast_the
 ) -> None:
     """The committer's answer was lost, so its bytes never reach disk. With
     the bound shortened, an agent that follows the refusal reads until its
-    reads have been refused for longer than the bound, then reacquires,
-    merges and swg_writes, as the words say; that write is admitted and the
-    file is coordinated again.
+    reads have been refused for longer than the bound, finds in swg_status
+    that nobody holds the file, then reacquires, merges and swg_writes, as the
+    words say; that write is admitted and the file is coordinated again.
 
     Prevents an agent that polls forever on a commit that will never land,
     and a heal the coordinator keeps refusing."""
