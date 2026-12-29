@@ -15,6 +15,7 @@ import os
 import socket
 import struct
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -280,12 +281,14 @@ def test_files_that_change_after_the_check_are_refused_where_they_are_loaded(
 
 
 @pytest.mark.parametrize("mode", [(), ("--_daemonized",)], ids=["detached", "worker"])
+@pytest.mark.parametrize("whole", [True, False], ids=["file", "body_on_one_line"])
 def test_a_pasted_key_is_refused_by_the_name_of_its_variable_only(
     workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], mode: tuple[str, ...],
+    capsys: pytest.CaptureFixture[str], mode: tuple[str, ...], whole: bool,
 ) -> None:
     (workspace / ".coherence").mkdir(mode=0o700)
-    pasted = certs.server.key.read_text()
+    lines = certs.server.key.read_text().splitlines()
+    pasted = "\n".join(lines) if whole else "".join(lines[1:-1])
     monkeypatch.setenv(CERT_ENV, str(certs.server.cert))
     monkeypatch.setenv(KEY_ENV, pasted)
     assert _run(workspace, *mode, "--bind-host", ROUTED) == 2
@@ -634,6 +637,35 @@ def test_a_start_refuses_beside_a_coordinator_that_answers_plain_http(
     line = _refused_line(capsys)
     assert "plain HTTP" in line and f"{ROUTED}:{peer.port}" in line and "`kill 4242`" in line
     assert peer.received and not any(b"authorization" in sent.lower() for sent in peer.received)
+
+
+def test_a_plain_http_answer_is_read_to_its_end(answering: Callable[..., _Answering]) -> None:
+    """A coordinator whose answer is cut off prints an error of its own."""
+    ends: list[bytes] = []
+
+    def in_parts(sock: socket.socket) -> None:
+        for part in (b"HTTP/1.0 403 Forbidden\r\n", b"Content-Length: 2\r\n\r\n", b"no"):
+            sock.sendall(part)
+            time.sleep(0.1)
+        sock.shutdown(socket.SHUT_WR)
+        ends.append(sock.recv(1))
+
+    peer = answering(in_parts)
+    assert _routed_start._answers_plain_http((LOOPBACK, peer.port))
+    peer.close()
+    assert ends == [b""]
+
+
+def test_a_plain_http_answer_without_an_end_is_not_waited_for(answering: Callable[..., _Answering]) -> None:
+    def keep_answering(sock: socket.socket) -> None:
+        until = time.monotonic() + 3.0
+        while time.monotonic() < until:
+            sock.sendall(b"HTTP/1.0 200 OK\r\n" * 1000)
+
+    peer = answering(keep_answering)
+    started = time.monotonic()
+    assert _routed_start._answers_plain_http((LOOPBACK, peer.port))
+    assert time.monotonic() - started < 2.0
 
 
 @pytest.mark.parametrize(

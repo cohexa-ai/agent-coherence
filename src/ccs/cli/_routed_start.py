@@ -7,6 +7,7 @@ whether those requests would accept the certificate."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import socket
@@ -36,6 +37,8 @@ _KEY_NAMES = ("--tls-key", "CCS_SERVE_TLS_KEY_FILE")
 _HANDSHAKE_TURNS = 4
 #: How long the coordinator on an address may take over one answer.
 _ANSWER_TIMEOUT_SEC = 2.0
+#: Reads of one plain HTTP answer. A coordinator's takes three.
+_ANSWER_READS = 8
 
 
 def serve_tls_config(bind_host: str, cert_flag: str | None, key_flag: str | None) -> TlsServerConfig | None:
@@ -137,6 +140,7 @@ def why_https_failed(root: Path, endpoint: CoordinatorEndpoint) -> str | None:
 
 def _certificate_on(address: tuple[str, int]) -> bytes | None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     # Only compared with a file here, never trusted.
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
@@ -151,15 +155,19 @@ def _certificate_on(address: tuple[str, int]) -> bytes | None:
 
 
 def _answers_plain_http(address: tuple[str, int]) -> bool:
-    mark, answer = b"HTTP/", b""
-    try:
-        with socket.create_connection(address, timeout=_ANSWER_TIMEOUT_SEC) as connection:
-            connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
-            while len(answer) < len(mark) and (chunk := connection.recv(len(mark))):
-                answer += chunk
-    except OSError:
-        return False
-    return answer.startswith(mark)
+    """Whether an answer from ``address`` starts as HTTP does. It is read to its
+    end, within bounds: a coordinator whose answer is cut off prints an error."""
+    answer = b""
+    with (
+        contextlib.suppress(OSError),
+        socket.create_connection(address, timeout=_ANSWER_TIMEOUT_SEC) as connection,
+    ):
+        connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        for _ in range(_ANSWER_READS):
+            if not (chunk := connection.recv(4096)):
+                break
+            answer += chunk
+    return answer.startswith(b"HTTP/")
 
 
 def how_to_stop(root: Path, address: str) -> str:
