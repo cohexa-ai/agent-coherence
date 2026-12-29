@@ -1,0 +1,426 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""A live helper for races between processes on the Postgres store. It is not
+a test module.
+
+:func:`race_store` provisions a fresh store and binds it only as the
+coordinator's own login role. Each contender is an OS process that opens its
+own registry on it, spawned by ``ccs.testing.process_harness``.
+
+A barrier starts contenders together but proves no overlap, and on the
+shipped store a race that never overlapped ends just like one that did. So
+:func:`race_behind` forces the overlap: an owner transaction holds what every
+contender needs, each contender is seen waiting for it from the server's side,
+and only then does the transaction commit. A contender that returns while the
+lock is held refutes the test, and one never seen waiting cannot tell; both
+fail.
+
+:func:`weaken` removes one leg of the shipped commit decision from a store.
+The shipped binding runs on it unchanged, so a test can show that the leg, and
+not something else, refuses a write.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import astuple, dataclass
+from functools import partial
+from typing import Any, NamedTuple
+from uuid import UUID, uuid4
+
+import pytest
+
+from ccs.coordinator.postgres._arbitration import _TransitionFlags
+from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION, render_provisioning_sql
+from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
+from ccs.core.states import MESIState
+from ccs.core.types import Artifact
+from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness, run_in_subprocess
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
+
+TENANT = "races"
+SEED_HASH = "h0"
+# Long enough that no contender gives up while the others start and queue.
+_PATIENT_MS = 30_000
+_SEEN_WAITING_WITHIN_SEC = 30.0
+
+# --- the three legs of the commit decision, as the shipped function has them -------------
+
+VERSION_LEG = """\
+    IF p_expected_version < v_version THEN
+        outcome := 'version_mismatch'; RETURN;
+    END IF;
+"""
+GRANT_LEG = """\
+    PERFORM 1 FROM agent_states s
+        WHERE s.tenant_id = p_tenant_id
+          AND s.artifact_id = p_artifact_id
+          AND s.agent <> p_agent
+          AND s.state IN ('MODIFIED', 'EXCLUSIVE')
+        FOR UPDATE;
+    IF FOUND THEN
+        outcome := 'other_holder'; current_version := v_version; RETURN;
+    END IF;
+"""
+FENCE_LEG = """\
+    IF captured_generation IS NOT NULL AND captured_generation < owner_gen THEN
+        outcome := 'stale_read_generation'; RETURN;
+    END IF;
+"""
+
+
+def shipped_decision(schema: str) -> str:
+    """The commit decision's statement, cut from the script the library renders."""
+    script = render_provisioning_sql(schema, "ccs_app")
+    start = script.index(f"CREATE FUNCTION {schema}.{DECIDE_FUNCTION}(")
+    return script[start : script.index("$ccs$;", start) + len("$ccs$;")]
+
+
+def decision_without(leg: str, schema: str) -> str:
+    """The shipped decision with ``leg`` removed and nothing else changed,
+    replacing the one in the schema."""
+    shipped = shipped_decision(schema)
+    found = shipped.count(leg)
+    if found != 1:
+        raise ValueError(f"the leg is in the shipped decision {found} times, not once")
+    return shipped.replace(leg, "").replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+
+
+# --- the store -------------------------------------------------------------------------
+
+
+class Rows(NamedTuple):
+    """What the store holds for one artifact, read by its owner."""
+
+    version: int
+    generation: int
+    content_hash: str
+    writer: UUID | None
+    states: dict[UUID, str]
+    refusals: dict[tuple[UUID, str], int]
+    anchor_writes: int
+    # The version each recorded commit token won, and whether the artifact row
+    # carries the token of its own version.
+    won_versions: list[int]
+    token_is_current: bool
+
+
+@dataclass(frozen=True)
+class RaceStore:
+    """One provisioned schema, its coordinator role, and the binding that its
+    registries use."""
+
+    roles: AppRoleStore
+    binding: type[PostgresArtifactRegistry] = PostgresArtifactRegistry
+
+    def opener(self, name: str = "", **config: int) -> Callable[[], PostgresArtifactRegistry]:
+        """A picklable call that binds as the coordinator's role, its
+        connection named ``name``."""
+        waits = {"lock_timeout_ms": _PATIENT_MS, "statement_timeout_ms": _PATIENT_MS, **config}
+        dsn = self.roles.url(application_name=name) if name else self.roles.url()
+        return partial(
+            self.binding,
+            PostgresRegistryConfig(dsn=dsn, schema=self.roles.schema, tenant=TENANT, require_app_role=True, **waits),
+        )
+
+    @contextmanager
+    def registry(self, name: str = "", **config: int) -> Iterator[PostgresArtifactRegistry]:
+        """A registry in this process, closed on exit."""
+        registry = self.opener(name, **config)()
+        try:
+            yield registry
+        finally:
+            registry.close()
+
+    @contextmanager
+    def owner(self, *, autocommit: bool = True) -> Iterator[Any]:
+        """An owner connection, rolled back unless the body committed it."""
+        import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+        conn = psycopg.connect(self.roles.owner_dsn, autocommit=autocommit)
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def seed(self, state: MESIState | None = None, agents: Sequence[UUID] = ()) -> UUID:
+        """A fresh artifact at version 1, each agent holding it in ``state``."""
+        artifact = uuid4()
+        with self.registry() as registry:
+            registry.register_artifact(
+                Artifact(id=artifact, name=f"{artifact.hex}.md", version=1, content_hash=SEED_HASH), ""
+            )
+            for agent in agents:
+                if state is MESIState.MODIFIED:
+                    registry.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write")
+                trigger = {MESIState.SHARED: "fetch", MESIState.MODIFIED: "commit"}.get(state, "write")
+                registry.set_agent_state(artifact, agent, state, trigger=trigger)
+        return artifact
+
+    def rows(self, artifact: UUID) -> Rows:
+        sch, key = self.roles.schema, (TENANT, artifact.hex)
+        where = "WHERE tenant_id = %s AND artifact_id = %s"
+        with self.owner() as conn:
+            version, generation, content_hash, writer, token = conn.execute(
+                f"SELECT version, owner_generation, content_hash, last_writer_id, commit_token "
+                f"FROM {sch}.artifacts {where}", key
+            ).fetchone()
+            states = conn.execute(f"SELECT agent, state FROM {sch}.agent_states {where}", key).fetchall()
+            refusals = conn.execute(
+                f"SELECT agent, reason, count FROM {sch}.conflict_counters {where}", key
+            ).fetchall()
+            (anchor_writes,) = conn.execute(f"SELECT forced_writes FROM {sch}.anchor {where}", key).fetchone()
+            tokens = conn.execute(
+                f"SELECT won_version, commit_token FROM {sch}.commit_tokens {where} ORDER BY won_version", key
+            ).fetchall()
+        return Rows(
+            version, generation, content_hash, None if writer is None else UUID(writer),
+            {UUID(agent): state for agent, state in states},
+            {(UUID(agent), reason): count for agent, reason, count in refusals},
+            anchor_writes, [won for won, _ in tokens], (version, token) in tokens,
+        )
+
+    def everything(self) -> dict[str, list[str]]:
+        """Every row of every table in the schema, to show a call left no trace."""
+        with self.owner() as conn:
+            tables = conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY 1", (self.roles.schema,)
+            ).fetchall()
+            return {
+                table: [row for (row,) in conn.execute(
+                    f"SELECT t::text FROM {self.roles.schema}.{table} t ORDER BY 1"
+                ).fetchall()]
+                for (table,) in tables
+            }
+
+    def function_bodies(self) -> dict[str, str]:
+        """Every function the schema has, by signature."""
+        with self.owner() as conn:
+            return dict(conn.execute(
+                "SELECT p.oid::regprocedure::text, p.prosrc FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = %s", (self.roles.schema,)
+            ).fetchall())
+
+
+@contextmanager
+def race_store() -> Iterator[RaceStore]:
+    """A fresh store, dropped with its roles afterwards; a skip without a server."""
+    with app_role_store(owner_dsn()) as roles:
+        yield RaceStore(roles)
+
+
+def weaken(store: RaceStore, leg: str) -> None:
+    """Remove ``leg`` from the store's own commit decision."""
+    with store.owner() as conn:
+        conn.execute(decision_without(leg, store.roles.schema))
+
+
+# --- contenders ------------------------------------------------------------------------
+
+
+class Answer(NamedTuple):
+    """What one contender's call answered, and the process that made it."""
+
+    pid: int
+    value: Any
+
+
+@dataclass(frozen=True)
+class Commit:
+    """Read the artifact, wait this contender's delay, and commit off the
+    version read. The content hash is the committer's own id, so the stored
+    hash names the writer whose content is the current one."""
+
+    artifact: UUID
+    agent: UUID
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> Any:
+        read = registry.get_artifact(self.artifact)
+        ctx.delay()
+        return registry.commit_cas(
+            artifact_id=self.artifact, agent_id=self.agent, expected_version=read.version, content="",
+            content_hash=self.agent.hex,
+        )
+
+
+@dataclass(frozen=True)
+class WriteGrant:
+    """A write grant to an agent that has no row on the artifact."""
+
+    artifact: UUID
+    agent: UUID
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> None:
+        ctx.delay()
+        registry.set_agent_state(self.artifact, self.agent, MESIState.EXCLUSIVE, trigger="write")
+
+
+Call = Callable[[Any, PostgresArtifactRegistry], Any]
+
+
+def contend(ctx: Any, open_registry: Callable[[], PostgresArtifactRegistry], call: Call) -> Answer:
+    """One contender: open a registry of its own, meet the others, call."""
+    registry = open_registry()
+    try:
+        ctx.barrier_wait()
+        return Answer(os.getpid(), call(ctx, registry))
+    finally:
+        registry.close()
+
+
+def is_win(answer: Answer) -> bool:
+    """Whether a commit answered that it landed: the new artifact and the
+    agents it invalidated, where every refusal is one typed value."""
+    return isinstance(answer.value, tuple)
+
+
+def assert_one_winner(got: Sequence[Answer]) -> int:
+    """The place of the only commit told that it won."""
+    winners = [place for place, answer in enumerate(got) if is_win(answer)]
+    assert len(winners) == 1, f"{len(winners)} of {len(got)} writers were told they won"
+    return winners[0]
+
+
+def run(specs: list[ContenderSpec]) -> list[Any]:
+    """What each contender returned, from a process of its own. One that
+    raises breaks the barrier for the others, so its error is the one raised
+    here and theirs only when there is no other."""
+    if len(specs) == 1:
+        return [run_in_subprocess(specs[0])]
+    result = ProcessRaceHarness().race(specs)
+    errors = [outcome.error for outcome in result.errors]
+    if errors:
+        raise min(errors, key=lambda error: "BrokenBarrierError" in error.exc_repr)
+    return [outcome.value for outcome in result.outcomes]
+
+
+# --- the forced order --------------------------------------------------------------------
+
+
+class Hold(NamedTuple):
+    """The statement an owner transaction runs and keeps open."""
+
+    statement: str
+    params: tuple[object, ...]
+
+
+def anchor_of(store: RaceStore, artifact: UUID) -> Hold:
+    """The artifact's anchor row, which every write to the artifact takes first."""
+    return Hold(
+        f"SELECT 1 FROM {store.roles.schema}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+        (TENANT, artifact.hex),
+    )
+
+
+def agent_row_of(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
+    """The agent's row on the artifact. A commit reads another holder's row
+    only after it wrote the anchor."""
+    return Hold(
+        f"SELECT 1 FROM {store.roles.schema}.agent_states "
+        "WHERE tenant_id = %s AND artifact_id = %s AND agent = %s FOR UPDATE",
+        (TENANT, artifact.hex, agent.hex),
+    )
+
+
+def commit_by(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
+    """The agent's commit off version 1, as :class:`Commit` makes it."""
+    return Hold(
+        f"SELECT outcome FROM {store.roles.schema}.commit_cas(%s, %s, %s, 1, %s, %s)",
+        (TENANT, artifact.hex, agent.hex, agent.hex, uuid4().hex),
+    )
+
+
+def is_locked(store: RaceStore, hold: Hold) -> bool:
+    """Whether another transaction holds the row that ``hold`` would lock."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with store.owner() as conn:
+        try:
+            conn.execute(f"{hold.statement} NOWAIT", hold.params)
+        except psycopg.errors.LockNotAvailable:
+            return True
+    return False
+
+
+def write_grant_to(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
+    """A write grant to ``agent``, with the flags the binding sends."""
+    flags = astuple(_TransitionFlags.for_trigger("write"))
+    return Hold(
+        f"SELECT {store.roles.schema}.set_agent_state(%s, %s, %s, 'EXCLUSIVE', 'write', 0, %s, %s, %s, %s)",
+        (TENANT, artifact.hex, agent.hex, *flags),
+    )
+
+
+def race_behind(store: RaceStore, hold: Hold, calls: Sequence[Call]) -> list[Answer]:
+    """Each call from a process of its own, all of them seen waiting behind
+    ``hold`` before it commits. Answers come back in the order of ``calls``."""
+    tag = f"race_{uuid4().hex[:12]}"
+    names = [f"{tag}_{place}" for place in range(len(calls))]
+    # The held lock forces the overlap. The delays only vary who arrives when.
+    specs = [
+        ContenderSpec(contend, (store.opener(name), call), delay_seconds=0.01 * place)
+        for place, (name, call) in enumerate(zip(names, calls, strict=True))
+    ]
+    # The pool is the outer block, so a failure drops the lock before it waits
+    # for the contenders.
+    with ThreadPoolExecutor(1) as pool, store.owner(autocommit=False) as holder:
+        holder.execute(*hold)
+        race = pool.submit(run, specs)
+        require_waiting_behind(store, holder, names, race)
+        holder.commit()
+        return race.result()
+
+
+def require_waiting_behind(store: RaceStore, holder: Any, names: list[str], race: Future) -> None:
+    """Go on only once the server shows every named connection waiting for
+    what the ``holder`` connection's transaction holds."""
+    holder_pid = holder.info.backend_pid
+    with store.owner() as monitor:
+        require_all_waiting(lambda: waiting_behind(_lock_waits(monitor, names), holder_pid), set(names), race)
+
+
+def require_all_waiting(
+    waiting_now: Callable[[], set[str]], names: set[str], race: Any, within_sec: float = _SEEN_WAITING_WITHIN_SEC
+) -> None:
+    """Three verdicts: every contender waits behind the holder (go on), the
+    race ended while the lock was held (refuted), or neither in time."""
+    deadline = time.monotonic() + within_sec
+    waiting = waiting_now()
+    while waiting != names:
+        if race.done():
+            pytest.fail(f"refuted: the contenders answered {race.result()} while the lock was held")
+        if time.monotonic() > deadline:
+            pytest.fail(f"cannot tell: {len(waiting)} of {len(names)} contenders were seen waiting")
+        time.sleep(0.01)
+        waiting = waiting_now()
+
+
+class LockWait(NamedTuple):
+    """One connection that waits for a lock, and the backends in its way."""
+
+    name: str
+    pid: int
+    blockers: list[int]
+
+
+def _lock_waits(monitor: Any, names: list[str]) -> list[LockWait]:
+    rows = monitor.execute(
+        "SELECT application_name, pid, pg_blocking_pids(pid) FROM pg_stat_activity "
+        "WHERE application_name = ANY(%s) AND wait_event_type = 'Lock'",
+        (names,),
+    ).fetchall()
+    return [LockWait(*row) for row in rows]
+
+
+def waiting_behind(waits: Sequence[LockWait], holder_pid: int) -> set[str]:
+    """The connections whose wait leads to the holder, directly or through
+    others that wait behind it."""
+    behind = {holder_pid}
+    for _ in waits:
+        behind |= {wait.pid for wait in waits if behind.intersection(wait.blockers)}
+    return {wait.name for wait in waits if wait.pid in behind}

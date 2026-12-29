@@ -3979,6 +3979,52 @@ def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(stor
     assert reg.granted_at_tick(agent, artifact) == stamped(reg, 2)
 
 
+def _lock_waited_on(store: _Store, reg: PostgresArtifactRegistry) -> str | None:
+    """What kind of lock the registry's own backend waits on right now."""
+    with store.owner() as conn:
+        (event,) = conn.execute(
+            "SELECT wait_event FROM pg_stat_activity WHERE pid = %s AND wait_event_type = 'Lock'", (_backend_pid(reg),)
+        ).fetchone() or (None,)
+    return event
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("removal", ["committed", "rolled-back"])
+def test_forget_waits_for_a_notice_being_recorded_and_closes_no_cycle(store, removal: str) -> None:
+    """A removal of one file is open, a notice about that file waits it out
+    while it holds the agent's notice lock, and the agent, which reads another
+    file, is forgotten meanwhile. The forget waits for the notice lock, and
+    nothing it holds is wanted by the other two, so all three finish: the
+    notice is refused for a removed file, or lands and goes with the agent."""
+    forgetter, recorder = store.registry(lock_timeout_ms=30000), store.registry(lock_timeout_ms=30000)
+    read, noticed, agent = uuid4(), uuid4(), uuid4()
+    for artifact in (read, noticed):
+        forgetter.register_artifact(_named(artifact, f"{artifact.hex}.md"), "")
+    forgetter.set_agent_state(read, agent, MESIState.SHARED, trigger="fetch", tick=1)
+    recorded: list[object] = []
+    forgotten: list[object] = []
+    with _open_transaction(store) as remover:
+        remover.execute(f"SELECT {_SCHEMA}.remove_artifact(%s, %s)", (_TENANT, noticed.hex))
+        recording = _in_thread(recorded, lambda: recorder.record_preemption_notice(
+            victim_agent_id=agent, artifact_id=noticed, preempter_agent_id=uuid4(), preempted_at_unix_ts=1.0
+        ))
+        _require_wait(store, recorder, recording, "the notice")
+        forgetting = _in_thread(forgotten, lambda: forgetter.forget_agent(agent))
+        _require_wait(store, forgetter, forgetting, "the forget")
+        assert _lock_waited_on(store, forgetter) == "advisory"
+        if removal == "committed":
+            remover.commit()
+        else:
+            remover.rollback()
+        recording.join(10)
+        forgetting.join(10)
+
+    assert forgotten == [1]
+    assert [type(answer) for answer in recorded] == [KeyError if removal == "committed" else type(None)]
+    assert forgetter.pop_pending_notices(agent) == []
+    assert forgetter.get_agent_state(read, agent) is None
+
+
 # Each liveness function's NULL arms: the call, and its arguments after the
 # tenant given the seeded artifact and agent. Sent straight to the function on
 # the binding's own connection, each must be refused before any write.
@@ -4755,6 +4801,40 @@ def test_two_coordinators_resolving_one_path_get_one_id(store, monkeypatch) -> N
     assert isinstance(one, UUID) and results == [one]
     assert first.workspace_member_registered("notes/plan.md", "fp-1")
     assert second.workspace_member_registered("notes/plan.md", "fp-1")
+
+
+@pytest.mark.real_substrate
+def test_two_coordinators_waiting_on_one_new_name_get_one_id(store) -> None:
+    """Two coordinator services, each over its own binding, resolve one
+    never-seen path while a third transaction holds the path's name lock, so
+    both are inside the store's resolve at once. One registers the path and
+    the other finds it."""
+    from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+
+    registries = [store.registry(lock_timeout_ms=30000) for _ in range(2)]
+    results: list[object] = []
+    threads = []
+    # The third transaction resolves the same path and takes it back, so the
+    # path is as new as before when the two go on.
+    with _open_transaction(store) as holder:
+        holder.execute(
+            f"SELECT {_SCHEMA}.resolve_or_register(%s, %s, 'notes/plan.md', 'fp-0')", (_TENANT, uuid4().hex)
+        )
+        for number, reg in enumerate(registries):
+            service = CoordinatorService(reg)
+            threads.append(_in_thread(
+                results, lambda service=service: service._resolve_workspace_member_artifact("notes/plan.md", "fp-1")  # noqa: SLF001
+            ))
+            _require_wait(store, reg, threads[-1], f"resolve {number}")
+            assert _lock_waited_on(store, reg) == "advisory"
+        holder.rollback()
+        for thread in threads:
+            thread.join(10)
+
+    one, other = results
+    assert isinstance(one, UUID) and one == other
+    assert registries[0].artifact_ids() == [one]
+    assert registries[0].get_artifact(one).content_hash == "fp-1"
 
 
 # --- completeness -------------------------------------------------------------------
