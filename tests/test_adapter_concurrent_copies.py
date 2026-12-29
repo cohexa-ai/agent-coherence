@@ -416,3 +416,83 @@ def test_callbacks_and_reclaims_do_not_block_the_agents(strategy: str) -> None:
     )
 
     assert _agents_on_an_old_copy(core, item) == []
+
+
+@pytest.mark.parametrize("strategy", KEEPS_A_COPY)
+def test_a_name_registered_while_another_thread_registers_it_gets_the_signals(
+    strategy: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, item = _core(strategy)
+    other = threading.Thread(target=core.register_agent, args=("late",), daemon=True)
+    subscribe = core.event_bus.subscribe
+
+    def subscribe_then_let_the_other_go(**handlers: Any) -> None:
+        monkeypatch.setattr(core.event_bus, "subscribe", subscribe)
+        assert "late" not in core.agent_names()  # no thread finds it before it gets the signals
+        subscribe(**handlers)
+        other.start()
+        other.join(0.3)  # it ends here, or waits for this registration to end
+
+    monkeypatch.setattr(core.event_bus, "subscribe", subscribe_then_let_the_other_go)
+    core.register_agent("late")
+    other.join(10)
+    assert not other.is_alive()
+
+    _read(core, item, "late", tick=1)
+    _write(core, item, "new", tick=2)
+
+    assert _read(core, item, "late", tick=3) == "new"
+
+
+@pytest.mark.usefixtures("switches_often")
+@pytest.mark.parametrize("strategy", ["lazy", "eager"])
+def test_one_name_registered_by_several_threads_has_one_runtime(strategy: str) -> None:
+    """Each thread registers a new name and reads through it at once."""
+    core, item = _core(strategy)
+    for turn in range(40):
+        name, runtimes = f"late-{turn}", []
+
+        def register_and_read(name: str = name, runtimes: list[Any] = runtimes) -> None:
+            core.register_agent(name)
+            runtimes.append(core.runtime(name))
+            _read(core, item, name, tick=turn)
+
+        _run_together(*[register_and_read] * 4)
+        _write(core, item, f"text {turn}", tick=turn)
+
+        assert all(runtime is core.runtime(name) for runtime in runtimes)
+        assert _read(core, item, name, tick=turn) == f"text {turn}"
+
+
+def test_a_log_callback_registers_an_agent_while_another_thread_registers_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The callback runs while the registry is held, and the other thread's
+    registration waits for the registry to record its heartbeat."""
+    waiting = threading.Event()
+    made: list[CoherenceAdapterCore] = []
+
+    def register_from_the_callback(_entry: dict[str, Any]) -> None:
+        if not made:
+            return
+        core = made.pop()
+        original = core.coordinator.record_heartbeat
+
+        def record_heartbeat(**kwargs: Any) -> Any:
+            waiting.set()
+            return original(**kwargs)
+
+        monkeypatch.setattr(core.coordinator, "record_heartbeat", record_heartbeat)
+        other.start()
+        assert waiting.wait(10)
+        core.register_agent("from-the-callback")
+
+    core, item = _core("lazy", state_log=register_from_the_callback)
+    other = threading.Thread(target=core.register_agent, args=("late",), daemon=True)
+    made.append(core)
+
+    _run_together(partial(_read, core, item, "agent", tick=1))
+    other.join(10)
+
+    assert not other.is_alive()
+    assert core.agent_names() == ["agent", "from-the-callback", "late", "peer"]
