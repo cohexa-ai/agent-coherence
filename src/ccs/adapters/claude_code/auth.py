@@ -145,18 +145,18 @@ def _serve_env_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES
 
 
-def assert_serve_transport_acknowledged(bind_host: str) -> None:
+def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False) -> None:
     """Fail-closed guard: refuse to serve on a routed bind without a transport ack.
 
-    Symmetry with the client's ``CCS_REMOTE_INSECURE`` plaintext-bearer guard
-    (#135): the coordinator authenticates hook requests with a bearer secret, so
+    Symmetry with the client's ``CCS_REMOTE_INSECURE`` plaintext-bearer guard:
+    the coordinator authenticates hook requests with a bearer secret, so
     serving them on a routed (non-loopback) bind over plaintext exposes the
-    bearer on the wire. This guard refuses to construct such a server unless the
-    operator either asserts a TLS-terminating front is present
-    (``CCS_TLS_TERMINATED``) or explicitly acknowledges the insecure link
-    (``CCS_SERVE_INSECURE``).
+    bearer on the wire. This guard refuses to construct such a server unless it
+    serves TLS itself (``has_tls``), or the operator either asserts a
+    TLS-terminating front is present (``CCS_TLS_TERMINATED``) or explicitly
+    acknowledges the insecure link (``CCS_SERVE_INSECURE``).
 
-    Loopback binds read NEITHER env and return immediately (byte-unchanged; no
+    Loopback binds and TLS servers read NEITHER env and return immediately (no
     log). The bind host must already have passed :func:`validate_bind_host`
     (non-loopback ⇒ CCS_REMOTE_COORDINATOR-gated private-range IP); this guard
     reuses that loopback classification rather than re-deriving one, so the
@@ -167,7 +167,7 @@ def assert_serve_transport_acknowledged(bind_host: str) -> None:
     established construction-time bind-rejection idiom of
     :func:`build_host_allowlist`) naming both envs when neither is set.
     """
-    if is_loopback_host(bind_host):
+    if is_loopback_host(bind_host) or has_tls:
         return
     if _serve_env_enabled(_TLS_TERMINATED_ENV):
         # Assertion wins even when CCS_SERVE_INSECURE is also set (no double-warn).

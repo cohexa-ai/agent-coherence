@@ -177,6 +177,14 @@ def test_serve_guard_loopback_reads_no_env(host, monkeypatch, caplog):
     assert caplog.records == []
 
 
+def test_serve_guard_admits_a_server_with_tls_and_reads_no_env(monkeypatch, caplog):
+    monkeypatch.setenv("CCS_TLS_TERMINATED", "1")
+    monkeypatch.setenv("CCS_SERVE_INSECURE", "1")
+    with caplog.at_level("INFO"):
+        assert_serve_transport_acknowledged("10.0.0.5", has_tls=True)
+    assert caplog.records == []
+
+
 def test_serve_guard_tls_terminated_logs_posture(monkeypatch, caplog):
     """Private-range bind + CCS_TLS_TERMINATED=1 → passes with an INFO posture log."""
     _clear_serve_envs(monkeypatch)

@@ -1,0 +1,426 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""A coordinator that serves https itself: the handshake never holds up the
+other clients, plaintext gets no answer, and a certificate or key file that
+cannot be used is refused before the store opens."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pytest
+
+import ccs
+from ccs.adapters.claude_code import coordinator_server
+from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.coordinator_server import (
+    HANDLER_CONCURRENCY_LIMIT,
+    CoordinatorHTTPServer,
+)
+from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
+from ccs.cli import _coherence_client as cc
+from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable
+from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
+from tests.tls_cert_helpers import (
+    CA_EXTENSIONS,
+    OPENSSL,
+    Issued,
+    issue,
+    requires_openssl,
+    run_openssl,
+    server_extensions,
+)
+
+LOOPBACK = "127.0.0.1"
+
+
+def test_openssl_is_installed_where_ci_runs() -> None:
+    """Without the command every test below is skipped, and nothing says so."""
+    if not os.environ.get("CI"):
+        pytest.skip("only CI must have it")
+    assert OPENSSL is not None
+
+
+@dataclass(frozen=True)
+class _Certs:
+    directory: Path
+    ca: Issued
+    server: Issued
+
+    @property
+    def config(self) -> TlsServerConfig:
+        return _config(self.server)
+
+
+def _config(issued: Issued) -> TlsServerConfig:
+    return TlsServerConfig(str(issued.cert), str(issued.key))
+
+
+@pytest.fixture(scope="module")
+def certs(tmp_path_factory: pytest.TempPathFactory) -> _Certs:
+    directory = tmp_path_factory.mktemp("certs")
+    ca = issue(directory, "ca", CA_EXTENSIONS)
+    return _Certs(directory, ca, issue(directory, "server", server_extensions(), issuer=ca))
+
+
+@contextlib.contextmanager
+def _serving(root: Path, tls: TlsServerConfig | None) -> Iterator[CoordinatorHTTPServer]:
+    server = CoordinatorHTTPServer(root, port=0, instance_id="test-instance", tls=tls)
+    server.serve_in_thread()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+
+
+@pytest.fixture
+def https_coordinator(
+    tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[CoordinatorHTTPServer]:
+    monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 1.0)
+    with _serving(tmp_path, certs.config) as server:
+        yield server
+
+
+def _endpoint(server: CoordinatorHTTPServer, ca: Issued) -> CoordinatorEndpoint:
+    bearer = load_secret(server.coordinator_root)
+    assert bearer is not None
+    return CoordinatorEndpoint(
+        port=server.port, bearer=bearer, host=LOOPBACK, scheme="https", ca_file=str(ca.cert)
+    )
+
+
+def _connect(server: CoordinatorHTTPServer) -> socket.socket:
+    return socket.create_connection((LOOPBACK, server.port), timeout=10.0)
+
+
+def _dispatches(server: CoordinatorHTTPServer, monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    """One entry per request that reaches the coordinator's dispatcher."""
+    seen: list[None] = []
+    acquire = server.acquire_handler_slot
+    monkeypatch.setattr(server, "acquire_handler_slot", lambda: seen.append(None) or acquire())
+    return seen
+
+
+def _until(condition, budget_sec: float = 10.0) -> bool:  # type: ignore[no-untyped-def]
+    deadline = time.monotonic() + budget_sec
+    while not (met := condition()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return bool(met)
+
+
+def _slots_held(server: CoordinatorHTTPServer) -> int:
+    return HANDLER_CONCURRENCY_LIMIT - server._server._concurrency_sem._value
+
+
+def _received_until_closed(sock: socket.socket) -> bytes:
+    """What the coordinator sends before it closes or resets ``sock``."""
+    received = b""
+    with contextlib.suppress(ConnectionError):
+        while chunk := sock.recv(65536):
+            received += chunk
+    return received
+
+
+# ----------------------------------------------------------------------
+# Requests
+# ----------------------------------------------------------------------
+
+
+@requires_openssl
+class TestRequests:
+    def test_status_answers_over_verified_https(
+        self, https_coordinator: CoordinatorHTTPServer, certs: _Certs
+    ) -> None:
+        assert "auth_401_total" in cc.get(_endpoint(https_coordinator, certs.ca), "/status")
+
+    def test_a_plaintext_request_gets_no_http_answer_and_reaches_no_route(
+        self, https_coordinator: CoordinatorHTTPServer, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dispatched = _dispatches(https_coordinator, monkeypatch)
+        secret = load_secret(https_coordinator.coordinator_root)
+        with _connect(https_coordinator) as sock:
+            sock.sendall(f"GET /status HTTP/1.0\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {secret}\r\n\r\n".encode())
+            assert b"HTTP/" not in _received_until_closed(sock)
+        assert dispatched == []
+
+    def test_a_client_that_trusts_another_ca_sends_nothing(
+        self, https_coordinator: CoordinatorHTTPServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dispatched = _dispatches(https_coordinator, monkeypatch)
+        other_ca = issue(tmp_path / "other", "other-ca", CA_EXTENSIONS)
+        with pytest.raises(TlsVerificationFailed):
+            cc.get(_endpoint(https_coordinator, other_ca), "/status")
+        assert dispatched == []
+
+    def test_the_server_accepts_tls_12_or_later_and_asks_for_no_certificate(self, certs: _Certs) -> None:
+        context = load_server_context(certs.config)
+        assert context.minimum_version == ssl.TLSVersion.TLSv1_2
+        assert context.verify_mode == ssl.CERT_NONE
+
+
+# ----------------------------------------------------------------------
+# Peers that do not finish their handshake
+# ----------------------------------------------------------------------
+
+
+@requires_openssl
+class TestUnfinishedHandshakes:
+    def test_a_silent_peer_does_not_hold_up_another_client(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 5.0)
+        with _serving(tmp_path, certs.config) as server, _connect(server):
+            started = time.monotonic()
+            assert _answers(_endpoint(server, certs.ca))
+            assert time.monotonic() - started < 2.5
+
+    def test_silent_peers_on_every_slot_and_one_more_do_not_stop_the_coordinator(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The peer past the limit is met in the accept thread, so anything
+        that waits on it there stops every client."""
+        monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 2.0)
+        with _serving(tmp_path, certs.config) as server, contextlib.ExitStack() as peers:
+            for held in range(1, HANDLER_CONCURRENCY_LIMIT + 1):
+                peers.enter_context(_connect(server))
+                assert _until(lambda held=held: _slots_held(server) >= held), "a silent peer took no slot"
+            past_the_limit = peers.enter_context(_connect(server))
+            assert _until(lambda: server._server.handler_concurrency_overflows_total >= 1)
+            assert b"HTTP/" not in _received_until_closed(past_the_limit)
+
+            answer = _until(lambda: _answers(_endpoint(server, certs.ca)))
+            assert answer, "the coordinator still refused requests past the read timeout"
+
+    def test_a_client_past_the_limit_knows_nothing_was_sent(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 8.0)
+        with _serving(tmp_path, certs.config) as server, contextlib.ExitStack() as peers:
+            for _ in range(HANDLER_CONCURRENCY_LIMIT):
+                peers.enter_context(_connect(server))
+            assert _until(lambda: _slots_held(server) == HANDLER_CONCURRENCY_LIMIT)
+            with pytest.raises(CoordinatorUnavailable) as refused:
+                cc.get(_endpoint(server, certs.ca), "/status")
+            assert refused.value.never_sent is True
+
+    def test_a_peer_that_sends_its_hello_byte_by_byte_is_dropped_at_the_read_timeout(
+        self, https_coordinator: CoordinatorHTTPServer
+    ) -> None:
+        record_of_512_bytes = b"\x16\x03\x01\x02\x00" + bytes(512)
+        with _connect(https_coordinator) as sock:
+            started = time.monotonic()
+            sock.settimeout(0.05)
+            for byte in record_of_512_bytes:
+                try:
+                    sock.sendall(bytes([byte]))
+                    if sock.recv(1024) == b"":
+                        break
+                except TimeoutError:
+                    continue
+                except ConnectionError:
+                    break
+            assert time.monotonic() - started < 3.0
+
+    @pytest.mark.parametrize("reset", [False, True], ids=["closes", "resets"])
+    def test_a_peer_that_leaves_in_the_handshake_frees_its_slot_quietly(
+        self, https_coordinator: CoordinatorHTTPServer, capfd: pytest.CaptureFixture[str], reset: bool
+    ) -> None:
+        sock = _connect(https_coordinator)
+        sock.sendall(b"\x16\x03\x01")
+        assert _until(lambda: _slots_held(https_coordinator) == 1)
+        if reset:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+        assert _until(lambda: _slots_held(https_coordinator) == 0, 0.8), "the slot waited for the read timeout"
+        assert capfd.readouterr().err == ""
+
+    def test_a_silent_peer_does_not_hold_up_the_stop(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 10.0)
+        with _serving(tmp_path, certs.config) as server, _connect(server):
+            assert _until(lambda: _slots_held(server) == 1)
+            started = time.monotonic()
+            server.shutdown()
+            assert time.monotonic() - started < 5.0
+
+
+def _answers(endpoint: CoordinatorEndpoint) -> bool:
+    try:
+        return "auth_401_total" in cc.get(endpoint, "/status")
+    except CoordinatorUnavailable:
+        return False
+
+
+# ----------------------------------------------------------------------
+# The certificate and key files
+# ----------------------------------------------------------------------
+
+
+def _refusal(root: Path, config: TlsServerConfig) -> TlsConfigError:
+    """What building a coordinator with ``config`` raises, having opened no
+    store."""
+    with pytest.raises(TlsConfigError) as raised:
+        CoordinatorHTTPServer(root, port=0, tls=config)
+    assert not (root / ".coherence" / "state.db").exists()
+    return raised.value
+
+
+def _copied(source: Path, target: Path, mode: int) -> str:
+    target.write_bytes(source.read_bytes())
+    target.chmod(mode)
+    return str(target)
+
+
+@requires_openssl
+class TestFiles:
+    @pytest.mark.parametrize("field", ["cert_file", "key_file"])
+    @pytest.mark.parametrize("shape", ["missing", "symlink", "fifo", "directory", "not_pem"])
+    def test_a_file_that_cannot_be_used_is_refused(
+        self, tmp_path: Path, certs: _Certs, field: str, shape: str
+    ) -> None:
+        path = tmp_path / shape
+        if shape == "symlink":
+            path.symlink_to(getattr(certs.config, field))
+        elif shape == "fifo":
+            os.mkfifo(path, 0o600)
+        elif shape == "directory":
+            path.mkdir(mode=0o700)
+        elif shape == "not_pem":
+            path.write_text("not a certificate or a key\n")
+            path.chmod(0o600)
+        refusal = _refusal(tmp_path / "workspace", replace(certs.config, **{field: str(path)}))
+        assert repr(str(path)) in str(refusal)
+        assert refusal.path == str(path)
+
+    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660, 0o644, 0o610])
+    def test_a_key_others_can_reach_is_refused(self, tmp_path: Path, certs: _Certs, mode: int) -> None:
+        key = _copied(certs.server.key, tmp_path / "server.key", mode)
+        refusal = _refusal(tmp_path / "workspace", replace(certs.config, key_file=key))
+        assert refusal.path == key
+        assert f"{mode:04o}" in str(refusal)
+
+    @pytest.mark.parametrize("mode", [0o664, 0o646])
+    def test_a_certificate_others_can_write_is_refused(self, tmp_path: Path, certs: _Certs, mode: int) -> None:
+        cert = _copied(certs.server.cert, tmp_path / "server.pem", mode)
+        assert _refusal(tmp_path / "workspace", replace(certs.config, cert_file=cert)).path == cert
+
+    def test_a_public_certificate_with_a_private_key_is_accepted(self, tmp_path: Path, certs: _Certs) -> None:
+        cert = _copied(certs.server.cert, tmp_path / "server.pem", 0o644)
+        key = _copied(certs.server.key, tmp_path / "server.key", 0o400)
+        load_server_context(TlsServerConfig(cert, key))
+
+    def test_the_key_of_another_certificate_is_refused(self, tmp_path: Path, certs: _Certs) -> None:
+        refusal = _refusal(tmp_path / "workspace", replace(certs.config, key_file=str(certs.ca.key)))
+        assert refusal.path == str(certs.ca.key)
+        assert "does not belong to the certificate" in str(refusal)
+
+    def test_an_encrypted_key_is_refused_without_a_prompt(self, tmp_path: Path, certs: _Certs) -> None:
+        """In a process with no terminal and an open stdin, which is where the
+        prompt waits for ever."""
+        key = tmp_path / "encrypted.key"
+        run_openssl(
+            ["rsa", "-in", str(certs.server.key), "-aes256", "-passout", "pass:secret", "-out", str(key)], tmp_path
+        )
+        key.chmod(0o600)
+        code = (
+            "import sys\n"
+            "from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context\n"
+            "from ccs.core.exceptions import TlsConfigError\n"
+            "try: load_server_context(TlsServerConfig(*sys.argv[1:]))\n"
+            "except TlsConfigError as exc: print(exc.path, exc)\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", code, str(certs.server.cert), str(key)],
+            env={**os.environ, "PYTHONPATH": str(Path(ccs.__file__).parents[1])},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True,
+        ) as child:
+            assert child.stdout is not None
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                pytest.fail("the load waited for a passphrase")
+            answer = child.stdout.read()
+        assert answer.startswith(f"{key} ") and "encrypted" in answer
+
+    @pytest.mark.parametrize("marking", ["CA:TRUE", "CA:FALSE", None])
+    def test_a_self_signed_certificate_is_refused(self, tmp_path: Path, marking: str | None) -> None:
+        extensions = ["subjectAltName=IP:127.0.0.1"]
+        if marking is not None:
+            extensions.append(f"basicConstraints=critical,{marking}")
+        own = issue(tmp_path, "own", extensions)
+        refusal = _refusal(tmp_path / "workspace", _config(own))
+        assert refusal.path == str(own.cert)
+        assert "self-signed" in str(refusal)
+
+    def test_a_certificate_followed_by_its_intermediate_is_accepted(self, tmp_path: Path, certs: _Certs) -> None:
+        intermediate = issue(tmp_path, "intermediate", CA_EXTENSIONS, issuer=certs.ca)
+        leaf = issue(tmp_path, "leaf", server_extensions(), issuer=intermediate)
+        chain = tmp_path / "chain.pem"
+        chain.write_bytes(leaf.cert.read_bytes() + intermediate.cert.read_bytes())
+        chain.chmod(0o644)
+        with _serving(tmp_path / "workspace", TlsServerConfig(str(chain), str(leaf.key))) as server:
+            assert _answers(_endpoint(server, certs.ca))
+
+    def test_the_file_checked_is_the_file_served(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Files replaced between the check and the load are not the ones
+        loaded."""
+        cert = Path(_copied(certs.server.cert, tmp_path / "server.pem", 0o644))
+        key = Path(_copied(certs.server.key, tmp_path / "server.key", 0o600))
+        other = issue(tmp_path, "other", ["subjectAltName=IP:127.0.0.1"])
+        load = ssl.SSLContext.load_cert_chain
+
+        def load_after_a_swap(self: ssl.SSLContext, *args: object, **kwargs: object) -> None:
+            other.cert.replace(cert)
+            other.key.replace(key)
+            load(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", load_after_a_swap)
+        with _serving(tmp_path / "workspace", TlsServerConfig(str(cert), str(key))) as server:
+            assert _answers(_endpoint(server, certs.ca))
+
+
+@pytest.mark.parametrize("field", ["cert_file", "key_file"])
+@pytest.mark.parametrize(
+    "pasted",
+    ["-----BEGIN PRIVATE KEY-----\nMIIBVgIBADAN\n-----END PRIVATE KEY-----\n", "-----BEGIN PRIVATE KEY----- MIIBVgIBADAN",
+     "MIIBVgIBADAN\nMIIBVgIBADAN"],
+    ids=["pem", "pem_on_one_line", "body_only"],
+)
+def test_a_pasted_key_is_refused_and_not_repeated(field: str, pasted: str) -> None:
+    paths = {"cert_file": "/certs/server.pem", "key_file": "/certs/server.key", field: pasted}
+    with pytest.raises(TlsConfigError) as raised:
+        TlsServerConfig(**paths)
+    assert "MIIBVgIBADAN" not in f"{raised.value} {raised.value.reason} {raised.value.path}"
+
+
+def test_a_failed_handshake_is_logged_for_debugging_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, request: pytest.FixtureRequest
+) -> None:
+    if OPENSSL is None:
+        pytest.skip("openssl CLI not on PATH")
+    certs = request.getfixturevalue("certs")
+    monkeypatch.setattr(coordinator_server, "HANDLER_READ_TIMEOUT_SEC", 1.0)
+    with _serving(tmp_path, certs.config) as server, caplog.at_level(logging.DEBUG, logger="ccs"):
+        with _connect(server) as sock:
+            sock.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            _received_until_closed(sock)
+        assert _until(lambda: _slots_held(server) == 0)
+    handshakes = [record for record in caplog.records if "handshake" in record.getMessage()]
+    assert [record.levelno for record in handshakes] == [logging.DEBUG]

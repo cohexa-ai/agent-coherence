@@ -31,11 +31,9 @@ from __future__ import annotations
 import http.server
 import json
 import os
-import shutil
 import signal
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
@@ -62,12 +60,7 @@ from ccs.core.exceptions import (
     TlsVerificationFailed,
 )
 from tests.coherence_link_helpers import call_beside_fifo
-
-_OPENSSL = shutil.which("openssl")
-requires_openssl = pytest.mark.skipif(
-    _OPENSSL is None, reason="openssl CLI not on PATH (socket TLS tests skipped)"
-)
-
+from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, issue, requires_openssl, server_extensions
 
 # ===========================================================================
 # Pure-function tests (no sockets) — always run.
@@ -318,40 +311,9 @@ class TestFromEnvTlsPlumbing:
 # ===========================================================================
 
 
-def _run_openssl(args: list[str], cwd: Path) -> None:
-    subprocess.run(
-        [_OPENSSL, *args],
-        cwd=cwd,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
 def _make_ca_pem(tmp_path: Path) -> Path | None:
     """Mint just a CA cert PEM (for the readable-CA-file acceptance test)."""
-    if _OPENSSL is None:
-        return None
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ca_cnf = tmp_path / "ca.cnf"
-    ca_cnf.write_text(
-        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
-        "[dn]\nCN=coherence-test-ca\n"
-        "[v3_ca]\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
-        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
-        encoding="utf-8",
-    )
-    ca_key = tmp_path / "ca.key"
-    ca_pem = tmp_path / "ca.pem"
-    _run_openssl(
-        [
-            "req", "-x509", "-newkey", "rsa:2048",
-            "-keyout", str(ca_key), "-out", str(ca_pem),
-            "-days", "1", "-nodes", "-config", str(ca_cnf),
-        ],
-        tmp_path,
-    )
-    return ca_pem
+    return None if OPENSSL is None else issue(tmp_path, "ca", CA_EXTENSIONS).cert
 
 
 @dataclass(frozen=True)
@@ -361,47 +323,10 @@ class _CertBundle:
     server_key: Path
 
 
-def _sign_leaf(
-    tmp_path: Path, ca_pem: Path, ca_key: Path, san_line: str, name: str
-) -> tuple[Path, Path]:
-    """Sign an RFC5280-strict leaf cert with the given subjectAltName line."""
-    leaf_cnf = tmp_path / f"{name}.cnf"
-    leaf_cnf.write_text(
-        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=coherence-test-server\n",
-        encoding="utf-8",
-    )
-    ext_cnf = tmp_path / f"{name}_ext.cnf"
-    ext_cnf.write_text(
-        "subjectKeyIdentifier=hash\n"
-        "authorityKeyIdentifier=keyid:always\n"
-        "basicConstraints=critical,CA:FALSE\n"
-        "keyUsage=critical,digitalSignature,keyEncipherment\n"
-        "extendedKeyUsage=serverAuth\n"
-        f"subjectAltName={san_line}\n",
-        encoding="utf-8",
-    )
-    key = tmp_path / f"{name}.key"
-    csr = tmp_path / f"{name}.csr"
-    cert = tmp_path / f"{name}.pem"
-    _run_openssl(
-        ["req", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(csr),
-         "-nodes", "-config", str(leaf_cnf)],
-        tmp_path,
-    )
-    _run_openssl(
-        ["x509", "-req", "-in", str(csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
-         "-CAcreateserial", "-out", str(cert), "-days", "1", "-extfile", str(ext_cnf)],
-        tmp_path,
-    )
-    return cert, key
-
-
 def _mint_bundle(tmp_path: Path, san_line: str = "IP:127.0.0.1") -> _CertBundle:
-    ca_pem = _make_ca_pem(tmp_path)
-    assert ca_pem is not None
-    ca_key = tmp_path / "ca.key"
-    cert, key = _sign_leaf(tmp_path, ca_pem, ca_key, san_line, "server")
-    return _CertBundle(ca_pem=ca_pem, server_cert=cert, server_key=key)
+    ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+    server = issue(tmp_path, "server", server_extensions(san_line), issuer=ca)
+    return _CertBundle(ca_pem=ca.cert, server_cert=server.cert, server_key=server.key)
 
 
 class _RecordingHandler(http.server.BaseHTTPRequestHandler):
@@ -479,7 +404,7 @@ def _start_plain_server(handler_cls: type[_RecordingHandler]) -> _RunningServer:
 
 @pytest.fixture
 def tls_bundle(tmp_path: Path) -> _CertBundle:
-    if _OPENSSL is None:
+    if OPENSSL is None:
         pytest.skip("openssl CLI not on PATH")
     return _mint_bundle(tmp_path)
 
