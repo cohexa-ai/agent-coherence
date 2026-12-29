@@ -3558,18 +3558,19 @@ class CoordinatorService:
             version=artifact.version, signals=tuple(signal for signal in ended if signal is not None)
         )
 
+    @staticmethod
+    def _names_a_captured_file(row: CheckpointMember) -> bool:
+        """Whether restoring ``row`` puts a file's content back. A substrate
+        object does not, though its key may be spelled like a file's path, nor
+        does a member captured absent, which has no fingerprint."""
+        return row.fingerprint is not None and row.arbitration_tier != ArbitrationTier.NATIVE_CAS.value
+
     def _end_reads_of_written_member(self, checkpoint_id: str, member_path: str) -> None:
-        """End the reads of a member's file, unless the member is no file the
-        restore wrote: a substrate object, whose key may be spelled like a
-        file's path, or a member captured absent, which has no fingerprint.
-        Caller holds the abort guard and records the outcome next, so a stop in
-        between never leaves a ``restored`` row whose readers nobody told."""
+        """End the reads of a member's file. Caller holds the abort guard and
+        records the outcome next, so a stop in between never leaves a
+        ``restored`` row whose readers nobody told."""
         for row in self.registry.get_checkpoint_members(checkpoint_id):
-            if (
-                row.member_path == member_path
-                and row.fingerprint is not None
-                and row.arbitration_tier != ArbitrationTier.NATIVE_CAS.value
-            ):
+            if row.member_path == member_path and self._names_a_captured_file(row):
                 self.end_reads_of_restored_file(member_path, row.fingerprint)
 
     def list_workspace_checkpoints(self) -> "list[CheckpointRecord]":
@@ -3882,14 +3883,15 @@ class CoordinatorService:
         """End the reads of what each registered write replaced, for a caller
         that has not recorded the member ``restored``. The engine always has."""
         with self.registry.abort_guard(abort):
-            outcomes = {
-                row.member_path: row.restore_outcome
+            unrecorded = {
+                row.member_path
                 for row in self.registry.get_checkpoint_members(checkpoint_id)
+                if self._names_a_captured_file(row) and row.restore_outcome != RESTORE_OUTCOME_RESTORED
             }
             return tuple(
                 signal
                 for write in entries
-                if outcomes[write.member_path] != RESTORE_OUTCOME_RESTORED
+                if write.member_path in unrecorded
                 for signal in self.end_reads_of_restored_file(
                     write.member_path, write.fingerprint, issued_at_tick=issued_at_tick
                 ).signals

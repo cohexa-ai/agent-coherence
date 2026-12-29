@@ -1295,10 +1295,13 @@ def test_ending_reads_of_an_unknown_file_mints_nothing(service, registry) -> Non
     assert set(registry.artifact_ids()) == ids_before
 
 
+_OBJECT = replace(_member("notes/plan.md", FP_NEW), arbitration_tier=ArbitrationTier.NATIVE_CAS.value)
+
+
 @pytest.mark.parametrize(
     "member, recorded",
     [
-        (replace(_member("notes/plan.md", FP_NEW), arbitration_tier=ArbitrationTier.NATIVE_CAS.value), FP_NEW),
+        (_OBJECT, FP_NEW),
         (replace(_member("notes/plan.md", None), absent=True), ""),
     ],
     ids=["object", "captured_absent"],
@@ -1318,6 +1321,26 @@ def test_a_member_that_is_no_written_file_ends_no_reads(service, registry, membe
     reader = uuid4()
     artifact = _file_read_by(service, registry, recorded, reader)
     _record_outcome(service, record.checkpoint_id, RESTORE_OUTCOME_RESTORED)
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
+
+
+def test_registering_an_object_ends_no_reads_of_a_file_spelled_like_its_key(service, registry) -> None:
+    record = service.create_workspace_checkpoint(
+        name="object-cp",
+        owner=OWNER,
+        members=[_OBJECT],
+        window_min=100.0,
+        window_max=100.0,
+        issued_at_tick=101,
+    )
+    reader = uuid4()
+    artifact = _file_read_by(service, registry, FP_NEW, reader)
+
+    result = service.register_workspace_restore(
+        checkpoint_id=record.checkpoint_id, controller=OWNER, writes=(_WRITE,)
+    )
+
+    assert result.signals == ()
     assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
 
 
