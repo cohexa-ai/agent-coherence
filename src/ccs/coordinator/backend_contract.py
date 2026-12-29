@@ -18,7 +18,8 @@ this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
 single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
 classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
-IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`), the
+IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`) and what
+one backend declares at its tier (:class:`BackendTierRecord`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
 R14, R15).
@@ -50,6 +51,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
+from typing import NamedTuple
+
+from ccs.core.substrate import DurabilityRegime
 
 # ---------------------------------------------------------------------------
 # R8 — member classification enum + map
@@ -255,8 +259,12 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "commit_cas / invalidate / release_to_reader). It is the boundary's "
         "serialization + fail-shut "
         "seam: a watchdog-aborted mutation fails closed at the write lock instead "
-        "of landing as a phantom write. A backend re-homing the boundary must "
-        "provide the equivalent atomic-or-abort envelope. Its keyword-only "
+        "of landing as a phantom write. It orders the callers of one registry "
+        "and no others: on the Postgres registry it holds that registry's own "
+        "lock, and each call made inside it is a transaction of its own. So a "
+        "backend must provide the same envelope for its own callers, and must "
+        "decide inside one atomic step whatever has to hold against a writer "
+        "that uses another registry on the store. Its keyword-only "
         "deadline bounds the wait for that envelope (#238): past it the guard "
         "raises RegistryLockTimeout having run nothing, so a request-thread "
         "read answers without the registry instead of blocking on a peer's "
@@ -288,12 +296,21 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "atomic mutation loop of write/commit (to invalidate peers) and by the "
         "same-lock sweep to enumerate M/E holders and re-check single-writer. Its "
         "consistency with the concurrent grant transitions is what the boundary "
-        "serializes; a backend must serve it inside the same atomic step. "
+        "serializes: on the in-memory and SQLite registries the caller's "
+        "abort_guard hold does it. The Postgres registry answers this call in a "
+        "statement of its own and decides again under the artifact's anchor: "
+        "commit_cas reads the holders there, and a grant that would make a second "
+        "writer is refused by a unique index. A backend must decide inside its "
+        "atomic step, whatever this call answered. "
         "An opted-in write's holder check (write(..., if_unheld=True)) also "
         "reads it before the first state write: a service-layer precondition "
-        "whose atomicity with the grant comes from reading it inside the write "
-        "path's abort_guard hold, so a cross-host backend must re-home that read "
-        "into the same critical section as the grant it decides.",
+        "whose atomicity with the grant comes from the write path's abort_guard "
+        "hold, so it holds among the writers of one service. With a second "
+        "coordinator on one Postgres tenant, which is not supported, another "
+        "grant can land between the check and this one: both writers can be "
+        "admitted, and the store then keeps the later grant and refuses the "
+        "other writer's commit. A backend that is to serve several coordinators "
+        "must check and grant in one call.",
     ),
     # ---- INDEPENDENT (base) -----------------------------------------------
     MemberContract(
@@ -713,9 +730,13 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "Non-mutating; a lock-only select that serves a read-only open. "
         "The giver fence built on it is a service-layer precondition, not a "
         "registry leg: its atomicity with the write comes from the service "
-        "reading it inside the write path's abort_guard hold, so a cross-host "
-        "backend must re-home that read into the same critical section as the "
-        "write it fences.",
+        "reading it inside the write path's abort_guard hold, so it holds among "
+        "the writers of one service. With a second coordinator on one Postgres "
+        "tenant, which is not supported, a handoff can land between this read "
+        "and the giver's write grant: the giver is admitted, and neither it nor "
+        "its successor can commit until that grant or the handoff ends. A backend that is to "
+        "serve several coordinators must read the record in the call that "
+        "writes.",
     ),
     # ---- INDEPENDENT / READ_ONLY (sqlite_extended) ------------------------
     MemberContract(
@@ -772,10 +793,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
         "networked backend's equivalent is disconnect, outside the boundary. "
-        "The SQLite registry's close is terminal. The Postgres registry's "
-        "drops its connection and its next call reconnects, so a call made "
-        "after close, such as one from a handler that outlived a shutdown "
-        "drain, still reaches the store.",
+        "It is terminal on both registries that have it. A later call that needs "
+        "the store raises, such as one from a handler that outlived a shutdown "
+        "drain: the Postgres registry opens no new connection for it, so it "
+        "cannot write to the store.",
     ),
     MemberContract(
         "peek_preemption_notice",
@@ -1030,6 +1051,9 @@ class AtomicBoundary:
     liveness_eviction_note: str
     """Precision on where liveness eviction sits relative to the atomic RMW."""
 
+    anti_patterns: tuple[str, ...]
+    """Constructions that look like the one atomic step and are not."""
+
 
 R9_ATOMIC_BOUNDARY = AtomicBoundary(
     tuple_elements=(
@@ -1094,6 +1118,27 @@ R9_ATOMIC_BOUNDARY = AtomicBoundary(
         "(Tier-1 may) or preserves the separate-sweep semantics WITH an equivalent "
         "serialization guarantee."
     ),
+    anti_patterns=(
+        "A single UPDATE guarded by the version (UPDATE ... WHERE version = ?), "
+        "with the other checks added to the same statement. Its version check is "
+        "atomic: an UPDATE that waited for the row checks its conditions again on "
+        "the row as it now is. A check that reads another row, or this one again "
+        "in a subquery, is not atomic. At READ COMMITTED it reads the snapshot the "
+        "statement started with (PostgreSQL 18 manual, 13.2.1), and moving it into "
+        "a WITH part changes nothing, since all parts share that snapshot (7.8.4). "
+        "So the holder check misses a grant that landed while the statement "
+        "waited, and the check for a reclaimed claim misses a reclaim wherever it "
+        "reads a generation that way. The write then lands over a live grant, as "
+        "test_a_single_update_commits_over_a_live_grant shows in "
+        "tests/conformance/test_pg_three_leg_negative_controls.py. Instead, have "
+        "every such call write one shared row first, and decide in the statements "
+        "after it.",
+        "A merge in place of the decision: a CRDT, or last writer wins per field, "
+        "for the version, the grant state or the owner generation. Each of the "
+        "three would get a winner of its own, and those can be different writers, "
+        "so the result can be a state that no writer proposed. Merging content is "
+        "another matter, and this contract does not speak of it.",
+    ),
 )
 
 
@@ -1150,7 +1195,8 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
             "The R9 boundary as ONE atomic RMW (multi-key transaction / atomic "
             "script): version-CAS + grant arbitration + read-generation fence "
             "arbitrated together, plus the same-lock liveness sweep semantics and "
-            "the durable snapshot-session surface."
+            "the durable snapshot-session surface. A version CAS is decided per "
+            "artifact, never per workspace, and a refused one moves nothing."
         ),
         guarantee_parity=(
             "Full SingleWriter + NoStaleApply parity with the shipped registry, "
@@ -1182,6 +1228,144 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
         ),
     ),
 }
+
+
+class Exemption(NamedTuple):
+    """Something a backend's record does not cover, and why."""
+
+    clause: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SessionBounds:
+    """How long one statement sent to a backend behind a connection may take. A
+    registry call can send more than one."""
+
+    lock_timeout_ms: int
+    """The longest one wait for a lock may take: it bounds the caller that waits."""
+
+    statement_timeout_ms: int
+    """The longest one statement may run, its waits included: it bounds the
+    caller that holds the lock."""
+
+    connect_timeout_s: int
+
+    tcp: tuple[tuple[str, int], ...]
+    """The keepalive and unanswered-send settings, as the driver is given them."""
+
+    needs_direct_connection: bool
+    """Whether the two timeouts hold only on a server connection the registry
+    keeps to itself, so not through a pooler that shares it."""
+
+
+@dataclass(frozen=True)
+class ThroughputBudget:
+    """How often one artifact was written in one measurement, and the setup it
+    came from. The figures are neither a limit nor a promise, and nothing fails
+    when a run is slower. A cycle is one read and one commit off it, and a win
+    is a cycle whose commit landed."""
+
+    non_goal: str
+    writers: int
+    offered_cycles_per_s: tuple[int, int]
+    """The lowest and the highest rate offered, by all writers together."""
+    cycle_p50_ms: float
+    cycle_p99_ms: tuple[float, float]
+    """The lowest and the highest p99 over those rates."""
+    full_speed_writers: tuple[int, ...]
+    full_speed_cycles_per_s: tuple[int, int]
+    """The range one artifact reached with no pause between cycles, at each
+    count in ``full_speed_writers``."""
+    full_speed_wins_per_s: tuple[tuple[int, float], ...]
+    """Wins with no pause between cycles, as (writers, wins)."""
+    neighbour_p99_ms: tuple[float, float]
+    """The p99 on another artifact: alone, and beside one written at full speed."""
+    provisional: bool
+    conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BackendTierRecord:
+    """What one backend declares at its tier: how it decides a commit, the setup
+    that was checked, and what was not.
+
+    A commit here is one that names the version it read: ``commit_cas``,
+    ``commit_cas_if_basis`` and each member of ``commit_all``.
+
+    A registry class carries its own as the class attribute ``tier_record``, so
+    it is read without a store. The bind gate requires none. :class:`Tier` says
+    what a tier may claim. A record claims only what it states, and
+    ``exemptions`` names what the tier asks for and this backend lacks, or what
+    nobody checked. ``None`` means that nobody measured the value, except where
+    a field says otherwise. Code may read any field; the longer strings are for
+    people."""
+
+    tier: Tier
+
+    engine: str
+    engine_version: str
+    """The version the registry's tests run on. A value measured on another
+    setup names that setup beside it, as ``throughput.conditions`` does."""
+
+    isolation_level: str
+    """The isolation level every call runs at."""
+
+    locking_discipline: str
+    """How commits and changes of an agent's state on one artifact are put in
+    order. It has to name what each of them writes, or locks for writing, in
+    the store before it decides: a row, or the whole store. An advisory lock
+    alone is not such an anchor."""
+
+    granularity: str
+    """What one decision covers."""
+
+    leg_order: tuple[str, ...]
+    """The refusals of ``commit_cas``, in the order they are checked; each member
+    of ``commit_all`` is checked in the same order. ``commit_cas_if_basis`` first
+    answers that its basis moved, and a commit under a write grant has refusals
+    of its own."""
+
+    holder_check: str
+    """How another agent's write grant is found. ``predicate``: one query finds
+    any other holder, whatever the number of agents. ``bounded_enumeration``:
+    each possible holder is named in the call, up to ``holder_check_limit``.
+    Neither word names a lock: ``locking_discipline`` says what keeps a new
+    holder out."""
+
+    holder_check_limit: int | None
+    """The most holders one check can name. ``None``: no limit."""
+
+    holder_key: str
+    """What the holder check reads."""
+
+    time_regime: str | None
+    """``clock_authoritative`` when the backend's own clock decides that a grant
+    ended, ``counter_authoritative`` when it has none and a counter decides.
+    ``None``: its callers' clock does. A commit compares no time under any."""
+
+    caller_timed: tuple[str, ...]
+    """What still carries the caller's time, stored as sent."""
+
+    server_nodes_tested: int
+    """How many database servers had to hold a commit before it was
+    acknowledged, in the setup that was tested."""
+
+    durability_regime: DurabilityRegime
+    """What an acknowledged commit survives while ``durability_facts`` hold."""
+
+    durability_facts: tuple[str, ...]
+    """The server settings ``durability_regime`` rests on."""
+
+    post_state_visible_before_durable: tuple[tuple[str, bool | None], ...]
+    """For each way a commit can be cut off, whether another connection can read
+    its result before the result is durable."""
+
+    session: SessionBounds | None
+    """``None``: the backend is behind no connection."""
+
+    throughput: ThroughputBudget | None
+    exemptions: tuple[Exemption, ...]
 
 
 # ---------------------------------------------------------------------------

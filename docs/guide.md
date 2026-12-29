@@ -4739,7 +4739,9 @@ Any other libpq key may stay in the URL, such as `port`, `sslcert` or
 keepalive settings (`keepalives`, `keepalives_idle`, `keepalives_interval`,
 `keepalives_count`) and `tcp_user_timeout`, which replace any value for them in
 the URL. A session whose timeouts did not take, such as one through a pooler that drops startup options, is
-refused, and so is a session that does not run at READ COMMITTED.
+refused, and so is a session that does not run at READ COMMITTED. Connect
+straight to the server: the timeouts belong to one server connection, so a
+pooler that shares server connections between clients is not supported.
 
 ### Provisioning the store
 
@@ -5067,6 +5069,14 @@ them in `store_clock_unix_ts`; see
   coordinator's failure envelope, which every library client raises as
   `CommitUnconfirmed` (the write may have landed, so re-read first), and
   `/status` answers degraded.
+- **Commits to one file go one at a time.** Each takes its turn on one row in
+  the store, so more writers on one file mean more refused commits, not commits
+  in parallel.
+- **What was checked.** The store's tests run on one Postgres 17 server. A
+  coordinator does not refuse another version. The class attribute
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry.tier_record`
+  states how the store decides a commit, which server settings a commit's
+  survival of a crash rests on and, under `exemptions`, what was not tested.
 - **A lost store answer on a grant can leave a file held.** When the answer to
   a store call is lost, the call may or may not have landed. The commit routes
   answer that as outcome unknown, which every library client raises as
@@ -11505,8 +11515,8 @@ The backend conformance kit ships in the package as
 this repository runs the same scenarios against an installed wheel. Each
 scenario is a function that takes a `RegistryFactory`: an object you write
 that opens a fresh registry of your backend when called, closes everything it
-opened in `close_all()`, and reports `db_path` (the shared store a second
-handle opens, or `None` when there is none). The kit imports and runs without
+opened in `close_all()`, and reports `db_path` (the file that every call opens,
+or `None` when there is none). The kit imports and runs without
 pytest; `pip install 'agent-coherence[conformance]'` adds it for your own
 test runner.
 
@@ -11517,21 +11527,39 @@ def test_one_writer_wins(tmp_path):
     factory = MyBackendFactory(tmp_path)          # yours
     try:
         kit.assert_cas_arbitration_one_winner(factory)
-        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
     finally:
         factory.close_all()
 ```
 
+Give each scenario an empty store, such as a new file or a new schema: the
+scenarios register the same file names.
+
 - `assert_*` scenarios are MUST-MATCH: every backend must give the same
   answer. `assert_declared_*` scenarios take your backend's own declaration,
   such as `RestartDeclaration.SURVIVES` or `LOST`, and check that it behaves
-  as declared.
+  as declared. `SURVIVES_HASH_ONLY` is for a store that keeps hashes, not
+  bodies, as the Postgres registry does. Once the store was opened again, a
+  read through the session gives the pinned version and its hash, and no bytes:
+  the caller fetches those from where it keeps them. This one needs
+  `reopen(registry)` on your factory, which closes that registry and returns a
+  new one on the same store.
 - The kit's own `SqliteFactory` and `InMemoryFactory` run the shipped
   registries. `SqliteFactory` opens its handles on one store without the
   store's single-writer lock, which would refuse the second handle, so the
   concurrency scenarios check what the store's own transactions decide.
 - The concurrency scenarios race two handles in one process. They do not
-  race processes.
+  race processes. A factory with no `db_path` gets one handle, whose own lock
+  then keeps the two writers apart, so a commit that reads and then writes can
+  pass. If every call of your factory opens the same store, as with a database
+  server, set `opens_one_store = True` on it.
+- `assert_peer_cannot_land_between_basis_compare_and_commit` has to stop a
+  commit between its basis compare and its write. A backend that does both in
+  one call to its store offers `hold_basis_write(target)` on its factory: a
+  context manager that holds something the commit's write to `target` waits for
+  and its compare does not, and yields a function that says whether a commit
+  waits there now. If the compare needs it too, the commit stops too early, and
+  a correct backend can fail. If it also keeps other writers off, the scenario
+  says that it cannot tell.
 - A backend class says whose clock its stored times are on, in the class
   attribute `liveness_record`. Import the record from
   `ccs.coordinator.backend_contract`: `R18_LIVENESS_SOURCE` for a backend that

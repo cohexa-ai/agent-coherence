@@ -193,6 +193,17 @@ docker rm -f ccs-pg-local
 20 seconds. It needs the same server still running, that environment activated
 and `CCS_TEST_PG_DSN` exported.
 
+`make pg-commit-budget` measures how often one file can be committed on that
+server, in about five minutes, and needs `pgbench` on `PATH` too. It prints the
+figures with the server's settings and never judges them. It fails when the
+store's own count of the commits differs from pgbench's, or when it could not
+tell. CI does not run it.
+
+A plain `pytest -q` leaves all of these tests out. What only a server can show
+about the Postgres registry is counted there as skipped, and `pytest -q -rs`
+prints each such claim with the tests that prove it
+(`tests/conformance/test_pg_tier_declaration.py`).
+
 To add a file to the job, name it in the job's pytest step and in the two
 lists that pin those files (`REAL_PG_FILES` in
 `tests/test_ci_workflow_structure.py`, `JOB_FILES` in

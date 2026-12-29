@@ -1,6 +1,6 @@
 # Requires: pip install -e ".[langgraph,benchmark]"
 
-.PHONY: benchmark benchmark-check conformance-pg cost-benchmark cost-benchmark-check tla-java-check tla-check-1 tla-check-2 tla-check-3 tla-check test-durations help
+.PHONY: benchmark benchmark-check conformance-pg pg-commit-budget cost-benchmark cost-benchmark-check tla-java-check tla-check-1 tla-check-2 tla-check-3 tla-check test-durations help
 
 benchmark:  ## Run all three LangGraph benchmarks and write latest.json
 	python tools/run_benchmarks.py
@@ -22,6 +22,9 @@ conformance-pg:  ## Race separate processes on a throwaway Postgres; needs CCS_T
 	@test -n "$$CCS_TEST_PG_DSN" || { echo "ERROR: set CCS_TEST_PG_DSN to the owner DSN of a Postgres you can throw away"; exit 1; }
 	@python -c 'import psycopg' || { echo "ERROR: python on PATH cannot import psycopg: activate an environment with the coherent-row extra"; exit 1; }
 	python -m pytest -v -rs -m real_substrate -n 0 $(PG_CONFORMANCE_FILES)
+
+pg-commit-budget:  ## Measure how often one artifact can be committed on a throwaway Postgres; needs CCS_TEST_PG_DSN and pgbench
+	python tools/run_pg_commit_budget.py
 
 TLA2TOOLS := formal/tla/lib/tla2tools.jar
 TLC := java -XX:+UseParallelGC -cp $(TLA2TOOLS) tlc2.TLC -workers auto

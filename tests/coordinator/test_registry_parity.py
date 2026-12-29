@@ -23,9 +23,13 @@ store's clock. This module's own tests take a stamp's expected value from
 ``_liveness_stamps``, which says which is which apart from those declarations.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
-(psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
-each test and drops it afterwards, so run it with ``-n 0`` against a server no
-other run is using.
+(psycopg) is installed. Each test gets a schema and roles of its own from
+``_pg_app_role``, dropped afterwards. Its registries log in as the role the
+provisioning script grants to, and the bind refuses any login that holds more,
+so a member that needs a right the script does not grant fails here. What a
+test reads or writes past the registry goes through the owner DSN. Run it with
+``-n 0`` on a database no other run is using: every test changes that
+database's grants, and Postgres refuses two such changes at once.
 
 The SQLite suite has no registry-level session tests outside the conformance
 kit; the binding's own session tests are in ``test_postgres_registry.py``.
@@ -69,14 +73,6 @@ Left out, with the reason each cannot run on the binding as written:
   in-memory registry or one SQLite file, or reopen one. The binding's own
   tests race two registration claimants and two coordinators resolving one
   path.
-- The kit's restart-survival scenario: its surviving branch needs a store
-  file and served bytes, and the binding is hash-only, so a session read goes
-  to the data plane. The binding's own tests read one session from two
-  registries.
-- The kit's scenario that a peer cannot land between the basis compare and
-  the commit: it wraps the registry's named compare step, and the binding
-  compares inside the store's commit function, which has no such step. The
-  binding's own tests race basis commits on each other's basis.
 - ``test_a_restart_forgets_no_committer_on_its_own``,
   ``test_a_forget_that_fails_partway_changes_nothing`` and
   ``test_a_read_only_registry_refuses_to_forget``: they build SQLite
@@ -203,8 +199,8 @@ racing handles.
 from __future__ import annotations
 
 import importlib
-import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import product
@@ -221,12 +217,12 @@ from ccs.core.types import Artifact, EffectBeginRefused
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
 from tests.coordinator._liveness_stamps import stamped
+from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 from tests.effect_basis_helpers import BasisInput, current_basis
 from tests.test_effect_records import TestEffectRecordContract as _SharedEffectRecordContract
 
-_SCHEMA = "ccs_parity_it"
 _TENANT = "parity"
 
 _COLLECTED = {
@@ -477,25 +473,27 @@ class _SqliteArm:
 
 @dataclass
 class _PostgresArm:
-    """Mints binding registries on a freshly provisioned schema."""
+    """Mints binding registries that log in as the coordinator's own role."""
 
-    dsn: str
+    store: AppRoleStore
+    # Every call binds the same tenant of the one schema, so the kit races two handles.
+    opens_one_store: bool = True
     _handles: list[Any] = field(default_factory=list)
 
-    def __post_init__(self) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
-        from ccs.coordinator.postgres import provisioning  # noqa: PLC0415
-
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
-        with psycopg.connect(self.dsn) as conn:
-            conn.execute(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
-
-    def __call__(self) -> Any:
+    @property
+    def _open(self) -> Callable[[], Any]:
+        """What opens one registry on the store, in this process or another."""
         from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
-        handle = PostgresArtifactRegistry(PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT))
+        config = PostgresRegistryConfig(
+            dsn=self.store.url(), schema=self.store.schema, tenant=_TENANT, require_app_role=True,
+            # A held commit has to outlast the kit's window on a slow runner too.
+            lock_timeout_ms=30_000, statement_timeout_ms=30_000,
+        )
+        return partial(PostgresArtifactRegistry, config)
+
+    def __call__(self) -> Any:
+        handle = self._open()
         self._handles.append(handle)
         return handle
 
@@ -504,49 +502,60 @@ class _PostgresArm:
         registry.close()
         return self()
 
+    @contextmanager
+    def hold_basis_write(self, target: UUID) -> Iterator[Callable[[], bool]]:
+        """Hold the target's artifact row, which a commit needs for its write
+        alone: its basis is compared by then, under every member's anchor. The
+        owner holds it, since the registries' own role may lock no row."""
+        import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+        owner = partial(psycopg.connect, self.store.owner_dsn)
+        with owner(autocommit=True) as monitor, owner() as holder:
+            holder.execute(f"SELECT 1 FROM {self.store.schema}.artifacts WHERE artifact_id = %s FOR UPDATE", (target.hex,))
+            waits_there = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))"
+            yield lambda: monitor.execute(waits_there, (holder.info.backend_pid,)).fetchone()[0]
+
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
         back in it as its owner."""
-        from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
-
-        config = PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT)
-        return kit.StoreClockArm(partial(PostgresArtifactRegistry, config), self._set_heartbeat_back)
+        return kit.StoreClockArm(self._open, self._set_heartbeat_back)
 
     def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(
-                f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
-                (seconds, _TENANT, agent_id.hex),
-            )
+        self.store.run(
+            f"UPDATE {self.store.schema}.heartbeats SET last_tick = last_tick - {seconds} "
+            f"WHERE tenant_id = '{_TENANT}' AND agent = '{agent_id.hex}'"
+        )
 
     def close_all(self) -> None:
-        import psycopg  # noqa: PLC0415 - the live arm needs the extra
-
         for handle in self._handles:
             handle.close()
-        with psycopg.connect(self.dsn, autocommit=True) as conn:
-            conn.execute(f"DROP SCHEMA IF EXISTS {_SCHEMA} CASCADE")
 
     @property
     def db_path(self) -> Path | None:
         return None
 
 
-def _postgres_arm() -> _PostgresArm:
-    dsn = os.environ.get("CCS_TEST_PG_DSN")
-    if not dsn:
-        pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the Postgres arm of the parity suite")
-    pytest.importorskip("psycopg", reason="the Postgres arm needs the coherent-row extra")
-    return _PostgresArm(dsn)
+@contextmanager
+def _postgres_arm() -> Iterator[_PostgresArm]:
+    """The arm on a store of its own, its registries closed before the store
+    and its roles are dropped."""
+    with app_role_store(owner_dsn()) as store:
+        factory = _PostgresArm(store)
+        try:
+            yield factory
+        finally:
+            factory.close_all()
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.real_substrate)])
 def registry_factory(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Any]:
     """A factory of registries for one backend, closed and cleaned up after
     the test. It is a conformance-kit factory, so kit scenarios take it."""
-    factory = _SqliteArm(tmp_path) if request.param == "sqlite" else _postgres_arm()
+    if request.param == "postgres":
+        with _postgres_arm() as factory:
+            yield factory
+        return
+    factory = _SqliteArm(tmp_path)
     try:
         yield factory
     finally:
@@ -579,18 +588,29 @@ def test_forget_agent_forgets_only_an_ended_identity(registry_factory: Any) -> N
     kit.assert_forget_agent_forgets_only_an_ended_identity(registry_factory)
 
 
-# These two race writers on handles of their own, and the SQLite arm's
+# These three race writers on handles of their own, and the SQLite arm's
 # handles share one file, whose single-writer lock would refuse the second:
 # as in the shipped-backends suite, they run without it, so what they prove is
 # what the store's own transactions arbitrate.
 @pytest.mark.usefixtures("two_writer_store")
 def test_cas_arbitration_one_winner(registry_factory: Any) -> None:
     kit.assert_cas_arbitration_one_winner(registry_factory)
+    assert len(registry_factory._handles) == 2, "the two writers shared one handle"
 
 
 @pytest.mark.usefixtures("two_writer_store")
 def test_single_writer_under_contention(registry_factory: Any) -> None:
     kit.assert_single_writer_under_contention(registry_factory)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_peer_cannot_land_between_basis_compare_and_commit(registry_factory: Any) -> None:
+    kit.assert_peer_cannot_land_between_basis_compare_and_commit(registry_factory)
+
+
+def test_declared_restart_survival(registry_factory: Any) -> None:
+    """Neither registry of this module keeps bodies."""
+    kit.assert_declared_restart_survival(registry_factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
 
 
 def test_fence_rejects_superseded_read_generation(registry_factory: Any) -> None:
@@ -650,11 +670,33 @@ def test_declared_liveness_source_matches_contract(registry_factory: Any) -> Non
 def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     """The kit's own scenario for a store that keeps the time, on the shipped
     backend that has one."""
-    factory = _postgres_arm()
-    try:
+    with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
-    finally:
-        factory.close_all()
+
+
+def test_every_kit_scenario_runs_here() -> None:
+    """A scenario added to the kit runs on the Postgres registry too."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    assert [name for name in vars(kit) if name.startswith("assert_") and f"kit.{name}(" not in source] == []
+
+
+@pytest.mark.real_substrate
+def test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The hold stops a commit where a peer can still land: held any wider, it
+    would keep the peer off itself, and pass a binding that reads the basis in
+    one call and commits the target in a later one."""
+    from ccs.coordinator.postgres.registry import PostgresArtifactRegistry  # noqa: PLC0415
+
+    def reads_then_commits(self: Any, basis: Mapping[UUID, int], *args: Any, **cas: Any) -> Any:
+        assert all(self.get_artifact(member).version == version for member, version in basis.items())
+        return self.commit_cas(*args, **cas)
+
+    monkeypatch.setattr(PostgresArtifactRegistry, "commit_cas_if_basis", reads_then_commits)
+    # The peer lands well inside it. A slow server must not close the window first.
+    monkeypatch.setattr(kit, "_BASIS_WINDOW_WAIT", 5.0)
+    with _postgres_arm() as factory:
+        with pytest.raises(AssertionError, match="landed between the basis compare and the commit"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------
@@ -1201,11 +1243,17 @@ class TestEffectRecordContract(_SharedEffectRecordContract):
 
 
 def _effect_row_count(registry: Any) -> int:
-    """How many effect records the store holds, read past the verbs."""
+    """How many effect records the store holds, read past the verbs. The
+    binding's role may not read that table, so its owner does."""
     from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry  # noqa: PLC0415
 
-    table = "effect_records" if isinstance(registry, SqliteArtifactRegistry) else f"{_SCHEMA}.effect_records"
-    return registry._conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: SLF001
+    if isinstance(registry, SqliteArtifactRegistry):
+        return registry._conn.execute("SELECT count(*) FROM effect_records").fetchone()[0]  # noqa: SLF001
+    import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+    with psycopg.connect(owner_dsn()) as conn:
+        schema = registry._config.schema  # noqa: SLF001
+        return conn.execute(f"SELECT count(*) FROM {schema}.effect_records").fetchone()[0]
 
 
 @pytest.fixture

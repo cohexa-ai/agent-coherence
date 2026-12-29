@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -261,6 +262,15 @@ def test_tier_declarations_cover_both_tiers() -> None:
     assert TIER_DECLARATIONS[Tier.TIER_2].ha_qualifies is False
 
 
+def test_tier_1_decides_a_version_cas_per_artifact() -> None:
+    """Tier 2's text says so in its first words. Tier 1's has to say it too: a
+    version kept for a whole workspace would refuse writers of other files."""
+    assert (
+        "A version CAS is decided per artifact, never per workspace, and a refused one moves nothing."
+        in TIER_DECLARATIONS[Tier.TIER_1].backend_must_provide
+    )
+
+
 # ---------------------------------------------------------------------------
 # R9 atomic boundary — fence admit-on-absent reproduced exactly
 # ---------------------------------------------------------------------------
@@ -300,6 +310,41 @@ def test_r9_reference_semantics_include_the_same_lock_sweep() -> None:
     # True of a backend that keeps the time as well: it sweeps by itself.
     assert "a commit compares no stamp with a clock" in note
     assert "where the backend keeps the time" in note
+
+
+def test_r9_names_two_constructions_that_are_not_the_atomic_step() -> None:
+    """One UPDATE guarded by the version decides its other checks on an old
+    snapshot, and a merge gives each of the three values a winner of its own.
+    The first names the test that shows it, which has to exist."""
+    single_update, merge = R9_ATOMIC_BOUNDARY.anti_patterns
+    for phrase in (
+        "UPDATE ... WHERE version = ?", "Its version check is atomic", "READ COMMITTED",
+        "the holder check misses a grant", "the check for a reclaimed claim misses a reclaim",
+        "PostgreSQL 18 manual, 13.2.1", "(7.8.4)",
+    ):
+        assert phrase in single_update, phrase
+    test, path = re.search(r"(test_\w+) shows in (tests/\S+\.py)\.", single_update).groups()
+    assert f"def {test}(" in (Path(__file__).parent.parent / path).read_text(encoding="utf-8")
+
+    assert "CRDT" in merge and "last writer wins" in merge
+    assert "for the version, the grant state or the owner generation" in merge
+
+
+@pytest.mark.parametrize(
+    ("member", "states"),
+    [
+        ("abort_guard", "each call made inside it is a transaction of its own"),
+        ("get_state_map", "a grant that would make a second writer is refused by a unique index"),
+        ("get_state_map", "both writers can be admitted, and the store then keeps the later grant"),
+        ("get_transfer_record", "neither it nor its successor can commit until that grant or the handoff ends"),
+        ("close", "the Postgres registry opens no new connection for it"),
+    ],
+)
+def test_the_contract_states_what_the_postgres_registry_does(member: str, states: str) -> None:
+    """``abort_guard`` orders the callers of one registry, so the two checks
+    the service makes inside it say what a second coordinator can do to them.
+    ``close`` is terminal on every registry that has it."""
+    assert states in MEMBER_CLASSIFICATION[member].rationale
 
 
 # ---------------------------------------------------------------------------

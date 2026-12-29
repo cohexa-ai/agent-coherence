@@ -10,8 +10,8 @@ process. The tests with two coordinators run each in a process of its own and
 order their steps with a barrier.
 
 The scenarios both registries share run in ``tests/coordinator/test_registry_parity.py``;
-there both writers of a race use one registry. These races have one each, so
-they reach the store's own arbitration.
+there the two writers of a race are threads of one process, each with a
+registry of its own. Here each is a process.
 
 The tests need ``CCS_TEST_PG_DSN`` and the ``coherent-row`` extra.
 """
@@ -22,16 +22,23 @@ import os
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
 
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
 from ccs.coordinator.service import CoordinatorService
-from ccs.core.exceptions import CasRetryable, CoherenceError, CommitNotAllowed, GiverFenced, OtherHolder
+from ccs.core.exceptions import (
+    CasRetryable,
+    CoherenceError,
+    CommitNotAllowed,
+    CommitUnconfirmed,
+    GiverFenced,
+    OtherHolder,
+)
 from ccs.core.states import MESIState
-from ccs.core.types import ConflictDetail
+from ccs.core.types import Artifact, ConflictDetail
 from ccs.testing.process_harness import ContenderSpec
 from tests.conformance import _pg_races as races
 
@@ -168,7 +175,7 @@ def test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back(stor
     artifact = store.seed(MESIState.EXCLUSIVE, [holding])
     before = store.everything()
     name = f"cancelled_{artifact.hex[:12]}"
-    with store.registry(name, statement_timeout_ms=1500) as registry, ThreadPoolExecutor(1) as pool:
+    with store.registry(name, statement_timeout_ms=4000) as registry, ThreadPoolExecutor(1) as pool:
         with store.owner(autocommit=False) as holder:
             holder.execute(*races.agent_row_of(store, artifact, holding))
             commit = pool.submit(
@@ -183,11 +190,11 @@ def test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back(stor
         assert store.everything() == before
 
 
-# --- two coordinators on one tenant -----------------------------------------------------
+# --- a call that waited behind the write that preempted its writer -------------------------
 #
-# More than one coordinator per tenant is not supported. The two tests below
-# record what happens today when there are two, so that a change is noticed.
-# They promise nothing.
+# A commit under a write grant is several calls. The persist writes the new
+# version, and the promotion, a later one, marks its writer MODIFIED. Once another
+# writer has taken the grant, the store refuses whichever has not been made.
 
 
 def _refusal(call: Callable[[], object]) -> type[Exception] | None:
@@ -197,6 +204,82 @@ def _refusal(call: Callable[[], object]) -> type[Exception] | None:
     except CoherenceError as refused:
         return type(refused)
     return None
+
+
+def _persist(registry: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> None:
+    """Write version 2 as the coordinator does, with the agent's own id for a hash."""
+    landing = Artifact(id=artifact, name=f"{artifact.hex}.md", version=2, content_hash=agent.hex)
+    registry.set_artifact_and_content(artifact, landing, "", last_writer=agent, fence_agent_id=agent)
+
+
+def _promote(registry: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> None:
+    registry.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="commit")
+
+
+class _Late(NamedTuple):
+    """The call that comes too late, how the store refuses it, and the
+    versions that landed once the next writer has committed too."""
+
+    send: Callable[[PostgresArtifactRegistry, UUID, UUID], None]
+    refused_with: type[Exception]
+    won_versions: list[int]
+
+
+_PERSIST = _Late(_persist, CommitNotAllowed, [2])
+_PROMOTION = _Late(_promote, CommitUnconfirmed, [2, 3])
+
+
+@dataclass(frozen=True)
+class _LateCall:
+    """One call of the agent's commit, in a process of its own."""
+
+    send: Callable[[PostgresArtifactRegistry, UUID, UUID], None]
+    artifact: UUID
+    agent: UUID
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> type[Exception] | None:
+        return _refusal(lambda: self.send(registry, self.artifact, self.agent))
+
+
+def _write_and_commit(service: CoordinatorService, artifact: UUID, agent: UUID) -> None:
+    """Take the artifact from whoever holds it, and commit the agent's own id."""
+    service.write(agent_id=agent, artifact_id=artifact)
+    service.commit(agent_id=agent, artifact_id=artifact, content="", content_hash=agent.hex)
+
+
+def _expect_the_next_writers_commit(rows: races.Rows, writers: tuple[UUID, UUID], won_versions: list[int]) -> None:
+    preempted, following = writers
+    assert (rows.version, rows.content_hash, rows.writer) == (won_versions[-1], following.hex, following)
+    assert (rows.won_versions, rows.token_is_current) == (won_versions, True)
+    assert rows.states == {preempted: "INVALID", following: "MODIFIED"}
+
+
+@pytest.mark.parametrize("late", [_PERSIST, _PROMOTION], ids=["persist", "promotion"])
+def test_a_call_that_waited_for_a_preemption_is_judged_after_it(store: races.RaceStore, late: _Late) -> None:
+    """The writer still holds the grant when its call reaches the store, and
+    the call waits while another write takes that grant away. It is refused by
+    what it finds after the wait, and nothing it carried lands. One coordinator
+    never has both open. It takes a second one, which is not supported, or a
+    call whose own coordinator was killed: the store can still run that one,
+    and nobody hears its answer."""
+    preempted, following = uuid4(), uuid4()
+    artifact = store.seed(MESIState.EXCLUSIVE, [preempted])
+    with store.registry() as registry:
+        if late is _PROMOTION:
+            _persist(registry, artifact, preempted)
+        taken = races.write_grant_taken_from(store, artifact, preempted)
+        (answer,) = races.race_behind(store, taken, [_LateCall(late.send, artifact, preempted)])
+        _write_and_commit(CoordinatorService(registry), artifact, following)
+
+    assert answer.value is late.refused_with
+    _expect_the_next_writers_commit(store.rows(artifact), (preempted, following), late.won_versions)
+
+
+# --- two coordinators on one tenant -----------------------------------------------------
+#
+# More than one coordinator per tenant is not supported. The two tests below
+# record what happens today when there are two, so that a change is noticed.
+# They promise nothing.
 
 
 @dataclass(frozen=True)
@@ -289,7 +372,7 @@ def test_a_handoff_through_a_second_coordinator_can_meet_the_givers_write(store:
     """Today, and in a setup that is not supported: a coordinator checks that
     the agent handed nothing off, the agent's handoff lands through a second
     one, and the first admits the agent's write all the same. Neither side can
-    commit then, until that write grant ends."""
+    commit then, until that write grant or the handoff ends."""
     giver, successor = uuid4(), uuid4()
     artifact = store.seed(MESIState.EXCLUSIVE, [giver])
 
