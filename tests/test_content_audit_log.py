@@ -219,24 +219,17 @@ class TestRecordContentView:
         )
         assert rt._audit_seq[0] == seq_before
 
-    def test_updates_content_by_artifact(self):
-        log: list[dict] = []
-        rt = _audit_runtime(log)
-        rt._record_content_view(
-            artifact_id=ARTIFACT_ID, version=1, content="new",
-            source="fetch", now_tick=1,
-        )
-        assert rt._content_by_artifact[ARTIFACT_ID] == "new"
-
-    def test_cache_hit_skips_dict_write(self):
+    @pytest.mark.parametrize("source", ["fetch", "cache_hit"])
+    def test_recording_leaves_the_agents_copy_alone(self, source):
+        """The text is stored with its version, before the delivery is recorded."""
         log: list[dict] = []
         rt = _audit_runtime(log)
         rt._content_by_artifact[ARTIFACT_ID] = "existing"
         rt._record_content_view(
-            artifact_id=ARTIFACT_ID, version=1, content="existing",
-            source="cache_hit", now_tick=1,
+            artifact_id=ARTIFACT_ID, version=1, content="delivered",
+            source=source, now_tick=1,
         )
-        assert rt._content_by_artifact[ARTIFACT_ID] == "existing"
+        assert rt.content(ARTIFACT_ID) == "existing"
         assert len(log) == 1
 
     def test_tick_matches_now_tick(self):
