@@ -171,11 +171,11 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   **What changes for a caller:**
   - a session that had read only the captured content is asked to read again as
     well;
-  - a client that writes the files itself ends their reads each time it records
-    a member `restored`, and when it registers a member that is not recorded
-    `restored`. A request sent twice asks the readers again, so
-    `POST /workspace/restore/register` can answer a retry with `invalidated`
-    above 0;
+  - a client that writes the files itself ends their reads each time it
+    registers a member that is not recorded `restored`, and each time it records
+    one `restored`, `held_unconfirmed` or `target_lost`. A request sent twice
+    asks the readers again, so `POST /workspace/restore/register` can answer a
+    retry with `invalidated` above 0;
   - a restore store of your own passed to `WorkspaceVersioner` must add
     `end_reads_of_restored_file` and accept `reads_ended` on
     `set_workspace_checkpoint_member_restore`.

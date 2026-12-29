@@ -85,6 +85,7 @@ from ccs.core.exceptions import (
     WORKSPACE_REGISTRATION_EMPTY,
     WORKSPACE_REGISTRATION_PRIOR_RUN,
     WORKSPACE_REGISTRATION_REFUSED,
+    CasIndeterminate,
     CasVersionConflict,
     CheckpointRegistrationRefused,
     CheckpointUnknown,
@@ -3747,11 +3748,12 @@ def test_a_session_that_reads_while_the_file_is_being_replaced_loses_that_read()
     assert report.registration.invalidated_peers == 1
 
 
-def test_a_source_that_commits_its_own_write_keeps_the_read_it_gives_it() -> None:
+@pytest.mark.parametrize("lost_call", [0, 2], ids=["answered", "asked_twice"])
+def test_a_source_that_commits_its_own_write_keeps_the_read_it_gives_it(lost_call: int) -> None:
     """A coordinator-connected source commits as it writes, which ends the
     earlier reads and leaves the source holding what it wrote. Ending reads
     again would refuse that source's next write."""
-    registry, _service, artifact, files, restorer = _damaged_plan()
+    registry, service, artifact, files, restorer = _damaged_plan()
     checkpoint_id = restorer().checkpoint("cp").record.checkpoint_id
     files.put("notes/plan.md", b"damaged", 8)
     reader, source = _reader_of(registry, artifact), _reader_of(registry, artifact)
@@ -3763,7 +3765,7 @@ def test_a_source_that_commits_its_own_write_keeps_the_read_it_gives_it() -> Non
         assert not isinstance(landed, ConflictDetail)
 
     files.after_write = commit
-    restorer().restore(checkpoint_id)
+    restorer(_LosesAnAnswer(service, lost_call, OSError("no route"))).restore(checkpoint_id)
 
     assert registry.get_artifact(artifact.id).version == 2
     assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
@@ -3862,6 +3864,95 @@ def test_a_read_during_a_write_that_fails_after_its_bytes_landed_ends(
     assert report.members[0].outcome == outcome
     assert [registry.get_agent_state(artifact.id, reader) for reader in readers] == [MESIState.INVALID] * 2
     assert report.registration.invalidated_peers == 2
+
+
+class _LosesAnAnswer(_CrashOnNthMemberRecord):
+    """A store whose ``lost_call``-th request to end reads fails."""
+
+    def __init__(self, inner: CoordinatorService, lost_call: int, failure: Exception) -> None:
+        super().__init__(inner, 0)
+        self._calls_left = lost_call
+        self._failure = failure
+
+    def end_reads_of_restored_file(self, *args: Any, **kwargs: Any) -> Any:
+        self._calls_left -= 1
+        if self._calls_left == 0:
+            raise self._failure
+        return super().end_reads_of_restored_file(*args, **kwargs)
+
+
+# Each is also what a source raises for a write of its own that failed.
+_LOST_ANSWERS = pytest.mark.parametrize(
+    "failure",
+    [CasIndeterminate("notes/plan.md", "connection lost"), OSError("no route to the store")],
+    ids=["indeterminate", "os_error"],
+)
+
+
+@_LOST_ANSWERS
+def test_a_run_that_cannot_end_the_reads_stops_before_the_bytes_and_can_be_resumed(
+    failure: Exception,
+) -> None:
+    """Not the file's failure: concluding the member on it would leave the
+    damaged file, and no later restore would try again."""
+    registry, service, artifact, files, restorer = _damaged_plan()
+    checkpoint_id = restorer().checkpoint("cp").record.checkpoint_id
+    files.put("notes/plan.md", b"damaged", 8)
+    reader = _reader_of(registry, artifact)
+
+    with pytest.raises(type(failure)) as raised:
+        restorer(_LosesAnAnswer(service, 1, failure)).restore(checkpoint_id)
+
+    assert raised.value is failure
+    assert files.state("notes/plan.md")[0] == b"damaged"
+    assert registry.get_checkpoint(checkpoint_id).restore_status == RESTORE_STATUS_IN_PROGRESS
+    assert restorer().restore(checkpoint_id).members[0].outcome == RESTORE_OUTCOME_RESTORED
+    assert files.state("notes/plan.md")[0] == b"plan text"
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.INVALID
+
+
+@_LOST_ANSWERS
+def test_a_lost_answer_after_the_write_is_asked_for_again(failure: Exception) -> None:
+    registry, service, artifact, files, restorer = _damaged_plan()
+    checkpoint_id = restorer().checkpoint("cp").record.checkpoint_id
+    files.put("notes/plan.md", b"damaged", 8)
+    late: list[uuid.UUID] = []
+    files.at_write = lambda: late.append(_reader_of(registry, artifact))
+
+    report = restorer(_LosesAnAnswer(service, 2, failure)).restore(checkpoint_id)
+
+    assert report.members[0].outcome == RESTORE_OUTCOME_RESTORED
+    assert registry.get_agent_state(artifact.id, late[0]) == MESIState.INVALID
+    assert report.registration.invalidated_peers == 1
+
+
+def test_a_source_that_creates_the_files_record_as_it_writes_keeps_its_read() -> None:
+    """The coordinator had no record of the file, so the source's own first
+    read registers version 1 and its commit moves it to 2."""
+    registry, service = _probe_service()
+    files = _HookedWrites()
+    files.put("notes/plan.md", b"plan text", 7)
+    resolver = _FakeResolver()
+    resolver.keep("notes/plan.md", 7, b"plan text")
+    checkpoint_id = _restorer_for(service, files, resolver).checkpoint("cp").record.checkpoint_id
+    files.put("notes/plan.md", b"damaged", 8)
+    met: list[tuple[Any, uuid.UUID]] = []
+
+    def read_and_commit() -> None:
+        artifact = service.register_artifact(name="notes/plan.md", content="", content_hash="")
+        source = _reader_of(registry, artifact)
+        landed = registry.commit_cas(
+            artifact.id, source, expected_version=1, content_hash=_FP_PLAN, content="", tick=5
+        )
+        assert not isinstance(landed, ConflictDetail)
+        met.append((artifact, source))
+
+    files.after_write = read_and_commit
+    _restorer_for(service, files, resolver).restore(checkpoint_id)
+
+    ((artifact, source),) = met
+    assert registry.get_artifact(artifact.id).version == 2
+    assert registry.get_agent_state(artifact.id, source) != MESIState.INVALID
 
 
 def test_a_registration_alone_leaves_the_file_for_a_later_restore_to_write() -> None:

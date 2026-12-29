@@ -883,6 +883,18 @@ class _ObjectLiveView:
     fingerprint: str | None = None
 
 
+class _EndingReadsFailed(Exception):
+    """The store could not end the reads of a file a leg writes. Carries what
+    the store raised past the arms that handle the SOURCE's failures, which
+    can be of the same types: a lost answer from the store is a
+    :class:`~ccs.core.exceptions.CommitUnconfirmed` too, and taking it for the
+    write's would conclude a member that was never written."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__(str(failure))
+        self.failure = failure
+
+
 class _LegBudget:
     """One restore leg's bounded re-drive budget (the ``MAX_CAS_REACQUIRES`` twin).
 
@@ -2201,6 +2213,8 @@ class WorkspaceVersioner:
         """
         try:
             return self._drive_member(row)
+        except _EndingReadsFailed as store_raise:
+            raise store_raise.failure
         except (ConnectionError, TimeoutError):
             # Transient transport shapes: crash-resume, never terminalized.
             raise
@@ -2854,24 +2868,35 @@ class WorkspaceVersioner:
         second time runs however the write ends, because a write that raises may
         have landed its bytes."""
         recorded = self._end_replaced_reads(row)
+        # A file first recorded in between is at version 1.
+        written_over = 1 if recorded is None else recorded
         try:
             source.write_cas_at(row.member_path, live_version, pinned)
         finally:
-            # A file first recorded in between is at version 1.
-            self._end_replaced_reads(row, if_version=1 if recorded is None else recorded)
+            try:
+                self._end_replaced_reads(row, if_version=written_over)
+            except _EndingReadsFailed:
+                # Once more, because a resumed run would find the file right
+                # and tell nobody.
+                self._end_replaced_reads(row, if_version=written_over)
 
     def _end_replaced_reads(
         self, row: CheckpointMember, *, if_version: int | None = None
     ) -> int | None:
         """End the reads of the content this leg replaces in ``row``'s file.
-        Returns the file's recorded version."""
+        Returns the file's recorded version. Raises :class:`_EndingReadsFailed`
+        for anything the store raises."""
         assert row.fingerprint is not None  # only a captured file is written
-        ended = self._require_restore_store().end_reads_of_restored_file(
-            row.member_path,
-            row.fingerprint,
-            if_version=if_version,
-            issued_at_tick=int(self._clock()),
-        )
+        store = self._require_restore_store()
+        try:
+            ended = store.end_reads_of_restored_file(
+                row.member_path,
+                row.fingerprint,
+                if_version=if_version,
+                issued_at_tick=int(self._clock()),
+            )
+        except Exception as failure:
+            raise _EndingReadsFailed(failure) from failure
         self._reads_ended += len(ended.signals)
         return ended.version
 

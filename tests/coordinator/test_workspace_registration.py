@@ -1331,6 +1331,27 @@ def test_an_abandoned_request_ends_no_reads(service, registry) -> None:
     assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
 
 
+def test_a_registration_abandoned_after_its_claim_ends_no_reads(service, registry, monkeypatch) -> None:
+    checkpoint_id = _mint_checkpoint(service)
+    reader = uuid4()
+    artifact = _file_read_by(service, registry, FP_NEW, reader)
+    abort = threading.Event()
+    claim = service._claim_workspace_registration
+
+    def abandoned_after_the_claim(*args, **kwargs):
+        claimed = claim(*args, **kwargs)
+        abort.set()
+        return claimed
+
+    monkeypatch.setattr(service, "_claim_workspace_registration", abandoned_after_the_claim)
+    with pytest.raises(WatchdogAbandoned):
+        service.register_workspace_restore(
+            checkpoint_id=checkpoint_id, controller=OWNER, writes=(_WRITE,), abort=abort
+        )
+
+    assert registry.get_agent_state(artifact.id, reader) == MESIState.SHARED
+
+
 def test_reads_end_before_the_outcome_is_recorded(service, registry, monkeypatch) -> None:
     """The other way round, a stop in between would leave a ``restored`` row
     that a registration trusts, and readers nobody told."""
