@@ -686,6 +686,9 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   and the other update, also accepted, was gone without an error. The text is
   now stored before its version. `make_content` can still see a text newer than
   its version; that commit is refused and tried again.
+- **The provisioning and upgrade scripts for a Postgres store set their
+  transaction's `search_path` to `pg_catalog`,** so a name they do not qualify
+  is found there whatever the session's own path is.
 - **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
   bits.** It replaces `.claude/settings.local.json`. The new file now gets the
   old one's read, write and execute bits before any content goes in, and its
