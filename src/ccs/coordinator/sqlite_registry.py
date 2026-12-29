@@ -5676,7 +5676,8 @@ class SqliteArtifactRegistry:
         self, artifact_id: UUID, *, reader: UUID, content_hash: str
     ) -> bool:
         """See :meth:`SqliteExtended.record_first_content`. One UPDATE decides
-        and writes, so no commit or claim can land in between. ``updated_at``
+        and writes, so no commit or claim can land in between. A set
+        ``read_generation`` marks an agent that took a write claim. ``updated_at``
         and the last writer stay: nobody wrote the file."""
         self._guard_writable()
         with self._lock:
@@ -5690,7 +5691,8 @@ class SqliteArtifactRegistry:
                                 AND s.state = 'SHARED')
                   AND NOT EXISTS (SELECT 1 FROM agent_states AS s
                                   WHERE s.artifact_id = artifacts.id
-                                    AND s.state IN ('MODIFIED', 'EXCLUSIVE'))
+                                    AND (s.state IN ('MODIFIED', 'EXCLUSIVE')
+                                         OR s.read_generation IS NOT NULL))
                 """,
                 (content_hash, artifact_id.hex, reader.hex),
             )

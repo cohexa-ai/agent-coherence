@@ -3682,7 +3682,7 @@ def _damaged_plan(
 
 def _reader_of(registry: ArtifactRegistry, artifact: Any) -> uuid.UUID:
     reader = uuid.uuid4()
-    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="fetch", tick=1)
+    registry.set_agent_state(artifact.id, reader, MESIState.SHARED, trigger="first_read", tick=1)
     return reader
 
 

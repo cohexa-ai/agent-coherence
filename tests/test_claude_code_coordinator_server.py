@@ -11347,9 +11347,9 @@ def test_a_read_during_an_edit_records_nothing(coordinator, client: _Client, rea
     assert _recorded_content(coordinator) == _hash("v2")
 
 
-@pytest.mark.parametrize("ended_by", ["a-failed-edit", "the-end-of-the-turn", "crash-recovery"])
+@pytest.mark.parametrize("ended_by", ["a-failed-edit", "the-end-of-the-turn", "crash-recovery", "a-take-over-cut-off"])
 def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
-    coordinator, client: _Client, ended_by: str,
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, ended_by: str,
 ) -> None:
     """The version did not move and no claim stands, but the edit may have left
     a part of itself on disk. Only a commit records the content then."""
@@ -11359,6 +11359,21 @@ def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
         client.post("/hooks/post-edit", {"session_id": editor, "path": "plan.md", "content_hash": None, "success": False})
     elif ended_by == "the-end-of-the-turn":
         client.post("/hooks/session-stop", {"session_id": editor})
+    elif ended_by == "a-take-over-cut-off":
+        # Another session's edit ends this claim, and its own grant fails.
+        grant = coordinator.registry.set_agent_state
+
+        def no_new_claim(artifact_id: uuid.UUID, agent_id: uuid.UUID, state: MESIState, **kwargs: Any) -> Any:
+            if state is MESIState.EXCLUSIVE:
+                raise sqlite3.OperationalError("disk I/O error")
+            return grant(artifact_id, agent_id, state, **kwargs)
+
+        with monkeypatch.context() as cut_off:
+            cut_off.setattr(coordinator.registry, "set_agent_state", no_new_claim)
+            taken = client.post("/hooks/pre-edit", {"session_id": str(uuid.uuid4()), "path": "plan.md"})[1]
+        assert taken.get("ok") is not True, taken
+        states = coordinator.registry.get_state_map(coordinator.registry.lookup_artifact_id_by_name("plan.md"))
+        assert MESIState.EXCLUSIVE not in states.values(), states
     else:
         # The editor died: the sweep, run an hour later, takes its claim back.
         assert coordinator.service.enforce_stable_grant_timeouts(
@@ -11531,6 +11546,39 @@ def test_a_first_read_overtaken_by_a_commit_answers_at_the_version_it_looked_at(
     })
     assert swapped["ok"] is False, swapped
     assert _recorded_content(coordinator) == _hash("v2")
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+@pytest.mark.parametrize("fails_at", ["the-record", "the-look-after-it"])
+def test_a_first_read_whose_record_meets_a_store_fault_is_not_answered(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, fails_at: str, has_read_it: bool,
+) -> None:
+    """Another session's read of other bytes records them first, and the store
+    fails while this read finds that out. An answer would say that nothing is
+    recorded, so this one fails. Asked again, the session is told."""
+    from ccs.core.exceptions import CasRetryable
+
+    registry, reader = coordinator.registry, str(uuid.uuid4())
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    if has_read_it:
+        assert _hashed_read(client, reader, None)["registration"] is None
+
+    def no_store(*_: Any) -> Any:
+        raise CasRetryable(None, "08006")
+
+    with monkeypatch.context() as broken:
+        def another_read_then_the_fault() -> None:
+            _hashed_read(client, str(uuid.uuid4()), _hash("new"))
+            if fails_at == "the-record":
+                no_store()
+            broken.setattr(registry, "get_artifact_and_generation", no_store)
+
+        _just_before_the_record(broken, registry, another_read_then_the_fault)
+        failed = _hashed_read(client, reader, _hash("old"))
+    assert failed == {"ok": False, "reason": "internal: CasRetryable"}
+
+    assert _hashed_read(client, reader, _hash("old"))["hash_differs"] is True
+    assert _recorded_content(coordinator) == _hash("new")
 
 
 @pytest.mark.parametrize("grant", ["a-shell-read", "a-first-read", "a-later-read"])

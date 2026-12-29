@@ -696,10 +696,12 @@ def test_a_read_records_the_first_content_once(registry: Any) -> None:
 
 
 def _end_a_claim(registry: Any, artifact_id: UUID) -> None:
-    """One write claim granted, then released without a commit."""
+    """One write claim granted, then released without a commit, by an agent
+    forgotten since: only the owner generation still tells."""
     editor = uuid4()
     registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
     registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="invalidate", tick=3)
+    assert registry.forget_agent(editor) == 1
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["not-edited-since", "edited-since"])
@@ -719,7 +721,8 @@ def test_a_name_registered_again_takes_its_first_content_until_it_is_edited(regi
 
 @pytest.mark.parametrize("why", [
     "no-read-grant", "a-revoked-grant", "another-agents-claim", "a-modified-claim", "the-readers-own-claim",
-    "a-reclaimed-claim", "a-released-claim", "a-later-version", "an-unknown-artifact",
+    "a-reclaimed-claim", "a-released-claim", "a-claim-a-fetch-ended", "a-take-over-cut-off", "a-later-version",
+    "an-unknown-artifact",
 ])
 def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version(registry: Any, why: str) -> None:
     artifact_id, reader = _with_no_content(registry)
@@ -741,6 +744,13 @@ def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_ver
         if why in ("a-reclaimed-claim", "a-released-claim"):
             trigger = "reclaim_heartbeat" if why == "a-reclaimed-claim" else "invalidate"
             registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger=trigger, tick=3)
+        elif why == "a-claim-a-fetch-ended":
+            registry.set_agent_state(artifact_id, editor, MESIState.SHARED, trigger="fetch", tick=3)
+        elif why == "a-take-over-cut-off":
+            # A take-over ends the claim it replaces and then grants its own,
+            # in two calls. This is the state between them.
+            registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+            assert registry.get_owner_generation(artifact_id) == 0
 
     assert _record_first(registry, artifact_id, reader) == (False, None)
 

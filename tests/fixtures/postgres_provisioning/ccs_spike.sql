@@ -1621,9 +1621,11 @@ $ccs$;
 -- whether this call did. The anchor comes first, as for every writer, so a
 -- claim, a commit or a removal in flight is waited out and then seen. An owner
 -- generation past the one the artifact was registered at means that a write
--- claim was reclaimed, released or handed off since, and may have left part of
--- an edit on disk. The last writer and the update time stay, since nobody
--- wrote the artifact.
+-- claim was reclaimed, released or handed off since. A read_generation is set
+-- on every agent that holds a claim, and stays when a take-over cut off
+-- half-way ends it without moving the owner generation. Either may have left
+-- part of an edit on disk. The last writer and the update time stay, since
+-- nobody wrote the artifact.
 CREATE FUNCTION ccs_spike.record_first_content(
     p_tenant_id text,
     p_artifact_id text,
@@ -1658,7 +1660,7 @@ BEGIN
           )
           AND NOT EXISTS (
               SELECT 1 FROM agent_states s
-              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.state IN ('MODIFIED', 'EXCLUSIVE')
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.read_generation IS NOT NULL
           );
     RETURN FOUND;
 END;

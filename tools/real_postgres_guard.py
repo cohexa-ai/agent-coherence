@@ -198,6 +198,16 @@ MUST_PASS = frozenset(
         (
             _PAR,
             "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-take-over-cut-off]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
+            "[postgres-a-claim-a-fetch-ended]",
+        ),
+        (
+            _PAR,
+            "test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_version"
             "[postgres-a-revoked-grant]",
         ),
         (

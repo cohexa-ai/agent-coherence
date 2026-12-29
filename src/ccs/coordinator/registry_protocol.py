@@ -2015,12 +2015,15 @@ class SqliteExtended(RegistryBase, Protocol):
         - its owner generation is the one it was registered at, which is 0
           unless the store continues the generation of a name removed before: no
           write claim was reclaimed, released or handed off without a commit
-          since. Two ways a claim ends do not move it: a peer's in-process
-          ``fetch``, which no route of the coordinator makes, and a store kept
-          from before 0.14.1, where an edit that failed or was stopped left it
-          as it was;
-        - no agent holds a write claim, ``reader`` included;
+          since;
+        - no agent holds a write claim, ``reader`` included, and none has a
+          ``read_generation``, the mark a claim leaves. It shows a claim that
+          ended and left the owner generation as it was: by a take-over that
+          stopped before its own grant, or by a peer's in-process ``fetch``;
         - ``reader`` holds a read grant.
+
+        Two such claims leave no mark either: one whose agent was forgotten
+        since, and one from before 0.9.1, which recorded none.
 
         A store that cannot do this in one step returns ``False`` and records
         nothing; a commit records the content there."""
