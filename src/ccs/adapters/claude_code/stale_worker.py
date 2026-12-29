@@ -16,9 +16,10 @@ to be this workspace's coordinator. It is confirmed when all of these hold:
 - the pid is a process id, at most ``2**31 - 1``, and not 1, this process or
   this process's parent;
 - the command line the kernel holds for the pid is the detached worker's,
-  ``-m ccs.cli.coherence_coordinator --_daemonized --root <root>``, and that
-  root is this workspace's directory: the same directory on disk, compared by
-  device and inode, not by spelling;
+  ``-m ccs.cli.coherence_coordinator --_daemonized --root <root>`` with the
+  options a start adds and no other, and that root is this workspace's
+  directory: the same directory on disk, compared by device and inode, not by
+  spelling;
 - the pid has this workspace's ``server.pid`` open, as the lock holder does.
 
 Such a worker is stale only when it listens on no TCP socket and a connection
@@ -59,6 +60,10 @@ from ccs.adapters.claude_code.coordinator_pin import (
 #: The worker's arguments after the interpreter, up to its root, in every
 #: release since the detached worker began.
 _WORKER_ARGS = ("-m", "ccs.cli.coherence_coordinator", "--_daemonized", "--root")
+#: What may follow the root: nothing in releases up to 0.10.0, then the bind
+#: host, then the bind host with the certificate and key of a worker that
+#: serves https.
+_WORKER_OPTIONS = ((), ("--bind-host",), ("--bind-host", "--tls-cert", "--tls-key"))
 _DEFAULT_BIND_HOST = "127.0.0.1"
 _CONNECT_TIMEOUT_SEC = 1.0
 #: pid_t is a signed 32-bit int on Linux and macOS. ctypes cuts a larger
@@ -108,6 +113,22 @@ def find_stale_worker(root: Path) -> StaleWorker | None:
     if listening or not _nothing_listens(bind_host, lines.port):
         return None
     return StaleWorker(lines.pid, lines.port)
+
+
+def confirmed_worker_pid(root: Path) -> int | None:
+    """The pid ``server.pid`` names while ``root``'s workspace lock is held,
+    once it is confirmed as this workspace's detached coordinator, whether or
+    not it still listens. None when there is none, or it cannot be confirmed."""
+    coherence_dir = root / ".coherence"
+    lines = lines_of(read_pid_file(coherence_dir))
+    pid_file = coherence_dir / PID_FILE_NAME
+    if lines.pid is None or lines.backend is not None or coordinator_lock_held(pid_file) is not True:
+        return None
+    try:
+        _confirmed_bind_host(root, pid_file, lines.pid)
+    except _Unconfirmed:
+        return None
+    return lines.pid
 
 
 def end_stale_worker(root: Path, pid: int) -> str | None:
@@ -163,15 +184,14 @@ def _refuse_reserved(pid: int) -> None:
 
 def _worker_bind_host(argv: list[str], root: Path) -> str:
     args = argv[1:]
-    has_shape = tuple(args[:4]) == _WORKER_ARGS and (
-        len(args) == 5 or (len(args) == 7 and args[5] == "--bind-host")
-    )
+    options, values = tuple(args[5::2]), args[6::2]
+    has_shape = tuple(args[:4]) == _WORKER_ARGS and len(args) == 5 + 2 * len(options) and options in _WORKER_OPTIONS
     if not has_shape:
         raise _Unconfirmed("its command line is not a detached coordinator's")
     worker_root = args[4]
     if not os.path.isabs(worker_root) or not _same_file(worker_root, root):
         raise _Unconfirmed(f"its --root {worker_root} is not this workspace")
-    return args[6] if len(args) == 7 else _DEFAULT_BIND_HOST
+    return values[0] if values else _DEFAULT_BIND_HOST
 
 
 def _same_file(path: str | Path, other: str | Path) -> bool:

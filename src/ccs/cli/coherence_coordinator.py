@@ -27,7 +27,7 @@ Pattern:
    child writes it inside :func:`ensure_coordinator`). Once the port is
    visible and TCP-reachable, parent prints it and exits 0.
 4. The child's stderr is ``/dev/null``. A start it refuses on its registry
-   backend leaves one line in ``.coherence/start-refusal`` (the child's pid
+   backend, or on its certificate or key, leaves one line in ``.coherence/start-refusal`` (the child's pid
    and the escaped message, mode 0600) and exits 2; the parent, which kept
    the child's handle, prints that line as soon as the child has exited and
    exits 2 instead of waiting out its port window.
@@ -46,6 +46,17 @@ shell without the URL can still drain a pinned workspace. With Postgres
 selected, a port is printed only once the coordinator on it names Postgres
 in its ``/status``; one that does not, or whose ``/status`` cannot be read,
 is refused instead.
+
+## Beyond loopback
+
+A coordinator on a non-loopback ``--bind-host`` serves https with the
+certificate and key that ``--tls-cert`` and ``--tls-key``, or
+``CCS_SERVE_TLS_CERT_FILE`` and ``CCS_SERVE_TLS_KEY_FILE``, name. Every start
+checks both files itself, before it spawns a worker, and the worker checks them
+again. This command's own requests to that coordinator trust the CA in
+``CCS_REMOTE_CA_FILE``, as any client does, else the system trust store. With
+Postgres selected, a certificate those requests would refuse is refused before
+the spawn.
 
 ## Store check (#345)
 
@@ -132,7 +143,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Sequence
 
-from ccs.adapters.claude_code.auth import is_loopback_host, validate_bind_host
+from ccs.adapters.claude_code.auth import (
+    assert_serve_transport_acknowledged,
+    is_loopback_host,
+    validate_bind_host,
+)
 from ccs.adapters.claude_code.backend_pin import check_start
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import (
@@ -150,6 +165,7 @@ from ccs.adapters.claude_code.lifecycle import (
 from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
+from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
 from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
@@ -159,7 +175,13 @@ from ccs.adapters.claude_code.store_check import (
     store_is_held,
     workspace_lock_held,
 )
-from ccs.cli._coherence_client import CoordinatorUnavailable, err, escape_nonprintable, get, resolve_endpoint
+from ccs.cli._coherence_client import CoordinatorUnavailable, err, escape_nonprintable, get
+from ccs.cli._routed_start import (
+    command_endpoint,
+    how_to_stop,
+    refuse_unverifiable_certificate,
+    serve_tls_config,
+)
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
     check_joined_backend,
@@ -170,6 +192,7 @@ from ccs.coordinator.sqlite_registry import StoreHeldError
 from ccs.core.exceptions import (
     BackendBindRefused,
     CoherenceDirRefused,
+    InsecureTransportRefused,
     RedirectRefused,
     SecretRotationRefused,
     SecretRotationUnconfirmed,
@@ -259,8 +282,27 @@ def build_parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help=(
             "Address to bind the coordinator to (default: 127.0.0.1). A non-loopback "
-            "private-range address (RFC-1918) enables the cross-host demo and requires "
-            "CCS_REMOTE_COORDINATOR=1; wildcard / public / loopback-alias are rejected."
+            "private-range address (RFC-1918) requires CCS_REMOTE_COORDINATOR=1 and a "
+            "certificate and key (--tls-cert, --tls-key); wildcard / public / "
+            "loopback-alias are rejected."
+        ),
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        metavar="FILE",
+        help=(
+            "PEM certificate to serve https with on a non-loopback --bind-host "
+            "(or CCS_SERVE_TLS_CERT_FILE); it must be signed by a separate CA."
+        ),
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        metavar="FILE",
+        help=(
+            "PEM private key of --tls-cert (or CCS_SERVE_TLS_KEY_FILE); a file only "
+            "its owner can read, without a passphrase."
         ),
     )
     parser.add_argument(
@@ -359,11 +401,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CoherenceDirRefused as exc:
         return _print_refusal(exc)
 
-    # Daemonized worker mode: bind + serve, then block forever so the
-    # daemon HTTP/sweep/idle threads stay alive.
-    if args._daemonized:
-        return _run_daemonized(root, bind_host=args.bind_host)
-
     # Routed through the running coordinator so we invalidate every M/E
     # grant from the same process that owns the SQLite registry (the
     # operator's CLI invocation may not be that process when the
@@ -373,13 +410,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             root, quiet=args.quiet, bind_host=args.bind_host
         )
 
+    # Only a mode that starts a coordinator reads its certificate and key, so
+    # the modes above can be given the start's own command line.
+    try:
+        tls = _checked_tls(args)
+    except (TlsConfigError, ValueError) as exc:
+        if args._daemonized:
+            _record_start_refusal(root, exc)
+        return _print_refusal(exc)
+
+    # Daemonized worker mode: bind + serve, then block forever so the
+    # daemon HTTP/sweep/idle threads stay alive.
+    if args._daemonized:
+        return _run_daemonized(root, bind_host=args.bind_host, tls=tls)
+
     # Test mode: keep the legacy in-process behavior so test_claude_code_cli
     # can spawn + assert in the same Python process. Not for users.
     if args.no_detach:
         try:
             _precheck_start(root)
-            port = ensure_coordinator(root, bind_host=args.bind_host)
-        except (CoherenceDirRefused, StoreHeldError, BackendBindRefused) as exc:
+            port = ensure_coordinator(root, bind_host=args.bind_host, tls=tls)
+        except (CoherenceDirRefused, StoreHeldError, BackendBindRefused, TlsConfigError) as exc:
             return _print_refusal(exc)
         if port == -1:
             err("agent-coherence-coordinator: coordinator could not be spawned")
@@ -408,17 +459,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     # here, where their refusal reaches the user.
     try:
         _precheck_start(root)
-    except (CoherenceDirRefused, BackendBindRefused) as exc:
+        if tls is not None and selected_backend_kind() == POSTGRES_BACKEND:
+            # The port is reported only once /status is read, over https.
+            refuse_unverifiable_certificate(tls, args.bind_host)
+    except (CoherenceDirRefused, BackendBindRefused, TlsConfigError, TlsVerificationFailed) as exc:
         return _print_refusal(exc)
     # Fork a detached child to run it.
-    return _spawn_detached(root, quiet=args.quiet, bind_host=args.bind_host)
+    return _spawn_detached(root, quiet=args.quiet, bind_host=args.bind_host, tls=tls)
 
 
-def _print_refusal(exc: CoherenceDirRefused | StoreHeldError | BackendBindRefused) -> int:
+def _checked_tls(args: argparse.Namespace) -> TlsServerConfig | None:
+    """The certificate and key this start serves with, or None on loopback.
+    Checked here because a detached worker's refusal would reach no one until
+    the port wait ran out. Raises :class:`TlsConfigError` for a setting or a
+    file, :class:`ValueError` for a bind address that needs both."""
+    tls = serve_tls_config(args.bind_host, args.tls_cert, args.tls_key)
+    assert_serve_transport_acknowledged(args.bind_host, has_tls=tls is not None)
+    if tls is not None:
+        load_server_context(tls)
+    return tls
+
+
+def _print_refusal(exc: Exception) -> int:
     """Print a start's refusal on one line and return exit 2: of
     ``.coherence`` (#498), of a store another read-write handle holds
-    (#453), or of the registry backend the start selects. The path in it
-    comes from the workspace, so it is escaped."""
+    (#453), of the registry backend the start selects, or of its certificate,
+    key or bind address. The path in it comes from the workspace, so it is
+    escaped."""
     err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
     return 2
 
@@ -454,35 +521,32 @@ def _report_port(start: _Start, port: int) -> int:
             check_joined_backend(_status_body(start, port))
         except BackendBindRefused as exc:
             return _print_refusal(exc)
+        except _CLIENT_REFUSALS as exc:
+            address = f"{start.bind_host}:{port}"
+            err(
+                f"agent-coherence-coordinator: a coordinator is running on {address}, but its /status "
+                f"could not be read: {escape_nonprintable(str(exc))}. {how_to_stop(start.root, address)}"
+            )
+            return 2
     if not start.quiet:
         print(f"port={port}", flush=True)
     return 0
 
 
-# What a /status read raises when it gets no body to read, as
-# agent-coherence-status meets them.
-_STATUS_UNREAD = (
-    CoordinatorUnavailable,
-    urllib.error.HTTPError,
-    RedirectRefused,
-    TlsVerificationFailed,
-    TlsConfigError,
-)
+#: What this command's own request raises when the client refuses to send it, or
+#: refuses its answer. Each says what to correct.
+_CLIENT_REFUSALS = (InsecureTransportRefused, RedirectRefused, TlsConfigError, TlsVerificationFailed)
 
 
 def _status_body(start: _Start, port: int) -> Mapping[str, object] | None:
-    """The ``/status`` body of the coordinator on ``port``, read as
-    agent-coherence-status reads it, or None when it cannot be read: no
-    answer, an error, a body that is not an object, or ``server.pid`` naming
-    another port by now."""
+    """The ``/status`` body of the coordinator on ``port``, or None when it
+    cannot be read: no answer, an error, a body that is not an object, or
+    ``server.pid`` naming another port by now. A request the client refuses
+    raises one of :data:`_CLIENT_REFUSALS`."""
     try:
-        endpoint = resolve_endpoint(start.root)
-        if not is_loopback_host(start.bind_host):
-            # The resolver reads local files only, so it always says loopback;
-            # a routed coordinator listens on its bind address alone.
-            endpoint = dataclasses.replace(endpoint, host=start.bind_host)
+        endpoint = command_endpoint(start.root, start.bind_host)
         body = get(endpoint, "/status") if endpoint.port == port else None
-    except _STATUS_UNREAD as exc:
+    except (CoordinatorUnavailable, urllib.error.HTTPError) as exc:
         logger.info("could not read /status on port %d: %s", port, type(exc).__name__)
         return None
     return body if isinstance(body, dict) else None
@@ -633,13 +697,8 @@ def _run_prepare_for_migration(
     import urllib.error as _urlerr
 
     from ccs.cli._coherence_client import (
-        CoordinatorUnavailable,
-        resolve_endpoint,
-    )
-    from ccs.cli._coherence_client import (
         post as _post,
     )
-    from ccs.core.exceptions import InsecureTransportRefused
 
     pid_file = root / ".coherence" / "server.pid"
     if not pid_file.exists():
@@ -648,7 +707,8 @@ def _run_prepare_for_migration(
         return 0
 
     try:
-        endpoint = resolve_endpoint(root)
+        # Both the release POST and the shutdown poll below target its host.
+        endpoint = command_endpoint(root, bind_host)
     except CoordinatorUnavailable as exc:
         # The pid file existed but the coordinator isn't reachable — it
         # may have died uncleanly. Nothing to release in the registry
@@ -665,13 +725,6 @@ def _run_prepare_for_migration(
             )
         return 0
 
-    # The local resolver only reads the port + secret files, so it always
-    # reports loopback. A routed coordinator listens ONLY on its bind
-    # address — both the release POST and the shutdown poll below must
-    # target that host or the whole path silently talks to nothing.
-    if not is_loopback_host(bind_host):
-        endpoint = dataclasses.replace(endpoint, host=bind_host)
-
     try:
         # M-04 / finding #28: use the shared _coherence_client.post() with
         # extra_headers instead of the now-deleted _post_with_operator_header().
@@ -681,8 +734,13 @@ def _run_prepare_for_migration(
     except _urlerr.HTTPError as exc:
         err(f"agent-coherence-coordinator: prepare-for-migration HTTP {exc.code}")
         return 2
-    except (CoordinatorUnavailable, InsecureTransportRefused) as exc:
-        stale = find_stale_worker(root) if isinstance(exc, CoordinatorUnavailable) else None
+    except _CLIENT_REFUSALS as exc:
+        address = f"{endpoint.host}:{endpoint.port}"
+        hint = f". {how_to_stop(root, address)}" if isinstance(exc, TlsVerificationFailed) else ""
+        err(f"agent-coherence-coordinator: prepare-for-migration: {escape_nonprintable(str(exc))}{hint}")
+        return 2
+    except CoordinatorUnavailable as exc:
+        stale = find_stale_worker(root)
         if stale is not None and stale.confirmed:
             return 0 if _end_stale_worker(root, stale, quiet=quiet) else 2
         # Documented contract: 2 on any error reaching the coordinator.
@@ -818,17 +876,17 @@ def _workspace_lock_after_wait(root: Path) -> bool | None:
     return False
 
 
-def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
+def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1", tls: TlsServerConfig | None = None) -> int:
     """Internal worker — called via ``--_daemonized``. Run the coordinator
     and block until its stop sequence ends: stop_coordinator, the
     idle shutdown or a migration request."""
     try:
-        port = ensure_coordinator(root, bind_host=bind_host)
+        port = ensure_coordinator(root, bind_host=bind_host, tls=tls)
     except (CoherenceDirRefused, StoreHeldError) as exc:
         # A link made after main's check. Spawned detached, this line goes to
         # /dev/null and the parent reports its timeout; run directly, it shows.
         return _print_refusal(exc)
-    except BackendBindRefused as exc:
+    except (BackendBindRefused, TlsConfigError) as exc:
         # Spawned detached, the parent prints the record once this exits.
         _record_start_refusal(root, exc)
         return _print_refusal(exc)
@@ -850,7 +908,9 @@ def _run_daemonized(root: Path, *, bind_host: str = "127.0.0.1") -> int:
     return 0
 
 
-def _spawn_detached(root: Path, *, quiet: bool, bind_host: str = "127.0.0.1") -> int:
+def _spawn_detached(
+    root: Path, *, quiet: bool, bind_host: str = "127.0.0.1", tls: TlsServerConfig | None = None
+) -> int:
     """Spawn a detached child running the daemonized worker, then poll
     the port file until the child writes it (or timeout)."""
     # Use subprocess.Popen with start_new_session=True so the child runs
@@ -863,6 +923,7 @@ def _spawn_detached(root: Path, *, quiet: bool, bind_host: str = "127.0.0.1") ->
             [
                 sys.executable, "-m", "ccs.cli.coherence_coordinator",
                 "--_daemonized", "--root", str(root), "--bind-host", bind_host,
+                *([] if tls is None else ["--tls-cert", tls.cert_file, "--tls-key", tls.key_file]),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -957,10 +1018,10 @@ def _running_port(start: _Start, bind_host: str) -> int | None:
     return running_coordinator_port(pid_file, LifecycleConfig(), bind_host=bind_host)
 
 
-def _record_start_refusal(root: Path, refusal: BackendBindRefused) -> None:
+def _record_start_refusal(root: Path, refusal: Exception) -> None:
     """Leave ``refusal`` for the parent that spawned this worker, whose
     stderr is /dev/null: this process's pid and the escaped message on one
-    line. The message carries no URL. Best effort: without a record the
+    line. The message carries no URL and no key. Best effort: without a record the
     parent reports its wait running out, as before."""
     line = f"{os.getpid()} {escape_nonprintable(str(refusal))}\n"
     try:

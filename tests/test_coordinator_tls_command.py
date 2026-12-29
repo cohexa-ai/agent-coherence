@@ -1,0 +1,418 @@
+# Copyright (c) 2026 agent-coherence contributors.
+# The Coherence Protocol for AI Agents
+
+"""``agent-coherence-coordinator`` with a certificate and key: which settings a
+start takes, what its worker is told, and the command's own two requests.
+
+A private address cannot be bound on every machine, so in this process
+``10.0.0.5`` stands for loopback at the socket: the coordinator, its
+certificate and every check of the address see ``10.0.0.5``."""
+
+from __future__ import annotations
+
+import os
+import socket
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
+from ccs.adapters.claude_code.server_tls import TlsServerConfig
+from ccs.cli import _coherence_client as cc
+from ccs.cli import _routed_start, coherence_coordinator
+from ccs.core.exceptions import InsecureTransportRefused, RedirectRefused, TlsConfigError
+from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, Issued, issue, server_extensions
+
+ROUTED = "10.0.0.5"
+LOOPBACK = "127.0.0.1"
+CERT_ENV, KEY_ENV = "CCS_SERVE_TLS_CERT_FILE", "CCS_SERVE_TLS_KEY_FILE"
+RUN_ONCE = LifecycleConfig(idle_shutdown_sec=0, sweep_interval_sec=0)
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in list(os.environ):
+        if name.startswith(("CCS_SERVE_", "CCS_REMOTE_", "CCS_TLS_", "CCS_REGISTRY_")):
+            monkeypatch.delenv(name)
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Iterator[Path]:
+    root = (tmp_path / "workspace").resolve()
+    root.mkdir()
+    yield root
+    stop_coordinator(root)
+
+
+@pytest.fixture
+def routed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    for name in ("bind", "connect"):
+        real = getattr(socket.socket, name)
+
+        def on_loopback(self: socket.socket, address: tuple[str, int], real: Callable[..., None] = real) -> None:
+            real(self, (LOOPBACK, address[1]) if address[0] == ROUTED else address)
+
+        monkeypatch.setattr(socket.socket, name, on_loopback)
+
+
+@dataclass(frozen=True)
+class _Certs:
+    directory: Path
+    ca: Issued
+    server: Issued
+
+    @property
+    def config(self) -> TlsServerConfig:
+        return TlsServerConfig(str(self.server.cert), str(self.server.key))
+
+    @property
+    def flags(self) -> list[str]:
+        return ["--tls-cert", str(self.server.cert), "--tls-key", str(self.server.key)]
+
+
+@pytest.fixture(scope="module")
+def certs(tmp_path_factory: pytest.TempPathFactory) -> _Certs:
+    if OPENSSL is None:
+        pytest.skip("openssl CLI not on PATH")
+    directory = tmp_path_factory.mktemp("certs")
+    ca = issue(directory, "ca", CA_EXTENSIONS)
+    return _Certs(directory, ca, issue(directory, "server", server_extensions(f"IP:{ROUTED}"), issuer=ca))
+
+
+@dataclass
+class _Spawns:
+    """The command lines the command tried to start a worker with."""
+
+    argv: list[list[str]] = field(default_factory=list)
+
+    def worker_args(self) -> list[str]:
+        [argv] = self.argv
+        return argv[argv.index("--_daemonized"):]
+
+
+@pytest.fixture
+def spawns(monkeypatch: pytest.MonkeyPatch) -> _Spawns:
+    seen = _Spawns()
+    real_popen = coherence_coordinator.subprocess.Popen
+
+    def popen(argv: list[str], **kwargs: object) -> object:
+        if "--_daemonized" not in argv:
+            return real_popen(argv, **kwargs)  # openssl
+        seen.argv.append(argv)
+        raise OSError("no worker in this test")
+
+    monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", popen)
+    return seen
+
+
+def _run(workspace: Path, *args: str) -> int:
+    return coherence_coordinator.main(["--root", str(workspace), *args])
+
+
+def _refused_line(capsys: pytest.CaptureFixture[str]) -> str:
+    """The one line a refusal prints, with nothing on stdout."""
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    [line] = captured.err.splitlines()
+    return line
+
+
+# ----------------------------------------------------------------------
+# The settings a start takes
+# ----------------------------------------------------------------------
+
+
+class TestSettings:
+    def test_a_start_with_no_tls_setting_spawns_the_worker_as_before(self, workspace: Path, spawns: _Spawns) -> None:
+        assert _run(workspace) == 2
+        assert spawns.worker_args() == ["--_daemonized", "--root", str(workspace), "--bind-host", LOOPBACK]
+
+    def test_the_worker_gets_the_bind_host_and_both_paths(
+        self, workspace: Path, certs: _Certs, spawns: _Spawns, routed: None
+    ) -> None:
+        assert _run(workspace, "--bind-host", ROUTED, *certs.flags) == 2
+        assert spawns.worker_args() == [
+            "--_daemonized", "--root", str(workspace), "--bind-host", ROUTED, *certs.flags,
+        ]
+
+    def test_a_flag_wins_over_its_variable_and_joins_the_other_one(
+        self, workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv(CERT_ENV, "/nowhere/server.pem")
+        monkeypatch.setenv(KEY_ENV, str(certs.server.key))
+        assert _run(workspace, "--bind-host", ROUTED, "--tls-cert", str(certs.server.cert)) == 2
+        assert spawns.worker_args()[-4:] == certs.flags
+
+    def test_a_relative_path_reaches_the_worker_as_an_absolute_one(
+        self, workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(certs.directory)
+        assert _run(workspace, "--bind-host", ROUTED, "--tls-cert", "server.pem", "--tls-key", "server.key") == 2
+        sent = spawns.worker_args()[-4:]
+        assert [Path(sent[1]), Path(sent[3])] == [Path.cwd() / "server.pem", Path.cwd() / "server.key"]
+
+    @pytest.mark.parametrize("mode", [(), ("--no-detach",), ("--_daemonized",)], ids=["detached", "in_process", "worker"])
+    @pytest.mark.parametrize("given", ["--tls-cert", "--tls-key", CERT_ENV, KEY_ENV])
+    def test_one_setting_without_the_other_is_refused(
+        self, workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str], given: str, mode: tuple[str, ...],
+    ) -> None:
+        monkeypatch.setenv(KEY_ENV if given in ("--tls-cert", CERT_ENV) else CERT_ENV, "")
+        if given.startswith("--"):
+            args = [given, str(certs.server.cert)]
+        else:
+            args = []
+            monkeypatch.setenv(given, str(certs.server.cert))
+        assert _run(workspace, *mode, "--bind-host", ROUTED, *args) == 2
+        line = _refused_line(capsys)
+        missing = ("--tls-key", KEY_ENV) if given in ("--tls-cert", CERT_ENV) else ("--tls-cert", CERT_ENV)
+        assert all(name in line for name in missing)
+        assert spawns.argv == []
+
+    @pytest.mark.parametrize("flags", [["--tls-cert"], ["--tls-key"], ["--tls-cert", "--tls-key"]], ids="+".join)
+    def test_a_flag_on_a_loopback_bind_is_refused(
+        self, workspace: Path, spawns: _Spawns, capsys: pytest.CaptureFixture[str], flags: list[str]
+    ) -> None:
+        assert _run(workspace, *(part for flag in flags for part in (flag, "/certs/file.pem"))) == 2
+        assert "--bind-host" in _refused_line(capsys)
+        assert spawns.argv == []
+
+    @pytest.mark.parametrize("value", ["/nowhere/file.pem", "-----BEGIN PRIVATE KEY-----"])
+    def test_the_variables_are_not_read_on_a_loopback_bind(
+        self, workspace: Path, spawns: _Spawns, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv(CERT_ENV, value)
+        monkeypatch.setenv(KEY_ENV, value)
+        assert _run(workspace) == 2
+        assert spawns.worker_args() == ["--_daemonized", "--root", str(workspace), "--bind-host", LOOPBACK]
+
+    @pytest.mark.parametrize("mode", ["--check-store", "--rotate-secret", "--prepare-for-migration"])
+    def test_a_mode_that_starts_nothing_ignores_the_settings(
+        self, workspace: Path, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str], mode: str,
+    ) -> None:
+        (workspace / ".coherence").mkdir(mode=0o700)
+        without = (_run(workspace, mode, "--bind-host", ROUTED), capsys.readouterr())
+        monkeypatch.setenv(KEY_ENV, "-----BEGIN PRIVATE KEY-----")
+        with_settings = _run(workspace, mode, "--bind-host", ROUTED, "--tls-cert", "/nowhere/server.pem")
+        assert (with_settings, capsys.readouterr()) == without
+        assert spawns.argv == []
+
+
+# ----------------------------------------------------------------------
+# Refusals of the files
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [(), ("--no-detach",), ("--_daemonized",)], ids=["detached", "in_process", "worker"])
+def test_a_symlinked_key_is_refused_in_every_start_mode(
+    workspace: Path, certs: _Certs, tmp_path: Path, spawns: _Spawns, routed: None,
+    capsys: pytest.CaptureFixture[str], mode: tuple[str, ...],
+) -> None:
+    link = tmp_path / "link.key"
+    link.symlink_to(certs.server.key)
+    args = ["--bind-host", ROUTED, "--tls-cert", str(certs.server.cert), "--tls-key", str(link)]
+    assert _run(workspace, *mode, *args) == 2
+    line = _refused_line(capsys)
+    assert str(link) in line and "symlink" in line
+    assert spawns.argv == []
+    assert not (workspace / ".coherence" / "state.db").exists()
+
+
+def test_a_worker_leaves_its_refusal_of_the_files_for_its_parent(
+    workspace: Path, certs: _Certs, routed: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (workspace / ".coherence").mkdir(mode=0o700)
+    args = ["--bind-host", ROUTED, "--tls-cert", str(certs.server.cert), "--tls-key", "/nowhere/server.key"]
+    assert _run(workspace, "--_daemonized", *args) == 2
+    recorded = coherence_coordinator._recorded_refusal(workspace, os.getpid())
+    assert recorded is not None and "/nowhere/server.key" in recorded
+    assert recorded in _refused_line(capsys)
+
+
+@pytest.mark.parametrize("mode", [(), ("--_daemonized",)], ids=["detached", "worker"])
+def test_a_pasted_key_is_refused_by_the_name_of_its_variable_only(
+    workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], mode: tuple[str, ...],
+) -> None:
+    (workspace / ".coherence").mkdir(mode=0o700)
+    pasted = certs.server.key.read_text()
+    monkeypatch.setenv(CERT_ENV, str(certs.server.cert))
+    monkeypatch.setenv(KEY_ENV, pasted)
+    assert _run(workspace, *mode, "--bind-host", ROUTED) == 2
+    line = _refused_line(capsys)
+    recorded = coherence_coordinator._recorded_refusal(workspace, os.getpid()) or ""
+    assert KEY_ENV in line
+    assert not any(secret in line + recorded for secret in pasted.splitlines())
+    assert spawns.argv == []
+
+
+def test_a_start_on_loopback_refuses_tls_before_it_writes_anything(workspace: Path, certs: _Certs) -> None:
+    """A workspace's own clients speak plain HTTP to its loopback coordinator."""
+    with pytest.raises(TlsConfigError):
+        ensure_coordinator(workspace, config=RUN_ONCE, tls=certs.config)
+    assert not (workspace / ".coherence").exists()
+
+
+# ----------------------------------------------------------------------
+# The command's own requests
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def serving(workspace: Path, certs: _Certs, routed: None) -> int:
+    """The port of a coordinator that serves https on the routed address."""
+    port = ensure_coordinator(workspace, config=RUN_ONCE, bind_host=ROUTED, tls=certs.config)
+    assert port > 0
+    return port
+
+
+def _drain(workspace: Path) -> int:
+    return _run(workspace, "--bind-host", ROUTED, "--prepare-for-migration")
+
+
+def test_a_drain_reaches_a_coordinator_that_serves_https(
+    workspace: Path, certs: _Certs, serving: int, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_CA_FILE", str(certs.ca.cert))
+    assert _drain(workspace) == 0, capsys.readouterr()
+    assert "coordinator shutdown clean" in capsys.readouterr().out
+
+
+def test_the_drain_keeps_the_identity_the_coordinator_is_held_to(
+    workspace: Path, certs: _Certs, serving: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_CA_FILE", str(certs.ca.cert))
+    sent: list[cc.CoordinatorEndpoint] = []
+    monkeypatch.setattr(cc, "post", lambda endpoint, *_args, **_kwargs: sent.append(endpoint) or {})
+    _drain(workspace)
+    [endpoint] = sent
+    local = cc.resolve_endpoint(workspace)
+    assert (endpoint.scheme, endpoint.host, endpoint.ca_file) == ("https", ROUTED, str(certs.ca.cert))
+    assert (endpoint.port, endpoint.bearer, endpoint.pin) == (local.port, local.bearer, local.pin)
+
+
+@pytest.mark.parametrize("cause", ["no_ca", "another_ca", "another_address"])
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_drain_that_refuses_the_certificate_says_how_to_stop_the_coordinator(
+    workspace: Path, certs: _Certs, tmp_path: Path, routed: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], cause: str, confirmed: bool,
+) -> None:
+    served = certs.server
+    if cause == "another_address":
+        served = issue(tmp_path, "elsewhere", server_extensions("IP:10.0.0.6"), issuer=certs.ca)
+    if cause != "no_ca":
+        ca = issue(tmp_path, "other-ca", CA_EXTENSIONS) if cause == "another_ca" else certs.ca
+        monkeypatch.setenv("CCS_REMOTE_CA_FILE", str(ca.cert))
+    port = ensure_coordinator(
+        workspace, config=RUN_ONCE, bind_host=ROUTED, tls=TlsServerConfig(str(served.cert), str(served.key))
+    )
+    monkeypatch.setattr(_routed_start, "confirmed_worker_pid", lambda _root: 4242 if confirmed else None)
+
+    assert _drain(workspace) == 2
+    line = _refused_line(capsys)
+    assert "TLS certificate verification failed" in line and "CCS_REMOTE_CA_FILE" in line
+    assert ("`kill 4242`" in line) is confirmed
+    assert ("could not be confirmed" in line) is not confirmed
+    assert f"{ROUTED}:{port}" in line
+
+
+def test_a_drain_with_an_unusable_ca_file_prints_one_line(
+    workspace: Path, serving: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_CA_FILE", "/nowhere/ca.pem")
+    assert _drain(workspace) == 2
+    assert "/nowhere/ca.pem" in _refused_line(capsys)
+
+
+@pytest.mark.parametrize("refusal", [RedirectRefused(302), InsecureTransportRefused(ROUTED)], ids=lambda e: type(e).__name__)
+def test_a_drain_the_client_refuses_prints_one_line(
+    workspace: Path, serving: int, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    refusal: Exception,
+) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise refusal
+
+    monkeypatch.setattr(cc, "post", refuse)
+    assert _drain(workspace) == 2
+    assert str(refusal) in _refused_line(capsys)
+
+
+# ----------------------------------------------------------------------
+# With the store in Postgres, a start reads /status before it reports a port
+# ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def postgres_selected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CCS_REGISTRY_URL", "postgresql://store.example/coherence")
+    monkeypatch.setattr(coherence_coordinator, "_precheck_start", lambda _root: None)
+
+
+def _own_client_ca(certs: _Certs, tmp_path: Path, cause: str) -> tuple[Issued, str | None]:
+    """The certificate a start is given and the CA file this host's own
+    requests use, for each way the two do not fit."""
+    if cause == "no_ca":
+        return certs.server, None
+    if cause == "another_ca":
+        return certs.server, str(issue(tmp_path, "other-ca", CA_EXTENSIONS).cert)
+    san = {"another_address": "IP:10.0.0.6", "host_name_only": "DNS:coordinator.example"}[cause]
+    return issue(tmp_path, "elsewhere", server_extensions(san), issuer=certs.ca), str(certs.ca.cert)
+
+
+@pytest.mark.parametrize("cause", ["no_ca", "another_ca", "another_address", "host_name_only"])
+def test_a_certificate_its_own_host_would_refuse_is_refused_before_a_worker_starts(
+    workspace: Path, certs: _Certs, tmp_path: Path, spawns: _Spawns, routed: None, postgres_selected: None,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cause: str,
+) -> None:
+    served, ca_file = _own_client_ca(certs, tmp_path, cause)
+    if ca_file is not None:
+        monkeypatch.setenv("CCS_REMOTE_CA_FILE", ca_file)
+    assert _run(workspace, "--bind-host", ROUTED, "--tls-cert", str(served.cert), "--tls-key", str(served.key)) == 2
+    assert "CCS_REMOTE_CA_FILE" in _refused_line(capsys)
+    assert spawns.argv == []
+
+
+def test_a_certificate_its_own_host_accepts_starts_a_worker(
+    workspace: Path, certs: _Certs, spawns: _Spawns, routed: None, postgres_selected: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_CA_FILE", str(certs.ca.cert))
+    assert _run(workspace, "--bind-host", ROUTED, *certs.flags) == 2
+    assert len(spawns.argv) == 1
+
+
+def test_a_start_on_the_default_store_does_not_ask_for_the_ca(
+    workspace: Path, certs: _Certs, spawns: _Spawns, routed: None
+) -> None:
+    assert _run(workspace, "--bind-host", ROUTED, *certs.flags) == 2
+    assert len(spawns.argv) == 1
+
+
+def _report(workspace: Path, port: int) -> int:
+    return coherence_coordinator._report_port(coherence_coordinator._Start(workspace, ROUTED, False), port)
+
+
+def test_the_status_read_uses_https_on_a_routed_address(
+    workspace: Path, certs: _Certs, serving: int, postgres_selected: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_CA_FILE", str(certs.ca.cert))
+    assert _report(workspace, serving) == 2
+    # The body was read: this coordinator says that its store is not Postgres.
+    assert "could not be read" not in _refused_line(capsys)
+
+
+def test_a_status_read_refused_after_the_start_names_the_cause_and_the_coordinator(
+    workspace: Path, certs: _Certs, serving: int, postgres_selected: None, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(_routed_start, "confirmed_worker_pid", lambda _root: 4242)
+    assert _report(workspace, serving) == 2
+    line = _refused_line(capsys)
+    assert "TLS certificate verification failed" in line
+    assert f"{ROUTED}:{serving}" in line and "`kill 4242`" in line

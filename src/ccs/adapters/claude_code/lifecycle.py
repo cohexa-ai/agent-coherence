@@ -44,6 +44,7 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
+from ccs.adapters.claude_code.auth import is_loopback_host
 from ccs.adapters.claude_code.coordinator_pin import (
     exit_evidence,
     pid_is_alive,
@@ -54,8 +55,10 @@ from ccs.adapters.claude_code.coordinator_server import (
     IN_FLIGHT_DRAIN_TIMEOUT_SEC,
     CoordinatorHTTPServer,
 )
+from ccs.adapters.claude_code.server_tls import TlsServerConfig
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
+from ccs.core.exceptions import TlsConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +271,7 @@ def ensure_coordinator_handle(
     *,
     config: LifecycleConfig | None = None,
     bind_host: str = "127.0.0.1",
+    tls: TlsServerConfig | None = None,
 ) -> CoordinatorHandle | None:
     """Lazy-spawn entry point that also says what the call did (#348).
 
@@ -328,12 +332,18 @@ def ensure_coordinator_handle(
       contention, when the bind or a pid-file write fails, or when a new
       hook secret cannot be written, flushed to disk or closed.
     - :class:`ValueError` for a ``bind_host`` the coordinator refuses.
+    - :class:`~ccs.core.exceptions.TlsConfigError` for a ``tls`` certificate or
+      key it cannot serve with, and, before it creates or joins anything, for
+      ``tls`` on a loopback ``bind_host``: a workspace's own clients speak
+      plain HTTP to its loopback coordinator.
     - :class:`RuntimeError` when the hook secret cannot be read or a thread
       cannot start.
 
     A ``KeyboardInterrupt`` or ``SystemExit`` during a start gets the same
     cleanup, which can wait out the shutdown drain, and then propagates.
     """
+    if tls is not None and is_loopback_host(bind_host):
+        raise TlsConfigError(f"a coordinator on loopback serves plain HTTP; give no certificate for {bind_host!r}")
     if not _FCNTL_AVAILABLE:
         return None
 
@@ -479,7 +489,7 @@ def ensure_coordinator_handle(
             # can still read the old lines; that window is not closed here.
             if not _names_another_runtime(fd):
                 os.ftruncate(fd, 0)
-            coordinator = _build_waiting_out_a_store_holder(coordinator_root, cfg, bind_host)
+            coordinator = _build_waiting_out_a_store_holder(coordinator_root, cfg, bind_host=bind_host, tls=tls)
             port = coordinator.port
             # KTD-H Unit 5 L1: close the construct->write TOCTOU window. The
             # top-of-loop inode check ran BEFORE this construction, which opens
@@ -583,7 +593,7 @@ def ensure_coordinator_handle(
 
 
 def _build_waiting_out_a_store_holder(
-    coordinator_root: Path, cfg: LifecycleConfig, bind_host: str
+    coordinator_root: Path, cfg: LifecycleConfig, *, bind_host: str, tls: TlsServerConfig | None
 ) -> CoordinatorHTTPServer:
     """Build the coordinator, waiting up to ``cfg.store_holder_wait_sec`` while
     another read-write handle has the store open (#453).
@@ -603,6 +613,7 @@ def _build_waiting_out_a_store_holder(
         bind_host=bind_host,
         on_migrated=partial(_log_store_migration, coordinator_root),
         holds_workspace_lock=True,
+        tls=tls,
     )
     return open_waiting_out_a_holder(
         build, cfg.store_holder_wait_sec, cfg.port_file_retry_interval_sec
@@ -614,6 +625,7 @@ def ensure_coordinator(
     *,
     config: LifecycleConfig | None = None,
     bind_host: str = "127.0.0.1",
+    tls: TlsServerConfig | None = None,
 ) -> int:
     """Lazy-spawn entry point: the ``int`` form of
     :func:`ensure_coordinator_handle`, which spawns or joins the same way.
@@ -628,7 +640,7 @@ def ensure_coordinator(
     keeps returning a plain ``int`` so every ``== -1`` check keeps seeing
     the degrade.
     """
-    handle = ensure_coordinator_handle(coordinator_root, config=config, bind_host=bind_host)
+    handle = ensure_coordinator_handle(coordinator_root, config=config, bind_host=bind_host, tls=tls)
     return -1 if handle is None else handle.port
 
 
