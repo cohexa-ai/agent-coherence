@@ -4,9 +4,10 @@ A client finds the coordinator through the port in ``.coherence/server.pid``
 and sends the workspace secret with every request. Once the coordinator exits,
 its port is free and any local process can bind it. Every Python coordinator
 holds an exclusive ``flock`` on ``server.pid`` for as long as it runs, so a free
-lock means the coordinator the file names is gone. A Node coordinator on a
-host with no flock helper runs unlocked and records ``backend=node``; there its
-pid decides.
+lock means the coordinator the file names is gone. A Node coordinator records
+``backend=node``, and one that cannot take the lock (off macOS, when neither
+``perl`` nor ``flock(1)`` takes it for it, or on a file system that cannot
+lock) can run unlocked; there its pid decides.
 
 Every answer leans toward "still running": only evidence that the coordinator
 exited reads as gone, and anything this cannot observe (no ``fcntl``, a pid

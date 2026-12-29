@@ -2022,7 +2022,10 @@ class LocalWorkspaceBinding:
     ``pinnable=True`` additionally requires Object Lock) — the scenario seams
     wrap whichever client is supplied, and the on-demand history-expiry seam
     degrades to ``NotImplementedError`` where the substrate offers no such
-    event (the pin scenario then verifies the declaration only).
+    event (the pin scenario then verifies the declaration only). The scenario
+    seams write without a conditional header, so run that arm against a bucket
+    or prefix that does not carry the bucket policy
+    ``conditional_write_bucket_policy`` emits: that policy refuses those writes.
     """
 
     def __init__(

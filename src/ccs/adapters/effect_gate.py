@@ -38,17 +38,32 @@ Honest scope:
 - **Single-artifact read-set.** Gating on several mutually-consistent inputs is
   the shipped in-process ``CoordinatorService.effect_gate`` (a coherent cut), not
   this wrapper.
+- **A record of the attempt, not of the effect.** With ``idempotency_key=`` the
+  effect runs only under a record of the key begun before it, and the call
+  returns that record ``unknown``. The library never observes the effect's
+  target: ``confirmed`` is the caller's evidence, and the re-validate -> fire
+  window is the same as without a key.
 
 The HOLD is *raised* (a drop-in guard). Recover with ``volume.reacquire(path)``
-for fresh bytes, then re-decide and re-gate.
+for fresh bytes, then re-decide and re-gate; two HOLDs need a ``write()`` first,
+and their messages say so: bytes the coordinator has not recorded, and a file
+whose content it does not record at all.
 """
 
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Callable, TypeVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable, NamedTuple, TypeVar
 
+from ccs.adapters._lazy_effect import _refuse_lazy_effect, _run_effect
+from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
+    EFFECT_ALREADY_CONFIRMED_REASON,
+    EFFECT_BASIS_STALE_REASON,
+    EFFECT_KEY_REJECTED_REASON,
+    EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_PAYLOAD_MISMATCH_REASON,
     HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_GENERATION_UNCONFIRMED,
     HOLD_GRANT_PREEMPTED,
@@ -58,15 +73,28 @@ from ccs.core.exceptions import (
     HOLD_SPLIT_PAIR,
     HOLD_VERSION_MOVED,
     HOLD_VERSION_UNCONFIRMED,
+    KEY_STATE_FRESH,
+    KEY_STATE_NOT_CHECKED,
+    KEY_STATE_RECORDED,
+    KEY_STATE_UNKNOWN,
     SPLIT_PAIR_REASON,
+    CoherenceError,
+    EffectNotRun,
     InvariantViolationError,
     StaleView,
 )
 from ccs.core.fence import classify_hold
-from ccs.core.types import FenceComparands
+from ccs.core.types import (
+    EffectBeginAdmitted,
+    EffectRecord,
+    FenceComparands,
+    check_effect_key,
+    check_payload_digest,
+)
 
 if TYPE_CHECKING:
     from ccs.adapters.coherent_volume import CoherentVolume
+    from ccs.core.effect_wire import BeginOutcome
 
 _Decision = TypeVar("_Decision")
 _Result = TypeVar("_Result")
@@ -78,7 +106,9 @@ def gate(
     *,
     decide: Callable[[bytes], _Decision],
     effect: Callable[[_Decision], _Result],
-) -> _Result:
+    idempotency_key: str | None = None,
+    payload_digest: str | None = None,
+) -> _Result | EffectRecord:
     """Fire ``effect`` only if ``path`` is unchanged from the version ``decide``
     saw AND the grant it was read under still stands; otherwise raise
     :class:`~ccs.core.exceptions.StaleView` before firing.
@@ -94,10 +124,10 @@ def gate(
        boundary. If either moved, the file vanished, or the coordinator could
        not confirm either comparand (a degraded read surfaces version ``0``; an
        older / denying / degraded coordinator surfaces generation ``None``),
-       the gate HOLDs: it raises ``StaleView`` carrying
-       ``expected_version`` / ``current_version`` and ``expected_generation`` /
-       ``current_generation``, and the effect NEVER runs on unconfirmed or
-       stale input. The generation leg is what catches the reclaim case: a
+       or the coordinator records no content for the file, the gate HOLDs: it
+       raises ``StaleView`` carrying ``expected_version`` / ``current_version``
+       and ``expected_generation`` / ``current_generation``, and the effect
+       NEVER runs on unconfirmed or stale input. The generation leg is what catches the reclaim case: a
        sweep reclaimed this holder's grant (its decision is a zombie's) while
        the bytes -- and so the version -- never moved. The re-read must also
        itself be served under a STANDING grant: a peer's pessimistic
@@ -105,6 +135,20 @@ def gate(
        commit yet, and ``trigger="write"`` does not bump the epoch), so a
        stale-status re-read HOLDs even with the pair unchanged.
     4. Otherwise fire ``effect(decision)`` and return its result.
+
+    With ``idempotency_key=`` and ``payload_digest=``, the effect runs under a
+    record of the key: the capture also asks for the registration of the row
+    it read, and step 4 first begins the key's record
+    (:meth:`CoherentVolume.effect_begin`) with that read as its one basis
+    member. ``effect`` runs only when the begin admits a durable record, and
+    the call returns that record, in state ``unknown``: the record says the
+    effect may have run, never that it did. Settle it with
+    :meth:`CoherentVolume.effect_settle` once the effect's own outcome is
+    known. A HOLD whose version or ownership generation moved forward, on a
+    read that reported a registration, also sends the begin: the store finds
+    that basis stale, so it stores nothing and answers by the key's record
+    when the key has one, and the HOLD says what the key holds
+    (``key_state``). Every other HOLD sends nothing.
 
     Escaping effects only, single-host, ordering-not-rollback. The
     re-validate -> fire window is unclosable for an escaping effect. For a write
@@ -119,10 +163,19 @@ def gate(
         decide: ``(bytes) -> decision`` -- reads the captured bytes and returns a
             decision threaded to ``effect``.
         effect: ``(decision) -> result`` -- the escaping side effect, fired only
-            if the input is unchanged at the re-validate point.
+            if the input is unchanged at the re-validate point. With a key it
+            must do its work when called: its return value is dropped.
+        idempotency_key: the key the effect's record is kept under, 1 to 255
+            UTF-8 bytes with no NUL. Pass it with ``payload_digest``, or
+            neither.
+        payload_digest: the lowercase SHA-256 hex digest of the effect's
+            payload, computed by the caller; the payload never leaves this
+            process.
 
     Returns:
-        The value ``effect`` returned.
+        Without a key, the value ``effect`` returned. With one, the key's
+        :class:`~ccs.core.types.EffectRecord` in state ``unknown``, begun
+        before ``effect`` ran; never the value ``effect`` returned.
 
     Raises:
         StaleView: the input moved, vanished, or lost its grant between capture
@@ -130,24 +183,75 @@ def gate(
             because the bytes on disk are not the content at the coordinator's
             version (a peer's commit still reaching disk, an out-of-band edit,
             a commit whose disk write failed, or a write whose commit did not
-            reach the coordinator). The effect did not run.
-            Recover via ``volume.reacquire(path)`` then re-decide. A refusal
-            from a peer's commit clears once that commit lands, so retry that
-            for up to about a minute, the commit-landing bound; if it outlasts
-            that, re-reading will not clear it: ``write()`` the bytes
-            ``volume.reacquire(path)`` returned (or a merge of them) to record
-            them, then re-decide.
+            reach the coordinator), or the coordinator records no content for
+            the file. The effect did not run.
+            Recover via ``volume.reacquire(path)`` then re-decide, except in
+            the cases below. When its ``reason`` is ``split_pair``, as it usually is
+            while a peer's commit still reaches disk, call ``gate()`` again for
+            up to about a minute, the commit-landing bound, with no
+            ``reacquire()``, which drops every hold and can return the old
+            content. Once that commit has landed, a HOLD means this volume's
+            view is no longer current: then reacquire and re-decide. If the
+            refusal outlasts the minute, re-reading will not clear it:
+            ``write()`` the bytes ``volume.reacquire(path)`` returned (or a
+            merge of them) to record them, then re-decide. When its
+            ``hold_cause`` is ``content_claim_absent``, the file has no
+            recorded content and stays held until a commit records it. While
+            ``agent-coherence-status`` shows a session holding the file
+            EXCLUSIVE or MODIFIED, wait and gate again: that edit's commit
+            records it, and a ``write()`` would take the file from it.
+            Otherwise ``volume.reacquire(path)``, check that the bytes are what
+            the file should hold, ``write()`` them once, then re-decide. When
+            its ``hold_cause`` is ``generation_unconfirmed``, reacquire and
+            re-decide for up to about a minute only, since a peer's commit
+            still landing clears by itself. If it outlasts that, the file may
+            have been changed outside the coordinator: check the bytes
+            ``volume.reacquire(path)`` returns, ``write()`` them once, then
+            re-decide. If it still holds, the coordinator does not report what
+            the gate needs: restart it on the current version, or report it
+            when it is the Claude Code plugin's own.
+            With a key, a HOLD this gate raised carries
+            ``key_state``, one of :data:`~ccs.core.exceptions.KEY_STATES`, and
+            ``begin_outcome``, the begin's answer when one was sent; a
+            ``StaleView`` from the capture read or from ``decide`` carries
+            ``key_state`` ``None``.
+        EffectNotRun: with a key, the fence passed but the begin did not admit
+            a durable record, so the effect did not run. Its ``key_state``
+            says what the key holds; ``begin_outcome`` and ``record`` are the
+            begin's answer and the record it carries.
+        ValueError: only one of ``idempotency_key`` and ``payload_digest`` was
+            passed. Nothing is read.
+        EffectInputInvalid: the key or the digest is out of its bounds.
+            Nothing is read.
+        TypeError: ``decide`` or ``effect`` is not callable. With a key, also
+            when ``effect`` is a coroutine, generator or async generator
+            function (nothing is read), or when it returned a coroutine, a
+            generator, an async generator or another awaitable that is not a
+            future or a task. ``effect`` was called and may have done work
+            first, so the record stays ``unknown``, settled by what its target
+            shows. ``gate()`` ends what it returned first; when it could not
+            end it in full, or cannot tell, the message says some of it may
+            still be running, and to make sure it cannot run before any
+            settle.
         InvariantViolationError: ``volume`` cannot report the grant state of
-            its reads, so the fence cannot answer its third leg for it (see
-            :func:`_require_grant_state`). A ``CoherentVolume`` always can; a
-            duck-typed stand-in must declare both flags. Not a ``StaleView``,
+            its reads, or whether the file's content is recorded, so the fence
+            cannot answer for it (see :func:`_require_grant_state`). A
+            ``CoherentVolume`` always can; a duck-typed stand-in must declare
+            every flag that function names. Not a ``StaleView``,
             because no re-read can clear it -- but still under
             ``CoherenceError``, so an existing handler catches it.
+
+    Any exception ``effect`` raises propagates as itself. With a key, the
+    record then stays ``unknown`` until it is settled.
     """
     if not callable(decide):
         raise TypeError("gate() requires a callable decide=")
     if not callable(effect):
         raise TypeError("gate() requires a callable effect=")
+    key = _effect_key(idempotency_key, payload_digest)
+    if key is not None:
+        _refuse_lazy_effect(effect)
+        return _gate_keyed(volume, path, _KeyedCall(key, decide, effect))
 
     data, expected_version, expected_generation = volume.read_with_version_generation(
         path
@@ -164,6 +268,160 @@ def gate(
     # unclosable for an escaping effect; the gate gates pre-fire and never rolls
     # back.
     return effect(decision)
+
+
+@dataclass(frozen=True)
+class _EffectKey:
+    key: str
+    payload_digest: str
+
+
+@dataclass(frozen=True)
+class _KeyedCall:
+    key: _EffectKey
+    decide: Callable[[bytes], object]
+    effect: Callable[[object], object]
+
+
+@dataclass(frozen=True)
+class _KeyedRead:
+    """The one read ``decide`` ran on, with the key it is begun under: the
+    basis member every begin of this call names."""
+
+    key: _EffectKey
+    path: str | os.PathLike[str]
+    version: int
+    generation: int | None
+    registration: str | None
+
+    def member(self) -> EffectBasisMember:
+        return EffectBasisMember(
+            os.fspath(self.path),
+            self.version,
+            owner_generation=self.generation,
+            registration=self.registration,
+        )
+
+    def begin(self, volume: "CoherentVolume", member: EffectBasisMember) -> "BeginOutcome":
+        return volume.effect_begin(
+            self.key.key, payload_digest=self.key.payload_digest, basis_members=[member]
+        )
+
+
+def _effect_key(idempotency_key: object, payload_digest: object) -> _EffectKey | None:
+    """The checked key of a call that passed one, ``None`` for a call that
+    passed neither. Checked before anything is read, so a refused call sends
+    no request and never runs ``decide``."""
+    if idempotency_key is None and payload_digest is None:
+        return None
+    if idempotency_key is None or payload_digest is None:
+        raise ValueError(
+            "gate() takes idempotency_key= and payload_digest= together: pass "
+            "both to record the effect under the key, or neither"
+        )
+    return _EffectKey(check_effect_key(idempotency_key), check_payload_digest(payload_digest))
+
+
+def _gate_keyed(
+    volume: "CoherentVolume", path: str | os.PathLike[str], call: _KeyedCall
+) -> EffectRecord:
+    """:func:`gate` with a key: the same capture, decision and fence, then
+    ``effect`` only under a durable record begun for the key."""
+    data, version, generation = volume.read_with_version_generation(
+        path, want_registration=True
+    )
+    # Copied now, before decide() runs: the next read_with_version_generation,
+    # whether decide() makes it or the fence does, replaces the field, and the
+    # begin must name the row THIS read was served from.
+    read = _KeyedRead(call.key, path, version, generation, volume.last_read_registration)
+    decision = call.decide(data)
+    verdict = _fence_verdict(volume, path, (version, generation))
+    if verdict.reason is not None:
+        raise _keyed_hold(volume, read, verdict)
+    record = _admit(volume, read)
+    _run_effect(call.effect, decision)
+    return record
+
+
+def _admit(volume: "CoherentVolume", read: _KeyedRead) -> EffectRecord:
+    """Begin the key's record for an input the fence let through; return it
+    when the begin admitted a durable one, else raise :class:`EffectNotRun`.
+
+    The member is built before the guard: only a malformed coordinator or a
+    stand-in reports a registration it cannot hold, and nothing has been sent
+    yet, so that bug surfaces as itself. The guard catches what
+    :meth:`CoherentVolume.effect_begin` documents, all of it a
+    ``CoherenceError``; anything else is a bug in the volume and propagates.
+    """
+    member = read.member()
+    try:
+        outcome = read.begin(volume, member)
+    except CoherenceError as exc:
+        raise _not_run(read.path, _BEGIN_RAISED, None) from exc
+    if isinstance(outcome, EffectBeginAdmitted) and outcome.durable:
+        return outcome.record
+    raise _not_run(read.path, _row_of(outcome, _ADMITTED_NOT_DURABLE), outcome)
+
+
+def _hold_may_begin(read: _KeyedRead, verdict: "_Verdict") -> bool:
+    """Whether a HOLD may send the begin that learns what the key holds.
+
+    Only when the store is sure to find the basis stale -- a move it recorded
+    FORWARD in the version or the ownership generation, on the row this read
+    was served from -- since a stale basis stores nothing and the key is not
+    spent. Any other cause, a move backward, or a read with no registration
+    could leave a begin admitted under a HOLD, so none of them sends one.
+    """
+    comparands = verdict.comparands
+    if read.registration is None:
+        return False
+    if verdict.reason == HOLD_VERSION_MOVED:
+        return comparands.current_version is not None and (
+            comparands.current_version > comparands.expected_version
+        )
+    if verdict.reason != HOLD_GRANT_RECLAIMED:
+        return False
+    expected, current = comparands.expected_generation, comparands.current_generation
+    return expected is not None and current is not None and current > expected
+
+
+def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict") -> StaleView:
+    """This keyed call's HOLD, naming what the key holds.
+
+    The HOLD always wins: nothing the begin answers or raises runs ``effect``.
+    The member is built inside the guard for that reason, unlike on the admit
+    path, and the guard is broad because a HOLD must still be raised whatever
+    the begin did.
+    """
+    if not _hold_may_begin(read, verdict):
+        held = _held(read.path, verdict.comparands, verdict.reason)
+        held.key_state = KEY_STATE_NOT_CHECKED
+        return held
+    try:
+        outcome = read.begin(volume, read.member())
+        row = _row_of(outcome, _held_admission_row(outcome))
+    except Exception as exc:  # noqa: BLE001 - the HOLD wins over any failure of the begin
+        held = _held_in_row(read.path, verdict, _BEGIN_RAISED)
+        held.__cause__ = exc
+        return held
+    held = _held_in_row(read.path, verdict, row)
+    held.begin_outcome = outcome
+    return held
+
+
+def _held_admission_row(outcome: "BeginOutcome") -> str:
+    """The row of a begin a HOLD sent, were it admitted: whether the store
+    keeps a durable record decides where a new key can go."""
+    durable = isinstance(outcome, EffectBeginAdmitted) and outcome.durable
+    return _ADMITTED_UNDER_HOLD if durable else _ADMITTED_UNDER_HOLD_NOT_DURABLE
+
+
+def _row_of(outcome: "BeginOutcome", admitted_row: str) -> str:
+    """The key-state row of a begin's answer: its refusal reason, or
+    ``admitted_row`` for an admission this call could not run under."""
+    if isinstance(outcome, EffectBeginAdmitted):
+        return admitted_row
+    return outcome.reason
 
 
 # The human half of a HOLD, keyed by the typed reason ``ccs.core.fence``
@@ -200,19 +458,19 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
     ),
     # The coordinator records no content hash for this artifact at all, so it
     # cannot vouch that the bytes in hand are the content at the version it
-    # reports. Recovery is a fresh read, NOT an operator -- which is exactly why
-    # this does not share the residual bucket's prose.
+    # reports. The read before the fence could not record one; a write does --
+    # which is exactly why this does not share the residual bucket's prose.
     HOLD_CONTENT_CLAIM_ABSENT: (
         lambda c: (
-            "has no recorded content claim at the coordinator (it cannot "
-            "vouch that these bytes are the content at this version)"
+            "has no content recorded at the coordinator, so nothing confirms "
+            "it is unchanged"
         )
     ),
     HOLD_GENERATION_UNCONFIRMED: (
         lambda c: (
             "has no confirmed ownership generation (degraded read, an "
             "unconfirmable out-of-band edit, or a coordinator that does not "
-            "report generations)"
+            "report generations or whether it records the file's content)"
         )
     ),
     # Version unchanged, both generations confirmed: the grant was reclaimed out
@@ -258,6 +516,32 @@ _HOLD_RECOVERIES: dict[str, str] = {
         "coordinator has not recorded: then reacquire() and write() the bytes it "
         "returns, or your merge of them, to record them, then read and re-decide"
     ),
+    # A read that can record the content has done so by now. For the rest no
+    # version moves until a commit records it, so a reacquire gives the same
+    # bytes and the same hold. An open edit comes first: it is one way to such a
+    # file, and a write() would take the file from it. The check comes before
+    # the write: with nothing recorded, an outside edit to this file went
+    # unreported.
+    HOLD_CONTENT_CLAIM_ABSENT: (
+        "reading it again, or reacquire(), does not record it. While "
+        "agent-coherence-status shows a session holding the file EXCLUSIVE or "
+        "MODIFIED, wait and re-gate: that edit's commit records it, and a write() "
+        "would take the file from it. Otherwise reacquire(), check that the bytes "
+        "it returns are what the file should hold, write() them once to record "
+        "them, then read and re-decide"
+    ),
+    # The wait comes first here too: on a file that is not strict, a commit still
+    # landing answers this way, and nothing refuses a write() of the old bytes
+    # over it. Two cases outlast the wait, told apart by what clears them: bytes
+    # changed outside the coordinator need a write, and a coordinator that
+    # never reports what the gate asks needs a restart on a current version.
+    HOLD_GENERATION_UNCONFIRMED: (
+        "reacquire and re-decide, for up to about a minute: a peer's commit still landing "
+        "clears by itself; if it outlasts that, the file may have been changed outside the "
+        "coordinator: check the bytes reacquire() returns and write() them once; if it still "
+        "holds, the coordinator does not report what the gate needs: restart it on the current "
+        "version, or report it when it is the Claude Code plugin's own"
+    ),
 }
 _REACQUIRE_AND_RE_DECIDE = "reacquire and re-decide"
 
@@ -277,28 +561,34 @@ def _held(
     decided, carrying the drift and the path.
 
     A formatter, not a decision: the branch table lives in ``ccs.core.fence``
-    so the coordinator route and this wrapper answer with one rule. The only
-    branch left here is the lookup miss, which fails LOUD — a missing entry
-    would otherwise let a newly minted reason reach a caller with no message
-    at all, or (worse, on a ``.get(...) or ""`` shape) an empty one that reads
-    like nothing is wrong.
+    so the coordinator route and this wrapper answer with one rule. It names
+    the reason's own recovery; :func:`_held_naming` builds the message.
     """
-    detail_of = _HOLD_DETAILS.get(reason)
+    recovery = _HOLD_RECOVERIES.get(reason, _REACQUIRE_AND_RE_DECIDE)
+    return _held_naming(path, _Verdict(comparands, reason), recovery)
+
+
+def _held_naming(
+    path: str | os.PathLike[str], verdict: "_Verdict", recovery: str
+) -> StaleView:
+    """The HOLD :func:`_held` formats, naming ``recovery``: the reason's own
+    for every HOLD that sent no begin, a key-state row's for one that did.
+
+    The only branch here is the lookup miss, which fails LOUD — a missing
+    entry would otherwise let a newly minted reason reach a caller with no
+    message at all, or (worse, on a ``.get(...) or ""`` shape) an empty one
+    that reads like nothing is wrong.
+    """
+    comparands, reason = verdict
+    detail_of = _HOLD_DETAILS.get(reason) if reason is not None else None
     if detail_of is None:
         raise AssertionError(
             f"internal: no HOLD message for reason {reason!r} -- "
             "ccs.core.fence.classify_hold returned a reason effect_gate cannot "
             "render; the vocabulary and its formatter have drifted"
         )
-    # A real CoherentVolume rejects a non-PathLike path before gate() runs, but
-    # volume is duck-typed at runtime -- never let fspath() mask the HOLD.
-    try:
-        target = os.fspath(path)
-    except TypeError:
-        target = str(path)
-    recovery = _HOLD_RECOVERIES.get(reason, _REACQUIRE_AND_RE_DECIDE)
     exc = StaleView(
-        f"effect held: {target} {detail_of(comparands)} since it was read at "
+        f"effect held: {_target(path)} {detail_of(comparands)} since it was read at "
         f"v{comparands.expected_version}; effect not fired ({recovery})"
     )
     exc.reason = _HOLD_INSTANCE_REASONS.get(reason, exc.reason)
@@ -310,25 +600,143 @@ def _held(
     return exc
 
 
-#: The two answers the fence's third leg is MADE of: whether the coordinator
-#: REFUSED the re-validate read, and whether it served that read without a
-#: standing grant. A volume REPORTS both on its last read and the fence cannot
-#: derive either from the ``(version, owner_generation)`` pair -- which is
-#: precisely why a peer's write-claim preemption is invisible without them.
-_GRANT_STATE_FLAGS: tuple[str, str] = ("_last_read_denied", "_last_read_stale")
+def _target(path: str | os.PathLike[str]) -> str:
+    """The path as a message names it."""
+    # A real CoherentVolume rejects a non-PathLike path before gate() runs, but
+    # volume is duck-typed at runtime -- never let fspath() mask the HOLD.
+    try:
+        return os.fspath(path)
+    except TypeError:
+        return str(path)
+
+
+# What a keyed call that did not run its effect tells about the key, by the
+# begin's refusal reason or by what happened to the begin. ONE table for the
+# HOLD and for EffectNotRun, so the two never disagree. The recovery names no
+# key, digest, owner or record: those ride the exception's attributes. A HOLD
+# that sent no begin has no row: it keeps its own recovery.
+_ADMITTED_NOT_DURABLE = "admitted, not durable"
+_ADMITTED_UNDER_HOLD = "admitted under a hold"
+_ADMITTED_UNDER_HOLD_NOT_DURABLE = "admitted under a hold, not durable"
+_BEGIN_RAISED = "begin raised"
+_READ_THE_RECORD = "the key already has a record: read it with get_effect_record()"
+# This call did not run the effect, but that says nothing of the key's effect:
+# a store that admits the key may have lost an earlier attempt that fired. So
+# the settle waits on what the effect's target shows, as for any unknown key.
+_RECONCILE_AT_THE_TARGET = (
+    "may have lost an earlier attempt under it, so look for the effect at its "
+    "target, whatever key it went under, before any settle: settle confirmed "
+    "if it is there, rejected only if the target shows it did not happen and "
+    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "not run the effect, with a key or without one, on this store or another, "
+    "and report the key; the named reconciler settles it when one is named, "
+    "this volume otherwise"
+)
+_HELD_MEMBER_ADMITTED = (
+    "this call did not run the effect; a store that admits a held member, such "
+    f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
+    "after a rejected settle, reacquire, re-decide and use a new key"
+)
+# A store that admits without a durable record admits every key that way, so a
+# new key helps only on another store.
+_ON_A_DURABLE_STORE = " on a durable store: every admission here is non-durable"
+_KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
+    # Nothing was stored, so the key is as fresh as before the call, and the
+    # recovery is a plain HOLD's, byte for byte.
+    EFFECT_BASIS_STALE_REASON: (KEY_STATE_FRESH, _REACQUIRE_AND_RE_DECIDE),
+    EFFECT_OUTCOME_UNKNOWN_REASON: (
+        KEY_STATE_RECORDED,
+        "an earlier attempt may have run the effect: do not run it under this "
+        "key or a new one while the record is unknown; the named reconciler "
+        "settles it when one is named, the session that began it otherwise, and "
+        "settles it rejected only when the effect did not happen and cannot "
+        "still happen",
+    ),
+    EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    _ADMITTED_NOT_DURABLE: (
+        KEY_STATE_RECORDED,
+        "this call did not run the effect, because the record would not survive "
+        "a coordinator restart; a store that admits the key "
+        f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
+        f"under a new key{_ON_A_DURABLE_STORE}",
+    ),
+    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, _HELD_MEMBER_ADMITTED),
+    _ADMITTED_UNDER_HOLD_NOT_DURABLE: (
+        KEY_STATE_RECORDED,
+        f"{_HELD_MEMBER_ADMITTED}{_ON_A_DURABLE_STORE}",
+    ),
+    _BEGIN_RAISED: (
+        KEY_STATE_UNKNOWN,
+        "read the key's record with get_effect_record() before using the key "
+        "again: no record means the key is fresh, and an unknown one must not "
+        "be run again under any key",
+    ),
+}
+
+
+def _key_state_row(row: str) -> tuple[str, str]:
+    """``(key_state, recovery)`` for a row; a miss fails LOUD, like
+    :func:`_held`'s, rather than reaching a caller with no recovery."""
+    found = _KEY_STATE_ROWS.get(row)
+    if found is None:
+        raise AssertionError(
+            f"internal: no key state for the begin answer {row!r} -- the begin "
+            "refusal vocabulary and effect_gate's table have drifted"
+        )
+    return found
+
+
+def _held_in_row(path: str | os.PathLike[str], verdict: "_Verdict", row: str) -> StaleView:
+    """A HOLD that sent a begin: the HOLD's own detail, the row's recovery."""
+    key_state, recovery = _key_state_row(row)
+    held = _held_naming(path, verdict, recovery)
+    held.key_state = key_state
+    return held
+
+
+def _not_run(
+    path: str | os.PathLike[str], row: str, outcome: "BeginOutcome | None"
+) -> EffectNotRun:
+    """The :class:`EffectNotRun` for a begin that did not admit a durable
+    record, or that raised (``outcome`` ``None``)."""
+    key_state, recovery = _key_state_row(row)
+    exc = EffectNotRun(f"effect not run: {_target(path)} ({recovery})")
+    exc.key_state = key_state
+    exc.begin_outcome = outcome
+    exc.record = None if outcome is None else outcome.record
+    return exc
+
+
+#: The answers the fence needs beside the pair: whether the coordinator REFUSED
+#: the re-validate read, whether it served that read without a standing grant,
+#: and whether it records no content for the file. A volume REPORTS each on its
+#: last read and the fence cannot derive any from the ``(version,
+#: owner_generation)`` pair -- which is precisely why a peer's write-claim
+#: preemption, or an outside edit to a file with no recorded content, is
+#: invisible without them.
+_GRANT_STATE_FLAGS: tuple[str, ...] = (
+    "_last_read_denied",
+    "_last_read_stale",
+    "_last_read_unrecorded",
+)
 
 
 def _require_grant_state(volume: "CoherentVolume") -> None:
-    """Refuse a volume that cannot report the grant state of its last read.
+    """Refuse a volume that cannot report the grant state of its last read, or
+    whether the coordinator records content for the file it read.
 
-    These two were once read through a defaulting accessor, justified as
+    The first two were once read through a defaulting accessor, justified as
     compatibility for duck-typed volumes that predated the flags. That
     allowance is WITHDRAWN: an absent flag is indistinguishable from an
     affirmative "nothing was wrong", so it did not degrade the fence, it
     silently DELETED a leg -- the one that catches a peer's pessimistic
-    write-acquire, which moves NEITHER comparand. ``CoherentVolume`` declares
-    both in its class body, so every real instance carries them from
-    construction and nothing shipped reaches this raise.
+    write-acquire, which moves NEITHER comparand. The third is required for the
+    same reason: absent, it would read as "the content is recorded".
+    ``CoherentVolume`` declares all of them in its class body, so every real
+    instance carries them from construction and nothing shipped reaches this
+    raise.
 
     Typed INSIDE the coherence hierarchy on purpose, and that -- not the
     requirement itself -- is the compatibility that matters here: a bare
@@ -343,18 +751,19 @@ def _require_grant_state(volume: "CoherentVolume") -> None:
     reacquire loop that can never clear.
 
     Raises:
-        InvariantViolationError: the volume reports neither flag, or only one
-            of the two -- a half-equipped volume keeps the deny leg and loses
-            the preemption leg, which is the same fail-open wearing one flag.
+        InvariantViolationError: the volume does not report every flag -- a
+            half-equipped volume keeps some legs and loses the others, which is
+            the same fail-open wearing fewer flags.
     """
     missing = [name for name in _GRANT_STATE_FLAGS if not hasattr(volume, name)]
     if missing:
         raise InvariantViolationError(
             f"{type(volume).__name__} cannot report the grant state of its "
             f"reads (missing {', '.join(missing)}), so the effect fence cannot "
-            "see a write-claim preemption -- which moves neither the version "
-            "nor the ownership generation. Declare both flags and set them on "
-            "every read_with_version_generation()"
+            "see a write-claim preemption or a file with no recorded content -- "
+            "neither moves the version or the ownership generation. Declare "
+            f"{', '.join(_GRANT_STATE_FLAGS)} and set them on every "
+            "read_with_version_generation()"
         )
 
 
@@ -379,17 +788,40 @@ def check_fence(
 
     Returns None when the effect may proceed; raises otherwise -- including when
     either comparand is UNCONFIRMED, since firing on something the coordinator
-    never confirmed is precisely what this layer exists to prevent, and when
+    never confirmed is precisely what this layer exists to prevent, when
     the re-read itself was served WITHOUT a standing grant (a stale-status
-    re-grant), since a peer's write-claim preemption moves neither comparand. Same honest
-    boundary as :func:`gate`: the verdict is true as of THIS check, and the
-    caller's dispatch still follows it.
+    re-grant), since a peer's write-claim preemption moves neither comparand,
+    and when the coordinator records no content for the file, since then an
+    outside edit moves neither either. Same honest boundary as :func:`gate`: the
+    verdict is true as of THIS check, and the caller's dispatch still follows it.
 
-    A volume that cannot report the grant state of its reads is refused before
-    the re-validate read even runs (:func:`_require_grant_state`) -- typed
-    inside the coherence hierarchy, so a caller that catches a HOLD catches
-    this too rather than crashing on a bare ``AttributeError``.
+    A volume that cannot report the grant state of its reads, or whether the
+    content is recorded, is refused before the re-validate read even runs
+    (:func:`_require_grant_state`) -- typed inside the coherence hierarchy, so a
+    caller that catches a HOLD catches this too rather than crashing on a bare
+    ``AttributeError``.
     """
+    comparands, reason = _fence_verdict(volume, path, (expected_version, expected_generation))
+    if reason is not None:
+        raise _held(path, comparands, reason)
+
+
+class _Verdict(NamedTuple):
+    """The fence's answer: the comparands it compared, and the HOLD cause
+    :func:`classify_hold` named for them, ``None`` to proceed."""
+
+    comparands: FenceComparands
+    reason: str | None
+
+
+def _fence_verdict(
+    volume: "CoherentVolume",
+    path: str | os.PathLike[str],
+    expected: tuple[int, int | None],
+) -> _Verdict:
+    """:func:`check_fence`'s re-validate, answered rather than raised, so a
+    keyed :func:`gate` can read the direction of a move before it HOLDs."""
+    expected_version, expected_generation = expected
 
     # PRECONDITION, checked before the re-validate read rather than around it:
     # the third leg is built from answers only the volume can give, so a volume
@@ -408,12 +840,12 @@ def check_fence(
         _, current_version, current_generation = volume.read_with_version_generation(
             path, observe=False
         )
-        # Read DIRECTLY, no default: _require_grant_state() above proved both
+        # Read DIRECTLY, no default: _require_grant_state() above proved the
         # flags exist, and a defaulting accessor is what silently admitted a
-        # volume that answers neither question.
+        # volume that answers none of the questions.
         denied = bool(volume._last_read_denied)
         # Whether that refusal said the bytes are not the content at that
-        # version (#405). Read with a default, unlike the two flags here: an
+        # version (#405). Read with a default, unlike the other flags here: an
         # absent flag can only change WHICH hold (read_denied for split_pair),
         # never turn a hold into a proceed, so a volume that predates it holds
         # exactly as it did.
@@ -428,6 +860,11 @@ def check_fence(
         # check. A volume that does not report it never reaches here -- the
         # pair-only fallback that allowance produced WAS this leg's absence.
         lapsed = bool(volume._last_read_stale)
+        # Whether the coordinator records no content for the file. A coordinator
+        # that does not SAY is the third answer, neither of these two: the
+        # volume reports its generation as None, and the unconfirmed-comparand
+        # leg holds it.
+        unrecorded = bool(volume._last_read_unrecorded)
     except FileNotFoundError:
         # The input is GONE: the vanish sentinels, and no read to have been
         # refused or served grantless (the stale ``_last_read_*`` flags describe
@@ -438,15 +875,17 @@ def check_fence(
         denied = False
         split = False
         lapsed = False
+        unrecorded = False
 
     # ONE classification, shared with the coordinator route: HOLD unless the
     # coordinator CONFIRMED an unchanged (version, generation) pair under a
-    # standing grant. Version 0 is the "could not resolve" sentinel (an
-    # older/degraded coordinator, or a degrade-mode volume whose read did not
-    # fail closed); generation None is its sibling (an older coordinator that
-    # predates this release's generation reporting, a strict-mode deny, or a
-    # degraded read). Firing on either would act on input the coordinator never
-    # confirmed. Treating an unconfirmed comparand as a HOLD keeps the gate
+    # standing grant, on a file whose content it records. Version 0 is the
+    # "could not resolve" sentinel (an older/degraded coordinator, or a
+    # degrade-mode volume whose read did not fail closed); generation None is
+    # its sibling (an older coordinator that does not report generations or
+    # whether it records the content, a strict-mode deny, or a degraded read).
+    # Firing on either would act on input the coordinator never confirmed.
+    # Treating an unconfirmed comparand as a HOLD keeps the gate
     # fail-closed by construction, independent of the volume's on_error mode --
     # and it is why this wrapper against a pre-fence coordinator HOLDs loudly
     # instead of silently reverting to the generation-blind check.
@@ -458,18 +897,10 @@ def check_fence(
         read_refused=denied,
         split_pair=split,
         grant_did_not_stand=lapsed,
-        # HONEST LIMIT, in-process: the pre-read wire carries ``hash_differs``
-        # (a comparison) and never the coordinator's RECORDED hash, so this
-        # client cannot distinguish "the claim matches" from "there is no claim
-        # at all" -- both arrive as hash_differs=False. Passing True preserves
-        # the shipped verdict rather than HOLDing every gate on a blind spot;
-        # the coordinator route, which reads the recorded hash straight off the
-        # registry, calls ``coordinator_holds_content_claim`` and passes the
-        # real answer. Closing this leg in-process needs an additive wire field,
-        # not a client-side guess.
-        content_claim_present=True,
+        # The same question the coordinator route asks of the registry
+        # (``coordinator_holds_content_claim``), asked over the pre-read: no
+        # registration on a row that exists IS "no content recorded".
+        content_claim_present=not unrecorded,
     )
-    reason = classify_hold(comparands)
-    if reason is not None:
-        raise _held(path, comparands, reason)
+    return _Verdict(comparands, classify_hold(comparands))
 

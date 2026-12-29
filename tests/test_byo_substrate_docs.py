@@ -27,7 +27,7 @@ import pytest
 
 from ccs.adapters.coherent_object import CoherentObject
 from ccs.adapters.coherent_row import CoherentRow
-from ccs.adapters.substrate import CoordinatedSubstrate, SubstrateCoordinatorSession
+from ccs.adapters.substrate import _CHANGE_IS_MADE, CoordinatedSubstrate, SubstrateCoordinatorSession
 
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -191,3 +191,11 @@ def test_prose_names_only_members_the_classes_have(relpath: str, heading: str | 
     named = _PROSE_MEMBER.findall(_section(relpath, heading))
     missing = sorted({f"{cls}.{member}" for cls, member in named if not hasattr(_CLASSES[cls], member)})
     assert not missing, f"{relpath} names members that do not exist: {missing}"
+
+
+def test_the_recovery_steps_quote_the_words_the_errors_use() -> None:
+    """The first step after a ``CommitUnconfirmed`` goes by those words."""
+    steps = _section("docs/usage/byo-substrate.md", None).split("### After a `CommitUnconfirmed`\n", 1)[1]
+
+    assert _CHANGE_IS_MADE.startswith("The change is made")
+    assert "`The change is made`" in steps.split("\n2. ", 1)[0]

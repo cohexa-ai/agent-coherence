@@ -61,13 +61,16 @@ class AgentRuntime:
 
     def read(self, artifact_id: UUID, *, now_tick: int) -> FetchResponse:
         """Return artifact view from cache or coordinator."""
-        entry = self.cache.get(artifact_id)
-        if entry is None or self.strategy.requires_refresh(entry, now_tick=now_tick):
-            return self._fetch(artifact_id, now_tick=now_tick)
-
-        touched = self.strategy.on_read(entry, now_tick=now_tick)
-        self.cache.put(artifact_id, touched)
-        cached_content = self._content_by_artifact.get(artifact_id, "")
+        while True:
+            entry = self.cache.get(artifact_id)
+            if entry is None or self.strategy.requires_refresh(entry, now_tick=now_tick):
+                return self._fetch(artifact_id, now_tick=now_tick)
+            touched = self.strategy.on_read(entry, now_tick=now_tick)
+            cached_content = self._content_by_artifact.get(artifact_id, "")
+            # Another thread may have dropped or replaced the copy by now. Then
+            # decide again from what it left, instead of putting the old one back.
+            if self.cache.put_if_unchanged(artifact_id, entry, touched):
+                break
         self._record_content_view(
             artifact_id=artifact_id,
             version=touched.local_version,
@@ -121,23 +124,24 @@ class AgentRuntime:
             artifact_id=artifact_id,
             issued_at_tick=now_tick,
         )
-        updated, commit_signals = self.coordinator.commit(
-            agent_id=self.agent_id,
-            artifact_id=artifact_id,
-            content=content,
-            issued_at_tick=now_tick,
-            content_hash=content_hash,
-            size_tokens=size_tokens,
-        )
-        self.cache.put(
-            artifact_id,
-            self.strategy.on_fetch(
+        with self.coordinator.registry.abort_guard():  # see _put_copy
+            updated, commit_signals = self.coordinator.commit(
+                agent_id=self.agent_id,
                 artifact_id=artifact_id,
-                version=updated.version,
-                state=MESIState.MODIFIED,
-                now_tick=now_tick,
-            ),
-        )
+                content=content,
+                issued_at_tick=now_tick,
+                content_hash=content_hash,
+                size_tokens=size_tokens,
+            )
+            self._put_copy(
+                self.strategy.on_fetch(
+                    artifact_id=artifact_id,
+                    version=updated.version,
+                    state=MESIState.MODIFIED,
+                    now_tick=now_tick,
+                ),
+                content,
+            )
         self._record_content_view(
             artifact_id=artifact_id,
             version=updated.version,
@@ -224,14 +228,31 @@ class AgentRuntime:
             content, provided_hash = make_content(entry)
             content_hash = self._resolve_content_hash(content, provided_hash)
 
-            result = self.coordinator.commit_cas(
-                agent_id=self.agent_id,
-                artifact_id=artifact_id,
-                expected_version=expected_version,
-                content_hash=content_hash,
-                issued_at_tick=now_tick,
-                content=content,
-            )
+            with self.coordinator.registry.abort_guard():  # see _put_copy
+                result = self.coordinator.commit_cas(
+                    agent_id=self.agent_id,
+                    artifact_id=artifact_id,
+                    expected_version=expected_version,
+                    content_hash=content_hash,
+                    issued_at_tick=now_tick,
+                    content=content,
+                )
+                if not isinstance(result, ConflictDetail):
+                    # An OCC win ends the committer SHARED on the coordinator (it
+                    # holds no grant — see commit_cas). The local cache must mirror
+                    # that: a coherence layer cannot leave the agent's local view
+                    # (MODIFIED) more privileged than the coordinator's now-SHARED
+                    # end-state. Contrast the pessimistic write() above, which
+                    # legitimately caches MODIFIED because it acquired EXCLUSIVE.
+                    self._put_copy(
+                        self.strategy.on_fetch(
+                            artifact_id=artifact_id,
+                            version=result[0].version,
+                            state=MESIState.SHARED,
+                            now_tick=now_tick,
+                        ),
+                        content,
+                    )
 
             if isinstance(result, ConflictDetail):
                 last_current_version = result.current_version
@@ -251,21 +272,6 @@ class AgentRuntime:
                 continue
 
             updated, signals = result
-            # An OCC win ends the committer SHARED on the coordinator (it holds no
-            # grant — see commit_cas). The local cache must mirror that: a
-            # coherence layer cannot leave the agent's local view (MODIFIED) more
-            # privileged than the coordinator's now-SHARED end-state. Contrast the
-            # pessimistic write() above, which legitimately caches MODIFIED because
-            # it acquired EXCLUSIVE.
-            self.cache.put(
-                artifact_id,
-                self.strategy.on_fetch(
-                    artifact_id=artifact_id,
-                    version=updated.version,
-                    state=MESIState.SHARED,
-                    now_tick=now_tick,
-                ),
-            )
             self._record_content_view(
                 artifact_id=artifact_id,
                 version=updated.version,
@@ -343,6 +349,15 @@ class AgentRuntime:
             issued_at_tick=signal.issued_at_tick,
         )
 
+    def drop_copy(self, artifact_id: UUID) -> None:
+        """Make the next read of an artifact fetch, without asking the coordinator.
+
+        For a copy no signal will end: the sweep took this agent's grant back,
+        or a write raised before its signals went out.
+        """
+        if self.cache.has_valid(artifact_id):
+            self.cache.invalidate(artifact_id)
+
     def handle_update(
         self,
         *,
@@ -387,14 +402,14 @@ class AgentRuntime:
                 if writer_agent_id is not None:
                     self.coordinator.registry.clear_agent_transient(artifact_id, writer_agent_id)
                 return
-            self.cache.put(
-                artifact_id,
+            self._put_copy(
                 self.strategy.on_fetch(
                     artifact_id=artifact_id,
                     version=version,
                     state=MESIState.SHARED,
                     now_tick=now_tick,
                 ),
+                content,
             )
             self._record_content_view(
                 artifact_id=artifact_id,
@@ -429,22 +444,23 @@ class AgentRuntime:
         return self._content_by_artifact.get(artifact_id)
 
     def _fetch(self, artifact_id: UUID, *, now_tick: int) -> FetchResponse:
-        response = self.coordinator.fetch(
-            FetchRequest(
-                artifact_id=artifact_id,
-                requesting_agent_id=self.agent_id,
-                requested_at_tick=now_tick,
+        with self.coordinator.registry.abort_guard():  # see _put_copy
+            response = self.coordinator.fetch(
+                FetchRequest(
+                    artifact_id=artifact_id,
+                    requesting_agent_id=self.agent_id,
+                    requested_at_tick=now_tick,
+                )
             )
-        )
-        self.cache.put(
-            artifact_id,
-            self.strategy.on_fetch(
-                artifact_id=artifact_id,
-                version=response.version,
-                state=response.state_grant,
-                now_tick=now_tick,
-            ),
-        )
+            self._put_copy(
+                self.strategy.on_fetch(
+                    artifact_id=artifact_id,
+                    version=response.version,
+                    state=response.state_grant,
+                    now_tick=now_tick,
+                ),
+                response.content,
+            )
         self._record_content_view(
             artifact_id=artifact_id,
             version=response.version,
@@ -453,6 +469,29 @@ class AgentRuntime:
             now_tick=now_tick,
         )
         return response
+
+    def _put_copy(self, entry: ArtifactCacheEntry, content: str) -> None:
+        """Store a version and its text, under the registry hold that granted it.
+
+        A peer's write or a reclaim takes the grant under that same lock and
+        drops the copy once. A copy stored after the drop would stay valid, and
+        no later write would signal this agent, so the coordinator call and this
+        one share one hold.
+
+        The text goes first: whoever finds the new version finds its text, or a
+        newer one. The other order would let ``write_cas`` derive from the old
+        text and commit over the new version. Both go in under the cache's lock,
+        which ``put_if_unchanged`` waits for, so a read from the copy does not
+        answer the old version with the new text. An interrupt between the two
+        drops the copy for the same reason.
+        """
+        with self.cache.lock:
+            try:
+                self._content_by_artifact[entry.artifact_id] = content
+                self.cache.put(entry.artifact_id, entry)
+            except BaseException:
+                self.cache.invalidate(entry.artifact_id)
+                raise
 
     def _record_content_view(
         self,
@@ -463,13 +502,10 @@ class AgentRuntime:
         source: str,
         now_tick: int,
     ) -> str | None:
-        """Record a content delivery event and update local content dict.
+        """Record a content delivery event.
 
         Returns the computed content_hash, or None on error/empty outcomes.
         """
-        if content is not None and source != "cache_hit":
-            self._content_by_artifact[artifact_id] = content
-
         if content is None:
             outcome = "error"
             record_version = None

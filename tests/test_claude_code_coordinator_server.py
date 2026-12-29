@@ -17,7 +17,9 @@ import json
 import logging
 import os
 import pickle
+import re
 import sqlite3
+import stat
 import statistics
 import sys
 import threading
@@ -32,8 +34,9 @@ from urllib import request as urlrequest
 import pytest
 import yaml
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code import policy as policy_module
-from ccs.adapters.claude_code.auth import load_secret
+from ccs.adapters.claude_code.auth import ensure_secret, load_secret, verify_bearer
 from ccs.adapters.claude_code.coordinator_server import (
     _SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
     MAX_POLICY_PATHS_PER_REQUEST,
@@ -205,6 +208,140 @@ def test_localhost_host_accepted(coordinator) -> None:
     )
     with urlrequest.urlopen(req, timeout=5) as resp:
         assert resp.status == 200
+
+
+_UNAUTHORIZED_BODY = {"error": "missing or invalid bearer token"}
+
+#: A key-shaped test value for the direct ``verify_bearer`` checks: never a
+#: real ``hook.secret``, and never put in an assertion message.
+_TEST_KEY = _hash("bearer-check-test-key")
+
+
+def test_non_ascii_bearer_gets_the_counted_401(coordinator, client: _Client) -> None:
+    """``http.client`` sends a ``str`` header as latin-1, so this bearer arrives
+    as a non-ASCII ``str``. It must get the usual 401 and be counted, not drop
+    the connection unanswered."""
+    before = coordinator._auth_401_total
+    status, body = client.get("/status", headers_override={"Authorization": "Bearer " + "\u00e9" * 64})
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_right_key_with_a_non_ascii_suffix_gets_the_counted_401(
+    coordinator, client: _Client,
+) -> None:
+    """The real key followed by one non-ASCII character is a wrong bearer like
+    any other: answered 401 and counted."""
+    before = coordinator._auth_401_total
+    status, body = client.get(
+        "/status", headers_override={"Authorization": client.headers["Authorization"] + "\u00e9"},
+    )
+    assert status == 401
+    assert body == _UNAUTHORIZED_BODY
+    assert coordinator._auth_401_total == before + 1
+
+
+def test_verify_bearer_refuses_a_latin1_bearer_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\u00e9" * 64, _TEST_KEY)
+    assert is_accepted is False, "a non-ASCII bearer must be refused"
+
+
+def test_verify_bearer_refuses_against_a_non_ascii_key_without_raising() -> None:
+    """A hand-edited ``hook.secret`` holding a non-ASCII value must not make
+    the check raise for an ASCII bearer: the request still gets its 401."""
+    is_accepted = verify_bearer("Bearer " + _TEST_KEY, "\u00e9" * 64)
+    assert is_accepted is False, "an ASCII bearer must not match a non-ASCII key"
+
+
+def test_verify_bearer_compares_a_non_ascii_key_like_any_other() -> None:
+    """A non-ASCII key is not refused outright: the exact key matches, and a
+    bearer one character off does not."""
+    non_ascii_key = "\u00e9" * 63 + "a"
+    accepts_exact = verify_bearer("Bearer " + non_ascii_key, non_ascii_key)
+    accepts_near = verify_bearer("Bearer " + "\u00e9" * 63 + "b", non_ascii_key)
+    assert accepts_exact is True, "the exact non-ASCII key must be accepted"
+    assert accepts_near is False, "a bearer one character off must be refused"
+
+
+def test_verify_bearer_refuses_a_lone_surrogate_without_raising() -> None:
+    is_accepted = verify_bearer("Bearer " + "\ud800" * 64, _TEST_KEY)
+    assert is_accepted is False, "a bearer holding a lone surrogate must be refused"
+
+
+def test_verify_bearer_accepts_only_the_exact_key() -> None:
+    accepts_exact = verify_bearer("Bearer " + _TEST_KEY, _TEST_KEY)
+    accepts_wrong = verify_bearer("Bearer " + _hash("another-test-key"), _TEST_KEY)
+    assert accepts_exact is True, "the exact key must be accepted"
+    assert accepts_wrong is False, "a wrong ASCII key must be refused"
+
+
+# ----------------------------------------------------------------------
+# Idle timer: only a request that passes the Host and bearer checks
+# refreshes it
+# ----------------------------------------------------------------------
+
+
+def _send_and_see_idle_timer_move(
+    coordinator, send: Callable[[], tuple[int, dict]],
+) -> tuple[int, bool]:
+    """Send one request; return its status and whether ``last_request_at``
+    moved. The short sleep first keeps the clock's resolution from hiding a
+    move."""
+    before = coordinator.last_request_at
+    time.sleep(0.05)
+    status, _ = send()
+    return status, coordinator.last_request_at != before
+
+
+def _client_with_authorization(coordinator, authorization: Optional[str]) -> _Client:
+    """A client whose Authorization header is ``authorization``, or absent."""
+    sender = _Client("127.0.0.1", coordinator.port, "")
+    if authorization is None:
+        del sender.headers["Authorization"]
+    else:
+        sender.headers["Authorization"] = authorization
+    return sender
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        pytest.param(None, id="no-bearer"),
+        pytest.param("Bearer not-the-secret", id="wrong-ascii-bearer"),
+        pytest.param("Bearer " + "\u00e9" * 64, id="non-ascii-bearer"),
+    ],
+)
+def test_a_401_leaves_the_idle_timer_alone(coordinator, authorization: Optional[str]) -> None:
+    sender = _client_with_authorization(coordinator, authorization)
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: sender.get("/status"))
+    assert status == 401
+    assert timer_moved is False, "a request refused at the bearer check refreshed the idle timer"
+
+
+def test_a_403_for_a_bad_host_leaves_the_idle_timer_alone(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator,
+        lambda: client.get("/status", headers_override={"Host": "attacker.example.com"}),
+    )
+    assert status == 403
+    assert timer_moved is False, "a request refused at the Host check refreshed the idle timer"
+
+
+def test_an_authenticated_request_refreshes_the_idle_timer(coordinator, client: _Client) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(coordinator, lambda: client.get("/status"))
+    assert status == 200
+    assert timer_moved is True, "an authenticated request did not refresh the idle timer"
+
+
+def test_an_authenticated_unknown_route_refreshes_the_idle_timer(
+    coordinator, client: _Client,
+) -> None:
+    status, timer_moved = _send_and_see_idle_timer_move(
+        coordinator, lambda: client.get("/no-such-route"),
+    )
+    assert status == 404
+    assert timer_moved is True, "an authenticated 404 did not refresh the idle timer"
 
 
 # ----------------------------------------------------------------------
@@ -938,6 +1075,156 @@ def test_a_policy_route_answers_400_past_the_size_cap(coordinator, client: _Clie
     s, b = client.post("/policy/track", {"paths": ["ok.md"]})
     assert s == 400 and b == {"error": "policy YAML cap of 65536 bytes would be exceeded"}, b
     assert policy_file.read_bytes() == before
+
+
+_OVER_CAP_TEXT = "is larger than 65536 bytes, so it loads as no entries; nothing was written."
+
+
+def _over_cap_policy_file(policy_file: Path, entry: str) -> bytes:
+    """Write ``policy_file`` holding ``entry``, padded with a comment to one
+    byte past the policy size cap. Returns the bytes written."""
+    head = f"- {entry}\n"
+    content = (head + "#" * (65536 - len(head)) + "\n").encode()
+    assert len(content) == 65537
+    policy_file.write_bytes(content)
+    return content
+
+
+@pytest.mark.parametrize(
+    ("route", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")]
+)
+def test_a_policy_route_refuses_a_file_already_past_the_size_cap(
+    coordinator, client: _Client, route: str, file_name: str
+) -> None:
+    """A policy file larger than the cap is not read, even when it already
+    holds the path: the route answers 400 naming the file, which stays as it
+    was."""
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    before = _over_cap_policy_file(policy_file, "runbook.md")
+    s, b = client.post(route, {"paths": ["runbook.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} {_OVER_CAP_TEXT}"), b
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_reads_a_file_of_exactly_the_size_cap(coordinator, client: _Client) -> None:
+    """A policy file of exactly the cap reads as any other: a path it
+    already holds is answered as present, and nothing is written."""
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    head = "- runbook.md\n"
+    before = (head + "#" * (65535 - len(head)) + "\n").encode()
+    assert len(before) == 65536
+    policy_file.write_bytes(before)
+    s, b = client.post("/policy/track", {"paths": ["runbook.md"]})
+    assert s == 200 and b["added"] == [], b
+    assert policy_file.read_bytes() == before
+
+
+def test_the_policy_writer_checks_the_size_cap_before_the_round_trip(tmp_path: Path) -> None:
+    """A file whose entries and the new one together hold more text than the
+    loader admits is refused for the size cap, which is what the user can act
+    on, not as a file that cannot take a new line."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- "{"a" * 65000}"\n')
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError, match="policy YAML cap of 65536 bytes would be exceeded"):
+        _append_policy_yaml(policy_file, ["b" * 600])
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_refuses_a_file_whose_aliases_stand_for_too_much_text(
+    coordinator, client: _Client
+) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64)
+    before = policy_file.read_bytes()
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert "aliases written out" in b["error"], b
+    assert "unclosed quote" not in b["error"], b
+    assert policy_file.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("%TAG !e! tag:example.com,2000:\n---\n- a.md\n", "a %TAG directive is not allowed"),
+        ("[" * 65 + "]" * 65 + "\n", "collections nest deeper than 64 levels"),
+        ("- &a [x.md]\n- *a\n", "*a aliases a list or mapping"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "aliases written out, is longer than 65536"),
+    ],
+    ids=["tag_directive", "nesting", "collection_alias", "text_bound"],
+)
+def test_a_body_the_policy_pre_scan_refuses_is_not_blamed_on_the_parser(body: str, says: str) -> None:
+    """A body the policy pre-scan refuses parsed: the refusal names what it
+    holds, then how to rewrite it, with no guess at a parser error."""
+    from ccs.adapters.claude_code.coordinator_server import _read_policy_entries
+
+    with pytest.raises(ValueError) as raised:
+        _read_policy_entries(body, ".coherence/tracked.yaml")
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml is not valid YAML, so it loads as no entries"), message
+    assert f"{says}" in message and 'double-quoted string such as - "*.md"' in message, message
+    assert "unclosed quote" not in message and "more than one YAML document" not in message, message
+
+
+def test_the_policy_writer_refuses_new_entries_that_take_a_file_past_the_text_bound(tmp_path: Path) -> None:
+    """A file at the text bound loads, but no entry can be added to it: the
+    writer refuses the append for the text it would hold, naming the file,
+    and writes nothing."""
+    from ccs.adapters.claude_code.coordinator_server import _append_policy_yaml
+
+    policy_file = tmp_path / ".coherence" / "tracked.yaml"
+    policy_file.parent.mkdir()
+    policy_file.write_text(f'- &s "{"x" * 1024}"\n' + "- *s\n" * 63)
+    before = policy_file.read_bytes()
+    with pytest.raises(ValueError) as raised:
+        _append_policy_yaml(policy_file, ["ok.md"])
+    message = str(raised.value)
+    assert message.startswith(".coherence/tracked.yaml would load as no entries with the new entries in it"), message
+    assert "aliases written out, is longer than 65536 characters" in message, message
+    assert "nothing was written" in message and "cannot take a new line" not in message, message
+    assert policy_file.read_bytes() == before
+
+
+def _float_constructor_overflows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make PyYAML's safe float constructor raise OverflowError, as it does
+    for a value it cannot represent as a float."""
+
+    def overflow(loader: yaml.SafeLoader, node: yaml.Node) -> float:
+        raise OverflowError("out of range")
+
+    monkeypatch.setitem(yaml.SafeLoader.yaml_constructors, "tag:yaml.org,2002:float", overflow)
+
+
+@pytest.mark.parametrize(("endpoint", "file_name"), [("/policy/track", "tracked.yaml"), ("/policy/untrack", "ignored.yaml")])
+def test_a_policy_route_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, endpoint: str, file_name: str
+) -> None:
+    """A file the safe constructors cannot build is refused with HTTP 400
+    naming it, as any other file that loads as no entries is, and is left as
+    it was."""
+    _float_constructor_overflows(monkeypatch)
+    policy_file = coordinator.coordinator_root / ".coherence" / file_name
+    policy_file.write_text("- runbook.md\n- 1.5\n")
+    before = policy_file.read_bytes()
+    s, b = client.post(endpoint, {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(f".coherence/{file_name} is not valid YAML, so it loads as no entries"), b
+    assert policy_file.read_bytes() == before
+
+
+def test_a_policy_route_quotes_a_bounded_parser_problem(coordinator, client: _Client) -> None:
+    policy_file = coordinator.coordinator_root / ".coherence" / "tracked.yaml"
+    policy_file.write_text(f"- !{'t' * 60000} x\n")
+    s, b = client.post("/policy/track", {"paths": ["ok.md"]})
+    assert s == 400, b
+    assert b["error"].startswith(".coherence/tracked.yaml is not valid YAML"), b
+    assert len(b["error"]) <= 1000, len(b["error"])
 
 
 @pytest.mark.skipif(
@@ -3508,11 +3795,15 @@ def _hold_first_observation(
 ) -> tuple[threading.Event, threading.Event]:
     """Pause the FIRST first-observation pre-read at ``hold_point`` until the
     returned ``release`` is set; ``in_window`` is set once it is paused there.
-    Later calls (a peer's own first observation) pass straight through."""
+    Later calls (a peer's own first observation) pass straight through. The
+    grant is written under the registry's lock, so ``after_grant`` pauses at
+    the snapshot that follows it, where a peer can commit."""
     in_window, release = threading.Event(), threading.Event()
-    method = "set_agent_state" if hold_point == "after_grant" else "resolve_or_register"
+    method = "get_artifact_and_generation" if hold_point == "after_grant" else "resolve_or_register"
     real = getattr(registry, method)
+    grant = registry.set_agent_state
     held: list[bool] = []
+    granted: list[bool] = []
 
     def hold() -> None:
         held.append(True)
@@ -3520,16 +3811,21 @@ def _hold_first_observation(
         assert release.wait(3.0), "the held reader was never released"
 
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        is_target = not held and (
-            method == "resolve_or_register" or kwargs.get("trigger") == "first_read"
-        )
-        if is_target and hold_point == "before_register":
+        is_target = not held and (hold_point != "after_grant" or bool(granted))
+        if is_target and hold_point != "after_register":
             hold()
         result = real(*args, **kwargs)
-        if is_target and hold_point != "before_register":
+        if is_target and hold_point == "after_register":
             hold()
         return result
 
+    def note_the_grant(*args: Any, **kwargs: Any) -> Any:
+        result = grant(*args, **kwargs)
+        if kwargs.get("trigger") == "first_read":
+            granted.append(True)
+        return result
+
+    monkeypatch.setattr(registry, "set_agent_state", note_the_grant)
     monkeypatch.setattr(registry, method, wrapper)
     return in_window, release
 
@@ -4862,6 +5158,81 @@ def test_write_start_policy_refuses_a_file_it_cannot_load_with_the_merge_text(tm
     assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
 
 
+@pytest.mark.parametrize(
+    ("body", "says"),
+    [
+        ("- docs/**\n" + "#" * 65527 + "\n", "is larger than 65536 bytes"),
+        (f'- &s "{"x" * 1024}"\n' + "- *s\n" * 64, "is not valid YAML"),
+    ],
+    ids=["over_the_size_cap", "aliases_past_the_text_bound"],
+)
+def test_write_start_policy_refuses_a_file_past_a_policy_bound(tmp_path: Path, body: str, says: str) -> None:
+    """A start refuses a ``tracked.yaml`` past the size cap or the text
+    bound as one it cannot load, naming the file, and writes nothing."""
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text(body)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml {says}"), text
+    assert tracked.read_text() == body
+    assert strict.read_text() == '- "docs/**"\n'
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_refuses_a_merge_that_would_pass_the_size_cap(tmp_path: Path) -> None:
+    """A start whose globs would take a policy file past the size cap
+    refuses before any file is written, naming the file."""
+    tracked, strict = _two_policy_files(tmp_path)
+    near_cap = "".join(f"- f{i:05d}.md\n" for i in range(5461))
+    assert len(near_cap) == 65532
+    strict.write_text(near_cap)
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(strict))
+    assert text.startswith(f"{tmp_path}: .coherence/strict_mode.yaml would be larger than 65536 bytes"), text
+    assert "nothing was written" in text
+    assert tracked.read_text() == '- "docs/**"\n'
+    assert strict.read_text() == near_cap
+    assert sorted(os.listdir(tracked.parent)) == ["strict_mode.yaml", "tracked.yaml"]
+
+
+def test_write_start_policy_writes_a_merge_of_exactly_the_size_cap(tmp_path: Path) -> None:
+    """A merge whose result is exactly the cap is written, and the loader
+    reads it whole: the start merge and the loader draw the same line."""
+    tracked, strict = _two_policy_files(tmp_path)
+    entries = [f"f{i:05d}.md" for i in range(5458)] + ["p" * 24 + ".md"]
+    strict.write_text("".join(f"- {entry}\n" for entry in entries))
+    write_start_policy(tmp_path, ("data/**",))
+
+    assert len(strict.read_bytes()) == 65536
+    assert yaml.safe_load(strict.read_bytes()) == ["data/**", *entries]
+    loaded = policy_module.TrackedArtifactPolicy.load(tmp_path)
+    assert loaded.rejected() == ()
+
+
+def test_write_start_policy_refuses_a_file_holding_a_value_the_float_constructor_cannot_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start refuses a policy file the safe constructors cannot build as one
+    it cannot load, naming the file, and writes nothing."""
+    _float_constructor_overflows(monkeypatch)
+    tracked, strict = _two_policy_files(tmp_path)
+    tracked.write_text("- docs/**\n- 1.5\n")
+    with pytest.raises(PolicyFileRefused) as raised:
+        write_start_policy(tmp_path, ("data/**",))
+
+    kind, path, text = _refusal_fields(raised.value)
+    assert (kind, path) == ("policy_file_unloadable", str(tracked))
+    assert text.startswith(f"{tmp_path}: .coherence/tracked.yaml is not valid YAML"), text
+    assert tracked.read_text() == "- docs/**\n- 1.5\n"
+    assert strict.read_text() == '- "docs/**"\n'
+
+
 @pytest.mark.parametrize("planted", ["directory", "link_after_the_check"])
 def test_write_start_policy_refuses_a_lock_file_that_is_not_regular(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planted: str,
@@ -5360,6 +5731,188 @@ def test_ensure_secret_never_reads_the_secret_of_a_linked_coherence(tmp_path: Pa
 
 
 # ----------------------------------------------------------------------
+# The first key reaches stable storage before ensure_secret returns
+# ----------------------------------------------------------------------
+
+_KEY_LINE = re.compile(rb"[0-9a-f]{64}\n")
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    info = os.stat(path)
+    return info.st_dev, info.st_ino
+
+
+class _RecordsItsClose:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret`` and records its close."""
+
+    def __init__(self, inner: Any, events: list[tuple[object, ...]]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_RecordsItsClose":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._inner.closed:
+            self._inner.close()
+            self._events.append(("close", "file"))
+
+
+def _record_first_key_syncs(monkeypatch: pytest.MonkeyPatch, root: Path) -> list[tuple[object, ...]]:
+    """Record, keyed by inode, each disk flush of ``hook.secret`` (with whether
+    the file then held a whole key line) or of ``.coherence``, and the close of
+    the file ``ensure_secret`` writes the key through."""
+    coherence_dir = root / ".coherence"
+    secret_path = coherence_dir / "hook.secret"
+    events: list[tuple[object, ...]] = []
+    real_flush, real_fdopen = file_sync.flush_to_disk, os.fdopen
+
+    def recording_flush(fd: int) -> None:
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == _inode(coherence_dir):
+            events.append(("flush", "directory"))
+        elif secret_path.exists() and (info.st_dev, info.st_ino) == _inode(secret_path):
+            with open(secret_path, "rb") as reader:
+                same_file = os.fstat(reader.fileno()).st_ino == info.st_ino
+                content = reader.read()
+            events.append(("flush", "file", len(content), same_file and _KEY_LINE.fullmatch(content) is not None))
+        real_flush(fd)
+
+    def recording_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        opened = real_fdopen(fd, *args, **kwargs)
+        if secret_path.exists() and os.fstat(fd).st_ino == secret_path.stat().st_ino:
+            return _RecordsItsClose(opened, events)
+        return opened
+
+    monkeypatch.setattr(file_sync, "flush_to_disk", recording_flush)
+    monkeypatch.setattr(os, "fdopen", recording_fdopen)
+    return events
+
+
+def test_ensure_secret_flushes_a_whole_new_key_before_closing_it_then_syncs_the_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first key flushed to disk once, while the file holds all 65 bytes
+    and is still open, and ``.coherence`` synced after it.
+
+    Prevents a power loss soon after a first start leaving an empty or missing
+    ``hook.secret``, which every later start refuses or replaces."""
+    events = _record_first_key_syncs(monkeypatch, tmp_path)
+    token = ensure_secret(tmp_path)
+    written = (tmp_path / ".coherence" / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert written, "hook.secret does not hold the returned key"
+    assert events == [("flush", "file", 65, True), ("close", "file"), ("flush", "directory")]
+
+
+def test_ensure_secret_syncs_nothing_for_a_key_already_there(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = ensure_secret(tmp_path)
+    synced: list[str] = []
+    monkeypatch.setattr(file_sync, "flush_to_disk", lambda fd: synced.append("flush"))
+    monkeypatch.setattr(file_sync, "sync_directory", lambda directory: synced.append("directory"))
+    same = ensure_secret(tmp_path) == first
+    assert same, "a second call returned a different key"
+    assert synced == []
+
+
+def test_ensure_secret_removes_a_new_key_whose_flush_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prevents a start that reports a failure leaving behind a key that was
+    never put on stable storage; the next call writes a fresh one."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+
+    def failing_flush(fd: int) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as flush_patch:
+        flush_patch.setattr(file_sync, "flush_to_disk", failing_flush)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+class _CloseRaisesAfterClosing:
+    """Wraps the file ``os.fdopen`` returns for ``hook.secret``: its close
+    closes the file, then raises as a close that fails to write back would."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def __enter__(self) -> "_CloseRaisesAfterClosing":
+        self._inner.__enter__()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._inner.close()
+        raise OSError(errno.EIO, "injected")
+
+
+def test_ensure_secret_removes_a_new_key_whose_close_fails_and_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A close that fails after the key was flushed still removes the file and
+    raises, as the docs say for a failed write, flush or close."""
+    secret_path = tmp_path / ".coherence" / "hook.secret"
+    real_fdopen = os.fdopen
+
+    def fdopen_whose_close_fails(fd: int, *args: Any, **kwargs: Any) -> Any:
+        return _CloseRaisesAfterClosing(real_fdopen(fd, *args, **kwargs))
+
+    with monkeypatch.context() as close_patch:
+        close_patch.setattr(os, "fdopen", fdopen_whose_close_fails)
+        with pytest.raises(OSError) as raised:
+            ensure_secret(tmp_path)
+    assert raised.value.errno == errno.EIO
+    assert not os.path.lexists(secret_path)
+    token = ensure_secret(tmp_path)
+    written = _KEY_LINE.fullmatch(secret_path.read_bytes()) is not None and load_secret(tmp_path) == token
+    assert written, "the next call did not write a fresh key"
+
+
+def test_ensure_secret_keeps_and_returns_a_new_key_when_the_directory_sync_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The key is readable once its file is closed, and a retry would take the
+    path that syncs nothing, so a failed sync of ``.coherence`` is a warning
+    that names it, not an error."""
+    caplog.set_level(logging.DEBUG, logger="ccs")
+    coherence_dir = tmp_path / ".coherence"
+
+    def failing_sync(directory: Path) -> None:
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(file_sync, "sync_directory", failing_sync)
+    token = ensure_secret(tmp_path)
+    kept = (coherence_dir / "hook.secret").read_bytes() == (token + "\n").encode()
+    assert kept, "hook.secret does not hold the returned key"
+    leaked = any(token in record.getMessage() for record in caplog.records)
+    assert not leaked, "a log record carries the key"
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    # The key file's path starts with the directory's, so look past it.
+    names_the_directory = str(coherence_dir) in warnings[0].replace(str(coherence_dir / "hook.secret"), "")
+    assert names_the_directory, "the warning does not name .coherence"
+    assert "injected" in warnings[0]
+
+
+# ----------------------------------------------------------------------
 # R12 (Unit 6) — /status three-tier disclosure
 # ----------------------------------------------------------------------
 
@@ -5506,8 +6059,12 @@ def test_adv001_pre_edit_rejected_during_migration_drain(
             {"session_id": _sid("adv001-A"), "path": "plan.md"},
         )
         assert status == 503
-        assert "migration" in body.get("error", "").lower()
-        assert "draining" in body.get("error", "").lower()
+        # Typed out, not imported: the text is what a client shows.
+        assert body.get("error") == (
+            "coordinator is stopping; it refused this request and recorded nothing. "
+            "Retry once a coordinator serves this workspace again."
+        )
+        assert "migration" not in body.get("error", "").lower()
     finally:
         coordinator._migration_draining = False
 
@@ -9320,12 +9877,10 @@ def test_verdict_matches_the_live_pre_read_handler(
 # U4 — POST /hooks/effect-fence: the verdict route
 #
 # "May this irreversible effect still fire, and if not, WHY" asked over HTTP.
-# The route reads the registry directly, so it can answer the one leg the
-# in-process fence structurally cannot: the pre-read WIRE carries only
-# ``hash_differs`` (a comparison), never the coordinator's recorded hash, so
-# in-process "the claim matches" and "there is no claim at all" are one value
-# and the wrapper passes ``content_claim_present=True`` unconditionally. This
-# route passes the real answer, which is why the AE8 arms below live here.
+# The route reads the registry directly, so "the coordinator records no content"
+# is a fact it holds. The in-process fence learns the same fact from its
+# pre-read's ``null`` registration (tests/adapters/test_effect_gate_wrapper.py);
+# the AE8 arms below pin the route's own reading of it.
 #
 # Every test in this block is written against a coordinator whose state was
 # parked by hand, so each names ONE condition. The recurring hazard they exist
@@ -9514,20 +10069,18 @@ def test_ae5_zero_captured_version_holds_as_unconfirmed(served_decider) -> None:
 def test_ae8_no_content_claim_holds_under_its_own_reason(
     served_decider, recorded_hash: str, form: str,
 ) -> None:
-    """AE8, and the reason this route exists at all.
+    """AE8: a record with no content holds, under a reason of its own.
 
     Both comparands match, the grant stands, the read was not refused — every
-    leg the in-process fence can see says proceed. But the coordinator records
-    NO content hash, so it cannot vouch that the bytes in hand are the content
-    at that version. The in-process wrapper passes
-    ``content_claim_present=True`` unconditionally (its wire carries a
-    comparison, not the recorded hash) and therefore ADMITS here; this route
-    reads the registry and answers under ``content_claim_absent``.
+    other leg says proceed. But the coordinator records NO content hash, so it
+    cannot vouch that the bytes in hand are the content at that version. This
+    route reads the registry and answers under ``content_claim_absent``, as the
+    in-process fence does from its own read.
 
     The reason matters as much as the hold: falling into the residual
     ``generation_unconfirmed`` bucket would make this byte-identical on the
     wire to a degraded read, whose recovery is "re-read your bytes" rather
-    than "call an operator".
+    than "write the file once".
     """
     server, client = served_decider
     path = _u3a_warn_path("ae8-no-claim")
@@ -10403,14 +10956,31 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "Keep the hash of the bytes you decided from as `content_hash`, not the new one.",
     ),
     (
-        "a read does not record a missing content claim",
-        "A later read does not record a claim, even one that sends the hash",
+        "the next hashed read records a missing content claim, at the same version",
+        "The next admitted pre-read that sends the hash records one, at the version the "
+        "file has, so that same answer is enough to fence with. A claim, once recorded, "
+        "is replaced only by a commit.",
+    ),
+    (
+        "no read records a claim once an edit was started",
+        "once the coordinator has admitted an edit of the file, by any session, yours included. "
+        "An edit that is open, or that ended without a commit, can leave part of itself on disk",
+    ),
+    (
+        "no read records a claim over the placeholder hash",
+        "for a file first registered with 64 `f` characters as its hash, or when it sends "
+        "that placeholder itself. It is no content's hash, and only a commit replaces it",
+    ),
+    (
+        "no read records a claim on the Postgres store",
+        "on a coordinator that [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), "
+        "or one older than this release",
     ),
     (
         "the first touches that leave a file with no content claim",
-        "by a pre-read with no hash, by a Bash command that reads it in a Claude Code "
-        "session, by an edit before the file's first commit, or by a `/session/begin` "
-        "read set that names it",
+        "holds no claim yet: by a pre-read with no hash, by a Bash command that reads it "
+        "in a Claude Code session, by an edit before the file's first commit, or by a "
+        "`/session/begin` read set that names it",
     ),
     (
         "a degraded capture is retried, not read as no record",
@@ -10430,11 +11000,29 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "a commit through the coordinator records one, and it moves the version",
     ),
     (
-        "the hold-reason row: a re-read does not clear content_claim_absent, a commit "
-        "does and forces a fresh capture",
-        "Once a file has no claim, a re-read does not add one. A commit through the "
+        "the hold-reason row: where a hashed read cannot clear content_claim_absent, a "
+        "commit does and forces a fresh capture",
+        "There a re-read does not add one. A commit through the "
         "coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' "
         "hash), but it moves the version: capture the comparands again before you re-gate",
+    ),
+    (
+        "all three surfaces hold a file with no recorded content",
+        "All three answer `content_claim_absent` for a file the coordinator records no "
+        "content for.",
+    ),
+    (
+        "gate() on such a file holds until someone writes it",
+        "keeps doing so until someone writes the file through the coordinator",
+    ),
+    (
+        "how a Python caller clears that hold",
+        "`reacquire()`, check that the bytes it returns are what the file should hold, "
+        "`write()` them once, then read and decide again",
+    ),
+    (
+        "a coordinator that does not say whether it records content holds",
+        "does not say whether it records the file's content, as every one before v0.17.0",
     ),
 )
 
@@ -10672,45 +11260,387 @@ _CLAIMLESS_FIRST_TOUCHES: dict[str, tuple[str, dict]] = {
 }
 
 
-@pytest.mark.parametrize("first_touch", sorted(_CLAIMLESS_FIRST_TOUCHES))
-def test_a_file_first_registered_without_a_hash_holds_content_claim_absent_until_a_commit(
-    coordinator, client: _Client, first_touch: str,
+def _hashed_read(client: _Client, reader: str, content_hash: str | None, **extra: Any) -> dict:
+    """A pre-read of ``plan.md`` that asks for all a gate compares."""
+    status, answer = client.post("/hooks/pre-read", {
+        "session_id": reader, "path": "plan.md", "content_hash": content_hash,
+        "want_owner_generation": True, "want_registration": True, **extra,
+    })
+    assert status == 200, answer
+    return answer
+
+
+def _fence_over_http(client: _Client, reader: str, answer: dict, content_hash: str) -> dict:
+    """The fence's verdict on the pair ``answer`` reported."""
+    version, generation = _captured_over_http(answer)
+    return client.post(_U4_ROUTE, _u4_body(
+        reader, "plan.md", version=version, generation=generation, content_hash=content_hash,
+    ))[1]
+
+
+def _recorded_content(coordinator) -> str | None:
+    registry = coordinator.registry
+    artifact_id = registry.lookup_artifact_id_by_name("plan.md")
+    assert artifact_id is not None, "the first touch did not register the file"
+    return registry.get_artifact(artifact_id).content_hash
+
+
+_NOTHING_RECORDED = {"verdict": "hold", "reason": "content_claim_absent"}
+
+
+@pytest.mark.parametrize("reader_is", ["another-session", "the-first-one"])
+@pytest.mark.parametrize("first_touch", sorted(set(_CLAIMLESS_FIRST_TOUCHES) - {"pre-edit-before-a-commit"}))
+def test_the_first_read_that_sends_its_hash_records_the_content(
+    coordinator, client: _Client, first_touch: str, reader_is: str,
 ) -> None:
-    """#224: the guide's content-claim recovery, driven over HTTP. A file first
-    registered by any of the four claimless first touches holds the fence on
-    content_claim_absent for a hashed capture, and a second hashed capture
-    still holds -- a read never adds the claim. A commit through the
-    coordinator records it: after one, a fresh capture reaches proceed, and
-    the pair captured before the commit holds version_moved, because the
-    commit moved the version. Fails if a read starts recording the claim, or
-    a commit stops recording it, without the guide changing too."""
+    """A file first registered without a hash gets one from the first read that
+    sends it, at the version it has: the same answer reports the registration,
+    the fence proceeds, no other reader has to read again, and a later read of
+    other bytes does not replace what is recorded."""
     route, request = _CLAIMLESS_FIRST_TOUCHES[first_touch]
-    assert client.post(route, {"session_id": str(uuid.uuid4()), **request})[0] == 200
-    assert coordinator.registry.lookup_artifact_id_by_name("plan.md") is not None, (
-        "the first touch did not register the file")
+    first, reader, other = (str(uuid.uuid4()) for _ in range(3))
+    assert client.post(route, {"session_id": first, **request})[0] == 200
+    assert _recorded_content(coordinator) is None
+    if reader_is == "the-first-one":
+        reader = first
+
+    answer = _hashed_read(client, reader, _hash("v1"))
+
+    assert _recorded_content(coordinator) == _hash("v1")
+    assert answer["registration"] is not None, answer
+    assert _captured_over_http(answer) == (1, 0)
+    assert _fence_over_http(client, reader, answer, _hash("v1")) == {"verdict": "proceed"}
+    assert _hashed_read(client, reader, _hash("v1"))["status"] == "fresh"
+    if first_touch != "session-begin-read-set":  # which gives its session no read grant
+        assert _hashed_read(client, first, _hash("v1"))["status"] == "fresh", "another reader went stale"
+    _hashed_read(client, other, _hash("edited outside"))
+    assert _recorded_content(coordinator) == _hash("v1"), "a later read replaced the recorded content"
+
+
+@pytest.mark.parametrize("reader_is", ["another-session", "the-first-one"])
+def test_a_claude_code_read_records_the_content(coordinator, client: _Client, reader_is: str) -> None:
+    """The hook sends the path and the hash and asks for nothing a gate
+    compares, so its request takes the path a Read takes."""
+    first = str(uuid.uuid4())
+    client.post("/hooks/pre-bash", {"session_id": first, "command": "cat plan.md"})
+    reader = first if reader_is == "the-first-one" else str(uuid.uuid4())
+    client.post("/hooks/pre-read", {"session_id": reader, "path": "plan.md", "content_hash": _hash("v1")})
+    assert _recorded_content(coordinator) == _hash("v1")
+
+
+@pytest.mark.parametrize("reader_is", ["another-session", "the-editor"])
+def test_a_read_during_an_edit_records_nothing(coordinator, client: _Client, reader_is: str) -> None:
+    """While a write claim stands, the bytes on disk can be a half-finished
+    edit, whoever reads them. The commit records the content instead."""
+    editor = str(uuid.uuid4())
+    reader = editor if reader_is == "the-editor" else str(uuid.uuid4())
+    assert client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})[1].get("ok") is True
+
+    answer = _hashed_read(client, reader, _hash("half"))
+
+    assert _recorded_content(coordinator) is None
+    assert answer["registration"] is None, answer
+    assert _fence_over_http(client, reader, answer, _hash("half")) == _NOTHING_RECORDED
+    assert client.post("/hooks/post-edit", {
+        "session_id": editor, "path": "plan.md", "content_hash": _hash("v2"), "success": True,
+    })[1].get("ok") is True
+    assert _recorded_content(coordinator) == _hash("v2")
+
+
+@pytest.mark.parametrize("ended_by", ["a-failed-edit", "the-end-of-the-turn", "crash-recovery"])
+def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
+    coordinator, client: _Client, ended_by: str,
+) -> None:
+    """The version did not move and no claim stands, but the edit may have left
+    a part of itself on disk. Only a commit records the content then."""
+    editor, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    assert client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})[1].get("ok") is True
+    if ended_by == "a-failed-edit":
+        client.post("/hooks/post-edit", {"session_id": editor, "path": "plan.md", "content_hash": None, "success": False})
+    elif ended_by == "the-end-of-the-turn":
+        client.post("/hooks/session-stop", {"session_id": editor})
+    else:
+        # The editor died: the sweep, run an hour later, takes its claim back.
+        assert coordinator.service.enforce_stable_grant_timeouts(
+            current_tick=int(time.time()) + 3600, heartbeat_timeout_ticks=60, max_hold_ticks=1800,
+        ) == 1
+
+    answer = _hashed_read(client, reader, _hash("half"))
+
+    assert _recorded_content(coordinator) is None
+    assert answer["registration"] is None, answer
+    assert _fence_over_http(client, reader, answer, _hash("half")) == _NOTHING_RECORDED
+    _commit_over_http(client, editor, "plan.md", _hash("v2"))
+    answer = _hashed_read(client, str(uuid.uuid4()), _hash("v2"))
+    assert answer["registration"] is not None, answer
+
+
+def test_a_read_after_the_coordinator_restarted_during_an_edit_records_nothing(tmp_path: Path) -> None:
+    """The claim is in the store, so the coordinator that starts next still
+    knows that an edit was open."""
+    editor = str(uuid.uuid4())
+    for step in ("the-edit-starts", "a-read-after-the-restart"):
+        server = CoordinatorHTTPServer(tmp_path, port=0, instance_id=step)
+        server.serve_in_thread()
+        try:
+            client = _Client("127.0.0.1", server.port, load_secret(server.coordinator_root))
+            if step == "the-edit-starts":
+                answer = client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})[1]
+                assert answer.get("ok") is True
+            else:
+                assert _hashed_read(client, str(uuid.uuid4()), _hash("half"))["registration"] is None
+                assert _recorded_content(server) is None
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.parametrize("content_hash", [None, "f" * 64], ids=["no-hash", "placeholder"])
+def test_a_read_without_a_usable_hash_records_nothing(
+    coordinator, client: _Client, content_hash: str | None,
+) -> None:
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    _hashed_read(client, str(uuid.uuid4()), content_hash)
+    assert _recorded_content(coordinator) is None
+
+
+def test_a_file_registered_with_the_placeholder_has_no_content_until_a_commit(
+    coordinator, client: _Client,
+) -> None:
+    """The placeholder is no content's hash. A read that sends the real hash
+    does not replace it, and a commit does."""
+    _hashed_read(client, str(uuid.uuid4()), "f" * 64)
     reader = str(uuid.uuid4())
+    for _ in range(2):
+        assert _hashed_read(client, reader, _hash("v1"))["registration"] is None
+    assert _recorded_content(coordinator) == "f" * 64
 
-    def capture_then_fence(content_hash: str) -> tuple[tuple[int, int], dict]:
-        status, answer = client.post("/hooks/pre-read", {
-            "session_id": reader, "path": "plan.md", "content_hash": content_hash,
-            "want_owner_generation": True,
-        })
-        assert status == 200, answer
-        pair = _captured_over_http(answer)
-        return pair, client.post(_U4_ROUTE, _u4_body(
-            reader, "plan.md", version=pair[0], generation=pair[1], content_hash=content_hash,
-        ))[1]
+    session = {"session_id": str(uuid.uuid4()), "path": "plan.md"}
+    assert client.post("/hooks/pre-edit", session)[1]["ok"] is True
+    assert client.post("/hooks/post-edit", {**session, "content_hash": _hash("v2"), "success": True})[1]["ok"] is True
 
-    claimless = {"verdict": "hold", "reason": "content_claim_absent"}
-    before_commit, verdict = capture_then_fence(_hash("v1"))
-    assert verdict == claimless
-    assert capture_then_fence(_hash("v1"))[1] == claimless, "a hashed re-read recorded the claim"
+    assert _hashed_read(client, reader, _hash("v2"))["registration"] is not None
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+def test_the_fences_own_read_records_nothing(coordinator, client: _Client, has_read_it: bool) -> None:
+    """A check compares and must not write what it compares with."""
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    reader = str(uuid.uuid4())
+    if has_read_it:
+        assert _hashed_read(client, reader, None)["registration"] is None
+    for _ in range(2):
+        assert _hashed_read(client, reader, _hash("v1"), verify_only=True)["registration"] is None
+    assert _recorded_content(coordinator) is None
+
+
+def _just_before_the_record(monkeypatch: pytest.MonkeyPatch, registry: Any, act: Callable[[], object]) -> None:
+    """Run ``act``, another session's request, once: after a read has looked at
+    the row and been granted, and before it tries to record its bytes."""
+    record = registry.record_first_content
+
+    def after_the_other_request(artifact_id: uuid.UUID, **mine: Any) -> bool:
+        monkeypatch.setattr(registry, "record_first_content", record)
+        act()
+        return record(artifact_id, **mine)
+
+    monkeypatch.setattr(registry, "record_first_content", after_the_other_request)
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+def test_two_first_reads_of_the_same_bytes_at_once_both_report_the_registration(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, has_read_it: bool,
+) -> None:
+    """The other read records first. This reply reports what is recorded then,
+    not that nothing is, and the fence proceeds on it."""
+    registry, reader = coordinator.registry, str(uuid.uuid4())
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    if has_read_it:
+        assert _hashed_read(client, reader, None)["registration"] is None
+    _just_before_the_record(
+        monkeypatch, registry, lambda: _hashed_read(client, str(uuid.uuid4()), _hash("v1")))
+
+    answer = _hashed_read(client, reader, _hash("v1"))
+
+    assert answer["registration"] == str(registry.lookup_artifact_id_by_name("plan.md"))
+    assert "hash_differs" not in answer, answer
+    assert _fence_over_http(client, reader, answer, _hash("v1")) == {"verdict": "proceed"}
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+@pytest.mark.parametrize("path", ["data/a.json", "data/a.md"], ids=["strict", "warn"])
+def test_a_first_read_that_loses_to_a_read_of_other_bytes_is_told_so(
+    strict_coordinator, strict_client: _Client, monkeypatch: pytest.MonkeyPatch, path: str, has_read_it: bool,
+) -> None:
+    """The file changes outside the coordinator after this session read it, and
+    another session's read of the new bytes records them first. This session's
+    answer is the one it would get had it asked a moment later: denied in
+    strict mode, and in warn mode told that its bytes are not the recorded
+    ones. Without that, the fence compares the new bytes with themselves."""
+    registry, reader = strict_coordinator.registry, str(uuid.uuid4())
+
+    def read(session: str, content_hash: str | None) -> dict:
+        return strict_client.post("/hooks/pre-read", {
+            "session_id": session, "path": path, "content_hash": content_hash,
+            "want_owner_generation": True, "want_registration": True,
+        })[1]
+
+    strict_client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": f"cat {path}"})
+    if has_read_it:
+        assert read(reader, None)["registration"] is None
+    _just_before_the_record(monkeypatch, registry, lambda: read(str(uuid.uuid4()), _hash("new")))
+
+    answer = read(reader, _hash("old"))
+
+    artifact = registry.get_artifact(registry.lookup_artifact_id_by_name(path))
+    assert (artifact.version, artifact.content_hash) == (1, _hash("new"))
+    told = answer["hookSpecificOutput"]
+    if path.endswith(".json"):
+        assert told["permissionDecision"] == "deny", answer
+        assert "owner_generation" not in answer and "registration" not in answer, answer
+    else:
+        assert answer["hash_differs"] is True, answer
+        assert answer["registration"] not in (None, str(artifact.id)), answer
+        assert "outside the coordinator" in told["additionalContext"], answer
+    assert strict_coordinator._fresh_shared_hash_mismatch_total == 1
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+def test_a_first_read_overtaken_by_a_commit_answers_at_the_version_it_looked_at(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, has_read_it: bool,
+) -> None:
+    """A commit lands between this read's look at the row and its try to
+    record. The reply names the version before it, so nothing built from these
+    bytes passes as built from the committed ones: a compare-and-swap at that
+    version is refused and the fence holds."""
+    writer, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    if has_read_it:
+        assert _hashed_read(client, reader, None)["registration"] is None
+    _just_before_the_record(
+        monkeypatch, coordinator.registry, lambda: _commit_over_http(client, writer, "plan.md", _hash("v2")))
+
+    answer = _hashed_read(client, reader, _hash("v1"))
+
+    assert _recorded_content(coordinator) == _hash("v2")
+    assert answer.get("version", answer.get("summary", {}).get("current_version")) == 1, answer
+    assert answer["registration"] is None and "hash_differs" not in answer, answer
+    assert _fence_over_http(client, reader, answer, _hash("v1"))["verdict"] == "hold"
+    _, swapped = client.post("/hooks/post-edit-cas", {
+        "session_id": reader, "path": "plan.md", "success": True,
+        "content_hash": _hash("v1 and mine"), "expected_version": 1,
+    })
+    assert swapped["ok"] is False, swapped
+    assert _recorded_content(coordinator) == _hash("v2")
+
+
+@pytest.mark.parametrize("grant", ["a-shell-read", "a-first-read", "a-later-read"])
+def test_a_read_that_finishes_after_the_sessions_own_edit_started_keeps_the_edit(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, grant: str,
+) -> None:
+    """One session's read and edit of a file can be in flight together. The
+    read's grant, which comes last, must not end the write claim: the edit
+    would run without one, its commit would be refused, and the next read
+    would record its half-written bytes as the file's content."""
+    registry, session = coordinator.registry, str(uuid.uuid4())
+    import ccs.adapters.claude_code.coordinator_server as server_module
+
+    started: list[dict] = []
+
+    def start_the_edit() -> None:
+        if not started:
+            started.append({})
+            started[0] = client.post("/hooks/pre-edit", {"session_id": session, "path": "plan.md"})[1]
+
+    if grant == "a-first-read":
+        resolve = registry.resolve_or_register
+
+        def resolved(*args: Any, **kwargs: Any) -> uuid.UUID:
+            row = resolve(*args, **kwargs)
+            start_the_edit()
+            return row
+
+        monkeypatch.setattr(registry, "resolve_or_register", resolved)
+    else:
+        client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+        name = "_apply_bash_grep_regrants" if grant == "a-shell-read" else "_regrant_unless_overtaken"
+        apply = getattr(server_module, name)
+
+        def applied(*args: Any, **kwargs: Any) -> None:
+            start_the_edit()
+            apply(*args, **kwargs)
+
+        monkeypatch.setattr(server_module, name, applied)
+
+    if grant == "a-shell-read":
+        client.post("/hooks/pre-bash", {"session_id": session, "command": "cat plan.md"})
+    else:
+        client.post("/hooks/pre-read", {"session_id": session, "path": "plan.md"})
+
+    assert started and started[0].get("ok") is True, started
+    assert _hashed_read(client, str(uuid.uuid4()), _hash("half"))["registration"] is None
+    assert _recorded_content(coordinator) is None
+    assert client.post("/hooks/post-edit", {
+        "session_id": session, "path": "plan.md", "content_hash": _hash("v2"), "success": True,
+    })[1].get("ok") is True
+    assert _recorded_content(coordinator) == _hash("v2")
+
+
+@pytest.mark.parametrize("grant", ["a-shell-read", "a-first-read", "a-later-read"])
+def test_the_sessions_own_edit_cannot_start_between_the_claim_check_and_the_grant(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, grant: str,
+) -> None:
+    """The check and the grant it decides are one step. The edit is sent right
+    after the check answered: it has to wait for the grant, and then its claim
+    stands. Let in between, it would lose the claim to that grant."""
+    import ccs.adapters.claude_code.coordinator_server as server_module
+
+    session = str(uuid.uuid4())
+    answers: list[dict] = []
+    edits: list[threading.Thread] = []
+    if grant != "a-first-read":
+        client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    holds = server_module._holds_write_claim
+
+    def start_the_edit() -> None:
+        answers.append(client.post("/hooks/pre-edit", {"session_id": session, "path": "plan.md"})[1])
+
+    def then_the_edit_is_sent(*args: Any) -> bool:
+        answer = holds(*args)
+        if not edits:
+            edits.append(threading.Thread(target=start_the_edit))
+            edits[0].start()
+            edits[0].join(0.5)  # long enough to be let in, were nothing in its way
+        return answer
+
+    monkeypatch.setattr(server_module, "_holds_write_claim", then_the_edit_is_sent)
+    if grant == "a-shell-read":
+        client.post("/hooks/pre-bash", {"session_id": session, "command": "cat plan.md"})
+    else:
+        client.post("/hooks/pre-read", {"session_id": session, "path": "plan.md"})
+    edits[0].join(10)
+
+    assert len(answers) == 1 and answers[0]["ok"] is True, answers
+    assert _hashed_read(client, str(uuid.uuid4()), _hash("half-written"))["registration"] is None
+    _, done = client.post("/hooks/post-edit", {
+        "session_id": session, "path": "plan.md", "content_hash": _hash("v2"), "success": True})
+    assert done["ok"] is True, done
+
+
+def test_a_file_whose_only_edit_never_committed_holds_until_a_commit(coordinator, client: _Client) -> None:
+    """The way back the guide gives when no read can record the content: a
+    commit does, a fresh capture then proceeds, and the pair captured before it
+    holds version_moved, because the commit moved the version."""
+    editor, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})
+    client.post("/hooks/post-edit", {"session_id": editor, "path": "plan.md", "content_hash": None, "success": False})
+    before = _hashed_read(client, reader, _hash("v1"))
+    for answer in (before, _hashed_read(client, reader, _hash("v1"))):
+        assert _fence_over_http(client, reader, answer, _hash("v1")) == _NOTHING_RECORDED
 
     _commit_over_http(client, str(uuid.uuid4()), "plan.md", _hash("v1"))
-    stale_pair_fence = _u4_body(reader, "plan.md", version=before_commit[0],
-                                generation=before_commit[1], content_hash=_hash("v1"))
-    assert client.post(_U4_ROUTE, stale_pair_fence)[1] == {"verdict": "hold", "reason": "version_moved"}
-    assert capture_then_fence(_hash("v1"))[1] == {"verdict": "proceed"}
+
+    assert _fence_over_http(client, reader, before, _hash("v1")) == {"verdict": "hold", "reason": "version_moved"}
+    assert _fence_over_http(client, reader, _hashed_read(client, reader, _hash("v1")), _hash("v1")) == {"verdict": "proceed"}
 
 
 @pytest.mark.parametrize("want_generation", [False, True], ids=["plain", "want-generation"])
@@ -21405,3 +22335,82 @@ def test_a_caller_naming_a_bound_peer_without_its_principal_can_heal_its_stale_v
         "did, and the second carries the hash of the recorded bytes, or any "
         "bytes when the record holds no content claim"
     ) in harm, harm
+
+
+# ----------------------------------------------------------------------
+# A restore that puts back recorded content still ends the reads of what it
+# replaced
+# ----------------------------------------------------------------------
+
+
+def _read_by_shell(desk: _PlanDesk, sid: str) -> None:
+    """A session reads the file with ``cat``. Strict mode denies the first one
+    of content that is not the recorded content and admits the next."""
+    for _ in range(2):
+        status, answer = desk.client.post(
+            "/hooks/pre-bash", {"session_id": sid, "command": "cat plan.md"})
+        assert status == 200, answer
+    assert not _denied(answer), answer
+
+
+def _restore_over_http(desk: _PlanDesk, sid: str, *, records_member: bool) -> dict:
+    """Damage ``plan.md`` outside the coordinator, have ``sid`` read that, and
+    put the captured bytes back the way a client that writes them itself does.
+    Returns the registration's answer."""
+    captured = desk.file.read_bytes()
+    restorer = str(uuid.uuid4())
+    status, checkpoint = desk.client.post("/workspace/checkpoint", {
+        "session_id": restorer, "name": "before", "window_min": 1.0, "window_max": 1.0,
+        "members": [{"member_path": "plan.md", "native_token": "v1",
+                     "fingerprint": _bytes_hash(captured), "captured_at": 1.0}],
+    })
+    assert status == 200 and checkpoint["ok"] is True, checkpoint
+    desk.file.write_bytes(b"damaged\n")
+    _read_by_shell(desk, sid)
+    desk.file.write_bytes(captured)
+    request = {"session_id": restorer, "checkpoint_id": checkpoint["checkpoint_id"]}
+    if records_member:
+        status, recorded = desk.client.post("/workspace/restore/member", {
+            **request, "member_path": "plan.md", "restore_outcome": "restored"})
+        assert status == 200 and recorded["ok"] is True, recorded
+    status, registered = desk.client.post("/workspace/restore/register", {
+        **request, "writes": [{"member_path": "plan.md", "fingerprint": _bytes_hash(captured)}]})
+    assert status == 200 and registered["ok"] is True, registered
+    return registered
+
+
+@pytest.mark.parametrize("records_member", [True, False], ids=["member_then_register", "register_only"])
+@pytest.mark.parametrize("met_by", ["read", "shell"])
+def test_an_edit_built_on_content_a_restore_replaced_is_refused_until_a_read(
+    plan_desk: _PlanDesk, met_by: str, records_member: bool
+) -> None:
+    first, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    if met_by == "read":
+        plan_desk.read(first)
+    else:
+        _read_by_shell(plan_desk, first)
+
+    registered = _restore_over_http(plan_desk, reader, records_member=records_member)
+
+    # Read first: the content was recorded, so no version moves and the file is
+    # skipped. Shell first: none was, so the registration commits it.
+    assert registered["skipped"] == (["plan.md"] if met_by == "read" else [])
+    assert _denied(plan_desk.edit(reader)), "the edit was built on content that is gone"
+    assert plan_desk.read(reader)["status"] == "fresh"
+    assert plan_desk.edit(reader).get("ok") is True
+
+
+def test_a_warn_mode_reader_of_content_a_restore_replaced_is_told_at_its_next_read(
+    coordinator, client: _Client
+) -> None:
+    """As after a peer's commit: warn mode refuses nothing, and says at the
+    session's next read that its copy was out of date."""
+    desk = _PlanDesk(coordinator, client)
+    desk.file.write_bytes(b"v1\n")
+    desk.read(str(uuid.uuid4()))
+    reader = str(uuid.uuid4())
+    registered = _restore_over_http(desk, reader, records_member=True)
+    assert registered["skipped"] == ["plan.md"]
+    answer = desk.read(reader)
+    assert answer["status"] != "fresh", answer
+    assert desk.read(reader)["status"] == "fresh"

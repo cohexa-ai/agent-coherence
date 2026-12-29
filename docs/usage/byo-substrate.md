@@ -141,7 +141,7 @@ as `CasVersionConflict`. The bare `CoherentRow` has no `commit()` or
 `reacquire()`: its `cas_write` returns `CasConflict` and its `write` raises
 `CasVersionConflict` when the version has moved. Neither goes through the
 coordinator, so a bare write that lands on a row whose key the coordinator's
-globs match wedges that row for every agent (`ViewWedged`, section 5).
+globs match wedges that row for every agent in strict mode (`ViewWedged`, section 5).
 
 A self-owned connection (constructed from a `dsn`) carries a `connect_timeout`
 and a per-statement `statement_timeout` by default, so a hung database surfaces a
@@ -176,14 +176,106 @@ obj.commit("ws-42", expected_token=token, new_bytes=revise(data))
 
 ### Provision the bucket down to what the binding needs
 
-Two functions in `ccs.adapters.coherent_object` emit (never apply) verified policy shapes:
+Two functions in `ccs.adapters.coherent_object` emit (never apply) the policies.
+Print both for your bucket and prefix:
 
-- `least_privilege_iam_policy(...)` — a role policy scoped to the exact
-  key/prefix ARN with `s3:GetObject` + `s3:PutObject` only, and explicit denies
-  (no `s3:*`, no `s3:DeleteObject`).
-- `conditional_write_bucket_policy(...)` — an **owner-managed** bucket policy that
-  *requires* conditional writes (`Deny s3:PutObject` when `s3:if-match` is null),
-  so a writer that skips the `If-Match` guard is refused by the bucket itself.
+```bash
+python -c "import json; from ccs.adapters.coherent_object import s3_policy_docs; print(json.dumps(s3_policy_docs('my-bucket', 'coherence/*'), indent=2))"
+```
+
+- `least_privilege_iam_policy(...)` — a writer role policy scoped to the exact
+  key/prefix ARN with `s3:GetObject` + `s3:PutObject` only (no `s3:*`), and
+  explicit denies for `s3:DeleteObject`, `s3:DeleteObjectVersion`,
+  `s3:PutBucketPolicy` and `s3:DeleteBucketPolicy`.
+- `conditional_write_bucket_policy(...)` — an **owner-managed** bucket policy
+  with two Deny statements that bind every principal on the covered keys.
+  `CoherenceRequireConditionalWrite` refuses a whole-object write that sends
+  neither `If-Match` nor `If-None-Match`. `CoherenceRefuseFormUpload` refuses
+  browser-form (POST) uploads. The binding's own writes always send one of the
+  two headers, so they still succeed.
+
+These shapes follow AWS's documented condition keys and operators. The project's
+tests check them against a model of AWS's condition rules, not against a live
+bucket. They are for **AWS S3 only**.
+
+**What the bucket policy refuses** on the covered keys:
+
+- `PutObject` with neither header;
+- `CompleteMultipartUpload` with neither header. This follows from AWS's
+  documented condition keys; it has not been checked against a live bucket;
+- copies into the covered keys. AWS documents that a copy into keys under such a
+  policy fails with or without a header (403 without one, 501 with one);
+- so also `aws s3 cp` / `aws s3 sync`, console uploads and S3 Batch Operations
+  copies;
+- other writers that send no header, such as AWS log deliveries (CloudTrail, S3
+  server access logs, load-balancer logs), Terraform state, AWS Backup restores
+  and DataSync;
+- browser-form (POST) uploads, with or without a header.
+
+**What it does not cover:**
+
+- deletes of every kind (`DeleteObject`, `DeleteObjectVersion`, removing a
+  delete marker, lifecycle expiration), so give writers no delete permission;
+- replication into the bucket;
+- another writer that sends a conditional header, such as a create of a new key
+  with `If-None-Match`: refusing a write with no header is not the same as
+  admitting only coordinated writes. A create that sends neither header is
+  refused, as above;
+- whether a header's value is right: the policy checks that a header is present,
+  not what it says;
+- a request for which S3 does not set `s3:ObjectCreationOperation`;
+- principals allowed to change the bucket policy, and the account root: they can
+  remove it;
+- S3-compatible endpoints and S3 directory buckets.
+
+**Scope it to a prefix.** Pass `prefix/*` written out, the same value your writer
+IAM policy uses. `coherence/` without the `*`, or a value with a leading `/`,
+covers no key. Avoid the `"*"` default on a bucket other tools also write to: it
+refuses every writer listed above across the whole bucket.
+
+**Apply it by merging.** `put-bucket-policy` replaces the whole bucket policy, so
+applying the output on its own deletes every other statement (TLS-only denies,
+cross-account grants, log-delivery allows):
+
+1. `aws s3api get-bucket-policy --bucket my-bucket --query Policy --output text > policy.json`
+   (an error saying no policy exists means you start from an empty `Statement` list);
+2. add the two statements to its `Statement` list, replacing any statement
+   with the same Sid, and remove any statement with Sid
+   `RequireIfMatchOnOverwrite`, which earlier releases emitted;
+3. `aws s3api put-bucket-policy --bucket my-bucket --policy file://policy.json`.
+
+For a second prefix, give its statements their own Sids (Sids must be unique in a
+policy), or list both object ARNs in one statement's `Resource`. A policy change
+can take a short while to take effect.
+
+**Check it** on a throwaway key in the covered prefix. If the bucket policy also
+requires other headers on uploads, such as a server-side-encryption header, add
+them to both commands.
+
+```bash
+aws s3api put-object --bucket my-bucket --key coherence/policy-check --body /dev/null
+aws s3api put-object --bucket my-bucket --key coherence/policy-check --body /dev/null --if-none-match '*'
+```
+
+The first must fail with `AccessDenied`, naming an explicit deny in a
+resource-based policy. The second must succeed; remove the key afterwards with a
+principal that may delete. If the second fails:
+
+- with an explicit deny in a resource-based policy, another statement in the
+  bucket policy refuses the write. If it requires `If-Match` alone, such as
+  AWS's require-If-Match example, remove it. If it requires other headers, add
+  them to both commands and run the check again. If only this library's two
+  statements remain and it still fails, report it;
+- with `PreconditionFailed` (412), the key already exists, for example from a
+  run made before the policy took effect. Remove it with a principal that may
+  delete, or use another key, and run both commands again;
+- with a message that no identity-based policy allows the action, check that the
+  writer IAM policy's `Resource` ends in `/*`.
+
+**Multipart.** A refused `CompleteMultipartUpload` leaves its uploaded parts in
+the bucket, billed. Add an `AbortIncompleteMultipartUpload` lifecycle rule on the
+prefix. `put-bucket-lifecycle-configuration` also replaces the whole
+configuration, so merge the rule into the bucket's existing lifecycle rules.
 
 ---
 
@@ -228,23 +320,79 @@ for the full posture):
 
 ## 5. What happens when two agents race
 
+If an earlier try at the same change raised `CommitUnconfirmed`, or a `ViewWedged`
+that says `the operand is absent`, follow [these steps](#after-a-commitunconfirmed)
+first, whichever of these you see now.
+
 | You see | It means | You do |
 |---|---|---|
 | `StaleView` | a peer committed since your read; your cached view is stale | `reacquire()` for fresh bytes, recompute, retry |
-| `CasVersionConflict` | the CAS was refused — read `.reason` for which of the four: `version_mismatch` (you lost the version race), `other_holder` (a peer holds the grant and the version has **not** moved), `stale_read_generation` (the claim your read was taken under was reclaimed), `caller_in_transient_state` (a peer invalidated you between read and CAS) | `version_mismatch` — re-read at the current version, recompute, retry. `other_holder` — back off and retry; a re-read returns the same bytes, so recomputing changes nothing. `stale_read_generation` — `reacquire()`, then re-read. `caller_in_transient_state` — recover with a fresh identity |
-| `CommitUnconfirmed` | the write may or may not have landed (a driver/coordinator blip) | **do not blind-retry** — re-read. The re-read succeeds if the coordinator recorded the write, or if the write never landed; compare the bytes with yours to tell which. If the substrate holds your bytes but the coordinator never recorded them, the re-read raises `ViewWedged` (next row) |
-| `CoordinatorUnreachable` | the coordinator gave no usable answer to a read or to the check a `commit()` makes before its substrate write: it is gone, wedged, or could not be started | nothing was written. The session keeps the endpoint it started with, so build a new one once a coordinator is running. After the substrate write landed, a lost coordinator answer is `CommitUnconfirmed` instead (row above) |
-| `CoordinatorFailed` | the coordinator answered a read, a `reacquire()`, or the check a `commit()` makes before its substrate write with its failure envelope (HTTP 200 `{"ok": false, "reason": "internal: <Type>"}`): something raised inside it, so the read is not confirmed as registered | nothing was written. Make the same call once more after a few seconds, since a busy coordinator store clears by itself; if it fails the same way, stop and report that the coordinator is failing. After the substrate write landed, the same answer is `CommitUnconfirmed` instead (row above) |
-| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | stop and report it. No binding call clears this yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of the artifact raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
+| `CasVersionConflict` | the store refused the write, and nothing of this commit was written: the stored version moved after your read, or the store could not take the write just then (on Postgres a lock or statement timeout, a deadlock or a serialization failure; on S3 a 409) | `reacquire()`, recompute, retry. If it returns the token you already had, wait a little first |
+| `CommitUnconfirmed` | the store has your write, or may have it, and `commit()` could not confirm that the coordinator recorded it: an answer was lost, or the coordinator refused the record, for example because a peer's commit or write claim came first | **do not blind-retry** — follow [the steps below](#after-a-commitunconfirmed) |
+| `CoordinatorUnreachable` | the coordinator gave no usable answer to a read or to the check a `commit()` makes before its substrate write: it is gone, wedged, or could not be started | this call wrote nothing. The session keeps the endpoint it started with, so build a new one once a coordinator is running. After the substrate write landed, a lost coordinator answer is `CommitUnconfirmed` instead (row above) |
+| `CoordinatorFailed` | the coordinator answered a read, a `reacquire()`, or the check a `commit()` makes before its substrate write with its failure envelope (HTTP 200 `{"ok": false, "reason": "internal: <Type>"}`): something raised inside it, so the read is not confirmed as registered | this call wrote nothing. Make the same call once more after a few seconds, since a busy coordinator store clears by itself; if it fails the same way, stop and report that the coordinator is failing. After the substrate write landed, the same answer is `CommitUnconfirmed` instead (row above) |
+| `ViewWedged` | the substrate moved out of band of the coordinator: a foreign edit, a writer that died between its two commit legs, or a commit whose substrate write landed but whose version bump the coordinator never recorded | `read()` once more after a moment: a peer's commit that is still being recorded looks the same and clears by itself. If it is raised again, stop and report it. Do not `reacquire()` while another client may be writing the key: its write claim looks the same too, `reacquire()` hides it, and your next commit would then land without a record. Once nobody else is writing the key, `reacquire()` and then `read()`: that clears a claim that ended without a commit, such as a failed edit. If that `read()` raises `ViewWedged` again, the store differs from the record, and no binding call clears that ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)): every agent's `read()` of an artifact in strict mode raises `ViewWedged`, a coordinator restart does not clear it, and `reacquire()` returns the current bytes but the next `read()` or `commit()` raises `ViewWedged` again. No commit through the binding lands on stale bytes meanwhile |
+| `ViewWedged` that says `the operand is absent` | the answer to your write was lost, and the row or object is not there: the write never landed, or someone deleted it afterwards | nothing is wedged. `reacquire()` raises `KeyError` while the row or object is gone, and creating it is then your decision. On S3, `commit()` with `CREATE_IF_ABSENT` as the token does it. On Postgres no binding call inserts a row, and in strict mode a row you insert yourself is a foreign edit (the row above) unless it holds the last recorded bytes. If it raises a `CoherenceError` that says `unconfirmed substrate version` or `value column`, the row is there with a version or value the binding cannot use: stop and report it. After any other error, call `reacquire()` again a little later, because the store or the coordinator may only be unreachable; if it keeps failing, stop and report it. If it returns bytes, look for your change as in [the steps below](#after-a-commitunconfirmed) |
 
 The one rule that matters: **never blind-retry an unconfirmed write.** When the
-substrate write itself goes unconfirmed, `commit()` reconciles before it returns,
-by re-reading and comparing the stored version and content fingerprint against
-what you intended — so a write that *did* land is recognized as yours (no
-double-apply), and one that didn't is retried cleanly. Nothing reconciles the
-coordinator's half: once the substrate write has landed, a version bump the
-coordinator never recorded leaves the artifact wedged, as the `ViewWedged` row
-says.
+store does not confirm the write itself, `commit()` re-reads before it returns and
+compares the stored version and content fingerprint with what you intended. A
+write it finds there completes the commit, with `converged=True`. If an S3 object
+still has the token you committed with, the write is sent once more under it. If
+the row or object is gone, `commit()` raises the `ViewWedged` of the last row above.
+Anything else raises `CommitUnconfirmed`, and so does a Postgres row that does not
+hold the write.
+
+An ETag comes from the content. If a peer puts the exact old bytes back after your
+write landed and before that re-read, the object looks as if your write never
+landed, and the second send undoes what the peer did. A Postgres version only goes
+up while the row exists, so a row does not have this case.
+
+`converged=True` means that the store holds the bytes you intended, not that you
+wrote them. A peer that wrote the same bytes looks the same: two agents that both
+add one to a counter can both succeed with the counter up by one. An id of your
+own in each change tells them apart.
+
+### After a `CommitUnconfirmed`
+
+1. If the message says `The change is made`, it is. Never make it again, even if
+   you no longer see it: a later write replaced it.
+2. Otherwise `reacquire()`. A Postgres row that still has the version you committed
+   with has not taken the change: make it again, a counter included. If someone may
+   have deleted the row and inserted it again, this does not tell, because the
+   version then starts at 1 again: go on with step 3.
+3. If the bytes cannot show the change (a counter that went up by one, or a line that
+   was already there or that a peer may add too), stop and report it. An id of your
+   own in the change avoids this, unless a peer removes it.
+4. Look for your change in the bytes `reacquire()` returned. Look for the change
+   itself, not for exactly the bytes you sent: a peer may have built on them. If it is
+   there, it is done.
+5. If it is not there, the store never took it, or a peer replaced or removed it
+   afterwards. The bytes cannot tell which, so make it again only if no other writer
+   can have undone it on purpose. If one can, decide again from the current bytes
+   whether the change is still wanted, or stop and report it.
+6. Repeat steps 2 to 5 before every further try at the same change, whatever error
+   the last one raised: a write that was not confirmed can still arrive.
+
+A `commit()` that you interrupt, with Ctrl-C for example, raises none of the errors
+above and may have landed too: take steps 2 to 6 before you make the change again.
+
+When it is the write itself that was not confirmed, the error's `__cause__` is the
+last error the store or its driver gave. A store that gives the same one every time is
+failing, not losing answers: stop and report it.
+
+If `reacquire()` raises `KeyError`, the row or object is gone. Creating it is your
+decision; the last row of the table above says how.
+
+`commit()` also raises this when a re-read found your bytes in the store and the
+coordinator cannot say whether it records them: it holds no content for the key,
+or it does not serve that check (one older than 0.17.0, and the Claude Code
+plugin's). The message then says `The change is made`.
+
+Nothing repairs the coordinator's half. If the store has the write and the
+coordinator never recorded it, the next `read()` or `commit()` of an artifact in
+strict mode raises `ViewWedged`, as its row says. Under a warn policy nothing
+reports it, and peers are not told of the write until a later commit is recorded.
 
 ---
 
@@ -262,9 +410,10 @@ points:
 - **A substrate write the coordinator never recorded wedges the artifact.** If a
   writer's substrate write lands but the coordinator never records its version
   bump (the process dies between the two commit legs, or the bump request is
-  lost or refused), every agent's next `read()` of that artifact raises
-  `ViewWedged`, and so does every `read()` or `commit()` after `reacquire()`,
-  across coordinator restarts. A foreign write to the substrate does the same.
+  lost or refused), every agent's next `read()` of that artifact, if it is in
+  strict mode, raises `ViewWedged`, and so does every `read()` or `commit()` after
+  `reacquire()`, across coordinator restarts. A foreign write to the substrate does
+  the same. Under a warn policy neither is reported.
   It fails closed: no commit through the binding lands on stale bytes, and the
   substrate keeps the writer's bytes. Repair is tracked in
   [#240](https://github.com/Cohexa-ai/agent-coherence/issues/240).

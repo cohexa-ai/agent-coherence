@@ -31,7 +31,7 @@ from urllib import request as urlrequest
 
 import pytest
 
-from ccs.adapters.claude_code import secret_rotation
+from ccs.adapters.claude_code import file_sync, secret_rotation
 from ccs.adapters.claude_code.auth import ensure_secret, load_secret
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
@@ -212,7 +212,7 @@ def test_a_failed_rename_keeps_the_old_key_and_leaves_no_temporary_file(
     assert _digests(keyed)["hook.secret"] != before
 
 
-@pytest.mark.parametrize("step", ["_write_all", "_flush_to_disk"])
+@pytest.mark.parametrize("step", ["write_all", "flush_to_disk"])
 def test_a_failed_write_keeps_the_old_key_and_leaves_no_temporary_file(
     keyed: Path, monkeypatch: pytest.MonkeyPatch, step: str
 ) -> None:
@@ -221,7 +221,7 @@ def test_a_failed_write_keeps_the_old_key_and_leaves_no_temporary_file(
     def refuse(*_args: object) -> None:
         raise OSError(errno.EIO, "injected")
 
-    monkeypatch.setattr(secret_rotation, step, refuse)
+    monkeypatch.setattr(file_sync, step, refuse)
     with pytest.raises(OSError, match="injected"):
         rotate_secret(keyed)
     assert _digests(keyed)["hook.secret"] == before
@@ -237,7 +237,7 @@ def test_a_failed_directory_sync_after_the_rename_keeps_the_new_key_and_warns(
     def refuse(_directory: Path) -> None:
         raise OSError(errno.EINVAL, "injected")
 
-    monkeypatch.setattr(secret_rotation, "_sync_directory", refuse)
+    monkeypatch.setattr(file_sync, "sync_directory", refuse)
     rotate_secret(keyed)
     assert _digests(keyed)["hook.secret"] != before
     assert _temporaries(keyed) == []
@@ -318,7 +318,7 @@ def test_a_failed_write_keeps_its_own_error_when_closing_the_temporary_file_fail
             written.remove(fd)
             raise OSError(errno.EIO, "injected")
 
-    monkeypatch.setattr(secret_rotation, "_write_all", full_disk)
+    monkeypatch.setattr(file_sync, "write_all", full_disk)
     monkeypatch.setattr(os, "close", failing_close)
     with pytest.raises(OSError) as raised:
         rotate_secret(keyed)
@@ -342,14 +342,14 @@ def test_a_rotation_removes_a_temporary_key_file_an_interrupted_rotation_left(ke
 def test_a_rotation_syncs_the_key_file_and_then_its_directory(
     keyed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real_flush = secret_rotation._flush_to_disk
+    real_flush = file_sync.flush_to_disk
     flushed: list[str] = []
 
     def recording_flush(fd: int) -> None:
         flushed.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
         real_flush(fd)
 
-    monkeypatch.setattr(secret_rotation, "_flush_to_disk", recording_flush)
+    monkeypatch.setattr(file_sync, "flush_to_disk", recording_flush)
     rotate_secret(keyed)
     assert flushed == ["file", "directory"]
 
@@ -607,13 +607,13 @@ def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_replaced_wh
     # A coordinator can lock the replacement and read the old key before the
     # rename, so the rotation must not put the new key in place.
     pid_file = keyed / ".coherence" / "server.pid"
-    real_write_all = secret_rotation._write_all
+    real_write_all = file_sync.write_all
 
     def replace_then_write(fd: int, payload: bytes) -> None:
         _replace(pid_file)
         real_write_all(fd, payload)
 
-    monkeypatch.setattr(secret_rotation, "_write_all", replace_then_write)
+    monkeypatch.setattr(file_sync, "write_all", replace_then_write)
     before = _digests(keyed)["hook.secret"]
     with pytest.raises(SecretRotationRefused) as refused:
         rotate_secret(keyed)
@@ -646,6 +646,216 @@ def test_a_rotation_does_not_report_success_when_server_pid_is_replaced_as_it_re
     assert str(pid_file) in unconfirmed.value.detail
     assert _temporaries(keyed) == []
     assert pickle.loads(pickle.dumps(unconfirmed.value)).detail == unconfirmed.value.detail
+
+
+def _rewrite_in_place(pid_file: Path, text: str) -> None:
+    """What the plugin's Node coordinator does when it runs without the lock:
+    truncate ``server.pid`` and write its lines on the same inode, taking no
+    lock."""
+    fd = os.open(pid_file, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
+
+
+@pytest.mark.parametrize(
+    ("lines", "cause", "says"),
+    [
+        ("{pid}\n40999\nbackend=node\n", ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, "kill {pid}"),
+        ("{pid}\n40999\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+        ("not a pid file\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+        ("0\n40999\nbackend=node\n", ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, "was written while the rotation held"),
+    ],
+    ids=["node", "python-lines", "garbage", "zero"],
+)
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_while_it_writes(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, lines: str, cause: str, says: str
+) -> None:
+    # A coordinator that runs without the lock can read the old key and then
+    # publish on the very inode the rotation locked, so the inode check alone
+    # passes; the content it wrote is what gives it away.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_write_all = file_sync.write_all
+
+    def publish_then_write(fd: int, payload: bytes) -> None:
+        _rewrite_in_place(pid_file, lines.replace("{pid}", str(pid)))
+        real_write_all(fd, payload)
+
+    pid_file.write_text("")
+    inode = _inode(pid_file)
+    monkeypatch.setattr(file_sync, "write_all", publish_then_write)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == cause
+    assert says.replace("{pid}", str(pid)) in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+    assert _inode(pid_file) == inode
+
+
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_cannot_be_read_before_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_pread = os.pread
+    staged: list[bool] = []
+    real_write_all = file_sync.write_all
+
+    def write_then_arm(fd: int, payload: bytes) -> None:
+        real_write_all(fd, payload)
+        staged.append(True)
+
+    def pread_failing_once_staged(fd: int, length: int, offset: int) -> bytes:
+        if staged:
+            raise OSError(errno.EIO, "injected")
+        return real_pread(fd, length, offset)
+
+    monkeypatch.setattr(file_sync, "write_all", write_then_arm)
+    monkeypatch.setattr(os, "pread", pread_failing_once_staged)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE
+    assert "cannot be read" in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
+@pytest.mark.parametrize("left", ["", "{dead}\n40998\n"], ids=["empty", "dead-coordinator-lines"])
+def test_a_rotation_refuses_and_keeps_the_old_key_when_server_pid_is_written_before_it_is_emptied(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    # A coordinator that runs without the lock can publish after the serving
+    # check has read server.pid. Emptying the file then would erase the only
+    # sign of it, so the rotation reads it again first.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    published = f"{pid}\n40999\nbackend=node\n"
+    real_check = secret_rotation.store_writer_lock_held
+
+    def publish_then_check(root: Path) -> bool | None:
+        _rewrite_in_place(pid_file, published)
+        return real_check(root)
+
+    real_stage = secret_rotation._stage_new_key
+    staged: list[bool] = []
+
+    def recording_stage(coherence_dir: Path) -> Path:
+        staged.append(True)
+        return real_stage(coherence_dir)
+
+    pid_file.write_text(left.replace("{dead}", str(_dead_pid())))
+    inode = _inode(pid_file)
+    monkeypatch.setattr(secret_rotation, "store_writer_lock_held", publish_then_check)
+    monkeypatch.setattr(secret_rotation, "_stage_new_key", recording_stage)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_NODE_COORDINATOR_RUNNING
+    assert f"kill {pid}" in refused.value.detail
+    assert _digests(keyed)["hook.secret"] == before
+    assert pid_file.read_text() == published
+    assert _inode(pid_file) == inode
+    assert staged == [], "the refusal came after a new key was staged"
+    assert _temporaries(keyed) == []
+
+
+def test_a_rotation_leaves_an_empty_server_pid_alone_so_a_later_write_is_still_seen(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A write that lands just after the rotation's read and before it would
+    # empty the file survives only if the rotation does not empty a file that
+    # is already empty.
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_written_since = secret_rotation._written_since
+    reads: list[bool] = []
+
+    def read_then_publish(lock_fd: int, seen: bytes) -> object:
+        written = real_written_since(lock_fd, seen)
+        if not reads:
+            _rewrite_in_place(pid_file, f"{pid}\n40999\nbackend=node\n")
+        reads.append(True)
+        return written
+
+    pid_file.write_text("")
+    monkeypatch.setattr(secret_rotation, "_written_since", read_then_publish)
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationRefused) as refused:
+        rotate_secret(keyed)
+    assert refused.value.cause == ROTATION_CAUSE_NODE_COORDINATOR_RUNNING
+    assert _digests(keyed)["hook.secret"] == before
+    assert _temporaries(keyed) == []
+
+
+def _unconfirmed_with_the_new_key(keyed: Path) -> SecretRotationUnconfirmed:
+    before = _digests(keyed)["hook.secret"]
+    with pytest.raises(SecretRotationUnconfirmed) as unconfirmed:
+        rotate_secret(keyed)
+    new_key = (keyed / ".coherence" / "hook.secret").read_bytes()
+    key_written = KEY_SHAPE.fullmatch(new_key) is not None and _digests(keyed)["hook.secret"] != before
+    assert key_written, "the new key is not in place"
+    leaked = new_key.strip().decode() in str(unconfirmed.value)
+    assert not leaked, "the error carries the key"
+    assert _temporaries(keyed) == []
+    return unconfirmed.value
+
+
+@pytest.mark.parametrize(
+    ("lines", "names_pid"),
+    [("{pid}\n40999\nbackend=node\n", True), ("not a pid file\n", False)],
+    ids=["node", "garbage"],
+)
+def test_a_rotation_does_not_report_success_when_server_pid_is_written_after_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch, lines: str, names_pid: bool
+) -> None:
+    pid_file = keyed / ".coherence" / "server.pid"
+    pid = _dead_pid()
+    real_sync = secret_rotation._sync_after_rename
+
+    def sync_then_publish(coherence_dir: Path) -> None:
+        real_sync(coherence_dir)
+        _rewrite_in_place(pid_file, lines.replace("{pid}", str(pid)))
+
+    pid_file.write_text("")
+    inode = _inode(pid_file)
+    monkeypatch.setattr(secret_rotation, "_sync_after_rename", sync_then_publish)
+    unconfirmed = _unconfirmed_with_the_new_key(keyed)
+    assert "while the rotation held the workspace lock" in unconfirmed.detail
+    assert ("(pid " in unconfirmed.detail) == names_pid
+    assert (f"(pid {pid})" in unconfirmed.detail) == names_pid
+    assert _inode(pid_file) == inode
+
+
+def test_a_rotation_does_not_report_success_when_server_pid_cannot_be_read_after_the_rename(
+    keyed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_pread = os.pread
+    renamed: list[bool] = []
+    real_sync = secret_rotation._sync_after_rename
+
+    def sync_then_arm(coherence_dir: Path) -> None:
+        real_sync(coherence_dir)
+        renamed.append(True)
+
+    def pread_failing_once_renamed(fd: int, length: int, offset: int) -> bytes:
+        if renamed:
+            raise OSError(errno.EIO, "injected")
+        return real_pread(fd, length, offset)
+
+    monkeypatch.setattr(secret_rotation, "_sync_after_rename", sync_then_arm)
+    monkeypatch.setattr(os, "pread", pread_failing_once_renamed)
+    unconfirmed = _unconfirmed_with_the_new_key(keyed)
+    assert "cannot be read after the rename" in unconfirmed.detail
 
 
 # ----------------------------------------------------------------------

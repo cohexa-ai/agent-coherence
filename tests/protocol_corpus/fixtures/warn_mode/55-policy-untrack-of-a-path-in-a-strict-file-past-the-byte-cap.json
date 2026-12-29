@@ -1,0 +1,48 @@
+{
+  "name": "policy-untrack-of-a-path-in-a-strict-file-past-the-byte-cap",
+  "description": "strict_mode.yaml names data/** but is 65537 bytes, one past the read cap, so it loads as no entries on both backends: data/** is not strict, and its untrack goes through.",
+  "setup": {
+    "tracked": [
+      "data/**"
+    ],
+    "files": {
+      ".coherence/strict_mode.yaml": [
+        [
+          "- \"data/**\"\n# ",
+          1
+        ],
+        [
+          "x",
+          65522
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/untrack",
+    "body": {
+      "paths": [
+        "data/**"
+      ]
+    }
+  },
+  "expected": {
+    "status": 200,
+    "body": {
+      "ok": true,
+      "rejected": [],
+      "removed": [
+        "data/**"
+      ]
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

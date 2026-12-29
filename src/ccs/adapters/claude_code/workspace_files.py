@@ -49,7 +49,14 @@ from .state_dir import NO_STATE_DIRECTORY_ERRNOS, STATE_DIR_NAME, is_state_name,
 _DIRECTORY_FLAGS = ("O_RDONLY", "O_DIRECTORY", "O_NOFOLLOW", "O_CLOEXEC")
 _READ_FLAGS = ("O_RDONLY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
 _STAGE_FLAGS = ("O_WRONLY", "O_CREAT", "O_EXCL", "O_NOFOLLOW", "O_CLOEXEC")
-_STAGE_MODE = 0o644
+_NEW_FILE_MODE = 0o644
+# Until the replaced file's own group and mode are set, open to nobody else.
+_PRIVATE_MODE = 0o600
+_PERMISSION_BITS = 0o777
+# Linux shows one number for every user, and one for every group, that a
+# container has no number for. These settings hold it; this is the default.
+_KERNEL_SETTINGS = Path("/proc/sys/kernel")
+_DEFAULT_UNNAMED_ID = 65534
 # 64 random bits: a fresh staging name for every write.
 _STAGE_TOKEN_BYTES = 8
 
@@ -208,11 +215,73 @@ def _write_durably(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
+def _file_to_replace(parent_fd: int, leaf: str) -> os.stat_result | None:
+    """The status of the regular file at ``leaf``, or ``None`` when none is
+    there. Any other failure to look is raised: a mode that could not be read
+    is not a missing file, which would get the more open default."""
+    try:
+        info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _is_unnamed(number: int, setting: str) -> bool:
+    """Whether ``number`` stands for a user or group without one. It can also
+    be a real one in the container, usually ``nobody``, so a file is never
+    given to it."""
+    try:
+        return number == int((_KERNEL_SETTINGS / setting).read_text())
+    except (OSError, ValueError):
+        return number == _DEFAULT_UNNAMED_ID
+
+
+def _take_group(fd: int, group: int) -> bool:
+    """Put the file ``fd`` in ``group`` and say whether it is there now. A new
+    file gets its directory's group or the process's, and only a member or a
+    privileged process may give it another."""
+    if os.fstat(fd).st_gid != group and not _is_unnamed(group, "overflowgid"):
+        with contextlib.suppress(OSError):
+            os.fchown(fd, -1, group)
+    return os.fstat(fd).st_gid == group
+
+
+def _take_owner(fd: int, owner: int) -> None:
+    """Give the file ``fd`` to ``owner`` when the system allows it, which it
+    does for a privileged process only. Without this, such a process would lock
+    the owner of a private file out of it."""
+    if os.fstat(fd).st_uid != owner and not _is_unnamed(owner, "overflowuid"):
+        with contextlib.suppress(OSError):
+            os.fchown(fd, owner, -1)
+
+
+def take_access(fd: int, old: os.stat_result) -> None:
+    """Give the still private file ``fd`` the group, the permission bits and
+    the owner of the file it replaces, in that order: the bits must never be
+    another group's, and only the owner may set them. When the group cannot be
+    kept, the old group's members count as everyone else, so the new group and
+    everyone else get only what both had. The set-id bits are left out, as an
+    ordinary user's write into the file in place clears them. A mode that is
+    already right is left alone: a filesystem that gives every file one mode
+    can refuse any change."""
+    mode = old.st_mode & _PERMISSION_BITS
+    if not _take_group(fd, old.st_gid):
+        both = mode >> 3 & mode & stat.S_IRWXO
+        mode = mode & stat.S_IRWXU | both << 3 | both
+    if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+        os.fchmod(fd, mode)
+    _take_owner(fd, old.st_uid)
+
+
 def _stage_in(parent_fd: int, leaf: str, data: bytes) -> str:
+    old = _file_to_replace(parent_fd, leaf)
     name = f"{leaf}.{secrets.token_hex(_STAGE_TOKEN_BYTES)}.tmp"
-    fd = os.open(name, _flags(_STAGE_FLAGS), _STAGE_MODE, dir_fd=parent_fd)
+    created = _NEW_FILE_MODE if old is None else _PRIVATE_MODE
+    fd = os.open(name, _flags(_STAGE_FLAGS), created, dir_fd=parent_fd)
     try:
         try:
+            if old is not None:
+                take_access(fd, old)
             _write_durably(fd, data)
         finally:
             os.close(fd)
@@ -228,7 +297,10 @@ def stage_workspace_file(root: Path, rel: str, data: bytes) -> str:
     return the new file's name, for :func:`replace_workspace_file`. Missing
     directories on the way are made. The new file is created exclusively,
     under a fresh random name, and never through a link; on any failure it
-    is removed and nothing else has changed."""
+    is removed and nothing else has changed. It gets the permission bits of
+    the file it will replace before any content goes in, with that file's
+    group and owner where the system allows it, and fewer bits when the group
+    cannot be kept; with no file there, ``0644`` less the umask."""
     parent_fd, leaf = _open_parent(root, rel, create=True)
     try:
         return _stage_in(parent_fd, leaf, data)

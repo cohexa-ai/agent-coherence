@@ -35,9 +35,9 @@ from ccs.agent.runtime import CCS_CONTENT_AUDIT_LOG_SCHEMA_VERSION
 from ccs.coordinator.service import CrashRecoveryConfig
 from ccs.core.exceptions import CoherenceDegradedWarning, CoherenceError
 from ccs.core.hashing import compute_content_hash
-from ccs.core.identity import artifact_uuid
+from ccs.core.identity import _artifact_name, artifact_uuid
 from ccs.core.states import MESIState
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, InvalidationSignal
 
 logger = logging.getLogger(__name__)
 
@@ -364,21 +364,25 @@ class CCSStore(BaseStore):
 
         self._ensure_agent_registered(agent_name)
         caller_agent_id = self.core.agent_id_for(agent_name)
+        artifact = self.core.registry.get_artifact(artifact_id)
 
-        signals = self.core.coordinator.delete(
+        self.core.coordinator.delete(
             agent_id=caller_agent_id,
             artifact_id=artifact_id,
             issued_at_tick=tick,
         )
 
-        if signals:
-            peers = [
-                self.core.agent_id_for(n)
-                for n in self.core.agent_names()
-                if n != agent_name
-            ]
-            for signal in signals:
-                self.core.event_bus.publish_invalidation(signal, recipients=peers)
+        # A later put registers the same id, so a copy left in any cache, the
+        # caller's included, would be read as the new item. ``delete`` signals
+        # grant holders only, and a copy can outlive its grant: tell every agent.
+        removal = InvalidationSignal(
+            artifact_id=artifact_id,
+            new_version=artifact.version if artifact is not None else 0,
+            issued_at_tick=tick,
+            issuer_agent_id=caller_agent_id,
+        )
+        everyone = [self.core.agent_id_for(name) for name in self.core.agent_names()]
+        self.core.event_bus.publish_invalidation(removal, recipients=everyone)
 
         self._deleted_ids.add(artifact_id)
         self._artifact_map.pop(scope_key, None)
@@ -598,8 +602,7 @@ class CCSStore(BaseStore):
 
     def _ensure_artifact_registered(self, namespace: tuple[str, ...], key: str) -> uuid.UUID:
         scope = tuple(namespace[1:])
-        scope_str = ":".join(scope)
-        artifact_id = artifact_uuid(scope_str, key)
+        artifact_id = artifact_uuid(scope, key)
         scope_key = (scope, key)
 
         if scope_key in self._artifact_map:
@@ -609,7 +612,7 @@ class CCSStore(BaseStore):
             self._deleted_ids.discard(artifact_id)
 
         self.core.registry.register_artifact(
-            Artifact(id=artifact_id, name=f"{scope_str}:{key}", version=1),
+            Artifact(id=artifact_id, name=_artifact_name(scope, key), version=1),
             "",
         )
         self._artifact_map[scope_key] = artifact_id

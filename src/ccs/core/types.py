@@ -208,7 +208,7 @@ class WorkspaceRegistrationResult:
       registered — ``skipped`` names the hash-identical members — or the
       caller handed no writes): **``commit_all`` was never called** (it raises
       on an empty write-set, by contract);
-    - ``refused`` — the batch was HELD: NOTHING mutated (all-or-nothing) and
+    - ``refused`` — the batch was HELD: NOTHING committed (all-or-nothing) and
       ``refused`` names each failing member's own typed
       :class:`ConflictDetail` (``version_mismatch`` / ``other_holder`` /
       ``stale_read_generation`` — the last is the read-generation fence
@@ -218,7 +218,9 @@ class WorkspaceRegistrationResult:
     (the artifact's current ``content_hash`` equals the write's fingerprint):
     the idempotency filter that makes crash-resumed registration exactly-once
     — a re-run of an already-landed registration re-answers without a second
-    version bump.
+    version bump. No commit invalidates the readers of such a member, so its
+    reads end here unless the member is recorded ``restored``, which ended them:
+    ``signals`` carries those too, under every status.
 
     ``retry_of_own_registration`` (#191) is ``True`` when this controller had
     already claimed the checkpoint's registration before this call — the call
@@ -579,6 +581,19 @@ class InvalidationSignal:
     issuer_agent_id: UUID
     victim_agent_id: UUID | None = None
     victim_state: MESIState | None = None
+
+
+@dataclass(frozen=True)
+class EndedReads:
+    """What ending the reads of one restored file did.
+
+    ``version`` is the file's recorded version, ``None`` when the coordinator
+    has no record of the file; a caller about to write passes it back as
+    ``if_version`` afterwards. ``signals`` names each session whose read ended.
+    """
+
+    version: int | None = None
+    signals: tuple[InvalidationSignal, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -974,7 +989,10 @@ class EffectBeginRefused:
     carries: a member without a registration is found by its path alone, so
     its input deleted and registered again at the same path and version is
     not stale unless the version, or an owner generation the member carries,
-    also moved. Pass the registration the input was read under to see it.
+    also moved. Pass the registration the input was read under to see it. A
+    read of bytes that were not the content of its version reports a
+    registration that names no row, so passing it also refuses that read, from
+    any caller.
     """
 
     reason: str

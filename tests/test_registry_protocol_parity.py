@@ -11,7 +11,7 @@ module pins the WHOLE surface:
 
 - both registries are ``isinstance`` of :class:`RegistryBase`, and the SQLite one
   is additionally ``isinstance`` of :class:`SqliteExtended`;
-- the exact expected method names (55 base + 14 extended) are present + callable
+- the exact expected method names (55 base + 15 extended) are present + callable
   on each registry, and the base **property** members (e.g. ``coordinator_epoch``)
   are present as properties — the callable checks cannot see them, so they are
   pinned separately;
@@ -121,6 +121,7 @@ EXTENDED_ONLY_METHODS = frozenset(
         "peek_preemption_notice",
         "pop_pending_notices",
         "pop_preemption_notice",
+        "record_first_content",
         "record_preemption_notice",
         "resolve_or_register",
         "status_snapshot",

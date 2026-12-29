@@ -1,0 +1,28 @@
+{
+  "name": "policy-track-refuses-a-file-with-a-tag-directive",
+  "description": "tracked.yaml declares a tag handle with a %TAG directive, which a policy file may not do, so it loads as no entries. Both backends answer 400 saying it is not valid YAML, with the same line and column, and write nothing.",
+  "setup": {
+    "files": {
+      ".coherence/tracked.yaml": "%TAG !e! tag:example.com,2000:\n---\n- \"docs/**\"\n"
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/track",
+    "body": {
+      "paths": [
+        "ok.md"
+      ]
+    }
+  },
+  "expected": {
+    "status": 400,
+    "body": {
+      "error": ".coherence/tracked.yaml is not valid YAML, so it loads as no entries; nothing was written. The parser stopped near line 1, column 1: a %TAG directive is not allowed in a policy file. Rewrite it with one entry per line, each a double-quoted string such as - \"*.md\", then retry."
+    }
+  },
+  "backends": [
+    "python",
+    "node"
+  ]
+}

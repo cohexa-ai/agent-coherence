@@ -860,10 +860,36 @@ def load_fixtures(mode: str = "warn_mode") -> list[Fixture]:
 # ----------------------------------------------------------------------
 
 
+def _setup_file_text(rel_path: str, contents: Any) -> str:
+    """A setup file's text: a string as given, or its segments joined."""
+    if isinstance(contents, str):
+        return contents
+    if not isinstance(contents, list):
+        raise ValueError(
+            f"setup file {rel_path!r}: expected a string or a list of "
+            f"[text, repeat] segments, got {type(contents).__name__}"
+        )
+    parts = []
+    for segment in contents:
+        is_pair = isinstance(segment, list) and len(segment) == 2
+        text, repeat = segment if is_pair else (None, None)
+        # bool is an int subclass; True would silently mean a repeat of 1.
+        if not (isinstance(text, str) and type(repeat) is int and repeat >= 1):
+            raise ValueError(
+                f"setup file {rel_path!r}: each segment must be "
+                f"[text (str), repeat (int >= 1)], got {segment!r}"
+            )
+        parts.append(text * repeat)
+    return "".join(parts)
+
+
 def apply_setup(workspace: Path, setup: dict[str, Any]) -> None:
     """Materialize a fixture's ``setup`` block onto a fresh tmp workspace.
 
-    - ``files``: writes named files relative to the workspace root.
+    - ``files``: writes named files relative to the workspace root, as UTF-8.
+      A file's contents are a string, or a list of ``[text, repeat]``
+      segments (``repeat`` an int >= 1) joined in order, so a fixture can
+      state a file past 64 KiB in one line.
     - ``tracked``: writes ``.coherence/tracked.yaml`` with one path per line.
     - ``ignored``: writes ``.coherence/ignored.yaml`` with one path per line.
     - ``strict_mode``: writes ``.coherence/strict_mode.yaml`` with one path
@@ -879,7 +905,7 @@ def apply_setup(workspace: Path, setup: dict[str, Any]) -> None:
     for rel_path, contents in files.items():
         target = workspace / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(contents)
+        target.write_text(_setup_file_text(rel_path, contents), encoding="utf-8")
 
     # YAML loaders for tracked/ignored/strict_mode all accept a top-level
     # list of patterns. Double-quoted, as both coordinators write them: a

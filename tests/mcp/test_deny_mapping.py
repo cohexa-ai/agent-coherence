@@ -20,6 +20,7 @@ import re
 from uuid import UUID
 
 import pytest
+from mcp.types import CallToolResult
 
 import ccs.mcp.deny as deny
 from ccs.core.commit_landing import COMMIT_LANDING_TTL_SEC
@@ -29,6 +30,8 @@ from ccs.core.exceptions import (
     HANDOFF_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
     HANDOFF_UNCONFIRMED_REASONS,
+    HOLD_CONTENT_CLAIM_ABSENT,
+    HOLD_REASONS,
     CallerPrincipalRefused,
     CasRetriesExhausted,
     CasVersionConflict,
@@ -55,8 +58,12 @@ from ccs.mcp.deny import (
     deny_result,
     effect_deny_result,
     effect_refusal_result,
+    effect_unavailable_result,
+    effect_unmanaged_input_result,
+    gate_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
+    read_deny_result,
     write_deny_result,
 )
 
@@ -792,11 +799,28 @@ def test_the_other_holder_terminal_passes_only_a_string_holder(holder):
     json.dumps(sc)
 
 
+def _assert_in_order(text: str, phrases: tuple[str, ...]) -> None:
+    """Every phrase is in ``text``, each after the one before it."""
+    at = 0
+    for phrase in phrases:
+        found = text.find(phrase, at)
+        assert found >= 0, (phrase, text)
+        at = found + len(phrase)
+
+
 def test_a_commits_other_holder_keeps_its_own_row():
     """The same reason on the commit route is a lost race the tool re-derives from,
-    so it carries none of the pre-edit row's words or holder."""
+    so it carries none of the pre-edit row's words or holder. Its own step says
+    to poll ``swg_status``: each resend counts toward ``cas_exhausted``, and a
+    hold can outlast that count by far."""
     sc = deny_result(CasVersionConflict("data/f.txt", 1, 1, reason="other_holder")).structuredContent
-    assert "next_step" not in sc
+    assert (sc["recover"], sc["retryable"]) == ("wait_and_retry", True)
+    _assert_in_order(sc["next_step"], (
+        "Nothing was written", "Do not resend every few seconds", "cas_exhausted", "Poll swg_status, which does not count",
+        "with held not null", "the file the detail names, in any spelling", "Then send this call again", "If 30 minutes pass first",
+        "report to your user or host",
+    ))
+    assert "swg_reacquire" not in sc["next_step"]
     assert "holder_agent_id" not in sc
 
 
@@ -852,6 +876,9 @@ _WRITE_ROWS = {
     ),
     "unrecognized": (CoherenceError("plain prose"), "refuse", "internal_error", "none", False, False),
     "giver": (GiverFenced("data/x", _SUCCESSOR, 3), "refuse", _GIVER_REASON, _GIVER_RECOVER, False, False),
+    "commit-preempted": (
+        CommitPreempted("lost its grant"), "displace", "commit_preempted", "reacquire_and_reconcile", False, False,
+    ),
     "commit-landing": (
         CommitLanding("data/x", 3, 42), "refuse", "commit_landing", "read_then_merge", False, False,
     ),
@@ -890,16 +917,18 @@ def test_every_swg_write_row_names_tools_and_the_release_where_a_grant_may_stand
 
 def test_swg_write_rows_leave_the_shared_rows_as_they_were():
     """The other tools keep the shared table: a commit that may have landed
-    stays ``read_then_retry`` with no next step there (``swg_write_cas`` adds
-    its own, below), a stale view stays bare for ``swg_read``, and the
-    coordinator-failed and unreachable rows keep their words, whatever
-    attribute the exception carries, since only ``write()`` sets them."""
+    stays ``read_then_retry`` there, with a step that reads before it writes
+    (``swg_write_cas`` has its own, below), a stale view stays bare
+    (``swg_read`` adds its own), and the coordinator-failed and unreachable
+    rows keep their words, whatever attribute the exception carries, since
+    only ``write()`` sets them."""
     unconfirmed = deny_result(CommitUnconfirmed("p")).structuredContent
     stale = deny_result(StaleView("p")).structuredContent
     own = deny_result(CoordinatorFailed("p", needs_reacquire=True)).structuredContent
     answered = deny_result(CoordinatorUnreachable("p", answered=True)).structuredContent
 
-    assert (unconfirmed["recover"], "next_step" in unconfirmed) == ("read_then_retry", False)
+    assert unconfirmed["recover"] == "read_then_retry"
+    _assert_in_order(unconfirmed["next_step"], ("Do not send the same call again", "swg_read", "only if it is absent"))
     assert "next_step" not in stale
     assert own["recover"] == "stop_and_report" and "once more" in own["next_step"]
     assert "restart" in answered["next_step"]
@@ -918,6 +947,13 @@ def test_the_answered_row_names_one_retry_and_no_restart():
         assert phrase in words, phrase
 
 
+#: FROZEN: the grant a write took from a coordinator that was only slow.
+_RELEASE_AFTER_A_SLOW_WRITE = (
+    "If swg_status showed that the coordinator was only slow, call swg_release on this path last, before you "
+    "report: this write may have taken its write grant, which no restart then gives back."
+)
+
+
 def test_the_gone_row_adds_the_restart_window_only_on_a_refuse_mode_server():
     """A restarted refuse-mode server can be refused by this run's grants,
     which nothing gives back while the coordinator is gone, for about 10
@@ -933,7 +969,7 @@ def test_the_gone_row_adds_the_restart_window_only_on_a_refuse_mode_server():
         assert "call swg_reacquire on the path first" in words
         assert "If they differ, another agent has written the path since" in words
         assert "Never write your bytes again without that check" in words
-        assert "swg_release cannot reach" in words
+        _assert_in_order(words, (_SETTLE_FIRST, _RELEASE_AFTER_A_SLOW_WRITE, "swg_release cannot reach"))
     for phrase in ("other_holder", "about 10 minutes on this package's coordinator",
                    "up to 30 minutes on the Claude Code plugin's"):
         assert phrase in refuse, phrase
@@ -1066,7 +1102,7 @@ def test_only_swg_write_answers_the_commit_landing_refusal(tool):
     tool that maps a refusal through the shared table fails closed on it.
     Prevents a refusal another tool never meets inheriting a recovery it was
     never reviewed for, such as ``stale_view``'s retryable reacquire."""
-    mapper = deny.write_cas_deny_result if tool == "swg_write_cas" else deny_result
+    mapper = {"swg_write_cas": deny.write_cas_deny_result, "swg_gate": gate_deny_result}.get(tool, deny_result)
 
     sc = mapper(CommitLanding("data/x", 3, 42)).structuredContent
 
@@ -1206,6 +1242,17 @@ def test_every_handoff_refusal_carries_its_recover_verb_and_a_fixed_next_step(re
         )
 
 
+#: FROZEN (never read off the code under test): the step of a failure no row knows.
+_INTERNAL_ERROR_STEP = (
+    "This call failed in a way this server has no recovery for. If it was a swg_read, which changes "
+    "nothing, send it once more after a few seconds. If it was any other call, or that fails too, stop: "
+    "unless the detail says that nothing ran, nothing confirms what the call did, so do not send it "
+    "again, do not write the path by any other route, and take no external action that depended on it, "
+    "until your user or host tells you to go on. Report the detail to them. If the detail of a handoff "
+    "tool says that nothing ran, the path is as it was, and you may go on with your own writes of it."
+)
+
+
 @pytest.mark.parametrize("reason", ["handoff_made_up", None])
 def test_a_refusal_reason_outside_the_vocabulary_fails_closed(reason: str | None) -> None:
     """An unvetted reason never reaches the top level: it answers
@@ -1216,7 +1263,7 @@ def test_a_refusal_reason_outside_the_vocabulary_fails_closed(reason: str | None
 
     for result in (verb, transfer):
         assert (result.structuredContent["reason"], result.structuredContent["recover"]) == ("internal_error", "none")
-        assert "next_step" not in result.structuredContent
+        assert result.structuredContent["next_step"] == _INTERNAL_ERROR_STEP
     [grant] = transfer.structuredContent["grants"]
     assert (grant["reason"], grant["recover"], grant["retryable"]) == (reason, "none", False)
 
@@ -1423,18 +1470,43 @@ def test_the_unconfirmed_begin_step_never_reads_an_outcome_unknown_answer_as_pro
     assert "an earlier begin of the same key that may have fired the effect" in step
 
 
-def test_the_unconfirmed_settle_step_reads_an_admitted_or_stale_probe_as_a_lost_record() -> None:
-    """After a lost settle the effect already fired. A probe begin that is then
-    admitted, or refused stale (only a key with no record can be), means the
-    record was lost: firing on that admission would fire the effect twice."""
+#: FROZEN (never read off the code under test): the next step after a lost settle.
+_UNCONFIRMED_SETTLE_STEP = (
+    "Do not fire the effect again: the coordinator may have recorded this outcome, and this "
+    "answer cannot tell. If an earlier settle of this key also answered commit_unconfirmed, stop "
+    "here: do not begin or settle the key again, and report the key and the outcome you sent to "
+    "your user or host. Call swg_effect_begin with the same key, payload and basis, and follow "
+    "these rules over that answer's own next step or text. If it is refused with state confirmed "
+    "or rejected, a settle landed: compare that state with the outcome you sent. If they match, "
+    "your outcome is recorded: a confirmed step is done, and a rejected one, if it should still "
+    "happen, is begun under its next retry key: the effect's first key plus /2 for the first "
+    "retry, then /3 (if that key is over 255 bytes, or is refused effect_input_invalid with "
+    "input=key, report it and never shorten it). If they differ, another caller of this server or a "
+    "reconciler may have "
+    "settled the key: do not settle again, do not fire under this key or any other, and report "
+    "the key and both outcomes to your user or host. If it is refused effect_outcome_unknown, no "
+    "settle has landed yet: settle the key again with the outcome you sent, but if that outcome "
+    "is rejected and another caller of this server may hold the key, report the key instead. If "
+    "that begin is admitted instead, or refused effect_basis_stale, the key's record was lost: "
+    "whichever outcome you sent, do not fire it again, and do not begin the key again or under a "
+    "new key. Settle an admitted key with the outcome you already know, and report the key to "
+    "your user or host. If that begin answers commit_unconfirmed again, do not fire and do not "
+    "call it again: report the key. One rule comes before these, for a rejected outcome you sent "
+    "that is recorded, or whose key's record was lost, when the begin that admitted the key before your "
+    "settle answered durable=false: begin no key, a retry key included, until your user or host "
+    "says that the store is fixed, and then begin the effect's first key."
+)
+
+
+def test_the_unconfirmed_settle_step_compares_the_outcomes_stops_a_second_loss_and_reads_a_lost_record() -> None:
+    """Whole, so each answer of the probe begin has one instruction. A settled
+    state is compared with the outcome sent, since another caller of this
+    server may have settled the key otherwise; a second lost settle stops; a
+    probe that is admitted, or refused stale (only a key with no record can
+    be), means the record was lost, so firing on it would fire twice."""
     step = effect_deny_result(CommitUnconfirmed("may have landed"), "settle").structuredContent["next_step"]
 
-    assert (
-        "If that begin is admitted instead, or refused effect_basis_stale, the key's record was "
-        "lost after your effect fired"
-    ) in step
-    assert "do not fire it again, and do not begin the key again or under a new key" in step
-    assert "Settle an admitted key with the outcome you already know" in step
+    assert step == _UNCONFIRMED_SETTLE_STEP
 
 
 @pytest.mark.parametrize("verb", ["begin", "settle"])
@@ -1444,6 +1516,39 @@ def test_a_second_lost_answer_stops_instead_of_retrying_again(verb: str) -> None
     step = effect_deny_result(CommitUnconfirmed("may have landed"), verb).structuredContent["next_step"]
 
     assert "answers commit_unconfirmed again, do not fire and do not call it again" in step
+
+
+#: FROZEN (never read off the code under test): the effect_outcome_unknown next step.
+_OUTCOME_UNKNOWN_STEP = (
+    "Do not fire the effect, do not begin this key again until you are told that it is settled, "
+    "and do not change the key: an earlier begin of this key may have fired, and its outcome is "
+    "unknown until the key is settled. That "
+    "you have not fired it does not show that nobody has: another caller of this server, or "
+    "another attempt of this session, may hold the key and be firing it now. Find out from the "
+    "outside system whether that effect happened. When another caller of this server may hold the "
+    "key, do not settle it, although this server would accept that settle: report the key instead. "
+    "Otherwise record what you found with swg_effect_settle: confirmed if it happened, rejected "
+    "only if it did not happen and cannot still happen, with the text that showed it. Only once "
+    "that settle answers state=rejected, if the step should still happen, begin it under its next "
+    "retry key: the effect's first key plus /2 for the first retry, then /3 (if that key is over "
+    "255 bytes, or is refused effect_input_invalid with input=key, report it and never shorten it). "
+    "That settle is "
+    "refused with effect_not_owner when another session began the key, which may be firing it "
+    "now, and with effect_reconciler_only when the coordinator names a reconciler; then, or if "
+    "you cannot tell whether it happened or may still happen, stop and report the key to your "
+    "user or host, say whether you fired it, and do not fire the effect under this key or any "
+    "other."
+)
+
+
+def test_the_outcome_unknown_step_names_another_caller_and_ends_in_report_and_do_not_fire() -> None:
+    """Whole, since a clause added inside it can reverse it. Every caller of
+    one server shares an owner, so the step says that another caller may be
+    firing the key, that the server would take a settle the agent must not
+    send, and that a retry key is only for a settle that answered."""
+    step = effect_refusal_result("effect_outcome_unknown", "d", {}).structuredContent["next_step"]
+
+    assert step == _OUTCOME_UNKNOWN_STEP
 
 
 def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
@@ -1456,12 +1561,155 @@ def test_the_outcome_unknown_row_settles_rejected_only_when_the_effect_cannot_st
     assert "or may still happen, stop and report" in step
 
 
+#: FROZEN (never read off the code under test): the effect_key_rejected next step.
+_KEY_REJECTED_STEP = (
+    "Do not fire the effect under this key: its record says that effect did not happen (state "
+    "rejected), and the key stays spent. If you fired it and have not found, or been told by your "
+    "user or host, that it did not happen and cannot still happen (a timeout is not proof), that "
+    "record may be wrong: do not fire it again under any key, and report the key to your user or "
+    "host. Otherwise, if the step should still happen, begin it under a new key, its next retry "
+    "key: the effect's first key plus /2 for the first retry, then /3, as in "
+    "billing/invoice-0042/charge/2. If that key is over 255 bytes, or its begin is refused "
+    "effect_input_invalid with input=key, do not shorten it, whatever that refusal says: report the "
+    "key to your user or host. Never make up a key or count your own calls, so that two agents "
+    "retrying one step reach one key. If that begin is refused in any other way, follow that "
+    "refusal: only another effect_key_rejected, or that refusal's own step, moves the retry to the "
+    "next number."
+)
+
+
+def test_the_key_rejected_step_gives_the_retry_key_and_stops_an_agent_that_fired() -> None:
+    """A retry key two agents spell differently is two keys, and the effect
+    fires twice, so the step spells it out. An agent that fired and meets a
+    ``rejected`` it did not write must not retry on that record alone: another
+    caller of this server may have settled the key too early. Being told that
+    the effect did not happen releases it, as when a reconciler settled the
+    key; a call that timed out does not, since its effect may still land."""
+    step = effect_refusal_result("effect_key_rejected", "d", {}).structuredContent["next_step"]
+
+    assert step == _KEY_REJECTED_STEP
+
+
+#: FROZEN (never read off the code under test): the effect_reconciler_only next step.
+_RECONCILER_ONLY_STEP = (
+    "Nothing changed: this coordinator names a reconciler, and only the reconciler settles "
+    "keys, the ones this session began included. Do not fire the effect, under this key or any "
+    "other, and do not begin "
+    "the key again until you are told that it is settled, and then fire only as that begin "
+    "answers; report the key, and what you know of its "
+    "outcome, to your user or host so that the reconciler settles it."
+)
+
+
+def test_the_reconciler_only_step_lets_the_agent_read_the_key_once_it_is_settled() -> None:
+    """Beginning a settled key again is how an agent learns its outcome, and
+    so whether a retry key is due. A ban with no end leaves it to stop for good
+    or to begin the retry key unasked, which the coordinator admits even after
+    a ``confirmed`` settle."""
+    step = effect_refusal_result("effect_reconciler_only", "d", {}).structuredContent["next_step"]
+
+    assert step == _RECONCILER_ONLY_STEP
+
+
 def test_the_payload_mismatch_row_says_no_key_may_repeat_the_step_before_it_names_a_new_key() -> None:
     step = effect_refusal_result("effect_payload_mismatch", "d", {}).structuredContent["next_step"]
 
     assert step.startswith("Do not fire the effect")
     assert step.index("must not fire under any key") < step.index("takes a new key")
     assert "with state confirmed that step is done" in step
+
+
+#: FROZEN (never read off the code under test): the effect_input_invalid next step.
+_INPUT_INVALID_STEP = (
+    "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
+    "and send the call again, except a key that is a retry key (/2, /3) or one you were given: do "
+    "not change that key, do not fire, and report it to your user or host. Fire the effect only "
+    "when a begin answers state unknown and durable=true and you have not fired it yet."
+)
+
+#: FROZEN (never read off the code under test): the next step after a lost begin.
+_UNCONFIRMED_BEGIN_STEP = (
+    "Do not fire the effect on this answer: the coordinator may have recorded the key, and "
+    "this answer cannot tell. Call swg_effect_begin again with the same key, payload and "
+    "basis. If that begin is admitted (an answer with durable and no reason), this "
+    "coordinator held no record of the key. Fire the effect only if that answer says "
+    "durable=true and you have not fired it yet; on durable=false do not fire: look for the "
+    "effect at its target first, then settle or report the key as that answer says. If it is "
+    "refused, follow that refusal's own "
+    "next step, effect_outcome_unknown included: a refusal that carries the key's state answers "
+    "from the key's record, which cannot tell this begin from an earlier begin of the same key "
+    "that may have fired the effect. If that begin answers commit_unconfirmed again, do not "
+    "fire and do not call it again: report the key to your user or host."
+)
+
+
+def _input_invalid_step(verb: str) -> str:
+    """The step an agent gets: an input outside its bounds reaches it only as
+    a raise, which a begin and a settle each answer."""
+    return effect_deny_result(EffectInputInvalid("basis", "d"), verb).structuredContent["next_step"]
+
+
+def _unconfirmed_begin_step() -> str:
+    return effect_deny_result(CommitUnconfirmed("may have landed"), "begin").structuredContent["next_step"]
+
+
+#: FROZEN (never read off the code under test): a settle's own step for the
+#: same row. The effect has fired by then, so the begin's last sentence, which
+#: says when to fire, does not fit it.
+_SETTLE_INPUT_INVALID_STEP = (
+    "This settle recorded nothing: the input this answer names is outside its bounds. Do not fire the "
+    "effect again. Fix that input and send the settle again: settled_as is confirmed if the effect "
+    "happened, or rejected only if it did not happen and cannot still happen, and key is the exact key "
+    "your swg_effect_begin admitted. If you cannot tell whether it happened, do not settle it: report "
+    "the key to your user or host."
+)
+#: FROZEN (never read off the code under test): a begin's step for a basis
+#: input at version 0.
+_UNMANAGED_INPUT_STEP = (
+    "Do not fire the effect: nothing was recorded. If no swg_read returned this version 0, swg_read the "
+    "path, decide again from what it returns, and begin again with that. An input that swg_read returned "
+    "at version 0 is not managed, so the coordinator does not check it and no begin accepts it. Do not change its version, "
+    "and do not leave it out on your own: report it to your user or host, and send the begin again "
+    "without it only if they say so. An empty basis is refused, so if it is your only input, ask them which managed file to "
+    "swg_read and pass instead."
+)
+
+
+def test_the_input_invalid_and_lost_begin_next_steps_are_these_exact_texts() -> None:
+    row = effect_refusal_result("effect_input_invalid", "d", {}).structuredContent["next_step"]
+
+    assert (_input_invalid_step("begin"), row) == (_INPUT_INVALID_STEP, _INPUT_INVALID_STEP)
+    assert _input_invalid_step("settle") == _SETTLE_INPUT_INVALID_STEP
+    assert _unconfirmed_begin_step() == _UNCONFIRMED_BEGIN_STEP
+
+
+def test_an_unmanaged_input_keeps_the_input_row_and_gets_its_own_step() -> None:
+    """The row's own step says to fix the input and send the call again. A
+    reader who obeys it changes the version or drops the input, and the begin
+    is then admitted on a decision nobody checked."""
+    body = effect_unmanaged_input_result("basis member 0").structuredContent
+
+    assert (body["reason"], body["recover"], body["retryable"]) == ("effect_input_invalid", "fix_input", False)
+    assert (body["input"], body["next_step"]) == ("basis", _UNMANAGED_INPUT_STEP)
+
+
+def test_the_input_invalid_step_fires_only_on_a_durable_begin() -> None:
+    """A coordinator whose records do not survive a restart answers every
+    begin ``durable=false``. A step that let the agent fire on any begin
+    answering state unknown would fire under a record a restart may lose."""
+    step = _input_invalid_step("begin")
+
+    assert "Fire the effect only when a begin answers state unknown and durable=true" in step
+    assert "and you have not fired it yet" in step
+
+
+def test_the_lost_begin_step_fires_only_on_durable_true_and_looks_at_the_target_on_durable_false() -> None:
+    """The step states the firing rule itself rather than pointing at the
+    begin's answer or description, so it holds whatever those say."""
+    step = _unconfirmed_begin_step()
+
+    assert "Fire the effect only if that answer says durable=true and you have not fired it yet" in step
+    assert "on durable=false do not fire: look for the effect at its target first" in step
 
 
 @pytest.mark.parametrize("reason", sorted(_EFFECT_RECOVER))
@@ -1471,3 +1719,390 @@ def test_no_effect_row_tells_the_agent_to_fire(reason: str) -> None:
     step = effect_refusal_result(reason, "d", {}).structuredContent["next_step"]
 
     assert step.startswith(("Do not fire", "Nothing changed", "Nothing was recorded")), step
+
+
+#: FROZEN: how the step of any refusal a begin or settle shares with the other
+#: tools opens. Such a refusal's own row says nothing of the effect.
+_EFFECT_LEADS = {
+    "begin": "Do not fire the effect: this swg_effect_begin was not admitted. Do not change the key",
+    "settle": "Do not fire the effect again, and do not take its outcome as recorded. Name the key",
+}
+_SHARED_REFUSALS = {
+    "coordinator-gone": CoordinatorUnreachable("gone"),
+    "coordinator-failed": CoordinatorFailed("failed"),
+    "principal-settled": _principal_refusal("caller_principal_foreign"),
+    "principal-unsettled": _unsettled_principal_refusal("caller_principal_absent"),
+    "path-refused": WorkspacePathRefused(sorted(_WORKSPACE_KINDS)[0]),
+    "unrecognized": CoherenceError("plain prose"),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_EFFECT_LEADS))
+@pytest.mark.parametrize("exc", _SHARED_REFUSALS.values(), ids=_SHARED_REFUSALS.keys())
+def test_a_shared_refusal_tells_an_effect_tool_not_to_fire_and_other_tools_what_it_told_them(
+    exc: CoherenceError, verb: str
+) -> None:
+    """The flags and detail stay the shared row's, the step opens with the
+    effect, and the row's own step, when it has one, follows it whole, except
+    where the effect tool has one of its own. A coordinator that never
+    answered must not leave an agent that knows only this answer free to
+    fire."""
+    shared = deny_result(exc).structuredContent
+    result = effect_deny_result(exc, verb)
+    body = result.structuredContent
+
+    assert {**body, "next_step": None} == {**shared, "next_step": None}
+    assert body["next_step"].startswith(_EFFECT_LEADS[verb])
+    if (type(exc), verb) != (CoordinatorUnreachable, "settle") and not shared["recover"] == "restart_session":
+        assert body["next_step"].endswith(shared.get("next_step", ""))
+    assert [item.text for item in result.content] == [str(exc), body["next_step"]]
+    assert _EFFECT_LEADS[verb] not in shared.get("next_step", "")
+
+
+@pytest.mark.parametrize("verb", sorted(_EFFECT_LEADS))
+def test_an_unattached_server_tells_an_effect_tool_not_to_fire(verb: str) -> None:
+    shared = coordinator_unavailable_result("d").structuredContent
+    body = effect_unavailable_result("d", verb).structuredContent
+
+    assert {**body, "next_step": None} == {**shared, "next_step": None}
+    _assert_in_order(body["next_step"], (_EFFECT_LEADS[verb], f"send the same {verb} again later", "report it"))
+
+
+def test_a_restarted_session_is_not_offered_as_a_way_to_settle() -> None:
+    """Only the session that began a key settles it, so the begin's "only a
+    new server session can" would be false of a settle."""
+    settled = _principal_refusal("caller_principal_claimed")
+
+    assert "only a new server session can" in effect_deny_result(settled, "begin").structuredContent["next_step"]
+    assert "a new one cannot either" in effect_deny_result(settled, "settle").structuredContent["next_step"]
+
+
+def _held(cause: str) -> StaleView:
+    """A gate's hold, which carries its cause on the instance."""
+    held = StaleView("p")
+    held.hold_cause = cause
+    return held
+
+
+#: FROZEN: what a restart does to the effect keys, in every refusal that ends
+#: in one. A key that was itself refused is not among them, and the ban ends.
+_KEYS_A_RESTART_STRANDS = (
+    "The restarted server cannot settle an effect key this one began: name in the report each key whose begin "
+    "here was admitted, was never answered, or answered that the coordinator may have recorded it, and that "
+    "you have not settled, whether you fired it and what you know of its outcome. Say there too that other "
+    "callers of this server may have begun keys, and that after the restart only a reconciler they name can "
+    "settle such a key. Do not fire its effect, under any key, until you are told that it is settled (or, if "
+    "its begin answered durable=false, that the store is fixed, or, if its begin was never admitted, that the "
+    "coordinator has no record of it), and then only as a new begin of the key answers."
+)
+#: FROZEN: the settle that goes before it, and what its answer can show.
+_SETTLE_FIRST = (
+    "Before you report, call swg_effect_settle once for each effect key whose begin here was admitted and "
+    "that you have not settled, if you know its outcome, no answer told you not to settle it again, and no "
+    "other caller of this server may hold it: a coordinator that was only slow still records it, and one that "
+    "is gone changes nothing. Then, whatever those settles answer, and with no key to settle too, call swg_status: if it answers coordinator=on and a "
+    "per_path that is not null, the coordinator was only slow: report that, and that no restart is needed for it, since a restart would "
+    "strand the other callers' keys. Never fire under a key you settled after durable=true."
+)
+#: FROZEN: the same check in a settle's own refusal. That settle was never sent.
+_SETTLE_ONCE_MORE_IF_SLOW = (
+    "Before you report, call swg_status: if it answers coordinator=on and a per_path that is not null, the "
+    "coordinator was only slow: send this settle once more, unless you already have, and follow its answer; if "
+    "it is refused this way again, report the key. Report too that no restart is needed for it, since a restart "
+    "would strand the keys this server began."
+)
+_RESTARTS = {
+    "coordinator-gone": CoordinatorUnreachable("gone"),
+    "principal-settled": _principal_refusal("caller_principal_foreign"),
+}
+
+
+@pytest.mark.parametrize("mapper", [
+    deny_result, read_deny_result, gate_deny_result, deny.write_cas_deny_result,
+    lambda exc: write_deny_result(exc, "refuse"), lambda exc: write_deny_result(exc, "displace"),
+    lambda exc: effect_deny_result(exc, "begin"), lambda exc: effect_deny_result(exc, "settle"),
+], ids=["shared", "read", "gate", "write-cas", "write-refuse", "write-displace", "begin", "settle"])
+@pytest.mark.parametrize("exc", _RESTARTS.values(), ids=_RESTARTS.keys())
+def test_every_refusal_that_ends_in_a_restart_says_which_keys_it_strands(exc, mapper) -> None:
+    """The restarted server cannot settle a key this one began. Without these
+    words the agent reports only the restart, and every open key waits for a
+    reconciler nobody was asked for."""
+    step = mapper(exc).structuredContent["next_step"]
+
+    assert step.count(_KEYS_A_RESTART_STRANDS) == 1
+
+
+def test_a_settle_goes_before_the_restart_except_where_it_cannot_help() -> None:
+    """A coordinator that was only slow still records a settle. A refused
+    settle asks for no other one, which would send the agent round again for
+    the same key, and a refused session can settle nothing."""
+    gone, refused = _RESTARTS.values()
+
+    for result in (
+        deny_result(gone), gate_deny_result(gone), effect_deny_result(gone, "begin"), read_deny_result(gone),
+        deny.write_cas_deny_result(gone), write_deny_result(gone, "refuse"), write_deny_result(gone, "displace"),
+    ):
+        step = result.structuredContent["next_step"]
+        _assert_in_order(step, ("they must restart this MCP server", _SETTLE_FIRST, _KEYS_A_RESTART_STRANDS))
+    for result in (effect_deny_result(gone, "settle"), deny_result(refused), effect_deny_result(refused, "begin")):
+        assert result.structuredContent["next_step"].count("call swg_effect_settle") == 0
+
+
+def test_a_settle_refused_before_a_restart_still_says_to_stop_and_report() -> None:
+    """These steps leave out the settle, not the stop: without it the agent
+    reads that a restarted server cannot settle the key, and nobody restarts."""
+    gone, refused = _RESTARTS.values()
+
+    _assert_in_order(effect_deny_result(gone, "settle").structuredContent["next_step"], (
+        "Stop: this server got no usable answer", "Do not write the managed files by any other route",
+        "they must restart this MCP server", _SETTLE_ONCE_MORE_IF_SLOW, _KEYS_A_RESTART_STRANDS,
+    ))
+    for verb in ("begin", "settle"):
+        assert "report it to your user or host" in effect_deny_result(refused, verb).structuredContent["next_step"]
+
+
+def _shown(result: CallToolResult) -> list[str]:
+    """What a host that shows only text gives the agent."""
+    return [item.text for item in result.content]
+
+
+#: FROZEN: the step of a session the coordinator refuses.
+_PRINCIPAL_REFUSED_STEP = (
+    "Stop: the coordinator refuses this server session, so none of its writes or effect calls is recorded any "
+    "more, whichever caller makes it, a swg_effect_settle included. Do not write the managed files by any "
+    "other route. Report to your user or host that they must restart this MCP server. The restarted server "
+    "cannot settle an effect key this one began: name in the report each key whose begin here was admitted, "
+    "was never answered, or answered that the coordinator may have recorded it, and that you have not "
+    "settled, whether you fired it and what you know of its outcome. Say there too that other callers of this "
+    "server may have begun keys, and that after the restart only a reconciler they name can settle such a "
+    "key. Do not fire its effect, under any key, until you are told that it is settled (or, if its begin "
+    "answered durable=false, that the store is fixed, or, if its begin was never admitted, that the "
+    "coordinator has no record of it), and then only as a new begin of the key answers. The restart does not "
+    "give back a write grant this server holds: it stays until the coordinator takes it back. If the detail "
+    "says that a write's bytes are on disk, then once the server is back call swg_reacquire on that path "
+    "first, build from the bytes it returns, and swg_write that, even if your change is already in them, "
+    "since that records them."
+)
+
+
+def test_a_refused_session_answers_a_stop_with_its_write_grant_and_its_bytes_on_disk() -> None:
+    result = deny_result(_principal_refusal("caller_principal_foreign"))
+    body = result.structuredContent
+
+    assert (body["recover"], body["retryable"]) == ("restart_session", False)
+    assert body["next_step"] == _PRINCIPAL_REFUSED_STEP
+    assert _shown(result) == [body["detail"], body["next_step"]]
+
+
+#: FROZEN: what both steps of a refused swg_gate say of a key begun before it.
+_UNFIRED_KEY_RULE = (
+    " If you began an effect key for this action, its begin answered durable=true and you have not fired it, "
+    "then, unless another caller of this server may hold it, settle it rejected when you stop, decide not to "
+    "act, or would now send another payload. Never fire under it once settled: to act after all, begin its "
+    "next retry key once that settle answers state=rejected."
+)
+#: FROZEN: the step of a refused swg_gate.
+_GATE_STALE_STEP = (
+    "Do not take the external action, and do not start with swg_reacquire, whatever recover and the detail "
+    "say. First swg_read every file you decided from, not only this one. If a read is refused, follow its "
+    "next_step; if it has none (file_not_found: no file is at that path), do not take the action, and report "
+    "it. Only if a read returned owner_generation=null, call swg_reacquire once, on one of the files. After "
+    "any swg_reacquire or swg_write_cas, swg_read every file again before you gate: either ends the earlier "
+    "reads of the other files, for every caller of this server, so never recover the files one at a time. "
+    "Then decide again from those bytes. If you still want to act, call swg_gate for each file with the "
+    "version and owner_generation its last read returned, and act only when every one answers proceed. If "
+    "swg_gate refuses a fourth round with this step too, stop: do not take the action, and report to your "
+    "user or host which files keep being refused." + _UNFIRED_KEY_RULE
+)
+#: FROZEN: the step of a swg_gate held on a file with no recorded content.
+_GATE_UNRECORDED_STEP = (
+    "Do not take the external action: the coordinator records no content for this file, so nothing confirms "
+    "it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one swg_write does. If "
+    "swg_gate refused other files too, follow this step before theirs: it ends by reading every file again. "
+    "First call swg_status. If it shows the file held_by another_agent, an edit of it is open and its commit "
+    "records the content: do not write the file, which would take it from that edit. Wait about a minute, "
+    "swg_reacquire the path and go on from the swg_read below; if this hold comes back, start again from the "
+    "swg_status, and after 30 minutes of that stop and report it. If no other agent holds the file, go on "
+    "now. Call swg_reacquire on the path and check that what it returns is what the file should hold. If it "
+    "is not, if you cannot tell, if you may not write the file, or if you cannot send its whole content back "
+    "unchanged, stop and report it to your user or host. Otherwise swg_write exactly what it returned, once, "
+    "and swg_release the path. Then swg_read every file you decided from, decide again, and call swg_gate on "
+    "each with the values that read returned; act only when every one answers proceed. If the read "
+    "of this file is still refused after about a minute, start again from the swg_status. If the read of another "
+    "file is, swg_reacquire that file, swg_write what it returns, or your change merged into it, and swg_read "
+    "every file again. If a read is refused with no next_step (file_not_found: no file is at that path), do not "
+    "take the action, and report it." + _UNFIRED_KEY_RULE
+)
+
+
+def test_a_refused_gate_reads_every_input_before_it_reacquires() -> None:
+    """The shared row says to reacquire, which ends the reads of the other
+    inputs. Only the step differs: the reason, the verb and the flag stay."""
+    shared, body = (f(StaleView("p")).structuredContent for f in (deny_result, gate_deny_result))
+
+    assert body == {**shared, "next_step": _GATE_STALE_STEP}
+
+
+@pytest.mark.parametrize("cause", sorted(HOLD_REASONS))
+def test_each_hold_of_the_gate_gets_the_one_step_that_clears_it(cause: str) -> None:
+    """A write is what records content, and no other cause needs one: the
+    other step would write a file nobody asked to change."""
+    shared, body = (f(_held(cause)).structuredContent for f in (deny_result, gate_deny_result))
+    unrecorded = {"retryable": False, "next_step": _GATE_UNRECORDED_STEP}
+
+    own = unrecorded if cause == HOLD_CONTENT_CLAIM_ABSENT else {"next_step": _GATE_STALE_STEP}
+    assert body == {**shared, **own}
+    assert _shown(gate_deny_result(_held(cause))) == [body["detail"], body["next_step"]]
+
+
+def test_the_gates_two_steps_order_no_opposite_acts_when_both_come_in_one_round() -> None:
+    """One opens with "do not start with swg_reacquire" and the other needs it
+    for the file with no recorded content. That one says it goes first, and
+    each sends the agent to read every input before it gates."""
+    assert "do not start with swg_reacquire" in _GATE_STALE_STEP
+    _assert_in_order(_GATE_UNRECORDED_STEP, (
+        "If swg_gate refused other files too, follow this step before theirs", "Call swg_reacquire on the path",
+        "swg_read every file you decided from", "call swg_gate on each", "act only when every one answers proceed",
+    ))
+    _assert_in_order(_GATE_STALE_STEP, (
+        "swg_read every file again before you gate", "call swg_gate for each file", "only when every one answers proceed",
+    ))
+
+
+def test_only_an_exact_stale_view_gets_the_gates_own_step() -> None:
+
+    class _Narrower(StaleView):
+        pass
+
+    for exc in (_Narrower("p"), CoordinatorUnreachable("p"), GiverFenced("data/x", _SUCCESSOR, 3)):
+        assert gate_deny_result(exc).structuredContent == deny_result(exc).structuredContent
+
+
+#: FROZEN: the steps of a reworded payload and of a key another session began.
+_PAYLOAD_MISMATCH_STEP = (
+    "Do not fire the effect: this key is already settled, with the state this answer carries, and was begun "
+    "with another payload, for another effect or for this one in other words. Other words alone do not make "
+    "it another effect. If the state is rejected, and you have the exact payload the key was begun with, for "
+    "this same effect and this same date or release, begin this key again with that payload, once, and follow "
+    "that answer unless it is this one again. That resend only finds the key's record: under a retry key pass "
+    "the payload you decide on now, from inputs you have just read. Otherwise, if what you were about to fire "
+    "repeats the step the key was begun for, it must not fire under any key: with state confirmed that step "
+    "is done, and with state rejected stop and report the key to your user or host. Report it too if you "
+    "cannot tell whether it repeats that step: two effects given one key by mistake answer the same, and a "
+    "retry key begun for one of them is then lost to the other. Only once they say that the rejected record "
+    "is of this same effect, and that it did not happen and cannot still happen, begin it under its next "
+    "retry key: the effect's first key plus /2 for the first retry, then /3 (if that key is over 255 bytes, "
+    "or is refused effect_input_invalid with input=key, report it and never shorten it). Only an effect that "
+    "is not a repeat of that step takes a new key."
+)
+_NOT_OWNER_STEP = (
+    "Nothing changed: only the session that began this key settles it, and this is another session. If the "
+    "state this answer carries is confirmed or rejected, the key is settled already: if that is not the "
+    "outcome you sent, do not fire its effect, and report the key and both outcomes to your user or host. If "
+    "the state is unknown, do not settle the key from here, and do not fire its effect, under this key or any "
+    "other, until you are told that it is settled, and then only as a new begin of the key answers: report "
+    "the key, whether you fired it and what you know of its outcome to your user or host. A restarted server "
+    "is another session too: if this server began the key before it restarted, say so, and that only a "
+    "reconciler they name can settle it then."
+)
+
+
+@pytest.mark.parametrize("reason, step", [
+    ("effect_payload_mismatch", _PAYLOAD_MISMATCH_STEP), ("effect_not_owner", _NOT_OWNER_STEP),
+], ids=["mismatch", "owner"])
+def test_a_key_that_is_not_this_callers_to_fire_answers_its_whole_step(reason: str, step: str) -> None:
+    """Pinned whole: each has an end, a condition on it and a person who
+    decides, and a sentence lost from either fires twice or stops for good."""
+    assert effect_refusal_result(reason, "d", {}).structuredContent["next_step"] == step
+
+
+#: FROZEN: the acts each step orders, in the order it orders them.
+_STEPS_IN_ORDER = {
+    "a preempted write reports the loss before it records": (
+        deny_result(CommitPreempted("p")),
+        ("Do not send this write again yet", "swg_reacquire", "look for your change", "If your change is not in it",
+         "If your change is in it, even beside newer changes", "may be lost", "then swg_write"),
+    ),
+    "a wedged compare-and-swap waits, then reacquires and writes": (
+        deny_result(ViewWedged("p")),
+        ("Nothing was written", "swg_read it, again for up to about a minute", "swg_write_cas at the version",
+         "still refused", "call swg_reacquire", "swg_write that once",
+         "answers view_wedged again, do not swg_write: start again from the swg_read", "stop and report"),
+    ),
+    "too many conflicts stop every route": (
+        deny.cas_exhausted_result("p"),
+        ("Stop: nothing was written", "Do not send it again", "swg_write included", "Report", "start from a new swg_read"),
+    ),
+    "a refused read waits before it reacquires": (
+        read_deny_result(StaleView("p")),
+        ("No content was returned", "Do not write the path yet", "do not call swg_reacquire yet", "swg_read again",
+         "still refused", "call swg_reacquire", "swg_write what it returns"),
+    ),
+    "a gate held on unrecorded content checks the bytes before it records them": (
+        gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)),
+        ("Do not take the external action", "First call swg_status", "held_by another_agent", "do not write the file",
+         "Wait about a minute", "stop and report it", "If no other agent holds the file", "Call swg_reacquire",
+         "check that what it returns", "cannot send its whole content back unchanged", "stop and report",
+         "swg_write exactly what it returned, once", "swg_release", "swg_read every file you decided from",
+         "decide again", "call swg_gate on each", "still refused", "start again from the swg_status"),
+    ),
+}
+
+
+@pytest.mark.parametrize("result, phrases", _STEPS_IN_ORDER.values(), ids=_STEPS_IN_ORDER.keys())
+def test_each_step_orders_its_acts_so_that_no_change_is_lost_unseen(result, phrases) -> None:
+    """A step whose acts change places loses an update: a write before the
+    read it must build on, or a record made before the loss is reported."""
+    _assert_in_order(result.structuredContent["next_step"], phrases)
+
+
+def _steps_that_send_to_a_read() -> dict[str, str]:
+    """Every next step of the deny module that names ``swg_read``, by a name for it."""
+    named = {name: value for name, value in vars(deny).items() if name.endswith("_NEXT_STEP")}
+    for table in ("HANDOFF_REFUSALS", "HANDOFF_UNCONFIRMED_NEXT_STEPS", "EFFECT_REFUSALS"):
+        for key, value in getattr(deny, table).items():
+            named[f"{table} {key}"] = value if isinstance(value, str) else value.next_step
+    return {name: step for name, step in named.items() if step and "swg_read" in step}
+
+
+def test_a_refused_read_yields_only_to_the_steps_that_say_what_to_do_about_it() -> None:
+    """The refused read's own step says which sender goes before it by two
+    words, so each step with one of them has to end well on a refused read:
+    it says what ``stale_view`` means there, or it takes its answer from
+    ``swg_status``. The other senders only say to read, and yielding to one of
+    those reads forever. The step's own swg_write would complete a handoff its
+    agent was declining."""
+    assert "names stale_view or swg_status, follow that one instead" in deny.READ_STALE_VIEW_NEXT_STEP
+    winners = {
+        name for name, step in _steps_that_send_to_a_read().items() if "stale_view" in step or "swg_status" in step
+    }
+
+    assert winners - {"READ_STALE_VIEW_NEXT_STEP"} == {
+        "COMMIT_LANDING_NEXT_STEP", "WRITE_CAS_UNCONFIRMED_NEXT_STEP", "WRITE_CAS_IO_ERROR_NEXT_STEP",
+        "GATE_CONTENT_NOT_RECORDED_NEXT_STEP", "HANDOFF_REFUSALS handoff_not_held",
+        *(f"HANDOFF_UNCONFIRMED_NEXT_STEPS {verb}" for verb in ("transfer", "accept", "decline", "withdraw")),
+    }
+
+
+def test_only_a_hold_on_unrecorded_content_is_not_retryable() -> None:
+    """The same call answers the same there. Every other hold keeps the shared
+    row's flags, and every other refusal of ``swg_gate`` its whole row."""
+    for cause in sorted(HOLD_REASONS - {HOLD_CONTENT_CLAIM_ABSENT}):
+        assert {**gate_deny_result(_held(cause)).structuredContent, "next_step": None} == {
+            **deny_result(_held(cause)).structuredContent, "next_step": None,
+        }
+    for exc in (CoordinatorUnreachable("p"), GiverFenced("data/x", _SUCCESSOR, 3)):
+        assert gate_deny_result(exc).structuredContent == deny_result(exc).structuredContent
+    held = gate_deny_result(_held(HOLD_CONTENT_CLAIM_ABSENT)).structuredContent
+    assert (held["reason"], held["recover"], held["retryable"]) == ("stale_view", "reacquire", False)
+
+
+def test_only_an_exact_stale_view_gets_the_reads_own_step() -> None:
+    """Every other refusal of ``swg_read`` answers as the shared table does."""
+
+    class _Narrower(StaleView):
+        pass
+
+    for exc in (_Narrower("p"), CoordinatorUnreachable("p"), GiverFenced("data/x", _SUCCESSOR, 3)):
+        assert read_deny_result(exc).structuredContent == deny_result(exc).structuredContent
+    assert "next_step" not in deny_result(StaleView("p")).structuredContent

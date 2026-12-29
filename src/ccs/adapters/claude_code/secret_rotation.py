@@ -8,23 +8,45 @@ when it starts. :func:`rotate_secret` writes a new key while no coordinator
 serves the workspace, so the next coordinator to start accepts only the new
 key. It never stops, restarts or signals a coordinator: while one serves, it
 refuses with :class:`~ccs.core.exceptions.SecretRotationRefused`, naming the
-process and the step that stops it.
+step that stops it.
 
 The write happens under the workspace lock, the exclusive ``flock`` on
 ``.coherence/server.pid`` that a coordinator takes before it reads the key,
 so no coordinator that takes the lock can start between the check and the
-write. A ``server.pid`` replaced or removed meanwhile no longer excludes a
-start, so the rotation checks that it is still the locked file on each side of
-the rename: before it, it refuses; after it, it raises
-:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. ``server.pid`` is
-emptied under the lock, so no client dials a port a stopped coordinator left
-in it. The new key goes to a private temporary file
+write. ``server.pid`` is emptied under the lock, so no client dials a port a
+stopped coordinator left in it. A ``server.pid`` replaced or removed meanwhile
+no longer excludes a start, and a coordinator that runs without the lock
+writes its lines into the very file the rotation locked. So on each side of
+the rename the rotation checks that ``server.pid`` is still that file and
+still empty: before the rename, it refuses; after it, it raises
+:class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. Before emptying
+``server.pid`` the rotation reads it again: lines a coordinator without the
+lock published since the rotation checked that no coordinator serves make it
+refuse rather than be erased, and an already empty file is left alone, so the
+checks around the rename still see a later write. Two writes by such a
+coordinator are not seen: one that lands between that
+read and the emptying of lines a stopped coordinator left, and one made only
+after the check that follows the rename. The new key goes to a private temporary file
 at mode 0600, is synced to disk, and is renamed over ``hook.secret``; the
 directory is synced after the rename. A failure before the rename keeps the
-old key and leaves no temporary file; a temporary file a killed rotation left
-is removed by the next one. Once the rename returns the new key is in place,
-so a failed directory sync or a failed close of ``server.pid`` after it is
-logged as a warning, not raised.
+old key and tries to remove any temporary file it wrote; the next rotation
+that passes its checks removes the temporary key files earlier ones left.
+Once the rename returns the new key is in
+place, so a failed directory sync or a failed close of ``server.pid`` after
+it is logged as a warning, not raised.
+
+Code the host runs during a rotation can still raise out of it, before or
+after the rename: a signal handler (``KeyboardInterrupt`` among them), an
+audit hook, or the logging setup (a filter, handler or record factory) while
+the rotation logs a warning; so can a ``MemoryError`` or ``RecursionError``.
+One raised just as the temporary file is created leaves that file for the
+next rotation. Once ``server.pid`` is open, the warning about a failed close
+of it comes last, so an exception raised from it replaces the one in flight,
+:class:`~ccs.core.exceptions.SecretRotationRefused` and
+:class:`~ccs.core.exceptions.SecretRotationUnconfirmed` included. A return or
+``SecretRotationUnconfirmed`` says the key was replaced, and
+``SecretRotationRefused`` or :class:`~ccs.core.exceptions.CoherenceDirRefused`
+that it was not; any other exception says neither.
 """
 
 from __future__ import annotations
@@ -35,10 +57,10 @@ import os
 import re
 import secrets
 import shlex
-import sys
 import time
 from pathlib import Path
 
+from ccs.adapters.claude_code import file_sync
 from ccs.adapters.claude_code.auth import SECRET_BYTES, SECRET_FILENAME
 from ccs.adapters.claude_code.coordinator_pin import (
     PID_FILE_MAX_BYTES,
@@ -86,15 +108,37 @@ def rotate_secret(coordinator_root: Path) -> None:
 
     Run it while no coordinator serves the workspace: the next coordinator to
     start reads the new key and refuses the old one. A missing ``hook.secret``
-    gets a key; a missing ``.coherence`` is refused, since nothing has served
-    the workspace. Raises :class:`~ccs.core.exceptions.SecretRotationRefused`
-    when a coordinator serves it, when the workspace lock cannot be taken, or
-    on a platform without ``flock``; a ``.coherence`` the state check refuses
-    raises :class:`~ccs.core.exceptions.CoherenceDirRefused`, and a failed
-    write raises ``OSError``. When ``server.pid`` is replaced after the new key
-    is renamed into place, raises
-    :class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. Neither key
-    appears in any message.
+    gets a key. Neither key appears in any message.
+
+    Raises :class:`~ccs.core.exceptions.SecretRotationRefused` with the old
+    key in place; its ``cause`` is one of
+    :data:`~ccs.core.exceptions.SECRET_ROTATION_CAUSES`:
+
+    - ``coordinator_running``: the workspace lock stays held and
+      ``server.pid`` names this process or does not name the plugin's Node
+      coordinator, as while a Python coordinator serves, or while a
+      coordinator starts or stops with no Node coordinator's lines in
+      ``server.pid``; or a process holds the store's writer lock though
+      ``server.pid`` names no running coordinator;
+    - ``node_coordinator_running``: ``server.pid`` names the plugin's Node
+      coordinator while the lock stays held, or under a live pid while the
+      lock is free; or lines naming it were written to ``server.pid`` while
+      the rotation held the lock;
+    - ``no_workspace_state``: the workspace has no ``.coherence``, so nothing
+      has served it;
+    - ``workspace_lock_unavailable``: ``server.pid`` cannot be opened, locked
+      or read, or does not read as a coordinator's pid file; it was replaced,
+      emptied, or written with lines that do not name the plugin's Node
+      coordinator while the rotation held the lock; or the rotation cannot
+      tell whether a process holds the store's writer lock;
+    - ``unsupported_platform``: the platform has no ``flock``.
+
+    A ``.coherence`` the state check refuses raises
+    :class:`~ccs.core.exceptions.CoherenceDirRefused`, and a failed write
+    raises ``OSError``; both leave the old key in place. Raises
+    :class:`~ccs.core.exceptions.SecretRotationUnconfirmed`, with the new key
+    in place, when the check after the rename finds that ``server.pid`` is no
+    longer the empty file the rotation locked, or cannot read it.
     """
     root = Path(coordinator_root)
     if fcntl is None or not hasattr(os, "O_NOFOLLOW"):
@@ -115,8 +159,8 @@ def rotate_secret(coordinator_root: Path) -> None:
         raise SecretRotationRefused(ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, f"{pid_file} cannot be opened")
     try:
         _lock_or_refuse(fd, root, pid_file)
-        _refuse_while_serving(fd, root, pid_file)
-        os.ftruncate(fd, 0)
+        seen = _refuse_while_serving(fd, root, pid_file)
+        _empty_pid_file(fd, pid_file, seen)
         _remove_temporary_keys(coherence_dir)
         _install_new_key(coherence_dir, fd, pid_file)
     finally:
@@ -126,10 +170,11 @@ def rotate_secret(coordinator_root: Path) -> None:
 
 
 def _close_pid_file(fd: int, pid_file: Path) -> None:
-    """Runs after the rename on success, and after a refusal or a failed write
-    otherwise, so a failed close is logged rather than raised: raising would
-    report a rotation that happened as failed, or replace the error that says
-    why it did not happen."""
+    """Runs last once ``server.pid`` is open: after a success, a refusal, a
+    failed write or :class:`~ccs.core.exceptions.SecretRotationUnconfirmed`. So a failed close
+    is logged rather than raised: raising would report a rotation that happened
+    as failed, or replace the error that says what happened. A logging filter
+    or handler that raises out of the warning still replaces that error."""
     try:
         os.close(fd)
     except OSError as exc:
@@ -157,14 +202,15 @@ def _lock_or_refuse(fd: int, root: Path, pid_file: Path) -> None:
         )
 
 
-def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> None:
+def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> bytes:
     """Under the lock: refuse when a coordinator that takes no lock still
-    serves, as the plugin's Node coordinator does on a host without a flock
-    helper, or when a process holds the SQLite store's writer lock, as a
+    serves, as the plugin's Node coordinator does off macOS when neither of
+    its flock helpers takes the lock for it, or when a process holds the SQLite store's writer lock, as a
     coordinator whose ``server.pid`` was removed while it ran still does. A
     store in Postgres takes no writer lock, so such a coordinator is not seen
-    there. A check that cannot tell refuses too."""
-    lines = _locked_pid_lines(fd, pid_file)
+    there. A check that cannot tell refuses too. Returns what ``server.pid``
+    held."""
+    data, lines = _locked_pid_lines(fd, pid_file)
     if lines.backend is not None and lines.pid is not None and pid_is_alive(lines.pid):
         refusal = _unlocked_node_refusal(pid_file, lines.pid)
         raise SecretRotationRefused(ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, refusal)
@@ -173,9 +219,10 @@ def _refuse_while_serving(fd: int, root: Path, pid_file: Path) -> None:
         raise SecretRotationRefused(ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, _store_unreadable_refusal(root))
     if store_held:
         raise SecretRotationRefused(ROTATION_CAUSE_COORDINATOR_RUNNING, _held_store_refusal(root, pid_file))
+    return data
 
 
-def _locked_pid_lines(fd: int, pid_file: Path) -> PidFileLines:
+def _locked_pid_lines(fd: int, pid_file: Path) -> tuple[bytes, PidFileLines]:
     """``server.pid`` as read through the locked ``fd``. Empty, or the lines a
     coordinator writes; anything else may name a coordinator this cannot see,
     so it refuses."""
@@ -192,7 +239,20 @@ def _locked_pid_lines(fd: int, pid_file: Path) -> PidFileLines:
             f"{pid_file} does not read as a coordinator's pid file, so the rotation cannot tell whether it "
             "names one that still serves. Once no coordinator serves this workspace, empty it, then rotate again",
         )
-    return lines
+    return data, lines
+
+
+def _empty_pid_file(fd: int, pid_file: Path, seen: bytes) -> None:
+    """Empty ``server.pid`` so no client dials a port a stopped coordinator
+    left in it. A coordinator that runs without the lock writes its lines into
+    this same file, and emptying them would hide it from the checks around the
+    rename. So the file is read again first: a change since the serving check
+    refuses, and a file that is still empty is left alone. Only the lines a
+    stopped coordinator left are emptied, and a write that lands between that
+    read and the truncate is lost."""
+    _refuse_if_written(fd, pid_file, seen)
+    if seen:
+        os.ftruncate(fd, 0)
 
 
 def _holder_refusal(root: Path, pid_file: Path) -> SecretRotationRefused:
@@ -263,8 +323,9 @@ def _store_file(root: Path) -> Path:
 
 
 def _remove_temporary_keys(coherence_dir: Path) -> None:
-    """Remove the temporary key files a rotation killed before its rename
-    left behind; under the workspace lock no other rotation is writing one."""
+    """Remove the temporary key files an earlier rotation left behind, killed
+    before its rename or unable to remove its own; under the workspace lock no
+    other rotation is writing one."""
     with os.scandir(coherence_dir) as entries:
         leftovers = [
             entry.path
@@ -278,10 +339,12 @@ def _remove_temporary_keys(coherence_dir: Path) -> None:
 
 def _install_new_key(coherence_dir: Path, lock_fd: int, pid_file: Path) -> None:
     """Rename a new key over ``hook.secret`` while ``server.pid`` is still the
-    file the rotation locked. Once it is replaced or removed, the lock excludes
-    no start: a coordinator can lock the new file and read the old key. Before
-    the rename that refuses with the old key in place; after it the rotation
-    cannot tell whether one did, so it raises rather than report success."""
+    empty file the rotation locked. Once it is replaced or removed, the lock
+    excludes no start: a coordinator can lock the new file and read the old
+    key. Once something is written to it, a coordinator that runs without the
+    lock has published in it. Before the rename either refuses with the old key
+    in place; after it the rotation cannot tell whether such a coordinator read
+    the old key, so it raises rather than report success."""
     key_file = coherence_dir / SECRET_FILENAME
     temporary = _stage_new_key(coherence_dir)
     try:
@@ -291,6 +354,7 @@ def _install_new_key(coherence_dir: Path, lock_fd: int, pid_file: Path) -> None:
                 f"{pid_file} was replaced while the rotation wrote the new key, so a coordinator may have "
                 "started; the old key stays. Rotate again",
             )
+        _refuse_if_written(lock_fd, pid_file, b"")
         os.replace(temporary, key_file)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -303,11 +367,70 @@ def _install_new_key(coherence_dir: Path, lock_fd: int, pid_file: Path) -> None:
             "coordinator that started meanwhile may still accept the old key. Stop every coordinator for this "
             "workspace, then start one"
         )
+    _unconfirmed_if_written(lock_fd, pid_file, key_file)
+
+
+def _written_since(lock_fd: int, seen: bytes) -> PidFileLines | None:
+    """``server.pid`` read through the locked ``lock_fd``: None while it still
+    holds ``seen``, what the rotation last read or left there. No coordinator
+    that takes the lock can write it while the rotation holds the lock, so a
+    change comes from one that runs without it. A failed read raises
+    ``OSError``."""
+    data = os.pread(lock_fd, PID_FILE_MAX_BYTES + 1, 0)
+    return None if data == seen else parse_pid_file(data.decode("utf-8", errors="replace"))
+
+
+def _refuse_if_written(lock_fd: int, pid_file: Path, seen: bytes) -> None:
+    try:
+        written = _written_since(lock_fd, seen)
+    except OSError as exc:
+        raise SecretRotationRefused(
+            ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE, f"{pid_file} cannot be read: {exc.strerror}"
+        ) from exc
+    if written is None:
+        return
+    if written.backend is not None and written.pid is not None:
+        refusal = _written_node_refusal(pid_file, written.pid)
+        raise SecretRotationRefused(ROTATION_CAUSE_NODE_COORDINATOR_RUNNING, refusal)
+    raise SecretRotationRefused(
+        ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE,
+        f"{pid_file} was written while the rotation held the workspace lock, so a coordinator that runs without "
+        "the lock may have started and read the old key; the old key stays. Stop every coordinator for this "
+        "workspace, then rotate again",
+    )
+
+
+def _written_node_refusal(pid_file: Path, pid: int) -> str:
+    return (
+        f"the plugin's Node coordinator (pid {pid}) wrote {pid_file} while the rotation held the workspace lock: "
+        "it runs without the lock and may have read the old key, so the old key stays. "
+        f"If `ps -p {pid} -o command=` shows its coordinator.js, stop it with `kill {pid}`, then rotate again"
+    )
+
+
+def _unconfirmed_if_written(lock_fd: int, pid_file: Path, key_file: Path) -> None:
+    try:
+        written = _written_since(lock_fd, b"")
+    except OSError as exc:
+        raise SecretRotationUnconfirmed(
+            f"wrote a new key to {key_file}, but {pid_file} cannot be read after the rename ({exc.strerror}), so "
+            "the rotation cannot tell whether a coordinator that runs without the workspace lock started "
+            "meanwhile with the old key. Stop every coordinator for this workspace, then start one"
+        ) from exc
+    if written is None:
+        return
+    who = "a coordinator" if written.pid is None else f"a coordinator (pid {written.pid})"
+    raise SecretRotationUnconfirmed(
+        f"wrote a new key to {key_file}, but {who} wrote {pid_file} while the rotation held the workspace lock: "
+        "it runs without the lock and may still accept the old key. Stop every coordinator for this workspace, "
+        "then start one"
+    )
 
 
 def _stage_new_key(coherence_dir: Path) -> Path:
     """Write a new key to a private temporary file, synced to disk, and
-    return its path; on any failure remove it and raise."""
+    return its path; on a failure once it is open, try to remove it, then
+    raise."""
     payload = (secrets.token_hex(SECRET_BYTES) + "\n").encode("ascii")
     temporary = coherence_dir / f"{SECRET_FILENAME}.{secrets.token_hex(8)}.tmp"
     fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -315,8 +438,8 @@ def _stage_new_key(coherence_dir: Path) -> Path:
         try:
             # The umask may have narrowed the mode the open asked for.
             os.fchmod(fd, 0o600)
-            _write_all(fd, payload)
-            _flush_to_disk(fd)
+            file_sync.write_all(fd, payload)
+            file_sync.flush_to_disk(fd)
         except BaseException:
             # The write's own error says why; a failed close must not replace it.
             with contextlib.suppress(OSError):
@@ -334,7 +457,7 @@ def _sync_after_rename(coherence_dir: Path) -> None:
     """The new key is in place once the rename returns, so a failed sync
     does not report a failed rotation; it says what a power loss could undo."""
     try:
-        _sync_directory(coherence_dir)
+        file_sync.sync_directory(coherence_dir)
     except OSError as exc:
         logger.warning(
             "rotate-secret: the new key is in %s, but syncing %s failed (%s); after a power loss the old key "
@@ -343,34 +466,3 @@ def _sync_after_rename(coherence_dir: Path) -> None:
             coherence_dir,
             exc.strerror or exc,
         )
-
-
-def _write_all(fd: int, payload: bytes) -> None:
-    written = 0
-    while written < len(payload):
-        written += os.write(fd, payload[written:])
-
-
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        _flush_to_disk(fd)
-    finally:
-        os.close(fd)
-
-
-def _flush_to_disk(fd: int) -> None:
-    """Sync ``fd`` to stable storage. On macOS ``fsync`` leaves the data in
-    the drive's cache, so a power loss could bring back a retired key;
-    ``F_FULLFSYNC`` flushes it, and a volume that refuses it gets ``fsync``."""
-    if sys.platform == "darwin" and _full_fsync(fd):
-        return
-    os.fsync(fd)
-
-
-def _full_fsync(fd: int) -> bool:
-    try:
-        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
-    except OSError:
-        return False
-    return True

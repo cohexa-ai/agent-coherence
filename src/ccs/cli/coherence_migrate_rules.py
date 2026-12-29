@@ -36,6 +36,7 @@ import errno
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ from types import ModuleType
 from typing import Sequence
 
 from ccs.adapters.claude_code.resolver import find_coordinator_root
+from ccs.adapters.claude_code.workspace_files import take_access
 
 # A blocking LOCK_EX never yields EAGAIN, and Python already retries an
 # interrupted flock (PEP 475), so these retries are defensive. Any other
@@ -52,6 +54,8 @@ from ccs.adapters.claude_code.resolver import find_coordinator_root
 _LOCK_RETRY_ERRNOS = frozenset({errno.EINTR, errno.EAGAIN})
 _LOCK_ATTEMPTS = 3
 _LOCK_RETRY_PAUSE_SECONDS = 0.05
+# Never through a link at the lock's name. Windows has no such flag.
+_LOCK_FLAGS = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
 
 
 @dataclass(frozen=True)
@@ -386,7 +390,7 @@ def _lock_sidecar(fcntl_module: ModuleType, lock_path: Path) -> int:
     while True:
         try:
             if lock_fd is None:
-                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                lock_fd = os.open(str(lock_path), _LOCK_FLAGS, 0o600)
             fcntl_module.flock(lock_fd, fcntl_module.LOCK_EX)
             return lock_fd
         except OSError as exc:
@@ -408,6 +412,32 @@ def _print_lock_refusal(lock_path: Path, settings_path: Path, exc: OSError) -> N
         "or copy the fragment printed above into that file by hand.",
         file=sys.stderr,
     )
+
+
+def _replace_settings(path: Path, payload: bytes, old: os.stat_result | None) -> None:
+    """Put ``payload`` at ``path`` through a new temporary file renamed into
+    place, so a reader sees the old file or the whole new one.
+
+    The temporary file has a random name and is created exclusively, so
+    nothing already in the directory is written through. It is private until it
+    has the group, permission bits and owner in ``old``, the status of the file
+    the content was read from, and only then gets content. With no old file it
+    gets the mode any new file gets: ``0666`` less the umask. On any failure it
+    is removed."""
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666 if old is None else 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            # Windows has no owner or group to keep, and there a read-only
+            # temporary file can be neither renamed nor removed.
+            if old is not None and hasattr(os, "fchown"):
+                take_access(fd, old)
+            handle.write(payload)
+        os.replace(temporary, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 def _apply_entries(
@@ -475,9 +505,13 @@ def _apply_entries(
             return 2
 
     try:
+        old: os.stat_result | None = None
         if settings_path.is_file():
+            with settings_path.open("rb") as handle:
+                old = os.fstat(handle.fileno())
+                content = handle.read()
             try:
-                data = json.loads(settings_path.read_text(encoding="utf-8"))
+                data = json.loads(content.decode("utf-8"))
             except json.JSONDecodeError as exc:
                 print(
                     f"agent-coherence-migrate-rules: existing {settings_path} is not valid JSON ({exc}); "
@@ -527,15 +561,8 @@ def _apply_entries(
         # file intact until the new file is fully written.
         try:
             payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-            tmp_path = settings_path.with_suffix(settings_path.suffix + ".tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(str(tmp_path), str(settings_path))
+            _replace_settings(settings_path, payload.encode("utf-8"), old)
         except OSError as exc:
-            # Best-effort cleanup of the tmp file if rename failed.
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
             print(
                 f"agent-coherence-migrate-rules: could not write {settings_path}: {exc}",
                 file=sys.stderr,

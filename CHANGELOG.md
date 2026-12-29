@@ -4,6 +4,801 @@ All notable changes to `agent-coherence` are documented here. The format follows
 
 Alpha — APIs may change before `v1.0`.
 
+## [0.18.0] - 2026-12-29
+
+**`gate()` takes an idempotency key and returns that key's record; `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it; `agent-coherence-action-lookback` counts past actions that fired after an input changed; and a write that raises, threads that share an agent, or a workspace restore no longer leave an agent reading, or building on, content that has since changed.**
+
+**Upgrade note:** the registry schema is unchanged (11), and so is the Postgres
+store's (2), so a 0.17.1 store opens as it is and needs no migration. From
+0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/`
+before the first start. Upgrade the coordinator and its clients together, and
+pair this release with plugin 0.8.1, which reads policy files with the same
+bounds. The Python coordinator now reads a committed policy file
+(`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
+64 KiB (65536 bytes). A larger file loads as no entries and counts as one
+rejected pattern naming it. So does a file whose text is longer than 65536
+characters with each alias (`*name`) written out as the string it stands for,
+and one that declares its own tag handle with a `%TAG` directive. Track and
+untrack refuse such a file with HTTP 400, and a volume or session start
+refuses it, or a merge that would take a policy file past 64 KiB, with
+`PolicyFileRefused` (`kind` `policy_file_unloadable`), writing nothing. An
+entry that is not a string is now recorded by its type name, such as `<int>`.
+After upgrading, check the rejected count on the Policy line of
+`agent-coherence-status`: a rejected `tracked.yaml` also takes strict mode off
+a strict path whose tracked entry was in it at the next coordinator start.
+The S3 bucket policy `conditional_write_bucket_policy` emits has changed. If
+you applied it, regenerate it with the same `prefix/*` your writer IAM policy
+uses, not the `"*"` default. On the covered keys it refuses every whole-object
+write (a put, a multipart completion or a copy) that sends neither `If-Match`
+nor `If-None-Match`, among them AWS log deliveries
+(CloudTrail, S3 server access logs, load-balancer logs), Terraform state, AWS
+Backup restores, DataSync, `aws s3 cp`/`sync` and console uploads, and it
+refuses every browser-form upload, so move those writers out of the covered
+keys first. Then merge it into the bucket policy as the
+[walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+shows, removing the statement with Sid `RequireIfMatchOnOverwrite`, and apply
+the writer IAM policy `least_privilege_iam_policy` emits again too: its deny
+now also names `s3:DeleteBucketPolicy`. The walkthrough also lists what the
+policy does not cover, such as deletes and replication.
+`gate()`, `check_fence()` and the MCP `swg_gate` now hold on a file whose
+content the coordinator has never recorded, with and without a key, and keep
+holding until someone writes the file through the coordinator. The read before
+the gate records the content where it can, so expect the hold (`hold_cause`
+`content_claim_absent`) on a file whose first edit through the coordinator was
+started and never committed, and, on a coordinator that keeps its state in
+Postgres, on every file a session first read with a shell command or named in
+its read set. One write clears it (if another session is editing the file,
+wait for its commit instead), and that write moves the file's version, so
+every other session that read the file has to read it again. All three also
+hold on every file against a Python coordinator from before 0.17.0, which does
+not say whether it records a file's content, so restart a running coordinator
+on this version when you upgrade its clients, and read again what you read
+before the restart: a read after it can record other content at the version you
+hold. As before, they hold on every file against the Node coordinator the
+Claude Code plugin runs by default, which reports no ownership generation; no
+write and no restart clears that. Against both, `gate()` and `check_fence()`
+hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
+`owner_generation` that `swg_read` returns there with `missing_comparand`.
+Also check these, where they apply to you (each is under **Fixed**):
+
+- A file first met without a hash, such as one a Bash command read, now has
+  its content recorded by the next read that sends one. From then on, a change
+  made to it outside the coordinator is reported, and in strict mode
+  `write_cas()`, `write_cas_at()`, a one-file `atomic_publish()` and
+  `swg_write_cas` refuse it.
+- A volume class of your own passed to `gate()` or `check_fence()` must keep
+  `_last_read_unrecorded`.
+- A restore store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended` on
+  `set_workspace_checkpoint_member_restore`. A repeated
+  `POST /workspace/restore/register` can answer with `invalidated` above 0.
+- A write through `CoherentVolume` keeps the file's permission bits, and fails,
+  leaving the file as it was, when it cannot read or set them.
+- `agent-coherence-migrate-rules --apply` exits `2`, changing nothing, when its
+  lock file's name is a link or when the new settings file cannot be given the
+  old one's permission bits.
+- After a write raises, the other agents' copies are dropped, so their next
+  read fetches. While a `state_log` or `content_audit_log` callback keeps
+  raising, that read can raise too, where it used to answer from the old copy.
+
+### Added
+
+- **`gate()` takes `idempotency_key=` and `payload_digest=` and returns the
+  key's record, never the effect's value.** With both, the effect runs only
+  under a record of the key begun before it with the read it was decided
+  from, and only when that record is durable; the call returns the record in
+  state `unknown`, for you to settle once you know the effect's outcome. When
+  the effect does not run, `EffectNotRun` (new in `ccs.core.exceptions`) or
+  the hold's `StaleView` says what the key holds in `key_state`, one of
+  `KEY_STATES`, with the begin's answer in `begin_outcome`. A hold sends a
+  begin only after a forward move of the version or the ownership generation,
+  which stores nothing. With a key, `effect` must do its work when called: a
+  coroutine, generator or async generator function is refused before
+  anything is read; when a plain function returns one of those objects or
+  another awaitable that is not a future or a task, `gate()` raises
+  `TypeError`, leaving the key's record `unknown`. It ends a coroutine,
+  generator or async generator first, so one nothing started never runs, and
+  the cleanup of a started one gets `GeneratorExit` up to eight times. The
+  `TypeError` says whether `gate()` closed the object or some of it may still
+  be running, as with an awaitable that has only `__await__`, an object
+  another thread is running, or a coroutine it was awaiting that the function
+  also kept and whose cleanup had to wait. If it may, make sure it cannot run
+  before you settle the key. The guide lists what `gate()` does not see.
+  When the call begins a record and does not run the effect under it, as when
+  the record is not durable, look for the effect at its target, whatever key
+  it went under, before settling the key: the store that admitted the key may
+  have lost an earlier attempt that fired. Without the keywords, `gate()` still
+  returns what `effect` returned and keeps no record. The guide's
+  [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
+  do in each, and what a key does not prove.
+- **`agent-coherence-action-lookback` counts past actions that fired after a
+  declared input changed between decision and fire.** It reads two CSV
+  exports, fired actions and input
+  changes, and prints one JSON report of counts: actions that fired after a
+  declared input changed, by input; actions with no declared input changed;
+  "cannot tell" by reason wherever a timestamp or the change history cannot
+  answer; and repeats on one operation ID. You declare the inputs (`--input`,
+  `--global-input`) and the span the changes export covers
+  (`--history-since`, `--history-until`); without a span, a missing change
+  history makes the result "cannot tell", never "unchanged". The report names
+  no operation ID, record key or input name unless you pass `--include-names`.
+  The command uses only the standard library, opens no network connection and
+  writes no file. It exits `0` when the report was written, whatever the
+  counts, `1` on an internal error, `2` on a usage error and `4` when an input
+  file cannot be read. The guide's
+  [`agent-coherence-action-lookback`](docs/guide.md#agent-coherence-action-lookback)
+  section describes the files, flags, report and reasons, and
+  [`docs/usage/action-sheet.md`](docs/usage/action-sheet.md) is a sheet to fill
+  in for each action before a run.
+
+### Fixed
+
+- **`gate()`, `check_fence()` and `swg_gate` hold on a file whose content the
+  coordinator has never recorded.** The coordinator holds no content for a file
+  it first met without a hash: a Bash command that reads it in a Claude Code
+  session, a pre-read with no hash, an edit begun and never committed, or a
+  `/session/begin` read set that names it. All three took its answer for such a
+  file as "unchanged", so an effect fired although the file had been edited
+  outside the coordinator between the read and the effect. They now hold with
+  `hold_cause` `content_claim_absent`, as `POST /hooks/effect-fence` already
+  did. **What changes for a caller:** such a file holds, changed or not, when
+  the read before the check could not record its content (see the next entry),
+  until it is written through the coordinator; reading it again or
+  `reacquire()` alone does not clear it then. If another session is editing the
+  file, wait: its commit records the content. Otherwise `reacquire()`, check
+  that the bytes it returns are what the file should hold, `write()` them once,
+  then read and decide again. The deny of `swg_gate` is `retryable: false` for this
+  hold and carries that procedure as its `next_step`. A coordinator that
+  reports a generation but does not say whether it records the file's content,
+  as those before 0.17.0, now holds with `generation_unconfirmed`,
+  `read_with_version_generation()` returns no generation there, and `swg_read`
+  answers `owner_generation` `null`. A volume class of your own passed to
+  `gate()` or `check_fence()` must also keep `_last_read_unrecorded`, or the
+  call raises `InvariantViolationError` before the effect. Not changed:
+  `effect_begin`, `swg_effect_begin` and `POST /hooks/effect-begin` still
+  accept such a file.
+- **The first read that sends a file's hash records the content of a file that
+  has none recorded.** A file the coordinator first met without a hash (a Bash
+  command that reads it in a Claude Code session, a pre-read with no hash, or a
+  `/session/begin` read set that names it) kept no recorded content until
+  someone wrote it through the coordinator, whatever read it later.
+  `POST /hooks/effect-fence` held on it, as every gate would with the entry
+  above, and that write made every other reader read again. Now the
+  next read that sends the hash records it: a Claude Code Read, a
+  `CoherentVolume` read, `swg_read` or a `POST /hooks/pre-read` with
+  `content_hash`. The version does not move. A recorded hash is never replaced
+  by a read, and none is recorded once the coordinator has admitted an edit of
+  the file, because an edit that is open or ended without a commit can leave
+  part of itself on disk. This holds for this package's coordinator when it
+  keeps its state in SQLite, the default. One that keeps it in Postgres, and the
+  Node coordinator the Claude Code plugin runs by default, still record content
+  only when the read that first registers the file sends its hash, or at a
+  commit. **What changes for a caller:** from that read on, the file is treated
+  like one first met by a Read: a change made outside the coordinator is
+  reported, and in strict mode refused, where it went unnoticed before:
+  - in strict mode `write_cas()`, `write_cas_at()`, a one-file
+    `atomic_publish()` and `swg_write_cas` refuse the file while it holds such a
+    change, where they replaced it, or in `write_cas()` merged it. To keep the
+    change, `reacquire()` and `write()` what it returns, then go on;
+  - in either mode a read made after the change can no longer be the basis of
+    an `effect_begin` or `swg_effect_begin`: strict mode refuses the read, warn
+    mode refuses the begin. A begin on a read made before the change is still
+    accepted, because a begin compares versions and never reads the file, so
+    ask a gate first;
+  - a substrate key first registered by a commit that lost follows the same
+    rule: in strict mode, a later change to it made outside the coordinator
+    raises `ViewWedged`.
+- **A workspace restore now ends the reads of content it replaced when that
+  content came from outside the coordinator.** Such a restore puts back the
+  content the coordinator has on record, so the file's version did not move and
+  no session was told: one that had read the replaced content kept its read, and
+  its next edit was admitted, in strict mode too. Each session holding a file
+  now loses its read when a restore writes that file. Strict mode refuses its
+  next edit until it reads the file again, and warn mode warns at its next read,
+  as after a commit. A restore that finds the file already right ends no read.
+  **What changes for a caller:**
+  - a session that had read only the captured content is asked to read again as
+    well;
+  - a client that writes the files itself ends their reads each time it
+    registers a member that is not recorded `restored`, and each time it records
+    one `restored`, `held_unconfirmed` or `target_lost`. A request sent twice
+    asks the readers again, so `POST /workspace/restore/register` can answer a
+    retry with `invalidated` above 0;
+  - a restore store of your own passed to `WorkspaceVersioner` must add
+    `end_reads_of_restored_file` and accept `reads_ended` on
+    `set_workspace_checkpoint_member_restore`.
+
+  Not stopped: an edit admitted before the restore, and a compare-and-swap write
+  that is checked by version alone.
+- **A read no longer ends the same session's edit of the file.** When one
+  session sent a read and an edit of one file at the same time, the read could
+  finish last and turn the edit's write claim into a read grant. The edit then
+  ran without its claim and its commit was refused. The read now leaves the
+  claim in place.
+- **A substrate `commit()` no longer reports a write as complete when the
+  coordinator records no content for the key.** After a commit whose bytes were
+  already in the substrate, the check that the coordinator recorded them passed
+  for a key with no recorded content, so `commit()` returned a converged result
+  at a version that did not record the bytes. The check now asks the coordinator
+  to compare the bytes' hash with its record. **What changes for a caller:** when
+  the coordinator cannot say, because it records no content for the key or does
+  not serve `/basis/check` (a Python coordinator before 0.17.0, or the Claude
+  Code plugin's Node coordinator), `commit()` raises `CommitUnconfirmed` with
+  "The change is made" in its message: the bytes are in the store, so do not
+  make the change again.
+- **A refused `swg_gate` says how to recover every input together.** Its
+  `stale_view` refusal, the server instructions and the tool descriptions told
+  an agent to call `swg_reacquire` first. A `swg_reacquire`, or a
+  `swg_write_cas` of any file, ends the reads `swg_gate` relies on for every
+  other file, for every caller of the server. Two inputs recovered one at a time
+  and gated afterwards never both passed, and two callers that each reacquired
+  first could refuse each other for ever. The refusal now carries a `next_step`:
+  read every input again, reacquire once only if a read returns
+  `owner_generation` `null`, then read them all again, decide again and gate
+  each file, and stop after a fourth refused round. The hold on a file with no
+  recorded content (`content_claim_absent`) keeps its own procedure, which goes
+  first when several files were refused, since it ends by reading every input
+  again, and now says how to clear a refused read of another file, which it
+  used to answer by starting over without end. Both also say to settle
+  `rejected` an effect key begun for the action and never fired. The server
+  instructions and the begin, settle and gate descriptions now say never to fire
+  under a key you settled after `durable` `true`, which could send the effect a
+  second time beside an agent on the next retry key.
+  `effect_reconciler_only` now says not to fire the effect under any key until
+  the key is settled. The
+  `missing_comparand` refusal names the cases a `swg_reacquire` does not clear,
+  a coordinator from before 0.17.0 among them, and repeats the recovery at most
+  twice more before the agent reports. This entry changes no `reason`,
+  `recover`, `retryable` or `hold_cause`.
+- **The MCP server's restart advice says what a restart does to effect keys.** A
+  restarted server is a new session, and only the session that began a key
+  settles it, so a restart left every open key to a reconciler, and no refusal
+  said so. When the coordinator is gone, `coordinator_unavailable` from every
+  tool but `swg_effect_settle` now tells the agent to settle first each key
+  whose outcome it knows, which a coordinator that was only slow still records,
+  and to name the others in its report. The agent then asks `swg_status`: when
+  the coordinator answers there with its tracked paths, it was only slow and no
+  restart is needed. A `swg_effect_settle` refused this way is then sent once
+  more, and after a `swg_write` the agent releases the path, since the write may
+  have taken its write grant. A refused session (`recover:
+  restart_session`) now carries a `next_step` with the same report, from every
+  tool that can answer it. `effect_not_owner` says what to do when the key is
+  already settled, when it is not, and when the server restarted.
+- **`effect_payload_mismatch` no longer strands a step whose payload was
+  reworded.** It told an agent to stop and report on a key settled `rejected`,
+  with no way on. An agent that has the exact payload the key was begun with now
+  begins the key once more with it and follows that answer. Otherwise it still
+  stops and reports, and the refusal now says when the next retry key may be
+  begun: once a person says that the rejected record is of this effect, and that
+  it did not happen and cannot still happen.
+- **Three refusal details say what they left out.** The detail of an
+  `invalid_path` begin names the basis path it refuses. The refusal of a read
+  while another session's commit reaches disk, from `CoherentVolume` and
+  `swg_read`, says to read again with no `reacquire()`, which drops every hold
+  and can return the old content, and says when one is needed. The
+  `cas_exhausted` detail no longer names a planned version.
+- **`effect_basis_stale` from `swg_effect_begin` names an input passed without
+  its `registration`.** After a `swg_read` refused because the file was edited
+  outside the coordinator, and one that succeeds once the edit is undone, a
+  begin that passes the second read's `version` and `owner_generation` without
+  its `registration` is refused. The refusal named only an input that moved or
+  that had no `owner_generation`. Its `next_step`, the tool's description and
+  the guide now name this cause too, and the `next_step` says to pass the
+  `registration` the last read returned. The `next_step` also stops an agent
+  whose inputs keep moving after a fourth refused begin of the key.
+- **`effect_input_invalid` from `swg_effect_begin` says not to shorten a retry
+  key.** Its `next_step` told an agent to fix the input and send the call again.
+  For a retry key over 255 bytes, or a key the agent was given, that made
+  another key, whose begin is admitted, so the effect could run under two keys.
+  It now says to report such a key and not to fire.
+- **`swg_effect_begin` refuses an input with no `owner_generation`.** For
+  about 5 seconds after a session's own commit, and at any time on a tracked file
+  outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of
+  the version it names, with `owner_generation` `null`: after a compare-and-swap
+  whose disk write failed, or an edit made outside the coordinator. A begin that
+  named that read was admitted, so the record said the effect was decided on
+  content the agent never saw. The begin now answers `effect_basis_stale` and
+  lists the input in `stale_members`; a key that already has a record still
+  answers by its record. **What changes for a caller:** a basis that passes only
+  `path` and `version` is refused, and so is the `null` that `swg_read` of a
+  managed file can return after a peer's commit, which `swg_gate` already
+  refused. The refusal's `next_step` gives the recovery: `swg_reacquire`, then
+  `swg_read` every input. That does not clear a tracked file outside
+  `SWG_MANAGED` that was edited outside the coordinator: there the `next_step`
+  ends in a report, and the begin is refused until that content is committed
+  through the coordinator, for example with `swg_write`, or the edit is undone.
+- **`CoherentVolume.effect_begin` and `POST /hooks/effect-begin` refuse a read of
+  bytes that are not the version it names.** In 0.17.0 and 0.17.1 a basis member
+  built from such a read, as the guide's recipe with
+  `read_with_version_generation` builds it, was admitted: a file edited outside
+  the coordinator, or a compare-and-swap whose disk write failed, could be
+  recorded as the reason for an effect that was decided on other content. The
+  begin now answers `effect_basis_stale`, stores nothing, and lists the member in
+  `stale_members`; a key that already has a record still answers by its record.
+  **What changes for a caller:** `last_read_registration`, and the
+  `registration` of a pre-read answer, name no record when the bytes read are not
+  the recorded content, so a basis check or commit built by hand from that read
+  holds with `basis_member_replaced`. A member with no registration is refused by
+  the volume, or over HTTP the session, that read the other bytes; after it reads
+  the right ones, that can refuse a sound member once, and reading again clears
+  it. A member with only a path and a version is still accepted. Not refused: such
+  a member passed by another session, a member that carries the registration of
+  another read, and a file the coordinator holds no content for. The guide shows
+  how to have the bytes themselves compared first, with `check_basis`.
+- **A content hash sent or recorded in uppercase, or with a trailing newline, no
+  longer makes a read look like a read of other bytes.** The coordinator accepts
+  and records such a hash, and compared it as text: `POST /hooks/pre-read`
+  answered `"hash_differs": true` for the recorded bytes, a strict-mode read of
+  them was denied, and a `CoherentVolume` gave no confirmed version for the file
+  until the next commit. Both hashes are now compared by value. The hash is still
+  recorded as sent, so a basis check that names the content hash still holds for
+  such a version until a commit records the lowercase one.
+- **`CoherentVolume.get_effect_record()` raises `CoordinatorFailed` when the
+  coordinator cut the read short or failed inside it.** It raised the base
+  `CoherenceError`, so only the message said that the same read may be sent
+  again. `CoordinatorFailed` is a subclass, so a handler for `CoherenceError`
+  still catches it.
+- **`swg_effect_begin` no longer tells an agent to fire on a record that
+  would not survive a restart.** Its answer for a `durable: false` admission
+  said to fire the effect once now. It now says not to fire, to look for the
+  effect at its target first, to settle the key or report it, and after a
+  `rejected` settle to tell the user or host the effect was not fired. A
+  coordinator on the in-memory registry or a SQLite store kept in memory
+  answers `durable: false` to every begin. Two refusal next steps no longer
+  lead there either. `effect_input_invalid` now says to fire the effect only
+  when a begin answers state unknown and `durable=true` and it has not fired
+  yet. After a lost begin (`commit_unconfirmed`), the agent fires on an
+  admitted begin only when it answers `durable=true`; on `durable=false` it
+  looks for the effect at its target first.
+- **No policy entry stops the policy loading, whatever its value.** An
+  entry that is not a string is recorded by its type name, such as `<int>`,
+  and never converted to text. A file holding a value PyYAML's safe
+  constructors cannot build loads as no entries and counts as one rejected
+  pattern naming it, as a file that is not valid YAML does; track and
+  untrack refuse it with HTTP 400, and a start with `PolicyFileRefused`.
+- **The key rotation docs no longer claim more than the rotation does.** The
+  0.17.1 notes, `docs/security.md` and the `SecretRotationRefused` docstrings
+  said a refused rotation changes nothing. A refusal keeps the old key but can
+  still change `.coherence`. Taking the workspace lock creates an empty
+  `server.pid` if there was none. When the rotation refuses because
+  `server.pid` was replaced while it wrote the new key, it has already emptied
+  the file it locked and removed the temporary key files an earlier rotation
+  left. The rotation itself is unchanged. `agent-coherence-coordinator --help`
+  now gives the exit codes of `--rotate-secret`: `0` when the new key is
+  written and confirmed; `2` when it refuses, cannot write the key, or wrote
+  the new key but could not confirm that no coordinator kept the old one; `1`
+  when no `--root` is given and no git repository is found. The docs now also
+  say that:
+  - a failure before the rename tries to remove any temporary file it wrote,
+    and the next rotation that passes its checks removes the ones earlier
+    rotations left;
+  - `CoherenceDirRefused` also covers a `.coherence` that is not a directory,
+    or that holds a FIFO, socket or device, not only a link;
+  - off macOS, the plugin's Node coordinator can run without the workspace
+    lock even where `perl` or `flock(1)` is installed, when the helper it
+    uses cannot lock the file or fails;
+  - a refusal names the step that stops a serving coordinator, with its pid
+    only where `server.pid` gives one, and its `detail` can carry the
+    operating system's error message;
+  - code the host runs during a rotation, such as a signal handler, an audit
+    hook or the logging setup, can raise out of it before or after the
+    rename. An exception raised from the warning about a failed close of
+    `server.pid`, which comes last, replaces a `SecretRotationRefused` or a
+    `SecretRotationUnconfirmed`. A return or a `SecretRotationUnconfirmed`
+    says the key was replaced, and a `SecretRotationRefused` or a
+    `CoherenceDirRefused` that it was not; any other exception says neither.
+- **`agent-coherence-coordinator --help` no longer sends you to a migration
+  runbook that does not exist.** The `--prepare-for-migration` help said to
+  run it before switching the coherence backend between Python and Node, and
+  named a v0.1.1 runbook. The flag converts no store: it drains and stops a
+  running Python coordinator, and a workspace stays on the coordinator that
+  created its store, since each refuses a store the other created. The help
+  now says what the flag does. The flag itself is unchanged.
+- **The guide names the effect features the plugin's Node coordinator does
+  not serve.** Its section on a volume on the Node coordinator, its limits
+  list and its map of the surfaces now say that the Node coordinator has no
+  effect-outcome record and no HTTP effect fence: only this package's
+  coordinator serves `POST /hooks/effect-fence`, and the record from 0.17.0.
+  The section also says how a plugin workspace selects this package's
+  coordinator before its first session, and that neither `gate()` nor
+  `swg_gate` can confirm a grant on the Node coordinator.
+- **A bearer with a non-ASCII character gets `401`.** The coordinator
+  compared the presented key as text with `hmac.compare_digest`, which raises
+  on a non-ASCII character, so such a request got no answer: the connection
+  closed, `auth_401_total` did not count it and the server printed a
+  traceback. Both sides are now compared as UTF-8 bytes, so the request gets
+  the usual `401` and is counted. A `hook.secret` edited to hold a non-ASCII
+  character no longer breaks every request: a bearer that is not exactly that
+  key gets `401`.
+- **Refused requests no longer keep an idle coordinator running.** A request
+  refused at the Host check (`403`) or for a missing or wrong key (`401`),
+  such as one from a client still holding a key a rotation retired, refreshed
+  the idle timer, so it kept the coordinator from stopping after
+  `idle_shutdown_sec`. Only a request that passes both checks counts as
+  activity now, including one answered `404`.
+- **The first `hook.secret` is synced to disk.** A first start wrote the key
+  without syncing the file or `.coherence`, so a power loss soon after could
+  leave the file empty or missing, and every later start refuses an empty one.
+  A Python coordinator's first start now flushes the key to disk while the
+  file holds all of it (`F_FULLFSYNC` on macOS, falling back to `fsync`;
+  `fsync` elsewhere), then syncs `.coherence`, as a rotation does. If that
+  flush fails, the file is removed and the `OSError` is raised; if only the
+  sync of `.coherence` fails, a warning names it and the key is kept.
+- **The drain refusal names no reason.** While `--prepare-for-migration`
+  drains a coordinator, it refuses new write initiations with `503` and the
+  error `coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+  The old text named a backend migration, but the same drain runs before a
+  key rotation, and nothing restarts the coordinator by itself afterwards. The
+  status and the refused routes are unchanged.
+- **The docs say when an effect identity may be shared and when a key may be
+  settled `rejected`.** The guide told callers to derive the owner from "a
+  name the caller keeps" and to settle a key `rejected` when the provider had
+  no record of the effect. A pool of workers could then share one owner, and
+  one worker could settle `rejected` a key another was still firing, so the
+  next attempt fired the effect a second time. The guide now says an identity
+  that begins keys is used by one process at a time, that a second worker
+  handed the same job uses its own identity and the same key, and that a key
+  is settled `rejected` only when its effect did not happen and cannot still
+  happen. That rule has its own
+  [subsection](docs/guide.md#settling-a-key-rejected), which the refusal
+  rows, the reconciler's section and the MCP section link to. The MCP
+  server's instructions and `swg_effect_settle` description, and the
+  `agent-coherence-effect-settle` help, say the same. The effect-outcome
+  record itself is unchanged.
+- **The MCP server's rules reach the model under Claude Code's default cut.**
+  The server's instructions ran to 9,763 characters. Claude Code's
+  documentation says it cuts server instructions, and the description of each
+  tool that loads upfront, at 4,096 characters (2,048 before Claude Code
+  2.1.296), and the model sees only the text before the cut. At 4,096 the model
+  lost the handoff rules, every recover-verb explanation, and the scope and
+  trust limits; at 2,048 it lost the rule that every caller of the server
+  shares one owner for its effect keys and the rule on when to settle a key
+  `rejected`. The instructions now fit in 4,096 characters and put the
+  `stale_view` recovery, the `swg_gate` rule and the effect-record rules in the
+  first 2,048. Each verb only one tool returns is explained in that tool's
+  description: `swg_gate` says how to recover a call whose
+  `expected_generation` is `null` (pass the number if the read had one; if it
+  had none, reacquire, read and decide again, and report it if the generation
+  is still `null`); `swg_write` says to read again
+  while another session's compare-and-swap commit lands; and `swg_effect_begin`
+  and `swg_effect_settle` say every caller of the server shares one owner. The
+  instructions and the `swg_effect_begin` description say to fire an effect
+  only when the begin's record is durable and the agent has not fired it yet;
+  for a record that is not durable they say not to fire and to look for the
+  effect at its target before settling.
+  Tests read the registered server and check both limits. Tool names,
+  parameters, results, refusal reasons and recover verbs are unchanged.
+- **`agent-coherence-action-lookback` no longer prints a typed value in a
+  usage error, and says when stdout cannot take the report.** A usage error
+  quoted a stray argument, or the value given to a flag that takes none, and
+  either could be an input name, operation ID or record key. Usage errors now
+  name flags only: a stray argument reads `unrecognized arguments`, and a value
+  given to `--include-names` reads `argument --include-names: invalid value`.
+  A closed stdout exited `0` with no report, and a reader that left before
+  the report exited `120` with Python's own flush error; both now exit `1`
+  with `cannot write the report to stdout`. With stderr closed, a failure no
+  longer prints anything to stdout, and a stderr whose reader left no longer
+  turns the exit code into `120`. On POSIX systems Ctrl-C prints
+  `interrupted` instead of a traceback and still ends the command by SIGINT,
+  so a shell reports `130`. Empty lines before the header row are skipped, as
+  they already were between rows; a file whose first line was empty was
+  refused for a missing required column. No exit code was added, and the
+  report is unchanged.
+- **`swg_gate` no longer tells an agent to restart a coordinator that works.**
+  A call whose `expected_generation` is `null` was refused with a detail that
+  said the coordinator does not report generations and should be restarted.
+  A peer's commit that makes the agent's view invalid gives a `null` too, and a
+  reacquire clears that one. The detail and the tool's description now state one
+  recovery: if the read the agent decided from returned a number, pass it; if
+  it returned `null`, or its values are lost, reacquire, read every file the
+  decision used, decide again and gate each with the new values; if the
+  generation is still `null`, do not take the action and report it. Every file
+  is read again because a reacquire of one ends the read grant on the others.
+  The refusal's `reason`, `recover` and `retryable` are unchanged.
+- **The MCP effect tools say how to name a key, and what a lost settle or a
+  missing answer means.** Some of the text an agent followed could lead to a
+  second firing. It was told to choose the key, and to retry a `rejected` effect
+  under "a new key", so two agents given one step could use two keys. The text
+  now says that the key names the effect, never the agent or the attempt, that
+  every retry starts from that key, and that only once the effect's latest key
+  is settled `rejected` does a retry take a new one: the first key plus `/2`,
+  then `/3` in its place. A retry key, or a key the agent was given, that is
+  over the 255-byte limit is reported and never shortened, since the coordinator
+  admits the shorter key as another effect. An agent that fired and then meets
+  `effect_key_rejected` stops until it finds, or is told, that the effect did
+  not happen and cannot still happen: another caller of the same server may have
+  settled the key too early. The steps after `effect_outcome_unknown` and
+  `effect_reconciler_only` now say when the agent may begin the key again. The
+  next step after `effect_outcome_unknown` did not say that another caller of
+  the same server may be firing the key, nor that the server would accept a
+  settle from the wrong caller; now it does, and it says to report the key when
+  the agent cannot tell. After a settle whose answer was lost, the agent is told
+  to compare the recorded state with the outcome it sent, to report the key when
+  they differ, and to stop when a second settle is lost. An admitted begin that
+  answers `durable: true` says to fire unless the agent already fired the effect
+  or sent a settle for its key. A begin or settle that gets no answer at all is
+  sent again unchanged, once. The `swg_effect_begin` and `swg_effect_settle`
+  descriptions said that no refusal records anything; they now say that
+  `commit_unconfirmed` may have. The guide and the
+  `agent-coherence-effect-settle` help agree. Tool names, parameters, results,
+  refusal reasons and recover verbs are unchanged.
+- **More refusals of the MCP tools say what to do next.** `cas_exhausted`,
+  `commit_preempted`, `io_error` and, except from `swg_write`, `internal_error`
+  answered with a reason and no next step. `cas_exhausted` now says to stop,
+  report the path and not write it by another route. `commit_preempted` says
+  that the content did replace the file, that another agent's change may be
+  lost and has to be reported, and how to record or merge what is on disk. Each
+  tool's `io_error` says what that tool had and had not done when the disk
+  refused it, and `internal_error` that only a `swg_read` may be sent again.
+  Three refusals whose recover verb pointed at the wrong act have a next step
+  of their own. A refused `swg_read` says to wait and read again before any
+  `swg_reacquire`, which drops every hold and returns the old content while
+  another session's commit is reaching disk. `view_wedged` says how to clear
+  it. A compare-and-swap that meets another holder says to poll `swg_status`,
+  since each resend counts toward `cas_exhausted`. The server's instructions no
+  longer explain the recover verbs whose refusals always carry a next step.
+  Refusal reasons, recover verbs and `retryable` values are unchanged.
+- **The MCP texts say which writes `swg_write` does not check.** The
+  `stale_view` check compares a file with what the server last read or wrote,
+  for all its callers together. No tool description or server instruction said
+  that a write is admitted over another writer's change when the server has not
+  read or written the file since it started, when the file is not managed, or
+  when it was deleted since the read. Nor did one say that a caller's older
+  content is admitted after another caller of the same server wrote or
+  reacquired the file. The `swg_write` description and the guide now do. They
+  and the instructions say to read or reacquire an existing file right before
+  writing it and to build the content from that. `swg_write_cas` says that it
+  does not see an outside edit of a file that is not managed, and that
+  `retryable: false` on a `version_mismatch` forbids only sending the same call
+  again. The check itself is unchanged.
+- **The refusals the MCP effect tools share with other tools say not to fire,
+  and an admitted begin says when it is not fired.** A begin refused for a
+  reason the other tools share, such as `coordinator_unavailable` or
+  `internal_error`, had no next step that spoke of the effect. It now has one
+  that opens by saying not to fire it, and a settle's by saying not to fire it
+  again. A begin that answers `durable: true` names the cases in which the
+  effect is not fired: a retry key whose previous key is not known to be
+  settled `rejected`, an earlier firing not known to have failed for good, and
+  an effect whose outcome could not be told after a `durable: false` answer.
+  The `swg_effect_begin` description says so too, since a host may pass its
+  model only an answer's structured result. The texts for `durable: false` say
+  when the effect may be begun again, and from which key. The
+  `swg_effect_settle` description says who settles a key. The
+  `swg_effect_begin` description gives the bounds of `basis`, 1 to 64 inputs,
+  and says to report an input that `swg_read` returned at version `0`, which no
+  begin accepts, rather than change its version or leave it out. A settle
+  refused for its own input has its own next step. The `settled_as` parameter lists its two values in the
+  tool's schema, and any other value is answered as before. Tool names,
+  parameters, result fields, refusal reasons and recover verbs are unchanged.
+- **`agent-coherence-action-lookback --help` exits `0` when its reader has
+  left, or stdout cannot take the text for another reason.** It exited `120`
+  with Python's error on stderr. The guide and the module's docstring now also
+  say that a reader that leaves before the report ends may already hold the
+  start of it, so a script discards stdout on any exit but `0`.
+- **An agent that deletes a `CCSStore` item reads the new value once the item
+  is put back.** When another agent put the same namespace and key again, the
+  deleting agent's `get()` still answered from its cached copy of the old item:
+  always under `lazy`, the default, and until that copy expired under `lease`
+  and `access_count`. A delete now drops every agent's cached copy, the
+  deleting agent's included, and also the copy of an agent whose write grant
+  crash recovery had already reclaimed.
+- **An agent whose grant crash recovery reclaimed reads what others write
+  afterwards.** The reclaim left the agent's cached copy in use, and no later
+  write by another agent invalidated it. The agent kept reading its old value:
+  until it wrote the item itself under `lazy`, the default, and until the copy
+  expired under `lease` and `access_count`. On a default `CCSStore` it took an
+  agent that was the only one with a current copy of an item, such as its writer
+  before anyone else read it, and that then stayed silent for at least 120 store
+  operations or kept reading its copy for at least 900. A reclaim now drops that
+  agent's copy, so its next read fetches. This applies to `CCSStore`,
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed those writes; it now
+  returns `True` from the reclaim until the agent next reads or changes the
+  session, whether or not another agent wrote. `SimulationEngine` runs the same
+  sweep and drops the copy too, so a run with crash recovery on no longer counts
+  stale reads that a reclaim caused. For its `blind` strategy, a benchmark floor
+  that never refetches, it now counts every read of an old version as stale; it
+  left out the reads of a copy already marked invalid.
+- **A substrate `commit()` no longer answers "no write landed" about a write
+  that may have landed.** `CoordinatedSubstrate.commit()` raised
+  `CasVersionConflict` in three cases where the store had taken the write, or
+  could have: the coordinator refused to record it because a peer's commit came
+  first; the write was not confirmed and another write had followed it; and, on
+  S3, boto3 had resent a PUT whose answer was lost and S3 refused the second
+  copy because the first had landed. A caller that did what that error asks,
+  re-read, re-merge and retry, could make its change twice: under a warn policy,
+  a line appended just before a peer's went in again after it. The first two
+  raise `CommitUnconfirmed` now, and the third is re-read and completes when the
+  write is there. `CasVersionConflict` from `commit()` now means that nothing of
+  that commit was written.
+  - **`CommitUnconfirmed` replaces other errors too:** a record refused for any
+    other reason, such as another client holding the write claim, and a store
+    that also fails the re-read, were a plain `CoherenceError` or the driver's
+    own error. A 5xx answer to an S3 PUT, except 501 and 507, was boto3's
+    `ClientError`; the object is re-read now, and the PUT sent once more if the
+    object still has the old ETag. If the object is not there, as after a create
+    that S3 throttled, `commit()` raises `ViewWedged`, as it did for a lost
+    connection. The last error S3 or Postgres gave is the `__cause__` of both.
+  - **A Postgres write that was not confirmed, whose row did not change,** as when
+    the server had closed an idle connection, was a `CasVersionConflict`. It is
+    `CommitUnconfirmed` now, because the write can still arrive. The recovery steps
+    say when to make the change again.
+  - **The message says which case it is.** "The change is made" means that the
+    store had the write: do not make the change again. Without those words,
+    `reacquire()` and look for the change before each further try, and make it
+    again only if it is not there and no other writer can have undone it on
+    purpose. If the bytes cannot show it, as with a counter, stop and report it.
+  - **If your code catches only `CasVersionConflict` and `StaleView` around
+    `commit()`, handle `CommitUnconfirmed` too.** The
+    [recovery steps](docs/usage/byo-substrate.md#after-a-commitunconfirmed) say
+    how.
+  - **`CoherentRow.cas_write()`** returns `CasConflict` for a lock or statement
+    timeout, a deadlock or a serialization failure, where it returned
+    `CasUnknown`: the server rolled the write back. An error that is not the
+    server's while the COMMIT is in flight, such as a deadline your own signal
+    handler raises, is `CasUnknown`, where it was a plain `CoherenceError`.
+  - **An interrupted Postgres write is rolled back.** After Ctrl-C the `UPDATE`
+    stayed in an open transaction. The next read showed the change and then rolled it
+    back, or the next write committed it.
+  - **`CoherentObject.cas_write()` and `cas_write_if_changed()`** return
+    `CasUnknown` for a 5xx other than 501 and 507, where they raised boto3's
+    `ClientError`, and for any error answered to a PUT that boto3 had resent. The
+    result's `error` holds boto3's error. Code that backs off on a `ClientError`
+    around these calls must check the result instead.
+  - **The `ViewWedged` messages say what helps.** The one for a substrate that
+    moved without the coordinator said to `reacquire()`, which does not clear that
+    and can hide another client's write claim. It now says to `read()` once more
+    and then stop and report it.
+  - **A key found gone can be created again with the bytes last read.** After
+    `read()` or `reacquire()` raised `KeyError`, or `commit()` raised `ViewWedged`
+    because the row or object was not there, such a `commit()` returned success and
+    stored nothing. It stores them now.
+  - **A workspace restore of an S3 object** whose PUT boto3 had resent, and S3 then
+    refused with a 412, said that no write was made although the first copy could
+    have landed. If the object holds the restored bytes, it now reports the replaced
+    content as `not_recorded`.
+- **A write through `CoherentVolume` keeps the file's permission bits.** Every
+  write replaced the file with a new one of mode `0644` less the umask, so a
+  script lost its execute bit. The new file now gets the old one's read, write
+  and execute bits before any content goes in, and its group and owner where the
+  system allows it. When the group cannot be kept, the new file's group and
+  everyone else get only the bits that both had. This applies to `write()`,
+  `write_cas()`, `write_cas_at()`, `commit_if_basis()`, `atomic_publish()` and
+  the MCP server's `swg_write` and `swg_write_cas`. A file that a write creates
+  still gets `0644` less the umask. A write keeps the mode it finds, so a file
+  whose mode an earlier write changed needs it set once more. When the old mode
+  cannot be read, or the system refuses to set it, the write now fails and the
+  file stays as it was. Access control lists, extended attributes and the
+  set-user-ID and set-group-ID bits are not kept.
+- **After a write raises, every agent reads what the registry holds.** A write
+  can raise after it has taken the other agents' grants, or after it has
+  landed. A `state_log` or `content_audit_log` callback that raises does it. So
+  does, outside `CCSStore`, a crash recovery sweep that another thread runs
+  between the grant and the commit. In `CoherenceAdapterCore` and the
+  LangGraph, CrewAI and AutoGen adapters, text that cannot be encoded as UTF-8
+  does it too. The other agents then kept their old copy. Under `eager` and
+  `broadcast` the next successful write corrected it. Under the others it did
+  not: they read it until they wrote the item themselves under `lazy`, the
+  default, and until the copy expired under `lease` and `access_count`. The
+  writing agent could also keep reading its own old copy after its write had
+  landed. The copies are now dropped when the write raises, so the next read
+  fetches. Errors reach the caller as before. On the OpenAI Agents adapter,
+  `peer_mutated_since_read()` missed such a change and the later ones; it now
+  returns `True` for each agent whose grant the change had taken. A write also
+  no longer raises "dictionary changed size during iteration" after it has
+  landed when another thread registers an agent meanwhile.
+- **An agent does not go back to an old copy that another thread has just
+  dropped.** A write by another agent, or a crash recovery reclaim, could land
+  on another thread while the agent was reading or writing the same item. The
+  agent then stored its older copy again after the drop. Under `eager` and
+  `broadcast` the next write by another agent corrected it. Under the others no
+  later write did: the agent read the old value until it wrote the item itself
+  under `lazy`, the default, and until the copy expired under `lease` and
+  `access_count`. A copy that a fetch or a write brings is now stored before
+  another agent's write or a reclaim can land, and a read answered from the copy
+  no longer puts back one that was dropped meanwhile. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed the later changes;
+  it now returns `True` for them. `CCSStore` runs one call at a time and was not
+  affected.
+- **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
+  several threads acted as one agent, or another agent wrote under `eager` or
+  `broadcast`, `make_content` could be given the new version of the agent's copy
+  while the text was still the old one. What it built on that text was accepted,
+  and the other update, also accepted, was gone without an error. The text is
+  now stored before its version. `make_content` can still see a text newer than
+  its version; that commit is refused and tried again.
+- **The provisioning and upgrade scripts for a Postgres store set their
+  transaction's `search_path` to `pg_catalog`,** so a name they do not qualify
+  is found there whatever the session's own path is.
+- **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
+  bits.** It replaces `.claude/settings.local.json`. The new file now gets the
+  old one's read, write and execute bits before any content goes in, and its
+  group and owner where the system allows it. When the group cannot be kept, the
+  new file's group and everyone else get only the bits that both had. A settings
+  file that the command creates still gets the usual mode. The temporary file it
+  writes is always a new one with a random name, so no other file is written to.
+  It also exits `2`, changing nothing, when its lock file's name is a link or
+  when the new file cannot be given the old one's bits. The command keeps the
+  mode it finds, so check the file's mode once after upgrading if you had set it
+  yourself. Access control lists and extended attributes are not kept; set them
+  again where you use them.
+
+### Security
+
+- **An artifact id now keeps each scope label and the key apart.** `CCSStore`
+  derives an item's artifact id from each label of its scope (`namespace[1:]`)
+  and from the key. `artifact_uuid`, `DiagnoseCallback(scope=)` and
+  `build_key_index(scope=)` now also take the labels as a tuple.
+  A pair whose labels and key are all non-empty and without `:` keeps its id,
+  apart from the string subclasses described below. Any other pair, such as one
+  with the state key `plan:v1`, gets a new id from a versioned form that
+  length-prefixes each label and the key; a `CCSStore` item of such a pair also
+  gets a new name, which appears in `record_to` manifests and basis member
+  paths. A string subclass is now read by its string value, so a `(str, Enum)`
+  member passed to `artifact_uuid`, used as a scope of `DiagnoseCallback` or
+  `build_key_index`, or used as a key in `CCSStore.batch` gets the id of its
+  value, and in `CCSStore` the name of its value. This changes the id of a
+  member that formats differently from its value. `DiagnoseCallback` and
+  `build_key_index` still read a graph's state key as `str(key)`.
+  An id that changed no longer matches one recorded before the upgrade, or
+  computed by a process on an earlier release: in a `state_log`, a
+  `content_audit_log`, a `record_to` trace or a `ccs-diagnose` report.
+  `artifact_uuid` still reads a string scope as `:`-separated labels; pass the
+  tuple when a label may contain `:`. It raises `TypeError` for a scope that is
+  neither a string nor a tuple and for a key or label that is not a string. So
+  does a `PutOp` that stores a value under a non-string key in
+  `CCSStore.batch`. A `DiagnoseCallback` raises when it is built with a scope
+  that `artifact_uuid` refuses.
+- **A committed policy file is read with a size cap, and the text built from
+  it is bounded.** The Python coordinator reads `tracked.yaml`, `ignored.yaml`
+  and `strict_mode.yaml` only up to 64 KiB, when it loads the policy, when a
+  track or untrack writes to one, and when a volume or session start merges
+  its globs. Before it builds any entry, it counts the characters a file's
+  text holds with each alias of a string written out, and refuses a file past
+  65536 characters as not valid YAML; it refuses a `%TAG` directive the same
+  way. A rejected entry is recorded and logged as at most its first 200
+  characters and its length, with each character that is not printable
+  escaped. A file's rejected entries are logged one by one up to ten and then
+  counted in one line, and the warnings for ignore entries that strict mode
+  overrides and for patterns that go through a link name at most ten each.
+  What a committed policy file says still decides the policy. The plugin's
+  Node coordinator applies the same bounds in plugin releases after 0.8.0.
+- **A key rotation no longer reports success while a coordinator without the
+  workspace lock may have kept the old key.** Where the plugin's Node
+  coordinator cannot take the workspace lock, it writes its lines into the
+  same `server.pid` the rotation locked and emptied, so the check that
+  `server.pid` is still the file the rotation locked passed. The rotation now
+  also reads `server.pid` through its lock on each side of the rename:
+  - Before the rename, lines there make it refuse with the old key in place:
+    `node_coordinator_running` when they name the plugin's Node coordinator,
+    `workspace_lock_unavailable` otherwise, and when the file cannot be read.
+  - After the rename, lines there, or a failed read, raise
+    `SecretRotationUnconfirmed`, with the new key in place;
+    `agent-coherence-coordinator --rotate-secret` exits `2`.
+
+  Before emptying `server.pid` the rotation also reads it again: lines such
+  a coordinator published since the rotation checked that no coordinator
+  serves make it refuse rather than be erased, and an already empty file is
+  left alone, so the checks around the rename still see a later write. Still
+  not seen: lines that land between that read and the emptying of lines a
+  stopped coordinator left, and lines published only after the check that
+  follows the rename. The `rotate_secret` docstring now names every refusal by
+  its cause.
+- **The S3 bucket policy the library emits requires a conditional write.**
+  `conditional_write_bucket_policy` emits two Deny statements over the covered
+  keys that bind every principal. One refuses a whole-object write
+  (PutObject, CompleteMultipartUpload, a copy's destination) that sends
+  neither `If-Match` nor `If-None-Match`, using `Bool` on
+  `s3:ObjectCreationOperation` and `Null` on both header keys; the binding's
+  own creates and overwrites still succeed. The other refuses browser-form
+  (POST) uploads. `least_privilege_iam_policy` also denies
+  `s3:DeleteBucketPolicy`. The shapes follow AWS's documented condition keys
+  and are checked against a model of AWS's condition rules, not a live
+  bucket, and they are for AWS S3 only. The
+  [walkthrough](docs/usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  lists what the policy does not cover.
+
 ## [0.17.1] - 2026-12-22
 
 **A workspace's access key can be replaced with `agent-coherence-coordinator --rotate-secret` while no coordinator serves it; `--prepare-for-migration` ends a coordinator that a 0.16.1 stop left holding the workspace lock; and a `.coherence` at any depth, or another name made by a hard link for a file in the workspace's `.coherence`, is refused as coordinator state.**

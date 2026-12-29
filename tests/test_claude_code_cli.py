@@ -1083,12 +1083,31 @@ def test_self_test_returns_3_when_no_coordinator_running(
 # ----------------------------------------------------------------------
 
 
+def test_prepare_for_migration_help_says_it_converts_no_store_and_names_no_runbook() -> None:
+    """The flag drains and stops the Python coordinator and converts no
+    store, and each coordinator refuses a store the other created, so the
+    help says that instead of telling operators to run it before moving a
+    workspace between the Python and Node coordinators, and names no
+    runbook (there is none)."""
+    action = next(
+        a for a in coherence_coordinator.build_parser()._actions
+        if "--prepare-for-migration" in a.option_strings
+    )
+    text = action.help.lower()
+
+    assert "converts no store" in text
+    assert "python coordinator" in text
+    assert "switching" not in text
+    assert "runbook" not in text
+    assert "--prepare-for-migration" in coherence_coordinator.build_parser().format_help()
+
+
 def test_prepare_for_migration_no_coordinator_running_is_noop(
     git_workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Idempotent: --prepare-for-migration on a workspace with no
     .coherence/server.pid is a no-op exit 0 so it's safe to script
-    as a pre-switch step that may not always find a live coordinator."""
+    as a drain step that may not always find a live coordinator."""
     rc = coherence_coordinator.main([
         "--root", str(git_workspace), "--prepare-for-migration",
     ])
@@ -4628,7 +4647,10 @@ def test_rotate_secret_that_cannot_write_exits_2_and_keeps_the_old_key(
 def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_place(
     git_workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # SecretRotationUnconfirmed is not a refusal, but the command exits 2 for
+    # it as for one: exit 0 would say that no coordinator kept the old key.
     key = ensure_secret(git_workspace)
+    before = _key_digest(git_workspace)
     pid_file = git_workspace / ".coherence" / "server.pid"
     real_replace = os.replace
 
@@ -4646,9 +4668,12 @@ def test_rotate_secret_that_cannot_confirm_exits_2_and_says_the_new_key_is_in_pl
     leaked = _carries_a_key(captured.out + captured.err, key, new_key)
     assert not leaked, "a key appears in the command's output"
     assert rc == 2
+    assert captured.out == ""
+    assert captured.err.startswith("agent-coherence-coordinator: secret_rotation_unconfirmed: ")
+    assert len(captured.err.splitlines()) == 1
     assert "wrote a new key" in captured.err
     assert "may still accept the old key" in captured.err
-    assert captured.out == ""
+    assert _key_digest(git_workspace) != before, "the new key is not in place"
 
 
 def test_rotate_secret_refuses_a_linked_state_directory_with_exit_2(

@@ -362,20 +362,19 @@ def test_write_after_a_cas_lost_to_a_commit_still_reaching_disk_is_denied(
 def _read_following_the_deny_guidance(
     vol: CoherentVolume, patience_sec: float = 3.0
 ) -> tuple[bytes, int] | bytes:
-    """Recover from a refused read the way the deny text says to: reacquire and
-    read again with backoff (the text allows up to the commit-landing bound;
-    this caller's patience is shorter). Returns the pair once a read answers,
-    or the reacquired bytes if the refusal outlasts the patience (the case the
-    text says to write from)."""
+    """Recover from a refused read the way the deny text says to: read again
+    with backoff and no reacquire (the text allows up to the commit-landing
+    bound; this caller's patience is shorter). Returns the pair once a read
+    answers, or the reacquired bytes if the refusal outlasts the patience (the
+    case the text says to write from)."""
     deadline = time.monotonic() + patience_sec
     wait = 0.01
     while True:
         try:
             return vol.read_with_version(_PATH)
         except StaleView:
-            reacquired = vol.reacquire(_PATH)
             if time.monotonic() >= deadline:
-                return reacquired
+                return vol.reacquire(_PATH)
             time.sleep(wait)
             wait = min(wait * 2, 0.5)
 
@@ -386,8 +385,8 @@ def test_following_the_deny_guidance_through_a_slow_peer_commit_loses_nothing(
     """The deny text tells a refused caller to retry, for up to the
     commit-landing bound, before concluding the file changed outside the
     coordinator. That rests on the
-    refusal clearing by itself once the peer's disk write lands, even after
-    reacquire() calls inside the window. A caller that instead wrote after one
+    refusal clearing by itself once the peer's disk write lands, with no
+    reacquire(). A caller that instead wrote after one
     refused retry landed its write inside the window, and the peer's disk write
     then overwrote it."""
     target, peer_vol, reader = volumes
@@ -403,6 +402,79 @@ def test_following_the_deny_guidance_through_a_slow_peer_commit_loses_nothing(
     assert data == b"1"
     reader.write_cas_at(_PATH, version, _increment(data))
     assert target.read_bytes() == b"2"
+
+
+def test_a_plain_read_refused_through_a_slow_peer_commit_needs_one_reacquire_after_it_lands(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``read()`` with ``on_stale_read="raise"`` meets two refusals. While the
+    commit lands it is the split pair, which says to read again with no
+    reacquire(). Afterwards this volume's view is INVALID, which reading never
+    clears: that refusal carries another message, so the first one says what
+    to do then. Without that sentence a caller reads for ever."""
+    _seed(tmp_path)
+    peer_vol = _vol(tmp_path, fast_cfg)
+    reader = CoherentVolume(
+        tmp_path, managed=("data/**",), on_error="strict", on_stale_read="raise", config=fast_cfg
+    )
+    try:
+        assert reader.read(_PATH) == b"0"
+        peer = LaggingPeer(peer_vol, monkeypatch)
+        peer.commit(b"1")
+        with pytest.raises(StaleView) as landing:
+            reader.read(_PATH)
+        peer.finish()
+        with pytest.raises(StaleView) as landed:
+            reader.read(_PATH)
+
+        assert (landing.value.reason, landed.value.reason) == (_SPLIT_PAIR, _STALE_VIEW)
+        advice = " ".join(str(landing.value).split())
+        assert (
+            "read again, retrying with backoff for up to about a minute, with no reacquire(), which drops every hold "
+            "and can return the old content."
+        ) in advice
+        assert (
+            "Once it has landed, a read can be refused with another message, because this volume's view is no "
+            "longer current: then call reacquire() and read again."
+        ) in advice
+        assert (
+            "reading again does not clear it: call reacquire(), write() the bytes it returned, or your merge of them, "
+            "to record them, and read again."
+        ) in advice
+        assert reader.reacquire(_PATH) == b"1"
+        assert reader.read(_PATH) == b"1"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+def test_gate_refused_through_a_slow_peer_commit_needs_one_reacquire_after_it_lands(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``gate()`` meets the same two refusals: the capture read is refused
+    while the commit lands, and afterwards the fence holds because this
+    volume's view is INVALID. Its docstring gives the same order: call again
+    with no reacquire(), then reacquire once."""
+    _seed(tmp_path)
+    peer_vol, reader = _vol(tmp_path, fast_cfg), _vol(tmp_path, fast_cfg)
+
+    def fire() -> bytes:
+        return gate(reader, _PATH, decide=lambda data: data, effect=lambda decision: decision)
+
+    try:
+        assert reader.read(_PATH) == b"0"
+        peer = LaggingPeer(peer_vol, monkeypatch)
+        peer.commit(b"1")
+        with pytest.raises(StaleView) as landing:
+            fire()
+        peer.finish()
+        with pytest.raises(StaleView) as landed:
+            fire()
+
+        assert (landing.value.reason, landed.value.reason) == (_SPLIT_PAIR, _STALE_VIEW)
+        reader.reacquire(_PATH)
+        assert fire() == b"1"
+    finally:
+        stop_coordinator(tmp_path)
 
 
 def test_read_with_version_still_answers_an_invalidated_reader_once_disk_landed(

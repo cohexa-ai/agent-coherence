@@ -10,7 +10,7 @@ import logging
 import warnings
 from typing import Any
 from unittest.mock import Mock, patch
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 
@@ -19,7 +19,12 @@ pytest.importorskip("langgraph.store.base")
 from langgraph.store.base import GetOp, PutOp, SearchOp
 
 from ccs.adapters.ccsstore import CCSStore, StoreMetricEvent
+from ccs.core.basis import ANSWER_PROCEED, CommittedTarget, EffectBasisMember
+from ccs.core.exceptions import CoherenceDegradedWarning, CoherenceError
+from ccs.core.identity import artifact_uuid
 from ccs.core.states import MESIState
+from ccs.core.types import EffectBeginAdmitted
+from tests.identity_helpers import OverridingStr, StrMember
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -232,6 +237,76 @@ def test_delete_sends_invalidation_to_peers_no_coherence_error() -> None:
 
     # reviewer get returns None (artifact gone)
     assert _get(store, ("reviewer", "shared"), "plan") is None
+
+
+@pytest.mark.parametrize("strategy", ["lazy", "lease", "access_count", "eager"])
+def test_the_deleting_agent_reads_the_value_a_peer_puts_back(strategy: str) -> None:
+    store = _store(strategy)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _delete(store, ("planner", "shared"), "plan")
+
+    for value in ({"v": 2}, {"v": 3}):
+        _put(store, ("reviewer", "shared"), "plan", value)
+        assert _get(store, ("planner", "shared"), "plan").value == value
+
+
+@pytest.mark.parametrize("deleter", ["planner", "reviewer"])
+def test_an_agent_that_only_read_the_item_reads_the_value_put_back(deleter: str) -> None:
+    store = _store()
+    _put(store, ("reviewer", "shared"), "plan", {"v": 1})
+    _get(store, ("planner", "shared"), "plan")  # planner caches a read copy
+
+    _delete(store, (deleter, "shared"), "plan")
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
+def test_a_delete_tells_every_agent_over_the_event_bus() -> None:
+    store = _store()
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _get(store, ("reviewer", "shared"), "plan")
+    plan = store.core.registry.get_artifact(artifact_uuid(("shared",), "plan"))
+
+    with patch.object(store.core.event_bus, "publish_invalidation") as publish:
+        _delete(store, ("planner", "shared"), "plan")
+
+    publish.assert_called_once()
+    (signal,), told = publish.call_args
+    assert (signal.artifact_id, signal.new_version) == (plan.id, plan.version)
+    assert set(told["recipients"]) == {store.core.agent_id_for(n) for n in ("planner", "reviewer")}
+
+
+def test_a_delete_leaves_the_other_items_cached() -> None:
+    events: list[StoreMetricEvent] = []
+    store = _store(on_metric=events.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    _put(store, ("planner", "shared"), "notes", {"v": 1})
+    _get(store, ("reviewer", "shared"), "notes")
+
+    _delete(store, ("planner", "shared"), "plan")
+    events.clear()
+
+    for agent in ("planner", "reviewer"):
+        _get(store, (agent, "shared"), "notes")
+    assert [event.cache_hit for event in events] == [True, True]
+
+
+@pytest.mark.parametrize("deleter", ["planner", "reviewer"])
+def test_a_delete_drops_the_copy_of_an_agent_whose_grant_was_reclaimed(deleter: str) -> None:
+    from ccs.coordinator.service import CrashRecoveryConfig
+
+    store = _store(crash_recovery=CrashRecoveryConfig(heartbeat_timeout_ticks=4))
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    plan_id = artifact_uuid(("shared",), "plan")
+    for tick in range(8):  # planner stays silent until the sweep takes its grant
+        _put(store, ("other", "elsewhere"), "note", {"tick": tick})
+    assert store.core.registry.valid_holders(plan_id) == []
+
+    _delete(store, (deleter, "shared"), "plan")
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
 
 
 def test_delete_does_not_emit_metric_event() -> None:
@@ -1080,6 +1155,51 @@ def test_ccsstore_recover_checkpoint_restore_flow() -> None:
     assert store.core.registry.last_heartbeat_tick(agent_id) == 51
 
 
+@pytest.mark.parametrize("strategy", ["lazy", "lease", "access_count", "eager"])
+def test_a_writer_reclaimed_for_silence_reads_the_peers_put(strategy: str) -> None:
+    log: list[dict] = []
+    store = _store(strategy, state_log=log.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    for tick in range(200):  # planner is silent past the default heartbeat timeout
+        _put(store, ("other", "elsewhere"), "note", {"tick": tick})
+    assert "reclaim_heartbeat" in {entry["trigger"] for entry in log}
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
+def test_a_writer_reclaimed_for_max_hold_reads_the_peers_put() -> None:
+    log: list[dict] = []
+    store = _store(state_log=log.append)
+    _put(store, ("planner", "shared"), "plan", {"v": 1})
+    for _ in range(1000):  # past the default max hold; each read is a heartbeat
+        _get(store, ("planner", "shared"), "plan")
+    assert "reclaim_max_hold" in {entry["trigger"] for entry in log}
+    _put(store, ("reviewer", "shared"), "plan", {"v": 2})
+
+    assert _get(store, ("planner", "shared"), "plan").value == {"v": 2}
+
+
+def test_a_reader_gets_the_put_after_one_whose_log_raised() -> None:
+    fail_next_commit = False
+
+    def log(entry: dict[str, Any]) -> None:
+        nonlocal fail_next_commit
+        if fail_next_commit and entry["trigger"] == "commit":
+            fail_next_commit = False
+            raise OSError("disk full")
+
+    store = _store(state_log=log)
+    _put(store, ("writer", "shared"), "plan", {"v": "old"})
+    assert _get(store, ("reader", "shared"), "plan").value == {"v": "old"}
+    fail_next_commit = True
+    with pytest.raises(OSError, match="disk full"):
+        _put(store, ("writer", "shared"), "plan", {"v": "interrupted"})
+    _put(store, ("writer", "shared"), "plan", {"v": "new"})
+
+    assert _get(store, ("reader", "shared"), "plan").value == {"v": "new"}
+
+
 def test_ccsstore_flag_off_heartbeat_noop() -> None:
     # Explicit enabled=False: post-v0.9.0 the bare default is enabled, so the
     # "flag off" contract requires opting out explicitly.
@@ -1270,3 +1390,238 @@ def test_ccsstore_occ_write_cas_path_is_reachable() -> None:
     assert (
         store.core.runtime("peer").cache.get(artifact_id).state == MESIState.INVALID
     )
+
+
+# ---------------------------------------------------------------------------
+# Artifact ids and names: one per (scope labels, key) pair
+# ---------------------------------------------------------------------------
+
+_NESTED = ((("w1", "a:b"), "c"), (("w2", "a", "b"), "c"))
+_COLON_IN_KEY = ((("w1", "a:b"), "c"), (("w2", "a"), "b:c"))
+_EMPTY_LABEL = ((("w1", "x", ""), "k"), (("w2", "x"), ":k"))
+
+
+def _pair_id(store: CCSStore, item: tuple[tuple[str, ...], str]) -> Any:
+    namespace, key = item
+    return store._artifact_map[(namespace[1:], key)]
+
+
+def _put_both(store: CCSStore, first: Any, second: Any) -> None:
+    _put(store, *first, {"v": "first"})
+    _put(store, *second, {"v": "second"})
+
+
+def _read_fresh(store: CCSStore, item: tuple[tuple[str, ...], str], agent: str) -> Any:
+    """The value an agent with nothing cached reads; a writer's own cache would
+    answer with what it wrote, whatever the store holds."""
+    namespace, key = item
+    found = _get(store, (agent, *namespace[1:]), key)
+    return None if found is None else found.value
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(*_NESTED, id="colon-in-a-label-vs-nested-label"),
+        pytest.param(*_COLON_IN_KEY, id="colon-in-a-label-vs-in-the-key"),
+        pytest.param(*_EMPTY_LABEL, id="empty-label-vs-colon-in-the-key"),
+    ],
+)
+def test_pairs_that_join_to_the_same_string_keep_separate_items(first, second) -> None:
+    """Put, get, search and delete each act on one item only."""
+    store = _store()
+    _put_both(store, first, second)
+
+    assert _read_fresh(store, first, "r1") == {"v": "first"}
+    assert _read_fresh(store, second, "r2") == {"v": "second"}
+    for (namespace, key), value in ((first, "first"), (second, "second")):
+        (found,) = store.batch([SearchOp(namespace_prefix=namespace)])[0]
+        assert (found.namespace, found.key, found.value) == (namespace, key, {"v": value})
+
+    _delete(store, *first)
+    assert _read_fresh(store, first, "r3") is None
+    assert _read_fresh(store, second, "r4") == {"v": "second"}
+
+
+def test_pairs_that_join_to_the_same_string_keep_separate_degraded_values() -> None:
+    """Under ``on_error="degrade"`` a value whose write failed is kept aside,
+    one for each pair."""
+    first, second = _NESTED
+    store = _store(on_error="degrade")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CoherenceDegradedWarning)
+        with patch.object(store.core, "write", side_effect=CoherenceError("simulated")):
+            _put_both(store, first, second)
+        with patch.object(store.core, "read", side_effect=CoherenceError("simulated")):
+            assert _read_fresh(store, first, "r1") == {"v": "first"}
+            assert _read_fresh(store, second, "r2") == {"v": "second"}
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        pytest.param(*_NESTED, id="nested-label"),
+        pytest.param(*_COLON_IN_KEY, id="colon-in-the-key"),
+    ],
+)
+def test_two_writers_from_one_base_on_distinct_pairs_land_on_distinct_ids(first, second) -> None:
+    """Two writers start from the same empty store. Each lands on its own id,
+    and what one does next leaves the other's value and version alone."""
+    store = _store()
+    _put_both(store, first, second)
+    first_id, second_id = _pair_id(store, first), _pair_id(store, second)
+    version = store.core.registry.get_artifact(second_id).version
+
+    assert first_id != second_id
+    assert _read_fresh(store, first, "r1") == {"v": "first"}
+    assert _read_fresh(store, second, "r2") == {"v": "second"}
+
+    _put(store, *first, {"v": "first again"})
+    assert store.core.registry.get_artifact(second_id).version == version
+
+    _delete(store, *first)
+    assert _read_fresh(store, second, "r3") == {"v": "second"}
+
+
+def test_store_ids_match_the_tuple_form_of_artifact_uuid() -> None:
+    store = _store()
+    item = (("w1", "a:b"), "c")
+    _put(store, *item, {"v": 1})
+
+    assert _pair_id(store, item) == artifact_uuid(("a:b",), "c")
+    assert _pair_id(store, item) != artifact_uuid("a:b", "c")
+
+
+@pytest.mark.parametrize(
+    ("item", "twin", "name"),
+    [
+        pytest.param(*_NESTED, ":3:a:b1:c", id="colon-in-a-label"),
+        pytest.param((("w1", "a"), "b:c"), _NESTED[1], ":1:a3:b:c", id="colon-in-the-key"),
+        pytest.param(*_EMPTY_LABEL, ":1:x0:1:k", id="empty-label"),
+    ],
+)
+def test_each_item_has_a_name_of_its_own_that_a_basis_can_name(item, twin, name) -> None:
+    """``twin`` joins to the same string as ``item``. A basis names each path
+    once, so it can hold both only when their names differ."""
+    store = _store()
+    _put_both(store, item, twin)
+    assert _read_fresh(store, item, "r1") == {"v": "first"}
+    service = store.core.coordinator
+    ids = [_pair_id(store, pair) for pair in (item, twin)]
+    members = [service.basis_member(artifact_id).member for artifact_id in ids]
+    checked = service.check_basis(members)
+    begun = service.effect_begin(
+        "key",
+        payload_digest="0" * 64,
+        basis_members=[
+            EffectBasisMember(member.path, member.version, name_kind=member.name_kind)
+            for member in members
+        ],
+        caller=uuid4(),
+        begun_at=1.0,
+    )
+    committed = service.commit_if_basis(
+        [members[1]],
+        members[0],
+        members[0].version,
+        json.dumps({"v": "new"}),
+        agent_id=store.core.agent_id_for("r1"),
+    )
+
+    assert members[0].path == name
+    assert checked.answer == ANSWER_PROCEED
+    assert isinstance(begun, EffectBeginAdmitted)
+    assert committed.answer.committed == CommittedTarget(name, members[0].version + 1)
+    assert _read_fresh(store, item, "r2") == {"v": "new"}
+    assert _read_fresh(store, twin, "r3") == {"v": "second"}
+
+
+def test_a_plain_item_is_named_by_its_joined_labels_and_key() -> None:
+    store = _store()
+    _put(store, ("w1", "a", "b"), "c", {"v": 1})
+
+    artifact = store.core.registry.get_artifact(uuid5(NAMESPACE_URL, "ccs-artifact:a:b:c"))
+    assert artifact.name == "a:b:c"
+
+
+@pytest.mark.parametrize(
+    ("key", "name"), [pytest.param("b:c", ":1:x3:b:c", id="prefixed"), pytest.param("k", "x:k", id="plain")]
+)
+def test_an_enum_label_names_the_item_of_its_string_value(key, name) -> None:
+    pytest.importorskip("langchain_core")
+    from ccs.diagnose.classifier.langgraph_v0_preview import build_key_index
+
+    store = _store(on_error="strict")
+    store.put(("w1", StrMember.X), key, {"v": "enum"})
+    artifact_id = build_key_index([key], scope=("x",))[key]
+    assert store.core.registry.get_artifact(artifact_id).name == name
+
+    store.put(("w2", "x"), key, {"v": "plain"})
+    assert _read_fresh(store, (("w2", "x"), key), "r1") == {"v": "plain"}
+    assert store.core.registry.get_artifact(artifact_id).name == name
+
+
+@pytest.mark.parametrize(
+    ("key", "name"), [pytest.param("b:c", ":1:x3:b:c", id="prefixed"), pytest.param("k", "x:k", id="plain")]
+)
+def test_a_label_that_overrides_string_methods_is_read_by_its_value(key, name) -> None:
+    store = _store()
+    _put(store, ("w1", OverridingStr("x")), key, {"v": 1})
+
+    assert store.core.registry.get_artifact(artifact_uuid(("x",), key)).name == name
+
+
+def test_an_enum_key_in_a_batch_is_the_item_of_its_string_value() -> None:
+    """The member and its value name one item in a put, a get and a delete."""
+    store = _store()
+    _put(store, ("w1", "x"), StrMember.K, {"v": "enum"})
+    artifact_id = artifact_uuid(("x",), "k")
+    assert store.core.registry.get_artifact(artifact_id).name == "x:k"
+    assert _read_fresh(store, (("w1", "x"), "k"), "r1") == {"v": "enum"}
+
+    _put(store, ("w2", "x"), "k", {"v": "plain"})
+    assert _read_fresh(store, (("w1", "x"), StrMember.K), "r2") == {"v": "plain"}
+
+    _delete(store, ("w2", "x"), StrMember.K)
+    assert _read_fresh(store, (("w1", "x"), "k"), "r3") is None
+
+
+@pytest.mark.parametrize(
+    ("labels", "scope", "key"),
+    [
+        pytest.param(("langgraph",), "langgraph", "k", id="default-scope"),
+        pytest.param(("langgraph",), "langgraph", "b:c", id="colon-in-the-key"),
+        pytest.param(("a", "b"), "a:b", "k", id="string-scope"),
+        pytest.param(("a:b",), ("a:b",), "k", id="colon-in-a-label"),
+    ],
+)
+def test_store_and_diagnose_agree_on_ids_for_the_same_pair(labels, scope, key) -> None:
+    pytest.importorskip("langchain_core")
+    from ccs.diagnose.callback import DiagnoseCallback
+    from ccs.diagnose.classifier.langgraph_v0_preview import build_key_index
+
+    store = _store()
+    _put(store, ("w1", *labels), key, {"v": 1})
+    stored_id = _pair_id(store, (("w1", *labels), key))
+    versions, _ = DiagnoseCallback(scope=scope)._snapshot_state({key: 1})
+
+    assert build_key_index([key], scope=scope) == {key: stored_id}
+    assert list(versions) == [stored_id]
+
+
+@pytest.mark.parametrize(
+    ("namespace", "key", "message"),
+    [
+        pytest.param(("w1", "x"), 1, "artifact key must be a str, not int", id="key"),
+        pytest.param(("w1", 1), "k", "artifact scope label must be a str, not int", id="label"),
+    ],
+)
+def test_a_non_string_key_or_label_is_refused_with_type_error(namespace, key, message) -> None:
+    """Also under ``on_error="degrade"``: a wrong type is not a lost grant. The
+    refused put stores nothing."""
+    store = _store(on_error="degrade")
+    with pytest.raises(TypeError, match=message):
+        _put(store, namespace, key, {"v": 1})
+
+    assert store.core.registry.artifact_ids() == []
+    assert _read_fresh(store, (namespace, key), "r1") is None

@@ -9,7 +9,8 @@ description on PyPI. The detail lives in ``docs/guide.md`` and
 what stays on the front page: the definition sentence, the one-machine scope,
 the limits a reader needs before relying on it, the runnable example at its
 release tag, and the MCP registry marker. It also refuses wording that would
-present unshipped work as shipped or widen the scope past one machine.
+present unshipped work as shipped or widen the scope past one machine. One
+labelled line may name a proposed service, after the limits and nowhere else.
 """
 
 from __future__ import annotations
@@ -53,24 +54,34 @@ REQUIRED_LIMITS = (
     pytest.param("A local write cannot confirm an external outcome.", id="external-outcome"),
 )
 
-# Wording that claims more than one machine, a delivery guarantee, or presents
-# unshipped work on the front page.
+# Wording that claims more than one machine, a delivery guarantee, an SLA or a
+# SOC 2 report, or announces unshipped work outside the one labelled line.
 FORBIDDEN = (
     pytest.param(r"cross[- ]host", id="cross-host"),
     pytest.param(r"high[- ]availability", id="high-availability"),
     pytest.param(r"exactly[- ]once", id="exactly-once"),
-    pytest.param(r"design preview", id="design-preview"),
-    pytest.param(r"proposed service", id="proposed-service"),
     pytest.param(r"(?-i:\bSLA\b)", id="sla"),
     pytest.param(r"SOC ?2", id="soc2"),
     pytest.param(r"multi[- ]host", id="multi-host"),
     pytest.param(r"(?-i:\bHA\b)", id="ha"),
+    pytest.param(r"across (?:systems|hosts|machines)", id="across-systems"),
+    pytest.param(r"\bcoming (?:soon|next)\b", id="coming-soon"),
+    pytest.param(r"\b(?:on|in) the roadmap\b", id="roadmap"),
 )
 
 # A doc link on the front page, relative or pinned to a release tag. The
 # release PR pins links to blob/vX.Y.Z/, and that tag must be v0.17.1 or
 # later, the first release with these sections.
 _DOC_LINK = r"\]\((?:[^\s)]*/blob/v\d+\.\d+\.\d+/)?docs/guide\.md#{anchor}\)"
+
+# The one line allowed to mention unshipped work, and how it must start.
+PREVIEW_LABEL = "**Design preview · Proposed service, not released.**"
+_PREVIEW_WORDS = re.compile(r"design preview|proposed service|\brefunds?\b|\bcredits?\b", re.IGNORECASE)
+# Words that would turn the preview line into an offer or a shipped claim.
+_PREVIEW_REFUSED = re.compile(
+    r"\b(?:paid|enterprise|pric(?:e|es|ed|ing)|commercial|today|available now|shipping|released)\b",
+    re.IGNORECASE,
+)
 
 _MAX_SOURCE_LINES = 80
 _MAX_H2_SECTIONS = 2
@@ -113,6 +124,24 @@ def test_mcp_name_marker_is_present_and_last() -> None:
 def test_front_page_refuses_wording(pattern: str) -> None:
     hits = re.findall(pattern, _readme(), re.IGNORECASE)
     assert not hits, f"the README says {hits[0]!r}"
+
+
+def test_unshipped_work_is_one_labelled_line_after_the_limits() -> None:
+    lines = _readme().splitlines()
+    preview = [i for i, line in enumerate(lines) if _PREVIEW_WORDS.search(line)]
+    assert len(preview) <= 1, f"unshipped work is mentioned on {len(preview)} lines, at most one is allowed"
+    if not preview:
+        return
+    line = lines[preview[0]]
+    assert line.startswith(PREVIEW_LABEL), "the preview line lost its label"
+    prose = re.sub(r"\]\([^)]*\)", "]", line[len(PREVIEW_LABEL) :])
+    sentences = re.findall(r"[.!?](?=\s|\)|$)", prose)
+    assert len(sentences) == 1, "the preview line is more than one sentence after its label"
+    refused = _PREVIEW_REFUSED.findall(prose)
+    assert not refused, f"the preview line says {refused[0]!r}"
+    limits_at = next((i for i, text in enumerate(lines) if "cannot confirm an external outcome" in text), None)
+    assert limits_at is not None, "the README lost its external-outcome limit"
+    assert preview[0] > limits_at, "the preview line sits above the limits"
 
 
 def test_front_page_stays_short() -> None:

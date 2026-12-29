@@ -103,9 +103,11 @@ _DESCRIPTOR = CapabilityDescriptor(
     least_privilege=(
         "a writer principal with s3:GetObject + s3:PutObject scoped to the exact "
         "key/prefix ARN only — the If-Match writer needs s3:GetObject to fetch the "
-        "ETag; explicit denies for s3:DeleteObject and any wildcard (no s3:*), and "
-        "no s3:PutBucketPolicy so the conditional-write bucket policy stays "
-        "owner-managed and agent-unremovable"
+        "ETag; no wildcard (no s3:*), and explicit denies for s3:DeleteObject, "
+        "s3:DeleteObjectVersion, s3:PutBucketPolicy and s3:DeleteBucketPolicy, so "
+        "the writer can neither delete the object nor replace or remove the "
+        "owner-managed conditional-write bucket policy (the account root, and any "
+        "principal granted bucket-policy permissions, still can)"
     ),
     consistency_note=(
         "reconciliation reads target the SAME Region/endpoint as the write (one "
@@ -140,6 +142,10 @@ _CODE_CONDITIONAL_CONFLICT: Final[str] = "ConditionalRequestConflict"  # 409 —
 # conflict — re-create is a CALLER decision (via CREATE_IF_ABSENT after
 # reacquire), never an automatic re-drive: a delete is itself an update.
 _NOT_FOUND_CODES: Final[frozenset[str]] = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
+# The server errors that say nothing was stored: no conditional writes (501), no
+# room (507). They are faults to report. Any other 5xx can follow a put the store
+# has applied, one that a proxy in front of the store sends (520, 524) included.
+_REFUSED_STATUSES: Final[frozenset[int]] = frozenset({501, 507})
 
 # The versionId S3 reports for an object with no real version: the literal
 # ``"null"`` (an unversioned or versioning-suspended bucket, or an object written
@@ -351,8 +357,9 @@ class S3PutOutcome(Enum):
       conflict, nothing landed; re-read the ETag and retry the same intent.
     - ``RACED_DELETE`` — 404 on the If-Match path (raced delete / delete-marker):
       nothing landed; re-create is a CALLER decision after reacquire, never auto.
-    - ``UNKNOWN`` — a connect/timeout/ambiguous failure: the put may or may not
-      have landed; reconcile by re-reading before doing anything else.
+    - ``UNKNOWN`` — a connect/timeout/ambiguous failure, a 5xx answer other than
+      501 and 507, or any error answered to a put the client itself had resent: the
+      put may or may not have landed; reconcile by re-reading before doing anything else.
 
     ``CONFLICT`` / ``RETRYABLE`` / ``RACED_DELETE`` all map to the contract's
     :class:`~ccs.adapters.substrate.CasConflict` (no write landed, no token
@@ -366,14 +373,34 @@ class S3PutOutcome(Enum):
     UNKNOWN = "unknown"
 
 
+def _speaks_for_the_first_put(exc: BaseException) -> bool:
+    """False when the error leaves open whether the put was applied: a server-side
+    failure, or an error answered to a put that botocore had sent before. It
+    resends by itself a request whose answer it lost, under the same condition, so
+    a 412 can be S3 refusing the second copy because the first one landed."""
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return True  # not an answer from the store: botocore's connection errors hold None
+    metadata = response.get("ResponseMetadata") or {}
+    status = metadata.get("HTTPStatusCode") or 0
+    return not metadata.get("RetryAttempts") and (status < 500 or status in _REFUSED_STATUSES)
+
+
 def classify_put_exception(exc: BaseException) -> S3PutOutcome | None:
     """Classify a ``put_object`` failure into an :class:`S3PutOutcome`, or None.
 
     ``None`` means the error is NOT a compare-and-set outcome (an ``AccessDenied``,
     a missing bucket, a client-side param fault) and must PROPAGATE — it is a
     configuration fault, never a CAS state. A failure with no S3 error code is an
-    ambiguous transport failure → ``UNKNOWN`` (the put's outcome is two-world).
+    ambiguous transport failure → ``UNKNOWN`` (the put's outcome is two-world), and
+    so is an error that does not speak for the first put sent.
     """
+    return _classify_last_put(exc) if _speaks_for_the_first_put(exc) else S3PutOutcome.UNKNOWN
+
+
+def _classify_last_put(exc: BaseException) -> S3PutOutcome | None:
+    """:func:`classify_put_exception` for a caller that needs only what the last
+    put sent was told: it goes round again from a fresh read either way."""
     code = _s3_error_code(exc)
     if code is None:
         return S3PutOutcome.UNKNOWN
@@ -386,13 +413,13 @@ def classify_put_exception(exc: BaseException) -> S3PutOutcome | None:
     return None
 
 
-def _cas_result_for_outcome(outcome: S3PutOutcome) -> CasWriteResult:
-    """Map a non-win :class:`S3PutOutcome` to the contract's three-way result."""
+def _cas_result_for_outcome(outcome: S3PutOutcome, exc: BaseException) -> CasWriteResult:
+    """Map a non-win :class:`S3PutOutcome` of ``exc`` to the contract's three-way result."""
     if outcome is S3PutOutcome.UNKNOWN:
         # UNKNOWN, not failed: the write may or may not have landed. The finer
         # retryable/raced-delete distinction that a landed-nothing conflict carries
         # is preserved by classify_put_exception for callers that branch on it.
-        return CasUnknown()
+        return CasUnknown(error=exc)
     # No token to report: a 412, 409 or 404 response carries no current ETag,
     # and fetching one would be a second read at a later time.
     return CasConflict()
@@ -522,7 +549,8 @@ class CoherentObject:
         carries the ETag minted BY S3 for this write (from the response, never
         computed); a 412/409/404 is a :class:`~ccs.adapters.substrate.CasConflict`
         (no write landed, and ``current_token`` is ``None``); a
-        connect/timeout/ambiguous failure is a
+        connect/timeout/ambiguous failure, a 5xx other than 501 and 507, or an error
+        answered to a put the client had resent is a
         :class:`~ccs.adapters.substrate.CasUnknown` — the write may or may not have
         landed, so reconcile via :meth:`reconcile_after_unknown` before anything else.
         """
@@ -537,7 +565,7 @@ class CoherentObject:
                 # Transport-shaped: discard a SELF-owned client so the documented
                 # "reconcile by re-reading" recovery never re-hits a dead socket.
                 self._discard_owned_client()
-            return _cas_result_for_outcome(outcome)
+            return _cas_result_for_outcome(outcome, exc)
         return CasWritten(token=self._require_response_etag(resp))
 
     def cas_write_if_changed(
@@ -661,28 +689,40 @@ class CoherentObject:
         :class:`ConditionalPutRetriesExhausted`, never spins. A 412/404 returns
         the contract :class:`~ccs.adapters.substrate.CasConflict` immediately; a
         transport failure returns :class:`~ccs.adapters.substrate.CasUnknown`
-        (reconcile via :meth:`reconcile_after_unknown`). A win on an UNVERSIONED
+        (reconcile via :meth:`reconcile_after_unknown`). Unlike :meth:`cas_write`,
+        this leg goes by what the last put sent was told: a 5xx raises, which leaves
+        the restore open for the next run to resume, and a 404 is a ``CasConflict``
+        even if the client had resent the put. Re-read before the next attempt, as the
+        restore does. Once the client has resent a put of this call, a 412 or a spent
+        409 budget is a ``CasUnknown`` here too: an earlier copy may be what moved the
+        ETag. A win on an UNVERSIONED
         bucket is durable but pointer-less: it raises
         :class:`VersionPointerUnconfirmed` carrying the landed write's ``etag``
         — capture-time tiering should have kept such a member off this leg.
         """
         kwargs = self._put_kwargs(artifact_ref, expected_token, new_bytes)
         attempts = 0
+        may_have_landed = False
         while True:
             attempts += 1
             try:
                 resp = self._active_client().put_object(**kwargs)
             except Exception as exc:
-                outcome = classify_put_exception(exc)
+                may_have_landed = may_have_landed or not _speaks_for_the_first_put(exc)
+                outcome = _classify_last_put(exc)
+                if outcome is S3PutOutcome.CONFLICT and may_have_landed:
+                    outcome = S3PutOutcome.UNKNOWN
                 if outcome is None:
-                    raise  # not a CAS state (AccessDenied, missing bucket, param fault)
+                    raise  # not a CAS state (AccessDenied, missing bucket, param fault, outage)
                 if outcome is S3PutOutcome.RETRYABLE:
                     if attempts > MAX_RETRYABLE_PUT_ATTEMPTS:
+                        if may_have_landed:
+                            return CasUnknown(error=exc)
                         raise ConditionalPutRetriesExhausted(artifact_ref, attempts) from None
                     continue  # transient; retry the SAME intent under the SAME comparand
                 if outcome is S3PutOutcome.UNKNOWN:
                     self._discard_owned_client()
-                return _cas_result_for_outcome(outcome)
+                return _cas_result_for_outcome(outcome, exc)
             etag = self._require_response_etag(resp)
             version_id = resp.get("VersionId") if isinstance(resp, dict) else None
             if (
@@ -934,9 +974,12 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
     """The minimal WRITER IAM policy: read the ETag + conditional-put the key.
 
     Grants only ``s3:GetObject`` (an If-Match writer must fetch the ETag) and
-    ``s3:PutObject`` on the exact key/prefix ARN, and explicitly DENIES delete and
-    bucket-policy writes — the object can never be removed out from under
-    coherence, and the writer can never relax the conditional-write bucket policy.
+    ``s3:PutObject`` on the exact key/prefix ARN, and explicitly DENIES object
+    deletes and bucket-policy changes (``s3:PutBucketPolicy`` and
+    ``s3:DeleteBucketPolicy``): the writer can neither remove the object out from
+    under coherence nor replace or remove the conditional-write bucket policy.
+    The account root, and any principal granted bucket-policy permissions, still
+    can.
     """
     obj_arn = f"arn:aws:s3:::{bucket}/{key_or_prefix}"
     bucket_arn = f"arn:aws:s3:::{bucket}"
@@ -952,40 +995,66 @@ def least_privilege_iam_policy(bucket: str, key_or_prefix: str) -> dict[str, Any
             {
                 "Sid": "CoherenceDenyDestructive",
                 "Effect": "Deny",
-                "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutBucketPolicy"],
+                "Action": [
+                    "s3:DeleteObject",
+                    "s3:DeleteObjectVersion",
+                    "s3:PutBucketPolicy",
+                    "s3:DeleteBucketPolicy",
+                ],
                 "Resource": [obj_arn, bucket_arn],
             },
         ],
     }
 
 
-def conditional_write_bucket_policy(bucket: str, key_or_prefix: str = "*") -> dict[str, Any]:
-    """The owner-managed bucket policy that REQUIRES a conditional write.
+def _require_conditional_write(obj_arn: str) -> dict[str, Any]:
+    # AWS types s3:ObjectCreationOperation as Boolean, so it takes the Bool
+    # operator.
+    return {
+        "Sid": "CoherenceRequireConditionalWrite",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": obj_arn,
+        "Condition": {
+            "Null": {"s3:if-match": "true", "s3:if-none-match": "true"},
+            "Bool": {"s3:ObjectCreationOperation": "true"},
+        },
+    }
 
-    Denies any single-object ``s3:PutObject`` that carries no ``If-Match``
-    (``Null s3:if-match`` true), so a writer cannot bypass compare-and-set with an
-    unconditional overwrite. Multipart uploads cannot carry conditional headers, so
-    the Deny is scoped to ``s3:ObjectCreationOperation`` == ``PutObject`` and thus
-    exempts them (this binding never uses multipart — the exemption only keeps the
-    policy from blocking a legitimate MPU by another principal). Owner-managed and
-    agent-unremovable (the writer role holds no ``s3:PutBucketPolicy``).
+
+def _refuse_form_upload(obj_arn: str) -> dict[str, Any]:
+    return {
+        "Sid": "CoherenceRefuseFormUpload",
+        "Effect": "Deny",
+        "Principal": "*",
+        "Action": "s3:PutObject",
+        "Resource": obj_arn,
+        "Condition": {"StringEquals": {"s3:authType": "POST"}},
+    }
+
+
+def conditional_write_bucket_policy(bucket: str, key_or_prefix: str = "*") -> dict[str, Any]:
+    """The owner-managed AWS S3 bucket policy that requires a conditional write.
+
+    Two Deny statements over the object ARN, binding every principal:
+
+    - a whole-object write (``s3:ObjectCreationOperation`` true: PutObject,
+      CompleteMultipartUpload, a copy's destination) that carries neither an
+      ``If-Match`` nor an ``If-None-Match`` header is refused, so the binding's
+      creates (``If-None-Match: *``) and overwrites (``If-Match``) still succeed;
+    - a browser-form (POST) upload is refused, with or without a header.
+
+    Part uploads, legal-hold calls and deletes are not touched, and the policy
+    checks that a header is present, not its value. AWS S3 only. The shape
+    follows AWS's documented condition keys and operators; this project checks it
+    against a model of AWS's condition rules, not a live bucket. Merge it into the
+    bucket's existing policy: ``put-bucket-policy`` replaces the whole document.
     """
     obj_arn = f"arn:aws:s3:::{bucket}/{key_or_prefix}"
     return {
         "Version": "2012-10-17",
-        "Statement": [
-            {
-                "Sid": "RequireIfMatchOnOverwrite",
-                "Effect": "Deny",
-                "Principal": "*",
-                "Action": "s3:PutObject",
-                "Resource": obj_arn,
-                "Condition": {
-                    "Null": {"s3:if-match": "true"},
-                    "StringEquals": {"s3:ObjectCreationOperation": "PutObject"},
-                },
-            },
-        ],
+        "Statement": [_require_conditional_write(obj_arn), _refuse_form_upload(obj_arn)],
     }
 
 
@@ -993,8 +1062,8 @@ def s3_policy_docs(bucket: str, key_or_prefix: str) -> dict[str, Any]:
     """Both policies an operator applies to enforce coherence at the bucket.
 
     Returns the writer's least-privilege IAM policy and the owner-managed
-    conditional-write-enforcing bucket policy. A documentation helper (the Unit-8
-    docs surface) — the binding never applies either at runtime.
+    conditional-write bucket policy. A documentation helper: the binding never
+    applies either at runtime.
     """
     return {
         "writer_iam_policy": least_privilege_iam_policy(bucket, key_or_prefix),

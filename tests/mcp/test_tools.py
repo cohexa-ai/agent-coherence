@@ -33,8 +33,10 @@ from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
-    EFFECT_REASONS,
+    EFFECT_BEGIN_REFUSAL_REASONS,
+    EFFECT_SETTLE_REFUSAL_REASONS,
     HANDOFF_TRANSFER_REFUSAL_REASONS,
+    HOLD_CONTENT_CLAIM_ABSENT,
     WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
@@ -49,6 +51,7 @@ from ccs.core.exceptions import (
     LinkOutOfManaged,
     OtherHolder,
     RedirectRefused,
+    StaleView,
     ViewWedged,
     WorkspacePathRefused,
 )
@@ -58,9 +61,13 @@ from ccs.mcp.deny import (
     deny_result,
     effect_deny_result,
     effect_refusal_result,
+    effect_unavailable_result,
+    effect_unmanaged_input_result,
+    gate_deny_result,
     handoff_deny_result,
     handoff_transfer_refusal_result,
     handoff_verb_refusal_result,
+    read_deny_result,
     release_deny_result,
     write_deny_result,
 )
@@ -280,17 +287,42 @@ def test_the_effect_descriptions_never_send_a_lost_record_or_a_lost_answer_to_a_
 
     assert "the effect may have fired, so do not fire it again or begin it under any key" in settle
     assert "follow that answer's own next step (recover=begin_again)" in begin
-    assert "a begin of the key that is then admitted means its record was lost after the effect fired" in settle
+    assert (
+        "so do not fire: follow its next_step over the begin's own, since a begin of the key that is then "
+        "admitted means its record was lost (recover=begin_again)"
+    ) in settle
 
 
-def test_the_instructions_gloss_check_key_and_begin_again_without_a_path_to_a_second_firing() -> None:
-    """The verb glosses in the server instructions are read before any deny:
-    ``check_key`` must not read as a mistyped key alone, and ``begin_again``
-    must not present the probe begin as a plain read."""
-    instructions = " ".join(INSTRUCTIONS.split())
+def test_the_effect_text_never_fires_twice_after_a_lost_settle() -> None:
+    """A begin sent after a lost settle may be admitted again. The
+    instructions fire only on a begin the agent has not fired yet and never
+    begin under a new key to get past a refusal, and the begin description
+    names the lost settle. The settle description's lost-record glosses are
+    pinned above."""
+    instructions = _flat(INSTRUCTIONS)
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
 
-    assert "a key your begin admitted may have lost its record after the effect fired" in instructions
-    assert "after a lost settle, an admitted begin means the record was lost: do not fire again" in instructions
+    assert "you have not fired it yet" in instructions
+    assert "Never begin under a new key to get past a refusal unless its next_step says so" in instructions
+    assert "unless you already fired it (a begin sent after a lost settle)" in begin
+
+
+def test_the_effect_text_settles_rejected_only_when_the_effect_cannot_still_happen() -> None:
+    """Every caller of one server shares its owner, so a key this server
+    began may be another caller's, still firing. The instructions and the
+    settle description each say that a key is settled rejected only when its
+    effect cannot still happen, and the instructions say to report a key the
+    agent cannot account for. The begin description's ``reconcile`` clause
+    is pinned with that tool."""
+    instructions = _flat(INSTRUCTIONS)
+    effect_record = instructions[instructions.index("EFFECT RECORD:") : instructions.index("WRITE HOLDS")]
+    assert "Every caller of this server shares one owner for its effect keys" in effect_record
+    assert "a timeout or missing answer is not proof" in effect_record
+    assert "report the key instead of settling it" in effect_record
+    settle = _registered_descriptions()["swg_effect_settle"]
+    assert "rejected only if it did not happen and cannot still happen" in settle
+    assert "another caller of this server, or another attempt of this session" in settle
+    assert "rejected if it did not," not in settle
 
 
 #: FROZEN duplicates of what the registered ``swg_status`` description must
@@ -318,6 +350,9 @@ def test_the_registered_status_description_names_the_principal_claim_and_counter
     for value in _PRINCIPAL_CLAIM_VALUES:
         assert value in description, value
     assert "refused" in description and "restart_session" in description
+    assert "swg_read, swg_gate and swg_reacquire get that deny too when this session holds a principal" in description
+    assert "every later call that writes, gives back a hold, begins or settles is refused" in description
+    assert "(a refuse-mode swg_write can answer internal_error instead)" in description
     for counter in _PRINCIPAL_COUNTERS:
         assert counter in description, counter
     assert "null" in description
@@ -399,8 +434,8 @@ def test_the_transfer_tool_and_the_instructions_say_the_fence_covers_this_sessio
     path through its own file tools or a shell is another session, and nothing
     refuses it, so the giver must learn before its first refused write, not
     after, that it may write a handed-off path by no route at all."""
-    transfer = _registered_descriptions()["swg_transfer"].lower()
-    instructions = INSTRUCTIONS.lower()
+    transfer = _flat(_registered_descriptions()["swg_transfer"]).lower()
+    instructions = _flat(INSTRUCTIONS).lower()
 
     for text in (transfer, instructions):
         assert "the fence covers this mcp session only" in text
@@ -474,7 +509,7 @@ def test_the_read_and_cas_descriptions_name_the_handoff_key() -> None:
 
 
 def test_instructions_state_forbidden_and_trust_boundary() -> None:
-    text = INSTRUCTIONS.lower()
+    text = _flat(INSTRUCTIONS).lower()
     assert "different hosts" in text
     assert "auto-merge" in text
     assert "trust boundary" in text
@@ -497,7 +532,7 @@ _TOOL_NAMES = (
 #: server's lock rules out.
 _NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
 #: The tools whose refusals map through the shared table alone.
-_SHARED_TABLE_TOOLS = ("swg_read", "swg_gate", "swg_reacquire")
+_SHARED_TABLE_TOOLS = ("swg_reacquire",)
 #: Constructor arguments for the refusal types that take more than a message.
 _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     CommitLanding: ("data/x.md", 3, 42),
@@ -522,6 +557,27 @@ def _flat(text: str) -> str:
     """``text`` with each run of whitespace one space, so a phrase is found
     across the instructions' line breaks."""
     return " ".join(text.split())
+
+
+def _span(text: str, phrase: str) -> tuple[int, int]:
+    """Where ``phrase`` sits in ``text``, any run of whitespace between its
+    words, as raw offsets. It must match in one place only: a missing phrase
+    fails here instead of reading as offset -1."""
+    found = [match.span() for match in re.finditer(r"\s+".join(map(re.escape, phrase.split())), text)]
+    assert len(found) == 1, (phrase, found)
+    return found[0]
+
+
+def _code_units(text: str) -> int:
+    """``text``'s length in UTF-16 code units, never fewer than ``len``: a
+    host that counts either way cuts no later than this."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+#: Claude Code's documented cut for server instructions and for the
+#: description of a tool that loads upfront, and the cut before 2.1.296.
+_HOST_CUT = 4096
+_OLDER_HOST_CUT = 2048
 
 
 def _instances(kind: type) -> list[BaseException]:
@@ -560,15 +616,29 @@ def _handoff_answers(every: list[BaseException]) -> dict[str, list[CallToolResul
     return answers
 
 
+_EFFECT_VALUE_REASONS = {"begin": EFFECT_BEGIN_REFUSAL_REASONS, "settle": EFFECT_SETTLE_REFUSAL_REASONS}
+
+
 def _effect_answers(every: list[BaseException]) -> dict[str, list[CallToolResult]]:
     """The two effect tools' refusals: their mapper over ``every`` and their
-    own two raises, and every effect reason they return as a value."""
+    own two raises, and each reason that tool returns as a value."""
     own = [*_instances(EffectInputInvalid), *_instances(EffectRecordUnsupported)]
-    refused = [effect_refusal_result(reason, "d", {}) for reason in sorted(EFFECT_REASONS)]
-    return {
-        f"swg_effect_{verb}": [*(effect_deny_result(exc, verb) for exc in [*every, *own]), *refused]
-        for verb in ("begin", "settle")
+    answers = {
+        f"swg_effect_{verb}": [
+            *(effect_deny_result(exc, verb) for exc in [*every, *own]),
+            *(effect_refusal_result(reason, "d", {}) for reason in sorted(reasons)),
+        ]
+        for verb, reasons in _EFFECT_VALUE_REASONS.items()
     }
+    answers["swg_effect_begin"].append(effect_unmanaged_input_result("d"))
+    return answers
+
+
+def _hold_on_unrecorded_content() -> StaleView:
+    """The one hold swg_gate answers with a row of its own."""
+    held = StaleView("detail")
+    held.hold_cause = HOLD_CONTENT_CLAIM_ABSENT
+    return held
 
 
 def _answers() -> dict[str, list[dict]]:
@@ -580,7 +650,9 @@ def _answers() -> dict[str, list[dict]]:
     every = _refusals(kinds)
     writes = [exc for exc in every if type(exc) not in _NOT_FROM_A_WRITE]
     results = {
+        "swg_read": [read_deny_result(exc) for exc in every],
         "swg_write": [write_deny_result(exc, mode) for exc in writes for mode in get_args(OnHeld)],
+        "swg_gate": [gate_deny_result(exc) for exc in [*every, _hold_on_unrecorded_content()]],
         "swg_release": [release_deny_result(exc) for exc in every],
         **{tool: [deny_result(exc) for exc in every] for tool in _SHARED_TABLE_TOOLS},
         "swg_write_cas": [deny.write_cas_deny_result(exc) for exc in every],
@@ -588,8 +660,20 @@ def _answers() -> dict[str, list[dict]]:
         **_effect_answers(every),
     }
     results["swg_write_cas"].append(cas_exhausted_result("detail"))
-    unattached = coordinator_unavailable_result("detail")
-    return {tool: [r.structuredContent for r in [*found, unattached]] for tool, found in results.items()}
+    unattached = {
+        f"swg_effect_{verb}": effect_unavailable_result("detail", verb) for verb in _EFFECT_VALUE_REASONS
+    }
+    shared = coordinator_unavailable_result("detail")
+    return {tool: [r.structuredContent for r in [*found, unattached.get(tool, shared)]] for tool, found in results.items()}
+
+
+def _client_error_calls(scope: ast.AST) -> set[tuple[str, str]]:
+    """Each ``(reason, recover)`` of a ``_client_error_result`` call in ``scope``."""
+    return {
+        (call.args[0].value, call.args[1].value)
+        for call in ast.walk(scope)
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_client_error_result"
+    }
 
 
 def _client_errors(function: str | None = None) -> set[tuple[str, str]]:
@@ -598,12 +682,28 @@ def _client_errors(function: str | None = None) -> set[tuple[str, str]]:
     when one is named, else anywhere in the module."""
     tree = ast.parse(inspect.getsource(server_module))
     scopes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == function]
-    return {
-        (call.args[0].value, call.args[1].value)
-        for scope in (scopes if function else [tree])
-        for call in ast.walk(scope)
-        if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_client_error_result"
-    }
+    return {pair for scope in (scopes if function else [tree]) for pair in _client_error_calls(scope)}
+
+
+def _functions_with_client_errors() -> set[str]:
+    """The name of every function in the server module that answers an input
+    or disk error itself."""
+    tree = ast.parse(inspect.getsource(server_module))
+    return {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and _client_error_calls(node)}
+
+
+#: FROZEN: the tools each input-error function answers for.
+_INPUT_ERROR_TOOLS = {
+    "_do_read": ("swg_read",),
+    "_do_gate": ("swg_gate",),
+    "_do_write": ("swg_write",),
+    "_do_reacquire": ("swg_reacquire",),
+    "_do_release": ("swg_release",),
+    "_do_write_cas": ("swg_write_cas",),
+    "_do_transfer": ("swg_transfer",),
+    "_do_handoff_verb": ("swg_accept", "swg_decline", "swg_withdraw"),
+    "_do_effect_begin": ("swg_effect_begin",),
+}
 
 
 def test_the_write_description_names_every_reason_swg_write_can_answer() -> None:
@@ -637,42 +737,592 @@ def test_the_write_description_says_where_commit_landing_is_answered() -> None:
         assert words in clause, (words, clause)
 
 
-def test_the_instructions_say_to_wait_through_stale_view_after_commit_landing() -> None:
-    """An agent that follows only the ``read_then_merge`` verb, not the
-    refusal's next step, learns there that after ``commit_landing`` its
-    swg_read answers ``stale_view`` until the peer's commit lands, and to
-    wait and read again. Prevents a verb-only agent taking that read's
-    refusal for a reason to stop."""
-    text = _flat(INSTRUCTIONS)
+#: FROZEN: rules each registered description must carry before an older
+#: host's cut, so a model on Claude Code before 2.1.296 still receives them.
+_EARLY_RULES = (
+    ("swg_read", "KEEP BOTH version and owner_generation and pass them to swg_gate"),
+    ("swg_read", "it can be overwritten by that commit when it lands"),
+    ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
+    ("swg_write", "build from what that returns, never from an older read"),
+    ("swg_write", "until that commit lands swg_read answers stale_view"),
+    ("swg_write", "commit_preempted, a mid-write preempt"),
+    ("swg_gate", "do NOT take the action"),
+    ("swg_gate", "cannot confirm the grant: do not take the action"),
+    ("swg_gate", "re-decide from those bytes, and gate each file with both comparands its read returned"),
+    (
+        "swg_gate",
+        "On any refusal of this tool: if you began an effect key for this action, its begin answered durable=true and "
+        "you have not fired it, then, unless another caller of this server may hold it, settle it rejected when you "
+        "stop, decide not to act, or would now send another payload. Never fire under it once settled: to act after "
+        "all, begin its next retry key once that settle answers state=rejected.",
+    ),
+    ("swg_effect_begin", "never you or the attempt. Every retry starts from this key"),
+    ("swg_effect_begin", "pass it on with the step, or ask for it"),
+    ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
+    (
+        "swg_effect_begin",
+        "fire the effect once, unless you already fired it (a begin sent after a lost settle) or settled this key "
+        "after durable=true",
+    ),
+    (
+        "swg_effect_begin",
+        "But report the keys and do not fire a retry key (/2, /3) unless you know the key before it was settled "
+        "rejected, nor an effect you fired before or began with durable=false (for this date or release if it "
+        "recurs), unless you know it did not and cannot still happen.",
+    ),
+    ("swg_effect_begin", "so do not fire: look for the effect at its target"),
+    ("swg_effect_begin", "send it again unchanged, once; if that gets none too, report the key"),
+    ("swg_effect_begin", "Never fire on an error"),
+    ("swg_effect_begin", "another caller of this server may hold the key, report the key and do not settle it"),
+    ("swg_effect_begin", "or it may still happen (another attempt of this session may be firing it)"),
+    ("swg_effect_begin", "do not settle it; otherwise settle it, rejected only if it did not happen"),
+    ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
+    ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
+    (
+        "swg_effect_settle",
+        "Never fire under a key you settled after durable=true: to act after all, begin its next retry key once a "
+        "settle of it answered state=rejected (after durable=false, the first key, once the store is fixed).",
+    ),
+    ("swg_effect_settle", "send it again unchanged, once; if none again, do not fire: report the key"),
+    ("swg_effect_settle", "if it is not the outcome you sent, report the key (recover=check_state)"),
+    ("swg_transfer", "write a path you handed off by no route"),
+    ("swg_transfer", "do not transfer again"),
+    ("swg_status", "null means cannot tell, never that nothing is held"),
+)
 
-    clause = text.split("read_then_merge:", 1)[1].split("reacquire_and_reread:", 1)[0]
 
-    for words in ("commit_landing", "stale_view", "wait about a second", "swg_read again"):
+def test_every_registered_description_fits_the_host_cut() -> None:
+    """Claude Code cuts the description of a tool that loads upfront at
+    4,096 characters, and the model sees only the text before the cut.
+    Prevents a tool whose later rules, the ones a refusal points back to,
+    never reach the model."""
+    descriptions = _registered_descriptions()
+
+    assert sorted(descriptions) == sorted(_TOOL_NAMES)
+    too_long = {name: _code_units(text) for name, text in descriptions.items() if _code_units(text) > _HOST_CUT}
+    assert too_long == {}
+
+
+@pytest.mark.parametrize(("tool", "rule"), _EARLY_RULES)
+def test_each_description_states_its_load_bearing_rules_before_an_older_hosts_cut(tool: str, rule: str) -> None:
+    """Claude Code before 2.1.296 cuts at 2,048 characters. Each rule here
+    keeps an agent from a lost update or a second firing, so it sits wholly
+    before that cut in the registered description."""
+    start, end = _span(_registered_descriptions()[tool], rule)
+
+    assert end <= _OLDER_HOST_CUT, (tool, rule, start, end)
+
+
+def test_the_write_description_says_to_wait_through_stale_view_after_commit_landing() -> None:
+    """The commit_landing clause of swg_write carries the wait: swg_read
+    answers stale_view until the other session's commit lands, so read again
+    for up to about a minute. Prevents an agent taking that read's refusal for
+    a reason to stop."""
+    description = _flat(_registered_descriptions()["swg_write"])
+
+    clause = description.split("commit_landing", 1)[1].split(";", 1)[0]
+
+    for words in ("stale_view", "wait about a second", "swg_read again", "for up to about a minute"):
         assert words in clause, (words, clause)
+
+
+def test_the_begin_description_says_what_to_do_with_an_outcome_unknown_key() -> None:
+    """effect_outcome_unknown: an earlier begin may have fired. The begin
+    description says to find out, to report the key and not settle it when the
+    agent cannot tell, the effect may still happen or another caller may hold
+    the key, and only otherwise to settle. Each reason to report comes before
+    the settle: one left behind it sent an agent whose effect may still happen
+    to a settle with no true outcome. Prevents a reconcile read as "settle it
+    rejected and fire again"."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+    start, end = "effect_outcome_unknown", "(recover=reconcile)"
+    assert start in begin and end in begin
+
+    clause = begin[begin.index(start) : begin.index(end)]
+
+    assert (
+        "if you cannot tell, or it may still happen (another attempt of this session may be firing it), "
+        "or another caller of this server may hold the key, report the key and do not settle it; "
+        "otherwise settle it, rejected only if it did not happen"
+    ) in clause
+
+
+#: FROZEN: how to name an effect's key, whole, and its retry's.
+_KEY_NAMING_RULE = (
+    "The key names this one effect (billing/invoice-0042/charge), with the date or release it is "
+    "for if it recurs, never you or the attempt."
+)
+_RETRY_START_RULE = "Every retry starts from this key: pass it on with the step, or ask for it."
+_RETRY_KEY_CLAUSE = (
+    "effect_key_rejected, it did not happen and the key is spent (recover=new_key): only once the "
+    "effect's latest key is settled rejected does a retry take a new one, the first key plus /2, then /3 "
+    "in its place, and a firing you found did not happen and cannot still happen no longer counts as "
+    "fired;"
+)
+_KEY_TOO_LONG_CLAUSE = (
+    "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
+    "is a retry key or one you were given, do not change it, whatever the next_step says: report "
+    "it (recover=fix_input)."
+)
+
+
+def test_the_effect_texts_name_a_key_after_its_effect_and_never_let_the_agent_choose_one() -> None:
+    """A key is refused a second firing only when every agent given the step
+    reaches the same key. The begin description says what the key names, that
+    a retry starts from that key, handed on or asked for since a second agent
+    may name the effect in other words, how its retry is spelled, and that a
+    retry takes the next spelling only once the latest key is settled
+    ``rejected``: the coordinator admits any of them while an earlier one is
+    still unknown. A key over the bound is reported, not shortened: two agents
+    would shorten it to two keys. Neither the description nor the instructions
+    calls the key the agent's choice."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+
+    assert {_KEY_NAMING_RULE, _RETRY_START_RULE} <= set(_sentences(begin))
+    assert _RETRY_KEY_CLAUSE in begin
+    assert _KEY_TOO_LONG_CLAUSE in begin
+    assert "swg_effect_begin records it under a key naming it." in _flat(INSTRUCTIONS)
+    assert "you choose" not in begin and "you choose" not in _flat(INSTRUCTIONS)
+
+
+def test_the_begin_description_fires_only_on_a_durable_record_never_twice() -> None:
+    """An admitted begin fires once when its record is durable and the agent
+    has not fired it yet; a begin sent after a lost settle may be admitted
+    too. A record that is not durable may have lost an earlier attempt in a
+    restart, so the agent looks for the effect at its target instead of
+    firing. Prevents a second firing of an effect the record no longer
+    shows."""
+    begin = _flat(_registered_descriptions()["swg_effect_begin"])
+    assert "durable=false means" in begin
+
+    assert "When durable=true, fire the effect once, unless you already fired it" in begin
+    assert "(a begin sent after a lost settle)" in begin
+    durable_false = begin[begin.index("durable=false means") :].split(". ", 1)[0]
+    for words in ("so do not fire: look for the effect at its target", "whatever key it went under",
+                  "settle confirmed if it is there", "rejected only if it did not happen and cannot still happen",
+                  "report the key if you cannot tell"):
+        assert words in durable_false, (words, durable_false)
+
+
+#: FROZEN: the fire rule, whole. A substring pin passes when a clause is added
+#: inside the sentence ("..., then settle it rejected"), which reverses it.
+_BEGIN_FIRES_WHEN_DURABLE = (
+    "When durable=true, fire the effect once, unless you already fired it (a begin "
+    "sent after a lost settle) or settled this key after durable=true, then settle it with "
+    "swg_effect_settle."
+)
+_BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE = (
+    "durable=false means the record does not survive a coordinator restart, and a "
+    "restart may have lost an earlier attempt under this key, so do not fire: look "
+    "for the effect at its target, whatever key it went under, then settle confirmed "
+    "if it is there, rejected only if it did not happen and cannot still happen, and "
+    "report the key if you cannot tell."
+)
+_INSTRUCTIONS_FIRE_RULE = (
+    "Fire it only when a begin succeeds with state=unknown and durable=true and you "
+    "have not fired it yet or since settled it; then settle it with swg_effect_settle.",
+    "On durable=false, look for the effect at its target before you settle.",
+)
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=\.)\s+", _flat(text))
+
+
+def test_the_fire_rule_sentences_are_whole() -> None:
+    """The begin description's two durable sentences and the instructions'
+    fire rule each appear as a whole sentence, word for word. Prevents a
+    clause added inside one of them, such as "settle it rejected" after
+    "report the key if you cannot tell", from changing when an effect fires
+    or is settled rejected while every substring pin still passes."""
+    begin = _sentences(_registered_descriptions()["swg_effect_begin"])
+    instructions = _sentences(build_server().instructions or "")
+
+    assert _BEGIN_FIRES_WHEN_DURABLE in begin
+    assert _BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE in begin
+    for sentence in _INSTRUCTIONS_FIRE_RULE:
+        assert sentence in instructions, sentence
+
+
+#: FROZEN: what to do when a call gets no answer, and which refusal may have
+#: recorded something, up to the first refusal each description then lists.
+_NO_ANSWER_AND_REFUSALS = {
+    "swg_effect_begin": (
+        "If a begin times out or gets no answer, do not fire and do not change the key: send it again "
+        "unchanged, once; if that gets none too, report the key. Never fire on an error. Only "
+        "commit_unconfirmed may have recorded the key; follow a refusal's next_step or, with none, its "
+        "recover verb: effect_outcome_unknown, "
+    ),
+    "swg_effect_settle": (
+        "Answers {key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
+        "none again, do not fire: report the key. Only commit_unconfirmed may have recorded the outcome; follow "
+        "a refusal's next_step or, with none, its recover verb: effect_not_found, "
+    ),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(_NO_ANSWER_AND_REFUSALS))
+def test_the_effect_descriptions_say_what_a_missing_answer_and_a_refusal_leave_behind(tool: str) -> None:
+    """A host that times a call out gives the agent no next_step, so the
+    description carries the rule: the same call again, once, then a report.
+    It must not say that no refusal records anything, since the write behind
+    ``commit_unconfirmed`` may have landed, nor that every refusal carries a
+    next_step, since the framework's own refusal of a missing argument
+    carries none."""
+    description = _flat(_registered_descriptions()[tool])
+
+    assert _NO_ANSWER_AND_REFUSALS[tool] in description
+    for claim in ("nothing was recorded", "refusal changes nothing", "Every refusal is an error result"):
+        assert claim not in description, claim
+
+
+def test_the_effect_descriptions_say_every_caller_of_the_server_shares_one_owner() -> None:
+    """Begin and settle each say that every caller of this server shares one
+    owner, and settle says why and what to do: the coordinator sees one agent
+    per server process, so when another caller may hold the key, or the agent
+    cannot tell, it reports the key instead of settling. That sits right
+    before "Only the session that began the key settles it", which alone
+    reads as "only this conversation"."""
+    descriptions = _registered_descriptions()
+    owner = "Every caller of this server shares one owner for its effect keys"
+    for tool in ("swg_effect_begin", "swg_effect_settle"):
+        assert owner in _flat(descriptions[tool]), tool
+    settle = _flat(descriptions["swg_effect_settle"])
+    only = "Only the session that began the key settles it"
+    assert only in settle
+
+    before = settle[: settle.index(only)].rstrip().rsplit(". ", 1)[-1]
+
+    assert before.startswith(owner), before
+    assert "since every caller of one server process is one agent to the coordinator" in before
+    assert before.endswith(
+        "or you cannot tell, do not settle it; report the key, and do not fire the effect under it or any other."
+    ), before
+
+
+#: FROZEN: how to recover a null expected_generation, whole. The refusal's own
+#: detail states the same three branches (tests/mcp/test_gate_tool.py).
+_GATE_NULL_GENERATION_RECOVERY = (
+    "expected_generation=null is refused with reason=missing_comparand, recover=reread: if the "
+    "swg_read you decided from returned a number as owner_generation, call swg_gate again with "
+    "both. If it returned owner_generation=null, or you no longer have its values, swg_reacquire, "
+    "then swg_read every file you decided from (a reacquire of one ends the grant on the others), "
+    "re-decide from those bytes, and gate each file with both comparands its read returned. If "
+    "owner_generation is still null after at most two more tries from the swg_reacquire, the "
+    "coordinator cannot confirm the grant: do not take the action; report it. Call this "
+    "immediately BEFORE any irreversible external action"
+)
+
+
+def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
+    """A gate call whose expected_generation is null is an input error, which
+    carries no next_step, so the description and the refusal's detail are where
+    the agent learns the recovery. Reading again does not clear a view a peer's
+    commit made invalid while reacquiring does, so the description says to
+    reacquire before it says to stop, and it ties the pair to the read the
+    agent decided from. Without that the agent stops and reports a coordinator
+    that is working, or passes a newer read's pair for an older decision."""
+    descriptions = _registered_descriptions()
+    gate = _flat(descriptions["swg_gate"])
+
+    assert _GATE_NULL_GENERATION_RECOVERY in gate
+    assert "does not report generations" not in _flat(descriptions["swg_read"])
+    assert (
+        "owner_generation=null means the coordinator did not confirm the grant for "
+        "this read; swg_gate and swg_effect_begin refuse it and say how to recover"
+    ) in _flat(descriptions["swg_read"])
+    # Bytes that are not the version's content are not always refused, and only
+    # a refusal clears by waiting: a null after a peer's commit needs a reacquire.
+    assert (
+        "If the bytes on disk are not the current version's content, the read is DENIED (reason=stale_view, no "
+        "version) or has owner_generation=null. A denial while a peer's commit reaches disk clears on its own: wait "
+        "about a second and swg_read again, for up to about a minute, with no swg_reacquire"
+    ) in _flat(descriptions["swg_read"])
+
+
+def test_the_gate_description_says_what_a_file_with_no_recorded_content_needs() -> None:
+    """The one hold a reacquire and a new read never clear. The description says
+    so before it gives the recovery of every other hold, which would go round
+    for ever here, and before an older host's cut."""
+    gate = _flat(_registered_descriptions()["swg_gate"])
+    clause = (
+        "hold_cause=content_claim_absent means the coordinator records no content for the file: only a "
+        "commit records it now, so follow the deny's next_step."
+    )
+
+    assert gate.index(clause) < gate.index("On a deny: do NOT take the action") < _OLDER_HOST_CUT
+    assert gate.index(clause) < gate.index("For any other stale_view that next_step is: swg_read every file")
+
+
+#: FROZEN: what each description says about the reads swg_gate relies on.
+_WHAT_ENDS_A_READ = (
+    ("swg_gate", "On a deny: do NOT take the action — follow its next_step. A swg_reacquire or swg_write_cas by any "
+     "caller of this server makes swg_gate refuse every other file until it is read again."),
+    ("swg_gate", "For any other stale_view that next_step is: swg_read every file you decided from, swg_reacquire "
+     "once and read them all again only if a read returned owner_generation=null, re-decide, and gate each file "
+     "again. A swg_reacquire does not clear the null of a file at version 0, which is not managed, nor of any file "
+     "on a coordinator from before 0.17.0 or the Claude Code plugin's, which do not report what this tool needs."),
+    ("swg_gate", "On any refusal of this tool: if you began an effect key for this action, its begin answered "
+     "durable=true and you have not fired it, then, unless another caller of this server may hold it, settle it "
+     "rejected when you stop, decide not to act, or would now send another payload. Never fire under it once "
+     "settled: to act after all, begin its next retry key once that settle answers state=rejected."),
+    ("swg_reacquire", "It also makes swg_gate refuse every other file read before it, by any caller of this server, "
+     "until that file is read again."),
+    ("swg_write_cas", "and swg_gate then refuses every other file read before it until that file is read again."),
+    ("swg_effect_settle", "Only the session that began the key settles it, so settle before this server stops: a "
+     "restarted one is another session and cannot."),
+)
+
+
+@pytest.mark.parametrize("tool, sentence", _WHAT_ENDS_A_READ, ids=["gate", "gate-step", "gate-key", "reacquire", "write-cas", "settle"])
+def test_the_descriptions_say_what_a_call_ends_for_the_callers_of_this_server(tool: str, sentence: str) -> None:
+    """An agent that recovers its inputs one at a time, or gates after a
+    compare-and-swap, is refused every round without these."""
+    assert _flat(_registered_descriptions()[tool]).count(sentence) == 1
+
+
+def test_the_gate_requires_both_comparands_before_it_runs() -> None:
+    """The gate description says both comparands are required. An omitted
+    argument is refused by the tool's input schema before the gate runs, so it
+    never answers recover=reread, and the description must not say it does."""
+    tools = {tool.name: tool for tool in asyncio.run(build_server().list_tools())}
+    required = set(tools["swg_gate"].inputSchema["required"])
+    gate = _flat(tools["swg_gate"].description)
+
+    assert {"expected_version", "expected_generation"} <= required
+    assert "both are required" in gate
+    assert gate.count("recover=reread") == 1, "only the expected_generation=null sentence"
+
+
+def test_the_status_description_says_how_to_tell_your_own_holds() -> None:
+    """Holder ids are per attempt and every caller of one server process is
+    one agent to the coordinator, so an agent tells its own holds by held_by,
+    never by comparing ids. Prevents an agent waiting on its own earlier
+    attempt as on a stranger."""
+    status = _flat(_registered_descriptions()["swg_status"])
+
+    assert "ids are per attempt, so it never equals session_agent_id" in status
+    assert "every caller of one server process is one agent to the coordinator" in status
+    assert _names(status, "held_by")
+
+
+#: FROZEN: the instructions' rules against a lost update or a second firing,
+#: and the refusal frame, each a whole sentence. A host that cuts at 2,048
+#: characters still delivers every one of them.
+_FIRST_RULES = (
+    "swg_write is DENIED (reason=stale_view, recover=reacquire) if the file changed since you read it, "
+    "by a peer's commit or an out-of-band edit.",
+    "Recover with swg_reacquire, then write FROM the bytes it returns.",
+    "Right before you swg_write an existing file, swg_read (or swg_reacquire) it and build from that: a "
+    "change since an older read may be erased unwarned.",
+    "Right before ANY irreversible external action you decided from a swg_read, call swg_gate with the "
+    "version and owner_generation that read returned.",
+    "On a deny do not take the action: re-read every input, then re-decide.",
+    "Fire it only when a begin succeeds with state=unknown and durable=true and you have not fired it yet or "
+    "since settled it; then settle it with swg_effect_settle.",
+    "On durable=false, look for the effect at its target before you settle.",
+    "Every caller of this server shares one owner for its effect keys: this server's session.",
+    "Settle rejected only when the action did not happen and cannot still happen: a timeout or missing "
+    "answer is not proof, and another caller of this server, or a call already sent, may still make it happen.",
+    "When another caller of this server may hold the key, or you cannot tell, report the key instead of "
+    "settling it.",
+    "Never begin under a new key to get past a refusal unless its next_step says so.",
+    "REFUSALS carry reason, recover, retryable and detail; a next_step, when there is one, is the "
+    "procedure: follow it.",
+    "retryable=true means only that sending the identical call again at once is safe; it is not "
+    "the next step.",
+    "retryable=false means do not send it again unless next_step or verb says to.",
+)
+
+
+def test_the_registered_instructions_fit_the_host_cut() -> None:
+    """Claude Code cuts server instructions at 4,096 characters, and the model
+    sees only the text before the cut. Prevents rules a model never receives
+    while the tests that read the module constant still pass."""
+    assert build_server().instructions == INSTRUCTIONS
+    assert _code_units(INSTRUCTIONS) <= _HOST_CUT
+
+
+@pytest.mark.parametrize("rule", _FIRST_RULES)
+def test_the_instructions_state_each_rule_against_a_lost_update_or_a_second_firing_first(rule: str) -> None:
+    """Each rule sits wholly before 2,048 characters, the cut on Claude Code
+    before 2.1.296, measured on the raw text the host cuts."""
+    start, end = _span(INSTRUCTIONS, rule)
+
+    assert end <= _OLDER_HOST_CUT, (rule, start, end)
+
+
+def _verbs_that_always_carry_a_step() -> list[str]:
+    """The verbs the instructions name in place of an explanation."""
+    sentence = re.search(r"VERBS: (.+?) always carry a next_step", _flat(INSTRUCTIONS))
+    assert sentence is not None
+    named = re.split(r",\s*|\s+and\s+", sentence.group(1))
+    assert named and all(re.fullmatch(r"[a-z_]+", verb) for verb in named), named
+    return named
+
+
+def test_every_verb_the_instructions_leave_unexplained_carries_a_next_step() -> None:
+    """The instructions name some verbs without a gloss because every answer
+    that carries one also carries a next_step, the procedure. Each verb that
+    sentence names is reached, and every answer with it has a next_step.
+    Prevents a verb that is named, unexplained, and answered bare."""
+    answers = [answer for found in _answers().values() for answer in found]
+
+    for verb in _verbs_that_always_carry_a_step():
+        carrying = [answer for answer in answers if answer["recover"] == verb]
+        assert carrying, verb
+        assert [answer["reason"] for answer in carrying if not answer.get("next_step")] == [], verb
 
 
 def test_every_recover_verb_is_explained_in_the_instructions_or_the_tool_that_answers_it() -> None:
     """Every ``recover`` value any row can return -- swg_write's rows,
-    swg_release's, the shared rows, the handoff rows and the input errors,
-    taken from the code -- is named in the server instructions or in the
-    description of the tool that returns it; an input error's, which several
-    tools return, in the instructions. Prevents a verb (``write_again``,
-    ``wait_then_reacquire``) that the agent is told to act on and nothing
-    explains."""
+    swg_release's, the shared rows, the handoff rows, each effect tool's own
+    reasons and the input errors, taken from the code -- is named in the
+    server instructions or in the description of each tool that returns it.
+    An input error counts for the tools its function answers for. Prevents a
+    verb (``write_again``, ``wait_then_reacquire``) that the agent is told to
+    act on and nothing explains."""
     descriptions = _registered_descriptions()
     verbs = {(tool, answer["recover"]) for tool, answers in _answers().items() for answer in answers}
+    inputs = {
+        (tool, verb)
+        for function, tools in _INPUT_ERROR_TOOLS.items()
+        for _, verb in _client_errors(function)
+        for tool in tools
+    }
     unexplained = sorted(
-        (tool, verb) for tool, verb in verbs
+        (tool, verb) for tool, verb in verbs | inputs
         if not (_names(INSTRUCTIONS, verb) or _names(descriptions[tool], verb))
     )
-    unexplained += sorted({("input error", verb) for _, verb in _client_errors() if not _names(INSTRUCTIONS, verb)})
 
+    assert set(_INPUT_ERROR_TOOLS) == _functions_with_client_errors()
+    assert {tool for tools in _INPUT_ERROR_TOOLS.values() for tool in tools} <= set(descriptions)
     reached = {
         ("swg_write", "write_again"), ("swg_release", "release_again"),
         ("swg_effect_begin", "reconcile"), ("swg_effect_settle", "begin_again"),
+        ("swg_effect_settle", "check_state"), ("swg_gate", "reread"),
     }
-    assert reached <= verbs  # the derivation reached them
+    assert reached <= verbs | inputs  # the derivation reached them
+    # Each effect tool is credited only with its own reasons.
+    assert ("swg_effect_begin", "check_state") not in verbs
+    assert ("swg_effect_settle", "effect_done") not in verbs
     assert unexplained == []
+
+
+#: FROZEN: whole sentences each registered description carries, so no clause can
+#: be added inside one of them unseen. ``tests/mcp/test_what_a_write_checks.py``
+#: shows the writes these say are not checked.
+_WHOLE_SENTENCES = (
+    (
+        "swg_write",
+        "That check knows only what this server last read or wrote, for all its callers together, so it "
+        "misses another caller's change; swg_write_cas at your read's version, if above 0, catches it.",
+    ),
+    (
+        "swg_write",
+        "Right before you swg_write an existing file, swg_read (or swg_reacquire) it and build from what "
+        "that returns, never from an older read.",
+    ),
+    (
+        "swg_write",
+        "The write can erase another writer's change unwarned when this server has not read or written "
+        "the file since it started (your own file tools and a swg_read that answered file_not_found do "
+        "not count), when the file is not managed (swg_status does not list it as enforced), or when it "
+        "was deleted since the read.",
+    ),
+    (
+        "swg_write_cas",
+        "On a file that is not managed (swg_status does not list it as enforced) an outside edit is not "
+        "seen, and at version 0 nothing is checked: the call replaces whatever the file holds.",
+    ),
+    (
+        "swg_write_cas",
+        "On version_mismatch, retryable=false means only not to resend that same call.",
+    ),
+    (
+        "swg_write_cas",
+        "Too many conflicts in a row on one path, other_holder included, answer cas_exhausted: stop then.",
+    ),
+    (
+        "swg_effect_begin",
+        "If so rejected, begin no key until your user or host says the store is fixed, then the first.",
+    ),
+    (
+        "swg_effect_begin",
+        "But report the keys and do not fire a retry key (/2, /3) unless you know the key before it was "
+        "settled rejected, nor an effect you fired before or began with durable=false (for this date or "
+        "release if it recurs), unless you know it did not and cannot still happen.",
+    ),
+    (
+        "swg_effect_begin",
+        "A basis takes 1 to 64 inputs, each file once; a link "
+        "inside the workspace names the file it links to.",
+    ),
+    (
+        "swg_effect_begin",
+        "With no input of your own, swg_read the managed file the step depends on and pass that; if "
+        "there is none, report it and ask which managed file to pass, since an empty basis is refused.",
+    ),
+    (
+        "swg_effect_begin",
+        "An input read at version 0 is not managed: no begin accepts it and no swg_gate confirms it, so "
+        "report it, whatever the next_step says, and leave it out of both only if your user or host says "
+        "to;",
+    ),
+    (
+        "swg_effect_settle",
+        "The caller whose swg_effect_begin was admitted holds the key and settles it.",
+    ),
+)
+
+
+@pytest.mark.parametrize(("tool", "sentence"), _WHOLE_SENTENCES)
+def test_each_description_carries_these_sentences_whole(tool: str, sentence: str) -> None:
+    """What a staleness check knows and does not, what a conflict's flag
+    means, how to wait out a landing commit, who settles a key, and what a
+    basis takes. Prevents an agent that trusts a check that is not there, or
+    one that reports every key it fired instead of settling it."""
+    assert sentence in _flat(_registered_descriptions()[tool])
+
+
+def test_no_text_calls_every_retryable_false_a_stop_or_sends_a_refused_read_to_reacquire_first() -> None:
+    """``version_mismatch`` is ``retryable=false`` and is answered with a
+    merge, so the flag alone never means stop. A reacquire while a peer's
+    commit is landing drops every hold and returns the old bytes."""
+    descriptions = {tool: _flat(text) for tool, text in _registered_descriptions().items()}
+
+    assert "stops on retryable=false" not in descriptions["swg_write_cas"]
+    assert "swg_reacquire, then swg_read again" not in descriptions["swg_read"]
+    waiting, lasting = descriptions["swg_read"].split("If it stays denied past that,", 1)
+    assert "with no swg_reacquire, whatever recover and detail say" in waiting
+    assert "swg_reacquire, swg_write what it returns" in lasting
+
+
+def test_an_answer_the_server_builds_itself_with_an_unexplained_verb_is_given_a_next_step() -> None:
+    """The refusals that skip the deny tables, read from the code, so a tool
+    that starts to answer ``io_error``, or any verb the instructions leave
+    unexplained, has to say what the agent does next.
+    ``tests/mcp/test_following_next_steps.py`` reaches each of today's five."""
+    calls = [
+        node for node in ast.walk(ast.parse(inspect.getsource(server_module)))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_client_error_result"
+    ]
+    unexplained = [call for call in calls if ast.literal_eval(call.args[1]) in _verbs_that_always_carry_a_step()]
+
+    assert [ast.literal_eval(call.args[0]) for call in unexplained] == ["io_error"] * 5
+    for call in unexplained:
+        [step] = [keyword.value for keyword in call.keywords if keyword.arg == "next_step"]
+        assert getattr(deny, step.id).strip(), step.id
+
+
+def test_the_instructions_say_who_owns_a_key_and_who_shares_a_hold() -> None:
+    """Prevents a subagent that settles a key, or counts on a hold, as if the
+    server knew it from the agent beside it."""
+    text = _flat(INSTRUCTIONS)
+
+    assert "Every caller of this server shares its holds." in text
+    assert text.index("effect keys: this server's session.") < text.index("Settle rejected only when")
+    assert "a write against its own last view of the file" in text
 
 
 def test_reacquire_and_write_cas_say_they_drop_every_hold() -> None:
@@ -693,7 +1343,7 @@ def test_the_instructions_state_refuse_mode_retryable_and_who_honours_a_hold() -
     text = _flat(INSTRUCTIONS)
 
     assert _names(text, "SWG_ON_HELD") and _names(text, "swg_release")
-    assert "retryable=true means only that sending the identical call again is safe" in text
+    assert "retryable=true means only that sending the identical call again at once is safe" in text
     assert "it is not the next step" in text
     assert "only opted-in writers honour a hold" in text
     for writer in ("the Claude Code plugin's hooks", "displace-mode servers", "older volumes"):
@@ -701,19 +1351,14 @@ def test_the_instructions_state_refuse_mode_retryable_and_who_honours_a_hold() -
     assert "the holder then sees stale_view" in text
 
 
-def test_the_instructions_give_the_hold_lifecycle_and_the_identity_note() -> None:
-    """What takes, keeps and drops a hold, and how an agent tells its own
-    holds: by ``held_by``, never by comparing ids, since holder ids are per
-    attempt; and every caller of one server is one agent to the coordinator.
-    Prevents an agent waiting on its own earlier attempt as on a stranger."""
+def test_the_instructions_give_the_hold_lifecycle() -> None:
+    """What takes, keeps and drops a hold. How an agent tells its own holds
+    is pinned with the status description, which carries it."""
     text = _flat(INSTRUCTIONS)
 
     assert "swg_write takes a write grant on the path it writes and keeps it after the write" in text
     assert "swg_reacquire and swg_write_cas, of any path, drop every hold this session has" in text
     assert "so does this server's normal exit" in text
-    assert "holder ids are per attempt and never equal your session_agent_id" in text
-    assert _names(text, "held_by")
-    assert "Every caller of one server process is one agent to the coordinator" in text
 
 
 def test_the_instructions_and_the_write_tool_tell_a_writer_to_release_a_finished_path_and_why() -> None:

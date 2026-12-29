@@ -18,6 +18,7 @@ docs/*
 docs/usage/*
 !docs/usage/byo-substrate.md
 !docs/usage/evidence-format.md
+!docs/usage/action-sheet.md
 
 states/
 __pycache__/

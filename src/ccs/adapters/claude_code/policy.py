@@ -53,7 +53,7 @@ import stat
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Literal, NamedTuple, Sequence
+from typing import Callable, Iterable, Iterator, Literal, NamedTuple, Sequence, cast
 
 import yaml
 
@@ -238,7 +238,7 @@ class TrackedArtifactPolicy:
                 "those paths stay tracked and enforced (#261). To stop enforcing a "
                 "strict path, remove its entry from .coherence/strict_mode.yaml and "
                 "restart the coordinator.",
-                ", ".join(overridden),
+                _excerpt_list(overridden),
             )
         return policy
 
@@ -502,20 +502,43 @@ class TrackedArtifactPolicy:
         and Write reach the coordinator under the target's path, which a
         pattern written against the link's path does not match. An ignored
         pattern that misses only leaves more coordinated, so ignored patterns
-        are not checked."""
-        labelled = [
-            *(("tracked", p) for p in _union(self.tracked_patterns, self.user_added_patterns)),
-            *(("strict", p) for p in self.strict_mode_paths),
-        ]
-        for label, pattern in labelled:
+        are not checked.
+
+        Strict patterns come first, so a pattern both strict and tracked is
+        named as strict. Each label names at most MAX_ENTRY_WARNINGS patterns
+        a call and counts the rest in one line, so no number of tracked
+        patterns leaves a strict one unnamed. Every pattern counts as logged,
+        named or not."""
+        labelled = (
+            ("strict", self.strict_mode_paths),
+            ("tracked", _union(self.tracked_patterns, self.user_added_patterns)),
+        )
+        for label, patterns in labelled:
+            linked = self._newly_linked(patterns)
+            for pattern, link in linked[:MAX_ENTRY_WARNINGS]:
+                target = _link_target_of(self.coordinator_root, link)
+                subject = f"{label} pattern {quoted_excerpt(pattern)}"
+                logger.warning("%s", _linked_pattern_message(subject, link, target))
+            if len(linked) > MAX_ENTRY_WARNINGS:
+                logger.warning(
+                    "%d more %s patterns go through a link inside the workspace, so they do not cover "
+                    "a Read, Edit or Write through it",
+                    len(linked) - MAX_ENTRY_WARNINGS, label,
+                )
+
+    def _newly_linked(self, patterns: Iterable[str]) -> list[tuple[str, str]]:
+        """Each of ``patterns`` not logged before whose literal segments pass
+        through a link, with that link, in order; each is marked as logged."""
+        linked: list[tuple[str, str]] = []
+        for pattern in patterns:
             if pattern in self._linked_prefixes_logged:
                 continue
             link = _first_linked_segment(self.coordinator_root, _literal_segments(pattern))
             if link is None:
                 continue
             self._linked_prefixes_logged.add(pattern)
-            target = _link_target_of(self.coordinator_root, link)
-            logger.warning("%s", _linked_pattern_message(f"{label} pattern {_quoted(pattern)}", link, target))
+            linked.append((pattern, link))
+        return linked
 
     def count_strict_mode_matches(self, candidate_paths: Iterable[str]) -> int:
         """Count how many of ``candidate_paths`` are in strict mode.
@@ -1320,13 +1343,26 @@ def _link_target_of(root: Path, link: str) -> _LinkTarget:
 
 
 def _quoted(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)
+    """``text`` in double quotes for a log line: JSON's quoting, then each
+    character :meth:`str.isprintable` rejects written as ``repr`` writes it,
+    without the quotes, as the console scripts print a coordinator answer.
+    JSON escapes only the C0 controls, so without this a line break, a
+    terminal control, a bidi control or a lone surrogate in an entry would
+    split, drive or reorder the line, or fail the handler writing it.
+    Printable text, non-ASCII letters included, stays as written."""
+    return _printable(json.dumps(text, ensure_ascii=False))
+
+
+def _printable(text: str) -> str:
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
 
 
 def _linked_pattern_message(subject: str, link: str, target: _LinkTarget) -> str:
     """The log line for a pattern (``subject``) that passes through ``link``,
     by where its target lies."""
-    head = f"{subject} goes through the link {_quoted(link)}"
+    head = f"{subject} goes through the link {quoted_excerpt(link)}"
     if not target.resolves:
         return (
             f"{head} inside the workspace, which does not resolve. The hook client sends nothing for a "
@@ -1341,7 +1377,7 @@ def _linked_pattern_message(subject: str, link: str, target: _LinkTarget) -> str
         )
     return (
         f"{head} inside the workspace. The hook client follows the link, so a Read, Edit or Write "
-        f"through it reaches the coordinator under the path of its target {_quoted(target.path)}, "
+        f"through it reaches the coordinator under the path of its target {quoted_excerpt(target.path)}, "
         "which this entry does not match; name the target to cover them."
     )
 
@@ -1392,12 +1428,13 @@ def _glob_match(
 # over the core tags and malformed values with PyYAML 6.0: YAMLError for the
 # syntax; from the safe constructors, ValueError (``!!int x``, an impossible
 # date such as 2026-13-45), LookupError (an empty ``!!int`` or ``!!float``
-# raises IndexError, ``!!bool x`` raises KeyError) and AttributeError
-# (``!!timestamp x``); and RecursionError for deep nesting, which
-# load_policy_yaml keeps from being reached. Each means the file loads as no
-# entries; the loader and the policy writer share the tuple.
+# raises IndexError, ``!!bool x`` raises KeyError), AttributeError
+# (``!!timestamp x``) and ArithmeticError (the float constructor's
+# OverflowError); and RecursionError for deep nesting, which load_policy_yaml
+# keeps from being reached. Each means the file loads as no entries; the
+# loader and the policy writer share the tuple.
 POLICY_LOAD_ERRORS: tuple[type[Exception], ...] = (
-    yaml.YAMLError, ValueError, LookupError, AttributeError, RecursionError,
+    yaml.YAMLError, ValueError, LookupError, AttributeError, ArithmeticError, RecursionError,
 )
 
 # How deep a policy file's collections may nest. A policy file is a flat list.
@@ -1406,41 +1443,171 @@ POLICY_LOAD_ERRORS: tuple[type[Exception], ...] = (
 # there failed the finalizers it called (#696).
 MAX_POLICY_NESTING = 64
 
+#: The largest policy file, in bytes, the loader reads and the policy writers
+#: write. A larger file loads as no entries, and the writers refuse it.
+MAX_POLICY_YAML_BYTES = 64 * 1024
+
+#: The most characters a policy file's scalars may hold in all, each alias
+#: counted as the text it stands for. A file within the size cap passes this
+#: only through aliases, since no other YAML form yields more characters than
+#: the bytes it is written in.
+MAX_POLICY_TEXT_CHARS = 64 * 1024
+
+#: How many characters of a rejected entry are recorded and logged; a longer
+#: entry is recorded as its head and its full length.
+POLICY_EXCERPT_CHARS = 200
+
+#: How many characters of the parser's problem text a warning or a refusal
+#: quotes; longer than any problem the policy pre-scan raises itself.
+POLICY_PROBLEM_CHARS = 300
+
+#: How many rejected entries of one policy file are logged one by one per
+#: load; the rest are counted in one line.
+MAX_ENTRY_WARNINGS = 10
+
+
+def policy_bytes_too_large(text: str) -> bool:
+    """Whether ``text``, written as UTF-8, is past the policy size cap: the
+    same ``>`` the capped read applies, so a file of exactly the cap reads and
+    writes everywhere."""
+    return len(text.encode("utf-8")) > MAX_POLICY_YAML_BYTES
+
+
+def _excerpt_list(patterns: Sequence[str]) -> str:
+    named = ", ".join(quoted_excerpt(pattern) for pattern in patterns[:MAX_ENTRY_WARNINGS])
+    rest = len(patterns) - MAX_ENTRY_WARNINGS
+    return f"{named} and {rest} more" if rest > 0 else named
+
+
+def policy_excerpt(text: str) -> str:
+    """``text`` as a rejected entry records it: whole when it is at most
+    POLICY_EXCERPT_CHARS characters, else its head and its full length. The
+    head is cut before anything is built from it."""
+    if len(text) <= POLICY_EXCERPT_CHARS:
+        return text
+    return f"{text[:POLICY_EXCERPT_CHARS]}... ({len(text)} characters in all)"
+
+
+def quoted_excerpt(text: str) -> str:
+    """``text`` as a log line quotes it: :func:`_quoted` of at most
+    POLICY_EXCERPT_CHARS characters, then its full length when it was cut."""
+    if len(text) <= POLICY_EXCERPT_CHARS:
+        return _quoted(text)
+    return f"{_quoted(text[:POLICY_EXCERPT_CHARS])}... ({len(text)} characters in all)"
+
+
+def policy_yaml_problem(exc: Exception) -> str:
+    """Where and why a policy body did not load, as a warning or a refusal
+    says it: `` near line L, column C: <problem>``, or ``: <problem>`` when
+    the error has no mark. The problem is the parser's own, which quotes file
+    content with ``repr``, or a safe constructor's first line after its type
+    name; it is cut to POLICY_PROBLEM_CHARS characters, and anything not
+    printable is escaped."""
+    mark = getattr(exc, "problem_mark", None)
+    where = f" near line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+    return f"{where}: {_bounded_problem(exc)}"
+
+
+def _bounded_problem(exc: Exception) -> str:
+    problem = getattr(exc, "problem", None)
+    if problem is None:
+        first_line = (str(exc).splitlines() or [""])[0]
+        # A safe constructor's own error (KeyError 'x' for ``!!bool x``) reads
+        # as nothing without its type.
+        problem = first_line if isinstance(exc, yaml.YAMLError) else f"{type(exc).__name__}: {first_line}"
+    if len(problem) > POLICY_PROBLEM_CHARS:
+        problem = f"{problem[:POLICY_PROBLEM_CHARS]}..."
+    return _printable(problem)
+
 
 def load_policy_yaml(data: str | bytes) -> object:
     """``yaml.safe_load`` for a policy body, but a body nested deeper than
-    MAX_POLICY_NESTING, or one that aliases a list or mapping, raises YAMLError
-    before the composer starts. PyYAML's parser does not recurse, so counting
-    its events is safe at any depth. An alias of a collection is refused
-    because it can build a value nested deeper than the events show (a chain
-    of lists each holding the one before, or a list holding itself); without
-    one, the value is a tree no deeper than the events. An alias of a string
-    still loads."""
+    MAX_POLICY_NESTING, one that aliases a list or mapping, one that declares
+    a tag handle with a %TAG directive, or one whose scalars hold more than
+    MAX_POLICY_TEXT_CHARS characters with each alias written out raises
+    YAMLError before the composer starts. PyYAML's parser
+    does not recurse, so counting its events is safe at any depth. An alias of
+    a collection is refused because it can build a value nested deeper than
+    the events show (a chain of lists each holding the one before, or a list
+    holding itself); without one, the value is a tree no deeper than the
+    events. An alias of a string still loads, and counts as the text it
+    stands for."""
+    _scan_policy_events(data)
+    return yaml.safe_load(data)
+
+
+def policy_scan_problem(data: str | bytes) -> str | None:
+    """Where and why the pre-scan in :func:`load_policy_yaml` refuses
+    ``data``, as :func:`policy_yaml_problem` words it, or None when the scan
+    admits it or the parser stops first."""
+    try:
+        _scan_policy_events(data)
+    except PolicyScanRefusal as exc:
+        return policy_yaml_problem(exc)
+    except yaml.YAMLError:
+        return None
+    return None
+
+
+class PolicyScanRefusal(yaml.MarkedYAMLError):
+    """A policy body the pre-scan refuses before the composer starts: it
+    parses, but holds what a policy file may not."""
+
+
+def _scan_policy_events(data: str | bytes) -> None:
     loader = yaml.SafeLoader(data)
     try:
-        depth = 0
-        collection_anchors: set[str] = set()
+        scan = _PolicyEventScan()
         while loader.check_event():
-            event = loader.get_event()
-            if isinstance(event, yaml.CollectionStartEvent):
-                depth += 1
-                if depth > MAX_POLICY_NESTING:
-                    raise yaml.MarkedYAMLError(
-                        problem=f"collections nest deeper than {MAX_POLICY_NESTING} levels",
-                        problem_mark=event.start_mark,
-                    )
-                if event.anchor is not None:
-                    collection_anchors.add(event.anchor)
-            elif isinstance(event, yaml.CollectionEndEvent):
-                depth -= 1
-            elif isinstance(event, yaml.AliasEvent) and event.anchor in collection_anchors:
-                raise yaml.MarkedYAMLError(
-                    problem=f"*{event.anchor} aliases a list or mapping",
-                    problem_mark=event.start_mark,
-                )
+            scan.see(loader.get_event())
     finally:
         loader.dispose()
-    return yaml.safe_load(data)
+
+
+@dataclass
+class _PolicyEventScan:
+    depth: int = 0
+    text_chars: int = 0
+    collection_anchors: set[str] = field(default_factory=set)
+    anchored_chars: dict[str, int] = field(default_factory=dict)
+
+    def see(self, event: yaml.Event) -> None:
+        if isinstance(event, yaml.CollectionStartEvent):
+            self._open(event)
+        elif isinstance(event, yaml.CollectionEndEvent):
+            self.depth -= 1
+        elif isinstance(event, yaml.ScalarEvent):
+            self._count(len(event.value), event)
+            if event.anchor is not None:
+                self.anchored_chars[event.anchor] = len(event.value)
+        elif isinstance(event, yaml.AliasEvent):
+            if event.anchor in self.collection_anchors:
+                raise _scan_refusal(f"*{policy_excerpt(event.anchor)} aliases a list or mapping", event)
+            self._count(self.anchored_chars.get(event.anchor, 0), event)
+        elif isinstance(event, yaml.DocumentStartEvent) and event.tags:
+            # A declared handle stands for its prefix in every tag written
+            # with it, so the default handles alone keep a node's tag within a
+            # fixed multiple of the text that wrote it.
+            raise _scan_refusal("a %TAG directive is not allowed in a policy file", event)
+
+    def _open(self, event: yaml.CollectionStartEvent) -> None:
+        self.depth += 1
+        if self.depth > MAX_POLICY_NESTING:
+            raise _scan_refusal(f"collections nest deeper than {MAX_POLICY_NESTING} levels", event)
+        if event.anchor is not None:
+            self.collection_anchors.add(event.anchor)
+
+    def _count(self, chars: int, event: yaml.Event) -> None:
+        self.text_chars += chars
+        if self.text_chars > MAX_POLICY_TEXT_CHARS:
+            raise _scan_refusal(
+                f"the text it holds, aliases written out, is longer than {MAX_POLICY_TEXT_CHARS} characters",
+                event,
+            )
+
+
+def _scan_refusal(problem: str, event: yaml.Event) -> PolicyScanRefusal:
+    return PolicyScanRefusal(problem=problem, problem_mark=event.start_mark)
 
 
 def policy_file_name(yaml_path: Path) -> str:
@@ -1452,20 +1619,23 @@ def policy_file_name(yaml_path: Path) -> str:
 def _read_policy_file(yaml_path: Path, rejected: list[tuple[str, str]]) -> bytes | None:
     """The policy file's bytes, or None when it loads as no entries: silently
     when it is absent or not a regular file, and recorded in ``rejected`` when
-    it is a symlink or cannot be read.
+    it is a symlink, larger than MAX_POLICY_YAML_BYTES or cannot be read.
 
     Never read through a link (#498). A start refuses one, so a link met here
     was put there while the coordinator ran (a checkout, say), and a reload
     must not load the entries of the file it names."""
-    result = read_regular_file(yaml_path)
+    result = read_regular_file(yaml_path, max_bytes=MAX_POLICY_YAML_BYTES)
     if result.status is ReadStatus.READ:
         return result.data
     name = policy_file_name(yaml_path)
     if result.status is ReadStatus.LINK:
-        logger.warning("%s is a symlink; it loads as no entries", yaml_path)
+        logger.warning("%s is a symlink; it loads as no entries", str(yaml_path))
         rejected.append((name, "a symlink, so the file loads as no entries"))
+    elif result.status is ReadStatus.TOO_LARGE:
+        logger.warning("%s is larger than %d bytes; it loads as no entries", str(yaml_path), MAX_POLICY_YAML_BYTES)
+        rejected.append((name, f"larger than {MAX_POLICY_YAML_BYTES} bytes, so the file loads as no entries"))
     elif result.status is ReadStatus.UNREADABLE:
-        logger.warning("could not read %s; falling back to defaults: %s", yaml_path, result.error)
+        logger.warning("could not read %s; falling back to defaults: %s", str(yaml_path), str(result.error))
         rejected.append((name, "could not be read, so the file loads as no entries"))
     return None
 
@@ -1481,6 +1651,8 @@ def _load_yaml_patterns(
     Malformed YAML → empty list + WARNING (do not crash hooks).
     Non-list top-level → empty list + WARNING.
     Symlink → empty list + WARNING, its target unread (#498).
+    Larger than MAX_POLICY_YAML_BYTES → empty list + WARNING, the file
+    unread past the cap.
 
     A file that exists but loads as no entries is also recorded in
     ``rejected``, named by its ``.coherence/`` path, so ``/status`` reports a
@@ -1499,36 +1671,65 @@ def _load_yaml_patterns(
         # error here instead of an exception out of every hook.
         raw = load_policy_yaml(data)
     except POLICY_LOAD_ERRORS as exc:
-        logger.warning("malformed YAML at %s; falling back to defaults: %s", yaml_path, exc)
+        logger.warning(
+            "malformed YAML at %s; falling back to defaults. The parser stopped%s",
+            str(yaml_path), policy_yaml_problem(exc),
+        )
         rejected.append((name, "not valid YAML, so the file loads as no entries"))
         return []
 
     if raw is None:
         return []
     if not isinstance(raw, list):
-        logger.warning(
-            "%s top-level must be a list of patterns; got %s. Ignoring.",
-            yaml_path,
-            type(raw).__name__,
-        )
-        rejected.append(
-            (name, f"top level is {type(raw).__name__}, not a list, so the file loads as no entries")
-        )
+        type_name = type(raw).__name__
+        logger.warning("%s top-level must be a list of patterns; got %s. Ignoring.", str(yaml_path), type_name)
+        rejected.append((name, f"top level is {type_name}, not a list, so the file loads as no entries"))
         return []
+    return _surviving_patterns(raw, yaml_path, rejected)
 
+
+class _Rejection(NamedTuple):
+    recorded: str
+    reason: str
+    shown: str
+
+
+def _surviving_patterns(items: list[object], yaml_path: Path, rejected: list[tuple[str, str]]) -> list[str]:
+    """The entries of ``items`` that are strings passing the path guard, in
+    file order. Every other entry is recorded in ``rejected``; the first
+    MAX_ENTRY_WARNINGS are logged one by one and the rest in one count, so a
+    load logs a fixed number of lines per file."""
     surviving: list[str] = []
-    for item in raw:
-        if not isinstance(item, str):
-            rejected.append((str(item), f"non-string pattern ({type(item).__name__})"))
-            logger.warning("rejecting non-string pattern in %s: %r", yaml_path, item)
+    refused = 0
+    for item in items:
+        rejection = _rejection_of(item)
+        if rejection is None:
+            surviving.append(cast(str, item))
             continue
-        reason = _validate_pattern(item)
-        if reason is not None:
-            rejected.append((item, reason))
-            logger.warning("rejecting pattern in %s (%s): %r", yaml_path, reason, item)
-            continue
-        surviving.append(item)
+        rejected.append((rejection.recorded, rejection.reason))
+        refused += 1
+        if refused <= MAX_ENTRY_WARNINGS:
+            logger.warning("rejecting pattern in %s (%s): %s", str(yaml_path), rejection.reason, rejection.shown)
+    if refused > MAX_ENTRY_WARNINGS:
+        logger.warning(
+            "rejecting %d more patterns in %s; /status counts every rejected pattern",
+            refused - MAX_ENTRY_WARNINGS, str(yaml_path),
+        )
     return surviving
+
+
+def _rejection_of(item: object) -> _Rejection | None:
+    """None for an entry the policy keeps. A non-string entry is described by
+    its type name and never converted, so no value can stop a load; a string
+    the path guard refuses is recorded as a bounded excerpt."""
+    if not isinstance(item, str):
+        type_name = type(item).__name__
+        label = f"<{type_name}>"
+        return _Rejection(label, f"non-string pattern ({type_name})", label)
+    reason = _validate_pattern(item)
+    if reason is None:
+        return None
+    return _Rejection(policy_excerpt(item), reason, quoted_excerpt(item))
 
 
 def _validate_pattern(pattern: str) -> str | None:

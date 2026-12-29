@@ -26,16 +26,18 @@ database driver and nothing in the library applies the script.
 
 Applying the script. Send it whole, as one batch with no parameters: a single
 ``execute(script)``, or ``psql -v ON_ERROR_STOP=1 --single-transaction -f``.
-Postgres runs a multi-statement batch as one implicit transaction, so a
-failure anywhere leaves nothing behind and no function is visible before its
-privileges are set. A connection with autocommit off must commit afterwards.
-Never split the script, and never pass parameters: the driver would read the
-``%`` in the functions' error messages as placeholders. Unlike a hand-run
+Postgres runs a multi-statement batch as one implicit transaction, so a failure
+anywhere leaves nothing behind and no function is visible before its privileges
+are set. A connection with autocommit off must commit afterwards. Never split
+the script, and never pass parameters: the driver would read the ``%`` in the
+functions' error messages as placeholders. The script sets ``search_path`` to
+``pg_catalog`` until its transaction ends, so a caller that keeps the
+transaction open names a schema for whatever it runs next. Unlike a hand-run
 script, it does not wrap itself in ``BEGIN`` and ``COMMIT``: an embedded
 ``COMMIT`` would end a caller's open transaction partway through, and after a
 failed statement an embedded ``BEGIN`` would leave an autocommit connection
-inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so even
-a split apply lets no other role reach a function before its ``REVOKE``.
+inside an aborted transaction. ``GRANT USAGE ON SCHEMA`` comes last, so even a
+split apply lets no other role reach a function before its ``REVOKE``.
 
 Preconditions: the schema does not exist, the role exists, the provisioning
 user holds CREATE on the database, and no default privileges or event
@@ -470,6 +472,11 @@ _HEADER = """\
 -- on the database, and no default privileges or event triggers grant on the
 -- schema, tables or functions it creates."""
 
+_SEARCH_PATH_DDL = """\
+-- Until this transaction ends, a name written without a schema below is found
+-- in pg_catalog only, whatever else is on the path.
+SET LOCAL search_path = pg_catalog, pg_temp;"""
+
 
 def _signatures(sch: str) -> list[str]:
     """Every function the script creates, as REVOKE and GRANT name it."""
@@ -602,7 +609,7 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     functions = _render_functions(sch, signatures)
     sentinel = _SENTINEL_DDL.format(sch=sch, tenant=SENTINEL_TENANT_ID, artifact=STORE_INCARNATION_ARTIFACT_ID)
     grants = _render_grants(sch, role, signatures)
-    return f"{_HEADER}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
+    return f"{_HEADER}\n\n{_SEARCH_PATH_DDL}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
 
 
 _UPGRADE_FROM = 1
@@ -620,6 +627,8 @@ _UPGRADE_GUARD_DDL = """\
 -- One upgrade of this schema at a time: a second waits here until the first
 -- ends, then reads the version the first stamped.
 SELECT pg_catalog.pg_advisory_xact_lock({lock_key});
+
+{search_path}
 
 -- Refuse before changing anything unless the caller owns the schema, so the
 -- new objects are owned as provisioning's are, and unless the store is at a
@@ -699,7 +708,11 @@ def render_upgrade_sql(schema: str, role: str) -> str:
     effect = _effect_signatures(sch)
     versions = {"previous": _UPGRADE_FROM, "version": SCHEMA_VERSION}
     guard = _UPGRADE_GUARD_DDL.format(
-        sch=sch, lock_key=_upgrade_lock_key(sch), upgrade_refused=UPGRADE_REFUSED_SQLSTATE, **versions
+        sch=sch,
+        lock_key=_upgrade_lock_key(sch),
+        search_path=_SEARCH_PATH_DDL,
+        upgrade_refused=UPGRADE_REFUSED_SQLSTATE,
+        **versions,
     )
     check = _UPGRADE_GRANT_CHECK_DDL.format(
         sch=sch,

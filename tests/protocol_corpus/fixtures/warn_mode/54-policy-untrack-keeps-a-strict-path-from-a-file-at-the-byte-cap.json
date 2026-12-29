@@ -1,0 +1,58 @@
+{
+  "name": "policy-untrack-keeps-a-strict-path-from-a-file-at-the-byte-cap",
+  "description": "strict_mode.yaml is exactly 65536 bytes and names data/**, so it loads and an untrack of data/** is refused as a strict path on both backends. Paired with the next row, one byte larger.",
+  "setup": {
+    "tracked": [
+      "data/**"
+    ],
+    "files": {
+      ".coherence/strict_mode.yaml": [
+        [
+          "- \"data/**\"\n# ",
+          1
+        ],
+        [
+          "x",
+          65521
+        ],
+        [
+          "\n",
+          1
+        ]
+      ]
+    }
+  },
+  "request": {
+    "method": "POST",
+    "path": "/policy/untrack",
+    "body": {
+      "paths": [
+        "data/**"
+      ]
+    }
+  },
+  "expected": {
+    "status": 409,
+    "body": {
+      "error": "<IGNORED>",
+      "ok": false,
+      "reason": "untrack_strict_path",
+      "refused": [
+        {
+          "path": "data/**",
+          "strict_patterns": [
+            "data/**"
+          ]
+        }
+      ],
+      "rejected": []
+    }
+  },
+  "ignore_keys": [
+    "error"
+  ],
+  "backends": [
+    "python",
+    "node"
+  ]
+}

@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -24,7 +26,6 @@ from ccs.adapters.coherent_object import (
     ReconcileVerdict,
     S3PutOutcome,
     classify_put_exception,
-    conditional_write_bucket_policy,
     least_privilege_iam_policy,
     s3_policy_docs,
 )
@@ -33,9 +34,12 @@ from ccs.adapters.substrate import (
     CasUnknown,
     CasWritten,
     CoherenceSubstrate,
+    CoordinatedSubstrate,
+    SubstrateCoordinatorSession,
 )
 from ccs.core.exceptions import CoherenceError
 from ccs.core.substrate import Tier
+from tests.coordinator_helpers import serve_in_process
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -53,13 +57,19 @@ def _md5_etag(data: bytes) -> str:
 class _FakeClientError(Exception):
     """A botocore ``ClientError``-shaped stub: carries ``.response['Error']['Code']``."""
 
-    def __init__(self, code: str, message: str = "") -> None:
-        self.response = {"Error": {"Code": code, "Message": message}}
+    def __init__(self, code: str, message: str = "", *, status: int = 400, resent: int = 0) -> None:
+        self.response = {
+            "Error": {"Code": code, "Message": message},
+            "ResponseMetadata": {"HTTPStatusCode": status, "RetryAttempts": resent},
+        }
         super().__init__(f"{code}: {message}")
 
 
 class _FakeConnectionError(Exception):
-    """A botocore connection-error-shaped stub: NO ``.response`` (ambiguous transport)."""
+    """A botocore connection-error-shaped stub (ambiguous transport): its
+    ``response`` is there, as on botocore's own, and holds ``None``."""
+
+    response = None
 
 
 class _FakeBody:
@@ -265,6 +275,110 @@ def test_cas_write_transport_failure_is_unknown() -> None:
     assert isinstance(result, CasUnknown)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        *[
+            pytest.param(_FakeClientError(code, resent=1), id=f"resent-{code}")
+            for code in ("PreconditionFailed", "ConditionalRequestConflict", "NoSuchKey", "AccessDenied")
+        ],
+        *[
+            pytest.param(_FakeClientError(str(status), status=status), id=str(status))
+            for status in (500, 502, 503, 504, 520, 524)
+        ],
+    ],
+)
+def test_an_error_that_does_not_speak_for_the_first_put_is_unknown(error: Exception) -> None:
+    """boto3 sends a PUT whose answer was lost again by itself, and what that
+    second PUT is told says nothing about the first: a 412 may be S3 refusing the
+    copy because the original landed. A 5xx answer decides nothing either."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    client.put_error = error
+
+    result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, CasUnknown)
+    assert result.error is error, "the store's own error is handed on"
+    assert result == CasUnknown(), "and decides nothing"
+    assert len(client.put_calls) == 1
+
+
+@pytest.mark.parametrize(("code", "expected"), [("NoSuchKey", CasConflict), ("PreconditionFailed", CasUnknown)])
+def test_a_restore_doubts_only_a_refused_condition_on_a_resent_put(code: str, expected: type) -> None:
+    """A restore reads the object again before every attempt, so what the last PUT
+    was told is enough to go on, except a 412: the first copy may be what moved the
+    ETag, and a report that no write was made would be false."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    client.put_error = _FakeClientError(code, resent=1)
+
+    result = obj.cas_write_versioned("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, expected)
+
+
+@pytest.mark.parametrize("then", ["PreconditionFailed", "ConditionalRequestConflict"])
+def test_a_restore_remembers_that_an_earlier_put_may_have_landed(then: str) -> None:
+    """A 409 on a resent PUT is tried again, and the next answer is about the next
+    PUT only. The first copy may still be what moved the ETag, so neither a 412 nor
+    a spent budget may say that no write landed."""
+    obj, client = _make({"k": (b"v1", '"cur"')})
+    errors = iter([_FakeClientError("ConditionalRequestConflict", resent=1)])
+
+    def refuse(**_kwargs: object) -> NoReturn:
+        raise next(errors, _FakeClientError(then))
+
+    client.put_object = refuse  # type: ignore[method-assign]
+
+    result = obj.cas_write_versioned("k", expected_token='"cur"', new_bytes=b"v2")
+
+    assert isinstance(result, CasUnknown)
+
+
+@pytest.mark.parametrize(("code", "status"), [("NotImplemented", 501), ("InsufficientStorage", 507)])
+def test_a_server_error_that_says_nothing_was_stored_still_propagates(code: str, status: int) -> None:
+    """A store without conditional writes, or one that is full: a fault to report,
+    never a write to look for."""
+    assert classify_put_exception(_FakeClientError(code, status=status)) is None
+
+
+class _ResendingS3Client(FakeS3Client):
+    """S3 behind a client that resends a PUT whose answer was lost, as boto3 does."""
+
+    lose_the_next_answer = False
+
+    def put_object(self, **kwargs: object) -> dict[str, object]:  # type: ignore[override]
+        if not self.lose_the_next_answer:
+            return super().put_object(**kwargs)  # type: ignore[arg-type]
+        self.lose_the_next_answer = False
+        super().put_object(**kwargs)  # type: ignore[arg-type]
+        try:
+            return super().put_object(**kwargs)  # type: ignore[arg-type]
+        except _FakeClientError as refused:
+            refused.response["ResponseMetadata"]["RetryAttempts"] = 1
+            raise
+
+
+def test_a_commit_whose_put_the_client_resent_completes_once(tmp_path: Path) -> None:
+    """The first PUT landed, its answer was lost and the client's own resend was
+    refused. The commit used to say that nothing was written, and a caller that
+    re-merged on that made its change twice."""
+    client = _ResendingS3Client({"k": (b"n0\n", '"T0"')})
+    server = serve_in_process(tmp_path, "object-resent-put", tracked="k", strict=False)
+    try:
+        agent = CoordinatedSubstrate(
+            CoherentObject("test-bucket", client=client), SubstrateCoordinatorSession(tmp_path, managed=())
+        )
+        data, token = agent.read("k")
+        client.lose_the_next_answer = True
+
+        result = agent.commit("k", expected_token=token, new_bytes=data + b"A\n")
+
+        assert (result.converged, client.objects["k"][0]) == (True, b"n0\nA\n")
+        assert len(client.put_calls) == 2, "control: the client sent the PUT twice"
+    finally:
+        server.shutdown()
+
+
 def test_cas_write_non_cas_error_propagates() -> None:
     # A modeled but non-CAS error (AccessDenied) must NOT be swallowed as a CAS
     # outcome — it is a configuration fault, so it propagates.
@@ -408,11 +522,12 @@ def test_changed_write_falls_through_to_cas_write() -> None:
 # --- least-privilege / bucket-policy doc helpers -------------------------------
 
 
-def test_policy_helpers_return_verified_shape() -> None:
-    docs = s3_policy_docs("my-bucket", "prefix/key")
+def test_policy_docs_carry_the_writer_and_bucket_policies() -> None:
+    # Each statement is pinned in tests/adapters/test_s3_bucket_policy.py; this
+    # checks only that the docs helper returns both policies.
+    docs = s3_policy_docs("my-bucket", "prefix/*")
+    assert set(docs) == {"writer_iam_policy", "bucket_policy"}
     blob = json.dumps(docs)
-    # The verified 2026-07 shape: conditional-write enforcement + multipart
-    # exemption + the writer's GetObject grant.
     assert "s3:if-match" in blob
     assert "s3:ObjectCreationOperation" in blob
     assert "s3:GetObject" in blob
@@ -424,14 +539,20 @@ def test_writer_iam_denies_delete_and_grants_get_put() -> None:
     allow = next(s for s in statements if s["Effect"] == "Allow")
     deny = next(s for s in statements if s["Effect"] == "Deny")
     assert set(allow["Action"]) == {"s3:GetObject", "s3:PutObject"}
-    assert "s3:DeleteObject" in deny["Action"]
+    assert deny["Action"] == [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+    ]
+    assert deny["Resource"] == ["arn:aws:s3:::b/k", "arn:aws:s3:::b"]
 
 
-def test_bucket_policy_denies_unconditional_put() -> None:
-    policy = conditional_write_bucket_policy("b")
-    stmt = policy["Statement"][0]
-    assert stmt["Effect"] == "Deny"
-    assert stmt["Condition"]["Null"] == {"s3:if-match": "true"}
+def test_descriptor_least_privilege_names_both_bucket_policy_actions() -> None:
+    obj, _ = _make()
+    text = obj.descriptor.least_privilege
+    assert "s3:PutBucketPolicy" in text
+    assert "s3:DeleteBucketPolicy" in text
 
 
 # --- integration (real S3 / S3-compatible; deselected by default) --------------
@@ -862,8 +983,9 @@ def test_legal_hold_on_vanished_version_is_keyerror() -> None:
 # --- operational-error client refresh -------------------------------------------
 
 
+@pytest.mark.parametrize("write", ["cas_write", "cas_write_versioned"])
 def test_operational_error_discards_self_owned_client_and_rebuilds(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, write: str
 ) -> None:
     built: list[FakeS3Client] = []
 
@@ -876,7 +998,7 @@ def test_operational_error_discards_self_owned_client_and_rebuilds(
     obj = CoherentObject("b", region="us-east-1")
     assert len(built) == 1
     built[0].put_error = _FakeConnectionError("reset")
-    result = obj.cas_write("k", expected_token='"cur"', new_bytes=b"v2")
+    result = getattr(obj, write)("k", expected_token='"cur"', new_bytes=b"v2")
     assert isinstance(result, CasUnknown)
     # The poisoned SELF-owned client was discarded; the next call rebuilds a
     # fresh one from the recorded region/endpoint — the documented "reconcile by

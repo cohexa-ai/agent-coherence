@@ -38,19 +38,21 @@ STALE_READ_GENERATION_REASON = "stale_read_generation"
 # an agent or operator can branch.
 #
 # Honest limits of the discriminator: VERSION_MOVED, GRANT_RECLAIMED,
-# GRANT_PREEMPTED, INPUT_VANISHED, READ_DENIED and CONTENT_CLAIM_ABSENT are
-# recoverable — reacquire, re-decide, re-gate. SPLIT_PAIR is recoverable too,
-# but not by a reacquire: the bytes on disk stay unrecorded until a write
-# records them. GENERATION_UNCONFIRMED is the
+# GRANT_PREEMPTED, INPUT_VANISHED and READ_DENIED are recoverable — reacquire,
+# re-decide, re-gate. SPLIT_PAIR and CONTENT_CLAIM_ABSENT are recoverable too,
+# but not by a reacquire: a hashed read records the bytes on disk where it can,
+# and the rest stay unrecorded until a commit records them. GENERATION_UNCONFIRMED is the
 # residual bucket and is NOT a clean
 # permanent/transient signal: a degraded read, an unconfirmable foreign edit,
-# and a coordinator that predates generation reporting all land there. Treat it
-# as "reacquire and re-gate first"; a HOLD that survives a SUCCESSFUL reacquire
-# is the one that needs an operator (check the daemon's version). Splitting
+# and a coordinator that predates generation reporting, or that does not say
+# whether it records the content (before 0.17.0), all land there. Treat it
+# as "reacquire and re-gate first, for up to about a minute"; one that outlasts
+# that may be an edit only a write records, and a HOLD that survives that too is the one that needs an
+# operator (check the daemon's version). Splitting
 # READ_DENIED out is what keeps the common strict-mode reclaim — which reaches
 # the client as a deny, not as a missing field — from hiding in that bucket, and
 # splitting CONTENT_CLAIM_ABSENT out keeps a coordinator that simply holds no
-# content claim — whose fix is a re-read, not an operator — from hiding there too.
+# content claim — whose fix is one write, not an operator — from hiding there too.
 HOLD_VERSION_MOVED = "version_moved"
 HOLD_GRANT_RECLAIMED = "grant_reclaimed"
 # The grant the decision was read under did not STAND at the re-validate read
@@ -74,8 +76,9 @@ HOLD_READ_DENIED = "read_denied"
 # recorded hash is absent, empty, or the all-``f`` launch-gate sentinel — so it
 # cannot vouch that the bytes the decision was derived from ARE the content at
 # the version it reports. Split OUT of the residual bucket because the caller's
-# recovery differs: re-read your bytes (the coordinator will record a claim on
-# the next observation), NOT "check the daemon's version and call an operator".
+# recovery differs: write the bytes through the coordinator once, which records
+# them (the read before the fence could not), NOT "check the daemon's version
+# and call an operator".
 # Before this reason existed the empty-recorded-hash form did not HOLD at all:
 # ``hash_differs`` needs a TRUTHY recorded hash on both sides, so the generation
 # was never demoted and the effect fired against a value nothing backs.
@@ -101,6 +104,26 @@ HOLD_REASONS: frozenset[str] = frozenset(
         HOLD_CONTENT_CLAIM_ABSENT,
         HOLD_GENERATION_UNCONFIRMED,
     }
+)
+
+# What a keyed ``gate()`` call that did not run its effect tells about the key
+# (``key_state`` on its ``StaleView`` hold or its ``EffectNotRun``). Not
+# reasons: a begin refusal's own reason rides ``begin_outcome.reason``, so these
+# never join a ``*_REASONS`` set. Matched by value, never by a message.
+#
+# - NOT_CHECKED: no begin was sent, so the key is as it was before the call.
+# - FRESH: begin found the basis stale and stored nothing; the key stays fresh.
+# - RECORDED: the key has a record. ``begin_outcome`` says whose: an admission
+#   means this call began it and the effect did not run; a refusal means an
+#   earlier attempt holds it.
+# - UNKNOWN: begin raised, so whether a record exists is unknown. Conservative:
+#   it also covers a begin that never left this process.
+KEY_STATE_NOT_CHECKED = "not_checked"
+KEY_STATE_FRESH = "fresh"
+KEY_STATE_RECORDED = "recorded"
+KEY_STATE_UNKNOWN = "unknown"
+KEY_STATES: frozenset[str] = frozenset(
+    {KEY_STATE_NOT_CHECKED, KEY_STATE_FRESH, KEY_STATE_RECORDED, KEY_STATE_UNKNOWN}
 )
 
 # Basis-check hold reasons. A basis check holds for the seven reasons below; the
@@ -655,7 +678,9 @@ EFFECT_OUTCOME_UNKNOWN_REASON = "effect_outcome_unknown"
 """A begin on a key whose record is still ``unknown``, whatever the payload
 digest: the first attempt may already have fired. The refusal carries the
 record, so the caller sees the stored digest. Reconcile the effect with its
-provider and settle the key; never retry under a new key to get past it."""
+provider and settle the key, ``rejected`` only when the effect did not happen
+and cannot still happen: a worker still running, or a call already sent, may
+yet fire it. Never retry under a new key to get past it."""
 
 EFFECT_ALREADY_CONFIRMED_REASON = "effect_already_confirmed"
 """A begin with the recorded payload digest on a key settled ``confirmed``:
@@ -678,9 +703,13 @@ member without a registration, more than one record carries its path (pass
 the member's registration); or, when the member carries an owner generation,
 the generation moved with the version unchanged. Compared in the begin's
 atomic step, before the insert. Nothing was stored and the key stays fresh.
-The refusal carries no record and every stale member as the caller passed it,
-in request order, never only the first. Do not fire: re-read every input that
-moved, decide again, and begin again. A key that is already recorded answers
+The coordinator and ``CoherentVolume`` also answer it when they can tell that
+a member's read returned bytes that were not the content of the version it
+names: it carries the registration that read reported, or it carries none and
+the same session read it. The refusal
+carries no record and every stale member as the caller passed it, in request
+order, never only the first. Do not fire: re-read every input it lists, decide
+again, and begin again. A key that is already recorded answers
 by its record instead, whatever the basis.
 
 A member without a registration is found by its path alone, so it cannot see
@@ -822,7 +851,7 @@ BIND_REFUSAL_CAUSES: frozenset[str] = frozenset(
     }
 )
 #: The class reason of :class:`SecretRotationRefused`: a rotation of the
-#: workspace's access key refused and changed nothing.
+#: workspace's access key refused and left the old key in place.
 SECRET_ROTATION_REFUSED_REASON = "secret_rotation_refused"
 #: The class reason of :class:`SecretRotationUnconfirmed`: a rotation put the
 #: new key in place but cannot tell whether a coordinator kept the old one.
@@ -832,9 +861,10 @@ SECRET_ROTATION_UNCONFIRMED_REASON = "secret_rotation_unconfirmed"
 ROTATION_CAUSE_COORDINATOR_RUNNING = "coordinator_running"
 ROTATION_CAUSE_NODE_COORDINATOR_RUNNING = "node_coordinator_running"
 ROTATION_CAUSE_NO_WORKSPACE_STATE = "no_workspace_state"
-#: The workspace lock could not be taken, ``server.pid`` was replaced while the
-#: rotation held it, or a check made under it could not tell whether a
-#: coordinator serves.
+#: The workspace lock could not be taken; ``server.pid`` was replaced,
+#: emptied, or written with lines that do not name the plugin's Node
+#: coordinator while the rotation held it; or a check made under it could not
+#: tell whether a coordinator serves.
 ROTATION_CAUSE_WORKSPACE_LOCK_UNAVAILABLE = "workspace_lock_unavailable"
 ROTATION_CAUSE_UNSUPPORTED_PLATFORM = "unsupported_platform"
 SECRET_ROTATION_CAUSES: frozenset[str] = frozenset(
@@ -1569,14 +1599,44 @@ class StaleView(CoherenceError):
     member_reason: str | None = None
     #: WHICH hold class fired, as a typed value (see the ``HOLD_*`` constants).
     #: ``None`` on coordinator-raised instances. Matched on this, never on the
-    #: human message — and it is the difference between a HOLD ``reacquire()``
-    #: clears and one it never can (``HOLD_GENERATION_UNCONFIRMED`` against a
-    #: coordinator that does not report generations is an operator fix).
+    #: human message. ``HOLD_GENERATION_UNCONFIRMED`` alone does not say whether
+    #: ``reacquire()`` clears the HOLD: it covers cases that clear and a
+    #: coordinator that reports no generations, where it never does.
     hold_cause: str | None = None
     #: Ownership-epoch drift set by gate()'s HOLD; ``None`` on coordinator-raised
     #: instances AND when the coordinator never confirmed a generation.
     expected_generation: int | None = None
     current_generation: int | None = None
+    #: Set only on a hold raised by ``gate()`` with ``idempotency_key=``:
+    #: whether the key was checked and what it holds (a ``KEY_STATE_*`` value),
+    #: and the begin's answer when one was asked for (an
+    #: ``EffectBeginAdmitted`` or ``EffectBeginRefused``). ``None`` everywhere
+    #: else. Typed ``object`` because this module cannot import the outcome
+    #: types. The answer holds the key and its owner, so never log it as it is.
+    key_state: str | None = None
+    begin_outcome: object = None
+
+
+class EffectNotRun(CoherenceError):
+    """``gate()`` with ``idempotency_key=`` passed its fence but did not run the
+    effect, because the begin did not admit a durable record for the key.
+
+    ``key_state`` is a ``KEY_STATE_*`` value: ``fresh`` (the basis moved after
+    the read and nothing was stored), ``recorded`` (the key has a record) or
+    ``unknown`` (the begin raised; its exception is ``__cause__``).
+    ``begin_outcome`` is the begin's answer, ``None`` when it raised: an
+    ``EffectBeginAdmitted`` that was not durable, or an
+    ``EffectBeginRefused``. ``record`` is the record that answer carries, or
+    ``None``. Branch on ``key_state`` and the answer's type, never on the
+    message, which names only the path and the recovery.
+
+    The answer and the record hold the key and its owner, so never log them
+    as they are. The three attributes pickle with the error; ``__cause__``
+    does not cross a process boundary."""
+
+    key_state: str | None = None
+    begin_outcome: object = None
+    record: object = None
 
 
 class CommitLanding(StaleView):
@@ -1766,6 +1826,11 @@ class CommitUnconfirmed(CoherenceError):
     absent. A pessimistic ``write()`` is the exception: its bytes are already
     on disk, a read that refuses stale bytes refuses them until a write of the
     path is recorded, so write the path again, which records it either way.
+    A substrate ``commit()`` also raises it when its write did land and the
+    coordinator refused to record it, or did not say. Its message then says "The
+    change is made": do not make it again. Otherwise look for the change itself,
+    not for the exact bytes sent: a peer may have built on them. If it is not
+    there, make it again only if no other writer can have undone it on purpose.
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON
@@ -1876,16 +1941,25 @@ class BackendBindRefused(CoherenceError):
 
 
 class SecretRotationRefused(CoherenceError):
-    """A rotation of the workspace's access key refused. It changed neither
-    ``hook.secret`` nor what ``server.pid`` says; where no ``server.pid`` was
-    there, taking the workspace lock left an empty one, as a start does.
+    """A rotation of the workspace's access key refused: ``hook.secret`` still
+    holds the old key. A refusal raised before the rotation writes leaves what
+    ``server.pid`` says as it was; where no ``server.pid`` was there, taking
+    the workspace lock left an empty one, as a start does. The refusals made
+    just before the rename, for a ``server.pid`` replaced, written or
+    unreadable while the new key was written, come later: by then the
+    rotation has emptied the file it locked, removed the temporary key
+    files an earlier rotation left, and written its own, which it then tries
+    to remove.
 
     ``cause`` is one of :data:`SECRET_ROTATION_CAUSES`; constructing one with
     any other value raises ``ValueError``. ``detail`` is the line an operator
-    reads: it names the process that serves the workspace and the step that
-    stops it, built from pids, ports and paths only, never from a key or a
-    file's contents. Branch on ``cause``, never on the message. Rebuilds from
-    its two fields, so it pickles whole.
+    reads: where a coordinator serves, it names the step that stops it, with
+    its pid where ``server.pid`` gives one; otherwise it says what the
+    rotation could not do or check. It is built from paths, from pids and
+    ports read as numbers, and, where the lock or the read of ``server.pid``
+    failed, the operating system's error message; never from a key or a
+    file's text. Branch on ``cause``, never on the message. Rebuilds from its
+    two fields, so it pickles whole.
     """
 
     reason = SECRET_ROTATION_REFUSED_REASON
@@ -1902,11 +1976,13 @@ class SecretRotationRefused(CoherenceError):
 
 
 class SecretRotationUnconfirmed(CoherenceError):
-    """A rotation renamed the new key over ``hook.secret``, but ``server.pid``
-    was replaced or removed while it ran, so it no longer held the workspace
-    lock a coordinator start takes: a coordinator that started meanwhile may
-    have read the old key and still accept it. Stop every coordinator for the
-    workspace, then start one; it reads the new key.
+    """A rotation renamed the new key over ``hook.secret``, but its check after
+    the rename found ``server.pid`` replaced or removed, so the lock it held
+    no longer kept a coordinator from starting; or written, so a coordinator
+    that runs without the lock published in it; or could not read it. A
+    coordinator that started meanwhile may have read the old key and still
+    accept it. Stop every coordinator for the workspace, then start one; it
+    reads the new key.
 
     ``detail`` names the key file and ``server.pid`` and never carries a key.
     Rebuilds from ``detail``, so it pickles whole.
@@ -2009,6 +2085,10 @@ class CoordinatorFailed(CoherenceError):
     raises it, in either ``on_error`` mode, naming that grant (#434): a retry
     sends the release again, where waiting for the holder waits on a peer
     that does not exist.
+
+    ``get_effect_record()`` raises it, in either mode, for a ``degraded``
+    answer as well: that route gives one body for a read cut short and for a
+    read that failed.
 
     A refuse-mode ``write()`` raises it as well, with nothing written, for two
     answers to its grant request. ``unavailable``: the coordinator could not
@@ -2219,10 +2299,10 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     its read and its CAS: recover with a fresh identity.
 
     ``current_version`` is authoritative when the coordinator itself reported it
-    (a bump-conflict). On a substrate-side CAS loss — where the coordinator was
-    not re-read — it is best-effort (the version observed at pre-read time); a
-    caller keys recovery on ``reacquire()`` (which re-reads fresh), not on the
-    numeric.
+    (a volume's refused compare-and-swap). On a substrate-side CAS loss — where
+    the coordinator was not re-read — it is best-effort (the version observed at
+    pre-read time); a caller keys recovery on ``reacquire()`` (which re-reads
+    fresh), not on the numeric.
 
     :attr:`captured_generation` and :attr:`owner_generation` are the
     coordinator refusal's pair, as on :class:`ConflictDetail`. Both are

@@ -117,12 +117,17 @@ from ccs.adapters.claude_code.door import (
 )
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.policy import (
+    MAX_POLICY_YAML_BYTES,
     POLICY_LOAD_ERRORS,
     UNTRACK_STRICT_PATH_REASON,
     PolicyMatchContext,
+    PolicyScanRefusal,
     TrackedArtifactPolicy,
     load_policy_yaml,
+    policy_bytes_too_large,
     policy_file_name,
+    policy_scan_problem,
+    policy_yaml_problem,
 )
 from ccs.adapters.claude_code.regular_file import (
     LinkRefused,
@@ -274,6 +279,7 @@ from ccs.core.types import (
     check_payload_digest,
     check_settled_as,
 )
+from ccs.core.unconfirmed_reads import UnconfirmedReads, unconfirmed_registration
 
 logger = logging.getLogger(__name__)
 
@@ -431,9 +437,6 @@ _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.
 MAX_POLICY_PATHS_PER_REQUEST = 20
 """Cap on the number of paths /policy/track and /policy/untrack accept
 in one request body (security-lens P1)."""
-
-MAX_POLICY_YAML_BYTES = 64 * 1024
-"""Cap on the resulting tracked.yaml / ignored.yaml file size (security-lens P1)."""
 
 MAX_PATH_LEN = 1024
 """Cap on inbound path length to defend against memory/DoS and prose-injection
@@ -1362,7 +1365,7 @@ class CoordinatorHTTPServer:
         self._last_request_at = self._started_at
         self._shutting_down = False
         self._shutdown_sequence: Callable[[], object] | None = None
-        # ADV-001 (fix): "migration draining" is a halfway state between
+        # "draining" is a halfway state between
         # serving and shutting_down. While true, new pre-edit requests are
         # rejected (would mint an EXCLUSIVE that the agent can never
         # post-edit since shutdown is imminent). All other endpoints —
@@ -1640,6 +1643,14 @@ class CoordinatorHTTPServer:
         # records (:meth:`forget_stale_warnings`).
         self._stale_warned_pairs: set[tuple[UUID, UUID]] = set()
         self._stale_warned_pairs_lock = threading.Lock()
+
+        # Which versions each session read with bytes that were not their content,
+        # so an effect begin of the session can refuse a member that names one
+        # with no registration. Keyed by the session-level identity, since that
+        # is who begins, and the row. Process-local: at most one entry per
+        # session and row, lost on a restart.
+        self._unconfirmed_reads = UnconfirmedReads()
+        self._unconfirmed_reads_lock = threading.Lock()
 
         # #514: one entry per (agent, file) a strict stale-read deny was sent
         # to -- a pre-read deny on an INVALID row, or the strict pre-edit stale
@@ -1972,8 +1983,8 @@ class CoordinatorHTTPServer:
 
     @property
     def last_request_at(self) -> float:
-        """Monotonic reference point of the most recent request (or server
-        start if none yet). NOT a wall-clock timestamp — do not emit on the
+        """Monotonic reference point of the most recent request that passed
+        the Host and bearer checks (or server start if none yet). NOT a wall-clock timestamp — do not emit on the
         wire or convert to ISO (finding L5).
 
         P3 ce-review fix #39 (kieran-python): the idle-shutdown loop in
@@ -1984,7 +1995,8 @@ class CoordinatorHTTPServer:
 
     @property
     def idle_seconds(self) -> float:
-        """Monotonic seconds since the most recent request (NTP-/suspend-safe)."""
+        """Monotonic seconds since the most recent request that passed the
+        Host and bearer checks (NTP-/suspend-safe)."""
         return time.monotonic() - self._last_request_at
 
     @property
@@ -2411,6 +2423,33 @@ class CoordinatorHTTPServer:
                 return True
             return False
 
+    def note_read_bytes(
+        self, session: UUID, artifact: Artifact, content_hash: str | None, *, observed: bool
+    ) -> None:
+        """Remember whether ``session`` read ``artifact`` with bytes that are
+        not its recorded content. A read with no hash says nothing.
+
+        Reads of one session can finish out of order, one the deadline cut
+        short among them, so a read of an earlier version than the marked one
+        changes nothing. A row's version only rises, and a file registered
+        again is another row."""
+        source = (session, artifact.id)
+        differs = _read_other_bytes(artifact, content_hash)
+        confirmed = observed and content_hash is not None and not differs
+        with self._unconfirmed_reads_lock:
+            marked = self._unconfirmed_reads.marked_version(source)
+            if marked is not None and marked > artifact.version:
+                return
+            self._unconfirmed_reads.note(source, artifact.version, differs=differs, confirmed=confirmed)
+
+    def is_unconfirmed_read(self, session: UUID, artifact_id: UUID, version: int) -> bool:
+        with self._unconfirmed_reads_lock:
+            return self._unconfirmed_reads.names((session, artifact_id), version)
+
+    def note_begin_refused(self, session: UUID, artifact_id: UUID, member: EffectBasisMember) -> None:
+        with self._unconfirmed_reads_lock:
+            self._unconfirmed_reads.refused((session, artifact_id), member.version, member.registration)
+
     def arm_stale_read_recovery(self, agent_id: UUID, artifact_id: UUID) -> None:
         """#514: record that a strict stale-read deny was sent to this pair, so
         its next Claude Code Read of the file can be admitted."""
@@ -2755,8 +2794,6 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                 self._json(503, {"error": "coordinator shutting down"})
                 return
             try:
-                coordinator.mark_request()
-
                 # Auth + Host check on every endpoint
                 if not verify_host(self.headers.get("Host"), coordinator.host_allowlist):
                     self._json(403, {"error": "host header not allowlisted"})
@@ -2768,6 +2805,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     coordinator.record_401()
                     self._json(401, {"error": "missing or invalid bearer token"})
                     return
+                coordinator.mark_request()
 
                 # Route. R12 (Unit 6): query string is intentionally
                 # separated from the route key so /status?detail=full
@@ -2784,7 +2822,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     if handler is None:
                         self._json(404, {"error": f"unknown route {method} {route_path}"})
                         return
-                    # ADV-001: while the coordinator is draining for migration,
+                    # While the coordinator drains before it stops,
                     # reject NEW write-initiation requests (pre-edit) with a
                     # structured error the agent can see. Existing in-flight
                     # pre-edit→post-edit chains are allowed to complete (the
@@ -2795,13 +2833,7 @@ def _make_handler_class(coordinator: CoordinatorHTTPServer) -> type:
                     # the migration handler, and the agent's matching
                     # post-edit hits a dead coordinator (silent failure).
                     if coordinator.migration_draining and (method, route_path) in _MIGRATION_REJECTED_ROUTES:
-                        self._json(503, {
-                            "error": (
-                                "coordinator is draining for backend migration; "
-                                "this write was rejected. Retry after the migration "
-                                "completes and the coordinator restarts."
-                            ),
-                        })
+                        self._json(503, {"error": DRAIN_REFUSAL_ERROR})
                         return
                     # KTD-J (Unit 8): bump the per-endpoint counter BEFORE
                     # invoking the handler so timeouts/exceptions still
@@ -3003,7 +3035,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # wrapper, which attaches the notice once the notice drain has run.
     out_of_band_change: dict[str, int] = {}
 
-    def work() -> dict:
+    def work(seen: tuple[Artifact, int] | None = None) -> dict:
+        """``seen`` is the row to classify the read against, for a read that is
+        classified again; without it, the row as it is now."""
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         artifact_id = find_requested(coordinator, name)
 
@@ -3014,10 +3048,12 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             artifact_id = resolve_requested(coordinator, name, seed_hash)
             # Grant SHARED to the first reader so subsequent reads see
             # themselves as known-fresh.
-            coordinator.registry.set_agent_state(
-                artifact_id, agent_id, MESIState.SHARED,
-                trigger="first_read", tick=now, content_hash=seed_hash,
-            )
+            with coordinator.registry.abort_guard():
+                if not _holds_write_claim(coordinator.registry, artifact_id, agent_id):
+                    coordinator.registry.set_agent_state(
+                        artifact_id, agent_id, MESIState.SHARED,
+                        trigger="first_read", tick=now, content_hash=seed_hash,
+                    )
             # Unit 6: surface the version so an OCC writer can source
             # ``expected_version`` for a later ``post-edit-cas`` (additive —
             # status-based clients ignore it). First observation seeds v1.
@@ -3050,7 +3086,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 # it, since the seeded version then has no row behind it.
                 if want_registration:
                     first["registration"] = _reported_registration(
-                        seeded_pair[0] if seeded_pair is not None else None
+                        seeded_pair[0] if seeded_pair is not None else None, content_hash
                     )
                 return first
 
@@ -3069,7 +3105,10 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # response was classified from. Reading them separately is what let a
         # peer commit slip between the two and hand back a version newer than
         # the bytes and grant the response answers for.
-        artifact_pair = coordinator.registry.get_artifact_and_generation(artifact_id)
+        artifact_pair = (
+            seen if seen is not None and seen[0].id == artifact_id
+            else coordinator.registry.get_artifact_and_generation(artifact_id)
+        )
         if artifact_pair is None:
             # #224: the row vanished between the lookup and this read, so there
             # is nothing to classify and no version or generation to report.
@@ -3104,6 +3143,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             now_unix=_now,
             policy_context=name.policy,
         )
+        coordinator.note_read_bytes(caller, artifact, content_hash, observed=not verify_only)
 
         if decision.holds_valid_grant:
             # Reader has a valid grant on the current version. Unit 6:
@@ -3197,6 +3237,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 _record_held_read(
                     coordinator, artifact_id, agent_id, trigger="held_read", tick=now,
                 )
+                artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+                if recorded_since is not None:
+                    return work(recorded_since)
             # #514: an admitted Read uses up a recovery a shell read left
             # unused, so it cannot skip the deny of a later stale copy.
             if hook_read:
@@ -3204,7 +3247,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             if want_generation and decision.owner_generation is not None:
                 fresh["owner_generation"] = decision.owner_generation
             if want_registration:
-                fresh["registration"] = _reported_registration(artifact)
+                fresh["registration"] = _reported_registration(artifact, content_hash)
             return fresh
 
         # Stale: either first time this session sees the artifact OR they
@@ -3339,6 +3382,9 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 coordinator, artifact_id, agent_id,
                 classified_version=decision.version, tick=now, content_hash=content_hash,
             )
+            artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+            if recorded_since is not None:
+                return work(recorded_since)
             # #514: an admitted Read uses up a recovery left armed -- by an
             # identity whose rows an ended stop forgot -- so it cannot skip
             # the deny of a later stale copy.
@@ -3356,7 +3402,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         if want_registration:
             # Top-level beside the generation, from the snapshot that produced
             # summary.current_version.
-            resp["registration"] = _reported_registration(artifact)
+            resp["registration"] = _reported_registration(artifact, content_hash)
         if not verify_only:
             # KTD-J (Unit 8): bump the stale-warning emission counter +
             # mark the pair so a follow-up pre-read counts as a re-read. A
@@ -3465,15 +3511,14 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
 # two forms invites the same misreading that produced the problem. A fence
 # answer has exactly two forms and one vocabulary.
 #
-# THE LEG THIS SURFACE EXISTS FOR. The in-process wrapper
-# (``adapters.effect_gate``) passes ``content_claim_present=True``
-# unconditionally and says so at the site: the pre-read WIRE carries
-# ``hash_differs`` -- a comparison -- and never the coordinator's RECORDED
-# hash, so "the claim matches" and "there is no claim at all" arrive there as
-# one value. This route reads the registry, so it can tell them apart, and
-# ``coordinator_holds_content_claim`` is what it asks. Passing ``True`` here
-# would silently reproduce the very admit this route was built to close, on
-# the one surface able to close it.
+# THE LEG THIS SURFACE WAS BUILT FOR. ``hash_differs`` on the pre-read is a
+# comparison, and never the coordinator's RECORDED hash, so "the claim matches"
+# and "there is no claim at all" are one value there. This route reads the
+# registry, so it can tell them apart, and ``coordinator_holds_content_claim``
+# is what it asks. The in-process wrapper (``adapters.effect_gate``) learns the
+# same thing from the pre-read's ``registration``, which is null for a row with
+# no claim, and holds the same files. Passing ``True`` here would silently
+# reproduce the very admit this route was built to close.
 #
 # PURE QUERY (R7). Nothing below grants, re-grants, registers, heartbeats,
 # marks, pops or records. The pre-read path does all six around the same
@@ -3703,10 +3748,9 @@ def _effect_fence_comparands(
         # A peer's pessimistic write-acquire ends a holder's grant while moving
         # NEITHER comparand, so this is the only leg that can see it.
         grant_did_not_stand=not decision.holds_valid_grant,
-        # THE LEG ONLY THIS SURFACE CAN ANSWER. ``None``, ``""`` and the all-f
-        # launch-gate sentinel are three spellings of "nothing was recorded";
-        # the core normaliser owns which is which. Hard-coding ``True`` here
-        # (the honest in-process limit) would admit every no-claim artifact.
+        # ``None``, ``""`` and the all-f launch-gate sentinel are three spellings
+        # of "nothing was recorded"; the core normaliser owns which is which.
+        # Hard-coding ``True`` here would admit every no-claim artifact.
         content_claim_present=coordinator_holds_content_claim(artifact.content_hash),
     )
 
@@ -4264,7 +4308,7 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Require-class, like ``/hooks/post-edit-cas``: the commit is attributed to
     the agent the caller-principal gate admits, and it has no untracked fast
-    path (an untracked target holds). Refused during a migration drain."""
+    path (an untracked target holds). Refused while the coordinator drains before it stops."""
     body = req._read_json()
     if body is None:
         return
@@ -4557,15 +4601,23 @@ def _read_effect_record(body: dict, coordinator: CoordinatorHTTPServer) -> _Effe
 
 
 def _stored_member(
-    coordinator: CoordinatorHTTPServer, member: EffectBasisMember, name: RequestName
-) -> EffectBasisMember:
+    coordinator: CoordinatorHTTPServer, session: UUID, member: EffectBasisMember, name: RequestName
+) -> tuple[EffectBasisMember, UUID | None]:
     """``member`` under the name of the row its request name reaches, so the
     store finds the row the caller read whatever spelling it sent. A name
     that reaches no row keeps its tidied form and reads as stale. The
-    registration stays as sent."""
+    registration stays as sent, but a member that carries none and names a
+    version ``session`` last read with other bytes gets one that names no row:
+    the store then finds it stale, after the key's own record."""
     artifact_id = find_requested(coordinator, name)
     artifact = None if artifact_id is None else coordinator.registry.get_artifact(artifact_id)
-    return replace(member, path=name.name if artifact is None else artifact.name)
+    registration = member.registration
+    if registration is None and artifact_id is not None and coordinator.is_unconfirmed_read(
+        session, artifact_id, member.version
+    ):
+        registration = unconfirmed_registration()
+    path = name.name if artifact is None else artifact.name
+    return replace(member, path=path, registration=registration), artifact_id
 
 
 def _begin_answer(outcome: BeginOutcome, sent: Mapping[EffectBasisMember, EffectBasisMember]) -> dict:
@@ -4581,11 +4633,19 @@ def _act_effect_begin(
 ) -> dict:
     """Resolve the basis, then begin: the lookups run in the watched work, so
     they share the route's deadline and its degraded answer."""
-    sent = {_stored_member(coordinator, member, name): member for member, name in request.basis}
+    sent: dict[EffectBasisMember, EffectBasisMember] = {}
+    rows: dict[EffectBasisMember, UUID | None] = {}
+    for member, name in request.basis:
+        stored, artifact_id = _stored_member(coordinator, call.identity, member, name)
+        sent[stored], rows[stored] = member, artifact_id
     outcome = coordinator.service.effect_begin(
         request.caller.key, payload_digest=request.payload_digest, basis_members=list(sent),
         caller=call.identity, begun_at=_payloads.now_unix(), abort=call.abort,
     )
+    if isinstance(outcome, EffectBeginRefused):
+        for stale in outcome.stale_members:
+            if (artifact_id := rows.get(stale)) is not None:
+                coordinator.note_begin_refused(call.identity, artifact_id, stale)
     return _begin_answer(outcome, sent)
 
 
@@ -4655,7 +4715,7 @@ def _handle_effect_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
     in. A refused input is HTTP 400 ``{"error", "reason":
     "effect_input_invalid", "input"}``. An answer that may have landed is
     ``{"ok": false, "degraded": true, "reason": "commit_unconfirmed",
-    "held_by"}``. Registers no session. Refused during a migration drain."""
+    "held_by"}``. Registers no session. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_BEGIN)
 
 
@@ -4667,7 +4727,7 @@ def _handle_effect_settle(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     ``{"ok": true, "record"}`` or ``{"ok": false, "reason", "record"}``.
     While a reconciler is named only it settles; while none is, only the
     identity that began the key. 400 and the degraded answer as for
-    :func:`_handle_effect_begin`. Refused during a migration drain."""
+    :func:`_handle_effect_begin`. Refused while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_SETTLE)
 
 
@@ -4677,7 +4737,7 @@ def _handle_effect_record(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     Request: ``{session_id, agent_id?, key}``. Answers, HTTP 200: ``{"ok":
     true, "record"}``, or ``{"ok": false, "reason": "effect_not_found",
     "record": null}`` for a key never begun; cut short, ``{"ok": false,
-    "degraded": true}``. Writes nothing and serves during a migration drain."""
+    "degraded": true}``. Writes nothing and serves while the coordinator drains before it stops."""
     _serve_effect(req, coordinator, _EFFECT_RECORD)
 
 
@@ -5903,19 +5963,42 @@ def _is_hook_read(body: dict) -> bool:
     return not any(field in body for field in _NOT_A_HOOK_READ_FIELDS)
 
 
-def _reported_registration(snapshot: Artifact | None) -> str | None:
+def _is_same_hash(sent: str, recorded: str) -> bool:
+    """Whether two content hashes name the same bytes. Compared by value: the
+    request door takes a hash in either case and with a trailing newline, and
+    the hook routes record it as sent."""
+    return sent.strip().lower() == recorded.strip().lower()
+
+
+def _read_other_bytes(artifact: Artifact, content_hash: str | None) -> bool:
+    """Whether a read hashed bytes other than the recorded content. Not the
+    answer's ``hash_differs``: the stale arm also flags a row that records no
+    content, which says nothing about the bytes."""
+    recorded = artifact.content_hash
+    if content_hash is None or not coordinator_holds_content_claim(recorded):
+        return False
+    return not _is_same_hash(content_hash, recorded)
+
+
+def _reported_registration(snapshot: Artifact | None, content_hash: str | None) -> str | None:
     """The registration an opted-in pre-read reports beside its version: the
     registration of the row the version was read from, so a basis recorded from
     this read can later tell that row from one registered in its place.
 
-    The coordinator runs on the SQLite registry, where a row's registration is
-    its id: every row it registers gets a fresh one, so a path deleted and
-    registered again reports a new registration. ``None`` when no row snapshot
-    backs the version, or when the row records no content claim: the version
-    then vouches for no bytes, and only a commit of the file records some, so a
-    caller is told so rather than handed a token it would record."""
+    A row's registration is its id in canonical dashed form, on either store
+    the coordinator keeps its state in: every row it registers gets a fresh
+    one, so a path deleted and registered again reports a new registration.
+    ``None`` when no row snapshot backs the version, or when the row records no
+    content claim and this read could not record one (``_with_first_content``):
+    the version then vouches for no bytes, so a caller is told so rather than
+    handed a token it would record. When the read hashed other bytes than the
+    recorded content, a registration that names no row: the caller holds bytes
+    the version does not vouch for, and nothing else in a basis member would
+    say so."""
     if snapshot is None or not coordinator_holds_content_claim(snapshot.content_hash):
         return None
+    if _read_other_bytes(snapshot, content_hash):
+        return unconfirmed_registration()
     return row_registration(snapshot.id)
 
 
@@ -5924,10 +6007,19 @@ def _reads_the_recorded_bytes(artifact: Artifact, content_hash: str | None) -> b
     holds no content to compare with. A missing hash -- the file is gone -- is
     not the recorded content. One rule for a stale-arm read acknowledging the
     write that made it stale and for a strict reader being admitted (#514)."""
-    return (
-        not coordinator_holds_content_claim(artifact.content_hash)
-        or content_hash == artifact.content_hash
-    )
+    if not coordinator_holds_content_claim(artifact.content_hash):
+        return True
+    return content_hash is not None and _is_same_hash(content_hash, artifact.content_hash)
+
+
+def _holds_write_claim(registry: RegistryBase, artifact_id: UUID, agent_id: UUID) -> bool:
+    """Whether the session holds the file for writing. A read grant is decided
+    from an earlier look at the row, and the session's own edit can start in
+    between. Written over that claim, the grant would end it with nothing to
+    show for it: the version and the owner generation both stay, so the edit's
+    commit is refused and the next read records its bytes as the file's first
+    content. Ask in the same hold as the grant."""
+    return registry.get_agent_state(artifact_id, agent_id) in (MESIState.EXCLUSIVE, MESIState.MODIFIED)
 
 
 def _regrant_unless_overtaken(
@@ -5964,6 +6056,8 @@ def _regrant_unless_overtaken(
     """
     registry = coordinator.registry
     with registry.abort_guard():
+        if _holds_write_claim(registry, artifact_id, agent_id):
+            return
         artifact = registry.get_artifact(artifact_id)
         overtaken = artifact is not None and artifact.version != classified_version
         read_the_recorded_bytes = artifact is not None and _reads_the_recorded_bytes(
@@ -5977,6 +6071,42 @@ def _regrant_unless_overtaken(
             trigger="post_stale_read_overtaken" if overtaken else "post_stale_read",
             tick=tick, content_hash=content_hash,
         )
+
+
+def _with_first_content(
+    coordinator: CoordinatorHTTPServer, artifact: Artifact, agent_id: UUID, content_hash: str | None
+) -> tuple[Artifact, tuple[Artifact, int] | None]:
+    """``artifact`` as this admitted read leaves it: with a hash when none was
+    recorded and this read recorded it. And the row, with its generation, when
+    another read recorded content since, at the same version. This read was
+    classified as if nothing were recorded, so the caller classifies it again
+    against that row. Without that, a reader whose bytes are not the recorded
+    ones is never told, and the fence, which reads the file anew, finds the
+    recorded bytes and proceeds.
+
+    After a commit, which moves the version, the first classification stands:
+    it names the version before the commit, which a compare-and-swap and the
+    fence both refuse. The second one uses the row returned here, not a new
+    look, for the same reason. The bytes from before a commit must not be handed
+    out at the version after it, where a compare-and-swap built from them would
+    win over the commit.
+
+    A file first seen by a shell command, a read set or a read with no hash is
+    registered without content, and every gate holds on it. The first read that
+    sends its hash records it, as it does for a file nobody registered. The
+    registry decides, in one step with the write, whether the bytes can stand
+    for version 1; a refusal leaves the reply saying that nothing is recorded.
+    The all-``f`` placeholder is no content, on either side."""
+    if artifact.content_hash or not coordinator_holds_content_claim(content_hash):
+        return artifact, None
+    assert content_hash is not None  # the check above
+    registry = coordinator.registry
+    if registry.record_first_content(artifact.id, reader=agent_id, content_hash=content_hash):
+        return replace(artifact, content_hash=content_hash), None
+    latest = registry.get_artifact_and_generation(artifact.id)
+    if latest is None or latest[0].version != artifact.version or not latest[0].content_hash:
+        return artifact, None
+    return artifact, latest
 
 
 def _record_held_read(
@@ -6064,11 +6194,12 @@ def _apply_bash_grep_regrants(
     registry = coordinator.registry
     for artifact_id, trigger in regrants:
         with registry.abort_guard():
-            _clear_acknowledged_marker(registry, artifact_id, agent_id)
-            registry.set_agent_state(
-                artifact_id, agent_id, MESIState.SHARED,
-                trigger=trigger, tick=tick, observed=command_runs,
-            )
+            if not _holds_write_claim(registry, artifact_id, agent_id):
+                _clear_acknowledged_marker(registry, artifact_id, agent_id)
+                registry.set_agent_state(
+                    artifact_id, agent_id, MESIState.SHARED,
+                    trigger=trigger, tick=tick, observed=command_runs,
+                )
         coordinator.take_stale_read_recovery(agent_id, artifact_id)
     if command_runs:
         for artifact_id, trigger in held:
@@ -8617,7 +8748,8 @@ def _handle_workspace_restore_register(
       - WIN → ``{ok: true, status, detail, versions: {path: v}, skipped,
         refused: {path: reason}, invalidated, coordinator_epoch}`` (``status``
         from the closed WORKSPACE_REGISTRATION set; ``refused`` non-empty only
-        on ``status == "refused"`` — nothing mutated then, all-or-nothing),
+        on ``status == "refused"`` — nothing committed then, all-or-nothing;
+        ``invalidated`` counts the reads that ended, under every status),
         plus ``retry_of_own_registration: true`` only when this session's
         controller had already claimed the checkpoint
       - unknown checkpoint → ``{ok: false, reason: "checkpoint_unknown"}``
@@ -9305,6 +9437,11 @@ def _parse_detail_query(query: str) -> str:
     return "minimal"
 
 
+DRAIN_REFUSAL_ERROR = (
+    "coordinator is stopping; it refused this request and recorded nothing. "
+    "Retry once a coordinator serves this workspace again."
+)
+
 MIGRATION_DRAIN_TIMEOUT_SEC = 5.0
 """ADV-001: how long the migration handler waits for in-flight non-pre-edit
 handlers (post-edit, pre-read, etc.) to complete before invalidating
@@ -9316,9 +9453,8 @@ keeping them as separate constants documents intent."""
 def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /admin/prepare-for-migration — drain → release-all-grants → shutdown.
 
-    Unit 8 (Decision 1, locked 2026-05-18): operator runs
-    ``agent-coherence-coordinator --prepare-for-migration`` before
-    switching the Python/Node backend.
+    The operator runs ``agent-coherence-coordinator --prepare-for-migration``
+    to drain and stop this coordinator; it converts no store.
 
     ADV-001 (fix): the prior implementation invalidated grants
     synchronously then scheduled shutdown 100ms later. That race let a
@@ -9329,8 +9465,8 @@ def _handle_prepare_for_migration(req: _RequestProtocol, coordinator: Coordinato
     New sequence:
 
     1. Flip ``coordinator._migration_draining = True``. Dispatcher
-       starts rejecting NEW pre-edit requests with HTTP 503 + a
-       structured "migration in progress" error visible to the model.
+       starts rejecting NEW write initiations (``_MIGRATION_REJECTED_ROUTES``)
+       with HTTP 503 and ``DRAIN_REFUSAL_ERROR``.
        Other endpoints (post-edit, pre-read, session-stop, /status,
        policy mutations) continue to serve so in-flight chains can
        finish naturally.
@@ -9534,13 +9670,13 @@ _ROUTES: dict[tuple[str, str], Callable] = {
     ("POST", "/handoff/withdraw"): _handle_handoff_withdraw,
     # The basis check and the commit under a basis. Registered HERE so they
     # ride the one dispatcher seam. The check initiates no write and serves
-    # during a migration drain; the commit is a version-bumping write and is
+    # while the coordinator drains before it stops; the commit is a version-bumping write and is
     # refused then. Python-only: the Node backend answers them 404.
     _BASIS_CHECK_ROUTE: _handle_basis_check,
     _BASIS_COMMIT_ROUTE: _handle_basis_commit,
     # The effect-outcome record: begin, settle and read a key. Registered HERE
     # so they ride the one dispatcher seam. Begin and settle write and are
-    # refused during a migration drain; the read serves. Python-only: the
+    # refused while the coordinator drains before it stops; the read serves. Python-only: the
     # Node backend answers them 404.
     _EFFECT_BEGIN_ROUTE: _handle_effect_begin,
     _EFFECT_SETTLE_ROUTE: _handle_effect_settle,
@@ -11092,14 +11228,14 @@ def decide_tracked_read(
     fresh_hash_differs = bool(
         caller_content_hash
         and coordinator_holds_content_claim(artifact.content_hash)
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
     # The STALE arm's mismatch predicate: the same comparison MINUS the
     # no-claim exclusion. Kept separate on purpose (see TrackedReadDecision).
     stale_hash_differs = bool(
         caller_content_hash
         and artifact.content_hash
-        and caller_content_hash != artifact.content_hash
+        and not _is_same_hash(caller_content_hash, artifact.content_hash)
     )
 
     if holds_valid_grant:
@@ -11201,28 +11337,24 @@ def _read_policy_entries(text: str | bytes, name: str) -> list[str]:
 
 
 def _invalid_policy_yaml_message(name: str, exc: Exception) -> str:
-    mark = getattr(exc, "problem_mark", None)
-    where = f" near line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
-    # PyYAML quotes file content in its problem text with repr(), which escapes
-    # every control, format and separator character, so the line a client
-    # prints to a terminal reads as what it is.
-    problem = getattr(exc, "problem", None)
-    if problem is None:
-        first_line = (str(exc).splitlines() or [""])[0]
-        # A safe constructor's own error (KeyError 'x' for ``!!bool x``) reads
-        # as nothing without its type.
-        problem = first_line if isinstance(exc, yaml.YAMLError) else f"{type(exc).__name__}: {first_line}"
+    return (
+        f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
+        f"The parser stopped{policy_yaml_problem(exc)}. "
+        f"{_invalid_policy_yaml_cause(exc)}{_POLICY_REWRITE_HINT}"
+    )
+
+
+def _invalid_policy_yaml_cause(exc: Exception) -> str:
+    """The sentence naming what likely stopped the parser, with a trailing
+    space, or none for a body the policy pre-scan refused: that body parsed,
+    and its problem names what it holds."""
+    if isinstance(exc, PolicyScanRefusal):
+        return ""
     # PyYAML says "expected a single document in the stream" for a second ---,
     # in the context, which (unlike the problem) never quotes the file.
     if "single document" in (getattr(exc, "context", None) or ""):
-        cause = "The file holds more than one YAML document; remove the extra --- separators."
-    else:
-        cause = "An unclosed quote or bracket on an earlier line can cause this."
-    return (
-        f"{name} is not valid YAML, so it loads as no entries; nothing was written. "
-        f"The parser stopped{where}: {problem}. "
-        f"{cause} {_POLICY_REWRITE_HINT}"
-    )
+        return "The file holds more than one YAML document; remove the extra --- separators. "
+    return "An unclosed quote or bracket on an earlier line can cause this. "
 
 
 def _describe_yaml_value(value: object) -> str:
@@ -11274,18 +11406,32 @@ def _append_policy_entries(yaml_path: Path, candidates: list[str]) -> list[str]:
             f"written. {_POLICY_REWRITE_HINT}"
         ) from None
     new_content = existing.rstrip("\n") + "\n" + new_lines if existing else new_lines
-    if _entries_or_none(new_content, name) != current + truly_new:
+    _refuse_unless_appendable(new_content, name, current + truly_new)
+    _replace_policy_file(yaml_path, new_content)
+    return truly_new
+
+
+def _refuse_unless_appendable(new_content: str, name: str, expected: list[str]) -> None:
+    """Raise ValueError, which the routes answer as HTTP 400, when
+    ``new_content`` is past the policy size cap, past what the policy
+    pre-scan admits, or does not load back as ``expected``. The cap first:
+    past it, the round trip can refuse too, for the text the entries hold, and
+    only the cap says what to do. Then the pre-scan, so a file the new entries
+    take past the text bound is refused for that, not for its shape."""
+    if policy_bytes_too_large(new_content):
+        raise ValueError(f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded")
+    problem = policy_scan_problem(new_content)
+    if problem is not None:
+        raise ValueError(
+            f"{name} would load as no entries with the new entries in it; nothing was written. "
+            f"The parser would stop{problem}. {_POLICY_REWRITE_HINT}"
+        )
+    if _entries_or_none(new_content, name) != expected:
         raise ValueError(
             f"{name} cannot take a new line without breaking what it holds (such as a "
             '[ ... ] list, an indented list, a "..." end marker or a lone ~ or null); '
             f"nothing was written. {_POLICY_REWRITE_HINT}"
         )
-    if len(new_content.encode("utf-8")) > MAX_POLICY_YAML_BYTES:
-        raise ValueError(
-            f"policy YAML cap of {MAX_POLICY_YAML_BYTES} bytes would be exceeded"
-        )
-    _replace_policy_file(yaml_path, new_content)
-    return truly_new
 
 
 def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:
@@ -11299,14 +11445,20 @@ def _read_policy_bytes(yaml_path: Path, name: str) -> bytes:
     repository can commit this file as one: the rename after the read would
     replace the link with a regular file holding the entries of the file it
     names, opening a FIFO with no writer blocks forever, and a device such as
-    ``/dev/zero`` never reaches EOF."""
-    result = read_regular_file(yaml_path)
+    ``/dev/zero`` never reaches EOF. A file larger than MAX_POLICY_YAML_BYTES
+    is not read past the cap, as the loader reads it."""
+    result = read_regular_file(yaml_path, max_bytes=MAX_POLICY_YAML_BYTES)
     if result.status is ReadStatus.READ:
         return result.data
     if result.status is ReadStatus.ABSENT:
         return b""
     if result.status is ReadStatus.LINK:
         raise ValueError(policy_link_refusal(name))
+    if result.status is ReadStatus.TOO_LARGE:
+        raise ValueError(
+            f"{name} is larger than {MAX_POLICY_YAML_BYTES} bytes, so it loads as no entries; nothing "
+            "was written. Remove entries until it is smaller, then retry."
+        )
     exc = result.error
     # A directory keeps its errno text, so the wire text matches the Node coordinator's.
     if exc is not None and (
@@ -11379,8 +11531,10 @@ def _write_and_close(fd: int, data: bytes) -> None:
 
 class _PolicyFileUnloadable(ValueError):
     """The start's policy merge cannot load a policy file: it is a link,
-    unreadable, not a regular file, not valid YAML or not a list. A
-    ``ValueError`` carrying the routes' own text; ``path`` is the file's."""
+    unreadable, not a regular file, larger than MAX_POLICY_YAML_BYTES, not
+    valid YAML or not a list; or the merged file would be larger than that
+    cap. A ``ValueError`` carrying the routes' own text; ``path`` is the
+    file's."""
 
     kind = POLICY_FILE_UNLOADABLE_KIND
 
@@ -11432,10 +11586,11 @@ def merge_policy_globs(yaml_paths: Iterable[Path], globs: tuple[str, ...]) -> No
     left as it is.
 
     Raises a ``ValueError`` (:class:`_PolicyFileUnloadable`), before writing
-    any file, naming one that cannot be read, is not valid YAML or is not a
-    list, with the routes' own refusal (#305). Reading it as empty would
-    replace every entry in it with only these globs, at the restart that would
-    otherwise report it in ``rejected_pattern_count``.
+    any file, naming one that cannot be read, is larger than
+    MAX_POLICY_YAML_BYTES, is not valid YAML or is not a list, with the
+    routes' own refusal (#305), or one the merge would take past that cap.
+    Reading it as empty would replace every entry in it with only these globs,
+    at the restart that would otherwise report it in ``rejected_pattern_count``.
 
     Two phases (#499). A read without a lock refuses, or returns when no file
     needs a change, taking no lock and creating no file. Otherwise the merge
@@ -11505,8 +11660,22 @@ def _policy_rewrites(yaml_paths: Sequence[Path], globs: tuple[str, ...]) -> list
         existing = _loadable_policy_entries(yaml_path)
         merged = sorted(set(existing) | set(globs))
         if merged != sorted(existing):
-            rewrites.append((yaml_path, yaml.safe_dump(merged, default_flow_style=False)))
+            rewrites.append((yaml_path, _merged_policy_text(yaml_path, merged)))
     return rewrites
+
+
+def _merged_policy_text(yaml_path: Path, merged: list[str]) -> str:
+    """``merged`` as the start merge writes it. Raises
+    :class:`_PolicyFileUnloadable` when that is past MAX_POLICY_YAML_BYTES,
+    which the loader would load as no entries."""
+    content = yaml.safe_dump(merged, default_flow_style=False)
+    if policy_bytes_too_large(content):
+        raise _PolicyFileUnloadable(
+            yaml_path,
+            f"{policy_file_name(yaml_path)} would be larger than {MAX_POLICY_YAML_BYTES} bytes with the "
+            "managed globs merged in; nothing was written. Remove entries until it is smaller, then retry.",
+        )
+    return content
 
 
 def _loadable_policy_entries(yaml_path: Path) -> list[str]:

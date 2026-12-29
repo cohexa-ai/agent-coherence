@@ -107,6 +107,48 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 ---
 
+## Upgrading from 0.17.1
+
+This release keeps registry schema 11 and Postgres store schema 2, so a 0.17.1
+store opens as it is and needs no migration. Upgrade the coordinator and its
+clients together, and pair it with plugin 0.8.1. Coming from 0.17.0, read
+[Upgrading from 0.17.0](#upgrading-from-0170) as well; from 0.16.1 or earlier,
+read [Upgrading from 0.16.1](#upgrading-from-0161) first and back up
+`.coherence/`.
+
+What a 0.17.1 user can notice:
+
+- **A committed policy file is read only up to 64 KiB.** A `tracked.yaml`,
+  `ignored.yaml` or `strict_mode.yaml` past that, or past the alias and `%TAG`
+  bounds, loads as no entries and counts as one rejected pattern. Check the
+  rejected count on the Policy line of `agent-coherence-status` after
+  upgrading.
+- **Gates hold on a file whose content was never recorded.** `gate()`,
+  `check_fence()` and `swg_gate` hold with `hold_cause`
+  `content_claim_absent` until the file is written through the coordinator.
+  Against a Python coordinator from before 0.17.0 they hold on every file, so
+  restart a running coordinator on this version when you upgrade its clients.
+- **The next hashed read records a file's content.** A file first met without
+  a hash, such as one a Bash command read, now has its content recorded by the
+  next read that sends one. A later change made outside the coordinator is
+  then reported, and in strict mode `write_cas()`, `write_cas_at()`, a
+  one-file `atomic_publish()` and `swg_write_cas` refuse it.
+- **A workspace restore ends the reads of the files it writes.** A session
+  that had read such a file reads it again before its next edit. A restore
+  store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended`.
+- **A `CoherentVolume` write keeps the file's permission bits.** It fails,
+  leaving the file as it was, when it cannot read or set them.
+- **The S3 bucket policy `conditional_write_bucket_policy` emits has
+  changed.** If you applied it, regenerate it and the writer IAM policy, as the
+  [walkthrough](usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs)
+  shows.
+
+The [CHANGELOG](../CHANGELOG.md) has the full upgrade note and every change,
+including the Security entries.
+
+---
+
 ## Upgrading from 0.17.0
 
 This release keeps registry schema 11, so a 0.17.0 store opens as it is and
@@ -879,16 +921,18 @@ start fails (see [Reclamation diagnostics](#reclamation-diagnostics)).
   one else: resume with the same controller, or take a new checkpoint. See
   [Who may restore a checkpoint](#who-may-restore-a-checkpoint-and-what-its-registration-accepts).
 - **The effect fence.** The hold vocabulary has an eighth reason,
-  `content_claim_absent`. Only the coordinator's fence over HTTP,
-  `POST /hooks/effect-fence`, new in this release, gives it; `gate()` and
-  `swg_gate` cannot. It holds an effect against an artifact whose content the
-  coordinator has never recorded, a case no surface held before. A re-read
-  does not record a claim; a commit through the coordinator does, so commit the
-  artifact, capture the comparands again (the commit moved the version), and
-  ask again. Code that matches the
-  reasons one by one must accept the new one, and should treat any reason it
-  does not recognise as a hold. See
-  [Hold reasons](#hold-reasons--the-published-vocabulary).
+  `content_claim_absent`. In 0.15.0 only the coordinator's fence over HTTP,
+  `POST /hooks/effect-fence`, new in that release, gave it; `gate()`,
+  `check_fence()` and `swg_gate` now give it too. It holds an effect against an
+  artifact whose content the coordinator has never recorded, a case no surface
+  held before. In 0.15.0 a re-read does not record a claim; now one that sends
+  the file's hash does, unless an edit of the file was already started or the
+  coordinator keeps its state in Postgres
+  ([when](#capturing-the-comparands)). A commit through the coordinator always
+  does, so commit the artifact, capture the comparands again (the commit moved
+  the version), and ask again. Code that matches the reasons one by one must
+  accept the new one, and should treat any reason it does not recognise as a
+  hold. See [Hold reasons](#hold-reasons--the-published-vocabulary).
 
 **Python API**
 
@@ -907,7 +951,8 @@ start fails (see [Reclamation diagnostics](#reclamation-diagnostics)).
   them. The substrate bindings (`CoherentRow`, `CoherentObject`) treat that
   answer as unconfirmed too: a read raises, and a commit whose version bump
   gets it after the substrate write landed raises `CommitUnconfirmed` instead
-  of `CasVersionConflict`. Re-read to reconcile before you retry.
+  of `CasVersionConflict`. The change is made then: do not make it again
+  ([After a `CommitUnconfirmed`](usage/byo-substrate.md#after-a-commitunconfirmed)).
 - `CoherentVolume.session_id` stays the same for the volume's lifetime. Each
   attempt's identity is `vol.incarnation` (and `vol.agent_id`), so compare
   those, not `session_id`, to tell one attempt from the next. A `session-stop`
@@ -988,7 +1033,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy.
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
-- **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](#coherent-workspace-the-data-plane-for-shared-files)).
+- **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. Over MCP the check belongs to the server process: it knows what that process last read or wrote since it started, for every agent that calls it, and not what the agent's own file tools read ([details](#stale-write-guard-fs-mcp-server)). A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](#coherent-workspace-the-data-plane-for-shared-files)).
 - **Races need compare-and-swap.** A plain `write()` does not settle a race between two writers, and `write_cas` does ([scope](#coherent-workspace-the-data-plane-for-shared-files)). Do not mix the two on one file. A known defect is narrowed, not closed: a plain `write()` made after a peer's compare-and-swap commits, and before the peer's bytes reach disk, can be lost while both calls report success ([#248](https://github.com/Cohexa-ai/agent-coherence/issues/248)). This package's coordinator now refuses such a `write()` or `swg_write` with `commit_landing` for at most 60 seconds, on strict paths only. A write that does not ask for that check (a Claude Code hook edit, an older client, a write the coordinator admitted without deciding it in time, an edit made outside the coordinator) is not refused, and landing inside the window it lifts the refusal for later writers. A coordinator restart, a second compare-and-swap win before the first lands, a win through the HTTP `/session/commit` route, a disk write slower than 60 seconds, a `remote_endpoint` volume and the Node coordinator also leave the loss open ([details](#mixing-plain-and-compare-and-swap-writers)).
 - **Read side only for the framework stores.** `CCSStore` and the CrewAI, AutoGen and OpenAI Agents SDK adapters keep readers current inside one process. They do not refuse a write built from an old read. For that, write through `CoherentVolume` or `write_cas` ([RAG and shared memory](#rag--shared-agent-memory)).
 - **No rollback.** `gate()` can hold an action before it fires. It checks just before the action, not while it runs, so it narrows that window and does not close it ([scope](#gatevolume-path--decide-effect)). It cannot undo an action, and [workspace restore](#workspace-versioning--restore-workspaceversioner) can put back a file or an object, not an action that already ran.
@@ -997,7 +1042,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **Recovery is the agent's.** Over MCP a refusal carries a `recover` verb and often a `next_step`, and in Python it is a typed exception ([MCP server](#stale-write-guard-fs-mcp-server)). The agent then re-reads, rebuilds its change and retries, and nothing here merges content or rebuilds a change for it. `CoherentVolume.write_cas` does retry inside the call, but each retry only runs your `make_content` again on the current bytes, so the rebuild is still your code ([details](#concurrent-writers-write_cas)).
 - **No verdict on the work.** It checks that what an agent read is still current. It does not judge whether the result is right or the task is done.
 - **Claude Code warns by default.** The Claude Code hooks deny a session whose copy of a file went stale only in strict mode, on the files you opt in ([details](#after-a-strict-mode-stale-deny)). By default, if the coordinator is overloaded or does not answer, the hook lets the call through, in strict mode too ([#223](https://github.com/Cohexa-ai/agent-coherence/issues/223)); for an Edit or Write sent to a running coordinator, this package's hook client (`agent-coherence-hook-client`) also tells the model the check did not run, and the plugin's Node hook client does not ([details](#when-a-claude-code-edit-gets-no-answer)). By default the hooks also do not settle two sessions editing one file at the same time: the later edit is admitted with a note ([details](#acquire-or-fail-on-pre-edit)).
-- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
+- **Python, or MCP.** The library is Python 3.11+. An agent in another language reaches it through the [MCP server](#stale-write-guard-fs-mcp-server), or the [HTTP effect fence](#effect-fence-over-http) on the same host, and there is no TypeScript or Go SDK. The Claude Code plugin ships its own Node coordinator, which has no caller principals, sweep, snapshot sessions, handoffs, basis check, HTTP effect fence, effect-outcome record or commit-landing refusal ([details](#a-volume-on-the-node-coordinator)).
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
@@ -1012,7 +1057,7 @@ Each row is a case the software guards, what happens on each surface, and the co
 | The case | What happens | Holds when |
 |---|---|---|
 | A stalled worker is retried, the retry commits, then the first worker wakes up and writes. | `CoherentVolume.write()` raises `StaleView` and the MCP `swg_write` answers `stale_view`. Nothing is written. By default the Claude Code hooks admit the late edit. They deny it only in strict mode, on the files you opt in. | The file is a managed path. The stalled worker read it through the coordinator before it stalled, both workers write through the coordinator, and the retry runs under its own identity: its own `CoherentVolume` or its own MCP server process. `write()` and `swg_write` admit a write to a file the worker never read. |
-| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator since the read still gets `proceed`. The caller catches it by hashing the file again just before the call and comparing that hash with the one it read ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
+| An agent works out a fix against one version of a config, the config changes, and the agent applies the fix anyway. | `gate()` raises `StaleView` before the action runs, and its `hold_cause` names the reason. The MCP `swg_gate` answers the same hold. `POST /hooks/effect-fence` answers it for a change committed through the coordinator. | The decision and the action run inside one `gate()` call on one managed file, or the agent passes the version and ownership generation from its read to `swg_gate` just before the action. A file whose content the coordinator has never recorded is held until someone writes it through the coordinator. Over HTTP, on the Python coordinator, the agent also sends its session id and the hash of the bytes it read, and a request missing any of these gets HTTP 400, not a hold. That route never reads the file. It compares the hash with the coordinator's record, so a change made outside the coordinator since the read still gets `proceed`. The caller catches it by hashing the file again just before the call and comparing that hash with the one it read ([details](#effect-fence-over-http)). The check runs just before the action. That narrows the window. It does not close it, and it does not undo an action. |
 | Someone edits a file by hand in the workspace while an agent is still working from the old copy, and the agent saves over the edit. | By default `CoherentVolume.write()` raises `StaleView` and `swg_write` answers `stale_view`. The hand edit stays on disk, and the refusal tells the agent to reacquire and rebuild its change from the fresh bytes. | The file is a managed path on the same machine. The agent read it through `CoherentVolume` or the MCP tools before the edit, and writes it the same way. The edit is caught at the agent's next write, not as it happens. The Claude Code hooks do not deny this save. They admit it with a notice. |
 | A background pass rewrites a memory file while a running agent still holds the earlier version. | One commit lands first, and the other is not applied over it. `write_cas_at` raises `CasVersionConflict` and the MCP `swg_write_cas` answers `version_mismatch`, and the agent re-reads and retries. `write_cas` reads the file itself, so the agent's `make_content` runs on the current bytes. | Both sides commit with compare-and-swap on a managed file, and each builds its content from the bytes that call or its read returned. On a path outside the managed globs a compare-and-swap checks no version and the later commit lands. |
 | Two agents race on one file. | One commit wins. `write_cas_at` and the MCP `swg_write_cas` refuse the other with a typed error: a version conflict, or `ViewWedged` while the winner's bytes are still reaching disk. `write_cas` retries the loser itself, running `make_content` again on the winner's bytes for at most nine commit attempts, then raises `CasRetriesExhausted`. | Both write with compare-and-swap on a managed file. A plain `write()` does not settle a race, and by default neither do the Claude Code hooks. |
@@ -1118,7 +1163,7 @@ RAG corpora and agent memory are **shared mutable state**, so the stale-read→w
 - [Workspace versioning & restore](#workspace-versioning--restore) — `WorkspaceVersioner`, checkpoint a mixed file + S3 workspace, name who may restore it, and bring it back with per-member honesty
 - [Foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator) — catch out-of-band edits (a human, a formatter, a script) at the read/write boundary, and count the ones in between offline ([foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back))
 - [MCP server](#mcp-server-stale-write-guard-fs) — `stale-write-guard-fs`, the same guarantee for any MCP client, no Python integration required
-- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`.
+- [Effect-ordering gate](#effect-ordering-gate): `gate()` fires an agent's effect only on the input state it decided from, meaning the same value and the same grant. `swg_gate` runs the same check over MCP. Over HTTP, [`POST /hooks/effect-fence`](#effect-fence-over-http) compares the content hash you send with the coordinator's record. The gate records nothing; to know after a timeout or crash whether an effect already ran, begin and settle an [effect-outcome record](#effect-outcome-record), in process, over HTTP, from `CoherentVolume` or with `swg_effect_begin` and `swg_effect_settle`. `POST /hooks/effect-fence` and the record's routes are served by the Python coordinator only.
 - [Multi-artifact snapshot sessions](#multi-artifact-snapshot-sessions) — read several artifacts as one consistent cut; no torn reads
 - [Atomic multi-file publish](#atomic-multi-file-publish) — `atomic_publish`, land a set of files all-or-nothing; never a torn pair
 - [Basis check](#basis-check-act-only-while-every-input-is-unchanged) — a check, review or approval records the version of every input it read; later, maybe from another process, `check_basis` answers at one instant whether all are unchanged and names every one that moved, and `commit_if_basis` writes one file only while they all are. In process, on `CoherentVolume` and over HTTP; served by the Python coordinator only
@@ -1171,7 +1216,7 @@ with coherent_workspace(workspace_root, managed=("plans/**",)):
 
 Coordination covers writers that opt in — but real workspaces also get edited from *outside*: a human fixes a file in an editor, a formatter rewrites it, a CI script regenerates it. Without a guard, the next agent write silently buries that edit, and the next agent read silently builds on bytes the coordinator never saw. `CoherentVolume` guards both boundaries with a content-hash check:
 
-- **Write boundary — on by default.** Before writing, the volume checks whether the managed file's on-disk bytes changed out-of-band since it last read or wrote them. If they did, the write raises `StaleView` instead of clobbering the foreign edit — recover with `reacquire()` (fresh read → re-derive → re-write). Opt out with `CoherentVolume(on_stale_write="allow")` to restore last-writer-wins.
+- **Write boundary — on by default.** Before writing, the volume checks whether the managed file's on-disk bytes changed out-of-band since it last read or wrote them. If they did, the write raises `StaleView` instead of clobbering the foreign edit — recover with `reacquire()` (fresh read → re-derive → re-write). Opt out with `CoherentVolume(on_stale_write="allow")` to restore last-writer-wins. A file that the process may not read cannot be checked: `write()` replaces it without `StaleView` even if it changed, while `write_cas()` and `write_cas_at()` raise `PermissionError`.
 
 - **Read boundary — opt-in.** With `CoherentVolume(on_stale_read="raise")`, re-reading a managed file whose bytes changed out-of-band raises `StaleView` instead of returning bytes your other state wasn't computed from; in strict mode the coordinator enforces the same check server-side. A volume does not deny its own just-written bytes once their commit is recorded — the benign commit→disk-write lag window is recognized and suppressed; bytes whose commit never reached the coordinator are refused until a `write()` records them. `on_stale_read` governs `read()` only. Whatever it says, the versioned reads — `read_with_version()`, `read_with_version_generation()` and the MCP `swg_read` — refuse a managed file whose bytes are not the coordinator's content at the version it reports, outside that same window after the volume's own commit: they raise `StaleView` whose `reason` is `split_pair`, so it can be told from other stale views (`swg_read` answers a `stale_view` deny with no version), rather than hand out a version a compare-and-swap would then be checked against.
 
@@ -1205,9 +1250,9 @@ pip install "agent-coherence[mcp]"
 
 The thirteen tools and the HTTP effect fence are listed, with every answer each one gives, in the [MCP server section](#stale-write-guard-fs-mcp-server).
 
-The server binds one workspace per session (`SWG_ROOT`, defaulting to its working directory; the whole workspace is guarded unless `SWG_MANAGED` — a comma-separated glob list — narrows it), rejects path traversal and any access to the coordinator's own state directory, and fails closed on IO errors. `SWG_ON_HELD=refuse` is opt-in refuse mode: `swg_write` then refuses a managed file another agent holds instead of taking it, and its refusal tells the agent how to wait; unset, it takes the file as before. A refuse-mode server whose coordinator cannot refuse prints one line and exits `2` rather than start ([details](#stale-write-guard-fs-mcp-server)). Denials come back as typed, machine-readable payloads — an agent can parse `recover: reacquire` and self-heal instead of retrying blindly. If the coordinator stops answering, every tool call answers `coordinator_unavailable` with `recover: stop_and_report`: the agent stops, writes nothing by another route, and reports that the server must be restarted ([details](#when-the-coordinator-does-not-answer)); in refuse mode the restarted server's writes can be refused by the old run's holds for about 10 minutes, or up to 30 on the Claude Code plugin's coordinator. If it fails while answering a read, or while releasing the write grant an earlier `swg_write` left held, the call answers `coordinator_failed`: the agent tries once more, then stops and reports; a write whose commit gets that answer, or an HTTP 5xx, may have landed, so it answers `commit_unconfirmed`, with `recover: write_again` for `swg_write`, whose bytes are already on disk ([details](#when-the-coordinator-answers-with-a-failure)). An agent gives a file back as soon as it finishes writing it with `swg_release`, and when the host ends the server normally, it closes its volume first, so the files it wrote are given back to other agents at once rather than after the coordinator's sweep. The first server started on a workspace with no coordinator running hosts the coordinator in its own process, so its exit, even a normal one, stops the coordinator for the other servers there. Run the red→green demo: `python -m examples.mcp_stale_write_guard.main` (offline, deterministic, no keys).
+The server binds one workspace per session (`SWG_ROOT`, defaulting to its working directory; the whole workspace is guarded unless `SWG_MANAGED` — a comma-separated glob list — narrows it), rejects path traversal and any access to the coordinator's own state directory, and fails closed on IO errors. `SWG_ON_HELD=refuse` is opt-in refuse mode: `swg_write` then refuses a managed file another agent holds instead of taking it, and its refusal tells the agent how to wait; unset, it takes the file as before. A refuse-mode server whose coordinator cannot refuse prints one line and exits `2` rather than start ([details](#stale-write-guard-fs-mcp-server)). Denials come back as typed, machine-readable payloads — an agent can parse `recover: reacquire` and self-heal instead of retrying blindly. If the coordinator stops answering, every tool call answers `coordinator_unavailable` with `recover: stop_and_report`: the agent stops, writes nothing by another route, and reports that the server must be restarted, unless `swg_status` then shows that the coordinator was only slow ([details](#when-the-coordinator-does-not-answer)); in refuse mode the restarted server's writes can be refused by the old run's holds for about 10 minutes, or up to 30 on the Claude Code plugin's coordinator. If it fails while answering a read, or while releasing the write grant an earlier `swg_write` left held, the call answers `coordinator_failed`: the agent tries once more, then stops and reports; a write whose commit gets that answer, or an HTTP 5xx, may have landed, so it answers `commit_unconfirmed`, with `recover: write_again` for `swg_write`, whose bytes are already on disk ([details](#when-the-coordinator-answers-with-a-failure)). An agent gives a file back as soon as it finishes writing it with `swg_release`, and when the host ends the server normally, it closes its volume first, so the files it wrote are given back to other agents at once rather than after the coordinator's sweep. The first server started on a workspace with no coordinator running hosts the coordinator in its own process, so its exit, even a normal one, stops the coordinator for the other servers there. Run the red→green demo: `python -m examples.mcp_stale_write_guard.main` (offline, deterministic, no keys).
 
-**Scope, honestly.** Same contract as the volume it wraps: single-host, managed paths, cooperative — it guards agents that route file access through the tools; it cannot see edits made around them (those are caught at the next tool call on that file by the foreign-edit guards).
+**Scope, honestly.** Same contract as the volume it wraps: single-host, managed paths, cooperative — it guards agents that route file access through the tools; it cannot see edits made around them. The next `swg_write` refuses to replace such an edit only in a managed file that this server read or wrote before the edit: see **What `swg_write` checks** in the [MCP server section](#stale-write-guard-fs-mcp-server).
 
 ### Effect-ordering gate
 
@@ -1225,9 +1270,9 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 
 It's plain Python, so the same call drops into a LangGraph node, a CrewAI task, or a raw script unchanged.
 
-**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). One leg is not the same everywhere: only the HTTP route can report `content_claim_absent`, the case where the coordinator records no content claim for the artifact at all. The Python and MCP surfaces read a hash *comparison* rather than the coordinator's own record, so "the claim matches" and "there is no claim" reach them as one value. The inputs differ too. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
+**Three surfaces, one rule.** `gate()` is the Python spelling of the fence. `swg_gate` is the MCP one, and `POST /hooks/effect-fence` is the HTTP one, for any client that speaks neither. All three ask the same question, classify it with one branch table and answer from the same hold reasons, but they do not always reach the same reason for the same input. Those reasons are a wire vocabulary, published with each one's establisher and its own recovery in the [effect-fence contract](#effect-fence-over-http). All three hold with `content_claim_absent` when the coordinator records no content for the file, because nothing can then confirm that it is unchanged. A read that sends the file's hash records it, unless an edit of the file was already started or the coordinator keeps its state in Postgres ([when](#capturing-the-comparands)); a write through the coordinator always does. The inputs differ. `gate()` and `swg_gate` read the file at the effect boundary, so they hold a change made outside the coordinator. The HTTP route never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. And for a tracked path the coordinator holds no record of, the HTTP route holds `input_vanished`, while the verification read behind `gate()` and `swg_gate` registers the path at version 1 with the hash of the file as it is now, so they proceed for an input captured at version 1 even when the file changed after the capture, and hold `version_moved` for a later one ([#792](https://github.com/Cohexa-ai/agent-coherence/issues/792)).
 
-**Scope, honestly.** The gate *orders* effects, it does not roll them back: it fires pre-effect and never undoes one, so for an escaping effect there's a residual re-read→fire window it narrows but can't close. It's single-host and cooperative — the agent opts in. Both comparands are fail-closed: an unconfirmed version (degraded read) or an unconfirmed generation (a strict-mode deny, or a coordinator that reports no generation, such as one older than v0.14.0) HOLDs rather than firing. For a pure *write* effect, use `vol.write_cas_at(path, expected_version, content)` directly, which is the atomic, no-window path. Gating several mutually-consistent inputs at once is a [snapshot-session](#multi-artifact-snapshot-sessions) operation on the coordinator, not this single-input wrapper. Run it: `python -m examples.effect_gate.main` (offline, deterministic, no keys), or add `--baseline` to see the stale fire it catches; `python -m examples.gate_effect_ordering.main` adds the reclaimed-lease act (version unchanged, authority revoked, deploy held).
+**Scope, honestly.** The gate *orders* effects, it does not roll them back: it fires pre-effect and never undoes one, so for an escaping effect there's a residual re-read→fire window it narrows but can't close. It's single-host and cooperative — the agent opts in. Both comparands are fail-closed: an unconfirmed version (degraded read) or an unconfirmed generation (a strict-mode deny, or a coordinator that reports no generation or does not say whether it records the file's content, as every one older than v0.17.0) HOLDs rather than firing. For a pure *write* effect, use `vol.write_cas_at(path, expected_version, content)` directly, which is the atomic, no-window path. Gating several mutually-consistent inputs at once is a [snapshot-session](#multi-artifact-snapshot-sessions) operation on the coordinator, not this single-input wrapper. Run it: `python -m examples.effect_gate.main` (offline, deterministic, no keys), or add `--baseline` to see the stale fire it catches; `python -m examples.gate_effect_ordering.main` adds the reclaimed-lease act (version unchanged, authority revoked, deploy held).
 
 ### Snapshot sessions in short
 
@@ -1322,13 +1367,15 @@ agent-coherence-workspace status <checkpoint-id>     # (restore_tier, pin_state)
 agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 3 concluded with absorbed outcomes
 ```
 
-**Who may restore a checkpoint, and releasing its pins.** A checkpoint records who took it, and nothing checks a restore against that: often the point is that someone else restores it. To restrict who may, name a **receiver** when you take it — `wv.checkpoint(name, receiver=<their owner id>)`, or `receiver_session_id` on `POST /workspace/checkpoint` — and any other controller is refused `not_the_receiver`. With or without a receiver, the first controller to register a restore **claims** the checkpoint: any other controller is then refused `already_registered`, the claimant's own retries stay idempotent, and the claim is never released, so if that controller stops, resume with it or take a new checkpoint (which captures the workspace as it is now). A registration is also checked against the checkpoint itself: a path it does not describe (`not_a_checkpoint_member`) or bytes other than the captured ones (`fingerprint_mismatch`) are refused before anything changes. In-process, `restore()` checks the receiver and the claim before it writes anything and raises `CheckpointRegistrationRefused`; the CLI exits `2`. `wv.release_checkpoint(checkpoint_id)` drops the pins a checkpoint holds — keeping any S3 hold another checkpoint in the same registry still relies on — and leaves its manifest in place. It is one-way and Python-only, and each S3 member must first be re-declared on that versioner through the binding and key that placed its hold. More in the guide: [who may restore a checkpoint](#who-may-restore-a-checkpoint-and-what-its-registration-accepts) and [dropping a pin](#the-honesty-model-restore-tiers-and-pin-states).
+**Who may restore a checkpoint, and releasing its pins.** A checkpoint records who took it, and nothing checks a restore against that: often the point is that someone else restores it. To restrict who may, name a **receiver** when you take it — `wv.checkpoint(name, receiver=<their owner id>)`, or `receiver_session_id` on `POST /workspace/checkpoint` — and any other controller is refused `not_the_receiver`. With or without a receiver, the first controller to register a restore **claims** the checkpoint: any other controller is then refused `already_registered`, the claimant's own retries commit nothing twice, and the claim is never released, so if that controller stops, resume with it or take a new checkpoint (which captures the workspace as it is now). A registration is also checked against the checkpoint itself: a path it does not describe (`not_a_checkpoint_member`) or bytes other than the captured ones (`fingerprint_mismatch`) are refused before anything changes. In-process, `restore()` checks the receiver and the claim before it writes anything and raises `CheckpointRegistrationRefused`; the CLI exits `2`. `wv.release_checkpoint(checkpoint_id)` drops the pins a checkpoint holds — keeping any S3 hold another checkpoint in the same registry still relies on — and leaves its manifest in place. It is one-way and Python-only, and each S3 member must first be re-declared on that versioner through the binding and key that placed its hold. More in the guide: [who may restore a checkpoint](#who-may-restore-a-checkpoint-and-what-its-registration-accepts) and [dropping a pin](#the-honesty-model-restore-tiers-and-pin-states).
 
 **Scope, honestly.** Single-host coordinator — checkpoints, pins, and restore progress live in local coordinator state and make no cross-host claims. Restore is over **artifacts, never effects**: a file or an object comes back, a sent message does not. File members are detection-only (`no-arbiter`) — only a backend with a native conditional write arbitrates a racing foreign writer — and they ride coordinator retention, which offers no per-version hold: their tier stays `restorable-unpinned`, and a version that ages out surfaces as `target_lost` rather than restoring different content. Restore is a *forward* commit carrying old bytes: versions strictly increase, history is never rewritten. And a restore is **not a merge**: a member whose content moved after the capture is put back over, the later content is gone, and nothing on this path refuses that write. What you get is the record of it — per member, the version and the digest discarded, where the leg could read them — plus `restore --exit-nonzero-on-discarded-content` to make such a run exit non-zero after the fact. Exit `0` means no member ended in an absorbed outcome; it never meant nothing was overwritten. S3 members are captured and restored through the Python API, because their bindings carry credentials the CLI never holds. Run it: `python -m examples.workspace_versioning.main` (offline, deterministic, no keys), or add `--baseline` to see the loss first; `python -m examples.session_handoff.main` runs two sessions as separate processes that hand work over through a checkpoint and a restore, including the bounded `conflict` when the first is still writing. Full honesty model — tiers, pin states, the retention caveat, the exit-code contract: [guide § Workspace versioning & restore](#workspace-versioning--restore-workspaceversioner).
 
 ### Release status
 
-**`v0.17.1` released — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); on a host without `perl` or `flock(1)`, stop the plugin's Node coordinator first, since it runs without the workspace lock there. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+**`v0.18.0` released — `gate()` takes an idempotency key, gates hold on a file whose content was never recorded, and an agent no longer keeps reading content that has since changed.** `gate(..., idempotency_key=, payload_digest=)` returns the key's record, and runs the effect only under a durable record begun before it, so a retry under the same key is told what the key holds. `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it. `agent-coherence-action-lookback` counts past actions that fired after a declared input changed between decision and fire. Agents no longer keep reading, or building on, an old copy after a write raises, when threads share an agent, or after a workspace restore. A committed policy file is read only up to 64 KiB. The registry schema is unchanged; see [Upgrading from 0.17.1](#upgrading-from-0171).
+
+This builds on 0.17.1: **`v0.17.1` — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
 
 This builds on 0.17.0:
 
@@ -1370,6 +1417,9 @@ store.put(("planner", "planner", "scratch"), "draft", {...})
 
 This convention is required. Namespaces with fewer than two elements raise
 `ValueError`.
+
+The artifact id keeps each scope label and the key apart, so `("a:b",)` and
+`("a", "b")` are different scopes.
 
 ---
 
@@ -1524,6 +1574,13 @@ def safe_log(entry: dict) -> None:
 store = CCSStore(strategy="lazy", state_log=safe_log)
 ```
 
+A write that raises this way may have landed, so read the item before you decide
+whether to write it again. Reads can raise too while the callback keeps failing;
+once it works again, every agent's next read returns the registry's current value.
+The same holds for an exception in `content_audit_log`. If it was the first `put`
+of a `CCSStore` key, put it again even if the read shows it: `search()` and
+`list_namespaces()` list a key only after a `put` that returned.
+
 `state_log=None` (default) adds no overhead — the guard is a single `is not None` check.
 
 ### Callbacks run under the registry lock
@@ -1669,6 +1726,11 @@ The same `crash_recovery=` kwarg works on `LangGraphAdapter`, `CrewAIAdapter`,
 3. **Reclamation sweep.** The coordinator reclaims any M/E grant whose holder either:
    - has not heartbeated within `heartbeat_timeout_ticks`, or
    - has held the grant for at least `max_hold_ticks` (regardless of heartbeat).
+
+   A reclaim also drops that holder's cached copy, because the coordinator no
+   longer tells it about other agents' writes. Its next read or write of the
+   artifact fetches the current version first, which costs one fetch even when
+   nobody else has written.
 4. **Recovery after restart.** After a process restart or checkpoint reload, call
    `recover()` to invalidate the agent's stale local cache and re-seed its heartbeat:
    ```python
@@ -2470,6 +2532,44 @@ volume needs read permission on the root and on every directory on a file's
 path: one you may search but not list answers `PermissionError`. See
 [Coordinator state through a `CoherentVolume`](security.md#coordinator-state-through-a-coherentvolume).
 
+**A write keeps a file's permission bits.** Every write replaces the file with a
+new one, which gets the old one's read, write and execute bits before any
+content goes in. A script stays executable, a read-only file stays read-only
+and a file with mode `0600` keeps that mode. This holds for `write()`,
+`write_cas()`, `write_cas_at()`, `commit_if_basis()`, `atomic_publish()` and the
+MCP server's `swg_write` and `swg_write_cas`. A file that a write creates gets
+mode `0644` less the process's umask.
+
+A write also keeps the file's group and owner where the system allows it:
+
+- **Group.** A user can give a file only to a group they belong to. When the
+  group cannot be kept, the new file's group and everyone else get only the bits
+  that both had, so `0640` becomes `0600`.
+- **Owner.** Only a privileged process, such as root in a container, can keep
+  another user as the owner. Otherwise the new file belongs to the user who
+  wrote it, and a file with mode `0600` is then closed to its old owner.
+
+In a container, Linux shows every user or group of the host that has no number
+there as the same number, by default `65534` (`nobody`). A write never gives a
+file to that number: such an owner or group is kept only when the new file
+already shows it.
+
+A write does not keep access control lists, extended attributes, or the
+set-user-ID and set-group-ID bits. The new file gets the access control list
+that its directory gives to new files; on macOS, that list can allow more than
+the mode shows. On Linux, when the old file has an access control list, the
+group bits of its mode are the most that the list gives any named user or
+group, not what the file's own group has. After a write, the file's group gets
+those bits.
+
+A mode that someone changes while a write is under way can be lost. A read-only
+file is not protected from a write through a volume, because replacing a file
+needs write permission on its directory only. When the old mode cannot be read
+or set, the write fails as it does on any other disk error, and the file stays
+as it was. A compare-and-swap write or a publish may already be recorded by
+then: once the cause is fixed, recover as after a `CommitUnconfirmed` (see
+[When the coordinator does not answer](#when-the-coordinator-does-not-answer)).
+
 `write()` returns a `WriteResult` (from `ccs.adapters.coherent_volume`). Its
 `disk_differs` is `True` when the coordinator reported, as it admitted the
 write's grant request, that the file held bytes it had not recorded, and the
@@ -2843,7 +2943,7 @@ the client sends nothing because the coordinator it attached to has exited or
 been replaced (see
 [A client sends nothing to a coordinator that exited](#a-client-sends-nothing-to-a-coordinator-that-exited)),
 for example after that coordinator shut down after `idle_shutdown_sec` with no
-requests. Nothing the caller does can release those grants, and a
+authenticated requests. Nothing the caller does can release those grants, and a
 coordinator's sweep takes them back; a coordinator started since, even on the
 same port, keeps them until its sweep, so a refuse-mode peer waits for it.
 `close()` still raises as above when the connect times out, the name does not
@@ -3216,6 +3316,33 @@ coordinator on its store, which refuses it.
   they land, as before. Do not mix plain and compare-and-swap writes on one
   file there (see
   [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
+- **No effect-outcome record.** The Node coordinator does not serve
+  `/hooks/effect-begin`, `/hooks/effect-settle` or `/hooks/effect-record`, and
+  does not read `.coherence/effect-reconciler.json`. So `effect_begin`,
+  `effect_settle` and `get_effect_record` raise `EffectRecordUnsupported` on
+  the route's `404`, under either `on_error`: nothing ran, nothing was
+  recorded, and a retry gets the same answer. The volume stays attached and is
+  not counted degraded, and the MCP server's effect tools answer
+  `effect_record_unsupported`. The record needs this package's coordinator,
+  0.17.0 or later (see [Effect-outcome record](#effect-outcome-record)). A
+  plugin workspace runs the coordinator its first session chose: on a machine
+  with a usable Node runtime that is the Node coordinator, unless the Python
+  one was selected first or has already created the store. To select it, run
+  `agent-coherence-coordinator --check-store` at the repository root (the
+  main checkout's root, for a linked worktree) and, only while it answers
+  `fresh`, write `python` to `.coherence/coordinator_backend` there; see
+  "Selecting the backend" in the plugin README's
+  [Architecture](https://github.com/Cohexa-ai/agent-coherence-plugin#architecture)
+  section. This package's coordinator refuses a store the Node coordinator
+  created, and no tool converts one.
+- **No HTTP effect fence.** The Node coordinator does not implement
+  `POST /hooks/effect-fence` and answers it `404`, which a caller must treat
+  as a hold (see
+  [Anything that is not a verdict is a hold](#anything-that-is-not-a-verdict-is-a-hold)).
+  `gate()` and `swg_gate` do not use that route, and neither confirms a grant
+  there: the Node coordinator reports no ownership generation, so `gate()`
+  holds, and `swg_gate`, given the `null` `owner_generation` that `swg_read`
+  returns there, answers `missing_comparand`.
 - **`gate()` always holds.** The Node coordinator reports no ownership
   generation, so `gate()` can never confirm the grant leg and holds every time
   (see **Fail-closed comparands** under
@@ -3232,7 +3359,8 @@ connection, a reset, a listener that never answers, and an empty or unreadable
 reply, on every request that commits nothing. A coordinator that answers with a
 refusal, such as an HTTP `4xx` or a watchdog `degraded` body, raises the error
 it raised before, except that a refuse-mode `write()` raises `CoordinatorFailed`
-for the `unavailable` refusal. An HTTP `5xx` raises `CoordinatorFailed` on a request that
+for the `unavailable` refusal, and `get_effect_record()` raises it for a
+`degraded` body. An HTTP `5xx` raises `CoordinatorFailed` on a request that
 commits nothing and `CommitUnconfirmed` on a commit (next paragraph). Its
 `internal:` failure envelope, and the `5xx` on a request that commits nothing,
 are covered in
@@ -3329,7 +3457,9 @@ it never finds a coordinator started after the old one went away:
 
 A coordinator goes away when it is killed or crashes, when the session or
 process hosting it exits, or after `idle_shutdown_sec` (900 s by default) with
-no requests. During a graceful stop it answers `503` for a moment before it
+no authenticated requests. A request refused at the Host check (`403`) or for
+its key (`401`), such as one from a client still holding a key a rotation
+retired, does not keep it running. During a graceful stop it answers `503` for a moment before it
 stops listening. A commit in that moment raises `CommitUnconfirmed`, as on any
 `5xx`: re-read before retrying a compare-and-swap, and write the path again
 after a plain `write()`; any other request raises
@@ -3339,11 +3469,14 @@ nothing.
 `agent-coherence-coordinator --prepare-for-migration` stops the coordinator
 after a drain. Until the requests already under way finish, a few seconds at
 most, it refuses the commit of `write_cas`, `write_cas_at`, `atomic_publish`
-and `commit_if_basis` with `503` before any work runs. A strict commit raises
+and `commit_if_basis` with `503` before any work runs; the error reads
+`coordinator is stopping; it refused this request and recorded nothing. Retry once a coordinator serves this workspace again.`
+A strict commit raises
 `CommitUnconfirmed`, as on any `5xx`, but here nothing landed, and a re-read
 shows the file as it was. A retry meets the same `503` until the drain ends;
 then the coordinator stops and the call raises `CoordinatorUnreachable`. So do
-not retry in a tight loop: wait for the migration to finish, then build a new
+not retry in a tight loop: wait until a coordinator serves the workspace again,
+after the migration or key rotation the stop was for, then build a new
 `CoherentVolume`. During the drain a plain `write()` is refused at its grant
 request, with `CoordinatorFailed`, and writes nothing.
 Reads, and the post-edit of a `write()` already under way, are still answered.
@@ -3456,7 +3589,7 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, `RuntimeError`
 when it cannot read the hook secret or start a thread, and
 `BackendBindRefused` when it cannot serve from the store its environment
 selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
@@ -3507,25 +3640,52 @@ replaced. `SecretRotationRefused` leaves the old key in place:
 | `SecretRotationRefused.cause` | When |
 |---|---|
 | `coordinator_running` | a Python coordinator serves the workspace: in this process (stop it with `stop_coordinator(root)`), in a detached worker (`--prepare-for-migration`, once `ps -p <pid> -o command=` shows `-m ccs.cli.coherence_coordinator`), or in another program (close it). Also when a process holds the writer lock of `state.db` though `server.pid` names no coordinator |
-| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
+| `node_coordinator_running` | the Claude Code plugin's Node coordinator serves it, or wrote `server.pid` while the rotation held the lock: once `ps -p <pid> -o command=` shows its `coordinator.js`, stop it with `kill <pid>` |
 | `no_workspace_state` | the workspace has no `.coherence`: no coordinator has served it, and its first start writes a key |
-| `workspace_lock_unavailable` | the workspace lock could not be taken, `server.pid` was replaced while the rotation locked it or wrote the new key, or a check under the lock could not tell whether a coordinator serves |
+| `workspace_lock_unavailable` | the workspace lock could not be taken; `server.pid` was replaced while the rotation locked it or wrote the new key; `server.pid` was emptied, or written with lines that do not name the plugin's Node coordinator, while the rotation held the lock; or a check under the lock could not tell whether a coordinator serves |
 | `unsupported_platform` | the platform has no `flock`, so the rotation cannot keep a coordinator from starting while it writes |
 
-For a serving coordinator, `detail` names its pid and the stop; branch on
-`cause`, never on the text. A `.coherence` that is a link, or holds one,
-raises `CoherenceDirRefused`, and a failed write raises `OSError` with the old
-key still in place. Once the new key is renamed into place the rotation has
-happened. After that, a failed directory sync or a failed close of
-`server.pid` is logged as a warning, not raised. A `server.pid` replaced or
-removed while the rotation runs no longer excludes a start, so a coordinator
-could lock the new file and read the old key: the rotation checks that
-`server.pid` is still the file it locked on each side of the rename. Before
-the rename it refuses with `workspace_lock_unavailable`; after it, it raises
-`SecretRotationUnconfirmed` with the new key in place, since a coordinator
-that started meanwhile may still accept the old key: stop every coordinator
-for the workspace, then start one. It is not a `SecretRotationRefused`, and it
-carries `detail` but no `cause`.
+For a serving coordinator, `detail` names the step that stops it, with its
+pid where `server.pid` gives one; branch on `cause`, never on the text. A
+`.coherence` that is a link or not a directory, or that holds a link, FIFO,
+socket or device, raises `CoherenceDirRefused`, and a failed write raises
+`OSError` with the old key still in place. Once the new key is renamed into
+place the rotation has happened. After that, a failed directory sync or a
+failed close of `server.pid` is logged as a warning, not raised. A
+`server.pid` replaced or removed while the rotation runs no longer excludes
+a start, so a coordinator could lock the new file and read the old key. A
+coordinator that runs without the lock, as the plugin's Node coordinator can,
+writes its lines into the very file the rotation locked and emptied. So on
+each side of the rename the rotation checks that `server.pid` is still that
+file and still empty. Before the rename it refuses with the old key in
+place: with `node_coordinator_running` when the lines name the plugin's Node
+coordinator, otherwise with `workspace_lock_unavailable`, as it does when it
+cannot read the file. After the rename it raises `SecretRotationUnconfirmed`
+with the new key in place, also when it cannot read the file, since a
+coordinator that started meanwhile may still accept the old key: stop every
+coordinator for the workspace, then start one. `SecretRotationUnconfirmed`
+is not a `SecretRotationRefused`, and it carries `detail` but no `cause`.
+Before it empties `server.pid`, the rotation reads it again: lines a
+coordinator without the lock published since the rotation checked that no
+coordinator serves make it refuse rather than be erased, and an already empty
+file is left alone, so the checks around the rename still see a later write.
+Two writes by such a coordinator are not seen: one that lands between that read and the emptying of lines a stopped
+coordinator left, and one made only after the check that follows the
+rename.
+
+Code of yours that runs during a rotation can still raise out of it, before
+or after the rename: a signal handler (the one that raises
+`KeyboardInterrupt` among them), an audit hook, or your logging setup (a
+filter, a handler or a record factory) while the rotation logs a warning. So
+can a `MemoryError` or `RecursionError`. Once the rotation has opened
+`server.pid`, the warning about a failed close of it comes last, so an
+exception raised from it replaces the one the rotation was raising,
+`SecretRotationRefused` and `SecretRotationUnconfirmed` included. A `None`
+return or `SecretRotationUnconfirmed` says the key was replaced, and
+`SecretRotationRefused` or `CoherenceDirRefused` says it was not; any other
+exception says neither. After one, stop every coordinator for the workspace
+and rotate again.
+
 `agent-coherence-coordinator --rotate-secret` prints the refusal, or that it
 could not confirm the rotation, on one line and exits `2`; outside a git
 repository it exits `1`. Neither the command nor
@@ -3537,7 +3697,8 @@ and a substrate session read it when they attach: reopen them after the
 restart. A backup of `.coherence` holds the key it was taken with, so restoring
 one brings that key back; rotate again after the restore. See
 [security.md](security.md#who-the-coordinator-can-tell-apart) for the plugin's
-coordinator on a host without `perl` or `flock(1)`.
+coordinator off macOS, which can run without the workspace lock even where
+`perl` or `flock(1)` is installed.
 
 ### `.coherence` must be a real directory
 
@@ -3661,9 +3822,10 @@ holds the workspace lock, the `flock` every Python coordinator holds on
 | No file, or a file it cannot read | sends the request: it cannot tell, so an attached client keeps working (for a `backend=node` file, only while its pid runs) |
 | A link, or anything but a pid file (a directory, a file over 4096 bytes) | sends nothing |
 
-The plugin's Node coordinator writes `backend=node` in its pid file and runs
-without the lock where it cannot take one (no flock helper, or a file system
-that refuses it); for that file the client checks that the pid still runs, also
+The plugin's Node coordinator writes `backend=node` in its pid file and can
+run without the lock where it cannot take one (off macOS, when neither `perl`
+nor `flock(1)` takes it for it, or on a file system that refuses it); for that
+file the client checks that the pid still runs, also
 once the coordinator has removed the file at its stop. Where `fcntl` does not
 exist the lock cannot be probed, and the request goes.
 
@@ -3741,7 +3903,7 @@ check times out (see [When the registry is busy](#when-the-registry-is-busy)).
 |---|---|
 | The coordinator answered with a JSON object, a refusal included | that answer, as before |
 | The coordinator answered `200` with its failure envelope, `{"ok": false, "reason": "internal: <type>"}`: its handler raised before deciding, as when its store stayed locked past its wait | the advisory |
-| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping or draining for a migration (`503`) | the advisory |
+| HTTP `5xx`: every handler busy, a failure inside the coordinator (`500`), a coordinator stopping, or draining before it stops (`503`) | the advisory |
 | The connection was reset or closed early, the answer was cut short, no answer came within the client's timeout, or the coordinator never accepted the connection | the advisory |
 | Nothing listens on the port (the connection is refused) | `{}` |
 | No coordinator is known, or one is shown gone, before anything is sent | `{}` |
@@ -3838,7 +4000,9 @@ script. The volume checks a content hash at both boundaries:
 - **Write boundary (on by default).** If a managed file's on-disk bytes changed
   out-of-band since this volume last read or wrote them, `write()` raises
   `StaleView` instead of clobbering the foreign edit. Recover with `reacquire()`:
-  fresh read → re-derive → re-write.
+  fresh read → re-derive → re-write. A file that the process may not read cannot
+  be checked: `write()` replaces it without `StaleView` even if it changed, while
+  `write_cas()` and `write_cas_at()` raise `PermissionError`.
 - **Read boundary (opt-in).** With `on_stale_read="raise"`, re-reading a managed
   file whose bytes changed out-of-band raises `StaleView` instead of returning
   bytes the rest of your state wasn't computed from. In strict mode the
@@ -3861,7 +4025,10 @@ and `gate()` and `swg_gate`, which read the file, hold it as `split_pair` (see
 [Hold reasons](#hold-reasons--the-published-vocabulary)).
 
 A refusal from another session's commit still reaching disk clears on its own:
-read again, retrying for up to about a minute. Until that commit lands, or the
+read again, retrying for up to about a minute, with no `reacquire()`, which drops
+every hold and can return the old content. Once the commit has landed, `read()`
+can be refused with another message, because this volume's view is no longer
+current: then call `reacquire()` and read again. Until that commit lands, or the
 minute passes, a plain `write()` of the file raises `CommitLanding`; a
 coordinator without that refusal admits the write, and the commit overwrites
 it when it lands. Only a refusal that outlasts the minute means the bytes on
@@ -4478,9 +4645,10 @@ From Postgres back to SQLite:
 Effect-outcome records stay in the store that took them, and nothing copies
 them either way. After a switch, a key begun on the old store has no record on
 the new one, so a begin of a key whose effect may already have fired is
-admitted there. Before you switch, settle every key that is still `unknown`
-(see [Effect-outcome record](#effect-outcome-record)), and after it, begin no
-key the old store holds.
+admitted there. Before you switch, settle each key that is still `unknown`
+once the worker that began it is known to have stopped (see
+[Settling a key `rejected`](#settling-a-key-rejected)), and after it, begin
+no key the old store holds.
 
 With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
 MCP server and `SubstrateCoordinatorSession` refuse to join a running
@@ -4598,7 +4766,7 @@ Each agent builds its own `SubstrateCoordinatorSession` over the same workspace 
 
 `CoherentObject` (S3) wraps the same way and shares `read`, `cas_write` and `reconcile_after_unknown` with `CoherentRow`; its token is the object ETag, captured from the `put_object` response (never computed).
 
-Below `commit()`, each binding's own compare-and-set, `cas_write`, returns a typed result: `CasWritten` (a win, with the new token), `CasConflict` (no write landed) or `CasUnknown` (unconfirmed; reconcile before anything else). It is the substrate leg that `commit()` runs under the coordinator, so calling it directly bypasses the coordinator: a winning bare `cas_write` on an artifact that agents share through a session is a foreign write, which wedges that artifact for every agent (see [Honest scope](#honest-scope)). Agents keep using `commit()`, whose conflict is `CasVersionConflict` and carries no substrate token.
+Below `commit()`, each binding's own compare-and-set, `cas_write`, returns a typed result: `CasWritten` (a win, with the new token), `CasConflict` (no write landed) or `CasUnknown` (unconfirmed; reconcile before anything else). On S3, an error answered to a PUT that boto3 had already resent, and a 5xx other than 501 and 507, are `CasUnknown`: neither says whether the first PUT landed. On Postgres, a lock or statement timeout, a deadlock and a serialization failure are `CasConflict`: the server rolled the write back. It is the substrate leg that `commit()` runs under the coordinator, so calling it directly bypasses the coordinator: a winning bare `cas_write` on an artifact that agents share through a session is a foreign write, which wedges that artifact for every agent in strict mode (see [Honest scope](#honest-scope)). Agents keep using `commit()`, whose conflict is `CasVersionConflict` and carries no substrate token. `commit()` raises that only when nothing of that commit was written. Once the substrate may hold the write, it raises `CommitUnconfirmed` instead: if the message says `The change is made`, do not make it again; otherwise `reacquire()` and look for your change before each further try, and if it is not there, make it again only if no other writer can have undone it. A row or object that is gone by then is a `ViewWedged` that says `the operand is absent`. [After a `CommitUnconfirmed`](usage/byo-substrate.md#after-a-commitunconfirmed) gives the steps.
 
 A `CasConflict` carries `current_token`, a token the binding read after the refusal, for logs and diagnostics. `CoherentRow` reports the row version a read finds after the refused `UPDATE`; `CoherentObject` reports `None`, since an S3 412, 409 or 404 response carries no current ETag. `None` means the binding could not report one, never "unchanged": the row may be gone or carry an unusable version, the read may fail, or it may return the version you lost with, which is not reported. It is a report only. Never pass it back as `expected_token`: it arrives without the bytes it describes, and another write may land after it. Recover with a fresh `read()` (bytes and token from one read), re-derive, and retry.
 
@@ -4619,14 +4787,14 @@ A declarative manifest binds each artifact to a substrate + connection + tier, a
 ### Least-privilege (provision the substrate down to what the binding needs)
 
 - **Postgres** — a dedicated, login-limited **non-owner** role granted only `SELECT, UPDATE` on the one table (no `ALTER` / `TRIGGER` / `DELETE` / re-grant, `NOSUPERUSER NOCREATEDB NOCREATEROLE`), plus an **owner-managed** `BEFORE INSERT/UPDATE` trigger that mints `version := OLD.version + 1` from the *stored* prior — so a client that supplies its own `NEW.version` cannot forge it. `CoherentRow.provisioning_sql(...)` emits (never executes) both.
-- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only and explicit denies (no `s3:*`, no `s3:DeleteObject`), plus an **owner-managed** bucket policy that *requires* conditional writes (`Deny s3:PutObject` when `Null s3:if-match true`, with the `s3:ObjectCreationOperation` multipart exemption). The functions `conditional_write_bucket_policy(...)` and `least_privilege_iam_policy(...)` in `ccs.adapters.coherent_object` emit the verified shape.
+- **S3** — an IAM policy scoped to the exact key/prefix ARN with `s3:GetObject` + `s3:PutObject` only (no `s3:*`) and explicit denies for object deletes and for replacing or removing the bucket policy, plus an **owner-managed** bucket policy that, on the covered keys, refuses a whole-object write sending neither `If-Match` nor `If-None-Match`, and any browser-form (POST) upload. The binding's own writes always send one of the two headers. The functions `least_privilege_iam_policy(...)` and `conditional_write_bucket_policy(...)` in `ccs.adapters.coherent_object` emit both (never apply them). The shapes follow AWS's documented condition keys and operators, and the project's tests check them against a model of AWS's condition rules, not a live bucket. AWS S3 only. Scope the bucket policy to a `prefix/*` and merge it into the bucket's existing policy: the [walkthrough](usage/byo-substrate.md#provision-the-bucket-down-to-what-the-binding-needs) lists what it refuses and what it does not cover, and gives the apply steps and a two-command check.
 
 ### Honest scope
 
 - **The read-generation fence over a substrate is a roadmap item, not shipped.** v1 OCC writers ride the fence's admit-on-absent path + the version-CAS. Nothing in these bindings claims the fence.
-- **`native-CAS`, with the timeout asterisk.** The substrate CAS prevents the concurrent single-host lost update on the token axis; an unconfirmed substrate write is reconverged inside `commit()` by a token-identity re-read, but a coordinator timeout *after* a durable substrate write is not, and registry↔substrate agreement is a *detectable signal*, not a held guarantee (see the coordinator-behind bullet below).
+- **`native-CAS`, with the timeout asterisk.** The substrate CAS prevents the concurrent single-host lost update on the token axis; an unconfirmed substrate write is reconverged inside `commit()` by a token-identity re-read, unless another write has followed it by then, but a coordinator timeout *after* a durable substrate write is not, and registry↔substrate agreement is a *detectable signal*, not a held guarantee (see the coordinator-behind bullet below).
 - **Single-host, subtractive.** When the substrate is itself distributed (S3, managed Postgres), the no-lost-update guarantee is the *substrate's* and is identical with or without this layer; the adapter's contribution (invalidation, uniformity) is single-host. Never run the S3 CAS loop through a Multi-Region Access Point / cross-Region replica, and never place agents on two hosts against one distributed substrate.
-- **Coordinator-behind-substrate wedges the artifact.** If a writer's substrate write lands but the coordinator never records its version bump (the process dies between the two legs, or the bump is lost or refused), or a foreign write moves the substrate, every agent's next binding-mediated read of that artifact raises `ViewWedged`, and so does every read or commit after `reacquire()`, across coordinator restarts. It fails closed — no commit through the binding lands on stale bytes — but no binding call clears it yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)).
+- **Coordinator-behind-substrate wedges the artifact.** If a writer's substrate write lands but the coordinator never records its version bump (the process dies between the two legs, or the bump is lost or refused), or a foreign write moves the substrate, every agent's next binding-mediated read of that artifact, if it is in strict mode, raises `ViewWedged`, and so does every read or commit after `reacquire()`, across coordinator restarts. It fails closed — no commit through the binding lands on stale bytes — but no binding call clears it yet ([#240](https://github.com/Cohexa-ai/agent-coherence/issues/240)). Under a warn policy neither case is reported.
 - **Keys are matched exactly, from releases newer than 0.15.0.** A `SubstrateCoordinatorSession`, the coordinator client inside `CoordinatedSubstrate`, sends each key with `"name_kind": "key"`, so a coordinator newer than 0.15.0 (or the Claude Code plugin's Node coordinator after plugin 0.6.0) keeps it exactly as sent: `ws-42` and `WS-42` stay two artifacts even where the workspace disk folds case. A session from 0.15.0 or earlier sends no such field, so such a coordinator keys its keys as file names: two keys that differ only by `./` or a repeated `/`, or, on a disk that folds names, by case or Unicode form, share one record there, which gives spurious conflicts, never a lost write. A record an older coordinator created carries no kind, so a key spelled like an existing workspace file is treated as that file (see [One file, many spellings](#one-file-many-spellings)).
 - **More backends are demand-gated, not shipped.** A Letta vendor-memory sidecar is a post-v1 candidate: Letta exposes no atomic conditional-write token, so a binding could only *detect* a sequential stale write via a client-held content shadow, not prevent a concurrent one — it would be a `detect-only` tier and lands only when a concrete need pulls it in.
 
@@ -4698,7 +4866,7 @@ Each member's leg rides its own backend's arbitration: S3 legs are a native cond
 
 ### Who may restore a checkpoint, and what its registration accepts
 
-After the member legs, a restore *registers* its written file members with the coordinator (`POST /workspace/restore/register`, or `CoordinatorService.register_workspace_restore` in-process): each member's artifact moves forward to the captured fingerprint and peers holding it are invalidated. That step is checked before it resolves or mints anything, and every refusal carries a typed `reason`:
+After the member legs, a restore *registers* its written file members with the coordinator (`POST /workspace/restore/register`, or `CoordinatorService.register_workspace_restore` in-process): each member's artifact moves forward to the captured fingerprint and peers holding it are invalidated. A member whose recorded content already is the captured one, because the change the restore undid was made outside the coordinator, is skipped: its version does not move, and the restore ends the reads of it instead, as described below. That step is checked before it resolves or mints anything, and every refusal carries a typed `reason`:
 
 | `reason` | When |
 |---|---|
@@ -4707,11 +4875,30 @@ After the member legs, a restore *registers* its written file members with the c
 | `not_the_receiver` | the checkpoint names a receiver and this controller is not it |
 | `already_registered` | another controller registered this checkpoint first. The refusal does not say who |
 
+**Who is told that a file was put back.** A session that read a file before a restore wrote it holds content that is gone, so its read ends, whether or not the file's version moves. In strict mode its next edit is refused until it reads the file again. In warn mode nothing is refused, and its next read of the file carries the warning, as after any other session's commit; a session that edits first is not warned. What to know about it:
+
+- Every session holding the file is asked to read it again, including one that read only the captured content, because the coordinator does not know which content a session read. A restore that finds the file already right ends no read. One whose write is refused has ended them already. A session that reads the old bytes in the instant they are being replaced can keep that read if the restore's process stops in that same instant.
+- A session whose edit was already admitted when the restore ran keeps its claim, because its bytes may be landing. If that edit was built on the undone content, the restore does not stop it. A session with two edits of one file open at once is an exception where the first has committed the captured content itself: the restore then ends the claim of the second, and its commit is refused, in warn mode too.
+- A write that is checked by version alone still succeeds where the version did not move, even when it was built on the undone content: for example `POST /hooks/post-edit-cas`, `/session/commit`, `/session/commit_all`, `/basis/commit` for a member that names no `content_hash`, or a warn-mode `write_cas_at` or `swg_write_cas`.
+- Where the coordinator has other content on record than the checkpoint's, the registration's commit is what ends the reads. That is so when the undone change was committed through the coordinator, or when a session's read of the changed file was the first to record its content. The reads stay if that commit does not happen:
+  - The registration is refused, usually `other_holder`. Running the restore again does not send it again, so send it yourself once the other session has finished. Name only the files that still hold the captured content. A file the other session has saved since would be recorded with content it no longer holds, and strict mode would then refuse to let anyone read it.
+  - The run stopped after writing the file and before recording it. The resumed run finds the file right and does not register it.
+  - The member ended `held_unconfirmed` or `target_lost` after its bytes had landed. Such a member is not registered.
+- A restore can tell only the coordinator it runs against. The `agent-coherence-workspace` command keeps a database of its own and tells no running coordinator.
+
 **The owner is provenance, not permission.** A checkpoint records who took it (`owner`), and nothing checks a restore against that: the point of a checkpoint is often that someone else restores it. To restrict who may, name a **receiver** when you take it — `WorkspaceVersioner.checkpoint(name, receiver=<their owner id>)`, or `receiver_session_id` on `POST /workspace/checkpoint`. Without one, any controller may register it, as before.
 
-**The first registration claims the checkpoint.** Once a controller registers a checkpoint, a registration by any other controller is refused `already_registered`, while the same controller's retries stay idempotent and come back with `retry_of_own_registration: true` — so "I registered this" and "someone else did" never look alike. The claim is kept even when the registration's commit is refused (a live holder, a fenced controller), so the same controller re-drives and no one takes the checkpoint over mid-retry. The claim is never released, transferred or timed out. A controller that claims a checkpoint and then stops (its process dies, its session ends, or a fence it cannot clear keeps refusing its commit) leaves the checkpoint registrable by no one else: a resume under a different identity, such as a new session over HTTP or a versioner with another owner in-process, is refused `already_registered`. Resume with the same controller where you can. Otherwise take a new checkpoint, knowing what it cannot do: it captures the workspace as it is now, including any members the stopped restore already wrote, so it neither registers those bytes nor brings back the state the claimed checkpoint captured. `GET /workspace/checkpoints` shows `receiver` and `registered_by` on a checkpoint that has them; a key is absent when it is unset (no receiver named, nobody registered yet), and `retry_of_own_registration` likewise appears only when true. In-process, `WorkspaceVersioner.restore` checks both before it writes anything and raises `CheckpointRegistrationRefused`; a rival claiming the checkpoint while a restore is already running is caught at registration instead, and that restore concludes with its registration `refused`. A restore that had nothing to register (every member converged, or only deletes and S3 members) still claims the checkpoint, so another owner's restore of it is refused the same way.
+**The first registration claims the checkpoint.** Once a controller registers a checkpoint, a registration by any other controller is refused `already_registered`, while the same controller's retries commit nothing twice and come back with `retry_of_own_registration: true` — so "I registered this" and "someone else did" never look alike. The claim is kept even when the registration's commit is refused (a live holder, a fenced controller), so the same controller re-drives and no one takes the checkpoint over mid-retry. The claim is never released, transferred or timed out. A controller that claims a checkpoint and then stops (its process dies, its session ends, or a fence it cannot clear keeps refusing its commit) leaves the checkpoint registrable by no one else: a resume under a different identity, such as a new session over HTTP or a versioner with another owner in-process, is refused `already_registered`. Resume with the same controller where you can. Otherwise take a new checkpoint, knowing what it cannot do: it captures the workspace as it is now, including any members the stopped restore already wrote, so it neither registers those bytes nor brings back the state the claimed checkpoint captured. `GET /workspace/checkpoints` shows `receiver` and `registered_by` on a checkpoint that has them; a key is absent when it is unset (no receiver named, nobody registered yet), and `retry_of_own_registration` likewise appears only when true. In-process, `WorkspaceVersioner.restore` checks both before it writes anything and raises `CheckpointRegistrationRefused`; a rival claiming the checkpoint while a restore is already running is caught at registration instead, and that restore concludes with its registration `refused`. A restore that had nothing to register (every member converged, or only deletes and S3 members) still claims the checkpoint, so another owner's restore of it is refused the same way.
 
 **The restore's progress is gated the same way.** `POST /workspace/restore/status` and `POST /workspace/restore/member` — where a restore records its status and each member's outcome, deletes included — refuse a session the checkpoint excludes with the same `not_the_receiver` / `already_registered` envelope (`{ok: false, reason, detail, member_paths: []}`), so no other session can conclude a checkpoint or record its members restored ahead of its receiver. These two routes make no claim; only a registration does.
+
+**If you write the files yourself and drive these routes over HTTP**, the coordinator learns of a write only when you report it. Register every file you wrote, once its bytes are on disk and while it still holds them. When you resume a restore that stopped, register every file it may have written, including the ones it had recorded and the ones whose content you now find right.
+
+- Registering a file ends the reads it has at that moment, your own included. Where the coordinator has other content on record, the registration's commit ends them; otherwise it moves no version and ends them directly. A request sent twice can ask the readers to read once more.
+- Recording a member `restored`, `held_unconfirmed` or `target_lost` ends the reads as well, but only where the coordinator has the captured content on record, or none. It does not replace the registration.
+- Registering a member already recorded `restored` ends no read unless it commits, because the record has ended them. If you record outcomes, record each file again whenever you restore the checkpoint or resume a stopped restore of it. A client that does not need the outcomes can register alone.
+- A member recorded `restored` because you deleted its file ends no read.
+- The registration's `invalidated` counts the reads that the registration itself ended.
 
 **How far this holds.** Over HTTP the controller is derived from the request's `session_id`, so the receiver binding is as strong as that identity: when the receiver's session has claimed a [caller principal](#caller-principal), a register naming it must present that principal; when it has not, anyone holding the workspace secret can name it. In-process, the controller is whatever the caller passes. This separates writers that follow the protocol; it is not a security boundary.
 
@@ -4762,7 +4949,7 @@ Exit codes:
 
 **S3 members and the CLI.** S3 object members are captured and restored via the Python API shown above — their bindings carry credentials the CLI cannot (and should not) reconstruct. `restore` on a checkpoint with pending S3 members refuses cleanly and points you at the Python API; `status` and `list` still render those members honestly.
 
-**The HTTP surface.** The coordinator serves the workspace verbs over local HTTP — `POST /workspace/checkpoint`, `GET /workspace/checkpoints`, `POST /workspace/restore/status`, `POST /workspace/restore/member`, and `POST /workspace/restore/register` — the same routes the Python API and the CLI ride. Pin orchestration has no HTTP route by design: pins are placed and released through the Python API only — `pin_checkpoint` and `release_checkpoint`, described above — because the substrate bindings that hold them carry your credentials, and credentials never belong on the coordinator's wire.
+**The HTTP surface.** The coordinator serves the workspace verbs over local HTTP — `POST /workspace/checkpoint`, `GET /workspace/checkpoints`, `POST /workspace/restore/status`, `POST /workspace/restore/member`, and `POST /workspace/restore/register`. The Python API and the CLI do the same work in-process. Pin orchestration has no HTTP route by design: pins are placed and released through the Python API only — `pin_checkpoint` and `release_checkpoint`, described above — because the substrate bindings that hold them carry your credentials, and credentials never belong on the coordinator's wire.
 
 ### Try it
 
@@ -4828,7 +5015,7 @@ result.value  # the holder's post-resume answer
 - Single-host coordinator: checkpoints, pins, and restore progress live in local coordinator state and make no cross-host claims.
 - Restore is over **artifacts, never effects** — files and objects come back; a sent message does not.
 - File members are detection-only (`no-arbiter`); only backends with a native conditional write arbitrate. And restore is a **forward** commit carrying old bytes — versions strictly increase, history is never rewritten.
-- Restoring file members while a live coordinator session is running bypasses that session's grants — the session learns of the change on its next read, not before. The CLI warns when it detects a live coordinator; it does not refuse.
+- Restoring with the `agent-coherence-workspace` command while a coordinator is running bypasses its sessions' grants: they keep their reads, and may not be told at their next read either. Have them read the restored files again. Strict mode refuses that read where the coordinator has other content on record, until a session commits the file, so restore against that coordinator instead where you can. The command warns when it detects a live coordinator; it does not refuse.
 - Torn-cut detection has a tail window: a write landing in the final instants between the quiescence check and the manifest persisting can go undetected. And run one restore at a time: restores from different versioners are not ordered against each other ([two restores at once](#restore-one-conditional-leg-per-member-and-it-always-concludes)).
 
 ## Multi-artifact snapshot sessions
@@ -5045,16 +5232,34 @@ snapshot, so the pair always describes the same state.
   caller principal valid. Only a Claude Code hook read, which sends none of
   `want_owner_generation`, `verify_only`, `name_kind` and `want_registration`,
   is admitted after one deny; see [After a strict-mode stale deny](#after-a-strict-mode-stale-deny).
-- **Make a hashed pre-read the file's first touch.** The coordinator records a
-  file's content claim from the hash on the pre-read that first registers the
-  file. A file first registered some other way holds no claim: by a pre-read
-  with no hash, by a Bash command that reads it in a Claude Code session, by an
-  edit before the file's first commit, or by a `/session/begin` read set that
-  names it. For such a file the fence holds with `content_claim_absent`. A later
-  read does not record a claim, even one that sends the hash; a commit through
-  the coordinator records one, and it moves the version. That costs every other
-  reader of the file: their captures go stale and each has to capture again (on
-  a strict-mode file, under a new `agent_id`).
+- **Send the hash on the pre-read.** The coordinator records a file's content
+  claim from the hash on the pre-read that first registers the file. A file
+  first registered some other way holds no claim yet: by a pre-read with no
+  hash, by a Bash command that reads it in a Claude Code session, by an edit
+  before the file's first commit, or by a `/session/begin` read set that names
+  it. The next admitted pre-read that sends the hash records one, at the version
+  the file has, so that same answer is enough to fence with. A claim, once
+  recorded, is replaced only by a commit. No pre-read records one:
+  - once the coordinator has admitted an edit of the file, by any session,
+    yours included. An edit that is open, or that ended without a commit, can
+    leave part of itself on disk. An edit it did not admit is a change made
+    outside the coordinator, and it cannot tell one that an older coordinator
+    (before 0.14.1) admitted and that ended without a commit;
+  - when it sends `verify_only`;
+  - for a file first registered with 64 `f` characters as its hash, or when it
+    sends that placeholder itself. It is no content's hash, and only a commit
+    replaces it;
+  - on a record that was merged at coordinator start from two
+    [spellings of one file](#one-file-many-spellings) with no content recorded;
+  - on a coordinator that
+    [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), or
+    one older than this release. There, make a hashed pre-read the file's first
+    touch: only the pre-read that first registers the file records a claim.
+
+  For such a file the fence holds with `content_claim_absent` until it has a
+  claim: a commit through the coordinator records one, and it moves the version.
+  That costs every other reader of the file: their captures go stale and each
+  has to capture again (on a strict-mode file, under a new `agent_id`).
 - **Optionally, claim a [caller principal](#caller-principal)** if you want the
   fence to refuse a request that names your session without your principal,
   such as one carrying a copied session id. Then send the
@@ -5113,9 +5318,12 @@ of `read_denied`.
 
 Each reason names who established it — the **coordinator**, from state only it
 can see, or the **caller**, from state only *it* can see — and each has its own
-recovery. They are not interchangeable: "re-read your bytes" and "call an
-operator" are different answers, and telling them apart is why some of these
-reasons exist.
+recovery. They are not interchangeable: "re-read your bytes", "write the file
+once" and "call an operator" are different answers, and telling them apart is
+why some of these reasons exist. After a refused `swg_gate`, follow its
+`next_step` instead of the last column: a `swg_reacquire` ends the reads of
+every other file the decision used (see the two `stale_view` rows of `swg_gate`
+in [What `swg_write_cas` and `swg_read` answer](#stale-write-guard-fs-mcp-server)).
 
 | `reason` | Established by | What it means | How you clear it |
 |---|---|---|---|
@@ -5124,10 +5332,10 @@ reasons exist.
 | `read_denied` | the coordinator | it refused the re-validate read outright — this view is invalid (strict mode; on a strict-mode workspace this is how a reclaim usually surfaces) | reacquire, take a fresh read, re-decide, re-gate |
 | `grant_reclaimed` | the coordinator | both generations are confirmed and they differ: a sweep reclaimed the grant the decision was read under, while the version never moved | reacquire, re-decide, re-gate |
 | `grant_preempted` | the coordinator | neither comparand moved, yet the re-validate read was served without a standing grant — a peer's write-claim acquire took the grant with no commit behind it yet | reacquire. A bare re-ask holds again: the fence does not re-grant on the read it checks with |
-| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | prevent it: make a hashed pre-read the file's first touch (see [Capturing the comparands](#capturing-the-comparands)). Once a file has no claim, a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
+| `content_claim_absent` | the coordinator | it records no content claim for this artifact at all, so it cannot vouch that the bytes in hand are the content at the version it reports | send the hash on the pre-read: an admitted one records the claim, unless an edit of the file was already started through the coordinator, or the coordinator keeps its state in Postgres or is older than this release: those two record it only on the pre-read that first registers the file (see [Capturing the comparands](#capturing-the-comparands)). There a re-read does not add one. A commit through the coordinator does (`/hooks/pre-edit`, then `/hooks/post-edit` with the bytes' hash), but it moves the version: capture the comparands again before you re-gate, and every other reader of the file has to capture again too. If a session is still editing the file, wait for its commit instead: a write of yours takes the file from that edit. In Python, `reacquire()`, check that the bytes it returns are what the file should hold, `write()` them once, then read, re-decide and re-gate; over MCP, follow the deny's `next_step`. **Not an operator's problem** — this reason exists so this case stops arriving as `generation_unconfirmed` |
 | `input_vanished` | **the coordinator or the caller** — see below | there is no establishable current state for the input | re-establish the input, then re-gate |
 | `version_unconfirmed` | the coordinator | it resolved no version at all: a degraded read, or one of the two degraded arms above | restore the coordinator's health, then re-gate. A re-read will not clear it |
-| `generation_unconfirmed` | **the coordinator or the caller** — see below | the residual bucket: no confirmed ownership generation | reacquire and re-gate **first** — that clears the recoverable forms. A hold that survives a *successful* reacquire is the last one: check the coordinator's version and restart it |
+| `generation_unconfirmed` | **the coordinator or the caller** — see below | the residual bucket: no confirmed ownership generation | reacquire and re-gate **first**, for up to about a minute — that clears the recoverable forms, a peer's compare-and-swap commit whose bytes are still landing among them. Do not write the file before that: the write can replace that commit. If it still holds after that, the bytes on disk may be an edit the coordinator never saw: check that they are what the file should hold, write them once through the coordinator, then read, re-decide and re-gate. A hold that survives that too is a coordinator too old to answer: check its version and restart it on the installed one |
 
 **`input_vanished` has two establishers, and both are in the contract.** They
 mean the same thing — there is no establishable current state for the input —
@@ -5154,10 +5362,15 @@ and they are established from opposite sides:
 `expected_generation: null` — its own read confirmed no generation. The
 coordinator establishes it when it cannot confirm one now: a degraded read, an
 out-of-band edit it could not confirm, or a coordinator too old to report
-generations at all. The bucket is deliberately *not* a clean
-permanent-versus-transient signal, which is why the recovery is retry-first and
-persistence across a *successful* reacquire is the signal that a person is
-needed.
+generations at all. `gate()` and `check_fence()` also hold here on a coordinator
+that reports a generation but does not say whether it records the file's content,
+which is every one from v0.14.0 to v0.16.x: they cannot tell a file with no
+recorded content from one whose bytes match. There `swg_read` answers
+`owner_generation` `null`, and `swg_gate` refuses that with `missing_comparand`
+instead. The bucket is deliberately *not* a clean
+permanent-versus-transient signal, which is why the recovery is retry-first.
+Persistence across about a minute of *successful* reacquires and then one checked
+write is the signal that a person is needed.
 
 **Which reason you get when several apply.** The legs are evaluated in a fixed
 order and the first match is the answer: `input_vanished`,
@@ -5185,12 +5398,14 @@ read still gets `proceed`. To catch it, hash the file again just before the
 call and compare that hash with the one you read (see
 [Capturing the comparands](#capturing-the-comparands)).
 
-One leg is not the same on each, and it matters: **only the HTTP route can
-answer `content_claim_absent`.** The Python and MCP surfaces read a
-*comparison* from the coordinator rather than its recorded hash, so "the claim
-matches" and "there is no claim at all" arrive there as one value, and they
-assume a claim exists. If your effect matters enough to fence, that is the leg
-to ask for over HTTP, together with the re-hash check above.
+All three answer `content_claim_absent` for a file the coordinator records no
+content for. The HTTP route reads the coordinator's record. `gate()` and
+`swg_gate` learn it from their own read, whose answer names the ownership
+generation and a `null` `registration` for such a file. That read compares and
+records nothing. The read you decided from, `gate()`'s first one or your
+`swg_read`, sends the file's hash and has recorded the content where it could
+([when](#capturing-the-comparands)), so only the other files hold. Before this
+release they treated such a file as unchanged and proceeded, whatever it held.
 
 The coordinator keeps advisory counts of how many fence calls it answered and
 how many of those held, as instrumentation for whoever runs it. They are
@@ -5361,7 +5576,8 @@ only hold: it raises, in both `on_error` modes, checked in this order:
 5. a `null` registration: `CoherenceError` saying the coordinator holds no
    content for the file yet. Reading again does not change that. A commit of
    the file through the coordinator (`write()`, `write_cas` or `write_cas_at`)
-   records its content, and a read after that commit records the member.
+   records its content, and a read after that commit records the member. If
+   another session is editing the file, wait for its commit instead of writing.
 
 The bytes become the volume's foreign-edit baseline only once every check
 passed. `read_with_version` and `read_with_version_generation` are unchanged.
@@ -5433,7 +5649,7 @@ What the hash does not cover:
   `EffectBasisMember` raises `TypeError`. Drop it first with
   `dataclasses.replace(member, content_hash=None)`.
 - **A hash recorded in uppercase or with a trailing newline matches no
-  member.** The first `/hooks/pre-read` of a path, `/hooks/post-edit`,
+  member.** The `/hooks/pre-read` that records a path's content, `/hooks/post-edit`,
   `/hooks/post-edit-cas` and `/workspace/restore/register` accept such a hash
   and record it as sent, while a member names 64 lowercase hex characters. A
   member naming the hash of those bytes holds with
@@ -5520,15 +5736,16 @@ a hold.
 | `reason` | What it means | `recovery` | What to do |
 |---|---|---|---|
 | `basis_member_unmanaged` | the coordinator's policy does not track the path now (HTTP and `CoherentVolume` only) | `rederive` | track the path again (see [track and untrack](#status-track-and-untrack-commands)) or leave it out of the inputs, then read again and redo the work |
-| `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name | `rederive` | read the input again and redo the work |
+| `basis_member_replaced` | the path no longer names the record that was read: the registration differs, the version is below the recorded one, or, in process, the record read now carries another name, or is gone and another record carries its name. Also when the member carries the registration of a read whose bytes were not the content recorded for that version | `rederive` | read the input again and redo the work. While the input holds an edit made outside the coordinator, commit that content through the coordinator or undo the edit first |
 | `input_vanished` | there is no record for the path (in process, for the registration): it was never read through the coordinator, or it is gone | `rederive` | read the input through the coordinator, then redo the work |
 | `version_moved` | a commit moved the version since the read, a byte-identical re-save included | `rederive` | read the input again and redo the work |
 | `basis_member_content_differs` | the member names a content hash, and the hash the coordinator records at that version is a different one | `rederive` | read the input again and redo the work; see [Naming the content hash of what you read](#naming-the-content-hash-of-what-you-read) |
-| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with | `rederive` | leave the hash out for that input, or have its writers record one when they commit, then read again and redo the work |
+| `content_claim_absent` | the member names a content hash, and the coordinator records no hash for the path to compare it with | `rederive` | read the input again with a pre-read that sends its hash, as `read_for_basis` does, which records it [where it can](#capturing-the-comparands), and redo the work. Where it cannot, have its writers record one when they commit, then read again and redo the work, or leave the hash out for that input: then a change made outside the coordinator is not compared |
 | `version_unconfirmed` | nothing was compared: the coordinator could not take its locks in time, its watchdog answered, or its handler failed | `retry` | send the same request again later |
 
 `rederive` means an input moved: read the inputs again, redo the work, and
-record a new basis. Checking the same basis again never clears it. `retry`
+record a new basis. Checking the same basis again does not clear it, except a
+`content_claim_absent` after a read has recorded the hash the member names. `retry`
 means nothing is known to have moved, so the same request may succeed later.
 The closed set of reasons is `BASIS_HOLD_REASONS` in `ccs.core.exceptions`,
 and the map from reason to class is `BASIS_RECOVERY` in `ccs.core.basis`.
@@ -5748,7 +5965,7 @@ The `400` answer is `{"error": "<text>"}`, naming what to fix:
 **Caller principal.** `/basis/check` is accept-class and `/basis/commit` is
 require-class, like `/hooks/post-edit-cas` (see
 [What is checked, and where](#what-is-checked-and-where)). `/basis/commit` is
-refused with `503` while the coordinator drains for a migration, as the other
+refused with `503` while the coordinator drains before it stops, as the other
 commit routes are; `/basis/check` is still answered.
 
 **Deadlines.** The service and registry locks are taken with a deadline half a
@@ -5779,11 +5996,15 @@ Every admitted answer that reports a version carries the key, at the top level:
 a first read, a fresh read, and a stale-read warning, whose version is
 `summary.current_version`. Its value is the registration, or `null` when no
 record backs the version or the record holds no content (see
-[What the basis check does not do](#what-the-basis-check-does-not-do)). It is
-absent from a strict-mode deny, from the answer for an untracked or vanished
-path, and from a `degraded` answer. So a missing key on an admitted answer that
-reports a version means only that the coordinator does not serve the basis
-check. A pre-read without `want_registration` is answered exactly as before.
+[What the basis check does not do](#what-the-basis-check-does-not-do)). When
+the `content_hash` you sent is not the hash of the content recorded for that
+version, the value is a new registration that names no record: a basis check or
+commit that passes it holds with `basis_member_replaced`, and an effect begin
+that passes it is refused `effect_basis_stale`. The key is absent from a
+strict-mode deny, from the answer for an untracked or vanished path, and from a
+`degraded` answer. So a missing key on an admitted answer that reports a
+version means only that the coordinator does not serve the basis check. A
+pre-read without `want_registration` is answered exactly as before.
 
 Record `{path, version, registration}` only when the answer is admitted,
 reports a version, carries a `registration` that is not `null`, and does not
@@ -5810,7 +6031,7 @@ reads a pre-read that sends the field alone as a hook read. Send
 | a byte-identical re-save | hold `version_moved` | hold `version_moved` | hold `version_moved` |
 | a member names a content hash the coordinator does not record | hold `basis_member_content_differs`, or `content_claim_absent` when it records none | the same holds | the same holds |
 | a member built by hand with no registration | `ValueError`: required in process | compared by version and any hash it names | compared by version and any hash it names |
-| tracked and seen, but no content recorded yet | n/a | the pre-read reports `"registration": null`; a member built by hand is compared by version | `read_for_basis` raises until a commit records content |
+| tracked and seen, but no content recorded yet | n/a | a pre-read that sends the hash records it [where it can](#capturing-the-comparands); otherwise it reports `"registration": null`, and a member built by hand is compared by version | `read_for_basis` sends the hash; where that cannot record it, it raises until a commit does |
 | version `0` in a member | `ValueError` | `400` | `ValueError` before sending |
 | another agent holds a member EXCLUSIVE or MODIFIED | not consulted | not consulted | not consulted |
 | the registry lock is not won in time | `RegistryLockTimeout`, when a `deadline` was passed | hold `version_unconfirmed` within the handler deadline | hold `version_unconfirmed` |
@@ -5886,10 +6107,12 @@ hold; the figures do not include the wait for the locks.
 - **A file the coordinator holds no content for cannot be recorded.** A file
   first registered without a hash (a pre-read with no hash, a Bash command that
   reads it in a Claude Code session, an edit before the file's first commit, or
-  a `/session/begin` read set that names it) has no content claim, so the
-  pre-read reports `"registration": null` and `read_for_basis` raises. A commit
-  of the file through the coordinator records its content; reading again does
-  not.
+  a `/session/begin` read set that names it) has no content claim. A read that
+  sends the hash, as `read_for_basis` does, records one
+  [where it can](#capturing-the-comparands). Where it cannot, for example after
+  an edit that ended without a commit, the pre-read reports
+  `"registration": null` and `read_for_basis` raises. Then a commit of the file
+  through the coordinator records its content; reading again does not.
 - **A member built by hand with no registration is compared by version and
   any hash it names**, over HTTP and on `CoherentVolume`, so a path deleted and
   registered again at the same version passes it unless the member names the
@@ -5968,8 +6191,9 @@ import uuid
 from ccs.core.basis import EffectBasisMember
 from ccs.core.types import EffectBeginAdmitted
 
-# Derived from a name the caller keeps across its own restarts; never uuid4() per process.
-INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer")
+# One worker slot, used by one process at a time; each worker running at once
+# takes its own slot name. Kept across the worker's restarts; never uuid4() per process.
+INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer/slot-1")
 
 key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
 payload = json.dumps({"invoice": "0042", "amount": 1200, "currency": "EUR"}, sort_keys=True)
@@ -5987,7 +6211,8 @@ if not isinstance(begun, EffectBeginAdmitted):
 if not begun.durable:
     raise RuntimeError("not firing: this registry forgets the key when the process ends")
 
-# A timeout or a crash from here on leaves the key unknown: reconcile, then settle.
+# A timeout or a crash from here on leaves the key unknown, and a call that timed out
+# may still land: reconcile, and settle as #settling-a-key-rejected in this guide says.
 charge = provider.charge(payload, idempotency_key=key)
 proof = json.dumps({"charge_id": charge.id, "status": charge.status}, sort_keys=True)
 store_proof(key, proof)  # your own record of the outcome; the library never sees it
@@ -6063,7 +6288,8 @@ record. Nothing was written, and the effect must not run on any refusal.
 `settled_at` (wall-clock epoch seconds). It stores `caller` as `settled_by`
 and `evidence_digest`, a SHA-256 you compute over your own proof of the
 outcome (see [Evidence](#evidence)). Both outcomes need one: for `rejected` it
-is the digest of your proof that the effect was not applied. Who may settle is
+is the digest of your proof that the effect was not applied and cannot still
+be (see [Settling a key `rejected`](#settling-a-key-rejected)). Who may settle is
 set by the coordinator: while it names a reconciler, only the reconciler may
 (see [Naming a reconciler](#naming-a-reconciler)); while it names none, only
 the key's owner may. Its refusals are checked in this order and write
@@ -6089,23 +6315,26 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it, then settle the key as its owner, or as the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (another attempt of the owner may hold the key) |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it. Settle the key only if you are the identity that began it, or the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (a paused or slow worker, or a call already sent, can still make it happen; see [Settling a key `rejected`](#settling-a-key-rejected)). A caller that did not begin the key leaves it to its owner, and acts as that identity only once the owner is known to have stopped (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
 | `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
-| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
-| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh |
+| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect, or the same one with other payload bytes | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
+| `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). From a `CoherentVolume` or over HTTP, it is also the answer when the begin can tell that the read behind a member returned bytes that are not the content of the version it names: the member carries the registration that read reported, or it carries none and the same volume or session read it (see [From a `CoherentVolume`](#from-a-coherentvolume) for what a begin does not see). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh. While an input holds an edit made outside the coordinator, reading it again does not help: commit that content through the coordinator or undo the edit first |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
-| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | settle with the identity that began the key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
-| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent |
-| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input |
+| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent. When the state is not the one you sent, do not settle again: another process settled the key and may have fired again under a new key, so reconcile by hand |
+| `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input, but when it is a `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted and the effect can fire twice (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
 **A stuck `unknown` key.** A key stays `unknown` until it is settled: by its
 owner, or by the reconciler while one is named. Nothing times it out, and this
 release has no call that lists or releases such keys. Reconcile it: learn from
-the provider whether the effect happened. If it did, settle `confirmed`. If it
-did not, settle `rejected`, and begin the next attempt under a new key.
+the provider whether the effect happened. If it did, settle `confirmed`.
+Settle `rejected` only if it did not happen and cannot still happen, as
+[Settling a key `rejected`](#settling-a-key-rejected) says, and only then
+begin the next attempt under a new key. When you cannot tell, leave the key
+`unknown` and do not fire the effect under this key or any other.
 
 ### The record over HTTP
 
@@ -6138,9 +6367,26 @@ begin or settle wrote nothing.
   that session, so a session claims one before its first call. A request
   without one is answered `400` with `reason` `caller_principal_absent`,
   whether or not the session has claimed one, before anything is read.
+  Every process or subagent that posts as one `session_id` is one owner, and
+  the record cannot tell them apart, so give each worker that begins keys
+  while another runs a session of its own (see
+  [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
 - **A basis path is looked up as a read names it.** Each member's `path` goes
   through the coordinator's request-name check, so a spelling that names the
   same tracked file finds its record. An untracked path is a `400`.
+- **Build a member only from a pre-read that confirmed the bytes.** Send the
+  hash of the bytes you read as `content_hash`, and build no member from a
+  strict-mode deny, a `degraded` answer, or one that flags
+  `"hash_differs": true` (at the top level of a fresh answer, under `summary`
+  on a stale one). A flagged answer still reports a version and an
+  `owner_generation`. When your hash is not the hash of the recorded content, a
+  begin that names them is refused `effect_basis_stale`: from any session when
+  it passes the `registration` that answer reported, and without one only from
+  the session that read. The coordinator keeps the second in memory until that
+  session, once refused, reads the recorded content again, and loses it when it
+  restarts, so ask for the registration and pass it. A read that sent no
+  `content_hash` was compared with nothing, and a begin that names it is
+  admitted.
 - **A refused input is a `400`**: `{"error", "reason": "effect_input_invalid",
   "input"}`, where `input` names the field and the text never repeats its
   value. The bounds are those of [Input bounds](#input-bounds).
@@ -6158,7 +6404,8 @@ begin or settle wrote nothing.
   `effect_outcome_unknown`: the key stays `unknown` until it is settled.
 - **A registry that keeps no effect records** answers
   `{"ok": false, "reason": "effect_record_unsupported"}` on all three.
-- **During a migration drain** begin and settle are refused with `503`, and
+- **While the coordinator drains before it stops** begin and settle are
+  refused with `503`, and
   the record is still read.
 - **Size.** A begin's body may be up to 1 MiB, which 64 members at the longest
   path fit in; every other route keeps the usual limit.
@@ -6182,14 +6429,64 @@ owner generation as well, read with
 and build
 `EffectBasisMember(path, version, owner_generation=generation, registration=volume.last_read_registration)`;
 `last_read_registration` is `None` when the coordinator reported no
-registration for that read, and the member then names none. The volume names
-each member's path as its reads name it, from its root and through any link,
-so a member built from the path you read reaches the row that read reached,
-and the record names the file. Links are followed when the begin is sent, not
-when the read ran: a link retargeted since the read names another file, which
-only a member carrying its registration tells apart, so pass the registration,
-or build the member with `read_for_basis`, whose member names the file its
-read reached. A refusal's `stale_members` hold each member as you passed it.
+registration for that read, and the member then names none. When `generation`
+is `None`, build no member from that read: the bytes may not be the content of
+the version it returned. `reacquire()` and read again, or use
+`read_for_basis`, which refuses such a read. While the file holds an edit made
+outside the coordinator, reading again does not help: commit that content
+through the volume, for example with `write`, or undo the edit, then read
+again.
+
+**A begin refuses a read of other bytes.** When the bytes a read returned were
+not the content of its version, `last_read_registration` is a registration that
+names no record, and a begin that passes it is refused `effect_basis_stale`,
+from this volume or another one. For a member with no registration, only the
+volume that read can tell: it remembers the version, and its begins refuse that
+version until, once refused, it reads the recorded content again. So a volume
+that read other bytes and later the right ones can refuse a sound member once;
+read again and begin again. A begin does not see these cases:
+
+- a member with no registration that another volume or process passes;
+- a member that carries the registration of another read: pass the one the same
+  read reported;
+- a file the coordinator holds no content for, whose reads it cannot compare
+  (see [What the basis check does not do](#what-the-basis-check-does-not-do));
+- bytes that came from anywhere but this volume's reads.
+
+To have the bytes themselves compared, check them just before the begin, with
+the hash of the bytes the decision used, and begin only on `proceed`:
+
+```python
+import hashlib
+
+from ccs.core.basis import BasisMember, EffectBasisMember
+
+data, version, generation = volume.read_with_version_generation(path, want_registration=True)
+registration = volume.last_read_registration
+...  # decide from data
+used = BasisMember(path, version, registration, content_hash=hashlib.sha256(data).hexdigest())
+if volume.check_basis([used]).answer == "proceed":
+    member = EffectBasisMember(path, version, owner_generation=generation, registration=registration)
+    outcome = volume.effect_begin(key, payload_digest=payload_digest, basis_members=[member])
+```
+
+The check also holds for a file with no recorded content, which the begin alone
+accepts; `gate()` and `swg_gate` hold it too. The begin then
+refuses a version that moved after the check. Because the check compared the
+bytes, a `proceed` also settles a read whose `generation` is `None`: the rule to
+build no member from it is for a begin without this check. Here `path` must be
+the file's own path from the volume's root, since `check_basis`, unlike a read
+or a begin, follows no link and takes no absolute path; the member
+`read_for_basis` returns already names the file so.
+
+The volume names each member's path as its reads name it, from its root and
+through any link, so a member built from the path you read reaches the row that
+read reached, and the record names the file. Links are followed when the begin
+is sent, not when the read ran: a link retargeted since the read names another
+file, which only a member carrying its registration tells apart, so pass the
+registration, or build the member with `read_for_basis`, whose member names the
+file its read reached. A refusal's `stale_members` hold each member as you
+passed it.
 A member path that leaves the volume's root, runs into a link that loops, or
 holds a character no file name can (a NUL, a lone surrogate) is refused with
 `EffectInputInvalid` naming `basis` before anything is sent. The owner is
@@ -6212,22 +6509,77 @@ settle, and in both `on_error` modes it raises:
 
 Each volume is a session of its own, which ends with it. A key a volume began
 and did not settle before its process stopped is settled only by a named
-reconciler.
+reconciler. Every thread or task that calls one volume acts as that one
+owner, so any of them can settle a key another began. Give each worker that
+may begin keys while another runs its own `CoherentVolume` (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
 
 ### The owner must outlive the caller's process
 
 While no reconciler is named, only the identity that began a key can settle
 it. Pass as `caller` an identity the caller can present again after its own
-restart: derive it from a name the caller keeps, such as
-`uuid.uuid5(namespace, name)`, or `session_to_agent_id(session_id)` (see
+restart: derive it from a name for one worker slot, such as
+`uuid.uuid5(namespace, name)` with a name like `invoicer/slot-1`, or
+`session_to_agent_id(session_id)` (see
 [Naming the successor](#naming-the-successor)) for a session id that outlives
 the restart, or read back one it stored. Never mint one per process with
 `uuid.uuid4()`. A caller that does cannot settle, after a crash, the keys its
-earlier process began. To settle the keys of a worker that died, name a
-reconciler (see [Naming a reconciler](#naming-a-reconciler)): it settles any
-key, whoever began it. Without one, since this release has no way to release
-them, those keys stay `unknown` for good. Only UUIDs are stored, and a settle
-compares them in constant time.
+earlier process began.
+
+**One identity that begins keys is used by one process at a time.** Two
+processes running at once under one identity settle each other's keys, and
+the record cannot tell them apart: one of them can settle `rejected`, after a
+lookup that found nothing yet, a key the other is still firing. A restarted
+worker takes the identity back only once the earlier process is known to have
+stopped, such as its supervisor seeing it exit: never a silence, a missed
+heartbeat or a timeout. So a slot name names one worker, not a role or a pool,
+and each worker that runs while another does takes its own slot name. The rule
+holds while a reconciler is named too.
+
+**When a job reaches a second worker** while the first is still running,
+paused or slow, as when a queue delivers the job again, the second worker
+begins under its own identity and the same key. The key names the effect,
+never the worker, so its begin is refused while the first worker's key is
+`unknown`.
+Every worker derives the key of each retry the same way too, from the effect
+and the retry's number, never from the worker or at random, so two workers
+retrying one job reach one key. The effect's first key carries no retry
+number, the first retry adds `/2`, as in `billing/invoice-0042/charge/2`, and
+the next adds `/3` in its place. Only once the effect's latest key is settled
+`rejected` does a retry take a new key, so the number never follows a queue's
+delivery count or a worker's own attempts: a job delivered again starts from
+the effect's first key.
+Choose a new effect's first key of at most 250 bytes, so that its retry keys
+fit the 255-byte limit. Never shorten a key already in use: the shorter key is
+another key, so its begin is admitted and the effect can fire twice. A retry
+key that does not fit is refused `effect_input_invalid`: report it, and do not
+shorten it either.
+
+A worker restarted under its slot identity settles the keys its earlier
+process began, once that process is known to have stopped. To settle the keys
+of a worker known to have stopped whose identity nothing can present again,
+such as one minted per process with `uuid.uuid4()` or the session of a volume
+or an MCP server, name a reconciler (see
+[Naming a reconciler](#naming-a-reconciler)): it settles any key, whoever
+began it, as [Settling a key `rejected`](#settling-a-key-rejected) says.
+Without one, since this release has no way to release them, those keys stay
+`unknown` for good. Only UUIDs are stored, and a settle compares them in
+constant time.
+
+### Settling a key `rejected`
+
+Settle a key `rejected` only when its effect did not happen and cannot still
+happen. A lookup that finds nothing is proof only when no process that may
+still fire the key is running and no call already sent can still land. A
+worker that is paused or slow, a job still in a queue and a provider that
+applies a call late can each still make the effect happen. A `rejected`
+settle is what lets the next attempt begin under a new key, so a wrong one
+fires the effect twice. The rule holds for the key's owner and for a
+reconciler alike.
+
+When you cannot tell, leave the key `unknown`, do not fire the effect under
+this key or any other, and escalate: report the key to someone who can find
+out.
 
 ### Naming a reconciler
 
@@ -6237,13 +6589,21 @@ whoever began it. Every other settle is refused `effect_reconciler_only`, the
 key's owner included, so an agent session can no longer mark its own effect
 `confirmed` or `rejected`. The reconciler, a process you run apart from the
 workers, looks each `unknown` key up with the provider and settles it,
-including the keys of workers that died before they settled. While none is
-named, each key's owner settles it.
+including the keys of workers known to have stopped before they settled. A
+key on its list may belong to a worker that is still running, paused or slow,
+so it settles `rejected` only as
+[Settling a key `rejected`](#settling-a-key-rejected) says: a key's
+`begun_at` age and a worker's silence are not evidence that the worker has
+stopped. While none is named, each key's owner settles it.
 
 That has a cost. While a reconciler is named, a worker cannot record its own
 success: every key it begins stays `unknown` until the reconciler settles it.
 No call lists the keys in `unknown`, so the reconciler needs its own list of
-the keys to look at, such as one each worker appends to before it begins.
+the keys to look at, such as one each worker appends to before it begins,
+naming the key and the worker. A worker may add a second entry for a key once
+it will never fire it, saying it never sent the call or that the provider
+declined it for good: that entry is evidence that this worker cannot still
+fire the key, which the reconciler weighs with its own lookup.
 
 **The coordinator reads the reconciler from `.coherence/effect-reconciler.json`
 at every start**, and from nowhere else. No environment variable, flag or
@@ -6265,7 +6625,10 @@ settings would then decide who may settle. To name one:
    `.coherence/effect-reconciler.json`.
 3. Restart the coordinator so that it reads the file:
    `agent-coherence-coordinator --prepare-for-migration` stops it, releasing
-   every write grant, and the next start reads the file.
+   every write grant, and the next start reads the file. The stop cuts off every
+   attached `CoherentVolume` and MCP server for good, so restart those servers
+   and build those volumes again; the reconciler settles the keys they left
+   `unknown`.
 4. Check that `agent-coherence-status --json` shows
    `"effect_reconciler_named": true`. Every `/status` view carries that flag,
    and none names the identity.
@@ -6393,7 +6756,8 @@ outcome, such as the provider's record of the charge, deployment or message,
 and pass `evidence_digest`, the SHA-256 you compute over it as 64 lowercase
 hex digits. For `rejected`, the proof is a positive answer that the effect was
 not applied, such as the provider reporting no charge under your key, never
-the absence of an answer. The store keeps the digest and the identity that
+the absence of an answer, and it is proof only once nothing can still fire the
+key (see [Settling a key `rejected`](#settling-a-key-rejected)). The store keeps the digest and the identity that
 settled (`settled_by`), never the proof, and never checks one against the
 other: keep the proof where you can produce it again, and its digest in the
 record tells you whether a proof you hold is the one the settle named. Keep
@@ -7609,8 +7973,9 @@ from this session to that successor made at the version it held (its
 transfer again and do not withdraw to start over. For the other three, the
 record's status says whether the verb landed (`completed`, `declined`,
 `withdrawn`); while the handoff is still live, sending the verb again is safe,
-since a repeat changes nothing once it has landed. It is not the generic
-`read_then_retry`: once the successor has written the path, reading it and
+since a repeat changes nothing once it has landed. It is not the
+`read_then_retry` of `swg_write_cas`: once the successor has written the path,
+reading it and
 transferring again is a second handoff at the new version. The server's instructions and every one of these
 tools' descriptions say that a transfer fences the giver and does not reserve
 the path.
@@ -7767,7 +8132,7 @@ refused because of it.
   coordinator. The Claude Code plugin's Node coordinator answers them `404`,
   keeps no transfer records and answers `session-stop` as before, and the
   [handoff commands](#handoff-commands) exit `4` against it. The routes
-  keep answering while the coordinator drains for a backend migration.
+  keep answering while the coordinator drains before it stops.
 - **One model with both the hooks and the MCP server is two sessions,** and a
   handoff fences only the one that gave it. See
   [From the MCP server](#from-the-mcp-server).
@@ -8097,7 +8462,7 @@ keeps none of them. A refuse-mode `CoherentVolume` types each answer for you; se
 | Node coordinator: another agent has held the path EXCLUSIVE or MODIFIED for 1800 s or more | the plain admit, with no collision warning: the coordinator reclaims that grant in the same decision (see **On the Node coordinator**) | none | proceed |
 | no other agent holds the path EXCLUSIVE or MODIFIED | the admit an ordinary `pre-edit` gets, but never with a collision warning: the decision displaced nobody, even when a holder let go just before it | as for an ordinary `pre-edit` | proceed |
 | Node coordinator: the grant is made, and only delivering the caller's queued notices finds the store busy | the admit, without the notices, which stay queued for the caller's next answer | none | proceed |
-| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping or draining for a migration), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
+| anything else: a `503` (the coordinator's queue or handler slots are full, or it is stopping, or draining before it stops), an `internal:` failure ([details](#when-the-coordinator-answers-with-a-failure)), which a busy store can also cause on the Python coordinator (`internal: OperationalError`), an `ok: false` whose `reason` is prose, any other non-2xx status, no answer at all, or `{"ok": true, "degraded": true}`, which an older coordinator answers on a timeout because it never reads `if_unheld` | as for an ordinary `pre-edit` | as for an ordinary `pre-edit` | treat it as a refusal and back off; after no answer at all, then release (see the client rules) |
 | a Claude Code hook client sends it, this package's or the plugin's Node hook client in plugin 0.8.0 and later, in a workspace whose `.coherence/hook_on_held` holds `refuse` | any row above | as in that row | lets the edit go ahead on an admit; passes the strict deny and the `handed_off` deny to Claude Code unchanged; turns `other_holder` into a deny naming the holder; denies on every other answer and on no answer, and sends no release (see [Refusing a held strict file in Claude Code sessions](#refusing-a-held-strict-file-in-claude-code-sessions)) |
 
 **When the path comes free.** The refusal carries no retry hint because none
@@ -8694,20 +9059,20 @@ holds instead of taking it (see **Refuse mode** below); unset, empty or
 
 | Tool | What it does |
 |---|---|
-| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Retry `swg_reacquire` + `swg_read` for up to about a minute first, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it, so `swg_write` the reacquired content to record it. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it with the version in a `swg_effect_begin` basis |
-| `swg_write` | Guarded write — a stale view or foreign edit returns a typed `stale_view` deny with `recover: reacquire`, never a silent overwrite. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
-| `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one |
+| `swg_read` | Tracked read — registers the agent's view of the file. If the bytes on disk are not what the coordinator recorded, the read returns a `stale_view` deny with no version. Wait about a second and `swg_read` again, for up to about a minute, with no `swg_reacquire`, since a peer's commit may still be reaching disk; if it stays denied past that, the bytes on disk were never recorded (an out-of-band edit, a commit whose disk write failed, or a write whose commit did not reach the coordinator), and reading again does not clear it: `swg_reacquire` the path and `swg_write` what it returns, or your change merged into it, to record it. Two such reads are not denied: one within about 5 seconds of this session's own commit of the file, and one of a tracked file that is not managed. They return the bytes and the recorded version with `owner_generation` `null`, which `swg_gate` and `swg_effect_begin` refuse. When the path has a [handoff](#from-the-mcp-server) record, the result carries its `handoff` key. When the coordinator reports the registration of the record the version was read from, the result carries it as `registration`: pass it, with the version and `owner_generation`, in a `swg_effect_begin` basis |
+| `swg_write` | Guarded write — a file that changed since this server last read or wrote it returns a typed `stale_view` deny with `recover: reacquire`, not a silent overwrite. Some writes are not checked: see **What `swg_write` checks** below. On a path this session handed off, a `handed_off` deny with `recover: stop_and_report`. In refuse mode, a path another agent holds gets an `other_holder` deny with `recover: wait_then_reacquire` and nothing is written, and a success carries `opted_in`. On this package's coordinator, in either mode, a path whose last compare-and-swap commit by another session has not reached disk yet gets a `commit_landing` deny with `recover: read_then_merge`, and nothing is written. The write keeps its write grant afterwards, until `swg_release`. Every answer is listed under **What `swg_write` answers** below |
+| `swg_reacquire` | Recovery after a deny — clears the stale view + mandatory fresh read. It drops every hold this session has, the write grant on every path, not only this one. `swg_gate` then refuses every other file read before it, by any caller of the server, until that file is read again |
 | `swg_release` | Gives back this session's write grant on one path and keeps every other hold, in either mode. Answers `released: true` when a grant went back and `released: false` when this session had none recorded there, with nothing sent; neither says the path is free. See **Giving a path back** below |
-| `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does |
-| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands) |
+| `swg_write_cas` | Single-shot version-checked write for concurrent same-key contention. The ninth conflict in a row on one path answers `cas_exhausted`, and a file that cannot be read cleanly `view_wedged`: see **What `swg_write_cas` and `swg_read` answer** below. On a file outside `SWG_MANAGED` it does not see an edit made outside the server, and at version `0` it checks nothing. A win that completed or overtook a live handoff says which, in `handoff`; on a path this session handed off, the same `handed_off` deny as `swg_write`. A call that reaches the coordinator drops every hold this session has, as `swg_reacquire` does, and ends the reads `swg_gate` relies on in the same way |
+| `swg_gate` | Effect fence — re-checks the `(version, owner_generation)` pair from your `swg_read` right before an irreversible external action (a webhook, a deploy, an opened PR), and denies if the value moved OR the grant it was read under was reclaimed OR a peer's write-claim preempted it (which moves neither comparand — the fence also re-checks that the grant still stands). It also denies, with `hold_cause` `content_claim_absent` and `retryable: false`, when the coordinator records no content for the file and your `swg_read` could not record it, for example because an edit of the file ended without a commit: only a commit records it then, and the deny's `next_step` says how to do that safely. A `swg_reacquire` or `swg_write_cas` by any caller of the server ends the other files' reads too. After any other deny, read every file the decision used again, not one at a time: see the two `stale_view` rows of `swg_gate` below |
 | `swg_status` | Three-state coordination health: `on` / `off` / `unknown`, plus this session's `principal_claim`, its `session_agent_id` (the id another session names to hand it a path), the coordinator's two caller-principal counters, its `registry_schema_version` (the schema version of its store; `null` when the coordinator is unreachable, which `coordinator` `unknown` shows, or when its answer carries no such field, as a coordinator built before the field does), and each path's handoff record. `per_path` is `null`, not `{}`, when the coordinator's `/status` answer carries no list of tracked paths, as a [degraded](#when-the-registry-is-busy) answer does when its registry was busy; the text result then says `per_path=unavailable`. Retry shortly and do not read it as nothing tracked. With `coordinator` `unknown`, `per_path` is `{}` and says nothing about what is tracked. It also reports the server's mode as `on_held`, the paths this session holds for writing as `held`, and on each `per_path` entry someone holds for writing, `holder_agent_id` and `held_by`; see **Who holds a path** below. `guards_commit_landing` is `true` when the coordinator refuses a `swg_write` made while another session's compare-and-swap commit of the file is still reaching disk, `false` when it lets that write through, as the Claude Code plugin's coordinator does, and `null` when the server could not tell as it attached; never read `null` as `false`. The text result ends its second line with `guards_commit_landing=true`, `false` or `unknown` (for `null`) |
 | `swg_transfer` | Hands this session's claim on one or more paths to another session, named by that session's `session_agent_id`; see [From the MCP server](#from-the-mcp-server) |
 | `swg_accept` | As the successor, accepts a handoff without writing the path |
 | `swg_decline` | As the successor, declines a handoff; the giver may write the path again |
 | `swg_withdraw` | As the giver, withdraws a handoff, on the user's or host's explicit instruction only |
-| `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation` and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
+| `swg_effect_begin` | Records an effect's key before the agent fires it: `key`, `payload` (the exact text the effect will send, as text, which the server hashes) and `basis` (each input the decision read, as `swg_read` returned it: `path`, `version`, `owner_generation`, which a begin refuses when it is `null` or left out, and `registration`). Answers `key`, `state` and `durable`; any refusal is a typed deny. See **Effect tools** below |
 | `swg_effect_settle` | Records the outcome the agent found: `key`, `settled_as` (`confirmed` or `rejected`) and `evidence` (the proof of the outcome, as text, which the server hashes). Answers `key` and `state`. While the workspace names a reconciler, it stays listed and every call is refused `effect_reconciler_only` |
-| `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop, and it is the only surface that can answer the no-content-claim leg. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
+| `POST /hooks/effect-fence` | **Not a tool. It is the HTTP sibling of `swg_gate`.** The coordinator answers the fence question for any client that can make an HTTP request, with no MCP and no Python in the loop. It never reads the file. It compares the content hash you send with the coordinator's record, so a change made outside the coordinator since your read still gets `proceed`. To catch it, hash the file again just before the call and compare that hash with the one you read. See [Effect fence over HTTP](#effect-fence-over-http) |
 
 Denials are machine-readable: an agent parses the typed payload (for example
 `reason: stale_view`, `recover: reacquire`) and self-heals instead of retrying
@@ -8737,40 +9102,90 @@ keep.
 
 **Effect tools: `swg_effect_begin` and `swg_effect_settle`.** They keep an
 [effect-outcome record](#effect-outcome-record) for an action the agent
-dispatches: begin before it, settle once its outcome is known. Both are
-listed on every server, whether or not the workspace names a reconciler. The
-server hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256,
-so the agent never computes a digest; it never stores, sends or logs either
-text. Send the same `payload` text each time for one effect: another text is
-another digest. A text holding a lone surrogate has no UTF-8 form and is
-refused `effect_input_invalid`. The owner of a key is the server's session,
-which ends with the server, so a key the server began and did not settle
-before it stopped is settled only by a named reconciler (see
-[Naming a reconciler](#naming-a-reconciler)).
+dispatches: begin before it, settle once its outcome is known. Both are listed
+on every server, whether or not the workspace names a reconciler. The server
+hashes `payload` and `evidence` as UTF-8 and sends only their SHA-256, so the
+agent never computes a digest; it never stores, sends or logs either text.
+Send the same `payload` text each time for one effect, and pass that text on
+with the key: another text is another digest. A text holding a lone surrogate has no UTF-8 form and is refused
+`effect_input_invalid`. The key names this one effect, with the date or
+release it is for if the effect recurs, never the agent or the attempt, so
+that every agent given the same step uses the same key. Every retry starts
+from that key too: pass it on with the step. Only once the effect's latest key
+is settled `rejected` does a retry take a new one: the effect's first key plus
+`/2` for the first retry, and `/3` in its place for the next (see [The owner
+must outlive the caller's
+process](#the-owner-must-outlive-the-callers-process)). A begin or settle that
+gets no answer at all, as when the host's timeout ends the call, is sent again
+unchanged, once, never under another key; if that gets no answer either,
+report the key. The owner of a key is the server's session, which ends with
+the server, so a key the server began and did not settle before it stopped is
+settled only by a named reconciler (see [Naming a
+reconciler](#naming-a-reconciler)). Every agent that calls one server's effect
+tools, a subagent included, shares that owner, and the record cannot tell them
+apart: run one server for each agent that begins keys while another does. The
+caller whose begin was admitted holds the key and settles it. When
+another caller of the server may hold a key, or the agent cannot tell, it
+reports the key rather than settle it (see [Settling a key
+`rejected`](#settling-a-key-rejected)).
+
+`basis` takes 1 to 64 inputs, each file once, each with the version and
+`owner_generation` one `swg_read` returned. An agent whose decision read nothing calls `swg_read` on the managed
+file the step depends on and passes that. When there is none, it reports that
+and asks which managed file to pass, since an empty basis is refused. A file
+that reads at version `0` is not managed: no begin accepts it and no
+`swg_gate` confirms it, so the agent reports it, and leaves it out of both only
+if its user or host says to.
 
 A begin the coordinator admits answers `key`, `state` (`unknown`) and
-`durable`, and never `ok`: fire only after such an answer, and when the
-effect must not happen twice, only when `durable` is `true`. Every other
-answer is a typed deny that says not to fire, carrying `key`, `state` when
-the key has a record, and on `effect_basis_stale` the `stale_members` as
-passed. A settle answers `key` and the settled `state`. A basis path that is
-a link inside the workspace names the file it links to, the one `swg_read`
-reads through it, and `stale_members` still lists the path as you passed it.
+`durable`, and never `ok`: fire only after such an answer, and only when
+`durable` is `true`. On `durable` `false` do not fire: the record would not
+survive a coordinator restart, so a store that admits the key may have lost an
+earlier attempt under it. Look for the effect at its target first, whatever key
+it went under: settle `confirmed` if it is there, `rejected` only if the target
+shows it did not happen and cannot still happen, and when you cannot tell,
+leave the key `unknown` and report it to your user or host. After a `rejected`
+settle, stop: tell them that the effect was not fired and that this
+coordinator's store does not keep effect records across a restart. Begin the
+effect again only when they say the store is fixed, and then from its first
+key: the fixed store may have lost these records, and only
+`effect_key_rejected`, or a refusal's own `next_step`, moves a begin on to the
+next retry key. When you could
+not tell, do not begin it again, on a fixed store either, until they say that
+it did not happen and cannot still happen. Even an admitted begin with
+`durable` `true` is not fired when you already fired the effect under that key
+or sent a settle for it, since its record was lost (a `rejected` one sent after
+`durable` `false` no longer counts once they say that the store is fixed), nor
+in three more cases: it is a retry key, and you do not know that the key before it was settled
+`rejected`; you fired the effect before, for the same date or release if it
+recurs, under another key or with no key, and have neither found nor been told
+that it did not happen and cannot still happen; or an earlier begin of it
+answered `durable` `false` and you still cannot tell whether it happened.
+Report the keys instead. Fire on no other answer, whether or not it says so. A
+begin refused because of the key's record, or because an input moved or has no
+`owner_generation`, carries `key`, `state` when the key has a record, and on
+`effect_basis_stale` the `stale_members` as passed; any other deny may carry
+none of these. Every deny carries a `next_step`. When a begin or settle meets a refusal the other tools
+share (`coordinator_unavailable`, `internal_error`, a caller-principal refusal,
+or `invalid_path` for a basis path, whose `detail` names the path), that step
+first says not to fire the effect. A settle answers `key` and the settled `state`. A basis path that is a
+link inside the workspace names the file it links to, the one `swg_read` reads
+through it, and `stale_members` still lists the path as you passed it.
 
 | `reason` | `recover` | What it means |
 |---|---|---|
-| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another attempt of the same session may hold the key and be firing it); when a reconciler is named, or you cannot tell, report the key instead |
+| `effect_outcome_unknown` | `reconcile` | an earlier begin of this key may have fired it. Do not fire, do not begin the key again until you are told that it is settled, and do not change the key: find out from the outside system, then settle it, `rejected` only when it did not happen and cannot still happen (another caller of this server, or another attempt of the same session, may hold the key and be firing it; see [Settling a key `rejected`](#settling-a-key-rejected)); when another caller of this server may hold the key, a reconciler is named, or you cannot tell, report the key instead |
 | `effect_already_confirmed` | `effect_done` | the effect happened; treat the step as done |
-| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent; begin it again under a new key |
-| `effect_payload_mismatch` | `check_key` | the key holds another payload's effect, whose `state` the deny carries. A repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report. Only an effect that is not a repeat takes a new key |
-| `effect_basis_stale` | `reread_and_decide` | an input moved since the read; `swg_read` each path `stale_members` lists, decide again and begin again. Nothing was recorded |
-| `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key |
-| `effect_not_owner` | `stop_and_report` | another session began the key |
-| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key |
-| `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries |
-| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value |
+| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you fired it and have not found, or been told by your user or host, that it did not happen and cannot still happen (a timeout is not proof), the record may be wrong: do not fire it again under any key, and report the key. Otherwise begin it again under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). Report a retry key that would be over 255 bytes, never shorten it |
+| `effect_payload_mismatch` | `check_key` | the key is settled, with the `state` the deny carries, and was begun with another payload, for another effect or for this one in other words. Other words alone do not make it another effect. If the `state` is `rejected`, and you have the exact payload the key was begun with, for this same effect and this same date or release, begin the key again with that payload, once, and follow that answer unless it is this deny again. That resend only finds the key's record: a retry key takes the payload the agent decides on now, from inputs it has just read. Otherwise a repeat of that step must not fire under any key: with `confirmed` it is done, and with `rejected` stop and report the key. Report it too when you cannot tell whether it is a repeat: two effects given one key by mistake answer the same, and a retry key begun for one of them is then lost to the other. Only once your user or host says that the rejected record is of this same effect, and that it did not happen and cannot still happen, begin it under its next retry key: the effect's first key plus `/2` for the first retry, then `/3`. Report a retry key that would be over 255 bytes, never shorten it. Only an effect that is not a repeat takes a new key |
+| `effect_basis_stale` | `reread_and_decide` | an input moved since the read, or was passed with `owner_generation` `null` or left out, or without the `registration` its read returned. Nothing was recorded and the key is still unused. `swg_read` each path `stale_members` lists, decide again and begin again with what that read returned, its `registration` included, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and the path. When a begin of the key is refused this way a fourth time, stop too, and report the key and the inputs that keep moving. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its content is committed through the coordinator or the edit is undone |
+| `effect_not_found` | `check_key` | no record under this key. If it is not the key the begin admitted, settle with that key. If it is, the record was lost (a begin that answered `durable: false`, across a restart or crash of the coordinator or its store, or a store deleted or restored from an older copy), and the effect may already have fired: do not fire it again, do not begin the key again or under a new key, and report the key. Only when that begin answered `durable: false`, and you found, or were told, that the effect did not happen and cannot still happen, begin it again from its first key once your user or host says the store is fixed |
+| `effect_not_owner` | `stop_and_report` | another session began the key; a restarted server is another session than the one that began its keys. With `state` `confirmed` or `rejected` the key is settled already: if that is not the outcome you sent, do not fire its effect, and report the key and both outcomes. With `unknown`, do not settle it from here or fire its effect under any key until you are told that it is settled, and then only as a new begin of the key answers: report the key, whether you fired it and what you know of its outcome. When the server that began it has stopped, only a named reconciler settles it, so say that too |
+| `effect_reconciler_only` | `stop_and_report` | the workspace names a reconciler, which settles every key: do not fire the effect under any key, report the key, begin it again only once you are told that it is settled, and then fire only as that begin answers |
+| `effect_already_settled` | `check_state` | the key is settled, with the `state` the deny carries: if it is not the outcome you sent, do not settle again, and report the key |
+| `effect_input_invalid` | `fix_input` | `input` names the input outside its bounds; the deny never repeats its value. Nothing was recorded: fix it and send the call again. When no `swg_read` returned the version `0` you sent, read the path, decide again from what it returns, and begin again with that. An input that `swg_read` returned at version `0` is not managed: do not change its version or leave it out, but report it. For a settle, do not fire the effect again, and send `settled_as` as exactly `confirmed` or `rejected`. When it names `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted |
 | `effect_record_unsupported` | `stop_and_report` | the coordinator keeps no effect records, as the Node coordinator does |
-| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key and payload. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle the effect already fired: a begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost, so do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
+| `commit_unconfirmed` | `begin_again` | the begin or settle may have landed. Do not fire; call `swg_effect_begin` again with the same key, payload and basis. After a lost begin, follow that answer's own row: an `effect_outcome_unknown` answer is the key's record, not this attempt's, so it never means the effect did not fire. After a lost settle, these rules come before that answer's own row. A deny that carries `state` `confirmed` or `rejected` means a settle landed: compare that state with the outcome you sent. If they match, the outcome is recorded. If they differ, do not settle again, do not fire under any key, and report the key and both outcomes. `effect_outcome_unknown` means no settle has landed yet: settle again with the outcome you sent, but report the key instead when that outcome is `rejected` and another caller of this server may hold the key. A begin that is admitted, or refused `effect_basis_stale`, means the key's record was lost: whichever outcome you sent, do not fire it again or begin the key again or under a new key; settle an admitted key with the outcome you know, and report the key. One rule comes before these, for a `rejected` outcome you sent that is recorded, or whose key's record was lost, when the begin before your settle answered `durable: false`: begin no key, a retry key included, until your user or host says the store is fixed, and then begin the first key. A second `commit_unconfirmed` stops: report the key. The only retryable effect deny |
 
 **Refuse mode: `SWG_ON_HELD=refuse`.** By default `swg_write` takes a file from
 whoever holds it, and the holder finds out at its next write. Start the server
@@ -8805,12 +9220,34 @@ the volume's reason, and the fix (run a coordinator that can refuse, or unset
 `SWG_ON_HELD`). The server exits `2` before it serves, with no traceback and
 nothing on stdout.
 
+**What `swg_write` checks.** The `stale_view` check compares the file with what
+this server process last read or wrote, for all the agents that call it
+together. So a write is not refused for a change another caller of the same
+server made, and may not be for one that caller has reacquired since. Two
+callers that write one managed file use `swg_write_cas`, which refuses the
+second. Right before you `swg_write` an existing file, `swg_read` or
+`swg_reacquire` it and build the content from what that returns, never from an
+older read. The write can erase another writer's change with no `stale_view`
+when:
+
+- this server has not read or written the file since it started. A read with
+  the agent's own file tools does not count, nor does a read made before the
+  server restarted, or a `swg_read` that answered `file_not_found`;
+- the file is not managed: it is outside `SWG_MANAGED`, so `swg_status` does
+  not list it as `enforced`;
+- the file was deleted since the read.
+
+The other refusals below still apply to such a write. `swg_write_cas` asks for
+the version a read returned, so on a managed file it refuses content built from
+an older one with `version_mismatch`. It answers `file_not_found` for a file
+that does not exist, so `swg_write` is the only call that creates one.
+
 **What `swg_write` answers.** Every refusal carries `reason`, `recover`,
 `retryable` and the `detail`, the volume's or coordinator's own text,
 unchanged; most also carry a `next_step`, which is the procedure to follow.
-`retryable: true` means only that sending the identical call again is safe,
-not that it is the next step. Rows marked refuse mode come only from a server
-started with `SWG_ON_HELD=refuse`.
+`retryable: true` means only that sending the identical call again at once is
+safe, not that it is the next step. Rows marked refuse mode come only from a
+server started with `SWG_ON_HELD=refuse`.
 
 | `reason` | `recover`, `retryable` | When | What `next_step` says |
 |---|---|---|---|
@@ -8820,10 +9257,10 @@ started with `SWG_ON_HELD=refuse`.
 | `coordinator_failed` | `reacquire`, `false` | refuse mode: an earlier attempt of this session still holds the path, because its release was not confirmed | no other agent holds it, so do not wait: `swg_reacquire` the path, which sends that release again, rebuild from its bytes, and `swg_write` once |
 | `coordinator_failed` | `stop_and_report`, `false` | the coordinator failed while answering the grant request: an HTTP `5xx`, the `503` of a drain, or, in refuse mode on this package's coordinator, `unavailable` (it could not decide in time) | the same call once more after a few seconds; if it fails the same way, stop and report that the coordinator is failing |
 | `coordinator_unavailable` | `stop_and_report`, `false` | refuse mode: the coordinator answered the grant request with neither an admit nor a refusal; nothing was written | the coordinator is running, so no restart: the same `swg_write` once more after a few seconds, then stop and report |
-| `coordinator_unavailable` | `stop_and_report`, `false` | no usable answer: the coordinator is gone or wedged | stop and report that the server must be restarted; if the detail says this write's bytes are on disk, then once it is back, `swg_reacquire` the path and compare its bytes with the ones the write sent: rebuild from them if they differ, since another agent has written the path, and `swg_write` them if they match, which records them; on a refuse-mode server, how long the restarted server can be refused by this one's grants (see **A coordinator that stops answering** below) |
+| `coordinator_unavailable` | `stop_and_report`, `false` | no usable answer: the coordinator is gone or wedged | stop; settle the keys and ask `swg_status` as **A coordinator that stops answering** below says; report that the server must be restarted or, when that status shows the coordinator was only slow, that no restart is needed, and then `swg_release` the path last; if the detail says this write's bytes are on disk, then once the server is back, `swg_reacquire` the path and compare its bytes with the ones the write sent: rebuild from them if they differ, since another agent has written the path, and `swg_write` them if they match, which records them; on a refuse-mode server, how long the restarted server can be refused by this one's grants (see **A coordinator that stops answering** below) |
 | `coordinator_unavailable` | `retry_later`, `false` | the server's volume never attached | none |
 | `commit_unconfirmed` | `write_again`, `false` | the commit got no answer, an HTTP `5xx` or the coordinator's failure envelope after the bytes reached disk, so they may be unrecorded | `swg_write` the path once more, with the same content or a change built from it, which records it either way; reading first does not help. If that fails the same way, stop and report |
-| `commit_preempted` | `reacquire_and_reconcile`, `false` | the write lost its grant mid-write, and its bytes may be on disk unrecorded | none; the result carries the generation pair below |
+| `commit_preempted` | `reacquire_and_reconcile`, `false` | the write lost its grant before its commit was recorded: its bytes replaced the file unrecorded, and another agent may have written the file just before or since | do not send the write again yet. `swg_reacquire` the path, which drops every hold, and look for your change in what it returns. If it is not there, merge it in and `swg_write` that. If it is there, even beside newer changes, report that another agent's change to the path at about that time may be lost, since no tool returns it, then `swg_write` what `swg_reacquire` returned once, which records it. If `commit_preempted` keeps coming back, stop and report. The result also carries the generation pair below |
 | `link_out_of_managed` | `stop_and_report`, `false` | refuse mode: the path goes through a link whose name is managed to a file outside the managed globs; nothing was sent or written | stop, and do not write that file by any other route: not by its own path, not through another server, not with your own file tools or a shell. Report the link |
 | `handed_off` | `stop_and_report`, `false` | this session handed the path off | stop and report; see [From the MCP server](#from-the-mcp-server) |
 | `internal_error` | `none`, `false` | any other failure, such as an HTTP `4xx` or a watchdog-degraded answer | stop; `swg_release` the path first (`swg_reacquire` it instead if the release answers `release_unconfirmed` twice), then report the detail |
@@ -8834,8 +9271,9 @@ Each answer after which this write may have left a write grant standing (the
 agent that, if it stops there, it should `swg_release` the path first. Where a
 `detail` names a library call, the `next_step` names the tool that makes it:
 `swg_release` for `release()`, `swg_reacquire` for `reacquire()`. The
-caller-principal refusals, `invalid_path` and `io_error` answer as they do for
-every tool. Every row not marked refuse mode, `swg_release`, and the
+caller-principal refusals and `invalid_path` answer as they do for every tool,
+and `io_error` is under **What `swg_write_cas` and `swg_read` answer** below.
+Every row not marked refuse mode, `swg_release`, and the
 `swg_status` keys below apply on a displace-mode server too.
 
 **Waiting for another agent's hold.** The server never waits by itself; the
@@ -8850,8 +9288,9 @@ every tool. Every row not marked refuse mode, `swg_release`, and the
 2. Poll `swg_status`, which changes nothing, and not `swg_write`, whose refusal
    keeps the waiter's other holds alive. Wait at least 4 seconds before each
    poll and double the wait each time up to 60 seconds, with jitter, until
-   `swg_status` lists the path, with `held` not `null`, and no longer shows it
-   `held_by: another_agent`, or 30 minutes have passed.
+   `swg_status`, with `held` not `null`, no longer shows the file the refusal's
+   `detail` names, in any spelling, `held_by: another_agent`, or 30 minutes have
+   passed.
 3. Then `swg_reacquire` the path, rebuild from the bytes it returns, and
    `swg_write` once. On `other_holder` again, go back to step 2.
 
@@ -8919,15 +9358,42 @@ also carries `captured_generation` and `owner_generation`, the
 [generation pair](#reading-a-commit-refusals-generation-pair) of the
 coordinator's refusal: `0` and `1` after a sweep reclaim, for example. They
 are diagnostic. `reason`, `recover` and `retryable` are unchanged, and the
-recovery follows them, never the pair. Both keys are absent, never `null`,
+recovery is the `next_step`, never the pair. Both keys are absent, never `null`,
 when the refusal carried no pair: the coordinator recorded no claim for the
 write, or predates the keys (through 0.15.0). Over HTTP only
 `commit_preempted` carries them. `swg_write_cas`'s conflict results would
 carry them the same way, but each `swg_write_cas` commits from a fresh attempt
 whose read records no claim, so its results never do. These two keys are not
-the `owner_generation` that `swg_read` returns for `swg_gate`: a `null` there
-means the coordinator does not report generations at all. `swg_gate`'s
-`stale_view` hold is unchanged.
+the `owner_generation` that `swg_read` returns for `swg_gate` and
+`swg_effect_begin`: a `null` there means the coordinator did not confirm the
+grant for that read. The bytes read may not be the content of the version
+returned, or a peer's commit may have left this session's view invalid, which
+reading again does not clear and `swg_reacquire` does. A `swg_reacquire` does
+not clear it in four cases: a file at version `0`, which is not managed; a
+tracked file outside `SWG_MANAGED` that was edited outside the coordinator,
+until its content is committed through the coordinator or the edit is undone;
+every file on a Python coordinator from before v0.17.0, which does not say
+whether it records the file's content, until that coordinator is restarted on
+the installed version; and every file on the Claude Code plugin's Node
+coordinator, which reports no generations.
+
+**What `swg_write_cas` and `swg_read` answer.** These answers, and the
+`io_error` and `internal_error` of the other tools, each carry a `next_step`:
+
+| `reason`, `recover` | From | What `next_step` says |
+|---|---|---|
+| `stale_view`, `reacquire` | `swg_read` | no content was returned. Do not write the path yet, and do not `swg_reacquire` yet, which drops every hold. Wait about a second and `swg_read` again, for up to about a minute. If it is still refused then, `swg_reacquire`, `swg_write` what it returns, or your change merged into it, and `swg_read` again |
+| `stale_view`, `reacquire` | `swg_gate` | for every `hold_cause` but the next row's: do not take the external action, and do not start with `swg_reacquire`. `swg_read` every file the decision used, not only this one. Only if a read returns `owner_generation` `null`, `swg_reacquire` once, then read every file again: a `swg_reacquire` or `swg_write_cas` ends the other files' reads, for every caller of the server, so read every file again after either one; files recovered one at a time and gated afterwards never all pass, and two callers that each reacquire first can refuse each other for ever. Decide again, and gate each file with what its last read returned. After a fourth round refused with this step, or when no file is at the path any more, stop and report. An effect key begun for the action with `durable` `true` and not fired is settled `rejected` when the agent stops, decides not to act or would now send another payload, unless another caller of the server may hold it. Nothing is then fired under that key: to act after all, the agent begins its next retry key once that settle answers `rejected`. This holds for every refusal of `swg_gate` |
+| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it again or a `swg_reacquire` alone does not change that. When `swg_gate` refused other files too, follow this row before theirs: it ends by reading every file again. Call `swg_status` first. If it shows the file `held_by` `another_agent`, an edit of it is open and its commit records the content: do not write the file, which would take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file decided from, decide again and gate each file again, and act only when every one answers `proceed`. If the read of this file is still refused after about a minute, start again from the `swg_status`. If the read of another file is, `swg_reacquire` that file, `swg_write` what it returns, or your change merged into it, and `swg_read` every file again. When no file is at a path any more, do not take the action, and report it. If the content is wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back unchanged, stop and report it. An effect key begun for the action and not fired is settled as in the row above |
+| `view_wedged`, `wait_or_escalate` | `swg_write_cas` | nothing was written: the bytes on disk are not the content recorded for the path. Wait and `swg_read` as above; once it returns content, merge into that and `swg_write_cas` at its version. If the read is still refused after about a minute, `swg_reacquire`, merge into what it returns and `swg_write` that once. If `view_wedged` comes back, start again from the `swg_read`, and report the path if it keeps coming back |
+| `other_holder`, `wait_and_retry` | `swg_write_cas` | another agent holds the path, for up to 30 minutes. Do not resend every few seconds, since each refusal counts toward `cas_exhausted`. Poll `swg_status`, which does not count, waiting longer each time, until no other agent holds the path, then send the call again; after 30 minutes, stop and report |
+| `io_error`, `none` | `swg_read` | nothing was read. Do not write the path by any route, since nothing may refuse that write; read it again once the error is fixed |
+| `io_error`, `none` | `swg_gate` | do not take the external action; call `swg_gate` again before acting once the error is fixed |
+| `io_error`, `none` | `swg_write` | the file was not changed. Once the error is fixed, `swg_read` the path, build the content from what it returns and `swg_write` that; for a file you were creating, send the same write again if the read answers `file_not_found` |
+| `io_error`, `none` | `swg_reacquire` | every hold is dropped. Do not write the path until a `swg_reacquire` of it succeeds, or answers `file_not_found` because the file was removed: a write made before that may not be refused, and can erase another agent's change |
+| `io_error`, `none` | `swg_write_cas` | the commit may be recorded although its bytes are not on disk, and every hold is dropped: the recovery is the one `swg_write_cas` gives for `commit_unconfirmed` (see **A coordinator that stops answering** below), with a `swg_reacquire` before the content is written again: if it returns anything but the content the change was based on, merge the change into that and write the result instead |
+| `cas_exhausted`, `stop` | `swg_write_cas` | nothing was written. This was the ninth conflict in a row on the path, `other_holder` included: other agents keep committing or holding it, or the `expected_version` sent is not one a `swg_read` returned. Do not send it again or write the path by any other route, `swg_write` included. If you are told to go on, start from a new `swg_read` |
+| `internal_error`, `none` | any tool but `swg_write`, whose own row is above | send a `swg_read` once more after a few seconds. For any other call, nothing confirms what it did unless the detail says that nothing ran: do not send it again, write the path by another route, or take an external action that depended on it, until your user or host says to go on |
 
 **A session the coordinator refuses.** The server claims a
 [caller principal](#caller-principal) for its session at start. When a later
@@ -8936,9 +9402,21 @@ that — the session is bound under another nonce, or the claim hands back the
 principal that was just refused — the tool call answers `reason:
 caller_principal_absent`, `caller_principal_foreign` or
 `caller_principal_claimed` with `recover: restart_session` and
-`retryable: false`, and so does every `swg_write`, `swg_read` and `swg_gate`
-after it: no tool call in that server session can regain coordination, and a
-new server session claims its own principal. `swg_status` says so ahead of time
+`retryable: false`, and so does every `swg_write` and effect call after it,
+except that a refuse-mode `swg_write` of a session that holds no principal can
+answer `internal_error` instead.
+When the session holds a principal the coordinator refuses, `swg_read` and
+`swg_gate` answer it too; a session that holds none can still read and gate. No
+tool call in that server session can regain coordination, and a
+new server session claims its own principal. The `next_step` tells the agent to
+stop, and to report that the server must be restarted and which effect keys it
+began and has not settled: neither this session nor the restarted one can
+settle them, only a [named reconciler](#naming-a-reconciler). A write whose
+bytes the refusal says are on disk is built again from a `swg_reacquire` once
+the server is back, and written even when the change is already in them, which
+records them. The server's
+write grants stay too, until the coordinator takes them back, since it refuses
+this session's releases, the ones at its exit included. `swg_status` says so ahead of time
 as `principal_claim: refused`. When instead that claim is answered without
 binding (a redirect, an HTTP error status, or an answer that leaves the claim
 unconfirmed), the refusal is not yet settled: the tool call answers the same
@@ -8960,7 +9438,25 @@ usable answer from its coordinator, the tool call answers `reason:
 coordinator_unavailable` with `recover: stop_and_report` and
 `retryable: false`, and a `next_step` that tells the agent to stop, not to
 write the managed files by any other route, and to report that the server must
-be restarted. `swg_write`'s step adds that, for a write whose bytes are on
+be restarted. Before that report, unless the refused call was itself a
+`swg_effect_settle`, the agent settles once each effect key it began whose
+outcome it knows and that no other caller of the server may hold: a coordinator
+that was only slow still records it. Then, whatever those settles answer and
+with no key to settle too, it calls `swg_status`: when that answers
+`coordinator` `on` and a `per_path` that is not `null`, the coordinator was only
+slow and no restart is needed for it, which the agent reports instead. A
+`swg_effect_settle` that was itself refused this way is then sent once more;
+after a `swg_write` the agent also calls `swg_release` on the path last, since
+the write may have taken its write grant.
+Nothing is fired under a key settled after a begin that answered `durable`
+`true`. The restarted server cannot settle the keys the old one began, so the report names each key left unsettled,
+whether the agent fired it and what it knows of the outcome; after the restart
+only a [named reconciler](#naming-a-reconciler) settles it. Its effect is not
+fired under any key until the agent is told that it is settled, that the store
+is fixed (for a begin that answered `durable` `false`), or that the coordinator
+has no record of the key (for a begin that was never admitted), and then only as
+a new begin of the key answers.
+`swg_write`'s step adds that, for a write whose bytes are on
 disk, the agent `swg_reacquire`s the path once the server is back and writes
 those bytes again only if the file still holds them, rebuilding from what it
 returns otherwise: the restarted server has no record of what the agent read, so
@@ -8975,8 +9471,8 @@ quiet, and up to 30 minutes on the Claude Code plugin's, which takes back a
 `swg_write` whose grant request the coordinator answered with neither an admit
 nor a refusal answers the same `reason` and `recover` with another step: the
 coordinator is running, so it names one more try and no restart.
-While that coordinator stays down, every later tool call answers
-the same way, and the server never reaches a coordinator started after the old
+While that coordinator stays down, every later call that reads, writes, gates,
+reacquires, or begins or settles an effect answers the same way, and the server never reaches a coordinator started after the old
 one went away: the volume keeps the endpoint it attached to. A coordinator that
 is only too slow to answer within the client's timeout gets the same answer,
 although a later call might have gone through; stopping is the safe side of
@@ -9066,7 +9562,9 @@ denied across sessions; if the coordinator's session exits, peers fail closed.
 The first server started on a workspace where no coordinator runs hosts the
 coordinator in its own process, so when that server exits, even normally, the
 coordinator stops for its peers, whose next calls answer
-`coordinator_unavailable` until they are restarted; stop that server last. In
+`coordinator_unavailable` until they are restarted; stop that server last. That
+restart also ends the sessions that began their effect keys, so have each
+server settle its keys before you stop the one that hosts the coordinator. In
 refuse mode, the restarted peers can then be refused by the grants they held
 before, for the window **A coordinator that stops answering** gives. An agent
 that finishes writing a path gives it back with `swg_release`, so other
@@ -9088,6 +9586,20 @@ on managed paths — through the client's permission rules or a pre-tool hook �
 writes have to go through `swg_write` / `swg_write_cas` and inherit the stale-view
 deny. The Claude Code adapter that wires this seam ships in
 `ccs.adapters.claude_code`.
+
+**What the model receives.** Claude Code's documentation says it cuts an MCP
+server's instructions, and the description of each tool that loads upfront, at
+4,096 characters, and at 2,048 before Claude Code 2.1.296; a tool loaded through
+tool search keeps 16,384. The model sees only the text before the cut. From
+Claude Code 2.1.280, `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` sets both limits.
+This server's instructions fit inside 4,096 characters and put the `stale_view`
+recovery, the `swg_gate` rule and the effect-record rules in the first 2,048.
+Each tool's description also stays under 4,096 and explains the recover verbs
+only that tool returns, and a refusal's `next_step` carries its procedure. On
+Claude Code 2.1.280 to 2.1.295, where the default is still 2,048, setting
+`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=4096` delivers all of this server's
+text. These are Claude Code's documented limits; this guide does not measure
+what a host delivers, and it does not document other hosts' limits.
 
 **Subagent identity (v0.13.0).** When a Claude Code hook payload carries an
 `agent_id` alongside the parent `session_id`, the adapter folds both into the
@@ -9935,11 +10447,12 @@ All bundled CLIs are installed as console scripts when you
 | `ccs-check-architecture` | — | Verify the four-layer architecture boundary (also runs in CI) |
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
+| `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
 | `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |
-| `agent-coherence-migrate-rules` | — | Propose `permissions.deny` entries from prose rules in `CLAUDE.md`. `--apply` writes them into `.claude/settings.local.json` under a lock file, and exits 2 without touching the settings when it cannot take that lock |
+| `agent-coherence-migrate-rules` | — | Propose `permissions.deny` entries from prose rules in `CLAUDE.md`. `--apply` writes them into `.claude/settings.local.json` under a lock file and keeps that file's permission bits (fewer when its group cannot be kept). It exits 2 without touching the settings when it cannot take that lock |
 | `agent-coherence-workspace` | — | Checkpoint / list / status / restore a workspace of file and forward-only members; see [Workspace versioning & restore](#workspace-versioning--restore-workspaceversioner) |
 | `agent-coherence-transfer`, `agent-coherence-accept`, `agent-coherence-decline`, `agent-coherence-withdraw` | — | Hand a path from one Claude Code session to another, and accept, decline or withdraw the handoff; see [Handoff commands](#handoff-commands) |
 | `agent-coherence-effect-identity`, `agent-coherence-effect-settle`, `agent-coherence-effect-record` | — | Mint the effect reconciler's session and print the identity to name in `.coherence/effect-reconciler.json`, then settle and read effect-outcome records as that session; see [Naming a reconciler](#naming-a-reconciler) |
@@ -9980,7 +10493,7 @@ most 20 paths a request. Neither route names a session, so neither checks a
 | Answer | When |
 |---|---|
 | `200` `{"ok": true, "added": [...], "rejected": [...]}` from track, `{"ok": true, "removed": [...], "rejected": [...]}` from untrack | the request was taken. Each path the coordinator would not take is in `rejected` as `{"path", "reason"}` |
-| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below) or would grow past 64 KiB. Nothing is written |
+| `400` `{"error": "..."}` | a malformed request (`paths` is not a list of strings, or holds more than 20), or a policy file that cannot take a new entry (see **Policy files** below), is already larger than 64 KiB or would grow past it. Nothing is written |
 | `409` `{"ok": false, "error": "...", "reason": "untrack_strict_path", "refused": [...], "rejected": [...]}` | untrack only: an entry, a path or a glob, covers a path the coordinator holds in strict mode. Each `refused` entry is `{"path", "strict_patterns"}`. Nothing is written, for any path in the request |
 
 The `409` is a deliberate refusal, not a failure. A strict path stays enforced
@@ -10005,6 +10518,21 @@ added line would break it: a `[ ... ]` list, an indented list, a `...` end marke
 or a lone `~`. Rewrite the file with one entry per line, each double-quoted, and
 retry.
 
+The Python coordinator reads a policy file only up to 64 KiB (65536 bytes),
+and so does the Claude Code plugin's Node coordinator in plugin releases after
+0.8.0. A track or untrack of a larger file answers HTTP 400, for
+`tracked.yaml`:
+
+```text
+.coherence/tracked.yaml is larger than 65536 bytes, so it loads as no entries; nothing was written. Remove entries until it is smaller, then retry.
+```
+
+An entry that would take the file past 64 KiB answers
+`policy YAML cap of 65536 bytes would be exceeded`, and one that would take
+its text past 65536 characters with each alias written out (see below)
+answers a refusal naming the file and that bound; nothing is written either
+way.
+
 A policy file that is a symbolic link is refused by the start itself, like any
 link in `.coherence` (see
 [`.coherence` must be a real directory](#coherence-must-be-a-real-directory)).
@@ -10026,8 +10554,11 @@ A directory, FIFO, socket or device there answers HTTP 400 with
 
 A `CoherentVolume` or substrate session about to start the coordinator merges
 its managed globs into `tracked.yaml` and `strict_mode.yaml`, and treats a file
-that cannot be read, is not valid YAML or is not a list the same way the routes
-do: it names the file, writes neither one, and starts no coordinator. It reads
+that cannot be read, is larger than 64 KiB, is not valid YAML or is not a list
+the same way the routes do: it names the file, writes neither one, and starts no
+coordinator. It refuses the same way a merge that would take either file past
+64 KiB. The merge writes each character outside ASCII as an escape, so a file
+holding many of them takes more room once merged. It reads
 both files first, without a lock: when one cannot be loaded, or both already
 list the globs, it stops there, having locked and created nothing. Otherwise
 it locks `tracked.yaml.lock`, the lock the Python coordinator's track takes,
@@ -10045,7 +10576,8 @@ Every other problem the merge meets is one refusal, `PolicyFileRefused`, a
 `CoherenceError` from `ccs.core.exceptions` whose `reason` is
 `policy_file_refused`. Its `kind` says which step refused, collected in
 `POLICY_FILE_REFUSAL_KINDS`: `policy_file_unloadable` for a policy file it
-cannot load, with the routes' text; `policy_lock_not_regular` for a lock file
+cannot load, with the routes' text, or one the merge would take past 64 KiB;
+`policy_lock_not_regular` for a lock file
 that is not a regular file, such as a directory, with the routes' 400 text; and
 `policy_write_failed` when creating `.coherence` or a lock file, locking one, or
 writing a policy file fails, on a full or read-only disk, say. Its `path` is the
@@ -10078,10 +10610,24 @@ Node coordinator from the plugin release after 0.6.0: `/status` reports it in
 Policy line with `, N rejected`. If you see that, rewrite the files in
 `.coherence/` as above and restart the coordinator.
 
-The Python coordinator also refuses, as not valid YAML, a policy file whose
-lists or mappings nest more than 64 levels deep, or where an alias (`*name`)
-points to a list or mapping, before its parser runs. A policy file is a flat
-list, so a valid one never comes near either.
+The Python coordinator also reads a policy file only up to 64 KiB: a larger
+one loads as no entries and counts as one rejected pattern, with a WARNING
+naming the file and the cap. Before its parser builds anything, it refuses as
+not valid YAML a policy file whose lists or mappings nest more than 64 levels
+deep, where an alias (`*name`) points to a list or mapping, whose text is
+longer than 65536 characters with each alias of a string written out as the
+text it stands for, or that declares its own tag handle with a `%TAG`
+directive. A policy file is a flat list, so a valid one never comes near any
+of these; within 64 KiB, only aliases can take a file's text past 65536
+characters. An entry that is not a string counts as rejected by its type name,
+such as `<int>`, and a file holding a value PyYAML cannot build loads as no
+entries, like a file that is not valid YAML. The coordinator logs at most ten rejected entries of a file
+one by one, each as at most its first 200 characters and its length, then
+counts the rest in one line; the rejected count includes every one. A start
+loads the files as they are, so when `tracked.yaml` is the rejected file, a
+strict path whose tracked entry was in it is not strict after the next start.
+The Claude Code plugin's Node coordinator and Node hook client apply the same
+cap and the same four refusals in plugin releases after 0.8.0.
 
 **Escaping.** Every string these commands print from a coordinator answer
 (paths, session names, states, reclaim triggers, handoff statuses, counter
@@ -10273,6 +10819,193 @@ ccs-check-architecture
 
 Designed for CI gating; runs on every push. The companion script `tools/check_release_readiness.py` (also runs in CI as the release-workflow preflight) is maintainer-only and intentionally not exposed as a console script — it queries this repo's GitHub admin settings and has no end-user use case.
 
+### `agent-coherence-action-lookback`
+
+From two exports you already have, `agent-coherence-action-lookback` counts
+how often an action fired after an
+input it depended on changed between the decision and the fire. It reads the
+two CSV files, prints one JSON report of counts, and does nothing else: it
+uses only the Python standard library, opens no network connection and writes
+no file. Where the exports cannot answer, the report says "cannot tell" and
+counts the reason. Without a declared span, a missing change history makes
+the result "cannot tell", never "unchanged".
+
+```bash
+agent-coherence-action-lookback --actions actions.csv --changes changes.csv \
+    --input account_status --global-input routing_rules \
+    --history-since 2026-01-01T00:00:00Z --history-until 2026-02-01T00:00:00Z
+```
+
+Fill in an [action sheet](usage/action-sheet.md) for the action first: it
+records which inputs to declare, where each one's history lives, and what
+`decided_at` holds.
+
+**The two files.** Each is a UTF-8 CSV file with a header row, comma
+separated, with standard quoting; a byte-order mark is accepted. Empty lines
+are skipped, before the header row as between rows; a line holding only
+spaces is a row, so as a first line it is read as the header. Header names
+match after trimming spaces, in any letter case. Other columns may be present
+and are not used.
+
+| File | Required columns | One row is |
+|---|---|---|
+| `--actions` | `operation_id`, `record_key`, `decided_at`, `fired_at` | one fired action |
+| `--changes` | `input`, `record_key`, `changed_at` | one change of one input |
+
+- `operation_id` identifies the operation. The same ID on more than one row
+  is a repeat.
+- `record_key` is the record the action acted on, or the record whose input
+  changed. Keys and operation IDs match exactly after trimming spaces; letter
+  case counts.
+- `decided_at` is when the action was decided or approved. Use one of the two
+  for every row, and note on the action sheet which one the export holds.
+- `fired_at` is when the action was sent to the system it acts on, before any
+  of its effects. A time taken when the call returned can put the action's
+  own write-back before it.
+- `input` is the input's name in the changes export. It matches a declared
+  name exactly after trimming spaces, with no case folding.
+- `changed_at` is when the change was made. Every change counts, including a
+  write that left the value as it was.
+
+**Timestamps.** A date, then `T` or one space, then a time to at least the
+minute, an optional fraction of up to 9 digits, and an offset: `Z`, `+HH`,
+`+HHMM` or `+HH:MM` (or the same with `-`). `2026-01-10T10:00:00Z`,
+`2026-01-10 05:00:00-0500` and `2026-01-10 10:00:00+00` are all accepted.
+Times compare as absolute instants, so rows may use different offsets. A time
+without an offset is "cannot tell" with a reason of its own; add the offset in
+the export's query. A written time stands for the whole minute, second or
+fraction it names: `10:00Z` covers 10:00:00 up to 10:01:00, and a fraction of
+7 to 9 digits is cut to microseconds.
+
+**Flags.**
+
+| Flag | Meaning |
+|---|---|
+| `--actions PATH`, `--changes PATH` | The two exports (required) |
+| `--input NAME` | Declare an input kept per record: a change counts for an action only when its row carries the action's record key. Repeatable |
+| `--global-input NAME` | Declare an input with one value for every record, such as a rule set: each of its rows applies to every action, and its record key is ignored. Repeatable. Declare an input global only when one value applies to every record: a per-record input declared global counts every keyed change against every action and inflates the count |
+| `--history-since TIME`, `--history-until TIME` | The span over which the changes file holds every change of every declared input, each read as the instant written. Give both or neither. Declare the span the change source actually kept, not the date range of the query |
+| `--include-names` | Add input names, operation IDs and record keys to the report. With this flag the report holds data from your exports, so keep it on your own systems and share a run without the flag |
+
+Declare at least one input, each name once. The report labels inputs
+`input_1`, `input_2`, … in the order their flags appear on the command line.
+Change rows of inputs you did not declare are counted and otherwise unused.
+
+**How an action is classified.** An action's interval runs from `decided_at`
+to `fired_at`. For each declared input, the input is:
+
+- *changed* when a change row that applies to the action lies wholly after
+  the decision and wholly before the fire. For a per-record input, the row
+  must carry the action's record key. A change inside the interval counts
+  even when no span is declared;
+- *cannot tell*, otherwise, when one of the input reasons below applies;
+- *unchanged* otherwise. Without a declared span that covers the whole
+  interval, an input is never "unchanged".
+
+A change inside the minute, second or fraction that `decided_at` or
+`fired_at` is written to is "cannot tell" (`change_at_boundary`): the exports
+cannot say which came first. An input the action itself writes counts as
+changed whenever the export logs that write before `fired_at`, so leave such
+an input undeclared, or export the time the action was sent.
+
+The action *fired after a declared input changed* when any declared input
+changed. Otherwise it is "cannot tell" when any declared input is "cannot
+tell", and otherwise *no declared input changed*.
+
+**The report.** Every count is present on every run. Times are UTC, written
+`YYYY-MM-DDTHH:MM:SSZ`, with `.ffffff` before the `Z` only when the
+microseconds are not zero.
+
+| Field | Meaning |
+|---|---|
+| `format_version` | `1` |
+| `actions.total` | Rows in the actions file |
+| `actions.with_interval` | Actions with a readable `decided_at` and `fired_at`, fired no earlier than decided |
+| `actions.fired_after_a_declared_input_changed` | Actions for which at least one declared input changed between decision and fire |
+| `actions.no_declared_input_changed` | Actions for which every declared input is unchanged |
+| `actions.cannot_tell`, `actions.cannot_tell_by_reason` | The remaining actions, by action reason |
+| `actions.first_fired_at`, `actions.last_fired_at` | The earliest and latest readable `fired_at`, or `null`: the window the export holds |
+| `history` | The declared span (`since`, `until`), or `null` |
+| `inputs[].label`, `inputs[].global` | `input_N`, and whether the input was declared with `--global-input` |
+| `inputs[].change_rows` | Change rows for this input |
+| `inputs[].change_rows_matching_no_action` | Change rows whose record key is on no row of the actions file; blank keys are not counted; `null` for a global input |
+| `inputs[].actions_with_a_change_row` | Actions with an interval whose record key has at least one row of this input, whatever its time; `null` for a global input |
+| `inputs[].changed`, `unchanged`, `cannot_tell`, `cannot_tell_by_reason` | This input's result for each action with an interval |
+| `change_rows_for_undeclared_inputs` | Change rows whose input was not declared |
+| `repeats.operation_ids_fired_more_than_once` | Operation IDs on more than one row, whatever the outcome |
+| `repeats.extra_fires` | Rows beyond the first for each of those IDs |
+| `repeats.rows_without_operation_id` | Rows with a blank operation ID, never counted as a repeat |
+| `repeats.identical_rows` | Rows identical in every column to an earlier row |
+
+With `--include-names`, each input also carries `name` and `changed_actions`
+(the `operation_id` and `record_key` of each action counted changed for it),
+and `repeats` carries `operation_ids`. Outcome and version values never
+appear. The report is JSON with every non-ASCII character escaped.
+
+While `actions.cannot_tell` is above 0,
+`fired_after_a_declared_input_changed` is the lowest the true count can be,
+and that count plus `cannot_tell` is the highest.
+
+**Before trusting "no declared input changed".** Check that the two exports
+join. For a per-record input, `actions_with_a_change_row` at 0 or near it
+means the record keys did not join; so does `change_rows` at 0 for an input,
+or a `change_rows_for_undeclared_inputs` above 0. The usual causes are an
+input name spelled differently, and record keys that differ in case, padding
+or leading zeros. Fix an export in its source query or in a plain text
+editor, never by saving it again from a spreadsheet, which strips leading
+zeros and rounds long IDs.
+
+**Reasons.** A change row "could apply" to an action when it carries the
+action's record key or a blank one, or belongs to a global input. The report
+counts only the first reason that applies, in this order.
+
+| Action reason | Meaning | Next step |
+|---|---|---|
+| `decided_at_missing` | `decided_at` is blank | Export the decision or approval time |
+| `fired_at_missing` | `fired_at` is blank | Export the time the action was sent |
+| `timestamp_without_offset` | An action time has no offset | Add the offset in the actions export's query |
+| `timestamp_unreadable` | An action time is not in the accepted form, or has no UTC time inside years 1-9999 | Check that the column holds the time |
+| `fired_before_decided` | `fired_at` is before `decided_at` | Check which column holds which time |
+| `input_cannot_tell` | No declared input changed, and at least one is "cannot tell" | Read that input's reasons |
+
+| Input reason | Meaning | Next step |
+|---|---|---|
+| `record_key_missing` | The input is per-record and the action has a blank record key | Export the record key |
+| `history_not_declared` | No span was declared | Pass `--history-since` and `--history-until` |
+| `history_starts_after_decision` | The span starts after the decision | Widen the changes export and the span |
+| `history_ends_before_fire` | The span ends before the fire | Widen the changes export and the span |
+| `change_time_without_offset` | A row that could apply has a `changed_at` without an offset | Add the offset in the changes export's query |
+| `change_time_unreadable` | A row that could apply has a blank or unreadable `changed_at` | Export the change time |
+| `change_key_missing` | The input is per-record, and a row with a blank record key falls in the action's interval or at either end | Export the record key of each change |
+| `change_at_boundary` | A change falls inside the minute, second or fraction `decided_at` or `fired_at` is written to | Check whether the action writes that input itself, or export finer times |
+
+**With no change export.** A changes file holding only its header row still
+gives exact repeat counts. Leave out `--history-since` and `--history-until`,
+and every action is "cannot tell". A declared span says the changes file holds
+every change in it, so over an empty changes file it counts every input
+"unchanged".
+
+| Exit code | Meaning |
+|---|---|
+| `0` | The report was written, whatever the counts. `-h` and `--help` also exit `0`, even when stdout cannot take the help text |
+| `1` | Internal error. stderr names only the error's type, and stdout is empty. Also `1` when stdout cannot take the report, because it is closed or its reader left: stderr then says `cannot write the report to stdout`, and a reader that left may already hold the start of the report |
+| `2` | Usage error. stderr names flags only, never a value or an argument the command does not take |
+| `4` | An input file cannot be read: missing or unreadable, not UTF-8, malformed CSV quoting, a field longer than the CSV field limit (131,072 characters), a required column missing, a header name repeated, or a row with the wrong number of fields. stderr names the file (`actions` or `changes`), the reason and the line where there is one, never a cell, and stdout is empty |
+
+On any exit but `0`, discard whatever the command wrote to stdout.
+
+On POSIX systems Ctrl-C prints `interrupted` to stderr and ends the command
+by SIGINT, as Python ends on an uncaught interrupt, so a shell reports `130`.
+
+**Limits.**
+
+- A retry under a new operation ID is not seen as a repeat.
+- A change between the agent's read and the decision is not seen: the
+  interval starts at `decided_at`.
+- Per-input counts are actions, not change events.
+- Timestamps are compared as written, so a clock difference between the two
+  source systems moves changes near either end of an interval.
+
 ---
 
 ## API reference
@@ -10410,8 +11143,10 @@ gate(vol, "deploy/config.txt", decide=plan_deploy, effect=run_deploy)
 | `path` | `str \| os.PathLike[str]` | The workspace-relative managed artifact whose `(version, ownership generation)` pair gates the effect. |
 | `decide` | `Callable[[bytes], D]` | Keyword-only. Reads the captured bytes and returns a decision passed to `effect`. |
 | `effect` | `Callable[[D], R]` | Keyword-only. The escaping side effect; fired only if the input is unchanged at the re-read. |
+| `idempotency_key` | `str \| None` | Keyword-only. The key the effect's record is kept under (see [Keys](#keys) and [Input bounds](#input-bounds)). Pass it with `payload_digest`, or neither: one alone raises `ValueError`, and a value out of its bounds raises `EffectInputInvalid`, both before anything is read. |
+| `payload_digest` | `str \| None` | Keyword-only. The SHA-256 of the effect's payload as 64 lowercase hex digits; the payload never leaves the process. |
 
-Returns whatever `effect` returns. Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, or could not be confirmed.
+Returns whatever `effect` returns; with `idempotency_key`, the key's `EffectRecord` in state `unknown` instead ([below](#with-a-key)). Raises `StaleView` — carrying `expected_version` / `current_version`, `expected_generation` / `current_generation`, and a typed `hold_cause` — if the input moved, vanished, lost the grant it was read under, has no content recorded at the coordinator, or could not be confirmed.
 
 Branch on `hold_cause` rather than the message. It carries one of the
 published hold reasons — the same vocabulary, with the same meanings and the
@@ -10420,18 +11155,261 @@ same recoveries, that the coordinator answers with over HTTP: see
 and are never renamed, so match the whole value and treat one you do not
 recognise as a hold.
 
-One reason in that vocabulary this wrapper cannot raise: `content_claim_absent`.
-`gate()` reads a hash *comparison* from the coordinator rather than the hash it
-records, so "the claim matches" and "there is no claim at all" arrive here as
-one value and the wrapper assumes a claim exists. The
-[HTTP fence](#effect-fence-over-http) reads the coordinator's own record and is
-the surface that can answer that leg.
+**A file with no recorded content holds.** When the coordinator records no
+content for the file, nothing can say whether it changed, so `gate()` raises
+with `hold_cause` `content_claim_absent`, with and without a key, and keeps
+doing so until someone writes the file through the coordinator. Few files are
+left in that state: the read `gate()` decides from records the content of a file the
+coordinator first met without its hash, as by a Bash command that reads it in a
+Claude Code session. It cannot once an edit of the file was started and not
+committed, or when the coordinator keeps its state in Postgres: see [Capturing
+the comparands](#capturing-the-comparands). Reading such a file again, or
+`reacquire()` alone, does not record it. If `agent-coherence-status` shows a
+session holding the file `EXCLUSIVE` or `MODIFIED`, an edit of it is open and its
+commit records the content: wait and gate again, because a write would take the
+file from that edit. Otherwise, to clear the hold, `reacquire()`, check
+that the bytes it returns are what the file should hold, `write()` them once,
+then read and decide again. That write moves the version, so every other reader
+of the file has to read it again.
 
-**Fail-closed comparands.** An unconfirmed version (`0` — a degraded read) or an unconfirmed generation (`None` — a coordinator deny, a degraded read, an out-of-band edit the coordinator could not confirm, an older coordinator daemon from before this release's generation reporting, or the Claude Code plugin's Node coordinator, which reports no generation at all) always HOLDs, so `gate()` on a volume attached to the Node coordinator holds every time. In particular, this gate against an older coordinator daemon HOLDs loudly rather than silently reverting to the generation-blind check — restart the coordinator on the current version to clear it.
+**Fail-closed comparands.** An unconfirmed version (`0` — a degraded read) or an unconfirmed generation (`None` — a coordinator deny, a degraded read, an out-of-band edit the coordinator could not confirm, an older coordinator daemon that reports no generation or does not say whether it records the file's content, as every one before v0.17.0, or the Claude Code plugin's Node coordinator, which reports no generation at all) always HOLDs, so `gate()` on a volume attached to the Node coordinator holds every time. In particular, this gate against an older coordinator daemon HOLDs loudly rather than silently reverting to a check blind to either — restart the coordinator on the current version to clear it.
 
 **Scope.** Escaping effects only — a pure *write* effect uses `volume.write_cas_at(path, expected_version, content)` directly. The gate *orders* effects and never rolls one back, so for an escaping effect there is a residual re-read→fire window it narrows but cannot close. Single-host and cooperative (the caller opts in). Gating several mutually-consistent inputs at once is a coordinator-side operation, not this single-input wrapper.
 
-**A verdict, not a record.** Called as above, with only `decide` and `effect`, `gate()` is a pre-fire verdict: it records nothing about the effect or its outcome. If `effect` raises — a timeout from the service it calls, say — the exception propagates out of `gate()` and nothing notes that the effect may have started, so a later `gate()` that fires on the unchanged input is not evidence that the first effect did not happen. To be able to tell after a timeout or crash whether the effect already ran, keep its outcome in an [effect-outcome record](#effect-outcome-record), begun before the effect and settled after it.
+**A verdict, not a record.** Called as above, with only `decide` and `effect`, `gate()` is a pre-fire verdict: it records nothing about the effect or its outcome. If `effect` raises — a timeout from the service it calls, say — the exception propagates out of `gate()` and nothing notes that the effect may have started, so a later `gate()` that fires on the unchanged input is not evidence that the first effect did not happen. To be able to tell after a timeout or crash whether the effect already ran, keep its outcome in an [effect-outcome record](#effect-outcome-record), begun before the effect and settled after it: pass `idempotency_key` (below), or begin and settle one yourself.
+
+#### With a key
+
+Pass `idempotency_key` and `payload_digest` together, and `gate()` runs
+`effect` only under a record of the key begun before it. It returns that
+record, in state `unknown`, and never what `effect` returned:
+
+```python
+import hashlib
+
+from ccs.adapters import CoherentVolume, gate
+
+vol = CoherentVolume(workspace_root, managed=("billing/**",))
+
+record = gate(
+    vol,
+    "billing/invoice-0042.json",
+    decide=plan_charge,
+    effect=send_charge,
+    idempotency_key="billing/invoice-0042/charge",
+    payload_digest=hashlib.sha256(charge_payload).hexdigest(),
+)
+# record.state == "unknown": the charge may have happened. Find out from the
+# provider, then settle the key with the digest of its answer.
+vol.effect_settle(record.key, settled_as="confirmed", evidence_digest=receipt_digest)
+```
+
+The capture is one `read_with_version_generation(path, want_registration=True)`,
+and the record's one basis member is built from it, as in
+[From a `CoherentVolume`](#from-a-coherentvolume): the path, the version and
+ownership generation read, and the registration of the row read. When the
+fence lets the input through, `gate()` sends `volume.effect_begin` with that
+member and runs `effect` only when the begin admits a durable record. The
+record says `unknown` because the library never sees the effect's target:
+whether the effect happened is yours to find out and record with
+`effect_settle`, `confirmed` with the evidence that it did, `rejected` with
+the evidence that it did not. An exception from `effect` propagates as itself,
+and the record stays `unknown` until it is settled.
+
+`effect` must do its work when called. A coroutine, generator or async
+generator function is refused with `TypeError` before anything is read, so no
+key is begun. A plain function that returns a coroutine, a generator, an async
+generator or another awaitable was called after the begin: `gate()` ends what
+it returned where it can and raises `TypeError`. A coroutine, generator or
+async generator nothing has started runs none of its body, not even later from
+a reference the function kept. One that was started gets `GeneratorExit` at
+each point its cleanup stops, up to eight times in all, so its cleanup ends
+inside `gate()` but need not complete. It runs under any lock you hold around
+the call, so a cleanup that takes the same lock can wait for ever. A cleanup
+that catches `GeneratorExit` and retries in a loop repeats its work there.
+`gate()` stops once a pass leaves the cleanup holding the same objects, even
+when it changed what is in one, such as a connection pool it empties. A loop
+gets all eight when a variable, its own or one of what it awaits, gets a new
+object on each pass, such as a count of its attempts, a text it builds again or
+the future inside `asyncio.sleep(1)`; when it waits inside a `with` block it
+enters on each pass, such as `contextlib.suppress`; or when it holds a list, a
+dict, a tuple or another object Python makes no weak reference to, since
+`gate()` would have to keep that object alive to know it again. A new error
+usually does not count: `gate()` knows one only by its address, and Python
+gives the next one the same address unless something keeps the one before it,
+such as the new error, a list or a log handler, or takes its memory first.
+
+The `TypeError` says that `gate()` closed the object, or that some of it may
+still be running. Its `__cause__` is the error that stopped the close, if one
+did: any `Exception`, `asyncio.CancelledError` or `trio.Cancelled` its cleanup
+raised, or an error that says the object ignored the exit or was already
+running. Anything else, such as `KeyboardInterrupt`, reaches you as itself. It
+says the second when:
+
+- another thread or task is running the object or what it was awaiting, or it
+  has a step in flight;
+- its cleanup keeps catching `GeneratorExit`: it stopped where it had stopped
+  before, holding the same objects, or it caught the eighth;
+- it has only `__await__`, so there is nothing `gate()` can close;
+- a coroutine, generator or async generator it was awaiting is still suspended
+  once the close is over. Python closes an awaited coroutine only once, so one
+  whose own cleanup had to wait, such as an `async with` whose exit awaits,
+  stays suspended for as long as the effect, or anything else, refers to it.
+  Before Python 3.13 so does any async generator it was reading;
+- it was waiting on an async generator, itself or through what it was awaiting,
+  and nothing refers to that generator any more. It waits on one in an `async
+  for`, in an `aclose()`, and in an `async with` over a
+  `contextlib.asynccontextmanager` whose entry or exit waits. A running event
+  loop takes over one that had not ended, to end it later, and `gate()` cannot
+  see whether this one had. So an `async for row in rows()` reads this way even
+  when `rows()` ended;
+- it was stopped in an `asend(value)` or an `anext(it, default)` that holds two
+  coroutines or generators, the one it runs and a value or a default that is
+  one itself, so `gate()` cannot tell which it was running;
+- an error its cleanup raised keeps a frame that `gate()` cannot place. On
+  Python 3.11 that is the frame of a coroutine the cleanup itself awaited, such
+  as an `async with` exit, when the error passed through it, even when all of
+  it ended.
+
+When nothing else runs such an object, the code that handles its next
+`GeneratorExit` runs when its last reference goes. That is inside `gate()` if
+the function kept none, with three exceptions: an event loop can take over an
+async generator and end it later; a reference cycle can keep what an object was
+awaiting until a garbage collection; and on Python 3.11 an error that passed
+through a coroutine the cleanup itself awaited keeps what that coroutine, and
+each function it called on the way to the error, held, such as a file lock,
+until you drop the error. If the function kept one, the error can hold it too,
+through `effect`. So before you settle, make sure it cannot run: join the
+thread or await the task that runs it, leave the handler that caught the error,
+and drop every reference to the object, to what it awaited and to the error.
+Then call `gc.collect()` several times: an object dropped in the middle of its
+cleanup can leave what it awaited in a reference cycle, and collecting one can
+uncover the next, even after a call that returned 0. A collection can also hand
+an async generator to a running event loop, so let the loop run after each
+call, or do this once `asyncio.run()` has returned. Only the end of the process
+that called `effect` rules out all of it.
+
+Work the object or its cleanup handed to a task, a thread or an executor runs
+on either way. So can what `gate()` does not see, whichever text you get:
+
+- a generator or async generator held between two of its items, by a `for`, an
+  `async for`, an `async with` over a `contextlib.asynccontextmanager`, or a
+  variable after `next()` or `anext()`. An event loop can close an async one
+  later, even one only a local variable held, and its cleanup then runs in
+  full;
+- a coroutine or a generator that the object or its cleanup started without
+  awaiting it, and put anywhere but a local variable of its own calls, such as
+  an error's arguments, the object an `AttributeError` names, a list, a
+  reference cycle, a variable an inner function uses too, a call whose error
+  the cleanup caught and kept, or a call another thread made;
+- one awaited by a coroutine or generator that the cleanup closed itself, as in
+  `work.close()`;
+- one that a helper's cleanup was awaiting when Python dropped the helper. That
+  is a coroutine or generator the object was awaiting, or one that was started
+  and only held in a local variable, whose own cleanup had to wait and which
+  nothing else refers to. What it was awaiting stays suspended if your code
+  keeps it, and can otherwise end at a later garbage collection;
+- one reached through an object that is neither a coroutine nor a generator,
+  such as `map` or a wrapper class with its own iterator.
+
+A future or a task, anything `asyncio.isfuture` accepts, is not refused, since
+its work is already on its way; any other awaitable handle, such as another
+framework's future, is refused as one that may still be running. A lazy object
+that is not awaitable, such as an iterator that is not a generator, is not
+seen, and a task that was driving a coroutine the function returned fails or
+stays pending once `gate()` ends it.
+
+An error the cleanup raised keeps the frames it passed through. `gate()` clears
+those it can tell ran under its close, so what only their locals held ends
+there, what a call held before what its caller held, and leaves the others
+alone, such as those of an error other code raised and still holds. When the
+cleanup raised nothing, it clears none. A dict that `locals()` returned and
+your code kept stays as it was. One limit: Python does not record when a frame
+ran. If the object, or a worker its cleanup ran, raised an error before the
+close and the cleanup raises it again or raises from it, that error's frames
+are cleared too, and an object only they held is finalized inside `gate()`.
+
+The function, and the object while `gate()` ended it, may have done work, so
+the record stays `unknown`: settle it by what the effect's target shows, as any
+other `unknown` record, `rejected` only if the target shows it did not happen
+and cannot still happen.
+
+The key's owner is the volume's session, which ends when the volume closes.
+While no reconciler is named, that session settles the key, so settle it
+before the volume that began it closes, inside its `with` block when it has
+one. A key it began and did not settle before the volume closed or its
+process stopped is settled only by a [named reconciler](#naming-a-reconciler),
+so name one when a worker can stop between the begin and the settle. The reconciler
+settles `rejected` only when the effect did not happen and cannot still
+happen: a paused or slow worker is not a stopped one, and the library gives no
+way to tell them apart. An `unknown` key answers every later begin with the
+[`effect_outcome_unknown` refusal](#refusals-and-what-to-do), whatever the
+digest: never run the effect under a new key while it is `unknown`.
+
+When the fence lets the input through but the effect does not run, `gate()`
+raises `EffectNotRun` (in `ccs.core.exceptions`, a `CoherenceError`). Its
+`key_state` is one of `KEY_STATES` in `ccs.core.exceptions` and says what the
+key holds; `begin_outcome` is the begin's answer, and `record` the record that
+answer carries:
+
+| The begin | `key_state` | `begin_outcome` | What to do |
+|---|---|---|---|
+| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that admits the key may have lost an earlier attempt under it, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, re-decide under a new key on a durable store: every admission here is non-durable |
+| was refused `effect_basis_stale`: the input moved after the fence | `fresh` | the `EffectBeginRefused` | nothing was stored: reacquire, re-decide and gate again, with the same key |
+| was refused by the key's record (`effect_outcome_unknown`, `effect_already_confirmed`, `effect_key_rejected` or `effect_payload_mismatch`) | `recorded` | the `EffectBeginRefused` | an earlier attempt holds the key: follow that reason's row in [Refusals and what to do](#refusals-and-what-to-do) |
+| raised (its error is `__cause__`) | `unknown` | `None` | read the key with `get_effect_record` before using it again: no record means the key is fresh, and an `unknown` one is the `effect_outcome_unknown` row |
+
+A HOLD sends a begin only when the version or the ownership generation moved
+**forward** and the capture read reported a registration. The store then finds
+the basis stale, stores nothing, and answers by the key's record when the key
+has one. Every other HOLD sends nothing, since a begin could be admitted on a
+basis the store still backs. Either way the HOLD is raised and `effect` does
+not run, and the `StaleView` carries `key_state` and `begin_outcome`:
+
+| `key_state` on a HOLD | Meaning |
+|---|---|
+| `not_checked` | no begin was sent; the key is as it was before the call |
+| `fresh` | the begin stored nothing and the key has no record; the message is the HOLD's own |
+| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run. A store that admits a held member, such as one restored from an older copy, may have lost an earlier attempt under the key, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, reacquire, re-decide and use a new key; when the admission's `durable` is false, use it on a durable store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow that reason's row |
+| `unknown` | the begin raised, or its member could not be built; that error is `__cause__`. Read the key with `get_effect_record` before using it again |
+
+A `StaleView` raised by the capture read or inside `decide` is not this
+gate's HOLD: it carries `key_state` `None`, and no begin was sent. An
+exception raised inside `effect`, even a `StaleView` or a nested gate's
+`EffectNotRun`, comes after this call's begin was admitted: its record stays
+`unknown`, so settle it by what the effect's target shows. A split pair that the fence finds on its re-read is this
+gate's HOLD, with `key_state` `not_checked`. The Claude Code plugin's Node
+coordinator confirms no grant, so there a keyed call holds before any begin,
+with `key_state` `not_checked`.
+
+Never choose a settle from `key_state` alone: `recorded` covers a record this
+call began and one an earlier attempt holds, and `begin_outcome` tells them
+apart. Keep `exc.key_state` apart from the state of the record the begin
+answered with (`exc.record` on an `EffectNotRun`; on a HOLD, the `record` of
+`exc.begin_outcome`, which can be `None`): both can read `unknown`, the first
+about what this call learned of the key, the second the stored record's
+state. `key_state` `unknown` is conservative: it also covers a
+begin that stored nothing, such as a `CoordinatorUnreachable` raised before
+the request was sent, or a begin whose rows kept moving on a coordinator that
+keeps its state in Postgres, which reaches the volume as `CommitUnconfirmed`.
+When `__cause__` is `EffectRecordUnsupported`, the coordinator keeps no effect
+records and nothing was stored, and `get_effect_record` raises the same error.
+`begin_outcome` and `record` hold the key and its owner, so never log them as
+they are; the messages name only the path and the recovery. Both pickle with
+the error, while `__cause__` does not cross a process boundary. Any other
+exception, from the capture, from `decide` or from `effect`, means reading the
+key with `get_effect_record` before using it again.
+
+**What a key does not prove.** The library never observes the effect's
+target, so `confirmed` is the settler's evidence, and a `rejected` settle is
+not checked for truth either. The window between the fence's verdict and
+`effect` is the same as without a key. A refused begin stores nothing, and no
+decision is recorded for a HOLD other than the forward moves above. A store
+restored from an older copy can admit a held member's begin. A member without
+a registration is found by its path alone, so it cannot see its input deleted
+and registered again at the same path and version. The record routes of a
+coordinator that keeps its state in Postgres are not yet tested against a real
+server.
 
 ---
 
@@ -10596,7 +11574,11 @@ storage.
 `peer_mutated_since_read()` is conservative by design: it returns `True` when a peer
 has mutated the session since this agent's last read, **and** when this agent has never
 read yet (no baseline → "you must read first"). Call `get_items()` once to establish the
-baseline; after that it reports only genuine peer mutations.
+baseline. It also returns `True` when [crash recovery](#how-it-works) has reclaimed this
+agent's grant on the session, whether or not a peer has written, because the agent hears
+of no later write. Check it before this agent adds or removes items: its own change to
+the session sets the answer back to `False`, even if it never read the peer's. A
+change that raised can leave the answer `True`.
 
 ### RunHooks lifecycle (optional)
 
