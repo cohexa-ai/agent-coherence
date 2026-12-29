@@ -755,6 +755,56 @@ def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_ver
     assert _record_first(registry, artifact_id, reader) == (False, None)
 
 
+@pytest.mark.parametrize("read_again", [False, True], ids=["ended-at-once", "read-again-first"])
+def test_forgetting_the_editor_a_cut_off_take_over_displaced_keeps_the_sign_of_its_edit(
+    registry: Any, read_again: bool
+) -> None:
+    """The take-over ended the edit and then stopped. The editor's row is all
+    that shows an edit was open, so it stays, as INVALID, and no read records
+    what the edit left on disk."""
+    artifact_id, reader = _with_no_content(registry)
+    editor = uuid4()
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+    if read_again:
+        registry.set_agent_state(artifact_id, editor, MESIState.SHARED, trigger="first_read", tick=4)
+
+    assert registry.forget_agent(editor) == 0
+
+    assert registry.get_agent_state(artifact_id, editor) == MESIState.INVALID
+    assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
+def test_forgetting_displaced_editors_keeps_only_the_last_sign_of_an_edit(registry: Any) -> None:
+    """While the agent that took the file over is there, its own row shows the
+    edit, and the ended one's goes. Once its claim is cut off too, its row is
+    the last sign and stays."""
+    artifact_id, reader = _with_no_content(registry)
+    first, second = uuid4(), uuid4()
+    registry.set_agent_state(artifact_id, first, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, first, MESIState.INVALID, trigger="write", tick=3)
+    registry.set_agent_state(artifact_id, second, MESIState.EXCLUSIVE, trigger="write", tick=3)
+    assert registry.forget_agent(first) == 1
+    assert registry.get_agent_state(artifact_id, first) is None
+
+    registry.set_agent_state(artifact_id, second, MESIState.INVALID, trigger="write", tick=4)
+    assert registry.forget_agent(second) == 0
+    assert _record_first(registry, artifact_id, reader) == (False, None)
+
+
+@pytest.mark.parametrize("version, content_hash", [(1, "h0"), (2, None)], ids=["content-recorded", "a-later-version"])
+def test_forgetting_a_displaced_editor_leaves_no_row_once_content_or_a_version_is_recorded(
+    registry: Any, version: int, content_hash: str | None
+) -> None:
+    artifact_id, editor = uuid4(), uuid4()
+    registry.register_artifact(Artifact(id=artifact_id, name="a.md", version=version, content_hash=content_hash), "")
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="write", tick=3)
+
+    assert registry.forget_agent(editor) == 1
+    assert registry.get_agent_state(artifact_id, editor) is None
+
+
 def test_a_late_heartbeat_never_moves_the_stamp_back(registry: Any) -> None:
     """A later, lower tick leaves the stamp where it was, a higher one moves
     it on, and an agent that never sent one reads ``None``. A store that keeps

@@ -1432,6 +1432,12 @@ class RegistryBase(Protocol):
         an identity that has ended reads nothing and must stop counting as a
         reader of that file.
 
+        A registry that records content from a read keeps one more, INVALID
+        too: on an artifact at version 1 with no content recorded, the last row
+        whose ``read_generation`` is still the owner generation. It can be all
+        that shows an edit was open there, which is what
+        :meth:`SqliteExtended.record_first_content` refuses on.
+
         Refused with :func:`forget_refusal`'s
         :class:`~ccs.core.exceptions.ForgetRefused` (a ``ValueError``),
         deleting nothing, while the identity holds any EXCLUSIVE or MODIFIED
@@ -2017,13 +2023,18 @@ class SqliteExtended(RegistryBase, Protocol):
           write claim was reclaimed, released or handed off without a commit
           since;
         - no agent holds a write claim, ``reader`` included, and none has a
-          ``read_generation``, the mark a claim leaves. It shows a claim that
+          ``read_generation``, which every claim sets. It shows a claim that
           ended and left the owner generation as it was: by a take-over that
-          stopped before its own grant, or by a peer's in-process ``fetch``;
+          stopped before its own grant, or by a peer's in-process ``fetch``.
+          :meth:`RegistryBase.forget_agent` keeps the last row that has it;
         - ``reader`` holds a read grant.
 
-        Two such claims leave no mark either: one whose agent was forgotten
-        since, and one from before 0.9.1, which recorded none.
+        An agent's own in-process ``fetch`` sets ``read_generation`` too, and
+        nothing tells it from a claim, so it refuses as well. No route of the
+        coordinator makes one. Two claims are not seen once they have ended
+        with the owner generation unmoved: one from before 0.9.1, which set
+        none, and one whose agent a release up to 0.18.0 forgot, which deleted
+        the row.
 
         A store that cannot do this in one step returns ``False`` and records
         nothing; a commit records the content there."""

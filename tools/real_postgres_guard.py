@@ -172,7 +172,25 @@ MUST_PASS = frozenset(
         (_REG, "test_transfer_records_stay_inside_the_tenant"),
         (_REG, "test_a_transfer_that_waited_on_an_anchor_decides_again_from_what_the_peer_committed"),
         (_REG, "test_a_grant_row_in_the_tenant_makes_a_successor_known"),
+        (_REG, "test_what_a_forget_keeps_is_decided_inside_the_tenant"),
         (_PAR, "test_a_read_records_the_first_content_once[postgres]"),
+        (_PAR, "test_forgetting_displaced_editors_keeps_only_the_last_sign_of_an_edit[postgres]"),
+        (
+            _PAR,
+            "test_forgetting_the_editor_a_cut_off_take_over_displaced_keeps_the_sign_of_its_edit"
+            "[postgres-ended-at-once]",
+        ),
+        (
+            _PAR,
+            "test_forgetting_the_editor_a_cut_off_take_over_displaced_keeps_the_sign_of_its_edit"
+            "[postgres-read-again-first]",
+        ),
+        (_PAR, "test_forgetting_a_displaced_editor_leaves_no_row_once_content_or_a_version_is_recorded[postgres-a-later-version]"),
+        (
+            _PAR,
+            "test_forgetting_a_displaced_editor_leaves_no_row_once_content_or_a_version_is_recorded"
+            "[postgres-content-recorded]",
+        ),
         (_PAR, "test_a_name_registered_again_takes_its_first_content_until_it_is_edited[postgres-edited-since]"),
         (_PAR, "test_a_name_registered_again_takes_its_first_content_until_it_is_edited[postgres-not-edited-since]"),
         (

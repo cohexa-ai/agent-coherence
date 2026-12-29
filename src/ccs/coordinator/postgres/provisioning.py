@@ -200,13 +200,16 @@ agent, with no foreign key, so a removal leaves it.
 Forgetting. ``forget_agent`` reads the artifacts the agent has rows on, takes
 their anchors in binary order, then refuses if any row of the agent is
 MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those anchored
-artifacts, except one that records a sweep reclaim, which it keeps as INVALID,
-and deletes the agent's heartbeat and queued notices. A row granted on another
-artifact while it ran is left for the sweep: the call records the agent and
-the server's time in ``forgotten_agents``, the later time winning, except in
-the reserved tenant. ``sweep_candidates`` drops that mark once it is 300
-seconds old and the agent has no SHARED row, no row in a transient state, and
-no write grant that began before the mark was 300 seconds old.
+artifacts, except two kinds, which it keeps as INVALID: one that records a
+sweep reclaim, and, on an artifact at version 1 with no content recorded, the
+last one whose read generation is still the owner generation, which
+``record_first_content`` refuses on. It also deletes the agent's heartbeat and
+queued notices. A row granted on another artifact while it ran is left for the
+sweep: the call records the agent and the server's time in
+``forgotten_agents``, the later time winning, except in the reserved tenant.
+``sweep_candidates`` drops that mark once it is 300 seconds old and the agent
+has no SHARED row, no row in a transient state, and no write grant that began
+before the mark was 300 seconds old.
 
 The sweep. ``sweep_candidates`` lists the pairs of an artifact and an agent a
 sweep would act on, and ``sweep_pair`` judges one of them again under the

@@ -90,8 +90,11 @@ $ccs$;
 -- follows, in a statement of its own that sees what such a grant committed,
 -- over every row of the agent: a MODIFIED or EXCLUSIVE row anywhere refuses
 -- the call, which then changes nothing. Otherwise the rows on the anchored
--- artifacts go, except one that records a sweep reclaim, which stays,
--- INVALID. The agent's heartbeat goes, and every notice queued for it, under
+-- artifacts go, except two kinds, which stay, INVALID: one that records a
+-- sweep reclaim, and, on an artifact at version 1 with no content recorded,
+-- the last one whose read generation is still the owner generation, which
+-- record_first_content refuses on.
+-- The agent's heartbeat goes, and every notice queued for it, under
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
@@ -139,7 +142,18 @@ BEGIN
     END IF;
     DELETE FROM agent_states s
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
-          AND s.last_reclaim_trigger IS NULL;
+          AND s.last_reclaim_trigger IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM artifacts a
+              WHERE a.tenant_id = s.tenant_id AND a.artifact_id = s.artifact_id
+                AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+                AND a.owner_generation = s.read_generation
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_states o
+                    WHERE o.tenant_id = a.tenant_id AND o.artifact_id = a.artifact_id
+                      AND o.agent <> s.agent AND o.read_generation = a.owner_generation
+                )
+          );
     GET DIAGNOSTICS v_removed = ROW_COUNT;
     UPDATE agent_states s SET state = 'INVALID'
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)

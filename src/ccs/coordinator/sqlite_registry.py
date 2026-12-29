@@ -5604,10 +5604,22 @@ class SqliteArtifactRegistry:
         if held is not None:
             raise forget_refusal(agent_id, UUID(hex=held[0]))
         removed = self._conn.execute(
-            "DELETE FROM agent_states WHERE agent_id = ? AND last_reclaim_trigger IS NULL",
+            """
+            DELETE FROM agent_states
+            WHERE agent_id = ? AND last_reclaim_trigger IS NULL
+              AND NOT EXISTS (SELECT 1 FROM artifacts AS a
+                              WHERE a.id = agent_states.artifact_id AND a.version = 1
+                                AND (a.content_hash IS NULL OR a.content_hash = '')
+                                AND a.owner_generation = agent_states.read_generation
+                                AND NOT EXISTS (SELECT 1 FROM agent_states AS other
+                                                WHERE other.artifact_id = a.id
+                                                  AND other.agent_id != agent_states.agent_id
+                                                  AND other.read_generation = a.owner_generation))
+            """,
             (agent_id.hex,),
         ).rowcount
-        # The rows left record a reclaim. One the identity read again is
+        # The rows left record a reclaim, or are the last sign of an edit that
+        # record_first_content refuses on. One the identity read again is
         # SHARED; an ended identity reads nothing, so it stays as the record only.
         self._conn.execute(
             "UPDATE agent_states SET state = ? WHERE agent_id = ? AND state != ?",

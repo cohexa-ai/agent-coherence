@@ -3227,6 +3227,10 @@ What the coordinator does with an ended attempt:
 - A file state that records a sweep reclaim stays, as `INVALID`, with that
   record, so the operator view still reports the reclaim (see
   [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status)).
+- So does a file state that is all that still shows an edit was started, on a
+  file with no content recorded. That happens when another agent's edit ended
+  this one and then failed to start. It keeps a read from recording a half-done
+  edit (see [Capturing the comparands](#capturing-the-comparands)).
 - The attempt's id no longer names a handoff successor (see
   [Naming the successor](#naming-the-successor)).
 
@@ -5642,8 +5646,10 @@ snapshot, so the pair always describes the same state.
   - once the coordinator has admitted an edit of the file, by any session,
     yours included. An edit that is open, or that ended without a commit, can
     leave part of itself on disk. An edit it did not admit is a change made
-    outside the coordinator, and it cannot tell one that an older coordinator
-    (before 0.14.1) admitted and that ended without a commit;
+    outside the coordinator. It cannot tell two edits that ended without a
+    commit under an older coordinator: one admitted before 0.14.1, and one
+    that, up to 0.18.0, another agent's failed edit ended and whose own attempt
+    was then ended;
   - when it sends `verify_only`;
   - for a file first registered with 64 `f` characters as its hash, or when it
     sends that placeholder itself. It is no content's hash, and only a commit
@@ -7756,10 +7762,12 @@ more. A `CoherentVolume` sends it for each attempt it no longer uses (see
 [Attempts a volume ends](#attempts-a-volume-ends)). The stop releases and
 answers exactly as one without the field. Then, unless a grant is still held,
 the coordinator forgets the identity: its state on each file, its heartbeat,
-its queued notices and its `/status` row. A file state that records a sweep
-reclaim stays, as `INVALID`, with that record. Send it only for an identity that
-will never act again: the coordinator then treats it as never seen, so a later
-request under that id is no longer checked against what it read, and a
+its queued notices and its `/status` row. Two kinds of file state stay, as
+`INVALID`: one that records a sweep reclaim, and one that is all that still
+shows an edit was started on a file with no content recorded (see
+[Attempts a volume ends](#attempts-a-volume-ends)). Send it only for an identity
+that will never act again: the coordinator then treats it as never seen, so a
+later request under that id is no longer checked against what it read, and a
 compare-and-swap commit, for one, is decided on the version alone.
 
 | `ended` | Answer |

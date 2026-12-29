@@ -3577,6 +3577,26 @@ def test_a_first_content_is_decided_and_written_inside_the_tenant(store) -> None
 
 
 @pytest.mark.real_substrate
+def test_what_a_forget_keeps_is_decided_inside_the_tenant(store: _Store) -> None:
+    """Another tenant's row on the same id is no sign of an edit here, and its
+    artifact with nothing recorded keeps no row here."""
+    from ccs.core.types import Artifact  # noqa: PLC0415
+
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+    unrecorded, recorded, editor = uuid4(), uuid4(), uuid4()
+    for reg, content_hash in ((mine, "h0"), (theirs, "")):
+        reg.register_artifact(Artifact(id=unrecorded, name="a.md", version=1, content_hash=""), "")
+        reg.register_artifact(Artifact(id=recorded, name="b.md", version=1, content_hash=content_hash), "")
+    for reg, agent, artifact in ((mine, editor, unrecorded), (mine, editor, recorded), (theirs, uuid4(), unrecorded)):
+        reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=1)
+        reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="write", tick=2)
+
+    assert mine.forget_agent(editor) == 1
+    assert mine.get_agent_state(unrecorded, editor) == MESIState.INVALID
+    assert mine.get_agent_state(recorded, editor) is None
+
+
+@pytest.mark.real_substrate
 def test_register_and_resolve_stamp_the_server_clock(store) -> None:
     """Registering and resolving set the artifact's last update from the
     server's clock, the time transfer-record eviction ages from."""

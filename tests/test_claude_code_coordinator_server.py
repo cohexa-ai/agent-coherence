@@ -11347,19 +11347,24 @@ def test_a_read_during_an_edit_records_nothing(coordinator, client: _Client, rea
     assert _recorded_content(coordinator) == _hash("v2")
 
 
-@pytest.mark.parametrize("ended_by", ["a-failed-edit", "the-end-of-the-turn", "crash-recovery", "a-take-over-cut-off"])
+@pytest.mark.parametrize("ended_by", [
+    "a-failed-edit", "the-end-of-the-turn", "crash-recovery", "a-take-over-cut-off", "a-take-over-cut-off-then-its-end",
+])
 def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
     coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, ended_by: str,
 ) -> None:
     """The version did not move and no claim stands, but the edit may have left
     a part of itself on disk. Only a commit records the content then."""
     editor, reader = str(uuid.uuid4()), str(uuid.uuid4())
-    assert client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})[1].get("ok") is True
+    # Only a subagent can end; a stop without its id is the end of a turn.
+    who = {"session_id": editor, **({"agent_id": "a-subagent"} if ended_by.endswith("its-end") else {})}
+    edit = {**who, "path": "plan.md"}
+    assert client.post("/hooks/pre-edit", edit)[1].get("ok") is True
     if ended_by == "a-failed-edit":
-        client.post("/hooks/post-edit", {"session_id": editor, "path": "plan.md", "content_hash": None, "success": False})
+        client.post("/hooks/post-edit", {**edit, "content_hash": None, "success": False})
     elif ended_by == "the-end-of-the-turn":
-        client.post("/hooks/session-stop", {"session_id": editor})
-    elif ended_by == "a-take-over-cut-off":
+        client.post("/hooks/session-stop", who)
+    elif ended_by.startswith("a-take-over-cut-off"):
         # Another session's edit ends this claim, and its own grant fails.
         grant = coordinator.registry.set_agent_state
 
@@ -11374,6 +11379,8 @@ def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
         assert taken.get("ok") is not True, taken
         states = coordinator.registry.get_state_map(coordinator.registry.lookup_artifact_id_by_name("plan.md"))
         assert MESIState.EXCLUSIVE not in states.values(), states
+        if ended_by.endswith("its-end"):
+            assert client.post("/hooks/session-stop", {**who, "ended": True})[1]["ok"] is True
     else:
         # The editor died: the sweep, run an hour later, takes its claim back.
         assert coordinator.service.enforce_stable_grant_timeouts(

@@ -151,7 +151,8 @@ gives each command.
   edit was open, and the next read that sent the file's hash could record a
   half-done edit as the file's content, so a gate proceeded on it. No read
   records the content then; a commit does. This concerns a file first met without
-  a hash, on SQLite in 0.18.0.
+  a hash, on SQLite in 0.18.0. For such a file the coordinator now keeps the last
+  state that shows the edit, as `INVALID`, even when the agent that made it ends.
 - **On Postgres, the first read that sends a file's hash records the content of
   a file that has none recorded,** as on SQLite since 0.18.0. A file first met
   without a hash, such as one a Bash command read, held every gate with
