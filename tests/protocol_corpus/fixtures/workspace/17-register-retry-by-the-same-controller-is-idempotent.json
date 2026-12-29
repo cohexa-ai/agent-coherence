@@ -1,6 +1,6 @@
 {
   "name": "workspace-restore-register-retry-by-the-same-controller-is-idempotent",
-  "description": "#191 retry: the controller that claimed the checkpoint re-drives the same write-set (a crash-resumed registration). It is not refused; the member already carries the manifest fingerprint from the first registration, so it is `skipped`, no version moves, `status` is `empty_write_set` (commit_all never called) -- and `retry_of_own_registration: true` is what tells \"I registered this\" from \"someone else did\".",
+  "description": "#191 retry: the controller that claimed the checkpoint re-drives the same write-set (a crash-resumed registration). It is not refused; the member already carries the manifest fingerprint from the first registration, so it is `skipped`, no version moves, `status` is `empty_write_set` (commit_all never called) -- and `retry_of_own_registration: true` is what tells \"I registered this\" from \"someone else did\". The retry ends one read, the hold the first registration left its own controller: it cannot be told from a second restore of the checkpoint, so whoever holds the file is asked to read it again.",
   "setup": {
     "tracked": [
       "docs/**"
@@ -100,7 +100,7 @@
         "docs/plan.md"
       ],
       "refused": {},
-      "invalidated": 0,
+      "invalidated": 1,
       "retry_of_own_registration": true,
       "coordinator_epoch": "<MINTED>"
     }

@@ -310,7 +310,8 @@ class CoherenceAdapterCore:
         copy = binding.runtime.cache.get(artifact_id)
         if artifact is None or copy is None or copy.local_version < artifact.version:
             return True
-        # An interrupt can land after a copy's version is stored and before its text.
+        # An interrupt can land in the registry's commit after it stored the new
+        # text and before the new version.
         return binding.runtime.content(artifact_id) != self.registry.get_content(artifact_id)
 
     def _holds_a_grant(self, binding: AgentBinding, artifact_id: UUID) -> bool:

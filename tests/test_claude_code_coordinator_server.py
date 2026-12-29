@@ -22335,3 +22335,82 @@ def test_a_caller_naming_a_bound_peer_without_its_principal_can_heal_its_stale_v
         "did, and the second carries the hash of the recorded bytes, or any "
         "bytes when the record holds no content claim"
     ) in harm, harm
+
+
+# ----------------------------------------------------------------------
+# A restore that puts back recorded content still ends the reads of what it
+# replaced
+# ----------------------------------------------------------------------
+
+
+def _read_by_shell(desk: _PlanDesk, sid: str) -> None:
+    """A session reads the file with ``cat``. Strict mode denies the first one
+    of content that is not the recorded content and admits the next."""
+    for _ in range(2):
+        status, answer = desk.client.post(
+            "/hooks/pre-bash", {"session_id": sid, "command": "cat plan.md"})
+        assert status == 200, answer
+    assert not _denied(answer), answer
+
+
+def _restore_over_http(desk: _PlanDesk, sid: str, *, records_member: bool) -> dict:
+    """Damage ``plan.md`` outside the coordinator, have ``sid`` read that, and
+    put the captured bytes back the way a client that writes them itself does.
+    Returns the registration's answer."""
+    captured = desk.file.read_bytes()
+    restorer = str(uuid.uuid4())
+    status, checkpoint = desk.client.post("/workspace/checkpoint", {
+        "session_id": restorer, "name": "before", "window_min": 1.0, "window_max": 1.0,
+        "members": [{"member_path": "plan.md", "native_token": "v1",
+                     "fingerprint": _bytes_hash(captured), "captured_at": 1.0}],
+    })
+    assert status == 200 and checkpoint["ok"] is True, checkpoint
+    desk.file.write_bytes(b"damaged\n")
+    _read_by_shell(desk, sid)
+    desk.file.write_bytes(captured)
+    request = {"session_id": restorer, "checkpoint_id": checkpoint["checkpoint_id"]}
+    if records_member:
+        status, recorded = desk.client.post("/workspace/restore/member", {
+            **request, "member_path": "plan.md", "restore_outcome": "restored"})
+        assert status == 200 and recorded["ok"] is True, recorded
+    status, registered = desk.client.post("/workspace/restore/register", {
+        **request, "writes": [{"member_path": "plan.md", "fingerprint": _bytes_hash(captured)}]})
+    assert status == 200 and registered["ok"] is True, registered
+    return registered
+
+
+@pytest.mark.parametrize("records_member", [True, False], ids=["member_then_register", "register_only"])
+@pytest.mark.parametrize("met_by", ["read", "shell"])
+def test_an_edit_built_on_content_a_restore_replaced_is_refused_until_a_read(
+    plan_desk: _PlanDesk, met_by: str, records_member: bool
+) -> None:
+    first, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    if met_by == "read":
+        plan_desk.read(first)
+    else:
+        _read_by_shell(plan_desk, first)
+
+    registered = _restore_over_http(plan_desk, reader, records_member=records_member)
+
+    # Read first: the content was recorded, so no version moves and the file is
+    # skipped. Shell first: none was, so the registration commits it.
+    assert registered["skipped"] == (["plan.md"] if met_by == "read" else [])
+    assert _denied(plan_desk.edit(reader)), "the edit was built on content that is gone"
+    assert plan_desk.read(reader)["status"] == "fresh"
+    assert plan_desk.edit(reader).get("ok") is True
+
+
+def test_a_warn_mode_reader_of_content_a_restore_replaced_is_told_at_its_next_read(
+    coordinator, client: _Client
+) -> None:
+    """As after a peer's commit: warn mode refuses nothing, and says at the
+    session's next read that its copy was out of date."""
+    desk = _PlanDesk(coordinator, client)
+    desk.file.write_bytes(b"v1\n")
+    desk.read(str(uuid.uuid4()))
+    reader = str(uuid.uuid4())
+    registered = _restore_over_http(desk, reader, records_member=True)
+    assert registered["skipped"] == ["plan.md"]
+    answer = desk.read(reader)
+    assert answer["status"] != "fresh", answer
+    assert desk.read(reader)["status"] == "fresh"

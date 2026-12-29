@@ -233,9 +233,29 @@ the default SQLite store needs no migration.
     ask a gate first;
   - a substrate key first registered by a commit that lost follows the same
     rule: in strict mode, a later change to it made outside the coordinator
-    raises `ViewWedged`;
-  - a workspace restore that puts back the recorded content registers nothing
-    for that file, so a session that read the content it replaced is not told.
+    raises `ViewWedged`.
+- **A workspace restore now ends the reads of content it replaced when that
+  content came from outside the coordinator.** Such a restore puts back the
+  content the coordinator has on record, so the file's version did not move and
+  no session was told: one that had read the replaced content kept its read, and
+  its next edit was admitted, in strict mode too. Each session holding a file
+  now loses its read when a restore writes that file. Strict mode refuses its
+  next edit until it reads the file again, and warn mode warns at its next read,
+  as after a commit. A restore that finds the file already right ends no read.
+  **What changes for a caller:**
+  - a session that had read only the captured content is asked to read again as
+    well;
+  - a client that writes the files itself ends their reads each time it
+    registers a member that is not recorded `restored`, and each time it records
+    one `restored`, `held_unconfirmed` or `target_lost`. A request sent twice
+    asks the readers again, so `POST /workspace/restore/register` can answer a
+    retry with `invalidated` above 0;
+  - a restore store of your own passed to `WorkspaceVersioner` must add
+    `end_reads_of_restored_file` and accept `reads_ended` on
+    `set_workspace_checkpoint_member_restore`.
+
+  Not stopped: an edit admitted before the restore, and a compare-and-swap write
+  that is checked by version alone.
 - **A read no longer ends the same session's edit of the file.** When one
   session sent a read and an edit of one file at the same time, the read could
   finish last and turn the edit's write claim into a read grant. The edit then
@@ -713,6 +733,27 @@ the default SQLite store needs no migration.
   returns `True` for each agent whose grant the change had taken. A write also
   no longer raises "dictionary changed size during iteration" after it has
   landed when another thread registers an agent meanwhile.
+- **An agent does not go back to an old copy that another thread has just
+  dropped.** A write by another agent, or a crash recovery reclaim, could land
+  on another thread while the agent was reading or writing the same item. The
+  agent then stored its older copy again after the drop. Under `eager` and
+  `broadcast` the next write by another agent corrected it. Under the others no
+  later write did: the agent read the old value until it wrote the item itself
+  under `lazy`, the default, and until the copy expired under `lease` and
+  `access_count`. A copy that a fetch or a write brings is now stored before
+  another agent's write or a reclaim can land, and a read answered from the copy
+  no longer puts back one that was dropped meanwhile. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed the later changes;
+  it now returns `True` for them. `CCSStore` runs one call at a time and was not
+  affected.
+- **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
+  several threads acted as one agent, or another agent wrote under `eager` or
+  `broadcast`, `make_content` could be given the new version of the agent's copy
+  while the text was still the old one. What it built on that text was accepted,
+  and the other update, also accepted, was gone without an error. The text is
+  now stored before its version. `make_content` can still see a text newer than
+  its version; that commit is refused and tried again.
 - **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
   bits.** It replaces `.claude/settings.local.json`. The new file now gets the
   old one's read, write and execute bits before any content goes in, and its

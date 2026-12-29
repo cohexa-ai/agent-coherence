@@ -142,6 +142,17 @@ hash filter (an artifact already carrying the manifest fingerprint is skipped,
 so a crash between the ``commit_all`` landing and the marker write still
 re-answers without a second version bump).
 
+**Ending the reads of what a restore replaces.** A session that read a file
+before the restore wrote it holds content that is gone. The registration's
+commit ends that read when the file's version moves; a file already recorded at
+the manifest fingerprint, because it was changed outside the coordinator, is
+skipped and moves none. So the file leg ends the reads itself, just before it
+writes and again just after for a session that read in between
+(:meth:`CheckpointRestoreStore.end_reads_of_restored_file`). A write that is
+refused has ended them too. A leg that finds the file right writes nothing and
+ends nothing, which is why a resume, or another checkpoint's restore, takes no
+read from a session that has read again.
+
 **Pins (WV Unit 6 / R9)** — "``restorable`` means restorable, or says
 ``restorable-unpinned`` loudly". :meth:`WorkspaceVersioner.checkpoint` runs
 the pin legs by default (``pin=True``) right after the manifest persists —
@@ -262,7 +273,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.substrate import ArbitrationTier, RestoreTier, derive_restore_tier
 from ccs.core.substrate import sha256_hex as _sha256_hex
-from ccs.core.types import WorkspaceRegistrationResult, WorkspaceRestoreWrite
+from ccs.core.types import EndedReads, WorkspaceRegistrationResult, WorkspaceRestoreWrite
 
 logger = logging.getLogger(__name__)
 
@@ -470,6 +481,9 @@ class CheckpointRestoreStore(Protocol):
     registration answer from the coordinator's registered state (a
     refused-terminal registration must never re-read as ``None``-means-fine)
     — it never resolves, mints, or mutates anything.
+    :meth:`end_reads_of_restored_file` ends the reads of a file the engine is
+    about to write, or has just written, where no commit is sure to; the engine
+    says so when it records the member, with ``reads_ended``.
     :meth:`WorkspaceVersioner.restore` verifies its service speaks this surface
     BEFORE touching any state (fail-fast on a capture-only service).
     """
@@ -494,7 +508,18 @@ class CheckpointRestoreStore(Protocol):
         *,
         restore_outcome: str | None,
         deleted_at_restore: float | None = None,
+        reads_ended: bool = False,
     ) -> None:
+        ...
+
+    def end_reads_of_restored_file(
+        self,
+        member_path: str,
+        fingerprint: str,
+        *,
+        if_version: int | None = None,
+        issued_at_tick: int = 0,
+    ) -> EndedReads:
         ...
 
     def register_workspace_restore(
@@ -780,9 +805,10 @@ class RestoreRegistration:
     forced); ``deleted_recorded`` names the delete-leg members whose
     registration is their durable ``deleted_at_restore`` record; ``skipped``
     names file members already registered at the manifest fingerprint (the
-    exactly-once filter). ``invalidated_peers`` counts the invalidation
-    signals the commit returned (broadcast-after-commit: registered peers
-    holding a member were atomically invalidated by the registry).
+    exactly-once filter). ``invalidated_peers`` counts the reads this run
+    ended: the invalidation signals the commit returned (broadcast-after-commit:
+    registered peers holding a member were atomically invalidated by the
+    registry) and the reads the file legs ended around their own writes.
 
     Run-local detail, durable REBUILD: durable rows retain outcomes and the
     ``registered`` status marker, not this detail — a report rebuilt from
@@ -855,6 +881,18 @@ class _ObjectLiveView:
     comparand: str
     pointer: str | None = None
     fingerprint: str | None = None
+
+
+class _EndingReadsFailed(Exception):
+    """The store could not end the reads of a file a leg writes. Carries what
+    the store raised past the arms that handle the SOURCE's failures, which
+    can be of the same types: a lost answer from the store is a
+    :class:`~ccs.core.exceptions.CommitUnconfirmed` too, and taking it for the
+    write's would conclude a member that was never written."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__(str(failure))
+        self.failure = failure
 
 
 class _LegBudget:
@@ -930,6 +968,7 @@ class WorkspaceVersioner:
         # write (Unit 5 wires the real coordinator-retention resolver).
         self._file_resolver = file_resolver
         self._lock = threading.Lock()
+        self._reads_ended = 0  # by the file legs of the run that holds the lock
         self._members: list[_FileMember | _ObjectMember | _ForwardOnlyMember] = []
 
     # --- member registration --------------------------------------------------
@@ -1820,6 +1859,7 @@ class WorkspaceVersioner:
         store.set_workspace_checkpoint_restore_status(
             checkpoint_id, RESTORE_STATUS_IN_PROGRESS, updated_at=float(self._clock())
         )
+        self._reads_ended = 0
         outcomes: list[MemberRestoreOutcome] = []
         for row in rows:
             if row.restore_outcome is not None:
@@ -1835,10 +1875,15 @@ class WorkspaceVersioner:
                 row.member_path,
                 restore_outcome=outcome.outcome,
                 deleted_at_restore=outcome.deleted_at_restore,
+                reads_ended=True,
             )
             outcomes.append(outcome)
         registration = self._registration_seam(
             store, checkpoint_id, rows, outcomes, prior_run=prior_registration
+        )
+        registration = replace(
+            registration,
+            invalidated_peers=registration.invalidated_peers + self._reads_ended,
         )
         if registration.status in (
             WORKSPACE_REGISTRATION_COMMITTED,
@@ -2046,8 +2091,8 @@ class WorkspaceVersioner:
         if not isinstance(self._service, CheckpointRestoreStore):
             raise TypeError(
                 "restore needs a service speaking the CheckpointRestoreStore "
-                "surface (checkpoint read + durable restore progress + the "
-                "Unit-5 registration); this service "
+                "surface (checkpoint read + durable restore progress + "
+                "end_reads_of_restored_file + the Unit-5 registration); this service "
                 f"({type(self._service).__name__}) does not — a capture-only "
                 "seam cannot record a crash-resumable, registrable restore"
             )
@@ -2168,6 +2213,8 @@ class WorkspaceVersioner:
         """
         try:
             return self._drive_member(row)
+        except _EndingReadsFailed as store_raise:
+            raise store_raise.failure
         except (ConnectionError, TimeoutError):
             # Transient transport shapes: crash-resume, never terminalized.
             raise
@@ -2745,7 +2792,7 @@ class WorkspaceVersioner:
         source = member.source
         assert isinstance(source, FileRestoreTarget)  # pre-flight guaranteed
         try:
-            source.write_cas_at(path, live_version, pinned)
+            self._write_ending_reads(row, source, live_version, pinned)
         except CasVersionConflict:
             # DETECTION fired: a foreign edit moved the version between the
             # read and the CAS — re-drive from a fresh read (leg-budgeted).
@@ -2812,6 +2859,46 @@ class WorkspaceVersioner:
                 fingerprint=live_fingerprint,
             ),
         )
+
+    def _write_ending_reads(
+        self, row: CheckpointMember, source: FileRestoreTarget, live_version: int, pinned: bytes
+    ) -> None:
+        """Write the captured bytes, ending the reads of what they replace just
+        before, and again just after for a session that read in between. The
+        second time runs however the write ends, because a write that raises may
+        have landed its bytes."""
+        recorded = self._end_replaced_reads(row)
+        # A file first recorded in between is at version 1.
+        written_over = 1 if recorded is None else recorded
+        try:
+            source.write_cas_at(row.member_path, live_version, pinned)
+        finally:
+            try:
+                self._end_replaced_reads(row, if_version=written_over)
+            except _EndingReadsFailed:
+                # Once more, because a resumed run would find the file right
+                # and tell nobody.
+                self._end_replaced_reads(row, if_version=written_over)
+
+    def _end_replaced_reads(
+        self, row: CheckpointMember, *, if_version: int | None = None
+    ) -> int | None:
+        """End the reads of the content this leg replaces in ``row``'s file.
+        Returns the file's recorded version. Raises :class:`_EndingReadsFailed`
+        for anything the store raises."""
+        assert row.fingerprint is not None  # only a captured file is written
+        store = self._require_restore_store()
+        try:
+            ended = store.end_reads_of_restored_file(
+                row.member_path,
+                row.fingerprint,
+                if_version=if_version,
+                issued_at_tick=int(self._clock()),
+            )
+        except Exception as failure:
+            raise _EndingReadsFailed(failure) from failure
+        self._reads_ended += len(ended.signals)
+        return ended.version
 
     # --- restore report reconstruction (durable rows → report) ----------------
 
