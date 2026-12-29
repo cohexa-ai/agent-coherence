@@ -2229,7 +2229,9 @@ def test_a_first_start_that_loses_the_pin_race_is_refused_and_keeps_the_winner_p
     monkeypatch.setattr(coordinator_server, "write_pin", race)
     err = _refused_start(tmp_path, holds_workspace_lock=True)
     assert err.cause == BIND_CAUSE_STORE_REFUSED
-    _assert_pin_line(err, tmp_path, winner)
+    assert str(pin_path(tmp_path)) in err.detail and "pinned tenant" in err.detail
+    assert "remove" not in err.detail
+    assert len(postgres_stub.closed) == 1
     assert read_pin(tmp_path) == winner
     leftovers = [entry.name for entry in pin_path(tmp_path).parent.iterdir() if entry.name.endswith(".tmp")]
     assert leftovers == []

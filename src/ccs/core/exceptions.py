@@ -38,19 +38,21 @@ STALE_READ_GENERATION_REASON = "stale_read_generation"
 # an agent or operator can branch.
 #
 # Honest limits of the discriminator: VERSION_MOVED, GRANT_RECLAIMED,
-# GRANT_PREEMPTED, INPUT_VANISHED, READ_DENIED and CONTENT_CLAIM_ABSENT are
-# recoverable — reacquire, re-decide, re-gate. SPLIT_PAIR is recoverable too,
-# but not by a reacquire: the bytes on disk stay unrecorded until a write
-# records them. GENERATION_UNCONFIRMED is the
+# GRANT_PREEMPTED, INPUT_VANISHED and READ_DENIED are recoverable — reacquire,
+# re-decide, re-gate. SPLIT_PAIR and CONTENT_CLAIM_ABSENT are recoverable too,
+# but not by a reacquire: a hashed read records the bytes on disk where it can,
+# and the rest stay unrecorded until a commit records them. GENERATION_UNCONFIRMED is the
 # residual bucket and is NOT a clean
 # permanent/transient signal: a degraded read, an unconfirmable foreign edit,
-# and a coordinator that predates generation reporting all land there. Treat it
-# as "reacquire and re-gate first"; a HOLD that survives a SUCCESSFUL reacquire
-# is the one that needs an operator (check the daemon's version). Splitting
+# and a coordinator that predates generation reporting, or that does not say
+# whether it records the content (before 0.17.0), all land there. Treat it
+# as "reacquire and re-gate first, for up to about a minute"; one that outlasts
+# that may be an edit only a write records, and a HOLD that survives that too is the one that needs an
+# operator (check the daemon's version). Splitting
 # READ_DENIED out is what keeps the common strict-mode reclaim — which reaches
 # the client as a deny, not as a missing field — from hiding in that bucket, and
 # splitting CONTENT_CLAIM_ABSENT out keeps a coordinator that simply holds no
-# content claim — whose fix is a re-read, not an operator — from hiding there too.
+# content claim — whose fix is one write, not an operator — from hiding there too.
 HOLD_VERSION_MOVED = "version_moved"
 HOLD_GRANT_RECLAIMED = "grant_reclaimed"
 # The grant the decision was read under did not STAND at the re-validate read
@@ -74,8 +76,9 @@ HOLD_READ_DENIED = "read_denied"
 # recorded hash is absent, empty, or the all-``f`` launch-gate sentinel — so it
 # cannot vouch that the bytes the decision was derived from ARE the content at
 # the version it reports. Split OUT of the residual bucket because the caller's
-# recovery differs: re-read your bytes (the coordinator will record a claim on
-# the next observation), NOT "check the daemon's version and call an operator".
+# recovery differs: write the bytes through the coordinator once, which records
+# them (the read before the fence could not), NOT "check the daemon's version
+# and call an operator".
 # Before this reason existed the empty-recorded-hash form did not HOLD at all:
 # ``hash_differs`` needs a TRUTHY recorded hash on both sides, so the generation
 # was never demoted and the effect fired against a value nothing backs.
@@ -700,9 +703,13 @@ member without a registration, more than one record carries its path (pass
 the member's registration); or, when the member carries an owner generation,
 the generation moved with the version unchanged. Compared in the begin's
 atomic step, before the insert. Nothing was stored and the key stays fresh.
-The refusal carries no record and every stale member as the caller passed it,
-in request order, never only the first. Do not fire: re-read every input that
-moved, decide again, and begin again. A key that is already recorded answers
+The coordinator and ``CoherentVolume`` also answer it when they can tell that
+a member's read returned bytes that were not the content of the version it
+names: it carries the registration that read reported, or it carries none and
+the same session read it. The refusal
+carries no record and every stale member as the caller passed it, in request
+order, never only the first. Do not fire: re-read every input it lists, decide
+again, and begin again. A key that is already recorded answers
 by its record instead, whatever the basis.
 
 A member without a registration is found by its path alone, so it cannot see
@@ -1592,9 +1599,9 @@ class StaleView(CoherenceError):
     member_reason: str | None = None
     #: WHICH hold class fired, as a typed value (see the ``HOLD_*`` constants).
     #: ``None`` on coordinator-raised instances. Matched on this, never on the
-    #: human message — and it is the difference between a HOLD ``reacquire()``
-    #: clears and one it never can (``HOLD_GENERATION_UNCONFIRMED`` against a
-    #: coordinator that does not report generations is an operator fix).
+    #: human message. ``HOLD_GENERATION_UNCONFIRMED`` alone does not say whether
+    #: ``reacquire()`` clears the HOLD: it covers cases that clear and a
+    #: coordinator that reports no generations, where it never does.
     hold_cause: str | None = None
     #: Ownership-epoch drift set by gate()'s HOLD; ``None`` on coordinator-raised
     #: instances AND when the coordinator never confirmed a generation.
@@ -1819,6 +1826,11 @@ class CommitUnconfirmed(CoherenceError):
     absent. A pessimistic ``write()`` is the exception: its bytes are already
     on disk, a read that refuses stale bytes refuses them until a write of the
     path is recorded, so write the path again, which records it either way.
+    A substrate ``commit()`` also raises it when its write did land and the
+    coordinator refused to record it, or did not say. Its message then says "The
+    change is made": do not make it again. Otherwise look for the change itself,
+    not for the exact bytes sent: a peer may have built on them. If it is not
+    there, make it again only if no other writer can have undone it on purpose.
     Carries :data:`COMMIT_UNCONFIRMED_REASON`."""
 
     reason = COMMIT_UNCONFIRMED_REASON
@@ -2074,6 +2086,10 @@ class CoordinatorFailed(CoherenceError):
     sends the release again, where waiting for the holder waits on a peer
     that does not exist.
 
+    ``get_effect_record()`` raises it, in either mode, for a ``degraded``
+    answer as well: that route gives one body for a read cut short and for a
+    read that failed.
+
     A refuse-mode ``write()`` raises it as well, with nothing written, for two
     answers to its grant request. ``unavailable``: the coordinator could not
     decide in time and the abandoned work may still take the grant, so retry, or
@@ -2283,10 +2299,10 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     its read and its CAS: recover with a fresh identity.
 
     ``current_version`` is authoritative when the coordinator itself reported it
-    (a bump-conflict). On a substrate-side CAS loss — where the coordinator was
-    not re-read — it is best-effort (the version observed at pre-read time); a
-    caller keys recovery on ``reacquire()`` (which re-reads fresh), not on the
-    numeric.
+    (a volume's refused compare-and-swap). On a substrate-side CAS loss — where
+    the coordinator was not re-read — it is best-effort (the version observed at
+    pre-read time); a caller keys recovery on ``reacquire()`` (which re-reads
+    fresh), not on the numeric.
 
     :attr:`captured_generation` and :attr:`owner_generation` are the
     coordinator refusal's pair, as on :class:`ConflictDetail`. Both are

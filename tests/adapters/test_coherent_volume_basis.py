@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+import ccs.adapters.claude_code.coordinator_server as coordinator_server_module
 import ccs.adapters.coherent_volume as coherent_volume_module
 from ccs.adapters.claude_code.coordinator_server import CoordinatorHTTPServer
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
@@ -39,11 +40,13 @@ from ccs.core.basis import (
     BasisCommitAnswer,
     BasisMember,
     CheckedMember,
+    EffectBasisMember,
     MovedMember,
     TargetRefusal,
 )
 from ccs.core.exceptions import (
     BasisCheckAbsent,
+    CasVersionConflict,
     CoherenceError,
     CommitUnconfirmed,
     CoordinatorFailed,
@@ -51,7 +54,9 @@ from ccs.core.exceptions import (
     GiverFenced,
     InvariantViolationError,
     StaleView,
+    ViewWedged,
 )
+from ccs.core.types import EffectBeginAdmitted, EffectBeginRefused
 from tests.coordinator_helpers import answer_with_status, recorded_version, serve_in_process, write_holders
 
 _A = "data/a.txt"
@@ -77,7 +82,8 @@ _NO_CONTENT_RECORDED = (
     "file yet, so its version vouches for no bytes and it reports no registration to "
     "record. Reading again does not change that: a commit of the file through the "
     "coordinator (write(), write_cas or write_cas_at) records its content, and a read "
-    "after that commit records the member."
+    "after that commit records the member. If another session is editing the file, "
+    "wait for its commit instead of writing."
 )
 _REGISTRATION_NOT_REPORTED = (
     "cannot record a basis member for {rel}: the coordinator answered the read without "
@@ -263,24 +269,24 @@ def test_read_for_basis_returns_the_bytes_and_the_member_the_coordinator_records
     assert _baseline(vol, _A) == _sha(b"a1")
 
 
-def test_the_version_reads_send_and_return_what_they_did_before(
+def test_only_the_generation_read_asks_for_the_registration(
     volumes: VolumeFactory, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``read_with_version`` and ``read_with_version_generation`` send the same
-    pre-read as before the basis reads existed, without the registration
-    opt-in, and return the same shapes.
-
-    Prevents a version read whose request changed under its existing callers."""
+    """``read_with_version`` sends the pre-read it sent before the basis reads
+    existed. ``read_with_version_generation`` adds the registration opt-in and
+    nothing else: a ``null`` one is how the effect fence learns that the
+    coordinator records no content for the file. Both return what they did, and
+    ``last_read_registration`` still reports only what a caller asked for."""
     vol = volumes()
     sent = _wire(monkeypatch)
 
     assert vol.read_with_version(_A) == (b"a1", 1)
     assert vol.read_with_version_generation(_B) == (b"b1", 1, 0)
+    assert vol.last_read_registration is None
 
-    reads = [payload for route, payload in sent if route == _PRE_READ]
-    assert [sorted(payload) for payload in reads] == [
-        ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"],
-    ] * 2
+    reads = [sorted(payload) for route, payload in sent if route == _PRE_READ]
+    version_read = ["agent_id", "content_hash", "path", "session_id", "verify_only", "want_owner_generation"]
+    assert reads == [version_read, [*version_read, "want_registration"]]
 
 
 def test_read_for_basis_of_an_untracked_file_raises_and_keeps_the_baseline(
@@ -406,15 +412,14 @@ def test_read_for_basis_admitted_with_differing_content_raises_split_pair(
 def test_read_for_basis_of_a_file_with_no_recorded_content_names_the_cause_and_the_remedy(
     server: CoordinatorHTTPServer, volumes: VolumeFactory, tmp_path: Path,
 ) -> None:
-    """A file first seen through a shell read has a row that records no
+    """A file whose first edit ended without a commit has a row that records no
     content, so the coordinator has no registration to report. The read
     raises, naming why and what records it, every time it is asked, and a
     commit of the file clears it."""
-    seed = coherent_volume_module._coordinator_post(
-        resolve_endpoint(tmp_path), "/hooks/pre-bash",
-        {"session_id": str(uuid.uuid4()), "command": f"cat {_B}"},
-    )
-    assert seed.get("status") == "fresh", seed
+    edit = {"session_id": str(uuid.uuid4()), "path": _B}
+    for route, body in (("pre-edit", edit), ("post-edit", {**edit, "content_hash": None, "success": False})):
+        seed = coherent_volume_module._coordinator_post(resolve_endpoint(tmp_path), f"/hooks/{route}", body)
+        assert seed.get("ok") is True, seed
     artifact_id = server.registry.lookup_artifact_id_by_name(_B)
     assert server.registry.get_artifact(artifact_id).content_hash is None, "control: no content recorded"
     vol = volumes()
@@ -427,6 +432,150 @@ def test_read_for_basis_of_a_file_with_no_recorded_content_names_the_cause_and_t
 
     vol.write(_B, b"b2")
     assert vol.read_for_basis(_B) == (b"b2", BasisMember(_B, 2, _registration(server, _B)))
+
+
+def test_read_for_basis_records_the_content_of_a_file_a_shell_command_read_first(
+    server: CoordinatorHTTPServer, volumes: VolumeFactory, tmp_path: Path,
+) -> None:
+    """The shell read registered the file and sent no hash. This read sends
+    one, so the member it returns names the registration at once."""
+    seed = coherent_volume_module._coordinator_post(
+        resolve_endpoint(tmp_path), "/hooks/pre-bash",
+        {"session_id": str(uuid.uuid4()), "command": f"cat {_B}"},
+    )
+    assert seed.get("status") == "fresh", seed
+    artifact_id = server.registry.lookup_artifact_id_by_name(_B)
+    assert server.registry.get_artifact(artifact_id).content_hash is None, "control: no content recorded"
+
+    data, member = volumes().read_for_basis(_B)
+
+    assert (data, member) == ((tmp_path / _B).read_bytes(), BasisMember(_B, 1, _registration(server, _B)))
+
+
+def _member_of_a_new_read(vol: CoherentVolume) -> EffectBasisMember:
+    _data, version, generation = vol.read_with_version_generation(_B, want_registration=True)
+    return EffectBasisMember(
+        _B, version, owner_generation=generation, registration=vol.last_read_registration,
+    )
+
+
+@pytest.mark.parametrize(("act", "refusal"), [
+    pytest.param(lambda vol, _version: vol.write_cas(_B, lambda data: data + b"mine"), ViewWedged, id="write-cas"),
+    pytest.param(lambda vol, version: vol.write_cas_at(_B, version, b"mine"), ViewWedged, id="write-cas-at"),
+    pytest.param(lambda vol, version: vol.atomic_publish([(_B, version, b"mine")]), ViewWedged, id="atomic-publish"),
+    pytest.param(lambda vol, _version: _member_of_a_new_read(vol), StaleView, id="a-new-read-to-begin-with"),
+])
+def test_an_outside_edit_after_the_first_hashed_read_is_refused_on_a_file_a_shell_command_read_first(
+    server: CoordinatorHTTPServer, volumes: VolumeFactory, tmp_path: Path,
+    act: Callable[[CoherentVolume, int], object], refusal: type[Exception],
+) -> None:
+    """The volume's own read records the content, so the coordinator can tell
+    that the file was edited since, as for a file a volume read first. With
+    nothing recorded, the writes replaced the edit or merged it, and the read
+    gave a member that a begin admitted."""
+    coherent_volume_module._coordinator_post(
+        resolve_endpoint(tmp_path), "/hooks/pre-bash",
+        {"session_id": str(uuid.uuid4()), "command": f"cat {_B}"},
+    )
+    vol = volumes()
+    _data, version = vol.read_with_version(_B)
+    (tmp_path / _B).write_bytes(b"edited outside")
+
+    with pytest.raises(refusal):
+        act(vol, version)
+
+    assert (tmp_path / _B).read_bytes() == b"edited outside"
+    assert recorded_version(server, _B) == 1
+
+
+@pytest.mark.parametrize("read_the_edit", [True, False], ids=["read-after-the-edit", "read-before-it"])
+def test_a_warn_mode_begin_after_an_outside_edit_goes_by_the_read_it_names(
+    tmp_path: Path, fast_cfg: LifecycleConfig, read_the_edit: bool,
+) -> None:
+    """On a file a shell command read first, as on any other: a read made after
+    the edit is refused, because its bytes are not the recorded ones. A read
+    made before it is admitted. A begin compares versions and never reads the
+    file, which is why a gate comes first."""
+    _seed(tmp_path, _B, b"b1")
+    server = serve_in_process(tmp_path, "basis-warn", strict=False)
+    vol = CoherentVolume(tmp_path, config=fast_cfg)
+    try:
+        coherent_volume_module._coordinator_post(
+            resolve_endpoint(tmp_path), "/hooks/pre-bash",
+            {"session_id": str(uuid.uuid4()), "command": f"cat {_B}"},
+        )
+        member = _member_of_a_new_read(vol)
+        (tmp_path / _B).write_bytes(b"edited outside")
+        if read_the_edit:
+            member = _member_of_a_new_read(vol)
+
+        begun = vol.effect_begin("k", payload_digest="0" * 64, basis_members=[member])
+
+        assert type(begun) is (EffectBeginRefused if read_the_edit else EffectBeginAdmitted), begun
+    finally:
+        vol.close()
+        server.shutdown()
+
+
+@pytest.mark.parametrize("write", ["write-cas", "read-then-write-cas-at"])
+@pytest.mark.parametrize("lands", ["after-the-look", "after-another-read-recorded"])
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "warn"])
+def test_a_commit_that_lands_during_a_first_read_is_not_overwritten(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch,
+    strict: bool, lands: str, write: str,
+) -> None:
+    """The reader looked at a file with no recorded content, and another
+    volume's whole write_cas() lands before the read is answered, at once or
+    after a third read has recorded the content. The reader holds the bytes
+    from before the commit, so it must not be given the version after it: a
+    compare-and-swap at that version would win and drop the update."""
+    _seed(tmp_path, _B, b"b1")
+    server = serve_in_process(tmp_path, "basis-overtaken", strict=strict)
+    managed = ("data/**",) if strict else ()
+    mine, other = (CoherentVolume(tmp_path, managed=managed, config=fast_cfg) for _ in range(2))
+    endpoint, registry = resolve_endpoint(tmp_path), server.registry
+    steps: list[str] = []
+    try:
+        coherent_volume_module._coordinator_post(
+            endpoint, "/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": f"cat {_B}"})
+        if lands == "after-the-look":
+            look = registry.get_artifact_and_generation
+
+            def then_the_other_writes(artifact_id: uuid.UUID) -> object:
+                seen = look(artifact_id)
+                monkeypatch.setattr(registry, "get_artifact_and_generation", look)
+                other.write_cas(_B, lambda data: data + b"+theirs")
+                steps.append("committed")
+                return seen
+
+            monkeypatch.setattr(registry, "get_artifact_and_generation", then_the_other_writes)
+        else:
+            first_content = coordinator_server_module._with_first_content
+
+            def after_a_third_read(*args: object) -> object:
+                monkeypatch.setattr(coordinator_server_module, "_with_first_content", first_content)
+                coherent_volume_module._coordinator_post(endpoint, "/hooks/pre-read", {
+                    "session_id": str(uuid.uuid4()), "path": _B, "content_hash": hashlib.sha256(b"b1").hexdigest()})
+                answer = first_content(*args)
+                other.write_cas(_B, lambda data: data + b"+theirs")
+                steps.append("committed")
+                return answer
+
+            monkeypatch.setattr(coordinator_server_module, "_with_first_content", after_a_third_read)
+        if write == "write-cas":
+            mine.write_cas(_B, lambda data: data + b"+mine")  # refused once, then built on theirs
+        else:
+            data, version = mine.read_with_version(_B)
+            with pytest.raises(CasVersionConflict):
+                mine.write_cas_at(_B, version, data + b"+mine")
+
+        assert steps == ["committed"]
+        kept = b"b1+theirs+mine" if write == "write-cas" else b"b1+theirs"
+        assert (tmp_path / _B).read_bytes() == kept
+    finally:
+        mine.close()
+        other.close()
+        server.shutdown()
 
 
 @_MODES

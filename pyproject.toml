@@ -93,7 +93,7 @@ agent-coherence-verify-evidence = "ccs.cli.verify_evidence:main"
 # Offline look-back over two CSV exports (fired actions, input changes): counts
 # the actions that fired after a declared input changed between decision and
 # fire. Standard library only, no network, writes nothing; JSON report.
-agent-coherence-action-lookback = "ccs.cli.action_lookback:main"
+agent-coherence-action-lookback = "ccs.cli.action_lookback:console_main"
 # Workspace-Versioning operator CLI (WV R6): checkpoint / list / restore /
 # status over heterogeneous workspace members, driving an in-process
 # coordinator service (pin legs have no HTTP surface by design).

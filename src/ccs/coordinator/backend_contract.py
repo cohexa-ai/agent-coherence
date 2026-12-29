@@ -11,7 +11,7 @@ Nothing here connects to, reads from, or writes to any store.
 
 It follows the :mod:`ccs.coordinator.registry_protocol` precedent (a module that
 owns Protocols + shared types the two registries re-export). Where that module
-names the registry SURFACE (the 70-member ``RegistryBase`` + ``SqliteExtended``
+names the registry SURFACE (the 71-member ``RegistryBase`` + ``SqliteExtended``
 Protocols; the 9 detection members sit on their own ``ForeignWriteDetection``,
 and the effect-outcome record's verbs on their own ``EffectRecordStore``),
 this module names the CONTRACT that surface must satisfy for a
@@ -107,8 +107,8 @@ class MemberContract:
     rationale: str
 
 
-# The 79 members of RegistryBase (55 methods + 1 property), SqliteExtended
-# (+14 methods) and ForeignWriteDetection (+9 methods), classified against the CoordinatorService call sites. The
+# The 80 members of RegistryBase (55 methods + 1 property), SqliteExtended
+# (+15 methods) and ForeignWriteDetection (+9 methods), classified against the CoordinatorService call sites. The
 # ATOMIC_CLASS members are the ones the service touches INSIDE its atomic
 # mutation paths (``write`` / ``commit`` / ``commit_cas`` under ``abort_guard``;
 # ``invalidate``; ``release_to_reader``; the same-lock
@@ -720,6 +720,16 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "individually-atomic upsert; not a single-writer RMW.",
     ),
     MemberContract(
+        "record_first_content",
+        MemberClass.INDEPENDENT,
+        "sqlite_extended",
+        "Records a read's content hash on an artifact registered without one. "
+        "One conditional update, atomic by itself, that never moves the version "
+        "and never replaces a recorded hash. A backend that cannot decide and "
+        "write in one step records nothing and answers False: the gates then "
+        "hold on the artifact until a commit, which is the safe direction.",
+    ),
+    MemberContract(
         "record_preemption_notice",
         MemberClass.INDEPENDENT,
         "sqlite_extended",
@@ -906,7 +916,7 @@ MEMBER_CLASSIFICATION: dict[str, MemberContract] = {
     contract.name: contract for contract in _MEMBER_CONTRACTS
 }
 """Every ``RegistryBase`` + ``SqliteExtended`` member → its :class:`MemberContract`
-(R8). Keyed by member name. The key set must equal the 79-member Protocol surface
+(R8). Keyed by member name. The key set must equal the 80-member Protocol surface
 exactly — :mod:`tests.test_backend_contract` fails if ``registry_protocol.py``
 gains or loses a member without a matching update here (bidirectional drift
 guard). Includes the ``coordinator_epoch`` property (property-omission teeth).

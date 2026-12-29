@@ -5669,6 +5669,30 @@ class SqliteArtifactRegistry:
                 self._index_add(row_id, request.stored_name)
             return UUID(hex=row_id)
 
+    def record_first_content(
+        self, artifact_id: UUID, *, reader: UUID, content_hash: str
+    ) -> bool:
+        """See :meth:`SqliteExtended.record_first_content`. One UPDATE decides
+        and writes, so no commit or claim can land in between. ``updated_at``
+        and the last writer stay: nobody wrote the file."""
+        self._guard_writable()
+        with self._lock:
+            recorded = self._conn.execute(
+                """
+                UPDATE artifacts SET content_hash = ?
+                WHERE id = ? AND version = 1 AND owner_generation = 0
+                  AND (content_hash IS NULL OR content_hash = '')
+                  AND EXISTS (SELECT 1 FROM agent_states AS s
+                              WHERE s.artifact_id = artifacts.id AND s.agent_id = ?
+                                AND s.state = 'SHARED')
+                  AND NOT EXISTS (SELECT 1 FROM agent_states AS s
+                                  WHERE s.artifact_id = artifacts.id
+                                    AND s.state IN ('MODIFIED', 'EXCLUSIVE'))
+                """,
+                (content_hash, artifact_id.hex, reader.hex),
+            )
+            return recorded.rowcount == 1
+
     def _resolve_or_insert(self, request: _NameRequest, content_hash: str) -> tuple[str, bool]:
         """The request's row id, inserting it at version 1 on a miss, and
         whether this call inserted it. Caller holds the lock."""

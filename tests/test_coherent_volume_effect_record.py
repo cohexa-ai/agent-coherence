@@ -687,7 +687,7 @@ _UNREAD_RECORDS: dict[str, tuple[Callable[[], object], type[CoherenceError]]] = 
     "the answer was lost": (lambda: CoordinatorUnavailable("scripted: reset", never_sent=False), CoordinatorUnreachable),
     "an HTTP 500": (lambda: _http_error(_RECORD, 500, {"error": "internal: RuntimeError"}), CoordinatorFailed),
     "the failure envelope": (lambda: {"ok": False, "reason": "internal: RuntimeError"}, CoordinatorFailed),
-    "the cut-short read": (lambda: {"ok": False, "degraded": True}, CoherenceError),
+    "the cut-short read": (lambda: {"ok": False, "degraded": True}, CoordinatorFailed),
     "an object this client cannot read": (lambda: {"ok": True, "record": None}, CoherenceError),
 }
 

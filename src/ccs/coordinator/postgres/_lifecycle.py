@@ -66,6 +66,13 @@ class _LifecycleMixin(_ConnectionMixin):
         ((found,),) = self._mutate(_CALL_RESOLVE, parent_rel_path, (uuid4().hex, parent_rel_path, content_hash))
         return UUID(hex=found)
 
+    def record_first_content(self, artifact_id: UUID, *, reader: UUID, content_hash: str) -> bool:
+        """Records nothing and returns ``False``: no function of the store can
+        record a hash only where none is recorded, so on this store a read never
+        adds content to an artifact registered without any; a commit does."""
+        del artifact_id, reader, content_hash
+        return False
+
     def remove_artifact(self, artifact_id: UUID) -> None:
         """Remove the artifact with its agent rows, commit tokens and transfer
         record, in one call that waits out every writer already holding it;

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from itertools import chain, repeat
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -604,3 +605,186 @@ class TestMaybeSweepEndToEnd:
         ]
         assert len(records) == 1
         assert records[0].trigger in ("reclaim_heartbeat", "reclaim_max_hold")
+
+
+# ---------------------------------------------------------------------------
+# What a reclaimed agent reads next
+# ---------------------------------------------------------------------------
+
+
+def _core_with_agents(**overrides) -> CoherenceAdapterCore:
+    core = _core(**overrides)
+    for name in ("holder", "peer", "other"):
+        core.register_agent(name)
+    return core
+
+
+def _items(core: CoherenceAdapterCore, *names: str) -> list:
+    return [core.register_artifact(name=name, content="v1").id for name in names]
+
+
+def _read(core: CoherenceAdapterCore, artifact_id, *, agent: str = "holder", tick: int) -> str:
+    return core.read(agent_name=agent, artifact_id=artifact_id, now_tick=tick).content
+
+
+def _write(core: CoherenceAdapterCore, artifact_id, content: str, *, agent: str, tick: int) -> None:
+    core.write(agent_name=agent, artifact_id=artifact_id, content=content, now_tick=tick)
+
+
+class TestReclaimedAgentReadsThePeersWrite:
+    """A reclaim drops the agent's own copy, so no later write is missed."""
+
+    @pytest.mark.parametrize("strategy", ["lazy", "lease", "access_count", "eager", "broadcast"])
+    def test_a_silent_writer_reads_what_a_peer_wrote_after_the_reclaim(self, strategy: str) -> None:
+        core = _core_with_agents(strategy_name=strategy)
+        plan, notes = _items(core, "plan.md", "notes.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        _read(core, notes, agent="other", tick=20)  # past the holder's heartbeat timeout
+        _write(core, plan, "new", agent="peer", tick=21)
+
+        assert _read(core, plan, tick=22) == "new"
+
+    def test_a_silent_reader_that_held_the_only_copy_reads_it_too(self) -> None:
+        core = _core_with_agents()
+        plan, notes = _items(core, "plan.md", "notes.md")
+        _read(core, plan, tick=1)
+        assert core.registry.get_agent_state(plan, core.agent_id_for("holder")) == MESIState.EXCLUSIVE
+        _read(core, notes, agent="other", tick=20)
+        _write(core, plan, "new", agent="peer", tick=21)
+
+        assert _read(core, plan, tick=22) == "new"
+
+    def test_a_writer_past_max_hold_reads_what_a_peer_wrote(self) -> None:
+        core = _core_with_agents(
+            crash_recovery=CrashRecoveryConfig(heartbeat_timeout_ticks=10, max_hold_ticks=30)
+        )
+        (plan,) = _items(core, "plan.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        for tick in range(2, 40):  # its own reads keep the heartbeat fresh
+            assert _read(core, plan, tick=tick) == "old"
+        _write(core, plan, "new", agent="peer", tick=40)
+
+        assert _read(core, plan, tick=41) == "new"
+
+    def test_the_copy_is_dropped_before_a_peer_can_write(self) -> None:
+        """The coordinator's single-writer check runs right after the reclaim,
+        still inside its lock: a copy valid there could outlive a peer's write."""
+        core = _core_with_agents()
+        (plan,) = _items(core, "plan.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        valid_under_the_lock: list[bool] = []
+        core.coordinator._validate_single_writer = lambda artifact_id: valid_under_the_lock.append(
+            core.runtime("holder").cache.has_valid(artifact_id)
+        )
+
+        core._maybe_sweep(now_tick=20)
+
+        assert valid_under_the_lock == [False]
+
+    def test_every_copy_one_sweep_reclaims_is_dropped(self) -> None:
+        core = _core_with_agents()
+        plan, notes, draft = _items(core, "plan.md", "notes.md", "draft.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        _write(core, notes, "old", agent="holder", tick=1)
+        _write(core, draft, "old", agent="other", tick=1)
+
+        core._maybe_sweep(now_tick=20)
+
+        assert not core.runtime("holder").cache.has_valid(plan)
+        assert not core.runtime("holder").cache.has_valid(notes)
+        assert not core.runtime("other").cache.has_valid(draft)
+
+    def test_only_the_reclaimed_copy_is_dropped(self) -> None:
+        core = _core_with_agents()
+        plan, notes = _items(core, "plan.md", "notes.md")
+        for agent in ("holder", "other"):
+            _read(core, notes, agent=agent, tick=1)  # shared, so no grant to reclaim
+        _write(core, plan, "old", agent="holder", tick=1)
+
+        core._maybe_sweep(now_tick=20)
+
+        assert not core.runtime("holder").cache.has_valid(plan)
+        assert core.runtime("holder").cache.has_valid(notes)
+        assert core.runtime("other").cache.has_valid(notes)
+
+    def test_the_next_write_cas_starts_from_the_peers_version(self) -> None:
+        core = _core_with_agents()
+        plan, notes = _items(core, "plan.md", "notes.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        _read(core, notes, agent="other", tick=20)
+        _write(core, plan, "new", agent="peer", tick=21)
+        bases: list[int] = []
+
+        def _content(entry):
+            bases.append(entry.local_version)
+            return "mine", None
+
+        core.write_cas(agent_name="holder", artifact_id=plan, make_content=_content, now_tick=22)
+
+        assert bases == [3]
+
+
+class TestSweepThatFailsPartWay:
+    """The sweep's errors are logged, never raised, so a grant it had already
+    taken back must not leave its old holder on a valid copy."""
+
+    def _after_a_failed_sweep(
+        self, core: CoherenceAdapterCore, items: list, *, holder: str = "holder"
+    ) -> list[str]:
+        """What the holder reads of each item once a peer has written them all."""
+        core._maybe_sweep(now_tick=20)
+        for item in items:
+            _write(core, item, "new", agent="peer", tick=21)
+        return [_read(core, item, agent=holder, tick=22) for item in items]
+
+    def test_the_single_writer_check_raises(self) -> None:
+        core = _core_with_agents()
+        items = _items(core, "plan.md", "notes.md")
+        for item in items:
+            _write(core, item, "old", agent="holder", tick=1)
+        core.coordinator._validate_single_writer = Mock(
+            side_effect=chain([RuntimeError("check")], repeat(None))
+        )
+
+        assert self._after_a_failed_sweep(core, items) == ["new", "new"]
+
+    @pytest.mark.parametrize("holder", ["holder", "other"])
+    def test_the_state_log_raises_on_the_reclaim_itself(self, holder: str) -> None:
+        def _log(entry: dict) -> None:
+            if entry["trigger"] == "reclaim_heartbeat":
+                raise OSError("disk full")
+
+        core = _core_with_agents(state_log=_log, instance_id="test")
+        items = _items(core, "plan.md", "notes.md")
+        for item in items:
+            _write(core, item, "old", agent=holder, tick=1)
+
+        assert self._after_a_failed_sweep(core, items, holder=holder) == ["new", "new"]
+
+    def test_an_interrupt_on_the_reclaim_itself_is_raised(self) -> None:
+        def _log(entry: dict) -> None:
+            if entry["trigger"] == "reclaim_heartbeat":
+                raise KeyboardInterrupt
+
+        core = _core_with_agents(state_log=_log, instance_id="test")
+        [item] = _items(core, "plan.md")
+        _write(core, item, "old", agent="holder", tick=1)
+        with pytest.raises(KeyboardInterrupt):
+            core._maybe_sweep(now_tick=20)
+        _write(core, item, "new", agent="peer", tick=21)
+
+        assert _read(core, item, agent="holder", tick=22) == "new"
+
+    def test_copies_the_coordinator_still_counts_stay(self) -> None:
+        core = _core_with_agents()
+        plan, notes = _items(core, "plan.md", "notes.md")
+        _write(core, plan, "old", agent="holder", tick=1)
+        for agent in ("holder", "other"):
+            _read(core, notes, agent=agent, tick=1)
+        core.coordinator.enforce_stable_grant_timeouts = Mock(side_effect=RuntimeError("synthetic"))
+
+        core._maybe_sweep(now_tick=20)
+
+        assert core.runtime("holder").cache.has_valid(plan)
+        assert core.runtime("holder").cache.has_valid(notes)
+        assert core.runtime("other").cache.has_valid(notes)

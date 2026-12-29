@@ -220,21 +220,50 @@ def test_write_pin_never_replaces_an_existing_pin(tmp_path: Path) -> None:
     err = info.value
     assert err.cause == BIND_CAUSE_STORE_REFUSED
     assert read_pin(tmp_path) == first
-    assert str(pin_path(tmp_path)) in err.detail and "after draining" in err.detail
+    assert str(pin_path(tmp_path)) in err.detail and "pinned tenant" in err.detail
+    assert "remove" not in err.detail
+    assert err.__context__ is None and err.__cause__ is None
     assert not any(word in err.detail.lower() for word in ("delete", "drop", "state.db"))
     assert [entry.name for entry in pin_path(tmp_path).parent.iterdir()] == [PIN_FILE_NAME]
 
 
+def test_write_pin_does_not_replace_a_pin_written_after_the_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    winner = pin_for(tmp_path)
+    real_fsync = backend_pin.os.fsync
+    calls = 0
+
+    def fsync_then_race(fd: int) -> None:
+        nonlocal calls
+        real_fsync(fd)
+        calls += 1
+        if calls == 1:
+            write_pin(tmp_path, winner)
+
+    monkeypatch.setattr(backend_pin.os, "fsync", fsync_then_race)
+    with pytest.raises(BackendBindRefused) as info:
+        write_pin(tmp_path, pin_for(tmp_path))
+    assert info.value.cause == BIND_CAUSE_STORE_REFUSED
+    assert read_pin(tmp_path) == winner
+    assert [entry.name for entry in pin_path(tmp_path).parent.iterdir()] == [PIN_FILE_NAME]
+
+
 def test_write_pin_publishes_without_hard_links(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    link_calls = 0
+
     def no_link(src: object, dst: object, **kwargs: object) -> None:
+        nonlocal link_calls
+        link_calls += 1
         raise OSError(errno.EPERM, "hard links not supported")
 
     monkeypatch.setattr(backend_pin.os, "link", no_link)
     first = pin_for(tmp_path)
     write_pin(tmp_path, first)
+    assert link_calls == 1
     assert read_pin(tmp_path) == first
+    assert stat.S_IMODE(pin_path(tmp_path).stat().st_mode) == 0o600
     second = replace(first, tenant="ws-" + "f" * 32)
-    with pytest.raises(BackendBindRefused):
+    with pytest.raises(BackendBindRefused) as info:
         write_pin(tmp_path, second)
+    assert info.value.cause == BIND_CAUSE_STORE_REFUSED
     assert read_pin(tmp_path) == first
     assert [entry.name for entry in pin_path(tmp_path).parent.iterdir()] == [PIN_FILE_NAME]

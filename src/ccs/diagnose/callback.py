@@ -41,10 +41,10 @@ Identity
 ========
 
 Artifact identity uses the shared ``ccs.core.identity.artifact_uuid``
-helper. Scope is the graph-level scope string the caller provides at
-construction (default ``"langgraph"``); key is the top-level state-key
-name. Cross-tool identity convention is the load-bearing claim of
-Spike 0.
+helper. Scope is the graph-level scope the caller provides at construction
+(default ``"langgraph"``): the scope's labels as a tuple, or a string read as
+its ``:``-separated labels. Key is the ``str()`` of the top-level state-key
+name. For the same labels and key, ``CCSStore`` derives the same id.
 """
 
 from __future__ import annotations
@@ -239,11 +239,15 @@ class DiagnoseCallback(BaseCallbackHandler):
     def __init__(
         self,
         *,
-        scope: str = DEFAULT_SCOPE,
+        scope: str | tuple[str, ...] = DEFAULT_SCOPE,
         raise_on_remote: bool = False,
         instance_id: uuid.UUID | None = None,
     ) -> None:
         super().__init__()
+        # A scope the helper refuses is refused here: LangChain logs an error a
+        # handler raises at event time and goes on, so the run would end with
+        # events missing and no error.
+        artifact_uuid(scope, "")
         self._scope = scope
         self.raise_on_remote = raise_on_remote
         self._instance_id: uuid.UUID = instance_id if instance_id is not None else uuid.uuid4()
@@ -275,8 +279,8 @@ class DiagnoseCallback(BaseCallbackHandler):
         return self._instance_id
 
     @property
-    def scope(self) -> str:
-        """Identity scope passed to ``artifact_uuid``."""
+    def scope(self) -> str | tuple[str, ...]:
+        """Identity scope passed to ``artifact_uuid``, as it was given."""
         return self._scope
 
     @property

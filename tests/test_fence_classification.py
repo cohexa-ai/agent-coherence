@@ -238,7 +238,7 @@ def test_no_content_claim_answers_under_its_own_reason(
     CHANGE: it admitted before, because a cannot-tell was allowed to collapse
     into clean. The all-``f`` form is a mis-labelling: it held, but under the
     residual reason, with the same recovery hint and retryability as a degraded
-    read — and the recoveries differ (re-read your bytes vs. check the daemon
+    read — and the recoveries differ (write the file once vs. check the daemon
     and call an operator).
     """
     claim = coordinator_holds_content_claim(recorded_content_hash)

@@ -157,10 +157,10 @@ def classify_hold(comparands: FenceComparands) -> str | None:
        already demoted to ``None``, so a lower position would let it fall into
        ``generation_unconfirmed`` and become byte-identical on the wire to a
        genuinely degraded read — the same reason, hint and retryability for two
-       cases whose recovery differs (re-read your bytes vs. call an operator).
+       cases whose recovery differs (write the bytes once vs. call an operator).
     7. ``generation_unconfirmed`` — the residual bucket: a degraded read, an
        unconfirmable out-of-band edit, or a coordinator too old to report
-       generations.
+       generations or whether it records the content.
     8. ``grant_reclaimed`` — both generations confirmed and they differ: a
        sweep reclaimed the grant the decision was read under, while the version
        never moved.

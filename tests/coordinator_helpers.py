@@ -65,14 +65,17 @@ def no_sqlite_connection_left_open() -> Iterator[None]:
     assert not left_open, f"left open: {left_open}"
 
 
-def serve_in_process(tmp_path: Path, instance_id: str, tracked: str = "data/**") -> CoordinatorHTTPServer:
-    """A strict coordinator for ``tracked`` running in THIS process, reachable
-    through the usual pid file, so a test can reach into its registry. Policy
+def serve_in_process(
+    tmp_path: Path, instance_id: str, tracked: str = "data/**", *, strict: bool = True
+) -> CoordinatorHTTPServer:
+    """A coordinator for ``tracked``, strict unless told otherwise, running in
+    THIS process and reachable through the usual pid file, so a test can reach
+    into its registry. Policy
     is loaded once at construction, so the YAML is written first; a volume or
     a substrate session then attaches to it as to any spawned one."""
     coherence = tmp_path / ".coherence"
     coherence.mkdir(mode=0o700)
-    for name in ("tracked.yaml", "strict_mode.yaml"):
+    for name in ("tracked.yaml", "strict_mode.yaml") if strict else ("tracked.yaml",):
         (coherence / name).write_text(f"- {tracked}\n")
     server = CoordinatorHTTPServer(tmp_path, port=0, instance_id=instance_id)
     server.serve_in_thread()
