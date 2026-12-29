@@ -210,8 +210,9 @@ class RegistryFactory(Protocol):
       that handle's own lock orders, never what the store arbitrates.
     - ``hold_basis_write(target)`` stops a commit under a basis between its
       compare and its write, for a store that does both in one call: a context
-      manager that holds what a write to ``target`` waits for and a compare
-      does not, and yields a call that says whether a commit waits there now.
+      manager that holds what a write to ``target`` waits for, and neither a
+      compare nor a write to any other artifact does, and yields a call that
+      says whether a commit waits there now.
     """
 
     def __call__(self) -> object:
@@ -378,8 +379,9 @@ def assert_cas_arbitration_one_winner(factory: RegistryFactory) -> None:
             if in_flight["n"] > 1:
                 overlap.set()
         try:
-            results[writer_id] = regs[writer_id].commit_cas(  # type: ignore[attr-defined]
-                artifact_id, writer_id, expected_version=1, content_hash=content_hash, tick=5
+            commit = partial(regs[writer_id].commit_cas, artifact_id, writer_id)  # type: ignore[attr-defined]
+            results[writer_id] = _sent_until_the_store_answers(
+                partial(commit, expected_version=1, content_hash=content_hash, tick=5)
             )
         finally:
             with lock:
@@ -2237,31 +2239,25 @@ def assert_moved_basis_reports_every_move_and_writes_nothing(factory: RegistryFa
 # its compare and its compare-and-swap. Its absence after this long is the
 # observation; the effect gate's window tests use the same figure.
 _BASIS_WINDOW_WAIT = 0.5
-# The bound on the peer's own wait: retries of a locked store and the final join.
-_BASIS_PEER_BOUND = 10.0
+# The bound on every other wait in a race, the stopped commit's included. It is
+# longer than the window, or the commit would go on inside it.
+_BASIS_WAIT_BOUND = 10.0
 
 
-def _cas_retrying_a_locked_store(reg: object, artifact_id: UUID, outcome: list[object]) -> None:
-    """The peer's compare-and-swap, on its own thread and, where the factory
-    opens one store, its own handle. A lock held past the store's own timeout
-    raises ``database is locked`` on SQLite and ``CasRetryable`` from a
-    database server, which a slow runner can reach while the basis commit is
-    stopped; the peer retries both until a bound, so the scenario observes
-    ordering rather than the timeout."""
-    deadline = time.monotonic() + _BASIS_PEER_BOUND
+def _sent_until_the_store_answers(call: Callable[[], object]) -> object:
+    """What ``call`` answered, sent again while the store says that it changed
+    nothing: ``database is locked`` on SQLite and ``CasRetryable`` from a
+    database server. A slow runner can reach either behind another writer, and
+    a race judges the order of the writers rather than a timeout."""
+    deadline = time.monotonic() + _BASIS_WAIT_BOUND
     while True:
         try:
-            outcome.append(
-                reg.commit_cas(  # type: ignore[attr-defined]
-                    artifact_id, uuid4(), expected_version=1, content_hash=_hash("peer"), tick=6
-                )
-            )
-            return
+            return call()
         except (sqlite3.OperationalError, CasRetryable) as exc:
             busy = isinstance(exc, CasRetryable) or (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
             if not busy or time.monotonic() >= deadline:
-                outcome.append(exc)
-                return
+                raise
+            time.sleep(0.01)
 
 
 _LANDED_IN_WINDOW = (
@@ -2269,21 +2265,47 @@ _LANDED_IN_WINDOW = (
     "not run inside the commit's own transaction, so the target can commit on a basis "
     "that has already moved"
 )
+_HELD_TOO_WIDE = (
+    "cannot tell: the hold keeps every writer off, not the commit alone: a write to an artifact outside "
+    "the commit did not land while hold_basis_write(target) held"
+)
 
 
 def _wait_until(is_true: Callable[[], bool]) -> None:
     """Return once ``is_true``, or when the bound has passed."""
-    deadline = time.monotonic() + _BASIS_PEER_BOUND
+    deadline = time.monotonic() + _BASIS_WAIT_BOUND
     while not is_true() and time.monotonic() < deadline:
         time.sleep(0.01)
 
 
-def _answer(call: Callable[[], object], answers: list[object]) -> None:
-    """On a thread of its own: keep what ``call`` returned or raised."""
+class _Sent:
+    """One call on a thread of its own, and what it returned or raised."""
+
+    def __init__(self, call: Callable[[], object]) -> None:
+        self.answers: list[object] = []
+        self.thread = threading.Thread(target=self._send, args=(call,), daemon=True)
+
+    def _send(self, call: Callable[[], object]) -> None:
+        try:
+            self.answers.append(_sent_until_the_store_answers(call))
+        except Exception as exc:  # noqa: BLE001 - the scenario reports it
+            self.answers.append(exc)
+
+    @property
+    def landed(self) -> bool:
+        return any(isinstance(answer, tuple) for answer in self.answers)
+
+
+@contextmanager
+def _joined_at_the_end(*calls: _Sent) -> Iterator[None]:
+    """No call outlives the block, however it ends: the factory closes the
+    handles they run on."""
     try:
-        answers.append(call())
-    except Exception as exc:  # noqa: BLE001 - the scenario reports it
-        answers.append(exc)
+        yield
+    finally:
+        for call in calls:
+            if call.thread.ident is not None:
+                call.thread.join(_BASIS_WAIT_BOUND)
 
 
 @contextmanager
@@ -2300,7 +2322,7 @@ def _stopped_after_the_compare(reg: object, _target: UUID) -> Iterator[Callable[
     def compare_then_wait(comparands: object) -> object:
         moved = real_compare(comparands)
         compared.set()
-        go_on.wait(_BASIS_PEER_BOUND)
+        go_on.wait(_BASIS_WAIT_BOUND)
         return moved
 
     reg._compare_basis = compare_then_wait  # type: ignore[attr-defined]  # noqa: SLF001
@@ -2346,28 +2368,32 @@ def _race_a_stopped_basis_commit(
     member's writer there, and let the commit go on once the window has ended:
     what each of the two answered."""
     (reg, peer_reg), (member, target) = regs, ids
-    commit = partial(
+    unrelated = _register(reg, uuid4(), name="unrelated.md").id
+    commit = _Sent(partial(
         reg.commit_cas_if_basis,  # type: ignore[attr-defined]
         {member: 1}, target, uuid4(), expected_version=1, content_hash=_hash("approved"), tick=5,
-    )
-    committed: list[object] = []
-    landed: list[object] = []
-    committer = threading.Thread(target=_answer, args=(commit, committed), daemon=True)
-    peer = threading.Thread(target=_cas_retrying_a_locked_store, args=(peer_reg, member, landed), daemon=True)
+    ))
+    peer, elsewhere = (_Sent(_peer_write(peer_reg, artifact)) for artifact in (member, unrelated))
     hold = getattr(factory, "hold_basis_write", None) or partial(_stopped_after_the_compare, reg)
-    with hold(target) as is_stopped:
-        committer.start()
-        _wait_until(lambda: is_stopped() or bool(committed))
-        peer.start()
-        peer.join(_BASIS_WINDOW_WAIT)
-        stayed = is_stopped() and not committed
-        landed_in_window = any(isinstance(answer, tuple) for answer in landed)
-    for thread in (committer, peer):
-        thread.join(_BASIS_PEER_BOUND)
-    assert stayed, f"cannot tell: the commit did not stay between its basis compare and its write: {committed!r}"
+    with _joined_at_the_end(commit, peer, elsewhere), hold(target) as is_stopped:
+        elsewhere.thread.start()
+        elsewhere.thread.join(_BASIS_WAIT_BOUND)
+        assert elsewhere.landed, _HELD_TOO_WIDE
+        commit.thread.start()
+        _wait_until(lambda: is_stopped() or bool(commit.answers))
+        peer.thread.start()
+        peer.thread.join(_BASIS_WINDOW_WAIT)
+        stayed, landed_in_window = is_stopped() and not commit.answers, peer.landed
+    assert stayed, f"cannot tell: the commit did not stay between its basis compare and its write: {commit.answers!r}"
     assert not landed_in_window, _LANDED_IN_WINDOW
-    assert committed and landed, "one of the two writers never answered after the window ended"
-    return committed[0], landed[0]
+    assert commit.answers and peer.answers, "one of the two writers never answered after the window ended"
+    return commit.answers[0], peer.answers[0]
+
+
+def _peer_write(reg: object, artifact_id: UUID) -> Callable[[], object]:
+    """Another agent's compare-and-swap of a file at version 1."""
+    commit = partial(reg.commit_cas, artifact_id, uuid4())  # type: ignore[attr-defined]
+    return partial(commit, expected_version=1, content_hash=_hash("peer"), tick=6)
 
 
 # ===========================================================================
@@ -2412,7 +2438,7 @@ def assert_declared_restart_survival(
       (identity survived). Requires a factory whose calls open one store.
     - ``SURVIVES_HASH_ONLY`` (durable arm that keeps no bodies): the same, but the
       owner's read answers with the pinned version and its hash. The factory's
-      ``reopen``, when it has one, closes the first handle before that read.
+      ``reopen`` closes the first handle before that read, so it has to have one.
     - ``LOST`` (process-scoped arm): a FRESH instance has NO pins — the cut is
       ``None`` and a read FAILS CLOSED (``session_invalidated``), never live HEAD.
       The declared loss is asserted AS DECLARED — not treated as a regression.
@@ -2445,8 +2471,9 @@ def _assert_restart_survived(served: object, declaration: RestartDeclaration) ->
 def _pinned_read_after_a_restart(factory: RegistryFactory, declaration: RestartDeclaration) -> object:
     """What the owner of a session reads through it once the store was opened again."""
     assert _opens_one_store(factory), (
-        "a declaration that sessions survive requires a durable store to re-open; this arm "
-        "has no db_path and no opens_one_store (it is process-scoped and can only declare LOST)"
+        "a declaration that sessions survive requires a durable store to re-open; the calls of this "
+        "factory do not open one store (it has no db_path, or its opens_one_store is False), so it can "
+        "only declare LOST"
     )
     reg1 = factory()
     artifact_id = UUID(int=0xF00D5E55)
@@ -2458,9 +2485,7 @@ def _pinned_read_after_a_restart(factory: RegistryFactory, declaration: RestartD
     token = session.session_token
 
     # The "restart": a new handle on the SAME store (the durable pin persisted).
-    # Under SURVIVES the first handle stays open, as the released scenario had it.
-    reopen = getattr(factory, "reopen", None) if declaration is RestartDeclaration.SURVIVES_HASH_ONLY else None
-    svc2 = CoordinatorService(reopen(reg1) if reopen else factory())
+    svc2 = CoordinatorService(_opened_again(factory, reg1, declaration))
     assert svc2.registry.get_session_cut(token) == {artifact_id: 1}, (
         "declared to survive but the session cut did NOT survive a re-open — the "
         "durable session_meta / pins did not re-home"
@@ -2468,10 +2493,23 @@ def _pinned_read_after_a_restart(factory: RegistryFactory, declaration: RestartD
     return svc2.session_read(token, artifact_id, caller=owner)
 
 
+def _opened_again(factory: RegistryFactory, registry: object, declaration: RestartDeclaration) -> object:
+    """A new handle on the store of ``registry``. Under ``SURVIVES`` the first
+    one stays open, as the released scenario had it."""
+    if declaration is not RestartDeclaration.SURVIVES_HASH_ONLY:
+        return factory()
+    reopen = getattr(factory, "reopen", None)
+    assert reopen is not None, (
+        "cannot tell: SURVIVES_HASH_ONLY needs reopen(registry) on the factory, which closes the first handle "
+        "and returns a new one on the same store"
+    )
+    return reopen(registry)
+
+
 def _assert_restart_lost(factory: RegistryFactory) -> None:
-    assert factory.db_path is None, (
-        "a LOST declaration is for process-scoped arms; this arm exposes a "
-        "db_path, so a 'fresh instance' would re-open the SAME store and survive"
+    assert not _opens_one_store(factory), (
+        "a LOST declaration is for process-scoped arms; every call of this factory opens one store, "
+        "so a 'fresh instance' would re-open it and survive"
     )
     reg1 = factory()
     artifact_id = UUID(int=0xF00D5E55)

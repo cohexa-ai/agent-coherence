@@ -99,7 +99,8 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -121,7 +122,7 @@ from ccs.coordinator.registry_protocol import (
     forget_refusal,
 )
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
-from ccs.core.exceptions import STALE_READ_GENERATION_REASON, ForgetRefused, StaleReadGeneration
+from ccs.core.exceptions import STALE_READ_GENERATION_REASON, CasRetryable, ForgetRefused, StaleReadGeneration
 from ccs.core.states import MESIState
 from ccs.core.types import CasCorruption, ConflictDetail, MultiCommitConflict
 from ccs.testing.backend_conformance import kit
@@ -1442,7 +1443,7 @@ class _ServerStoreFactory:
     opens_one_store = True
     db_path = None
 
-    def __init__(self, stub: type[SqliteArtifactRegistry], tmp_path: Path) -> None:
+    def __init__(self, stub: Callable[[Path], SqliteArtifactRegistry], tmp_path: Path) -> None:
         self._stub, self._path = stub, tmp_path / "stub.db"
         self._handles: list[SqliteArtifactRegistry] = []
 
@@ -1481,6 +1482,113 @@ def test_compare_outside_txn_stub_fails_the_basis_window_scenario(tmp_path: Path
     finally:
         factory.close_all()
     assert "landed between the basis compare and the commit" in str(excinfo.value)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_a_hold_that_keeps_every_writer_off_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Such a hold keeps the peer out of the window by itself, so the same
+    broken stub would pass."""
+    factory = _ServerStoreFactory(_CompareOutsideTxnRegistry, tmp_path)
+
+    @contextmanager
+    def the_whole_store(_target: UUID) -> Iterator[Callable[[], bool]]:
+        with closing(sqlite3.connect(tmp_path / "stub.db", isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            yield lambda: True
+
+    factory.hold_basis_write = the_whole_store  # type: ignore[attr-defined]
+    monkeypatch.setattr(kit, "_BASIS_WAIT_BOUND", 1.0, raising=False)
+    try:
+        with pytest.raises(AssertionError, match="cannot tell: the hold keeps every writer off"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+    finally:
+        factory.close_all()
+
+
+class _SlowToCommitRegistry(SqliteArtifactRegistry):
+    def commit_cas_if_basis(self, *args: object, **cas: object) -> BasisCasResult:
+        time.sleep(0.2)
+        return super().commit_cas_if_basis(*args, **cas)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_no_writer_outlives_a_window_scenario_that_breaks(tmp_path: Path) -> None:
+    """The factory closes its handles next, so a commit still running would
+    meet a closed one."""
+    factory = _ServerStoreFactory(_SlowToCommitRegistry, tmp_path)
+
+    @contextmanager
+    def nobody_answers(_target: UUID) -> Iterator[Callable[[], bool]]:
+        def is_stopped() -> bool:
+            raise ConnectionError("the monitor is gone")
+
+        yield is_stopped
+
+    factory.hold_basis_write = nobody_answers  # type: ignore[attr-defined]
+    before = set(threading.enumerate())
+    try:
+        with pytest.raises(ConnectionError, match="the monitor is gone"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+        assert set(threading.enumerate()) <= before
+    finally:
+        factory.close_all()
+
+
+class _RefusesOnceRegistry(SqliteArtifactRegistry):
+    """Correct, but its first commit is refused before it changes anything, as
+    a server refuses one that it could not order or that waited too long."""
+
+    refused = False
+
+    def commit_cas(self, artifact_id: UUID, *args: object, **cas: object) -> CasResult:
+        if not self.refused:
+            self.refused = True
+            raise CasRetryable(artifact_id, "40001")
+        return super().commit_cas(artifact_id, *args, **cas)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_a_commit_the_store_asks_to_send_again_is_sent_again_in_the_two_writer_race(tmp_path: Path) -> None:
+    factory = _ServerStoreFactory(_RefusesOnceRegistry, tmp_path)
+    try:
+        kit.assert_cas_arbitration_one_winner(factory)
+    finally:
+        factory.close_all()
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_hash_only_survival_needs_a_factory_that_can_close_the_first_handle(tmp_path: Path) -> None:
+    """A second handle beside the first would find whatever a close loses."""
+    factory = _ServerStoreFactory(partial(SqliteArtifactRegistry, retain_versions=False), tmp_path)
+    try:
+        with pytest.raises(AssertionError, match=r"cannot tell: .* needs reopen\(registry\)"):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
+    finally:
+        factory.close_all()
+
+
+class _AFilePerCallFactory(_ServerStoreFactory):
+    """It has a file to name, and still opens a new store at every call."""
+
+    opens_one_store = False
+
+    @property
+    def db_path(self) -> Path:  # type: ignore[override]
+        return self._path
+
+    def __call__(self) -> SqliteArtifactRegistry:
+        self._path = self._path.with_name(f"{len(self._handles)}.db")
+        return super().__call__()
+
+
+def test_a_factory_that_opens_a_new_store_at_every_call_can_declare_its_sessions_lost(tmp_path: Path) -> None:
+    factory = _AFilePerCallFactory(SqliteArtifactRegistry, tmp_path)
+    try:
+        with pytest.raises(AssertionError, match="can only declare LOST"):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
+        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.LOST)
+    finally:
+        factory.close_all()
 
 
 @pytest.mark.usefixtures("two_writer_store")

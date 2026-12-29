@@ -11527,17 +11527,22 @@ def test_one_writer_wins(tmp_path):
     factory = MyBackendFactory(tmp_path)          # yours
     try:
         kit.assert_cas_arbitration_one_winner(factory)
-        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
     finally:
         factory.close_all()
 ```
+
+Give each scenario an empty store, such as a new file or a new schema: the
+scenarios register the same file names.
 
 - `assert_*` scenarios are MUST-MATCH: every backend must give the same
   answer. `assert_declared_*` scenarios take your backend's own declaration,
   such as `RestartDeclaration.SURVIVES` or `LOST`, and check that it behaves
   as declared. `SURVIVES_HASH_ONLY` is for a store that keeps hashes, not
-  bodies, as the Postgres registry does: a session still names the version it
-  pinned once the store was opened again, and your own store serves the bytes.
+  bodies, as the Postgres registry does. Once the store was opened again, a
+  read through the session gives the pinned version and its hash, and no bytes:
+  the caller fetches those from where it keeps them. This one needs
+  `reopen(registry)` on your factory, which closes that registry and returns a
+  new one on the same store.
 - The kit's own `SqliteFactory` and `InMemoryFactory` run the shipped
   registries. `SqliteFactory` opens its handles on one store without the
   store's single-writer lock, which would refuse the second handle, so the
@@ -11550,9 +11555,11 @@ def test_one_writer_wins(tmp_path):
 - `assert_peer_cannot_land_between_basis_compare_and_commit` has to stop a
   commit between its basis compare and its write. A backend that does both in
   one call to its store offers `hold_basis_write(target)` on its factory: a
-  context manager that holds what a write to `target` waits for, and yields a
-  call that says whether a commit waits there now. Hold no more than that. A
-  hold that also keeps the other writer off lets a broken backend pass.
+  context manager that holds something the commit's write to `target` waits for
+  and its compare does not, and yields a function that says whether a commit
+  waits there now. If the compare needs it too, the commit stops too early, and
+  a correct backend can fail. If it also keeps other writers off, the scenario
+  says that it cannot tell.
 - A backend class says whose clock its stored times are on, in the class
   attribute `liveness_record`. Import the record from
   `ccs.coordinator.backend_contract`: `R18_LIVENESS_SOURCE` for a backend that
