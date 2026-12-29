@@ -226,7 +226,7 @@ agent's next one, a grant time until that hold ends.
 `CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE` allowed an
 unencrypted connection to a coordinator on a non-loopback address. They no longer
 do: such a coordinator starts only with a certificate, and a client sends the
-secret to it only over https. Go through these steps with the coordinator stopped:
+secret to it only over https. Moving one takes these steps, in this order:
 
 1. **Stop the coordinator with the release you run now,** before you install this
    one on its machine:

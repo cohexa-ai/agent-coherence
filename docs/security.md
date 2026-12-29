@@ -90,8 +90,9 @@ sent**. An unverified https mode does not exist in its configuration. It also
 followed with the bearer attached. The certificate is checked against the system
 trust store, or against `CCS_REMOTE_CA_FILE` alone when that is set:
 
-- The CA file may hold only certificate-authority certificates, and the certificate the server presents must not be one of them; otherwise the client refuses before it sends the bearer.
-  The rule covers the CA file, not the system trust store.
+- The CA file may hold only certificate-authority certificates, and the certificate
+  the server presents must not be one of them; otherwise the client refuses before
+  it sends the bearer. This rule covers the CA file, not the system trust store.
 - It must be a regular file holding at least one certificate: a symlink, FIFO or
   pipe (including process substitution), socket, device or directory is refused at
   once, as is an empty file. A group- or world-writable one is refused, since
