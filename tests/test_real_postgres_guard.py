@@ -44,6 +44,7 @@ _XPC = "tests.conformance.test_cross_process_coordinator"
 _TIER1 = "tests.conformance.test_pg_tier1"
 _LEGS = "tests.conformance.test_pg_three_leg_negative_controls"
 _FAN = "tests.conformance.test_pg_fan_in"
+_PAIR = "tests.two_host.test_one_machine"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
 # Literal copies of the guard's tables: changing either is a reviewed decision,
 # so it has to be made twice.
@@ -928,6 +929,10 @@ MUST_PASS = frozenset(
         (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[provisioning]"),
         (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-1]"),
         (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-2]"),
+        (_PAIR, "test_the_second_root_joins_the_tenant_and_a_copied_pin_is_refused"),
+        (_PAIR, "test_one_commit_wins_and_the_other_is_told_version_mismatch"),
+        (_PAIR, "test_the_shipped_client_is_told_the_same"),
+        (_PAIR, "test_negative_control_loses_a_write_without_the_version_check"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -959,6 +964,7 @@ JOB_FILES = (
     "tests/coordinator/test_postgres_registry.py",
     "tests/coordinator/test_registry_parity.py",
     "tests/test_registry_selection.py",
+    "tests/two_host/test_one_machine.py",
 )
 
 PASSED = ""
