@@ -151,7 +151,7 @@ def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False
 
     A coordinator on a non-loopback ``bind_host`` is admitted only when it
     serves https itself (``has_tls``); otherwise :class:`ValueError`, the type
-    a refused ``bind_host`` has, names the two flags. The address must already
+    a refused ``bind_host`` has, names the ways to give a certificate. The address must already
     have passed :func:`validate_bind_host`. On loopback no setting is read and
     nothing is logged.
     """
@@ -166,7 +166,8 @@ def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False
     raise ValueError(
         f"refusing to serve the coordinator bearer on {bind_host!r} over plain HTTP; give the coordinator "
         "a certificate and key with --tls-cert and --tls-key (or CCS_SERVE_TLS_CERT_FILE and "
-        f"CCS_SERVE_TLS_KEY_FILE){note}"
+        "CCS_SERVE_TLS_KEY_FILE) of agent-coherence-coordinator, or with tls=TlsServerConfig(...) when "
+        f"Python code starts it{note}"
     )
 
 

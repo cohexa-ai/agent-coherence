@@ -1769,7 +1769,8 @@ class CoordinatorHTTPServer:
         # ThreadingHTTPServer — handlers see this instance via .server.coordinator.
         # KTD-G item 2: concurrency_limit caps handler threads at
         # HANDLER_CONCURRENCY_LIMIT (= pool_size × 2); requests above the
-        # limit get a synchronous 503 without spawning a handler thread.
+        # limit get a synchronous 503, or with TLS a plain close, without
+        # spawning a handler thread.
         handler_cls = _make_handler_class(self)
         self._server = _ThreadingHTTPServer(
             (self.bind_host, port),
@@ -2662,7 +2663,7 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     the watchdog pool by acquiring a BoundedSemaphore (limit =
     HANDLER_CONCURRENCY_LIMIT = pool_size × 2) BEFORE spawning the
     handler thread. Excess requests receive HTTP 503 synchronously
-    without spawning a thread.
+    without spawning a thread; with TLS their connection is closed instead.
 
     The semaphore is bounded so over-release surfaces as ValueError —
     catches the bug where a handler exit path forgets the release

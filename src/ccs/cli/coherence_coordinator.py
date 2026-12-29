@@ -106,8 +106,10 @@ Exit codes (spawn mode):
      ``.coherence`` is a symlink or not a directory, or holds a symlink
      (or a FIFO, socket or device), the start was refused on its registry
      backend, a coordinator of this workspace holds the workspace lock with
-     nothing listening on its port (the message names its pid), or a usage
-     error
+     nothing listening on its port (the message names its pid), a certificate,
+     a key or one of their settings was refused, a non-loopback bind has no
+     certificate, the coordinator already on that address speaks plain HTTP or
+     serves another certificate, or a usage error
 
 Exit codes (``--check-store``; 1 and 2 as above, 3-9 left to spawn mode):
 - 0: current — a start opens the store unchanged
@@ -153,6 +155,7 @@ from ccs.adapters.claude_code.backend_pin import check_start
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
+    _ensure_coherence_dir,
     ensure_coordinator,
     running_coordinator_port,
     stop_coordinator,
@@ -1059,8 +1062,9 @@ def _record_start_refusal(root: Path, refusal: Exception) -> None:
     parent reports its wait running out, as before."""
     line = f"{os.getpid()} {escape_nonprintable(str(refusal))}\n"
     try:
-        # Never written through a .coherence linked since the start checked it.
-        check_coherence_dir(root)
+        # Created on a workspace's first start, and never written through a
+        # .coherence linked since the start checked it.
+        _ensure_coherence_dir(root)
         _replace_private_file(root / ".coherence", _START_REFUSAL_NAME, line.encode())
     except (CoherenceDirRefused, OSError) as exc:
         logger.warning("could not record the start's refusal for its parent: %s", exc)

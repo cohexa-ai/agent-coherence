@@ -43,9 +43,9 @@ def serve_tls_config(bind_host: str, cert_flag: str | None, key_flag: str | None
     None with neither. One without the other raises :class:`TlsConfigError`,
     as does a flag on a loopback bind. The variables are not read there: they
     may be exported for another coordinator, and every session starts one on
-    loopback."""
+    loopback. A blank flag or variable is one not given."""
     if is_loopback_host(bind_host):
-        if cert_flag is None and key_flag is None:
+        if not cert_flag and not key_flag:
             return None
         raise TlsConfigError(
             f"{_CERT_NAMES[0]} and {_KEY_NAMES[0]} need a non-loopback --bind-host; "
@@ -66,7 +66,7 @@ def _given_path(names: tuple[str, str], flag_value: str | None) -> str | None:
     """The absolute path a setting gives. Links in it are not resolved: the
     check that refuses a link must still see one."""
     name, value = names[0], flag_value
-    if value is None:
+    if not value:
         name, value = names[1], os.environ.get(names[1], "").strip()
     if not value:
         return None

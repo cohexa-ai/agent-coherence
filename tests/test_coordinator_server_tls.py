@@ -17,11 +17,13 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 import ccs
 from ccs.adapters.claude_code import coordinator_server
@@ -30,7 +32,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     HANDLER_CONCURRENCY_LIMIT,
     CoordinatorHTTPServer,
 )
-from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
+from ccs.adapters.claude_code.server_tls import TlsServerConfig, first_certificate, load_server_context
 from ccs.cli import _coherence_client as cc
 from ccs.cli._coherence_client import CoordinatorEndpoint, CoordinatorUnavailable, get
 from ccs.core.exceptions import TlsConfigError, TlsVerificationFailed
@@ -171,6 +173,13 @@ class TestRequests:
         assert context.minimum_version == ssl.TLSVersion.TLSv1_2
         assert context.verify_mode == ssl.CERT_NONE
 
+    def test_the_server_writes_no_session_keys(
+        self, tmp_path: Path, certs: _Certs, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "keys.log"))
+        assert load_server_context(certs.config).keylog_filename is None
+        assert not (tmp_path / "keys.log").exists()
+
 
 # ----------------------------------------------------------------------
 # Peers that do not finish their handshake
@@ -293,6 +302,22 @@ def _refusal(root: Path, config: TlsServerConfig) -> TlsConfigError:
     return raised.value
 
 
+def _served_certificate(server: CoordinatorHTTPServer) -> bytes | None:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with _connect(server) as raw, context.wrap_socket(raw) as peer:
+        return peer.getpeercert(binary_form=True)
+
+
+def _commented_out(pem: bytes) -> bytes:
+    return b"".join(b"# " + line for line in pem.splitlines(keepends=True))
+
+
+def _indented(pem: bytes) -> bytes:
+    return b"".join(b"  " + line for line in pem.splitlines(keepends=True))
+
+
 def _copied(source: Path, target: Path, mode: int) -> str:
     target.write_bytes(source.read_bytes())
     target.chmod(mode)
@@ -302,7 +327,7 @@ def _copied(source: Path, target: Path, mode: int) -> str:
 @requires_openssl
 class TestFiles:
     @pytest.mark.parametrize("field", ["cert_file", "key_file"])
-    @pytest.mark.parametrize("shape", ["missing", "symlink", "fifo", "directory", "not_pem"])
+    @pytest.mark.parametrize("shape", ["missing", "symlink", "fifo", "directory", "not_pem", "damaged_pem"])
     def test_a_file_that_cannot_be_used_is_refused(
         self, tmp_path: Path, certs: _Certs, field: str, shape: str
     ) -> None:
@@ -315,6 +340,10 @@ class TestFiles:
             path.mkdir(mode=0o700)
         elif shape == "not_pem":
             path.write_text("not a certificate or a key\n")
+            path.chmod(0o600)
+        elif shape == "damaged_pem":
+            label = "CERTIFICATE" if field == "cert_file" else "PRIVATE KEY"
+            path.write_text(f"-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n")
             path.chmod(0o600)
         refusal = _refusal(tmp_path / "workspace", replace(certs.config, **{field: str(path)}))
         assert repr(str(path)) in str(refusal)
@@ -340,6 +369,13 @@ class TestFiles:
     def test_the_key_of_another_certificate_is_refused(self, tmp_path: Path, certs: _Certs) -> None:
         refusal = _refusal(tmp_path / "workspace", replace(certs.config, key_file=str(certs.ca.key)))
         assert refusal.path == str(certs.ca.key)
+        assert "does not belong to the certificate" in str(refusal)
+
+    def test_a_key_of_another_type_is_refused_as_one_that_does_not_belong(self, tmp_path: Path, certs: _Certs) -> None:
+        key = tmp_path / "ec.key"
+        run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key)], tmp_path)
+        key.chmod(0o600)
+        refusal = _refusal(tmp_path / "workspace", replace(certs.config, key_file=str(key)))
         assert "does not belong to the certificate" in str(refusal)
 
     def test_an_encrypted_key_is_refused_without_a_prompt(self, tmp_path: Path, certs: _Certs) -> None:
@@ -380,6 +416,33 @@ class TestFiles:
         refusal = _refusal(tmp_path / "workspace", _config(own))
         assert refusal.path == str(own.cert)
         assert "self-signed" in str(refusal)
+
+    @pytest.mark.parametrize("disguise", [_commented_out, _indented])
+    def test_a_block_the_server_skips_does_not_vouch_for_the_one_it_serves(
+        self, tmp_path: Path, certs: _Certs, disguise: Callable[[bytes], bytes]
+    ) -> None:
+        own = issue(tmp_path, "own", ["subjectAltName=IP:127.0.0.1"])
+        own.cert.write_bytes(disguise(certs.server.cert.read_bytes()) + own.cert.read_bytes())
+        assert "self-signed" in str(_refusal(tmp_path / "workspace", _config(own)))
+
+    def test_a_self_signed_certificate_under_another_label_is_refused(self, tmp_path: Path, certs: _Certs) -> None:
+        """OpenSSL serves the first block with any of its certificate labels."""
+        own = issue(tmp_path, "own", ["subjectAltName=IP:127.0.0.1"])
+        relabelled = own.cert.read_bytes().replace(b" CERTIFICATE-", b" TRUSTED CERTIFICATE-")
+        own.cert.write_bytes(relabelled + certs.server.cert.read_bytes())
+        assert _refusal(tmp_path / "workspace", _config(own)).path == str(own.cert)
+
+    @pytest.mark.parametrize("before", [_commented_out, _indented, lambda _pem: b"\xef\xbb\xbf"],
+                             ids=["commented_out", "indented", "byte_order_mark"])
+    def test_the_certificate_read_from_the_file_is_the_one_served(
+        self, tmp_path: Path, certs: _Certs, before: Callable[[bytes], bytes]
+    ) -> None:
+        cert = tmp_path / "server.pem"
+        cert.write_bytes(before(certs.ca.cert.read_bytes()) + certs.server.cert.read_bytes())
+        cert.chmod(0o644)
+        config = replace(certs.config, cert_file=str(cert))
+        with _serving(tmp_path / "workspace", config) as server:
+            assert first_certificate(config) == _served_certificate(server)
 
     def test_a_certificate_followed_by_its_intermediate_is_accepted(self, tmp_path: Path, certs: _Certs) -> None:
         intermediate = issue(tmp_path, "intermediate", CA_EXTENSIONS, issuer=certs.ca)
@@ -422,6 +485,11 @@ def test_a_pasted_key_is_refused_and_not_repeated(field: str, pasted: str) -> No
     with pytest.raises(TlsConfigError) as raised:
         TlsServerConfig(**paths)
     assert "MIIBVgIBADAN" not in f"{raised.value} {raised.value.reason} {raised.value.path}"
+
+
+def test_the_files_can_be_given_as_path_objects() -> None:
+    config = TlsServerConfig(Path("/certs/server.pem"), Path("/certs/server.key"))
+    assert config == TlsServerConfig("/certs/server.pem", "/certs/server.key")
 
 
 def test_a_failed_handshake_is_logged_for_debugging_only(
@@ -501,3 +569,21 @@ def test_the_example_uses_no_retired_setting(name: str) -> None:
     files = [path for path in _EXAMPLE.rglob("*") if path.is_file() and "__pycache__" not in path.parts]
     assert files
     assert [path.name for path in files if name in path.read_text(encoding="utf-8")] == []
+
+
+def _compose_service(name: str) -> dict[str, Any]:
+    compose = (_EXAMPLE / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+    return yaml.safe_load(compose)["services"][name]
+
+
+def test_the_example_gives_the_client_the_ca_certificate_and_no_key() -> None:
+    script = (_EXAMPLE / "docker" / "coordinator_entry.sh").read_text(encoding="utf-8")
+    into_the_shared_volume = [line.split()[-2:] for line in script.splitlines() if " /ca/" in line]
+    assert into_the_shared_volume == [["/tls/ca.pem", "/ca/ca.pem"]]
+    assert _compose_service("client")["volumes"] == ["coordstate:/coord/.coherence:ro", "ca:/ca:ro"]
+    assert "/tls" not in " ".join(_compose_service("coordinator")["volumes"])
+
+
+def test_the_example_connects_over_https_with_that_certificate() -> None:
+    settings = _compose_service("client")["environment"]
+    assert (settings["CCS_REMOTE_TLS"], settings["CCS_REMOTE_CA_FILE"]) == ("1", "/ca/ca.pem")

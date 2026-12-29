@@ -16,6 +16,7 @@ nothing to tell the two apart.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import io
 import os
@@ -30,8 +31,14 @@ from ccs.adapters.claude_code.regular_file import LinkRefused, NotRegularFile, o
 from ccs.core.exceptions import TlsConfigError
 
 _PEM_MARK = "-----BEGIN"
-# OpenSSL serves the first block with any of its certificate labels.
-_CERTIFICATE_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]*CERTIFICATE)-----.*?-----END \1-----", re.DOTALL)
+# OpenSSL serves the first block with any of its certificate labels, and reads one
+# only where it starts a line: a block that is commented out or indented is skipped.
+_CERTIFICATE_BLOCK = re.compile(
+    r"^-----BEGIN ([A-Z0-9 ]*CERTIFICATE)-----.*?^-----END \1-----", re.DOTALL | re.MULTILINE
+)
+#: OpenSSL's reasons for a key that is not the certificate's. It says there is no
+#: certificate when the two are of different types.
+_NOT_A_PAIR = frozenset({"KEY_VALUES_MISMATCH", "KEY_TYPE_MISMATCH", "NO_CERTIFICATE_ASSIGNED"})
 _WRITABLE_BY_OTHERS = 0o022
 _ANY_ACCESS_BY_OTHERS = 0o077
 _DER_VERSION_TAG = 0xA0
@@ -46,8 +53,10 @@ class TlsServerConfig:
     key_file: str
 
     def __post_init__(self) -> None:
-        refuse_pasted_pem(self.cert_file, "the TLS certificate setting")
-        refuse_pasted_pem(self.key_file, "the TLS key setting")
+        for name, setting in (("cert_file", "the TLS certificate setting"), ("key_file", "the TLS key setting")):
+            path = os.fspath(getattr(self, name))  # a Path is taken too
+            refuse_pasted_pem(path, setting)
+            object.__setattr__(self, name, path)
 
 
 def refuse_pasted_pem(value: str, setting: str) -> None:
@@ -114,7 +123,7 @@ def _why_not_opened(exc: OSError) -> str:
 def _first_certificate(fd: int, path: str) -> bytes:
     """The DER of the first certificate in the file: the one served."""
     with io.FileIO(fd, closefd=False) as file:
-        text = file.readall().decode("ascii", errors="replace")
+        text = file.readall().removeprefix(codecs.BOM_UTF8).decode("ascii", errors="replace")
     block = _CERTIFICATE_BLOCK.search(text)
     if block is None or block[1] != "CERTIFICATE":
         raise TlsConfigError(f"the TLS certificate {path!r} holds no PEM certificate", path=path)
@@ -181,8 +190,8 @@ def _load_pair(context: ssl.SSLContext, config: TlsServerConfig, fds: tuple[int,
     except ssl.SSLError as exc:
         cause = (
             f"does not belong to the certificate {config.cert_file!r}"
-            if exc.reason == "KEY_VALUES_MISMATCH"
-            else f"or the certificate chain {config.cert_file!r} is not valid PEM ({exc.reason or exc})"
+            if exc.reason in _NOT_A_PAIR
+            else f"or the certificate chain {config.cert_file!r} cannot be used ({exc.reason or exc})"
         )
         raise TlsConfigError(f"the TLS key {config.key_file!r} {cause}", path=config.key_file) from exc
     except OSError as exc:
