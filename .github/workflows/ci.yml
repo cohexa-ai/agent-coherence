@@ -573,8 +573,9 @@ jobs:
       # that folds names: the new fold suites, the hook client's link and
       # root tests, the CLI's root-spelling test, the volume's
       # other-spelling tests and its state-directory rule, whose link
-      # refusals macOS reports with another errno than Linux. Whole files,
-      # so no selection can go stale.
+      # refusals macOS reports with another errno than Linux. The last one
+      # loads a certificate through /dev/fd, where macOS shares the file's
+      # offset. Whole files, so no selection can go stale.
       - name: Run the folding tests on the runner's disk
         run: >-
           pytest -v -rs --tb=short
@@ -593,6 +594,7 @@ jobs:
           tests/adapters/test_coherent_volume_release.py
           tests/adapters/test_coherent_volume_state_rule.py
           tests/test_claude_code_workspace_files.py
+          tests/test_coordinator_server_tls.py
 
       # Runs after a folding failure too, so one run shows both.
       - name: Run protocol corpus
