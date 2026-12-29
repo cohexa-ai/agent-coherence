@@ -20,6 +20,7 @@ a test that starts a server sets the process's own through ``monkeypatch``.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -38,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -107,7 +108,7 @@ from ccs.core.exceptions import (
     CasRetryable,
     CoherenceError,
 )
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, EffectSettled
 from tests.coordinator import _pg_client_tools as pg_client_tools
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator._pg_client_tools import (
@@ -118,6 +119,7 @@ from tests.coordinator._pg_client_tools import (
     restore,
     scratch_database,
 )
+from tests.coordinator.test_postgres_provisioning import _kept_script
 from tests.workspace_pin_helpers import PINNED_STORE, pin_for
 
 _URL = "postgresql://app@db.invalid/ccs?sslmode=verify-full"
@@ -2126,6 +2128,102 @@ def test_the_guide_gives_the_query_the_live_test_reads_a_stores_id_with() -> Non
     guide = (Path(__file__).resolve().parents[1] / "docs" / "guide.md").read_text()
     query = _STORE_ID_SQL.format(schema="<schema>")
     assert " ".join(query.split()) + ";" in " ".join(guide.split())
+
+
+# --- live: a pinned start on its own store, upgraded -----------------------------
+
+
+def _pinned_at_version(store: AppRoleStore, version: int, root: Path) -> BackendPin:
+    """The store as an earlier build made it at ``version``, and ``root``
+    pinned to it. This build refuses such a store before it writes a pin, so
+    the pin is written here, with the id the store carries."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    script = _kept_script(version, store.schema, store.app_role)
+    store.run(f"DROP SCHEMA {store.schema} CASCADE", f"SET ROLE {store.owner_role}", script)
+    with psycopg.connect(store.owner_dsn) as conn:
+        (store_id,) = conn.execute(_STORE_ID_SQL.format(schema=store.schema)).fetchone()
+    return _pinned_to(root, store_id)
+
+
+def _upgrade_as_its_owner(store: AppRoleStore) -> None:
+    store.run(f"SET ROLE {store.owner_role}", provisioning.render_upgrade_sql(store.schema, store.app_role))
+
+
+_OPEN_KEY = "order-17"
+
+
+def _hold_a_file_and_begin_a_key(store: AppRoleStore, tenant: str) -> UUID:
+    """In a version-2 store: one agent holding ``CLAUDE.md``, its heartbeat
+    and grant stamped with the store's time now, so no sweep is due, and the
+    key it began and never settled. Returns the agent."""
+    agent, artifact = uuid4(), uuid4().hex
+    now = "floor(extract(epoch FROM clock_timestamp()))::bigint"
+    key_digest, empty = (hashlib.sha256(text).hexdigest() for text in (_OPEN_KEY.encode(), b"[]"))
+    store.run(
+        f"SET search_path = {store.schema}",
+        "INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash) "
+        f"VALUES ('{tenant}', '{artifact}', 'CLAUDE.md', 1, 0, 'h0')",
+        f"INSERT INTO anchor (tenant_id, artifact_id) VALUES ('{tenant}', '{artifact}')",
+        "INSERT INTO agent_states (tenant_id, artifact_id, agent, state, read_generation, granted_at_tick) "
+        f"VALUES ('{tenant}', '{artifact}', '{agent.hex}', 'EXCLUSIVE', 0, {now})",
+        f"INSERT INTO heartbeats (tenant_id, agent, last_tick) VALUES ('{tenant}', '{agent.hex}', {now})",
+        f"SELECT effect_begin_apply('{tenant}', '{_OPEN_KEY}', '{key_digest}', '{empty}', '{agent.hex}', '[]', "
+        f"'{empty}', 1.5, ARRAY[]::text[], ARRAY[]::text[], '[]'::jsonb)",
+    )
+    return agent
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_after_the_upgrade_serves_a_grant_and_settles_a_key_from_before_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A workspace pinned to a version-2 store is refused until the upgrade
+    is applied, and then starts on the same pin: the grant taken before is
+    still held, and the key begun before is settled by the agent that began
+    it."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        pin = _pinned_at_version(store, 2, tmp_path)
+        agent = _hold_a_file_and_begin_a_key(store, pin.tenant)
+        refused = _start_refused_with(tmp_path, LifecycleConfig())
+        _upgrade_as_its_owner(store)
+        handle = ensure_coordinator_handle(tmp_path)
+        try:
+            assert handle is not None and handle.outcome is SpawnOutcome.BOUND
+            code, status = _status_tier_at(tmp_path, handle.port, "full")
+        finally:
+            stop_coordinator(tmp_path)
+        registry = open_selected_registry(read_backend_selection(), _arguments(tmp_path), tenant=pin.tenant)
+        try:
+            settled = registry.effect_settle(
+                _OPEN_KEY, settler=agent, settled_as="confirmed", evidence_digest="e" * 64, settled_at=2.5
+            )
+        finally:
+            registry.close()
+    assert refused.cause == BIND_CAUSE_STORE_REFUSED and "render_upgrade_sql" in refused.detail
+    assert (code, status["registry_schema_version"]) == (200, SCHEMA_VERSION)
+    assert [session["states"] for session in status["sessions"]] == [{"CLAUDE.md": "EXCLUSIVE"}]
+    assert isinstance(settled, EffectSettled) and settled.record.state == "confirmed"
+    assert read_pin(tmp_path) == pin
+
+
+@pytest.mark.real_substrate
+def test_a_pinned_start_serves_once_its_version_1_store_is_upgraded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every step from the first version on, and the store is still the one
+    the pin names."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        pin = _pinned_at_version(store, 1, tmp_path)
+        _upgrade_as_its_owner(store)
+        assert _serve_one_read(tmp_path) == _FRESH_READ
+    assert read_pin(tmp_path) == pin
 
 
 def _a_tool_reporting(directory: Path, name: str, version_line: str) -> Path:

@@ -72,6 +72,13 @@ nothing, one declares half a record, and two stamp every heartbeat anew when
 the store is opened. The scenario MUST FAIL each, and pass the stub that keeps
 its own clock and says so.
 
+The scenario that judges holders from a process whose clock is an hour out has
+stubs of its own, on a SQLite file a second process can open. Two store the
+ticks they are sent, one of them on a store an hour ahead of this machine. Two
+sweep by the caller's clock, each wrong at one end only, and a third judges
+only transient states by it. One records a reclaim at the caller's time, one
+answers for the store's clock with the caller's, and one never sweeps.
+
 The compare-outside-the-transaction stub (:class:`_CompareOutsideTxnRegistry`)
 gives the basis window scenario its teeth. It is a real SQLite registry whose
 commit under a basis runs the same named compare step and the same
@@ -83,9 +90,12 @@ the window's, not a broken stub's.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -100,6 +110,7 @@ from ccs.coordinator.registry_protocol import (
     BasisCasResult,
     BasisMoved,
     CasResult,
+    LivenessThresholds,
     basis_comparands,
     forget_refusal,
 )
@@ -507,6 +518,180 @@ def test_a_store_that_stamps_anew_when_opened_fails_the_kit(stub: type[ArtifactR
     second pass first, or the new stamp would equal the one it replaced."""
     with pytest.raises(AssertionError, match="changed when the store was opened again"):
         kit.assert_declared_liveness_source_matches_contract(_RestampingFactory(stub))
+
+
+def _machine_seconds() -> int:
+    """The machine's clock, read past ``time.time``, so a process whose
+    ``time.time`` is wrong still gets the right answer from this store."""
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+class _FileKeepsTheTime(SqliteArtifactRegistry):
+    """A SQLite registry that stands in for a store with a clock of its own:
+    it stamps that clock whatever tick it is sent, and sweeps by it."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+
+    def store_clock(self) -> int:
+        return _machine_seconds()
+
+    def stamp(self, sent: int) -> int:
+        return self.store_clock()
+
+    def sweep_now(self) -> int:
+        return self.store_clock()
+
+    def record_heartbeat(self, agent_id: UUID, now_tick: int) -> None:
+        super().record_heartbeat(agent_id, self.stamp(now_tick))
+
+    def set_agent_state(self, *args: object, tick: int = 0, **kwargs: object) -> None:
+        super().set_agent_state(*args, tick=self.stamp(tick), **kwargs)  # type: ignore[arg-type]
+
+    def set_agent_transient(self, *args: object, entered_tick: int, **kwargs: object) -> None:
+        super().set_agent_transient(*args, entered_tick=self.stamp(entered_tick), **kwargs)  # type: ignore[arg-type]
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        pairs = [(artifact, agent) for artifact in self.artifact_ids() for agent in self.get_state_map(artifact)]
+        return [pair for pair in pairs if self._due(*pair, thresholds)]
+
+    def sweep_pair(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> str | None:
+        if not self._due(artifact_id, agent_id, thresholds):
+            return None
+        self.set_agent_state(artifact_id, agent_id, MESIState.INVALID, trigger="reclaim_heartbeat")
+        return "reclaim_heartbeat"
+
+    def _due(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> bool:
+        if self.get_agent_state(artifact_id, agent_id) not in _M_OR_E:
+            return False
+        return self.sweep_now() - (self.last_heartbeat_tick(agent_id) or 0) > thresholds.heartbeat_timeout
+
+
+class _FileKeepsTheTicksItIsSent(_FileKeepsTheTime):
+    def stamp(self, sent: int) -> int:
+        return sent
+
+
+class _FileAnHourAheadKeepsTheTicksItIsSent(_FileKeepsTheTicksItIsSent):
+    """A caller an hour ahead of this machine would agree with this store."""
+
+    def store_clock(self) -> int:
+        return _machine_seconds() + 3_600
+
+
+class _FileSweepsByAFastCaller(_FileKeepsTheTime):
+    """Wrong only for a caller whose clock runs ahead."""
+
+    def sweep_now(self) -> int:
+        return max(int(time.time()), self.store_clock())
+
+
+class _FileSweepsByASlowCaller(_FileKeepsTheTime):
+    """Wrong only for a caller whose clock runs behind."""
+
+    def sweep_now(self) -> int:
+        return min(int(time.time()), self.store_clock())
+
+
+class _FileEndsATransientByTheCallersClock(_FileKeepsTheTime):
+    """The end of a transient takes the grant with it and is no reclaim, so
+    nothing is reported."""
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        for artifact, agent in [(artifact, agent) for artifact in self.artifact_ids() for agent in self.get_state_map(artifact)]:
+            entered = self.get_transient_tick(artifact, agent)
+            if entered is not None and int(time.time()) - entered > thresholds.transient_timeout:
+                self.set_agent_state(artifact, agent, MESIState.INVALID, trigger="timeout")
+        return super().sweep_candidates(thresholds)
+
+
+class _FileRecordsAReclaimAtTheCallersTime(_FileKeepsTheTime):
+    def set_agent_state(self, *args: object, trigger: str = "unknown", **kwargs: object) -> None:
+        if trigger != "reclaim_heartbeat":
+            return super().set_agent_state(*args, trigger=trigger, **kwargs)
+        kwargs["tick"] = int(time.time())
+        return SqliteArtifactRegistry.set_agent_state(self, *args, trigger=trigger, **kwargs)  # type: ignore[arg-type]
+
+
+class _FileAnswersWithTheCallersClock(_FileKeepsTheTime):
+    def store_clock(self) -> int:
+        return int(time.time())
+
+
+class _FileNeverSweeps(_FileKeepsTheTime):
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        return []
+
+
+def _open_file_store(registry_class: type[_FileKeepsTheTime], path: Path) -> _FileKeepsTheTime:
+    """A handle on the file from any process, beside the test's own."""
+    with kit._without_the_single_writer_lock():  # noqa: SLF001 - two handles on one file
+        return registry_class(path)
+
+
+def _set_heartbeat_back(path: Path, agent_id: UUID, seconds: int) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE heartbeats SET last_tick = last_tick - ? WHERE agent_id = ?", (seconds, agent_id.hex))
+
+
+@dataclass
+class _OneFileStore:
+    """The factory and the arm of one stub class, over one file."""
+
+    registry_class: type[_FileKeepsTheTime]
+    path: Path
+
+    def check(self) -> None:
+        registry = _open_file_store(self.registry_class, self.path)
+        try:
+            kit.assert_liveness_is_backend_sourced(lambda: registry, self.arm())
+        finally:
+            registry.close()
+
+    def arm(self) -> kit.StoreClockArm:
+        return kit.StoreClockArm(
+            open_registry=partial(_open_file_store, self.registry_class, self.path),
+            set_heartbeat_back=partial(_set_heartbeat_back, self.path),
+        )
+
+
+def test_a_store_that_keeps_the_time_passes_under_callers_an_hour_out(tmp_path: Path) -> None:
+    """The stub is not broken everywhere, so what fails below is the clock."""
+    _OneFileStore(_FileKeepsTheTime, tmp_path / "store.db").check()
+
+
+@pytest.mark.parametrize(
+    ("stub", "found"),
+    [
+        (_FileKeepsTheTicksItIsSent, "3600 seconds ahead.*the grant stamp reads"),
+        (_FileAnHourAheadKeepsTheTicksItIsSent, "3600 seconds ahead.*the grant stamp reads"),
+        (_FileSweepsByAFastCaller, "3600 seconds ahead.*ended the grant of the holder that had just sent"),
+        (_FileEndsATransientByTheCallersClock, "3600 seconds ahead.*ended the grant of the holder that had just sent"),
+        (_FileSweepsByASlowCaller, "3600 seconds behind.*left the holder that had stopped sending"),
+        (_FileRecordsAReclaimAtTheCallersTime, "3600 seconds ahead.*the reclaim is recorded as"),
+        (_FileAnswersWithTheCallersClock, "3600 seconds ahead.*store_clock.. answered"),
+        (_FileNeverSweeps, "3600 seconds ahead.*left the holder that had stopped sending"),
+    ],
+)
+def test_a_store_that_lets_a_callers_clock_in_fails_the_kit(
+    stub: type[_FileKeepsTheTime], found: str, tmp_path: Path
+) -> None:
+    """THE TEETH: each lets a caller's clock decide in one place, and the
+    failure says which way the caller's clock was out and what it did."""
+    with pytest.raises(AssertionError, match=f"(?s){found}"):
+        _OneFileStore(stub, tmp_path / "store.db").check()
+
+
+def test_a_registry_that_keeps_its_callers_ticks_is_sent_to_the_scenario_for_it() -> None:
+    """Judging it by a store's clock would fail it for being what it says it is."""
+    arm = kit.StoreClockArm(open_registry=ArtifactRegistry, set_heartbeat_back=lambda *_args: None)
+    with pytest.raises(AssertionError, match="assert_declared_liveness_source_matches_contract"):
+        kit.assert_liveness_is_backend_sourced(_OneRegistryFactory(ArtifactRegistry), arm)
+
+
+def test_a_run_too_slow_to_judge_is_reported_as_one_and_not_as_a_wrong_clock(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(kit, "_LONGEST_RUN_SEC", -1)
+    with pytest.raises(AssertionError, match="cannot tell"):
+        _OneFileStore(_FileKeepsTheTime, tmp_path / "store.db").check()
 
 
 def test_torn_pair_stub_fails_pair_atomicity_scenario() -> None:

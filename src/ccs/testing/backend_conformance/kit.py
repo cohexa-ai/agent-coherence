@@ -86,6 +86,12 @@ identity — that is the mechanism that keeps the split honest (a reviewer canno
 accidentally turn restart-survival into a must-match assertion; the type won't
 let them).
 
+One scenario is in neither family, because only some backends can run it:
+:func:`assert_liveness_is_backend_sourced`, for a backend whose store keeps the
+time. It judges holders from another process whose clock is an hour out, so it
+takes a :class:`StoreClockArm` beside the factory: how that process opens the
+store, and how a heartbeat is moved back in it.
+
 The :class:`RegistryFactory` protocol is deliberately narrow (mint one arm, close
 handles) so a degraded-stub factory (the repository's
 ``tests/backend_conformance/test_kit_teeth.py``) plugs in identically — the
@@ -122,6 +128,7 @@ from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import BasisMoved, LivenessThresholds, TransferRequest
 from ccs.coordinator.service import CoordinatorService, ReleaseRequest
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.core.clock import monotonic_seconds
 from ccs.core.exceptions import (
     SESSION_INVALIDATED_REASON,
     STALE_READ_GENERATION_REASON,
@@ -142,6 +149,7 @@ from ccs.core.types import (
     SnapshotSession,
     VersionedContent,
 )
+from ccs.testing.process_harness import ContenderContext, ContenderSpec, run_in_subprocess
 
 # The reclaim trigger the fence keys on (a RECLAIM_TRIGGER bumps owner_generation
 # WITHOUT a version move — exactly what version-CAS cannot see). Named here as the
@@ -2538,3 +2546,124 @@ def _reopened_with_its_stamps(factory: RegistryFactory, rule: _StampRule, pair: 
         "before must not look alive after"
     )
     return ReopenCheck.STAMPS_KEPT
+
+
+# ===========================================================================
+# Whose clock judges a holder, asked from a process whose own clock is wrong.
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class StoreClockArm:
+    """What :func:`assert_liveness_is_backend_sourced` needs of a backend
+    beside its factory. ``open_registry`` is called in another process, so it
+    must pickle: a function or class a module defines, or a
+    :func:`functools.partial` of one."""
+
+    open_registry: Callable[[], object]
+    """Open a registry on the store the factory's registries use."""
+    set_heartbeat_back: Callable[[UUID, int], object]
+    """Given an agent and a number of seconds, move that agent's last
+    heartbeat that much earlier, in the store itself."""
+
+
+#: How far the other process's clock is out: far past every threshold below.
+_CLOCK_OUT_BY_SEC = 3600
+_LIMITS = LivenessThresholds(transient_timeout=60, heartbeat_timeout=60, max_hold=1800)
+#: A run that takes longer could let a holder with a fresh heartbeat fall due.
+_LONGEST_RUN_SEC = 10
+
+
+@dataclass(frozen=True)
+class _OutsideRun:
+    """What the other process did, and the store's clock before and after."""
+
+    began: int
+    ended: int
+    stamps: dict[str, int]
+    reclaimed: frozenset[_Pair]
+
+
+def _act_with_a_wrong_clock(
+    _ctx: ContenderContext, open_registry: Callable[[], object], lead: int, holder: _Pair
+) -> _OutsideRun:
+    """In a process of its own, whose ``time.time`` is then ``lead`` seconds
+    out: take a grant, enter a transient state, send a heartbeat and sweep,
+    each at the tick a coordinator there would send."""
+    right = time.time
+    time.time = lambda: right() + lead
+    registry = open_registry()
+    reclaimed: list[_Pair] = []
+    try:
+        began = registry.store_clock()  # type: ignore[attr-defined]
+        for write in _STAMP_WRITERS.values():
+            write(registry, holder, monotonic_seconds())
+        stamps = _stamps(registry, holder)
+        CoordinatorService(registry).enforce_liveness(  # type: ignore[arg-type]
+            current_tick=monotonic_seconds(),
+            thresholds=_LIMITS,
+            on_reclaim=lambda artifact_id, agent, _trigger: reclaimed.append((artifact_id, agent)),
+        )
+        return _OutsideRun(began, registry.store_clock(), stamps, frozenset(reclaimed))  # type: ignore[attr-defined]
+    finally:
+        getattr(registry, "close", lambda: None)()
+
+
+def assert_liveness_is_backend_sourced(factory: RegistryFactory, arm: StoreClockArm) -> None:
+    """For a backend that declares ``LivenessSource.BACKEND_SOURCED``: assert
+    that no caller's clock decides who is alive.
+
+    Another process, its ``time.time`` one hour ahead of the store and then
+    one hour behind, takes a grant, enters a transient state, sends a
+    heartbeat and runs the coordinator's sweep. Each time, every stamp must be
+    the store's own time, and the sweep must reclaim the holder whose last
+    heartbeat is past the threshold and leave the one that just sent one.
+
+    It sees a wrong clock only where the backend takes one from ``time.time``,
+    or from the tick it is sent. A run too slow to judge fails with "cannot
+    tell"."""
+    reg = factory()
+    source = getattr(getattr(reg, "liveness_record", None), "source", None)
+    assert source is LivenessSource.BACKEND_SOURCED, (
+        f"{type(reg).__name__} declares {source}: a registry that keeps its callers' ticks is checked by "
+        "assert_declared_liveness_source_matches_contract"
+    )
+    for out_by in (_CLOCK_OUT_BY_SEC, -_CLOCK_OUT_BY_SEC):
+        _assert_the_store_judged(reg, arm, out_by)
+
+
+def _assert_the_store_judged(reg: object, arm: StoreClockArm, out_by: int) -> None:
+    holder, silent = (uuid4(), uuid4()), (uuid4(), uuid4())
+    for artifact_id, _agent in (holder, silent):
+        _register(reg, artifact_id, name=f"{artifact_id.hex}.md")
+    for name in ("grant", "heartbeat"):
+        _STAMP_WRITERS[name](reg, silent, monotonic_seconds())
+    arm.set_heartbeat_back(silent[1], _LIMITS.heartbeat_timeout + 2)
+    began = reg.store_clock()  # type: ignore[attr-defined]
+    # Counted from the store's clock, so this machine's own may be wrong too.
+    lead = began - monotonic_seconds() + out_by
+    run = run_in_subprocess(ContenderSpec(_act_with_a_wrong_clock, (arm.open_registry, lead, holder)))
+    ended = reg.store_clock()  # type: ignore[attr-defined]
+    where = f"with the caller's clock {abs(out_by)} seconds {'ahead' if out_by > 0 else 'behind'}, "
+    assert began <= run.began <= run.ended <= ended, (
+        f"{where}store_clock() answered {run.began} to {run.ended} there and {began} to {ended} here: "
+        "it must be the store's clock, whoever asks"
+    )
+    _assert_stamps_are_the_stores_time(run, where)
+    # Its grant, not the reported reclaims: a transient's end is not reported.
+    kept = reg.get_agent_state(*holder)  # type: ignore[attr-defined]
+    assert kept is MESIState.EXCLUSIVE, f"{where}the sweep ended the grant of the holder that had just sent a heartbeat"
+    assert silent in run.reclaimed, f"{where}the sweep left the holder that had stopped sending heartbeats"
+    slot = reg.get_last_reclamation(silent[1], silent[0])  # type: ignore[attr-defined]
+    assert slot is not None and run.began <= slot[1] <= run.ended, (
+        f"{where}the reclaim is recorded as {slot!r}, not at the store's time, {run.began} to {run.ended}"
+    )
+
+
+def _assert_stamps_are_the_stores_time(run: _OutsideRun, where: str) -> None:
+    took = run.ended - run.began
+    assert took <= _LONGEST_RUN_SEC, f"cannot tell: the run took {took} seconds"
+    for name, stamp in run.stamps.items():
+        assert run.began <= stamp <= run.ended, (
+            f"{where}the {name} stamp reads {stamp!r}, not the store's time, {run.began} to {run.ended}"
+        )

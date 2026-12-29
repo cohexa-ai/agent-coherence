@@ -39,9 +39,16 @@ two-connection race against a shared durable store, but not a cross-process
 one, since both handles share the process and the OS page cache. The kit's
 ``SqliteFactory`` opens those handles without the store's single-writer lock,
 which would otherwise refuse the second, so what they prove is what the
-store's own transactions arbitrate. A multi-process arm is left to the first
-networked backend; the coordinator's cross-process path is exercised over HTTP
-by the end-to-end suites, which test the server, not the registry.
+store's own transactions arbitrate. The coordinator's cross-process path is
+exercised over HTTP by the end-to-end suites, which test the server, not the
+registry.
+
+**One scenario needs a second process.**
+:func:`~ccs.testing.backend_conformance.kit.assert_liveness_is_backend_sourced`
+is for a backend whose store keeps the time
+(:attr:`ccs.coordinator.backend_contract.LivenessSource.BACKEND_SOURCED`). It
+opens the store from a process whose clock is an hour out, so the backend also
+passes a :class:`~ccs.testing.backend_conformance.kit.StoreClockArm`.
 
 Reasons are matched as ``reason == CONSTANT`` against the wire-stable constants
 in :mod:`ccs.core.exceptions` and the ``ConflictDetail`` literal set, never as

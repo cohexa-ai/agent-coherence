@@ -206,6 +206,7 @@ import importlib
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -488,6 +489,23 @@ class _PostgresArm:
         registry.close()
         return self()
 
+    def store_clock_arm(self) -> kit.StoreClockArm:
+        """What lets another process open this store, and a heartbeat be moved
+        back in it as its owner."""
+        from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
+
+        config = PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT)
+        return kit.StoreClockArm(partial(PostgresArtifactRegistry, config), self._set_heartbeat_back)
+
+    def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
+        import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(
+                f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
+                (seconds, _TENANT, agent_id.hex),
+            )
+
     def close_all(self) -> None:
         import psycopg  # noqa: PLC0415 - the live arm needs the extra
 
@@ -611,6 +629,17 @@ def test_fenced_persist_raise_pair_comes_from_the_decision_snapshot(registry_fac
 def test_declared_liveness_source_matches_contract(registry_factory: Any) -> None:
     reopened = kit.assert_declared_liveness_source_matches_contract(registry_factory)
     assert reopened is kit.ReopenCheck.STAMPS_KEPT
+
+
+@pytest.mark.real_substrate
+def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
+    """The kit's own scenario for a store that keeps the time, on the shipped
+    backend that has one."""
+    factory = _postgres_arm()
+    try:
+        kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+    finally:
+        factory.close_all()
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------

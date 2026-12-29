@@ -830,6 +830,9 @@ MUST_PASS = frozenset(
         (_LIVE, "test_the_operator_view_and_the_sweeps_log_are_on_the_stores_clock[host-ahead]"),
         (_LIVE, "test_the_hooks_and_the_detection_pass_judge_a_write_in_flight_by_the_stores_clock[host-behind]"),
         (_LIVE, "test_the_hooks_and_the_detection_pass_judge_a_write_in_flight_by_the_stores_clock[host-ahead]"),
+        (_PAR, "test_no_callers_clock_decides_who_is_alive_on_postgres"),
+        (_SEL, "test_a_pinned_start_after_the_upgrade_serves_a_grant_and_settles_a_key_from_before_it"),
+        (_SEL, "test_a_pinned_start_serves_once_its_version_1_store_is_upgraded"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
