@@ -49,8 +49,8 @@ from ccs.core.substrate import sha256_hex
 from ccs.core.types import CommitAllEntry, ConflictDetail
 from tests.conformance import pg_spike_sql
 from tests.coordinator._pg_app_role import app_role_store, owner_dsn
-from tests.coordinator.test_postgres_provisioning import _kept_script
-from tests.coordinator.test_postgres_registry import _wait_or_return
+from tests.coordinator.test_postgres_provisioning import _function_ddl, _kept_script
+from tests.coordinator.test_postgres_registry import _backend_pid, _wait_or_return
 from tests.pid_lock_helpers import write_coordinator_pid_file
 from tests.test_registry_selection import _folds_no_names, _hold_the_workspace_lock, _select_store
 
@@ -68,10 +68,7 @@ _THRESHOLDS = LivenessThresholds(transient_timeout=600, heartbeat_timeout=600, m
 
 def _function(name: str) -> str:
     """One function's statement from the script a fresh store gets."""
-    script = provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE)
-    match = re.search(rf"CREATE (?:OR REPLACE )?FUNCTION {_SCHEMA}\.{name}\(.*?^\$ccs\$;", script, re.DOTALL | re.MULTILINE)
-    assert match is not None, f"no function {name} in the script"
-    return match.group(0)
+    return _function_ddl(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE), name)
 
 
 def test_the_store_holds_what_each_sweep_trigger_means_as_the_binding_decides_it() -> None:
@@ -489,9 +486,7 @@ def test_the_stores_clock_reads_whole_seconds_rounded_down(store) -> None:
 
 @pytest.mark.real_substrate
 def test_the_coordinator_role_sweeps_with_no_privilege_but_the_calls() -> None:
-    dsn = os.environ.get("CCS_TEST_PG_DSN")
-    if not dsn:
-        pytest.skip("set CCS_TEST_PG_DSN (owner DSN) to run the Postgres sweep tests")
+    dsn = owner_dsn()
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with app_role_store(dsn) as role, psycopg.connect(dsn, autocommit=True) as conn:
@@ -558,10 +553,6 @@ def _patient(store: _Store) -> PostgresArtifactRegistry:
     return store.registry(lock_timeout_ms=30_000, statement_timeout_ms=30_000)
 
 
-def _pid(reg: PostgresArtifactRegistry) -> int:
-    return reg._conn.info.backend_pid  # noqa: SLF001 - the test watches exactly this backend
-
-
 @pytest.mark.real_substrate
 def test_a_heartbeat_that_lands_while_the_sweep_waits_keeps_the_holder(store) -> None:
     """The holder's heartbeat is stale when the sweep asks, and a new one
@@ -576,7 +567,7 @@ def test_a_heartbeat_that_lands_while_the_sweep_waits_keeps_the_holder(store) ->
         granted_at = _pair(conn, artifact, agent).granted_at
         with _holding(store, _LOCK_ANCHOR, (_TENANT, artifact.hex)) as blocker:
             asked = _Asked(lambda: sweeper.sweep_pair(artifact, agent, thresholds))
-            _require_wait(store, _pid(sweeper), asked)
+            _require_wait(store, _backend_pid(sweeper), asked)
             beat_at = holder.store_clock()
             holder.record_heartbeat(agent, beat_at)
             time.sleep(2.1)
@@ -597,7 +588,7 @@ def test_a_grant_renewed_while_the_sweep_waits_is_kept(store) -> None:
         assert sweeper.sweep_candidates(_THRESHOLDS) == [(artifact, agent)]
         with _holding(store, _LOCK_ANCHOR, (_TENANT, artifact.hex)) as blocker:
             asked = _Asked(lambda: sweeper.sweep_pair(artifact, agent, _THRESHOLDS))
-            _require_wait(store, _pid(sweeper), asked)
+            _require_wait(store, _backend_pid(sweeper), asked)
             blocker.execute(
                 f"UPDATE {_SCHEMA}.agent_states SET granted_at_tick = {_CLOCK} WHERE artifact_id = %s", (artifact.hex,)
             )
@@ -751,16 +742,17 @@ def test_no_deadline_vs_clock_denial(store, commit) -> None:
 @pytest.mark.real_substrate
 def test_a_session_past_its_lease_commits_until_it_is_reaped(store) -> None:
     """The same for a snapshot session: its lease is long stale, and its
-    commit is decided by the version it pinned."""
+    commit is decided by the version it pinned, until a pass reaps it."""
     service = CoordinatorService(store.registry())
     owner = uuid4()
     with store.owner() as conn:
         artifact, _reader = _seed(conn, _Row(state="SHARED"))
-        session = service.begin_session(read_set=[artifact], owner=owner, created_at_tick=_clock(conn))
-        conn.execute(f"UPDATE {_SCHEMA}.heartbeats SET last_tick = 1")
-        conn.execute(f"UPDATE {_SCHEMA}.session_meta SET created_at_tick = 1")
+        session = service.begin_session(read_set=[artifact], owner=owner, created_at_tick=1)
         won, _signals = service.session_commit(session.session_token, artifact, "late", caller=owner)
         assert won.version == 2
+        assert service.enforce_session_liveness(current_tick=_clock(conn), heartbeat_timeout_ticks=600) == 1
+        refused = service.session_commit(session.session_token, artifact, "later", caller=owner)
+        assert refused.reason == "session_invalidated"
 
 
 # --- live: whose clock the stamps are on ---------------------------------------------------
@@ -820,7 +812,7 @@ def test_a_stamp_is_read_once_the_wait_for_the_artifact_is_over(store, writer: s
         artifact, agent = _seed(conn, _Row(state="SHARED"))
         with _holding(store, _LOCK_ANCHOR, (_TENANT, artifact.hex)) as blocker:
             asked = _Asked(lambda: _STAMPING_WRITERS[writer](reg, artifact, agent, 7))
-            _require_wait(store, _pid(reg), asked)
+            _require_wait(store, _backend_pid(reg), asked)
             waiting = _clock(conn)
             time.sleep(1.1)
             released = _clock(conn)
@@ -841,7 +833,7 @@ def test_a_heartbeat_that_waited_never_stores_an_earlier_time_than_the_one_it_wa
         row = f"SELECT 1 FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s AND agent = %s FOR UPDATE"
         with _holding(store, row, (_TENANT, agent.hex)) as first:
             asked = _Asked(lambda: reg.record_heartbeat(agent, 7))
-            _require_wait(store, _pid(reg), asked)
+            _require_wait(store, _backend_pid(reg), asked)
             waiting = _clock(conn)
             time.sleep(1.1)
             first.execute(f"SELECT {_SCHEMA}.record_heartbeat(%s, %s, 7)", (_TENANT, agent.hex))
@@ -916,7 +908,7 @@ def test_sweep_reclaims_the_shared_row_forget_left(store) -> None:
         fresh, _other = _seed(conn, _Row(state="SHARED"))
         with _holding(store, _LOCK_ANCHOR, (_TENANT, known.hex)) as blocker:
             asked = _Asked(lambda: reg.forget_agent(agent))
-            _require_wait(store, _pid(reg), asked)
+            _require_wait(store, _backend_pid(reg), asked)
             waiting = _clock(conn)
             _read(peer, fresh, agent)
             time.sleep(1.1)
@@ -942,7 +934,7 @@ def test_sweep_reclaims_a_read_that_waited_for_the_forget_itself(store) -> None:
         artifact, agent = _seed(conn, _Row(state="SHARED"))
         with _holding(store, f"SELECT {_SCHEMA}.forget_agent(%s, %s)", (_TENANT, agent.hex)) as forgetting:
             asked = _Asked(lambda: _read(reg, artifact, agent))
-            _require_wait(store, _pid(reg), asked)
+            _require_wait(store, _backend_pid(reg), asked)
             forgetting.commit()
         asked.answer()
         assert _pair(conn, artifact, agent).state == "SHARED"
@@ -1074,6 +1066,23 @@ def test_a_refused_forget_leaves_no_mark_and_a_heartbeat_does_not_clear_one(stor
 # --- live: the coordinator's own loop -----------------------------------------------------
 
 
+class _Beating:
+    """An agent's heartbeats, and the longest the store can have gone without
+    one: from the start of one call to the end of the next."""
+
+    def __init__(self, reg: PostgresArtifactRegistry, agent: UUID, since: float) -> None:
+        self._reg, self._agent, self._since, self.longest_gap = reg, agent, since, 0.0
+
+    def send(self) -> None:
+        tick, started = self._reg.store_clock(), time.monotonic()
+        self._reg.record_heartbeat(self._agent, tick)
+        self.end_gap()
+        self._since = started
+
+    def end_gap(self) -> None:
+        self.longest_gap = max(self.longest_gap, time.monotonic() - self._since)
+
+
 @pytest.mark.real_substrate
 def test_the_sweep_loop_reclaims_the_silent_holder_and_keeps_the_beating_one(store, monkeypatch) -> None:
     """The coordinator's loop over a real store with a two-second lease: the
@@ -1094,22 +1103,29 @@ def test_the_sweep_loop_reclaims_the_silent_holder_and_keeps_the_beating_one(sto
         grant_max_hold_sec=600,
     )
     with store.owner() as conn:
+        seeded_from = time.monotonic()
         silent, beating = _seed(conn), _seed(conn)
+        heartbeats = _Beating(agents, beating[1], seeded_from)
         loop = threading.Thread(target=lifecycle._sweep_loop, args=(SimpleNamespace(coordinator=coordinator), config))
         loop.start()
         try:
             reclaimed_at, deadline = None, time.monotonic() + 20
             while time.monotonic() < deadline and (reclaimed_at is None or time.monotonic() < reclaimed_at + 6):
-                agents.record_heartbeat(beating[1], agents.store_clock())
+                heartbeats.send()
                 if reclaimed_at is None and _pair(conn, *silent).state == "INVALID":
                     reclaimed_at = time.monotonic()
                 time.sleep(0.1)
         finally:
             coordinator.shutting_down = True
             loop.join(timeout=10)
+            heartbeats.end_gap()
         assert not loop.is_alive() and reclaimed_at is not None
         assert _pair(conn, *silent)[:3] == ("INVALID", 1, "reclaim_heartbeat")
-        assert _pair(conn, *beating)[:3] == ("EXCLUSIVE", 0, None)
+        kept = _pair(conn, *beating)[:3]
+        # Stamps are whole seconds, so a two-second lease can end after one.
+        if kept != ("EXCLUSIVE", 0, None) and heartbeats.longest_gap >= 1:
+            pytest.fail(f"cannot tell: this run paused {heartbeats.longest_gap:.1f} s between two heartbeats")
+        assert kept == ("EXCLUSIVE", 0, None)
     assert counted == ["reclaim_heartbeat"]
     assert agents.peek_preemption_notice(silent[1], silent[0])[0] == coordinator_server.SWEEP_RECLAMATION_PREEMPTER_ID
 

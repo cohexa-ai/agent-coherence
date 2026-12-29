@@ -56,6 +56,7 @@ from ccs.core.exceptions import (
 from ccs.core.states import MESIState, TransientState
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
+from tests.coordinator.test_postgres_provisioning import _from_each_start, _kept_script
 from tests.test_registry_lock_coverage import (
     POSTGRES_STORELESS_MEMBERS,
     _assert_member_holds_lock,
@@ -767,7 +768,7 @@ def _seed_state(cur, artifact: UUID, agent: UUID, columns: dict[str, object], te
 
 
 def _backend_pid(reg: PostgresArtifactRegistry) -> int:
-    return reg._conn.info.backend_pid  # noqa: SLF001 - the test terminates exactly this backend
+    return reg._conn.info.backend_pid  # noqa: SLF001 - the test terminates or watches exactly this backend
 
 
 @pytest.mark.real_substrate
@@ -790,14 +791,9 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
         store.registry()
 
 
-_from_each_earlier_version = pytest.mark.parametrize("start", [1, 2], ids=lambda version: f"from-version-{version}")
-
-
 def _recreate_at(store, version: int) -> str:
     """The store provisioned afresh by the script kept for ``version``; the id
     it was given."""
-    from tests.coordinator.test_postgres_provisioning import _kept_script  # noqa: PLC0415
-
     with store.owner() as conn:
         conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
         conn.execute(_kept_script(version, _SCHEMA))
@@ -818,7 +814,7 @@ def _apply_upgrade(store) -> None:
 
 
 @pytest.mark.real_substrate
-@_from_each_earlier_version
+@_from_each_start
 def test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it(store, start: int) -> None:
     """A store at an earlier version is refused at bind, and the refusal names
     the upgrade; once upgraded it binds and admits an effect record."""
@@ -834,7 +830,7 @@ def test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it(stor
 
 
 @pytest.mark.real_substrate
-@_from_each_earlier_version
+@_from_each_start
 def test_an_upgrade_keeps_the_stores_incarnation_id(store, start: int) -> None:
     """An upgraded store is the same store: the id it carried at the earlier
     version is the one the binding reports once it is upgraded, so a
