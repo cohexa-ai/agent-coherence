@@ -453,10 +453,11 @@ def test_a_plain_read_refused_through_a_slow_peer_commit_needs_one_reacquire_aft
 
 _ASKS_WHO_HOLDS_IT = (
     "can be another session's open edit, whose bytes reach disk before its commit, and a write() takes the file from "
-    "it. Call reacquire(), which gives back this volume's own holds, then run agent-coherence-status with --root set to "
-    "this volume's root. While it shows a session holding the file EXCLUSIVE or MODIFIED, in any spelling that opens it "
-    "or under the path a link leads to, or does not list the file, which means it cannot tell, wait and read again, and "
-    "report it after 30 minutes. Otherwise the bytes on disk were never recorded"
+    "it. Call reacquire(), which gives back this volume's own holds, then run agent-coherence-status --root ROOT, with "
+    "ROOT this volume's root. It may list the file in another spelling that opens it, under the path a link leads to, or "
+    "with the middle of a long path cut out. While it shows a session holding the file EXCLUSIVE or MODIFIED, or does not "
+    "list the file, which means it cannot tell, wait and read again, and report it after 30 minutes. Otherwise the bytes "
+    "on disk were never recorded"
 )
 
 
@@ -551,6 +552,39 @@ def test_a_file_changed_outside_is_listed_with_no_holder_also_when_read_through_
         mine.write(link, returned)
 
         assert mine.read_with_version(link)[0] == b"outside"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("length", [66, 78])
+def test_the_row_that_shows_the_holder_of_a_long_path_leaves_out_its_middle(
+    tmp_path: Path, fast_cfg: LifecycleConfig, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, length: int,
+) -> None:
+    """``agent-coherence-status`` fits its table to the terminal. At 66
+    characters it still lists the path in full, but the row that shows the
+    holder does not, so a caller that looks for the exact path finds the file
+    and no holder. The refusal says that a row may leave out the middle."""
+    long_path = f"data/{'d' * 30}/{'n' * (length - 39)}.md"
+    assert len(long_path) == length
+    target = tmp_path / long_path
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"0")
+    monkeypatch.setenv("COLUMNS", "80")
+    mine = _vol(tmp_path, fast_cfg)
+    try:
+        mine.read_with_version(long_path)
+        edit = {"session_id": str(uuid4()), "path": long_path, "tool_name": "Edit"}
+        assert post(resolve_endpoint(tmp_path), "/hooks/pre-edit", edit)["ok"] is True
+        capsys.readouterr()
+
+        assert coherence_status.main(["--root", str(tmp_path)]) == 0
+
+        shown = [line.split() for line in capsys.readouterr().out.splitlines()]
+        (held,) = [row[0] for row in shown if row[-1:] == ["EXCLUSIVE"]]
+        head, tail = held.split("\N{HORIZONTAL ELLIPSIS}")
+        assert held != long_path and long_path.startswith(head) and long_path.endswith(tail)
+        assert any(row[0] == long_path for row in shown if row) is (length == 66)
     finally:
         stop_coordinator(tmp_path)
 

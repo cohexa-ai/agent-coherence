@@ -23,9 +23,10 @@ Alpha — APIs may change before `v1.0`.
   refused while another commit's bytes are still to reach disk say the same.
   `CoherentVolume`'s `split_pair` read refusal and the `split_pair` hold of
   `gate()` gave the same advice. They now say to look at
-  `agent-coherence-status --root` first, after a `reacquire()` that gives back
-  the caller's own holds, and to wait while a session holds the file or the file
-  is not listed. The message of `CommitLanding` sends a caller whose reads are
+  `agent-coherence-status --root ROOT` first, after a `reacquire()` that gives
+  back the caller's own holds, and to wait while a session holds the file or the
+  file is not listed. The hold of `gate()` for a file with no recorded content
+  already asked who holds it, and now gives the same steps. The message of `CommitLanding` sends a caller whose reads are
   still refused after 60 seconds to that text. Refusal reasons, recover verbs,
   `retryable` values and what each call accepts are unchanged.
 - **An agent whose name several threads register at once reads what other agents

@@ -4039,12 +4039,14 @@ coordinator without that refusal admits the write, and the commit overwrites
 it when it lands. A refusal that outlasts the minute can be another session's
 open edit, whose bytes reach disk before its commit, and a `write()` takes the
 file from it. Call `reacquire()`, which gives back this volume's own holds, then
-run `agent-coherence-status` with `--root` set to this volume's root. While it
-shows a session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that
-opens it or under the path a link leads to, or does not list the file, which
-means it cannot tell, wait and read again, and report it after 30 minutes.
-Otherwise the bytes on disk were never recorded: `write()` the bytes `reacquire()` returned, or your
-merge of them, to record them, then read again (see
+run `agent-coherence-status --root ROOT`, with `ROOT` this volume's root (for a
+`remote_endpoint` volume, run it where its coordinator runs, with that
+coordinator's root). It may list the file in another spelling that opens it,
+under the path a link leads to, or with the middle of a long path cut out. While
+it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, or does not list
+the file, which means it cannot tell, wait and read again, and report it after 30
+minutes. Otherwise the bytes on disk were never recorded: `write()` the bytes
+`reacquire()` returned, or your merge of them, to record them, then read again (see
 [Mixing plain and compare-and-swap writers](#mixing-plain-and-compare-and-swap-writers)).
 
 These guards are **content-hash checks at the volume boundary** — best-effort
@@ -5339,7 +5341,7 @@ in [What `swg_write_cas` and `swg_read` answer](#stale-write-guard-fs-mcp-server
 | `reason` | Established by | What it means | How you clear it |
 |---|---|---|---|
 | `version_moved` | the coordinator | a peer committed a newer version than the one the decision was derived from | re-read the input, re-decide, re-gate |
-| `split_pair` | the coordinator | it refused the re-validate read because the bytes are not the content it records at that version, which has not moved: a peer's `write()` whose bytes landed before its commit, a change made outside the coordinator, a commit's disk write failed, or a `write()` whose commit did not reach the coordinator (strict mode). The `StaleView`'s `reason` is `split_pair` too | re-gate for up to about a minute first: a peer's write still landing clears by itself, or moves the version. A hold that outlasts that can be another session's open edit, and a `write()` takes the file from it: reacquire, which gives back this volume's own holds, then run `agent-coherence-status` with `--root` set to this volume's root. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link leads to, or does not list the file, which means it cannot tell, wait and re-gate, and report it after 30 minutes. Otherwise it is a change the coordinator has not recorded, and a reacquire alone does not clear it, because it does not record the bytes on disk: reacquire, `write()` the bytes it returns (or your merge of them) to record them, then read, re-decide and re-gate |
+| `split_pair` | the coordinator | it refused the re-validate read because the bytes are not the content it records at that version, which has not moved: a peer's `write()` whose bytes landed before its commit, a change made outside the coordinator, a commit's disk write failed, or a `write()` whose commit did not reach the coordinator (strict mode). The `StaleView`'s `reason` is `split_pair` too | re-gate for up to about a minute first: a peer's write still landing clears by itself, or moves the version. A hold that outlasts that can be another session's open edit, and a `write()` takes the file from it: reacquire, which gives back this volume's own holds, then run `agent-coherence-status --root ROOT`, with `ROOT` this volume's root (for a `remote_endpoint` volume, run it where its coordinator runs, with that coordinator's root). It may list the file in another spelling that opens it, under the path a link leads to, or with the middle of a long path cut out. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, or does not list the file, which means it cannot tell, wait and re-gate, and report it after 30 minutes. Otherwise it is a change the coordinator has not recorded, and a reacquire alone does not clear it, because it does not record the bytes on disk: reacquire, `write()` the bytes it returns (or your merge of them) to record them, then read, re-decide and re-gate |
 | `read_denied` | the coordinator | it refused the re-validate read outright — this view is invalid (strict mode; on a strict-mode workspace this is how a reclaim usually surfaces) | reacquire, take a fresh read, re-decide, re-gate |
 | `grant_reclaimed` | the coordinator | both generations are confirmed and they differ: a sweep reclaimed the grant the decision was read under, while the version never moved | reacquire, re-decide, re-gate |
 | `grant_preempted` | the coordinator | neither comparand moved, yet the re-validate read was served without a standing grant — a peer's write-claim acquire took the grant with no commit behind it yet | reacquire. A bare re-ask holds again: the fence does not re-grant on the read it checks with |
@@ -11175,12 +11177,15 @@ coordinator first met without its hash, as by a Bash command that reads it in a
 Claude Code session. It cannot once an edit of the file was started and not
 committed, or when the coordinator keeps its state in Postgres: see [Capturing
 the comparands](#capturing-the-comparands). Reading such a file again, or
-`reacquire()` alone, does not record it. Run `agent-coherence-status` with
-`--root` set to this volume's root. While it shows a session holding the file
-`EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link
-leads to, or does not list the file, which means it cannot tell, wait and gate
-again, and report it after 30 minutes: an open edit's commit records the content,
-and a write would take the file from that edit. Otherwise, to clear the hold, `reacquire()`, check
+`reacquire()` alone, does not record it. Call `reacquire()`, which gives back this
+volume's own holds, then run `agent-coherence-status --root ROOT`, with `ROOT`
+this volume's root (for a `remote_endpoint` volume, run it where its coordinator
+runs, with that coordinator's root). It may list the file in another spelling
+that opens it, under the path a link leads to, or with the middle of a long path
+cut out. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, or
+does not list the file, which means it cannot tell, wait and gate again, and
+report it after 30 minutes: an open edit's commit records the content, and a
+write would take the file from that edit. Otherwise, to clear the hold, `reacquire()`, check
 that the bytes it returns are what the file should hold, `write()` them once,
 then read and decide again. That write moves the version, so every other reader
 of the file has to read it again.

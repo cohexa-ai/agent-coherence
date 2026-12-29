@@ -195,19 +195,21 @@ def gate(
             that outlasts the minute can be another session's open edit, and a
             ``write()`` takes the file from it: call ``volume.reacquire(path)``,
             which gives back this volume's own holds, then run
-            ``agent-coherence-status`` with ``--root`` set to ``volume.root``.
-            While it shows a session holding the file EXCLUSIVE or MODIFIED, in
-            any spelling that opens it or under the path a link leads to, or
-            does not list the file, which means it cannot tell, wait and gate
-            again, and report it after 30 minutes. Otherwise re-reading will not
-            clear it: ``write()`` the
+            ``agent-coherence-status --root ROOT``, with ``ROOT`` the value of
+            ``volume.root`` (for a ``remote_endpoint`` volume, run it where its
+            coordinator runs, with that coordinator's root). It may list the
+            file in another spelling that opens it, under the path a link leads
+            to, or with the middle of a long path cut out. While it shows a
+            session holding the file EXCLUSIVE or MODIFIED, or does not list the
+            file, which means it cannot tell, wait and gate again, and report it
+            after 30 minutes. Otherwise re-reading will not clear it: ``write()`` the
             bytes ``volume.reacquire(path)`` returned (or a merge of them) to
             record them, then re-decide. When its
             ``hold_cause`` is ``content_claim_absent``, the file has no
-            recorded content and stays held until a commit records it. Run the
-            same command, with no ``reacquire()`` first, and wait, gate again
-            and report on the same terms: an open edit's commit records the
-            content, and a ``write()`` would take the file from that edit.
+            recorded content and stays held until a commit records it. Call
+            ``volume.reacquire(path)`` and run the same command, and wait, gate
+            again and report on the same terms: an open edit's commit records
+            the content, and a ``write()`` would take the file from that edit.
             Otherwise ``volume.reacquire(path)``, check that the bytes are what
             the file should hold, ``write()`` them once, then re-decide. When
             its ``hold_cause`` is ``generation_unconfirmed``, reacquire and
@@ -526,10 +528,11 @@ _HOLD_RECOVERIES: dict[str, str] = {
         "a peer's write still landing clears by itself, so re-gate for up to "
         "about a minute; a hold that outlasts that can be another session's open "
         "edit, and a write() takes the file from it: reacquire(), which gives back "
-        "this volume's own holds, then run agent-coherence-status with --root set to "
-        "this volume's root; while it shows a session holding the file EXCLUSIVE or "
-        "MODIFIED, in any spelling that opens it or under the path a link leads to, "
-        "or does not list the file, which means it cannot tell, wait and re-gate, "
+        "this volume's own holds, then run agent-coherence-status --root ROOT, with "
+        "ROOT this volume's root; it may list the file in another spelling that opens "
+        "it, under the path a link leads to, or with the middle of a long path cut "
+        "out; while it shows a session holding the file EXCLUSIVE or MODIFIED, or "
+        "does not list the file, which means it cannot tell, wait and re-gate, "
         "and report it after 30 minutes; otherwise it is a change the coordinator has "
         "not recorded: write() the bytes reacquire() returns, or your merge of "
         "them, to record them, then read and re-decide"
@@ -541,10 +544,12 @@ _HOLD_RECOVERIES: dict[str, str] = {
     # the write: with nothing recorded, an outside edit to this file went
     # unreported.
     HOLD_CONTENT_CLAIM_ABSENT: (
-        "reading it again, or reacquire(), does not record it. Run "
-        "agent-coherence-status with --root set to this volume's root. While it "
-        "shows a session holding the file EXCLUSIVE or MODIFIED, in any spelling "
-        "that opens it or under the path a link leads to, or does not list the "
+        "reading it again, or reacquire(), does not record it. Call reacquire(), "
+        "which gives back this volume's own holds, then run "
+        "agent-coherence-status --root ROOT, with ROOT this volume's root. It may "
+        "list the file in another spelling that opens it, under the path a link "
+        "leads to, or with the middle of a long path cut out. While it shows a "
+        "session holding the file EXCLUSIVE or MODIFIED, or does not list the "
         "file, which means it cannot tell, wait and re-gate, and report it after "
         "30 minutes: an open edit's commit records the content, and a write() "
         "would take the file from that edit. Otherwise reacquire(), check that the bytes "

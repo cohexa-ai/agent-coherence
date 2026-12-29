@@ -724,20 +724,24 @@ _RECOVERIES_THAT_END = {
     "minutes. Otherwise the bytes on disk were never recorded",
     "open-edit": "A refusal that outlasts the minute can be another session's open edit, whose bytes reach disk before "
     "its commit, and a `write()` takes the file from it. Call `reacquire()`, which gives back this volume's own holds, "
-    "then run `agent-coherence-status` with `--root` set to this volume's root. While it shows a session holding the "
-    "file `EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link leads to, or does not list "
-    "the file, which means it cannot tell, wait and read again, and report it after 30 minutes. Otherwise the bytes on disk were never recorded",
+    "then run `agent-coherence-status --root ROOT`, with `ROOT` this volume's root (for a `remote_endpoint` volume, run "
+    "it where its coordinator runs, with that coordinator's root). It may list the file in another spelling that opens "
+    "it, under the path a link leads to, or with the middle of a long path cut out. While it shows a session holding "
+    "the file `EXCLUSIVE` or `MODIFIED`, or does not list the file, which means it cannot tell, wait and read again, and report it after 30 minutes. Otherwise the bytes on disk were never recorded",
     "open-edit-gate": "A hold that outlasts that can be another session's open edit, and a `write()` takes the file from "
-    "it: reacquire, which gives back this volume's own holds, then run `agent-coherence-status` with `--root` set to "
-    "this volume's root. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that "
-    "opens it or under the path a link leads to, or does not list the file, which means it cannot tell, wait and "
-    "re-gate, and report it after 30 minutes. Otherwise it is a "
+    "it: reacquire, which gives back this volume's own holds, then run `agent-coherence-status --root ROOT`, with "
+    "`ROOT` this volume's root (for a `remote_endpoint` volume, run it where its coordinator runs, with that "
+    "coordinator's root). It may list the file in another spelling that opens it, under the path a link leads to, or "
+    "with the middle of a long path cut out. While it shows a session holding the file `EXCLUSIVE` or `MODIFIED`, or "
+    "does not list the file, which means it cannot tell, wait and re-gate, and report it after 30 minutes. Otherwise it is a "
     "change the coordinator has not recorded",
-    "open-edit-unrecorded": "Run `agent-coherence-status` with `--root` set to this volume's root. While it shows a "
-    "session holding the file `EXCLUSIVE` or `MODIFIED`, in any spelling that opens it or under the path a link leads "
-    "to, or does not list the file, which means it cannot tell, wait and gate again, and report it after 30 minutes: "
-    "an open edit's commit records the content, and a write would take the file from that edit. Otherwise, to clear "
-    "the hold, `reacquire()`",
+    "open-edit-unrecorded": "Call `reacquire()`, which gives back this volume's own holds, then run "
+    "`agent-coherence-status --root ROOT`, with `ROOT` this volume's root (for a `remote_endpoint` volume, run it where "
+    "its coordinator runs, with that coordinator's root). It may list the file in another spelling that opens it, under "
+    "the path a link leads to, or with the middle of a long path cut out. While it shows a session holding the file "
+    "`EXCLUSIVE` or `MODIFIED`, or does not list the file, which means it cannot tell, wait and gate again, and report "
+    "it after 30 minutes: an open edit's commit records the content, and a write would take the file from that edit. "
+    "Otherwise, to clear the hold, `reacquire()`",
     "landing-commit-then-an-edit": "If reads are still refused after 60 seconds, another session may have an edit of "
     "the file open, and a `write()` would take the file from it. Follow the refused read's message",
     "landing-commit-over-mcp": "after 60 seconds of refused reads, a look at `swg_status` and a wait while another "
