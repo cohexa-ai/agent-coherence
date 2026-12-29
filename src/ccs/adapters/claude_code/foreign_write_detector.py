@@ -118,6 +118,7 @@ from ccs.adapters.claude_code.coordinator_server import (
 from ccs.adapters.claude_code.disk_content import hash_regular_file
 from ccs.adapters.claude_code.policy import UNFOLDED_FILE, PolicyMatchContext
 from ccs.coordinator.fold_merge import index_key_of
+from ccs.coordinator.liveness_clock import liveness_now
 from ccs.core.path_fold import FoldingProfile, exceeds_fold_limit, tidy_path
 
 logger = logging.getLogger(__name__)
@@ -1159,6 +1160,10 @@ def _detect(
     # workspace, because that workspace's poll completes every time.
     reported_faults.discard(_FAULT_NO_VISIBLE_SCOPE)
 
+    # A holder's heartbeat is judged on the clock it was stamped with, read once
+    # for the tick. Outside the per-artifact guard: a store that cannot say what
+    # time it is fails the tick, which then records nothing.
+    heartbeat_now = liveness_now(registry, now_unix)
     counted = 0
     for name in sorted(dirty & visible):
         try:
@@ -1167,6 +1172,7 @@ def _detect(
                 root,
                 name,
                 now_unix=now_unix,
+                heartbeat_now=heartbeat_now,
                 window_sec=window_sec,
                 stat_cache=stat_cache,
             )
@@ -1292,10 +1298,15 @@ def _observe(
     name: str,
     *,
     now_unix: float,
+    heartbeat_now: float,
     window_sec: float,
     stat_cache: dict[str, tuple[tuple[int, int], str]],
 ) -> int:
-    """Classify and count one dirty artifact. Returns 1 if counted, else 0."""
+    """Classify and count one dirty artifact. Returns 1 if counted, else 0.
+
+    ``now_unix`` is the loop's tick, which ages the artifact's last commit;
+    ``heartbeat_now`` is the time on the clock the registry's heartbeats are
+    on."""
     path = root / name
     signature = _stat_signature(path)
     cached = stat_cache.get(name)
@@ -1338,7 +1349,7 @@ def _observe(
             updated_at=registry.get_artifact_updated_at(artifact_id),
             has_mediated_writer=registry.last_writer_for(artifact_id) is not None,
             has_write_in_flight=_a_write_is_in_flight(
-                registry, artifact_id, now_unix=now_unix, window_sec=window_sec
+                registry, artifact_id, now_unix=heartbeat_now, window_sec=window_sec
             ),
             now_unix=now_unix,
             window_sec=window_sec,

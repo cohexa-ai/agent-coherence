@@ -870,13 +870,18 @@ def test_the_sqlite_schema_read_from_source_is_the_schema_a_new_store_has(tmp_pa
 def test_the_postgres_schema_read_from_source_is_the_one_provisioning_creates() -> None:
     """The provisioning script names the one-writer index and some functions
     from constants, so the source holds a placeholder (``{fn_name}``) where
-    the script holds a name: those are compared with the name left out."""
+    the script holds a name: those are compared with the name left out. The
+    one drop in the source is an upgrade's, of a function an earlier version
+    had, so the script has none to compare it with."""
     from ccs.coordinator.postgres import provisioning
 
     script = provisioning.render_provisioning_sql("ccs_check", provisioning._PROVISIONING_ROLE)
     provisioned = tool.schema_objects_in_sql(script)
     from_source = tool.read_store_schemas(tool.tree_files(_REPO_ROOT))["Postgres schema"]
     assert from_source is not None
+    upgrade_drops = {o for o in from_source if o.startswith("drop ")}
+    assert upgrade_drops == {"drop function {signature}"}
+    from_source -= upgrade_drops
     templated = {o for o in from_source if re.match(r"\w+ \{\w+\}", o)}
     assert {o.split()[0] for o in from_source} >= {"table", "column", "index", "function"}
 

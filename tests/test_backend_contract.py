@@ -28,8 +28,13 @@ Protocol edit cannot move the goalposts this test guards (the same discipline
 from __future__ import annotations
 
 import re
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
 
 from ccs.coordinator.backend_contract import (
+    BACKEND_SOURCED_LIVENESS,
     EFFECT_CLASSIFICATION,
     MEMBER_CLASSIFICATION,
     R9_ATOMIC_BOUNDARY,
@@ -41,8 +46,10 @@ from ccs.coordinator.backend_contract import (
     STATELESSNESS_INVENTORY,
     TIER_DECLARATIONS,
     Disposition,
+    LivenessSource,
     MemberClass,
     Tier,
+    is_liveness_record,
 )
 
 # The 80-member expected surface, imported from the parity test's FROZEN
@@ -290,6 +297,9 @@ def test_r9_reference_semantics_include_the_same_lock_sweep() -> None:
     note = R9_ATOMIC_BOUNDARY.liveness_eviction_note.lower()
     assert "separate" in note and "sweep" in note
     assert "not read inside commit_cas" in note
+    # True of a backend that keeps the time as well: it sweeps by itself.
+    assert "a commit compares no stamp with a clock" in note
+    assert "where the backend keeps the time" in note
 
 
 # ---------------------------------------------------------------------------
@@ -297,12 +307,39 @@ def test_r9_reference_semantics_include_the_same_lock_sweep() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_r18_liveness_source_names_shipped_source_as_non_ha() -> None:
-    """R18: the shipped source is caller-supplied logical ticks under a single
-    coordinator; it does NOT survive N coordinators."""
-    assert R18_LIVENESS_SOURCE.conforming_sources
+def test_r18_states_whose_clock_and_what_a_backend_must_meet() -> None:
+    """R18: the caller-tick source is one coordinator's clock; a backend that
+    keeps the time takes durations and never an instant; a lease of its own
+    conforms only under a stated condition."""
     assert "caller-supplied" in R18_LIVENESS_SOURCE.shipped_source.lower()
     assert "single coordinator" in R18_LIVENESS_SOURCE.shipped_source.lower()
+    assert "the store's own clock" in BACKEND_SOURCED_LIVENESS.shipped_source.lower()
+    for record in (R18_LIVENESS_SOURCE, BACKEND_SOURCED_LIVENESS):
+        requirement = record.requirement.lower()
+        assert "a caller sends durations, never instants" in requirement
+        assert "not stored and not compared" in requirement
+        assert "never recomputed from a clock" in requirement
+        (lease,) = [source for source in record.conforming_sources if "lease" in source]
+        assert "only" in lease and "survives_authority_failover = True" in lease
+        assert "LivenessSourceMismatch" in record.non_conforming
+
+
+@pytest.mark.parametrize(
+    ("value", "is_record"),
+    [
+        (R18_LIVENESS_SOURCE, True),
+        (BACKEND_SOURCED_LIVENESS, True),
+        (None, False),
+        (LivenessSource.CALLER_TICKS, False),
+        (SimpleNamespace(source=LivenessSource.CALLER_TICKS, survives_authority_failover=False), False),
+        (replace(R18_LIVENESS_SOURCE, source="caller_ticks"), False),
+        (replace(R18_LIVENESS_SOURCE, survives_authority_failover=None), False),
+        (replace(R18_LIVENESS_SOURCE, survives_authority_failover=1), False),
+    ],
+    ids=["caller-ticks", "backend-sourced", "none", "a-bare-source", "a-look-alike", "untyped-source", "unstated", "not-a-bool"],
+)
+def test_only_a_whole_record_counts_as_a_liveness_declaration(value: object, is_record: bool) -> None:
+    assert is_liveness_record(value) is is_record
 
 
 def test_r12_epoch_backend_is_monotonic_int_local_stays_uuid() -> None:

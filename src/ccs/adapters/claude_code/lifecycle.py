@@ -33,6 +33,7 @@ import errno
 import io
 import logging
 import os
+import random
 import socket
 import stat
 import sys
@@ -57,8 +58,11 @@ from ccs.adapters.claude_code.coordinator_server import (
 )
 from ccs.adapters.claude_code.server_tls import TlsServerConfig
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
+from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
+from ccs.coordinator.liveness_clock import liveness_now
+from ccs.coordinator.registry_protocol import LivenessThresholds, is_store_threshold
 from ccs.coordinator.sqlite_registry import SCHEMA_USER_VERSION, open_waiting_out_a_holder
-from ccs.core.exceptions import TlsConfigError
+from ccs.core.exceptions import BIND_CAUSE_CONFIG, BackendBindRefused, TlsConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -159,8 +163,10 @@ class LifecycleConfig:
     #: 0 disables idle shutdown (tests, long-running benchmarks).
     idle_shutdown_sec: float = 900.0
 
-    #: How often the idle-shutdown watcher and grant-timeout sweep tick.
-    #: 0 disables the sweep entirely.
+    #: How often the idle-shutdown watcher ticks, and the longest wait between
+    #: two sweeps: each wait is a new draw from the upper half of this. 0
+    #: disables the sweep entirely, which a coordinator on Postgres refuses to
+    #: start with.
     sweep_interval_sec: float = 5.0
 
     #: F2 hardening — orphan preemption notices older than this are
@@ -198,6 +204,8 @@ class LifecycleConfig:
     #: part here). Generous so a thinking session is never reclaimed under
     #: interactive load. #187: the coordinator reports them on ``/status``
     #: only while a sweep enforces them (:func:`_published_sweep_thresholds`).
+    #: Below 1, no sweep ends anything: a coordinator on Postgres refuses to
+    #: start, as it does for ``transient_timeout_sec``.
     grant_heartbeat_timeout_sec: int = 600
     grant_max_hold_sec: int = 1800
 
@@ -317,6 +325,12 @@ def ensure_coordinator_handle(
       not a directory, or holds a symlink, FIFO, socket or device directly
       inside it (#498). No retry clears it: a person replaces the link or
       mounts a directory at ``.coherence``.
+    - :class:`~ccs.core.exceptions.BackendBindRefused` when it cannot serve
+      from the backend the environment selects; its ``cause`` says why. With
+      cause ``config``, that includes a start that selects Postgres while
+      ``config`` leaves no sweep to end a silent agent's grant: it is refused
+      before the coordinator is built, with the pid file as it was. A call
+      that joins a running coordinator is not checked.
     - :class:`~ccs.coordinator.sqlite_registry.SchemaVersionError` when the
       store open refuses the store. Its ``reason`` says why; its
       :class:`~ccs.coordinator.sqlite_registry.CrossRuntimeSchemaError`
@@ -480,6 +494,8 @@ def ensure_coordinator_handle(
             # #488: the first call after the flock, inside the try: an interrupt
             # delivered as it returns must reach the cleanup below.
             cold_start_start = time.monotonic()
+            # Before the pid file is emptied, so a refused start changes nothing.
+            _refuse_postgres_without_a_sweep(cfg)
             # #348: a binder that exited without stop_coordinator (SIGTERM,
             # crash, reboot) leaves its '<pid>\n<port>\n' behind. Empty the
             # file before the slow build so a call that loses the flock polls,
@@ -1145,6 +1161,55 @@ def _published_sweep_thresholds(cfg: LifecycleConfig) -> tuple[int | None, int |
     return cfg.grant_heartbeat_timeout_sec, cfg.grant_max_hold_sec
 
 
+_SWEEP_THRESHOLD_SETTINGS = ("grant_heartbeat_timeout_sec", "grant_max_hold_sec", "transient_timeout_sec")
+
+
+def _is_waitable_interval(value: object) -> bool:
+    """Whether the sweep loop can wait ``value`` seconds between two passes."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= threading.TIMEOUT_MAX
+
+
+def _settings_that_stop_a_store_sweep(cfg: LifecycleConfig) -> tuple[str, ...]:
+    """The settings, each with its value, that leave no sweep ending grants in
+    a Postgres store; empty when one does. The store refuses each pass whose
+    thresholds :func:`is_store_threshold` does not accept. An interval that is
+    not above 0 starts no sweep, and one too long to wait for ends it."""
+    interval = () if _is_waitable_interval(cfg.sweep_interval_sec) else ("sweep_interval_sec",)
+    thresholds = tuple(name for name in _SWEEP_THRESHOLD_SETTINGS if not is_store_threshold(getattr(cfg, name)))
+    return tuple(f"{name} is {getattr(cfg, name)}" for name in interval + thresholds)
+
+
+def _refuse_postgres_without_a_sweep(cfg: LifecycleConfig) -> None:
+    """Refuse (cause ``config``) a start that selects Postgres with a sweep
+    that is off or ends nothing. On SQLite that start serves, as it always has.
+    Reads only which backend is selected: the build checks the selection."""
+    if selected_backend_kind() != POSTGRES_BACKEND:
+        return
+    stopping = _settings_that_stop_a_store_sweep(cfg)
+    if not stopping:
+        return
+    raise BackendBindRefused(
+        BIND_CAUSE_CONFIG,
+        f"{REGISTRY_URL_ENV} selects Postgres, where only the sweep ends the grant of an agent that went "
+        f"silent, and the coordinator's settings stop the sweep: {', '.join(stopping)}; set the interval "
+        "above 0 and each threshold to 1 or more, all of them finite",
+    )
+
+
+# The operating system's source, not the shared generator: the coordinator can
+# run inside a program that seeds ``random``, where two of them would draw the
+# same waits and every draw would move that program's own sequence.
+_SWEEP_DELAYS = random.SystemRandom()
+
+
+def _next_sweep_delay(interval_sec: float) -> float:
+    """How long to wait before the next sweep: a new draw between half the
+    interval and all of it, so coordinators that started together do not keep
+    reading the store together. Never longer than the interval, which the
+    foreign-write pass is sized from."""
+    return _SWEEP_DELAYS.uniform(interval_sec / 2, interval_sec)
+
+
 def _start_background_threads(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
     """Start the sweep + idle-shutdown daemon threads."""
     if _sweep_enabled(cfg):
@@ -1165,13 +1230,26 @@ def _start_background_threads(entry: _SpawnedEntry, cfg: LifecycleConfig) -> Non
         idle_thread.start()
 
 
+def _sweep_time(coordinator: CoordinatorHTTPServer, now_tick: int) -> int | None:
+    """The time the sweep's log lines carry, on the clock ``/status`` shows a
+    reclaim's time on, or ``None`` when the store could not say. Best-effort:
+    a line without a time costs less than a sweep that did not run."""
+    try:
+        return int(liveness_now(coordinator.registry, now_tick))
+    except Exception as exc:  # noqa: BLE001 — a log field, best-effort
+        logger.debug("sweep: the store's clock could not be read: %s", exc)
+        return None
+
+
 def _report_sweep_reclaims(
     coordinator: CoordinatorHTTPServer,
     reclaims: list[tuple[UUID, UUID, str]],
-    now_tick: int,
+    swept_at: int | None,
 ) -> None:
     """Count and log each reclaim the sweep landed (#195). Best-effort per
-    entry: a failure for one never skips the rest, and never raises."""
+    entry: a failure for one never skips the rest, and never raises. With no
+    ``swept_at`` the line names no time."""
+    at_tick = "" if swept_at is None else f" tick={swept_at}"
     for artifact_id, agent_id, trigger in reclaims:
         try:
             coordinator.record_sweep_reclaim(trigger)
@@ -1185,9 +1263,9 @@ def _report_sweep_reclaims(
         # The agent id is the non-reversible uuid5 /status already publishes
         # (R6): no session id, no session name, in the log line either.
         logger.warning(
-            "sweep reclaimed grant: trigger=%s tick=%d agent_id=%s artifact=%s",
+            "sweep reclaimed grant: trigger=%s%s agent_id=%s artifact=%s",
             trigger,
-            now_tick,
+            at_tick,
             agent_id,
             label,
         )
@@ -1196,7 +1274,12 @@ def _report_sweep_reclaims(
 def _sweep_stable_grants(
     coordinator: CoordinatorHTTPServer, cfg: LifecycleConfig, now_tick: int
 ) -> int:
-    """One stable-grant sweep pass, with its reclaims made observable (#195).
+    """One sweep over the transients and grants, with its reclaims made
+    observable (#195).
+
+    ``CoordinatorService.enforce_liveness`` picks the sweep the registry's
+    stamps call for: the two passes at ``now_tick``, the transient one first,
+    or the store's own.
 
     ADV-004: each reclaim records a preemption notice for the victim under
     ``SWEEP_RECLAMATION_PREEMPTER_ID``, so its eventual post-edit gets the
@@ -1205,7 +1288,7 @@ def _sweep_stable_grants(
     #195: each reclaim is also logged and counted
     (``sweep_reclaims_total`` / ``sweep_reclaims_by_trigger``), so a tick that
     pulled a live grant no longer reads as a quiet tick. Both happen AFTER
-    ``enforce_stable_grant_timeouts`` returns: its ``on_reclaim`` runs inside
+    ``enforce_liveness`` returns: its ``on_reclaim`` runs inside
     the per-pair registry hold (KTD7 — no blocking on other threads), so the
     callback only records the notice and appends to a local list; the log
     handler's lock and the counter lock are taken outside the hold. WARNING,
@@ -1219,7 +1302,7 @@ def _sweep_stable_grants(
     costs the tick its remaining passes. It runs in a ``finally``, so reclaims
     that landed before a mid-walk exception are still counted and logged.
 
-    Returns the reclaimed count, as ``enforce_stable_grant_timeouts`` does.
+    Returns the reclaimed count, as ``enforce_liveness`` does.
     """
     from ccs.adapters.claude_code.coordinator_server import (
         SWEEP_RECLAMATION_PREEMPTER_ID,
@@ -1244,16 +1327,22 @@ def _sweep_stable_grants(
     # raising (a store error mid-walk) leaves the earlier reclaims durable.
     # They are counted and logged on the way out all the same; otherwise the
     # tick reads as quiet in exactly the case an operator most needs it not
-    # to. The exception still propagates to the caller unchanged.
+    # to. The exception still propagates to the caller unchanged. The time is
+    # read before the sweep, so a store that fails during it cannot leave the
+    # report waiting on that store.
+    swept_at = _sweep_time(coordinator, now_tick)
     try:
-        reclaimed = coordinator.service.enforce_stable_grant_timeouts(
+        reclaimed = coordinator.service.enforce_liveness(
             current_tick=now_tick,
-            heartbeat_timeout_ticks=cfg.grant_heartbeat_timeout_sec,
-            max_hold_ticks=cfg.grant_max_hold_sec,
+            thresholds=LivenessThresholds(
+                transient_timeout=cfg.transient_timeout_sec,
+                heartbeat_timeout=cfg.grant_heartbeat_timeout_sec,
+                max_hold=cfg.grant_max_hold_sec,
+            ),
             on_reclaim=_on_reclaim,
         )
     finally:
-        _report_sweep_reclaims(coordinator, reclaims, now_tick)
+        _report_sweep_reclaims(coordinator, reclaims, swept_at)
     return reclaimed
 
 
@@ -1261,8 +1350,9 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
     """Periodic sweep: transient → stable grant → notice eviction →
     transfer-record eviction.
 
-    Order matters per R4: transient sweep first so the stable sweep does
-    not race entries that are mid-protocol. F2 notice eviction and the
+    Order matters: transients are judged before stable grants
+    (:func:`_sweep_stable_grants` runs both), so a stable sweep does not
+    race entries that are mid-protocol. F2 notice eviction and the
     #185 transfer-record eviction last — both are pure storage reclaims
     and don't interact with grants (a live record is never evicted).
 
@@ -1300,7 +1390,7 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
     detection_tick_clock: dict[str, float] = {}
 
     while not coordinator.shutting_down:
-        time.sleep(cfg.sweep_interval_sec)
+        time.sleep(_next_sweep_delay(cfg.sweep_interval_sec))
         if coordinator.shutting_down:
             break
         # The sweep tick MUST share the basis the heartbeat handlers seed from
@@ -1315,10 +1405,6 @@ def _sweep_loop(entry: _SpawnedEntry, cfg: LifecycleConfig) -> None:
         # session ceiling need; monotonic resets on reboot and would break those.
         now_tick = monotonic_seconds()
         try:
-            coordinator.service.enforce_transient_timeouts(
-                current_tick=now_tick,
-                timeout_ticks=cfg.transient_timeout_sec,
-            )
             _sweep_stable_grants(coordinator, cfg, now_tick)
             # SB-17 / TX-1 Unit 5 / R4: the session-liveness sweep — a SEPARATE
             # axis from the grant sweep above (a snapshot session holds no MESI

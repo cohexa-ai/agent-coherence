@@ -157,6 +157,7 @@ from ccs.coordinator.fold_merge import (
     is_inside_root,
     same_file_groups,
 )
+from ccs.coordinator.liveness_clock import liveness_now, store_time_now
 from ccs.coordinator.registry_protocol import (
     RECLAIM_TRIGGERS,
     CheckpointMember,
@@ -419,7 +420,7 @@ SWEEP_RECLAMATION_PREEMPTER_ID: UUID = uuid5(
 )
 
 #: #195: the triggers the STABLE-grant sweep reclaims under
-#: (``CoordinatorService.enforce_stable_grant_timeouts``). The keys of the
+#: (``CoordinatorService.enforce_liveness``). The keys of the
 #: ``sweep_reclaims_by_trigger`` counter and the values ``/status?detail=full``
 #: reports under ``sessions[].reclaimed[path].trigger``: every reclaim trigger
 #: but the transient sweep's ``timeout``, which records no reclamation slot.
@@ -2213,7 +2214,7 @@ class CoordinatorHTTPServer:
     def record_sweep_reclaim(self, trigger: str) -> None:
         """#195: count one stable-grant reclaim by its trigger
         (``reclaim_heartbeat`` / ``reclaim_max_hold``). Called by the sweep
-        loop after ``enforce_stable_grant_timeouts`` returns, never from inside
+        loop after ``enforce_liveness`` returns, never from inside
         its per-pair registry hold. A trigger outside the seeded pair is still
         counted (in the total and under its own key) rather than dropped: a
         reclaim the counter cannot name is still a reclaim."""
@@ -4963,7 +4964,7 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # before its commit does, and the collision warning already names it.
         peer_write_in_flight = _a_write_is_in_flight(
             coordinator.registry, artifact_id,
-            now_unix=_payloads.now_unix(),
+            now_unix=liveness_now(coordinator.registry, _payloads.now_unix()),
             window_sec=_SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
             exclude_agent=agent_id,
         )
@@ -8979,6 +8980,14 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     ``reclaimed``; the times are the sweep's tick basis, whole unix seconds.
     None of it appears below the operator tier.
 
+    On a store that keeps the time itself (Postgres) those three stamps,
+    ``granted_at_unix_ts``, ``last_heartbeat_unix_ts`` and
+    ``reclaimed_at_unix_ts``, are the store's clock, not this host's. The
+    operator tier then also carries ``store_clock_unix_ts``, an int: the
+    store's clock, read in the same hold, and so the time to compute their ages
+    from. A SQLite body has no such key, nor has a degraded answer or a lower
+    tier. A store that cannot say what time it is gives the degraded answer.
+
     #278 — what the foreign-write detector found, at the operator tier: a
     ``tracked_artifacts`` entry the detector has counted anything for carries
     ``foreign_writes``, ``{"foreign": n, "lag_suppressed": n, "mediated": n}``
@@ -9124,6 +9133,10 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
             foreign_writes_by_artifact = (
                 coordinator.registry.foreign_write_totals() if operator_tier else {}
             )
+            # Read with the stamps it is compared with, and only at the tier
+            # that lists them. A store that cannot say makes the whole answer
+            # "cannot tell": this host's clock is not a stand-in for it.
+            store_now = store_time_now(coordinator.registry) if operator_tier else None
     except RegistryLockTimeout:
         # #238: counted BEFORE the counters are read, so the answer reports
         # its own timeout, and logged as a degraded hook is.
@@ -9290,7 +9303,7 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     # The reclaim-only rows are bounded by the age of the agent's newest
     # reclaim (``_RECLAIM_ONLY_ROW_MAX_AGE_SEC``) so dead sessions do not
     # accumulate in the table for ever.
-    reclaim_row_cutoff = monotonic_seconds() - _RECLAIM_ONLY_ROW_MAX_AGE_SEC
+    reclaim_row_cutoff = (monotonic_seconds() if store_now is None else store_now) - _RECLAIM_ONLY_ROW_MAX_AGE_SEC
     recently_reclaimed = {
         agent_id
         for agent_id, paths in reclaimed_by_agent.items()
@@ -9304,6 +9317,8 @@ def _handle_status(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) ->
     body = _status_body(coordinator, detail, counters)
     body["tracked_artifacts"] = tracked
     body["sessions"] = sessions
+    if store_now is not None:
+        body["store_clock_unix_ts"] = store_now
     req._json(200, body)
 
 
@@ -10268,7 +10283,8 @@ def _exclusive_holder(
 ) -> tuple[UUID | None, int | None]:
     """Return a current M/E holder and its acquisition-time hint for pre-edit.
     A holder of another row of the artifact's fold bucket counts: the
-    acquire that follows takes that grant too."""
+    acquire that follows takes that grant too. The time is as the registry
+    stamped it, on the store's clock where the store keeps the time."""
     for row_id in _file_rows(coordinator.registry, artifact_id):
         for other_id, state in coordinator.registry.get_state_map(row_id).items():
             if other_id == exclude_agent:
@@ -10946,7 +10962,7 @@ def _emit_pre_read_strict_deny(
             current_version=summary["current_version"],
             write_in_flight=_a_write_is_in_flight(
                 coordinator.registry, artifact_id,
-                now_unix=_payloads.now_unix(),
+                now_unix=liveness_now(coordinator.registry, _payloads.now_unix()),
                 window_sec=_SHARED_FOREIGN_DENY_LAG_WINDOW_SEC,
                 exclude_agent=agent_id,
             ),
@@ -11037,7 +11053,11 @@ def _a_write_is_in_flight(
     the sweep reclaims it. A holder with no heartbeat on record is given the
     benefit of the doubt, as every holder was before: only a recorded silence
     longer than the window ends it. A holder of another row of the artifact's
-    fold bucket counts, since its bytes land on the same file."""
+    fold bucket counts, since its bytes land on the same file.
+
+    ``now_unix`` is compared with stored heartbeats, so it is the caller's
+    reading from :func:`~ccs.coordinator.liveness_clock.liveness_now`: this
+    host's clock on SQLite, the store's where the store keeps the time."""
     for row_id in _file_rows(registry, artifact_id):
         for agent_id, state in registry.get_state_map(row_id).items():
             if state != _WRITE_IN_FLIGHT_STATE or agent_id == exclude_agent:

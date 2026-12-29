@@ -6,7 +6,99 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
-**Upgrade note:** the Python coordinator now reads a committed policy file
+**Upgrade note for a store in Postgres:** the store moves from schema version 2
+to 3. Nothing upgrades it for you, and a start on an older store is refused
+(`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
+workspace on the store, drain each one with `agent-coherence-coordinator
+--prepare-for-migration`, check that no coordinator is still connected, take a
+dump, then apply the script `render_upgrade_sql` renders, as the store's owner.
+An earlier release refuses the upgraded store, so the dump is the only way
+back. The guide's
+[Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
+gives each command. The same script takes a store from 0.17.x. A workspace on
+the default SQLite store needs no migration.
+
+### Added
+
+- **On Postgres, the store's clock decides which grants have gone stale.** The
+  store stamps each heartbeat, grant and reclaim with its own clock and judges
+  each grant the sweep ends by it, so a coordinator host whose clock is wrong
+  neither ends the grant of an agent that is still sending requests nor keeps
+  that of one that stopped. The operator view of `/status` carries the store's
+  time in a new key, `store_clock_unix_ts`: compare the grant and heartbeat
+  times with it, not with your own clock. A SQLite-backed coordinator and a
+  degraded answer never send the key. The guide's
+  [The store keeps the time](docs/guide.md#the-store-keeps-the-time) section
+  has the limits.
+- **`render_upgrade_sql` upgrades a Postgres store from any earlier schema
+  version in one run**, in one transaction, keeping every row and the store's
+  id. It refuses, changing nothing, a caller that does not own the schema, a
+  login the store was not provisioned for and a store that lacks a table of its
+  version. It replaces every function, so it also repairs a store that lacks
+  one, other than `schema_version` or `commit_cas`. A second run changes
+  nothing.
+- **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
+  registry's times are on:** the two passes there were, on a registry that
+  keeps its callers' ticks, or the store's own sweep. It takes the three
+  timeouts as `thresholds`, a `LivenessThresholds` from
+  `ccs.coordinator.registry_protocol`.
+- **The conformance kit checks whose clock a backend's times are on.** A
+  registry class states it in the class attribute `liveness_record`, and
+  `assert_declared_liveness_source_matches_contract` checks the class against
+  that record, also after opening the store again when your factory has a
+  `reopen(registry)`. **What changes for a backend of your own:** a class with
+  no record now fails that scenario. One that stores the ticks its callers send
+  adds one line, `liveness_record = R18_LIVENESS_SOURCE`, imported from
+  `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
+  also run the new `assert_liveness_is_backend_sourced`, which takes grants and
+  sweeps from a process whose clock is an hour out.
+
+### Changed
+
+- **A start that selects Postgres is refused when its settings leave no sweep**
+  (`BackendBindRefused`, cause `config`): `sweep_interval_sec` is `0`, or
+  `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or
+  `grant_max_hold_sec` is below `1`, or one of the four is not finite. Only the
+  sweep ends the grant of an agent that went silent. Set the interval above `0`
+  and each of the three to `1` or more. Such a start still serves on SQLite.
+- **On the Postgres registry, `enforce_transient_timeouts` and
+  `enforce_stable_grant_timeouts` raise `LivenessSourceMismatch`** (new in
+  `ccs.core.exceptions`) and sweep nothing: they judge by the caller's clock.
+  A `CoordinatorService` you run yourself on that registry calls
+  `enforce_liveness` instead.
+- **On Postgres, `granted_at_unix_ts`, `last_heartbeat_unix_ts` and
+  `reclaimed_at_unix_ts` in `/status`, and `at_tick` in a refused commit's
+  reason, are the store's clock**, where they were the coordinator host's. So is
+  `tick` in the sweep's log line, which has none when the store's clock could
+  not be read. On SQLite nothing changes.
+- **Sweep passes are spaced at random.** Each wait is between half of
+  `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
+  that started together do not keep reading one store together. A pass is never
+  later than before.
+
+### Fixed
+
+- **On Postgres, ending an identity no longer leaves a read behind.** A read
+  granted to an identity while the coordinator was forgetting it could stay
+  listed for good. The store now remembers an ended identity for at least 300
+  seconds, and the sweep ends such a read.
+- **An agent whose name several threads register at once reads what other agents
+  write.** Two of those threads could each set the agent up. It then read through
+  one setup while other agents' changes were announced to the other, so it kept
+  its first copy. A name is now set up once. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. `CCSStore` runs one call at a time and was not affected.
+
+## [0.18.0] - 2026-12-29
+
+**`gate()` takes an idempotency key and returns that key's record; `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it; `agent-coherence-action-lookback` counts past actions that fired after an input changed; and a write that raises, threads that share an agent, or a workspace restore no longer leave an agent reading, or building on, content that has since changed.**
+
+**Upgrade note:** the registry schema is unchanged (11), and so is the Postgres
+store's (2), so a 0.17.1 store opens as it is and needs no migration. From
+0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/`
+before the first start. Upgrade the coordinator and its clients together, and
+pair this release with plugin 0.8.1, which reads policy files with the same
+bounds. The Python coordinator now reads a committed policy file
 (`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
 64 KiB (65536 bytes). A larger file loads as no entries and counts as one
 rejected pattern naming it. So does a file whose text is longer than 65536
@@ -52,6 +144,27 @@ Claude Code plugin runs by default, which reports no ownership generation; no
 write and no restart clears that. Against both, `gate()` and `check_fence()`
 hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
 `owner_generation` that `swg_read` returns there with `missing_comparand`.
+Also check these, where they apply to you (each is under **Fixed**):
+
+- A file first met without a hash, such as one a Bash command read, now has
+  its content recorded by the next read that sends one. From then on, a change
+  made to it outside the coordinator is reported, and in strict mode
+  `write_cas()`, `write_cas_at()`, a one-file `atomic_publish()` and
+  `swg_write_cas` refuse it.
+- A volume class of your own passed to `gate()` or `check_fence()` must keep
+  `_last_read_unrecorded`.
+- A restore store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended` on
+  `set_workspace_checkpoint_member_restore`. A repeated
+  `POST /workspace/restore/register` can answer with `invalidated` above 0.
+- A write through `CoherentVolume` keeps the file's permission bits, and fails,
+  leaving the file as it was, when it cannot read or set them.
+- `agent-coherence-migrate-rules --apply` exits `2`, changing nothing, when its
+  lock file's name is a link or when the new settings file cannot be given the
+  old one's permission bits.
+- After a write raises, the other agents' copies are dropped, so their next
+  read fetches. While a `state_log` or `content_audit_log` callback keeps
+  raising, that read can raise too, where it used to answer from the old copy.
 
 ### Added
 
@@ -84,8 +197,8 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
   do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
-  declared input changed between decision and fire.** It is step 0 of the
-  evaluation runbook. It reads two CSV exports, fired actions and input
+  declared input changed between decision and fire.** It reads two CSV
+  exports, fired actions and input
   changes, and prints one JSON report of counts: actions that fired after a
   declared input changed, by input; actions with no declared input changed;
   "cannot tell" by reason wherever a timestamp or the change history cannot
@@ -673,12 +786,6 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   adapters. On the last, `peer_mutated_since_read()` missed the later changes;
   it now returns `True` for them. `CCSStore` runs one call at a time and was not
   affected.
-- **An agent whose name several threads register at once reads what other agents
-  write.** Two of those threads could each set the agent up. It then read through
-  one setup while other agents' changes were announced to the other, so it kept
-  its first copy. A name is now set up once. This applies to
-  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
-  adapters. `CCSStore` runs one call at a time and was not affected.
 - **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
   several threads acted as one agent, or another agent wrote under `eager` or
   `broadcast`, `make_content` could be given the new version of the agent's copy

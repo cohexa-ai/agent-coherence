@@ -2000,8 +2000,8 @@ class SecretRotationUnconfirmed(CoherenceError):
 class BackendIncomplete(BackendBindRefused):
     """The selected backend was refused before any connection: it lacks a
     member or an attribute the coordinator reads, or a declaration the gate
-    requires. Every backend must declare ``complete = True`` and
-    ``is_principal_store_shared``.
+    requires. Every backend must declare ``complete = True``,
+    ``is_principal_store_shared`` and ``liveness_record``.
 
     ``missing`` names each name that is absent or misdeclared. Its cause is
     :data:`BIND_CAUSE_CONFIG`: the selected backend cannot be served, whatever
@@ -2147,6 +2147,16 @@ class EffectRecordUnsupported(CoherenceError):
     across a process boundary."""
 
     reason = EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+class LivenessSourceMismatch(CoherenceError):
+    """A sweep and its registry disagree about whose clock the registry's stamps
+    are on, so nothing was swept. Either a pass that judges by a caller's tick
+    was called on a registry whose store keeps the time, or the registry says
+    its store keeps the time and does not offer the store's sweep. Never
+    answered by falling back to the caller's clock: that would reclaim a live
+    holder, or never reclaim a dead one, by the difference between two clocks.
+    Message only, so it pickles whole across a process boundary."""
 
 
 class EffectInputInvalid(CoherenceError, ValueError):

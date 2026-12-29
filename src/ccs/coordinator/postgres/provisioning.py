@@ -7,12 +7,13 @@
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
 ``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
-the session reads ``session_cut`` and ``session_owner``, the sweep's
+the session reads ``session_cut`` and ``session_owner``, the session sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``remove_artifact`` and ``resolve_or_register``, ``bind_caller_principal``
 and ``get_caller_principal``, ``record_heartbeat``,
-``record_last_reclamation`` and ``forget_agent``,
+``record_last_reclamation`` and ``forget_agent``, the sweep's
+``sweep_candidates`` and ``sweep_pair``,
 ``record_preemption_notice``, ``pop_preemption_notice``,
 ``pop_pending_notices`` and ``evict_stale_notices``, and
 ``record_detection_tick``, ``record_detection_uncoverable``,
@@ -77,7 +78,8 @@ identity already bound returns the principal and mint nonce bound to it. So
 any role holding EXECUTE can recover the principal and mint nonce of every
 identity it names; the unreadable table stops only a table-wide read. Nor
 is the effect-record table: a record comes back only from ``effect_read``,
-which takes its key, and nothing lists keys. The
+which takes its key, and nothing lists keys. Nor are the marks of forgotten
+agents, which only the sweep functions use. The
 SELECT the role does hold is table-wide, across tenants. The tenant, agent and state a
 caller passes are taken as given, never checked against the caller, so grant
 EXECUTE only to the coordinator's own role.
@@ -185,17 +187,42 @@ the pair bound, so a bind that met a concurrent first claim waits for it and
 returns the winner's pair. A transfer counts a successor with a principal
 bound in the tenant as known, from the same read its apply checks again.
 
-Liveness and agent records. A heartbeat keeps the highest tick an agent's
-callers sent, and a reclamation record is written on one agent's row after
-the artifact's anchor, a no-op when the anchor or the row is missing. Both
-store the caller's tick as sent; no function stamps them with the server's
-clock. The heartbeat table is keyed by tenant and agent, with no foreign key,
-so a removal leaves it. ``forget_agent`` reads the artifacts the agent has
-rows on, takes their anchors in binary order, then refuses if any row of the
-agent is MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those
-anchored artifacts, except one that records a sweep reclaim, which it keeps as
-INVALID, and deletes the agent's heartbeat and queued notices. A row granted
-on another artifact while it ran is left as it is.
+Liveness and agent records. A heartbeat stores the time it was taken, and a
+reclamation record is written on one agent's row after the artifact's anchor,
+a no-op when the anchor or the row is missing. Those two, a grant's stamp and
+a transient's are the server's clock, in whole seconds since the epoch, read
+after any wait for the anchor. Each function still takes the caller's tick
+and neither stores nor compares it. The heartbeat table is keyed by tenant and
+agent, with no foreign key, so a removal leaves it.
+
+Forgetting. ``forget_agent`` reads the artifacts the agent has rows on, takes
+their anchors in binary order, then refuses if any row of the agent is
+MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those anchored
+artifacts, except one that records a sweep reclaim, which it keeps as INVALID,
+and deletes the agent's heartbeat and queued notices. A row granted on another
+artifact while it ran is left for the sweep: the call records the agent and
+the server's time in ``forgotten_agents``, the later time winning, except in
+the reserved tenant. ``sweep_candidates`` drops that mark once it is 300
+seconds old and the agent has no SHARED row, no row in a transient state, and
+no write grant that began before the mark was 300 seconds old.
+
+The sweep. ``sweep_candidates`` lists the pairs of an artifact and an agent a
+sweep would act on, and ``sweep_pair`` judges one of them again under the
+artifact's anchor and moves it to INVALID when it is due, through
+``set_agent_state``, so the owner generation and the state move in one
+transaction or not at all. Both judge with one rendered expression, in this
+order: a pair in a transient state by its transient timeout alone; otherwise a
+MODIFIED or EXCLUSIVE pair by the agent's heartbeat, a missing one being
+stale, and then by how long it has held; otherwise a SHARED pair is due when
+its agent is marked as forgotten. They compare the stamps the store
+keeps with the store's clock as it stood when the call began, so call each in
+a transaction of its own. The thresholds are parameters, in seconds; one that
+is missing, not finite or below 1 is refused with
+:data:`NULL_COMPARAND_SQLSTATE`. What each trigger does to the owner
+generation and the reclaim record is rendered from the registries' own trigger
+sets, so a change to one changes a stored function and the version with it. A
+commit compares nothing with a clock: a holder past every threshold commits
+until a sweep has moved its pair.
 
 Notices. ``pending_notices`` queues at most one preemption notice per agent
 and artifact, in the caller's clock, and its foreign key to the artifact
@@ -238,31 +265,46 @@ still ``unknown`` and returns whether it did. Both pin
 ``synchronous_commit`` on for their own transaction. CHECKs hold the digests
 to lowercase hex, the state to ``unknown``, ``confirmed`` or ``rejected``,
 and the settled fields present exactly when settled. No foreign key: a
-removal leaves the records, and nothing in the script prunes them. The table
-is created only when missing and the functions are created or replaced in
-place, so the same text upgrades a store of the previous version.
+removal leaves the records, and nothing in the script prunes them.
 
-Upgrading. :func:`render_upgrade_sql` moves a store at version 1 to
-:data:`SCHEMA_VERSION`: it adds the effect-record table and functions, grants
-the functions to ``role`` alone, and stamps the version last, all in one
-transaction applied as this script is. Its first statement takes a
-transaction-scoped advisory lock keyed to the schema, so a second upgrade
-waits for the first and then finds the store at the new version. Before it
-changes anything it refuses, with :data:`UPGRADE_REFUSED_SQLSTATE`, a caller
-that does not own the schema, a store at any version but 1 or this one, and a
-store at version 1 that already has an ``effect_records`` table. After its
-grants it refuses again when the new table carries any grant or a new
-function grants EXECUTE to a role but the owner and ``role``, which a default
-privilege added since provisioning would do. A failure anywhere leaves the
-store at version 1 as it was. On a store already at this version every
-statement it runs is idempotent and changes nothing. Its preconditions are
-provisioning's: run it as the schema's owner, a role that is not a superuser
-and does not bypass row-level security.
+Upgrading. :func:`render_upgrade_sql` moves a store at any earlier version to
+:data:`SCHEMA_VERSION`, in one transaction applied as this script is. Drain
+every workspace on the store first (``agent-coherence-coordinator
+--prepare-for-migration`` in each): a coordinator checks the version only when
+it connects, so one left running keeps its old code on the upgraded store. The
+script takes a transaction-scoped advisory lock keyed to the schema, so a
+second upgrade waits for the first and then finds the store at the new
+version. Before it changes anything it refuses, with
+:data:`UPGRADE_REFUSED_SQLSTATE`, a caller that does not own the schema, a
+store at no version it moves, a store that already has a table a later version
+adds or lacks one its own version has, and a ``role`` the store's functions are
+not granted to by name: a superuser, a member of the granted role, or the owner
+in place of it would leave the coordinator's role without the functions the
+upgrade adds. A store whose functions are granted to several roles is upgraded
+for one of them, and the script is then run once for each other.
+
+It then runs every version's step in order (:mod:`._upgrade_steps`: new tables,
+functions whose header changed dropped, stored data changed), whatever version
+it found, and creates or replaces every function but ``schema_version()`` with
+its REVOKE and GRANT. So a changed body reaches the store without a step of its
+own, and a function the store lacks comes back, except the two the script
+starts from: ``schema_version``, and ``commit_cas``, whose grants it reads to
+find the role. Last it refuses when a table or function it created grants
+anything provisioning does not, which a default privilege added since would do,
+and stamps the version. A grant on an object the store already had is left as
+it is. A failure anywhere leaves the store as it was, and on a store already at
+this version the script changes nothing. Its preconditions are provisioning's:
+run it as the schema's owner, a role that is not a superuser and does not
+bypass row-level security. Postgres cannot replace a function whose parameter
+names, defaults or result differ, so a development store whose functions differ
+that way under an unchanged version fails the script and has to be provisioned
+again.
 
 Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
-transfers, the artifact lifecycle, caller principals, liveness and agent
-records, notices, foreign-write detection, conflict counts, effect records)
+transfers, the artifact lifecycle, caller principals, heartbeats and agent
+records, the sweep, notices, foreign-write detection, conflict counts, effect
+records)
 over the shared names in ``_vocab``, and joined here in a fixed order;
 :func:`_signatures` lists every function once, in the order REVOKE and GRANT
 name them, and GRANT leaves out the owner's own.
@@ -273,9 +315,9 @@ coordinator builds that binding when ``CCS_REGISTRY_URL`` selects Postgres
 (:mod:`ccs.coordinator.backend_selection`); the guide's section "Keeping
 coordinator state in Postgres" shows how to render and apply this script.
 An upgrade with :func:`render_upgrade_sql` moves a store forward where it is
-and keeps its id. A schema change with no such step means provisioning the
-store again, which gives it a new id, so every workspace pinned to it is
-refused until each one is drained and its pin removed. ``tenant_id``
+and keeps its id. Provisioning a store again gives it a new id, so every
+workspace pinned to it is refused until each one is drained and its pin
+removed. ``tenant_id``
 partitions the keys but does not isolate tenants: any role with EXECUTE acts
 in any tenant. The one-writer rule binds roles that hold only EXECUTE; the
 schema's owner, or a superuser, can drop the index or write around the
@@ -285,6 +327,8 @@ functions.
 from __future__ import annotations
 
 import hashlib
+import re
+from collections.abc import Iterable
 
 from ccs.coordinator.postgres._ddl_agents import render_agent_functions, render_agent_tables
 from ccs.coordinator.postgres._ddl_checkpoints import render_checkpoint_functions, render_checkpoint_tables
@@ -299,10 +343,12 @@ from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_effects import render_effect_functions, render_effect_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
+from ccs.coordinator.postgres._ddl_liveness import render_liveness_functions, render_liveness_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
+from ccs.coordinator.postgres._upgrade_steps import UPGRADE_STEPS
 from ccs.coordinator.postgres._vocab import (
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
@@ -340,6 +386,8 @@ from ccs.coordinator.postgres._vocab import (
     _SESSION_LIST_ARG_TYPES,
     _SESSION_READ_ARG_TYPES,
     _SET_TRANSIENT_ARG_TYPES,
+    _SWEEP_CANDIDATES_ARG_TYPES,
+    _SWEEP_PAIR_ARG_TYPES,
     _TRANSFER_ARG_TYPES,
     _TRANSFER_PATHS_ARG_TYPES,
     _TRANSFER_STATUS_ARG_TYPES,
@@ -513,6 +561,8 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_heartbeat({_HEARTBEAT_ARG_TYPES})",
         f"{sch}.record_last_reclamation({_RECLAMATION_ARG_TYPES})",
         f"{sch}.forget_agent({_FORGET_ARG_TYPES})",
+        f"{sch}.sweep_candidates({_SWEEP_CANDIDATES_ARG_TYPES})",
+        f"{sch}.sweep_pair({_SWEEP_PAIR_ARG_TYPES})",
         f"{sch}.record_preemption_notice({_RECORD_NOTICE_ARG_TYPES})",
         f"{sch}.pop_preemption_notice({_POP_NOTICE_ARG_TYPES})",
         f"{sch}.pop_pending_notices({_POP_NOTICES_ARG_TYPES})",
@@ -521,18 +571,11 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.record_detection_uncoverable({_RECORD_UNCOVERABLE_ARG_TYPES})",
         f"{sch}.record_foreign_write({_RECORD_FOREIGN_WRITE_ARG_TYPES})",
         f"{sch}.clear_detection_edges({_CLEAR_EDGES_ARG_TYPES})",
-        *_effect_signatures(sch),
-        _SCHEMA_VERSION_SIG.format(sch=sch),
-    ]
-
-
-def _effect_signatures(sch: str) -> list[str]:
-    """The effect-record functions, as REVOKE and GRANT name them."""
-    return [
         f"{sch}.effect_read({_EFFECT_READ_ARG_TYPES})",
         f"{sch}.effect_basis_view({_EFFECT_BASIS_ARG_TYPES})",
         f"{sch}.effect_begin_apply({_EFFECT_BEGIN_ARG_TYPES})",
         f"{sch}.effect_settle_apply({_EFFECT_SETTLE_ARG_TYPES})",
+        _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
 
@@ -541,6 +584,12 @@ def _owner_only(sch: str) -> frozenset[str]:
     which every commit reaches through ``commit_cas``, so none skips the
     count of a refusal."""
     return frozenset({f"{sch}.{DECIDE_FUNCTION}({_ARBITRATION_ARG_TYPES})"})
+
+
+def _granted_signatures(sch: str, signatures: list[str]) -> list[str]:
+    """Those of ``signatures`` the coordinator's role may call."""
+    owner_only = _owner_only(sch)
+    return [sig for sig in signatures if sig not in owner_only]
 
 
 def _render_tables(sch: str) -> str:
@@ -555,6 +604,7 @@ def _render_tables(sch: str) -> str:
         render_principal_tables(sch),
         render_effect_tables(sch),
         render_agent_tables(sch),
+        render_liveness_tables(sch),
         render_notice_tables(sch),
         render_detection_tables(sch),
         render_counter_tables(sch),
@@ -570,10 +620,8 @@ def _executes(signatures: list[str], grantee: str) -> str:
     return "\n".join(f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures)
 
 
-def _render_functions(sch: str, signatures: list[str]) -> str:
-    """Every family's functions, then the version function and the REVOKEs
-    that close PUBLIC's EXECUTE on all of them."""
-    revokes = _revokes(signatures)
+def _render_families(sch: str) -> str:
+    """Every family's functions: all the script creates but the version's."""
     slices = (
         render_commit_functions(sch),
         render_session_functions(sch),
@@ -584,11 +632,18 @@ def _render_functions(sch: str, signatures: list[str]) -> str:
         render_principal_functions(sch),
         render_effect_functions(sch),
         render_agent_functions(sch),
+        render_liveness_functions(sch),
         render_notice_functions(sch),
         render_detection_functions(sch),
-        _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=revokes),
     )
     return "\n\n".join(slices)
+
+
+def _render_functions(sch: str, signatures: list[str]) -> str:
+    """Every family's functions, then the version function and the REVOKEs
+    that close PUBLIC's EXECUTE on all of them."""
+    version = _format_functions(_VERSION_DDL, sch, version_sig=signatures[-1], revokes=_revokes(signatures))
+    return f"{_render_families(sch)}\n\n{version}"
 
 
 def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
@@ -596,8 +651,7 @@ def _render_grants(sch: str, role: str, signatures: list[str]) -> str:
     tables, then USAGE."""
     readable = ", ".join(f"{sch}.{table}" for table in _READABLE_TABLES)
     grantee = _render_role(role)
-    granted = [sig for sig in signatures if sig not in _owner_only(sch)]
-    executes = _executes(granted, grantee)
+    executes = _executes(_granted_signatures(sch, signatures), grantee)
     return _GRANTS_DDL.format(sch=sch, role=grantee, readable_tables=readable, executes=executes)
 
 
@@ -612,16 +666,21 @@ def render_provisioning_sql(schema: str, role: str) -> str:
     return f"{_HEADER}\n\n{_SEARCH_PATH_DDL}\n\n{_render_tables(sch)}\n{functions}\n\n{sentinel}\n\n{grants}"
 
 
-_UPGRADE_FROM = 1
-
 _UPGRADE_HEADER = """\
--- Upgrade the coordinator's Postgres binding schema from version {previous} to
--- version {version}. Apply this script as the provisioning script is applied: as
--- one batch with no parameters, a single execute, or
+-- Upgrade the coordinator's Postgres binding schema from any earlier version
+-- to version {version}. First stop every coordinator on this store: run
+-- agent-coherence-coordinator --prepare-for-migration in each workspace. One
+-- left running keeps its old code on the upgraded store. Then apply this
+-- script as the provisioning script is applied: as one batch with no
+-- parameters, a single execute, or
 -- psql -v ON_ERROR_STOP=1 --single-transaction -f <file>. Never split it.
 -- A connection with autocommit off must commit afterwards. Run it as the
 -- schema's owner, a role that is not a superuser and does not bypass
 -- row-level security. A failure anywhere leaves the store as it was."""
+
+# Where the guard keeps what the store had, for the check at the end: a
+# setting local to the transaction, so no object is created for it.
+_UPGRADE_FOUND_SETTING = "ccs_upgrade.found"
 
 _UPGRADE_GUARD_DDL = """\
 -- One upgrade of this schema at a time: a second waits here until the first
@@ -631,12 +690,21 @@ SELECT pg_catalog.pg_advisory_xact_lock({lock_key});
 {search_path}
 
 -- Refuse before changing anything unless the caller owns the schema, so the
--- new objects are owned as provisioning's are, and unless the store is at a
--- version this upgrade knows. A store at version {previous} has no effect-record
--- table, so one found there is not this script's to keep.
+-- new objects are owned as provisioning's are; the store is at a version this
+-- script moves, with no table of a later one, which would not be this
+-- script's to keep, and every table of its own, which nothing below would
+-- create; and the role holds EXECUTE on commit_cas by a grant of
+-- its own. A superuser may call it without one and a member of the granted
+-- role inherits it, but functions granted to either would not reach the role
+-- the coordinators use, and nor would functions left to the owner alone.
+-- commit_cas is found by its name, since its arguments may differ in an older
+-- store. Then note which tables and functions the store has, for the check
+-- at the end.
 DO $ccs$
 DECLARE
-    found integer;
+    v_version integer;
+    v_name text;
+    v_grantees text[];
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
@@ -645,36 +713,90 @@ BEGIN
         RAISE EXCEPTION 'ccs: only the owner of schema {sch} may upgrade it'
             USING ERRCODE = '{upgrade_refused}';
     END IF;
-    found := {sch}.schema_version();
-    IF found NOT IN ({previous}, {version}) THEN
-        RAISE EXCEPTION 'ccs: schema {sch} is at version %, which this upgrade does not move', found
+    v_version := {sch}.schema_version();
+    IF v_version IS NULL OR v_version NOT BETWEEN 1 AND {version} THEN
+        RAISE EXCEPTION 'ccs: schema {sch} is at version %, which this upgrade does not move', v_version
             USING ERRCODE = '{upgrade_refused}';
     END IF;
-    IF found = {previous} AND pg_catalog.to_regclass('{sch}.effect_records') IS NOT NULL THEN
-        RAISE EXCEPTION 'ccs: schema {sch} is at version {previous} but already has an effect_records table'
+    SELECT t.name INTO v_name FROM (VALUES {tables}) AS t(version, name)
+        WHERE t.version > v_version AND pg_catalog.to_regclass('{sch}.' || t.name) IS NOT NULL
+        ORDER BY t.version, t.name LIMIT 1;
+    IF v_name IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: schema {sch} is at version % but already has a table named %', v_version, v_name
             USING ERRCODE = '{upgrade_refused}';
     END IF;
+    SELECT t.name INTO v_name FROM (VALUES {tables}) AS t(version, name)
+        WHERE t.version <= v_version AND pg_catalog.to_regclass('{sch}.' || t.name) IS NULL
+        ORDER BY t.version, t.name LIMIT 1;
+    IF v_name IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: schema {sch} is at version % but has no table named %', v_version, v_name
+            USING ERRCODE = '{upgrade_refused}';
+    END IF;
+    SELECT array_agg(r.rolname ORDER BY r.rolname <> current_user, r.rolname) INTO v_grantees
+        FROM pg_catalog.pg_proc p
+        CROSS JOIN LATERAL pg_catalog.aclexplode(
+            coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+        JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE p.pronamespace = '{sch}'::regnamespace AND p.proname = '{commit_fn}' AND a.privilege_type = 'EXECUTE';
+    IF v_grantees IS NULL OR {role_name} <> ALL (v_grantees) THEN
+        RAISE EXCEPTION 'ccs: role % holds no EXECUTE of its own on {commit_fn} of schema {sch}', {role_name}
+            USING ERRCODE = '{upgrade_refused}';
+    END IF;
+    IF {role_name} = current_user AND cardinality(v_grantees) > 1 THEN
+        RAISE EXCEPTION 'ccs: {commit_fn} of schema {sch} is granted to %: render the upgrade for that role',
+            array_to_string(v_grantees[2:], ', ')
+            USING ERRCODE = '{upgrade_refused}';
+    END IF;
+    PERFORM pg_catalog.set_config('{found_setting}', (
+        SELECT string_agg(o.key, ',') FROM (
+            SELECT 'table ' || c.oid FROM pg_catalog.pg_class c WHERE c.relnamespace = '{sch}'::regnamespace
+            UNION ALL
+            SELECT 'function ' || p.oid FROM pg_catalog.pg_proc p WHERE p.pronamespace = '{sch}'::regnamespace
+        ) AS o(key)
+    ), true);
 END;
 $ccs$;"""
 
-_UPGRADE_GRANT_CHECK_DDL = """\
--- Refuse unless the new table carries no grant and each new function grants
--- EXECUTE to the owner and the role alone: a default privilege added since
--- provisioning would otherwise widen them.
+_UPGRADE_FUNCTIONS_HEADER = """\
+-- Every function but schema_version(), as provisioning creates it. Replacing
+-- one keeps its owner and its grants; one the store lacked, or a step above
+-- dropped, is created here."""
+
+_UPGRADE_CHECK_DDL = """\
+-- Refuse when anything this script created grants more than provisioning
+-- does: a default privilege added since would widen it. The list names what
+-- the role may hold on each object; the owner holds the rest. A table or
+-- function the store had before this script is not looked at.
 DO $ccs$
+DECLARE
+    v_found text[] := string_to_array(current_setting('{found_setting}'), ',');
+    v_grant record;
 BEGIN
-    IF EXISTS (
-        SELECT 1 FROM pg_catalog.pg_class c,
-            pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
-        WHERE c.oid = '{sch}.effect_records'::regclass AND a.grantee <> c.relowner
-    ) OR EXISTS (
-        SELECT 1 FROM pg_catalog.pg_proc p,
-            pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
-        WHERE p.oid IN ({effect_functions})
-          AND a.grantee <> p.proowner
-          AND a.grantee IS DISTINCT FROM (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = {role_name})
-    ) THEN
-        RAISE EXCEPTION 'ccs: a grant on the effect records of schema {sch} reaches another role'
+    SELECT o.kind, o.name, a.privilege_type AS privilege, coalesce(r.rolname, 'PUBLIC') AS grantee INTO v_grant
+        FROM (
+            SELECT 'table' AS kind, c.oid AS id, c.relname::text AS name, c.relowner AS owner,
+                   coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner)) AS acl
+                FROM pg_catalog.pg_class c
+                WHERE c.relnamespace = '{sch}'::regnamespace AND c.relkind IN ('r', 'p')
+            UNION ALL
+            SELECT 'function', p.oid, p.proname::text, p.proowner,
+                   coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                FROM pg_catalog.pg_proc p WHERE p.pronamespace = '{sch}'::regnamespace
+        ) o
+        CROSS JOIN LATERAL pg_catalog.aclexplode(o.acl) a
+        LEFT JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+        WHERE (o.kind || ' ' || o.id) <> ALL (v_found) AND a.grantee <> o.owner
+          AND NOT EXISTS (
+            SELECT 1 FROM (VALUES
+                {allowed}
+            ) AS allowed(kind, name, privilege)
+            WHERE r.rolname = {role_name} AND allowed.kind = o.kind AND allowed.name = o.name
+              AND allowed.privilege = a.privilege_type
+          )
+        ORDER BY o.kind, o.name, grantee, privilege LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'ccs: the new % % of schema {sch} grants % to %, which provisioning does not',
+            v_grant.kind, v_grant.name, v_grant.privilege, v_grant.grantee
             USING ERRCODE = '{upgrade_refused}';
     END IF;
 END;
@@ -699,35 +821,61 @@ def _upgrade_lock_key(sch: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+def _tables(sch: str) -> list[tuple[int, str]]:
+    """Every table with the version that added it. The first version is
+    whatever no step adds."""
+    added = [(step.version, table) for step in UPGRADE_STEPS for table in step.tables]
+    later = {table for _, table in added}
+    created = re.findall(rf"^CREATE TABLE (?:IF NOT EXISTS )?{sch}\.(\w+) \(", _render_tables(sch), re.MULTILINE)
+    return [*((1, table) for table in created if table not in later), *added]
+
+
+def _granted_to_role(sch: str) -> list[tuple[str, str, str]]:
+    """What the role holds on each object, as (kind, name, privilege)."""
+    names = (sig.removeprefix(f"{sch}.").partition("(")[0] for sig in _granted_signatures(sch, _signatures(sch)))
+    return [
+        *(("table", table, "SELECT") for table in _READABLE_TABLES),
+        *(("function", name, "EXECUTE") for name in names),
+    ]
+
+
+def _recreate_functions(sch: str, grantee: str) -> str:
+    """Every function but the version's, created or replaced in place, with
+    the REVOKE and GRANT provisioning gives each."""
+    signatures = _signatures(sch)[:-1]
+    functions = re.sub("^CREATE FUNCTION ", "CREATE OR REPLACE FUNCTION ", _render_families(sch), flags=re.MULTILINE)
+    executes = _executes(_granted_signatures(sch, signatures), grantee)
+    return "\n\n".join((_UPGRADE_FUNCTIONS_HEADER, functions, _revokes(signatures), executes))
+
+
+def _sql_rows(rows: Iterable[tuple[int | str, ...]]) -> str:
+    """Fixed vocabulary rows as the lines of a VALUES list."""
+    return ",\n                ".join(
+        "(" + ", ".join(str(value) if isinstance(value, int) else f"'{value}'" for value in row) + ")" for row in rows
+    )
+
+
 def render_upgrade_sql(schema: str, role: str) -> str:
-    """The script that moves the binding schema ``schema`` from version 1 to
-    :data:`SCHEMA_VERSION`, granting the new functions to ``role``. Raises
-    ValueError on an unsafe schema or role name."""
+    """The script that moves the binding schema ``schema`` from any earlier
+    version to :data:`SCHEMA_VERSION`, for a store whose functions are granted
+    to ``role``. Raises ValueError on an unsafe schema or role name."""
     sch = _validate_schema(schema)
     grantee = _render_role(role)
-    effect = _effect_signatures(sch)
-    versions = {"previous": _UPGRADE_FROM, "version": SCHEMA_VERSION}
-    guard = _UPGRADE_GUARD_DDL.format(
-        sch=sch,
-        lock_key=_upgrade_lock_key(sch),
-        search_path=_SEARCH_PATH_DDL,
-        upgrade_refused=UPGRADE_REFUSED_SQLSTATE,
-        **versions,
-    )
-    check = _UPGRADE_GRANT_CHECK_DDL.format(
-        sch=sch,
-        effect_functions=",\n                        ".join(f"'{sig}'::regprocedure" for sig in effect),
-        role_name="current_user" if role == _PROVISIONING_ROLE else f"'{role}'",
-        upgrade_refused=UPGRADE_REFUSED_SQLSTATE,
-    )
+    fields = {
+        "sch": sch,
+        "version": SCHEMA_VERSION,
+        "commit_fn": ARBITRATION_FUNCTION,
+        "role_name": "current_user" if role == _PROVISIONING_ROLE else f"'{role}'",
+        "found_setting": _UPGRADE_FOUND_SETTING,
+        "upgrade_refused": UPGRADE_REFUSED_SQLSTATE,
+    }
+    guard = {"lock_key": _upgrade_lock_key(sch), "search_path": _SEARCH_PATH_DDL, "tables": _sql_rows(_tables(sch))}
     slices = (
-        _UPGRADE_HEADER.format(**versions),
-        guard,
-        render_effect_tables(sch),
-        render_effect_functions(sch),
-        _revokes(effect),
-        _executes(effect, grantee),
-        check,
-        _UPGRADE_STAMP_DDL.format(sch=sch, version_sig=_SCHEMA_VERSION_SIG.format(sch=sch), **versions),
+        _UPGRADE_HEADER.format(version=SCHEMA_VERSION),
+        _UPGRADE_GUARD_DDL.format(**guard, **fields),
+        *(step.render(sch) for step in UPGRADE_STEPS),
+        _recreate_functions(sch, grantee),
+        _UPGRADE_CHECK_DDL.format(allowed=_sql_rows(_granted_to_role(sch)), **fields),
+        _UPGRADE_STAMP_DDL.format(sch=sch, version=SCHEMA_VERSION, version_sig=_SCHEMA_VERSION_SIG.format(sch=sch)),
     )
     return "\n\n".join(slices)

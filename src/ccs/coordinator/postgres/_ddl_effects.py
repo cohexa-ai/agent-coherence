@@ -7,7 +7,9 @@ read a record, read the rows a basis names, admit a begin and settle a record.
 
 Every statement here is idempotent: the table is created only when missing and
 each function is created or replaced in place, which keeps its owner and its
-grants. The upgrade from the previous schema version runs this same family."""
+grants. An upgrade creates or replaces these same functions, but an older store
+gets the table from the step to version 2, as that version shipped it
+(:mod:`._upgrade_steps`), so a change to the table needs a step of its own."""
 
 from __future__ import annotations
 

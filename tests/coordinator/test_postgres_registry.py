@@ -38,11 +38,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import provisioning
+from ccs.coordinator.postgres import _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
+from ccs.coordinator.registry_protocol import ForeignWriteDetection, LivenessSweepStore, RegistryBase, SqliteExtended
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -54,7 +54,9 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
+from tests.coordinator.test_postgres_provisioning import _from_each_start, _kept_script
 from tests.test_registry_lock_coverage import (
     POSTGRES_STORELESS_MEMBERS,
     _assert_member_holds_lock,
@@ -362,12 +364,18 @@ _PASSWORD = "pw-read-from-a-file"
 _PLAIN_DSN = "postgresql://ccs@127.0.0.1:1/ccs"
 
 
-def _bind_row(functions_present: bool = True, over_privileged: bool = False, token: str = str(UUID(int=5))) -> tuple:
-    """The bind statement's answer for a store this registry was written for,
-    holding incarnation ``token``, then whether every function it calls
-    resolves and whether the login holds more than the coordinator role, then
-    the server's fsync and synchronous_commit."""
-    return ("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, functions_present, over_privileged, "on", "on")
+def _bind_row(
+    functions_present: bool = True,
+    over_privileged: bool = False,
+    token: str = str(UUID(int=5)),
+    version: int = provisioning.SCHEMA_VERSION,
+) -> tuple:
+    """The bind statement's answer for a store at ``version``, the one this
+    registry was written for unless given, holding incarnation ``token``, then
+    whether every function it calls resolves and whether the login holds more
+    than the coordinator role, then the server's fsync and
+    synchronous_commit."""
+    return ("read committed", 1500, 3500, version, token, functions_present, over_privileged, "on", "on")
 
 
 @dataclass
@@ -410,11 +418,37 @@ def test_the_config_repr_shows_neither_the_dsn_nor_the_password() -> None:
         assert _PASSWORD not in text and "s3cret-password" not in text and _FAKE_DSN not in text
 
 
-def test_a_store_missing_a_function_this_registry_calls_is_refused() -> None:
-    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE) as raised:
-        _bind_probe()._check_session(_ScriptedConnection(row=_bind_row(functions_present=False)))  # noqa: SLF001
-    assert "provision" in str(raised.value)
-    assert "drop" not in str(raised.value).lower()
+def _bind_refusal(**changes) -> str:
+    with pytest.raises(pg_registry.PostgresBindingError) as raised:
+        _bind_probe()._check_session(_ScriptedConnection(row=_bind_row(**changes)))  # noqa: SLF001
+    return str(raised.value)
+
+
+# What rebuilding a store is called: advice to do it would lose the store's id
+# and rows, which the upgrade keeps.
+_REBUILD_RE = re.compile(r"drop|delet|wipe|provision", re.IGNORECASE)
+
+
+def test_a_store_missing_a_function_this_registry_calls_is_sent_to_the_upgrade() -> None:
+    refusal = _bind_refusal(functions_present=False)
+    assert _CATALOG_RULE in refusal
+    assert "render_upgrade_sql" in refusal and "--prepare-for-migration" in refusal
+    assert not _REBUILD_RE.search(refusal)
+
+
+def test_a_store_of_an_earlier_version_is_sent_to_the_upgrade() -> None:
+    refusal = _bind_refusal(version=provisioning.SCHEMA_VERSION - 1)
+    assert f"schema version {provisioning.SCHEMA_VERSION - 1}" in refusal
+    assert "render_upgrade_sql" in refusal and "--prepare-for-migration" in refusal
+    assert not _REBUILD_RE.search(refusal)
+
+
+def test_a_store_of_a_later_version_asks_for_a_newer_package() -> None:
+    """The upgrade script this package renders would refuse that store too."""
+    refusal = _bind_refusal(version=provisioning.SCHEMA_VERSION + 1)
+    assert "a later release upgraded this store: upgrade this package" in refusal
+    assert "render_upgrade_sql" not in refusal
+    assert not _REBUILD_RE.search(refusal)
 
 
 def test_more_privilege_than_the_coordinator_role_is_refused_only_when_required() -> None:
@@ -561,8 +595,9 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read a binding module sends names the binding's tenant, except
-    the bind check, which reads the sentinel's reserved tenant; every function
-    call passes the tenant as its first argument."""
+    the bind check, which reads the sentinel's reserved tenant, and the store's
+    clock, which reads nothing the store keeps; every function call passes the
+    tenant as its first argument."""
     constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
     statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
     calls = {f"{module}.{name}": value for module, name, value in constants if name.startswith("_CALL_")}
@@ -570,6 +605,9 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
     for where, (name, sql) in statements.items():
         if name == "_SQL_BIND_CHECK":
             assert "tenant_id = %s" in sql
+            continue
+        if name == "_SQL_STORE_CLOCK":
+            assert sql == f"SELECT {_vocab._STORE_CLOCK_SQL}"  # noqa: SLF001 - the vocabulary's own fragment
             continue
         assert re.search(r"\btenant_id = %s", sql), where
     for where, sql in calls.items():
@@ -636,7 +674,10 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
 
 @pytest.mark.parametrize(
     "member",
-    sorted(set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS),
+    sorted(
+        set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS
+        | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
+    ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
     reg = _unbound()
@@ -727,7 +768,7 @@ def _seed_state(cur, artifact: UUID, agent: UUID, columns: dict[str, object], te
 
 
 def _backend_pid(reg: PostgresArtifactRegistry) -> int:
-    return reg._conn.info.backend_pid  # noqa: SLF001 - the test terminates exactly this backend
+    return reg._conn.info.backend_pid  # noqa: SLF001 - the test terminates or watches exactly this backend
 
 
 @pytest.mark.real_substrate
@@ -750,47 +791,67 @@ def test_bind_refuses_a_schema_of_another_version(store) -> None:
         store.registry()
 
 
-@pytest.mark.real_substrate
-def test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it(store) -> None:
-    """A store the previous release provisioned is refused at bind, and the
-    refusal names the upgrade, never a rebuild; once upgraded it binds and
-    admits an effect record."""
-    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
-    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
-    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
-
+def _recreate_at(store, version: int) -> str:
+    """The store provisioned afresh by the script kept for ``version``; the id
+    it was given."""
     with store.owner() as conn:
         conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
-        conn.execute(_version_1_script(_SCHEMA))
-    with pytest.raises(PostgresBindingError, match="render_upgrade_sql") as refused:
-        store.registry()
-    assert not re.search(r"drop|delet|wipe|provision", str(refused.value), re.IGNORECASE)
+        conn.execute(_kept_script(version, _SCHEMA))
+        return _stored_incarnation(conn)
 
+
+def _stored_incarnation(conn) -> str:
+    (token,) = conn.execute(
+        f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
+        (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID),
+    ).fetchone()
+    return UUID(token).hex
+
+
+def _apply_upgrade(store) -> None:
     with store.owner() as conn:
         conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+
+
+@pytest.mark.real_substrate
+@_from_each_start
+def test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it(store, start: int) -> None:
+    """A store at an earlier version is refused at bind, and the refusal names
+    the upgrade; once upgraded it binds and admits an effect record."""
+    from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
+    from ccs.core.types import EffectBeginAdmitted  # noqa: PLC0415
+
+    _recreate_at(store, start)
+    with pytest.raises(PostgresBindingError, match="render_upgrade_sql"):
+        store.registry()
+
+    _apply_upgrade(store)
     assert isinstance(_effect_begin(store.registry(), key="after-the-upgrade"), EffectBeginAdmitted)
 
 
 @pytest.mark.real_substrate
-def test_an_upgrade_keeps_the_stores_incarnation_id(store) -> None:
-    """An upgraded store is the same store: the id the previous release's
-    store carried is the one the binding reports once it is upgraded, so a
+@_from_each_start
+def test_an_upgrade_keeps_the_stores_incarnation_id(store, start: int) -> None:
+    """An upgraded store is the same store: the id it carried at the earlier
+    version is the one the binding reports once it is upgraded, so a
     workspace pinned before the upgrade still starts on it."""
-    from tests.coordinator.test_postgres_provisioning import _version_1_script  # noqa: PLC0415
+    incarnation = _recreate_at(store, start)
+    _apply_upgrade(store)
+    assert store.registry().store_incarnation == incarnation
 
+
+@pytest.mark.real_substrate
+def test_a_store_that_lost_a_function_binds_again_after_the_upgrade(store) -> None:
+    """A store at the current version that lacks a function is refused at
+    bind; the script the refusal names restores it and keeps the store's id."""
     with store.owner() as conn:
-        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
-        conn.execute(_version_1_script(_SCHEMA))
-        (token,) = conn.execute(
-            f"SELECT commit_token FROM {_SCHEMA}.artifacts WHERE tenant_id = %s AND artifact_id = %s",
-            (provisioning.SENTINEL_TENANT_ID, provisioning.STORE_INCARNATION_ARTIFACT_ID),
-        ).fetchone()
-        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
-    registry = store.registry()
-    try:
-        assert registry.store_incarnation == UUID(token).hex
-    finally:
-        registry.close()
+        incarnation = _stored_incarnation(conn)
+        conn.execute(f"DROP FUNCTION {_signature_of(_SCHEMA, 'record_foreign_write')}")
+    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE):
+        store.registry()
+
+    _apply_upgrade(store)
+    assert store.registry().store_incarnation == incarnation
 
 
 @pytest.mark.real_substrate
@@ -1484,14 +1545,14 @@ def _owner_generation(cur, artifact: UUID) -> int:
 
 
 @pytest.mark.real_substrate
-def test_an_acquire_captures_the_owner_generation_and_records_the_tick(store) -> None:
+def test_an_acquire_captures_the_owner_generation_and_stamps_the_grant(store) -> None:
     artifact, agent = uuid4(), uuid4()
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact, version=3, owner_generation=2)
     reg = store.registry()
     reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=11)
     with store.owner() as conn, conn.cursor() as cur:
-        assert _agent(cur, artifact, agent) == ("EXCLUSIVE", 2, 11, None, None, 3, None, None)
+        assert _agent(cur, artifact, agent) == ("EXCLUSIVE", 2, stamped(reg, 11), None, None, 3, None, None)
         assert _owner_generation(cur, artifact) == 2
 
 
@@ -1522,10 +1583,10 @@ def test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it(store)
     reg = store.registry()
     reg.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="write", tick=1)
     reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="reclaim_max_hold", tick=7)
-    assert reg.get_last_reclamation(agent, artifact) == ("reclaim_max_hold", 7)
+    assert reg.get_last_reclamation(agent, artifact) == ("reclaim_max_hold", stamped(reg, 7))
     reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=9)
     assert reg.get_last_reclamation(agent, artifact) is None
-    assert reg.granted_at_tick(agent, artifact) == 9
+    assert reg.granted_at_tick(agent, artifact) == stamped(reg, 9)
 
 
 @pytest.mark.real_substrate
@@ -1579,7 +1640,10 @@ def test_a_second_writer_is_refused_naming_the_holder(store) -> None:
         assert raised.value.holder_agent_id == holder
     with store.owner() as conn, conn.cursor() as cur:
         assert _rows(cur, artifact) == before
-    # The holder's own moves between MODIFIED and EXCLUSIVE are not refused.
+    # The holder's own moves between MODIFIED and EXCLUSIVE are not refused,
+    # and they leave the time it was granted, here moved back to tell them apart.
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"UPDATE {_SCHEMA}.agent_states SET granted_at_tick = 1 WHERE artifact_id = %s", (artifact.hex,))
     reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=3)
     reg.set_agent_state(artifact, holder, MESIState.MODIFIED, trigger="write", tick=4)
     assert reg.granted_at_tick(holder, artifact) == 1
@@ -1626,7 +1690,7 @@ def test_transients_mark_create_and_clear(store) -> None:
     reg.set_agent_transient(artifact, agent, TransientState.IED, entered_tick=4)
     assert reg.get_agent_state(artifact, agent) is MESIState.INVALID
     assert (reg.get_agent_transient(artifact, agent), reg.get_transient_tick(artifact, agent)) == (
-        TransientState.IED, 4,
+        TransientState.IED, stamped(reg, 4),
     )
     reg.clear_agent_transient(artifact, agent)
     assert reg.get_agent_transient(artifact, agent) is None
@@ -3774,23 +3838,24 @@ def test_principals_stay_inside_the_tenant(store) -> None:
 
 
 @pytest.mark.real_substrate
-def test_a_heartbeat_stores_the_callers_tick_not_the_server_clock(store) -> None:
-    """The tick kept is the one the caller sent, in the caller's clock: a tick
-    far behind the server's clock, then one far ahead of it, reads back
-    exactly, through the binding and in the table."""
-    reg = store.registry()
-    agent, far_ahead = uuid4(), 4_000_000_000_000
-
-    reg.record_heartbeat(agent, 1_000)
-    assert reg.last_heartbeat_tick(agent) == 1_000
-    reg.record_heartbeat(agent, far_ahead)
+def test_a_heartbeat_stores_the_stores_clock_whatever_tick_is_sent(store) -> None:
+    """A tick far behind the store's clock, then one far ahead of it, each
+    store the store's own time, read back alike through the binding and in the
+    table. A stamp left ahead of the clock is replaced too, so one written
+    from another clock never keeps an agent alive."""
+    reg, agent = store.registry(), uuid4()
 
     with store.owner() as conn:
-        rows = conn.execute(
-            f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
-        ).fetchall()
-    assert rows == [(agent.hex, far_ahead)]
-    assert reg.last_heartbeat_tick(agent) == far_ahead
+        for sent in (1_000, 4_000_000_000_000):
+            before = reg.store_clock()
+            reg.record_heartbeat(agent, sent)
+            after = reg.store_clock()
+            ((name, stamp),) = conn.execute(
+                f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
+            ).fetchall()
+            assert name == agent.hex and before <= stamp <= after, sent
+            assert reg.last_heartbeat_tick(agent) == stamp
+            conn.execute(f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick + 3600")
 
 
 @pytest.mark.real_substrate
@@ -3816,40 +3881,7 @@ def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(stor
     assert len(results) == 1 and isinstance(results[0], ForgetRefused), results
     assert "write grant" in str(results[0])
     assert reg.get_agent_state(artifact, agent) is MESIState.EXCLUSIVE
-    assert reg.granted_at_tick(agent, artifact) == 2
-
-
-@pytest.mark.real_substrate
-def test_a_read_granted_on_a_new_file_while_forget_waits_survives_it(store) -> None:
-    """Declared residual. A forget reads the agent's files once and then takes
-    their anchors. A read granted to the agent on a file it had no row on,
-    landing after that read and before the anchors, is left exactly as it
-    was, SHARED, while the forget removes the row it did read; on the SQLite
-    registry the forget is one transaction and leaves no such row. A write
-    grant landing there would be refused instead: the re-check reads every
-    row of the agent."""
-    reg, peer = store.registry(lock_timeout_ms=30000), store.registry()
-    known, fresh, agent = uuid4(), uuid4(), uuid4()
-    reg.register_artifact(_named(known, "known.md"), "")
-    reg.register_artifact(_named(fresh, "fresh.md"), "")
-    reg.set_agent_state(known, agent, MESIState.SHARED, trigger="fetch", tick=1)
-    results: list[object] = []
-    with _open_transaction(store) as holder:
-        holder.execute(
-            f"UPDATE {_SCHEMA}.anchor SET forced_writes = forced_writes WHERE tenant_id = %s AND artifact_id = %s",
-            (_TENANT, known.hex),
-        )
-        thread = _in_thread(results, lambda: reg.forget_agent(agent))
-        _require_wait(store, reg, thread, "the forget")
-        peer.set_agent_state(fresh, agent, MESIState.SHARED, trigger="fetch", tick=2)
-        with store.owner() as conn, conn.cursor() as cur:
-            granted = _agent(cur, fresh, agent)
-    thread.join(10)
-    assert results == [1]
-    assert granted is not None and granted[0] == "SHARED"
-    with store.owner() as conn, conn.cursor() as cur:
-        assert _agent(cur, known, agent) is None
-        assert _agent(cur, fresh, agent) == granted
+    assert reg.granted_at_tick(agent, artifact) == stamped(reg, 2)
 
 
 # Each liveness function's NULL arms: the call, and its arguments after the
@@ -4505,9 +4537,9 @@ def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) 
 
 
 def _status_rows(reg: PostgresArtifactRegistry, name: str) -> dict[str, UUID]:
-    """Through ``reg``: an artifact a writer holds for writing, granted at
-    tick 5; a second one carrying a transfer record and a reader's row with a
-    reclaim slot; heartbeats for the writer and for an agent with no row."""
+    """Through ``reg``: an artifact a writer holds for writing; a second one
+    carrying a transfer record and a reader's row with a reclaim slot;
+    heartbeats for the writer and for an agent with no row."""
     from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
 
     held, handed = uuid4(), uuid4()
@@ -4570,7 +4602,7 @@ def test_a_status_snapshot_reads_only_its_own_tenant(store) -> None:
     artifacts, states, transfers, reclaims, (granted, heartbeats) = answer
     assert set(artifacts) == {shared} and artifacts[shared]["name"] == "theirs/held.md"
     assert states == {shared: {}}
-    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: 3})
+    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: stamped(theirs, 3)})
     text = repr(answer)
     for leaked in mine.values():
         assert str(leaked) not in text and leaked.hex not in text

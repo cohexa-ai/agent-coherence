@@ -35,6 +35,7 @@ collection never requires the ``coherent-row`` extra.
 
 from __future__ import annotations
 
+from ccs.coordinator.postgres._ddl_liveness import render_liveness_functions
 from ccs.coordinator.postgres.provisioning import (
     _ARBITRATION_ARG_TYPES,
     _HOLDER_STATES_SQL,
@@ -68,6 +69,7 @@ __all__ = [
     "OUTCOME_STALE_READ_GENERATION",
     "OUTCOME_VERSION_MISMATCH",
     "OUTCOME_WIN",
+    "OUT_OF_ANCHOR_SWEEP_FN",
     "PAIR_READ_SQL",
     "PROVISIONING_SQL",
     "READ_AGENT_STATES_SQL",
@@ -78,6 +80,7 @@ __all__ = [
     "SPIKE_TENANT",
     "build_bump_transition_ddl",
     "build_mutant_arbitration_ddl",
+    "build_out_of_anchor_sweep_ddl",
     "render_provisioning_sql",
 ]
 
@@ -110,6 +113,48 @@ def build_mutant_arbitration_ddl(schema: str = SPIKE_SCHEMA) -> str:
         f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;\n"
         f"GRANT EXECUTE ON FUNCTION {sig} TO CURRENT_USER;"
     )
+
+
+OUT_OF_ANCHOR_SWEEP_FN = "sweep_pair_out_of_anchor"
+
+# The production sweep's wait for the anchor, and the comment its transition
+# follows: what the mutant below moves.
+_SWEEP_ANCHOR_WAIT = """\
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+"""
+_SWEEP_TRANSITION = "    -- What each trigger means, from the registry's own trigger sets."
+_SWEEP_BUMP = """\
+    IF v_verdict LIKE 'reclaim%' THEN
+        UPDATE artifacts a SET owner_generation = a.owner_generation + 1
+            WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    END IF;
+"""
+
+
+def build_out_of_anchor_sweep_ddl(schema: str) -> str:
+    """The production ``sweep_pair`` under another name, judging the pair and
+    moving the owner generation before it waits for the anchor instead of
+    after: the sweep two sweepers bump twice. Built from the rendered function,
+    so the two cannot drift."""
+    sch = _validate_identifier(schema)
+    rendered = render_liveness_functions(sch)
+    real = rendered[rendered.index(f"CREATE FUNCTION {sch}.sweep_pair(") :]
+    changes = (
+        (f"{sch}.sweep_pair(", f"{sch}.{OUT_OF_ANCHOR_SWEEP_FN}("),
+        (_SWEEP_ANCHOR_WAIT, ""),
+        (_SWEEP_TRANSITION, f"{_SWEEP_BUMP}{_SWEEP_ANCHOR_WAIT}{_SWEEP_TRANSITION}"),
+        ("('reclaim_heartbeat', true, ", "('reclaim_heartbeat', false, "),
+        ("('reclaim_max_hold', true, ", "('reclaim_max_hold', false, "),
+    )
+    for old, new in changes:
+        if real.count(old) != 1:
+            raise AssertionError(f"the sweep no longer holds exactly one {old!r}")
+        real = real.replace(old, new)
+    return real
 
 
 # --- client-side statements (positional %s params, order in the comment) -----

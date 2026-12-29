@@ -55,6 +55,7 @@ from ccs.core.types import (
 # The registry contract return types (ReclamationSlot / CasResult / CaptureResult)
 # live in the Protocol module (deduplicated there); re-exported here to keep
 # `ccs.coordinator.registry.CasResult` a stable public import path.
+from .backend_contract import R18_LIVENESS_SOURCE
 from .registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
@@ -199,6 +200,9 @@ class ArtifactRegistry:
     :meth:`abort_guard` to hold the lock across the whole sequence -- per-call
     serialization alone cannot make a decision and its write atomic.
     """
+
+    # Its stamps are its callers' ticks. Every backend declares its own.
+    liveness_record = R18_LIVENESS_SOURCE
 
     @contextmanager
     def abort_guard(

@@ -17,8 +17,10 @@ The caller-principal module's ``svc`` fixture and the workspace-registration
 module's ``service`` fixture come with their tests, under the same names, so
 each service is built over this module's registry.
 The conformance kit's scenarios take the factory itself. The liveness-source
-scenario checks that the store keeps the heartbeat tick the caller sent, as
-given, which the binding does as the shipped registries do.
+scenario checks each registry against what its class declares: the SQLite
+registry keeps the tick a caller sent, as given, and the binding stamps the
+store's clock. This module's own tests take a stamp's expected value from
+``_liveness_stamps``, which says which is which apart from those declarations.
 The Postgres arm carries the ``real_substrate`` mark and skips unless
 ``CCS_TEST_PG_DSN`` names an owner DSN and the ``coherent-row`` extra
 (psycopg) is installed. It provisions its own ``ccs_parity_it`` schema for
@@ -204,6 +206,7 @@ import importlib
 import os
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -217,6 +220,7 @@ from ccs.core.states import MESIState
 from ccs.core.types import Artifact, EffectBeginRefused
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
+from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
 from tests.coordinator.test_workspace_registration import service as service  # noqa: F401 - the home module's fixture
 from tests.effect_basis_helpers import BasisInput, current_basis
@@ -457,6 +461,11 @@ class _SqliteArm:
         self._handles.append(handle)
         return handle
 
+    def reopen(self, registry: Any) -> Any:
+        """The same file on a new handle, the first one closed, as after a restart."""
+        registry.close()
+        return self()
+
     def close_all(self) -> None:
         for handle in self._handles:
             handle.close()
@@ -489,6 +498,28 @@ class _PostgresArm:
         handle = PostgresArtifactRegistry(PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT))
         self._handles.append(handle)
         return handle
+
+    def reopen(self, registry: Any) -> Any:
+        """A new handle bound to the same tenant, the first one closed."""
+        registry.close()
+        return self()
+
+    def store_clock_arm(self) -> kit.StoreClockArm:
+        """What lets another process open this store, and a heartbeat be moved
+        back in it as its owner."""
+        from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
+
+        config = PostgresRegistryConfig(dsn=self.dsn, schema=_SCHEMA, tenant=_TENANT)
+        return kit.StoreClockArm(partial(PostgresArtifactRegistry, config), self._set_heartbeat_back)
+
+    def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
+        import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute(
+                f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - %s WHERE tenant_id = %s AND agent = %s",
+                (seconds, _TENANT, agent_id.hex),
+            )
 
     def close_all(self) -> None:
         import psycopg  # noqa: PLC0415 - the live arm needs the extra
@@ -611,7 +642,19 @@ def test_fenced_persist_raise_pair_comes_from_the_decision_snapshot(registry_fac
 
 
 def test_declared_liveness_source_matches_contract(registry_factory: Any) -> None:
-    kit.assert_declared_liveness_source_matches_contract(registry_factory)
+    reopened = kit.assert_declared_liveness_source_matches_contract(registry_factory)
+    assert reopened is kit.ReopenCheck.STAMPS_KEPT
+
+
+@pytest.mark.real_substrate
+def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
+    """The kit's own scenario for a store that keeps the time, on the shipped
+    backend that has one."""
+    factory = _postgres_arm()
+    try:
+        kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+    finally:
+        factory.close_all()
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------
@@ -683,9 +726,10 @@ def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_ver
     assert _record_first(registry, artifact_id, reader) == (False, None)
 
 
-def test_a_heartbeat_keeps_the_highest_tick_sent(registry: Any) -> None:
-    """A later, lower tick leaves the higher one in place, a higher one
-    replaces it, and an agent that never sent one reads ``None``.
+def test_a_late_heartbeat_never_moves_the_stamp_back(registry: Any) -> None:
+    """A later, lower tick leaves the stamp where it was, a higher one moves
+    it on, and an agent that never sent one reads ``None``. A store that keeps
+    the time stamps its own clock whatever the tick.
 
     Prevents a heartbeat sent late, or from a caller whose clock runs behind,
     dragging a live holder's tick back toward reclaim."""
@@ -693,10 +737,10 @@ def test_a_heartbeat_keeps_the_highest_tick_sent(registry: Any) -> None:
 
     registry.record_heartbeat(agent, 9)
     registry.record_heartbeat(agent, 4)
-    assert registry.last_heartbeat_tick(agent) == 9
+    assert registry.last_heartbeat_tick(agent) == stamped(registry, 9)
 
     registry.record_heartbeat(agent, 12)
-    assert registry.last_heartbeat_tick(agent) == 12
+    assert registry.last_heartbeat_tick(agent) == stamped(registry, 12)
     assert registry.last_heartbeat_tick(uuid4()) is None
 
 
@@ -714,7 +758,7 @@ def test_a_reclamation_record_lands_on_a_present_row_and_a_missing_pair_is_a_no_
     registry.record_last_reclamation(stranger, artifact_id, "reclaim_heartbeat", 8)
     registry.record_last_reclamation(agent, uuid4(), "reclaim_heartbeat", 9)
 
-    assert registry.get_last_reclamation(agent, artifact_id) == ("reclaim_heartbeat", 7)
+    assert registry.get_last_reclamation(agent, artifact_id) == ("reclaim_heartbeat", stamped(registry, 7))
     assert registry.get_agent_state(artifact_id, agent) == MESIState.SHARED
     assert registry.get_last_reclamation(stranger, artifact_id) is None
     assert registry.get_agent_state(artifact_id, stranger) is None
@@ -931,10 +975,10 @@ def test_last_writer_for_names_the_last_committer(registry: Any) -> None:
 @dataclass(frozen=True)
 class _StatusScene:
     """The rows the status-snapshot tests seed: a writer holds ``held`` for
-    writing, granted at tick 5, with its heartbeat at 11; a reader holds
+    writing, granted with tick 5, with a heartbeat sent at 11; a reader holds
     ``read`` with a reclaim slot; ``handed`` carries a transfer record;
-    ``committed`` has a writer on record; an idle agent has a heartbeat at 13
-    and no row."""
+    ``committed`` has a writer on record; an idle agent has a heartbeat sent at
+    13 and no row."""
 
     held: UUID
     read: UUID
@@ -988,9 +1032,10 @@ def _expected_snapshot(registry: Any, scene: _StatusScene, flags: tuple[bool, bo
     if transfers or reclamations or grant_detail:
         answer.append({scene.handed: registry.get_transfer_record(scene.handed)} if transfers else {})
     if reclamations or grant_detail:
-        answer.append({scene.read: {scene.reader: ("reclaim_heartbeat", 7)}} if reclamations else {})
+        answer.append({scene.read: {scene.reader: ("reclaim_heartbeat", stamped(registry, 7))}} if reclamations else {})
     if grant_detail:
-        answer.append(({scene.held: {scene.writer: 5}}, {scene.writer: 11, scene.idle: 13}))
+        heartbeats = {scene.writer: stamped(registry, 11), scene.idle: stamped(registry, 13)}
+        answer.append(({scene.held: {scene.writer: stamped(registry, 5)}}, heartbeats))
     return tuple(answer)
 
 

@@ -38,6 +38,13 @@ from ccs.testing.backend_conformance.kit import (
     SqliteFactory,
 )
 
+# What the kit can say about each arm's stamps across a reopen: an in-memory
+# store has nothing to open again.
+_REOPEN = {
+    "in_memory": kit.ReopenCheck.NOT_APPLICABLE,
+    "sqlite": kit.ReopenCheck.STAMPS_KEPT,
+}
+
 # Arm id → (factory builder, declared restart disposition). The declaration is
 # the arm's HONEST tier statement: sqlite re-homes session_meta/pins durably
 # (SURVIVES); in-memory is process-scoped (LOST — NOT a Tier-1/HA claim).
@@ -157,12 +164,13 @@ def test_capture_never_mixes_a_batch(factory: RegistryFactory) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R18 — declared liveness source matches the Unit-4 contract + observed behavior.
+# R18 — declared liveness source matches the contract + observed behavior.
 # ---------------------------------------------------------------------------
 
 
-def test_declared_liveness_source_matches_contract(factory: RegistryFactory) -> None:
-    kit.assert_declared_liveness_source_matches_contract(factory)
+def test_declared_liveness_source_matches_contract(factory: RegistryFactory, request: pytest.FixtureRequest) -> None:
+    reopened = kit.assert_declared_liveness_source_matches_contract(factory)
+    assert reopened is _REOPEN[request.node.callspec.params["factory"]]
 
 
 # ---------------------------------------------------------------------------
