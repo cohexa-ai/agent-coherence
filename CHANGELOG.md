@@ -190,10 +190,12 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   each file, and stop after a fourth refused round. The hold on a file with no
   recorded content (`content_claim_absent`) keeps its own procedure, which goes
   first when several files were refused, since it ends by reading every input
-  again. Both also say to settle `rejected` an effect key begun for the action
-  and never fired. The server instructions and the begin, settle and gate descriptions now
-  say never to fire under a key you settled after `durable` `true`, which could
-  send the effect a second time beside an agent on the next retry key.
+  again, and now says how to clear a refused read of another file, which it
+  used to answer by starting over without end. Both also say to settle
+  `rejected` an effect key begun for the action and never fired. The server
+  instructions and the begin, settle and gate descriptions now say never to fire
+  under a key you settled after `durable` `true`, which could send the effect a
+  second time beside an agent on the next retry key.
   `effect_reconciler_only` now says not to fire the effect under any key until
   the key is settled. The
   `missing_comparand` refusal names the cases a `swg_reacquire` does not clear,
@@ -206,7 +208,10 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   said so. When the coordinator is gone, `coordinator_unavailable` from every
   tool but `swg_effect_settle` now tells the agent to settle first each key
   whose outcome it knows, which a coordinator that was only slow still records,
-  and to name the others in its report. A refused session (`recover:
+  and to name the others in its report. It then asks `swg_status`: when the
+  coordinator answers there, it was only slow, no restart is needed, and after a
+  `swg_write` the agent releases the path, whose write grant no restart gives
+  back. A refused session (`recover:
   restart_session`) now carries a `next_step` with the same report, from every
   tool that can answer it. `effect_not_owner` says what to do when the key is
   already settled, when it is not, and when the server restarted.
@@ -230,7 +235,13 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   its `registration` is refused. The refusal named only an input that moved or
   that had no `owner_generation`. Its `next_step`, the tool's description and
   the guide now name this cause too, and the `next_step` says to pass the
-  `registration` the last read returned.
+  `registration` the last read returned. The `next_step` also stops an agent
+  whose inputs keep moving after a fourth refused begin of the key.
+- **`effect_input_invalid` from `swg_effect_begin` says not to shorten a retry
+  key.** Its `next_step` told an agent to fix the input and send the call again.
+  For a retry key over 255 bytes, or a key the agent was given, that made
+  another key, whose begin is admitted, so the effect could run under two keys.
+  It now says to report such a key and not to fire.
 - **`swg_effect_begin` refuses an input with no `owner_generation`.** For
   about 5 seconds after a session's own commit, and at any time on a tracked file
   outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of

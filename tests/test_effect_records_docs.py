@@ -528,7 +528,8 @@ _BASIS_STALE_ROW = (
     "again with what that read returned, its `registration` included, never with a number from an earlier read. When a read returns `owner_generation` `null`, as one of a managed file can after a "
     "peer's commit, which reading again does not clear, call `swg_reacquire` on that path, then `swg_read` every "
     "input. If it stays `null` after two more tries, or the file was deleted, do not fire, and report the key and "
-    "the path. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its "
+    "the path. When a begin of the key is refused this way a fourth time, stop too, and report the key and the "
+    "inputs that keep moving. A tracked file outside `SWG_MANAGED` that was edited outside the coordinator stays `null` until its "
     "content is committed through the coordinator or the edit is undone |"
 )
 
@@ -615,7 +616,28 @@ _GATE_STALE_ROW = (
 )
 
 
-@pytest.mark.parametrize("row", [_MISMATCH_ROW, _NOT_OWNER_ROW, _GATE_STALE_ROW], ids=["mismatch", "owner", "gate"])
+_GATE_UNRECORDED_ROW = (
+    "| `stale_view`, `reacquire`, with `hold_cause` `content_claim_absent` | `swg_gate` | do not take the external "
+    "action: the coordinator records no content for the file, your `swg_read` could not record it, and reading it "
+    "again or a `swg_reacquire` alone does not change that. When `swg_gate` refused other files too, follow this row "
+    "before theirs: it ends by reading every file again. Call `swg_status` first. If it shows the file `held_by` "
+    "`another_agent`, an edit of it is open and its commit records the content: do not write the file, which would "
+    "take it from that edit; wait about a minute, `swg_reacquire`, read and gate again, and report it if the hold is "
+    "still there after 30 minutes. If no other agent holds it: `swg_reacquire`, check that what it returns is what "
+    "the file should hold, `swg_write` exactly that once and `swg_release` the path, then `swg_read` every file "
+    "decided from, decide again and gate each file again, and act only when every one answers `proceed`. If the read "
+    "of this file is still refused after about a minute, start again from the `swg_status`. If the read of another "
+    "file is, `swg_reacquire` that file, `swg_write` what it returns, or your change merged into it, and `swg_read` "
+    "every file again. When no file is at a path any more, do not take the action, and report it. If the content is "
+    "wrong, if you cannot tell, if you may not write the file, or if you cannot send its whole content back "
+    "unchanged, stop and report it. An effect key begun for the action and not fired is settled as in the row above |"
+)
+
+
+@pytest.mark.parametrize(
+    "row", [_MISMATCH_ROW, _NOT_OWNER_ROW, _GATE_STALE_ROW, _GATE_UNRECORDED_ROW],
+    ids=["mismatch", "owner", "gate", "gate-unrecorded"],
+)
 def test_the_guide_gives_each_stop_its_end(guide: str, row: str) -> None:
     """A stop with no end leaves allowed work undone for good, and one that
     leaves out who decides sends two agents under two keys."""
@@ -628,8 +650,10 @@ def test_the_guide_says_what_a_restart_does_to_open_effect_keys(guide: str) -> N
     assert (
         "Before that report, unless the refused call was itself a `swg_effect_settle`, the agent settles once each "
         "effect key it began whose outcome it knows and that no other caller of the server may hold: a coordinator "
-        "that was only slow still records it, and when the last of those settles is answered no restart is needed "
-        "for it, which the agent reports instead. Nothing is fired under a key settled after a begin "
+        "that was only slow still records it. Then, with a key to settle or without one, it calls `swg_status`: when "
+        "that answers `coordinator` `on` and a `per_path` that is not `null`, the coordinator was only slow and no "
+        "restart is needed for it, which the agent reports instead; after a `swg_write` it also calls `swg_release` "
+        "on the path last, since the write may have taken its write grant. Nothing is fired under a key settled after a begin "
         "that answered `durable` `true`."
     ) in text
     assert (

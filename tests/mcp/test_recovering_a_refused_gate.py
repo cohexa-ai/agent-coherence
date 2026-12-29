@@ -168,6 +168,14 @@ def test_a_plain_write_of_another_file_leaves_the_reads(
 # --- a round that refuses two files for different causes ----------------------
 
 
+def _leave_unrecorded(workspace: Path, rel: str) -> None:
+    """An edit that starts and ends without a commit takes the content's record."""
+    endpoint, edit = resolve_endpoint(workspace), {"session_id": str(uuid4()), "path": rel}
+    assert coordinator_post(endpoint, "/hooks/pre-edit", edit)["ok"] is True
+    ended = coordinator_post(endpoint, "/hooks/post-edit", {**edit, "content_hash": None, "success": False})
+    assert ended["ok"] is True
+
+
 def test_a_round_with_a_file_with_no_recorded_content_ends_when_that_files_step_goes_first(
     connect: Callable[[], CoherentVolume], config: SessionConfig, workspace: Path
 ) -> None:
@@ -176,10 +184,7 @@ def test_a_round_with_a_file_with_no_recorded_content_ends_when_that_files_step_
     other, whose first act is to read every file: that alone leaves the first
     file held, and the first one's step ends with both read again."""
     server = connect()
-    endpoint, failed = resolve_endpoint(workspace), {"session_id": str(uuid4()), "path": _FIRST}
-    assert coordinator_post(endpoint, "/hooks/pre-edit", failed)["ok"] is True  # an edit that ends without a commit
-    ended = coordinator_post(endpoint, "/hooks/post-edit", {**failed, "content_hash": None, "success": False})
-    assert ended["ok"] is True
+    _leave_unrecorded(workspace, _FIRST)
     second = _read(server, config, _SECOND)
     _do_reacquire(server, config, _FIRST)
     first = _read(server, config, _FIRST)
@@ -199,6 +204,35 @@ def test_a_round_with_a_file_with_no_recorded_content_ends_when_that_files_step_
     held = _do_reacquire(server, config, _FIRST).structuredContent["content"]
     assert _do_write(server, config, _FIRST, held).isError is False
     assert _do_release(server, config, _FIRST).isError is False
+    first, second = _read(server, config, _FIRST), _read(server, config, _SECOND)
+    assert [_gate(server, config, _FIRST, first), _gate(server, config, _SECOND, second)] == ["proceed", "proceed"]
+
+
+def _write_back(vol: CoherentVolume, config: SessionConfig, rel: str) -> None:
+    held = _do_reacquire(vol, config, rel).structuredContent["content"]
+    assert _do_write(vol, config, rel, held).isError is False
+
+
+def test_a_round_with_a_file_edited_outside_ends_when_the_first_step_records_that_file_too(
+    connect: Callable[[], CoherentVolume], config: SessionConfig, workspace: Path
+) -> None:
+    """Recording the first file does not clear the other's refused read, however
+    often it is done, so the step that goes first names the write that does."""
+    server = connect()
+    _leave_unrecorded(workspace, _FIRST)
+    first, second = _read(server, config, _FIRST), _read(server, config, _SECOND)
+    (workspace / _SECOND).write_text("edited outside\n")
+    refused = _do_gate(server, config, _FIRST, *first).structuredContent
+    assert refused["hold_cause"] == "content_claim_absent"
+    assert _gate(server, config, _SECOND, second) != "proceed"
+
+    for _pass in range(2):
+        _write_back(server, config, _FIRST)
+        assert _do_release(server, config, _FIRST).isError is False
+        assert _do_read(server, config, _SECOND).structuredContent["reason"] == "stale_view"
+
+    assert "If the read of another file is, swg_reacquire that file, swg_write what it returns" in refused["next_step"]
+    _write_back(server, config, _SECOND)
     first, second = _read(server, config, _FIRST), _read(server, config, _SECOND)
     assert [_gate(server, config, _FIRST, first), _gate(server, config, _SECOND, second)] == ["proceed", "proceed"]
 
@@ -356,7 +390,7 @@ def test_a_settle_sent_after_a_read_that_timed_out_is_recorded_and_the_server_wo
     connect: Callable[[], CoherentVolume], config: SessionConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``coordinator_unavailable`` can be a coordinator that was slow once. A
-    settle sent then lands, and its answer is how the agent learns that no
+    settle sent then lands, and ``swg_status`` is how the agent learns that no
     restart is needed; a restart would strand the other callers' keys."""
     server = connect()
     assert _begin(server, config, _KEY, "charge 100") == "unknown"
@@ -377,7 +411,53 @@ def test_a_settle_sent_after_a_read_that_timed_out_is_recorded_and_the_server_wo
     assert "call swg_effect_settle once for each effect key" in refused["next_step"]
     assert "the coordinator was only slow: report that, and that no restart is needed" in refused["next_step"]
     assert settled["state"] == "confirmed"
+    status = _do_status(server, config).structuredContent
+    assert (status["coordinator"], status["per_path"] is None) == ("on", False)
     assert _do_read(server, config, _FIRST).isError is False
+
+
+def test_a_coordinator_that_is_gone_does_not_answer_the_status_as_a_slow_one_does(
+    connect: Callable[[], CoherentVolume], config: SessionConfig, workspace: Path
+) -> None:
+    server = connect()
+    _read(server, config, _FIRST)
+    stop_coordinator(workspace)
+
+    assert _do_read(server, config, _FIRST).structuredContent["reason"] == "coordinator_unavailable"
+    assert _do_status(server, config).structuredContent["coordinator"] == "unknown"
+
+
+def test_a_write_that_timed_out_can_hold_the_path_until_it_is_released(
+    workspace: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The coordinator took the grant and its answer was lost. No restart is
+    reported after a slow coordinator, so nothing else gives the grant back."""
+    refuse = SessionConfig(root=workspace.resolve(), managed=("data/**",), on_held="refuse")
+    server, peer = (
+        CoherentVolume(workspace, managed=refuse.managed, on_error="strict", on_held="refuse", config=fast_cfg)
+        for _ in range(2)
+    )
+    _read(server, refuse, _FIRST)
+    real_post = coherent_volume_module._coordinator_post
+    lost = iter([True])
+
+    def post(endpoint: object, path: str, payload: dict, **kwargs: object) -> object:
+        answer = real_post(endpoint, path, payload, **kwargs)
+        if path == "/hooks/pre-edit" and next(lost, False):
+            raise CoordinatorUnavailable("timed out")
+        return answer
+
+    monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+
+    refused = _do_write(server, refuse, _FIRST, "mine\n").structuredContent
+    _do_reacquire(peer, refuse, _FIRST)
+    blocked = _do_write(peer, refuse, _FIRST, "theirs\n").structuredContent
+    assert (refused["reason"], blocked["reason"]) == ("coordinator_unavailable", "other_holder")
+    assert "call swg_release on this path last, before you report" in refused["next_step"]
+
+    assert _do_release(server, refuse, _FIRST).isError is False
+    _do_reacquire(peer, refuse, _FIRST)
+    assert _do_write(peer, refuse, _FIRST, "theirs\n").isError is False
 
 
 def test_a_restarted_server_cannot_settle_the_key_and_is_told_who_can(

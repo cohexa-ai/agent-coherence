@@ -171,15 +171,18 @@ COORDINATOR_UNREACHABLE_NEXT_STEP = (
 # settle tool's own refusal only reports: one that ordered another settle would
 # send the agent round again for the same key. The settle is for admitted keys
 # alone: one of a key with no record answers effect_not_found, whose step
-# forbids a begin that would still be admitted.
+# forbids a begin that would still be admitted. The status, and no settle's
+# answer, says whether the coordinator was only slow, since an agent may have
+# no key to settle. A null per_path is a coordinator that answers and cannot
+# read its store, which no call here gets past.
 _SETTLE_BEFORE_THE_RESTART = (
     " Before you report, call swg_effect_settle once for each effect key whose begin here was "
     "admitted and that you have not settled, if you know its outcome and no other caller of this "
     "server may hold it: a coordinator that was only slow still records it, and one that is gone "
-    "changes nothing. If the last of those settles is answered with the key's state, or that the "
-    "key has no record, the coordinator was only slow: report that, and that no restart is needed "
-    "for it, since a restart would strand the other callers' keys. Never fire under a key you "
-    "settled after durable=true."
+    "changes nothing. Then, with a key to settle or without one, call swg_status: if it answers "
+    "coordinator=on and a per_path that is not null, the coordinator was only slow: report that, "
+    "and that no restart is needed for it, since a restart would strand the other callers' keys. "
+    "Never fire under a key you settled after durable=true."
 )
 _KEYS_A_RESTART_STRANDS = (
     " The restarted server cannot settle an effect key this one began: name in the report each key "
@@ -785,8 +788,9 @@ def handoff_deny_result(exc: BaseException, verb: str) -> CallToolResult:
 # for each library method a detail names, never the method.
 
 # Each swg_write row here after which a write grant may still stand closes with
-# this, except the row for a coordinator that is gone, which no release can
-# reach: that row says the grant stands until the coordinator takes it back.
+# this, except the row for a coordinator that is gone: a release reaches only
+# one that was slow, so that row asks for it there, and says that otherwise the
+# grant stands until the coordinator takes it back.
 # The caller-principal refusals keep the answers every tool gives.
 # It is safe on each row that carries it: a release of a path with no recorded
 # grant sends nothing (measured).
@@ -826,9 +830,13 @@ WRITE_ANSWERED_UNUSABLE_NEXT_STEP = (
 
 # The coordinator is gone. A commit that never left put its bytes on disk
 # unrecorded, and its detail names the write that records them; a grant this
-# run took stands until the coordinator takes it back.
+# run took stands until the coordinator takes it back. When it was only slow,
+# no restart is reported, and only a release gives that grant back: last, as
+# the write that records the bytes takes the grant again.
 WRITE_GONE_NEXT_STEP = (
-    COORDINATOR_GONE_NEXT_STEP + " If the detail says this write's bytes are on "
+    COORDINATOR_GONE_NEXT_STEP + " If swg_status showed that the coordinator was only slow, "
+    "call swg_release on this path last, before you report: this write may have taken its "
+    "write grant, which no restart then gives back. If the detail says this write's bytes are on "
     "disk, then once the server is back call swg_reacquire on the path first and compare "
     "the bytes it returns with the ones this write sent. If they differ, another agent "
     "has written the path since: rebuild your change from the returned bytes and "
@@ -1128,6 +1136,8 @@ def read_deny_result(exc: BaseException) -> CallToolResult:
 # file was reported by nothing. When the step above came for another file in the
 # same round, this one goes first: that one opens with "do not start with
 # swg_reacquire", which this one needs, and both end by reading every file.
+# A read of another file that stays refused is cleared here, by name: that
+# read's own step yields to any step that names swg_status, as this one does.
 GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "Do not take the external action: the coordinator records no content for this file, so nothing "
     "confirms it is unchanged. Reading it again, or swg_reacquire alone, does not change that; one "
@@ -1142,8 +1152,11 @@ GATE_CONTENT_NOT_RECORDED_NEXT_STEP = (
     "whole content back unchanged, stop and report it to your user or host. Otherwise swg_write "
     "exactly what it returned, once, and swg_release the path. Then swg_read every file you "
     "decided from, decide again, and call swg_gate on each with the values that read returned; act "
-    "only when every one answers proceed. If one of these reads is still refused after about a "
-    "minute, start again from the swg_status." + _SETTLE_AN_UNFIRED_KEY
+    "only when every one answers proceed. If the read of this file is still refused after about a "
+    "minute, start again from the swg_status. If the read of another file is, swg_reacquire that "
+    "file, swg_write what it returns, or your change merged into it, and swg_read every file again. "
+    "If a read is refused with no next_step (file_not_found: no file is at that path), do not take "
+    "the action, and report it." + _SETTLE_AN_UNFIRED_KEY
 )
 
 
@@ -1398,7 +1411,8 @@ EFFECT_BASIS_STALE_NEXT_STEP = (
     "null, repeat from the swg_reacquire at most twice more. If it is null after that, or a read "
     "is refused with no next_step (file_not_found: no file is at that path) or refused again after "
     "you followed its next_step, stop: do not fire, and report the key and that path to your user "
-    "or host."
+    "or host. If a begin of this key is refused with this step a fourth time, stop too: do not "
+    "fire, and report the key and the inputs that keep moving."
 )
 # Settle is the only effect call that answers effect_not_found, and an agent
 # settles after it fired: a record lost since its begin (a durable=false record
@@ -1442,10 +1456,14 @@ EFFECT_ALREADY_SETTLED_NEXT_STEP = (
     "it is not, do not settle again: report the key to your user or host."
 )
 EFFECT_FIX_INPUT_RECOVER = "fix_input"
+# A key is named by its effect: a shortened one is another key, whose begin is
+# admitted beside the first. An agent sent to a retry key by a refused gate may
+# have read no other text that says so.
 EFFECT_INPUT_INVALID_NEXT_STEP = (
     "Nothing was recorded: the input this answer names is outside its bounds. Fix that input "
-    "and send the call again. Fire the effect only when a begin answers state unknown and "
-    "durable=true and you have not fired it yet."
+    "and send the call again, except a key that is a retry key (/2, /3) or one you were given: "
+    "do not change that key, do not fire, and report it to your user or host. Fire the effect "
+    "only when a begin answers state unknown and durable=true and you have not fired it yet."
 )
 # A basis input swg_read returned at version 0. The bounds row says to fix the
 # input, but no other version is true of it, and a begin without it is admitted

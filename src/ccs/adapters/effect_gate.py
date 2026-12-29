@@ -186,7 +186,7 @@ def gate(
             reach the coordinator), or the coordinator records no content for
             the file. The effect did not run.
             Recover via ``volume.reacquire(path)`` then re-decide, except in
-            two cases. When its ``reason`` is ``split_pair``, as it usually is
+            the cases below. When its ``reason`` is ``split_pair``, as it usually is
             while a peer's commit still reaches disk, call ``gate()`` again for
             up to about a minute, the commit-landing bound, with no
             ``reacquire()``, which drops every hold and can return the old
@@ -201,7 +201,15 @@ def gate(
             EXCLUSIVE or MODIFIED, wait and gate again: that edit's commit
             records it, and a ``write()`` would take the file from it.
             Otherwise ``volume.reacquire(path)``, check that the bytes are what
-            the file should hold, ``write()`` them once, then re-decide.
+            the file should hold, ``write()`` them once, then re-decide. When
+            its ``hold_cause`` is ``generation_unconfirmed``, reacquire and
+            re-decide for up to about a minute only, since a peer's commit
+            still landing clears by itself. If it outlasts that, the file may
+            have been changed outside the coordinator: check the bytes
+            ``volume.reacquire(path)`` returns, ``write()`` them once, then
+            re-decide. If it still holds, the coordinator does not report what
+            the gate needs: restart it on the current version, or report it
+            when it is the Claude Code plugin's own.
             With a key, a HOLD this gate raised carries
             ``key_state``, one of :data:`~ccs.core.exceptions.KEY_STATES`, and
             ``begin_outcome``, the begin's answer when one was sent; a

@@ -507,6 +507,7 @@ def test_a_basis_link_that_loops_is_the_invalid_path_answer_not_an_untyped_error
 
     body = refused.structuredContent
     assert (body["reason"], body["recover"]) == ("invalid_path", "fix_path")
+    assert body["detail"].startswith("basis path 'data/loop.md': ")
     assert str(workspace) not in body["detail"]
     assert vol.get_effect_record(KEY) is None
 
@@ -856,13 +857,13 @@ def test_a_basis_path_outside_the_workspace_is_the_invalid_path_answer_every_too
     assert vol.get_effect_record(KEY) is None
 
 
-_LONG_FOLDER = "data/" + "a" * 220
+_LONG_FOLDER = "data/\n" + "a" * 220
 
 
 @pytest.mark.parametrize("path, names", [
     ("../x.md", "basis path '../x.md': path "),
     ("data/a\nb.md", "basis path 'data/a\\nb.md': path "),
-    (f"{_LONG_FOLDER}/../x.md", f"basis member 1 (counted from 0), whose path starts with '{_LONG_FOLDER[:200]}': path "),
+    (f"{_LONG_FOLDER}/../x.md", f"basis member 1 (counted from 0), whose path starts with {_LONG_FOLDER[:200]!r}: path "),
 ], ids=["short", "escaped", "long"])
 def test_an_invalid_path_refusal_names_which_basis_path_it_refuses(
     workspace: Path, fast_cfg: LifecycleConfig, path: str, names: str
@@ -1321,6 +1322,7 @@ def test_the_stale_step_orders_the_reads_and_ends(workspace: Path, fast_cfg: Lif
     in_order = (
         "Do not fire the effect", "the key is still unused", "swg_read each", "swg_reacquire",
         "swg_read every input", "begin again with the same key", "at most twice more", "report the key",
+        "a fourth time, stop too: do not fire, and report the key and the inputs that keep moving",
     )
     assert [step.count(words) > 0 for words in in_order] == [True] * len(in_order)
     assert [step.index(words) for words in in_order] == sorted(step.index(words) for words in in_order)
