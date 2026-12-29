@@ -1738,10 +1738,10 @@ class TlsVerificationFailed(CoherenceError):
     Raised when a verified-TLS request fails certificate validation — a wrong /
     untrusted signing CA, a hostname/IP-SAN mismatch (e.g. a DNS-only cert on an
     IP-literal endpoint), an expired cert, a cert that the client's CA file itself
-    holds, or any other :class:`ssl.SSLCertVerificationError`. The client *always* verifies (there is
-    no insecure ``https`` mode), so this fails LOUD and CLOSED: the bearer is NOT
-    retried over plaintext and no request body reaches the peer — the handshake
-    dies before the HTTP exchange. Distinct from :class:`CoordinatorUnavailable`
+    holds, or any other :class:`ssl.SSLCertVerificationError`. The client *always*
+    verifies (there is no insecure ``https`` mode), so this fails LOUD and CLOSED:
+    the bearer is NOT retried over plaintext and no request reaches the peer — the
+    connection ends before the HTTP exchange. Distinct from :class:`CoordinatorUnavailable`
     (a network hiccup that a caller might treat as transient); a verification
     failure is a trust decision, never a degrade. Carries the offending
     ``host``."""
