@@ -177,18 +177,22 @@ store, so a coordinator service keeps only bound answers in its cache and
 reads the store again for an identity it last found unbound; a principal
 bound through one coordinator is then honoured by every other.
 
-Clocks. Heartbeat, reclamation and grant ticks are the caller's, the host's
-wall clock, stored as sent and never stamped by the server, since a sweep
-compares them with its own tick. Transfer-record, checkpoint and notice
-times, and detection tick and note times, are the caller's too, stored as
+Clocks. Heartbeat, grant, reclamation and transient stamps are the store's
+clock, in whole seconds since the epoch, read inside the store's function
+after any wait for the artifact's anchor. The tick a caller passes to those
+members must be an int and is neither stored nor compared. Effect-record
+times, the tick a session was created at, transfer-record, checkpoint and
+notice times, and detection tick and note times are the caller's, stored as
 sent. ``artifacts.updated_at`` is the server's clock:
 ``get_artifact_updated_at`` and ``status_snapshot`` answer it in seconds
 since the epoch, and transfer-record eviction ages a record from the later
 of its own time and that one, so it compares the caller's cutoff with the
 server's clock too.
 
-Liveness and agent records. A heartbeat keeps the highest tick an agent's
-callers sent. A reclamation record is written on the agent's row after the
+Liveness and agent records. A heartbeat stores the time the store took it, so
+a stamp from a clock that ran ahead lasts only until the agent's next one. A
+grant's stamp is the start of the unbroken hold: going from EXCLUSIVE to
+MODIFIED keeps it. A reclamation record is written on the agent's row after the
 artifact's anchor, and a missing artifact or row makes it a no-op.
 ``valid_holders`` lists the agents that are not INVALID, in binary order of
 their keys.
@@ -323,11 +327,8 @@ and are stated here rather than lost:
   principals have no such protection, and closing this needs a store-side
   check that never returns a principal to a caller lacking it, a change to
   the principal members.
-- Liveness across hosts is not claimed. Heartbeat ticks come from each
-  host's clock, so with clocks apart the host whose clock runs ahead pins an
-  agent's tick, and a sweep on a host ahead of the heartbeat's host reclaims
-  early. Choosing one time source for the sweep is outside this binding.
-- Notice times come from each host's clock too, so with clocks apart the
+- One coordinator per tenant; more than one is not supported in this release.
+- Notice times come from the calling host's clock, so with clocks apart the
   replacement rule and eviction compare times from different clocks.
 - Detection by more than one observer is not claimed. Every coordinator on a
   tenant shares one edge per artifact, so a host whose tree is clean can

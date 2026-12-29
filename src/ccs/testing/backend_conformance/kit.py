@@ -107,16 +107,17 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
 
 from ccs.coordinator import sqlite_registry as _sqlite_registry_module
-from ccs.coordinator.backend_contract import R18_LIVENESS_SOURCE, LivenessSourceObligation
+from ccs.coordinator.backend_contract import LivenessSource, LivenessSourceObligation, is_liveness_record
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import BasisMoved, LivenessThresholds, TransferRequest
 from ccs.coordinator.service import CoordinatorService, ReleaseRequest
@@ -186,6 +187,12 @@ class RegistryFactory(Protocol):
     store on a fresh handle (the sqlite "restart"); an in-memory factory leaves it
     ``None`` (a fresh in-memory instance is a fresh, empty store — the declared
     restart-loss).
+
+    A factory may also offer ``reopen(registry)``, which closes a registry it
+    minted and returns a new one on the same store. It is not a member here, so
+    a factory without it still satisfies the protocol: only
+    :func:`assert_declared_liveness_source_matches_contract` calls it, and
+    without it reports that part as not applicable.
     """
 
     def __call__(self) -> object:
@@ -264,6 +271,12 @@ class SqliteFactory:
             )
         self._handles.append(reg)
         return reg
+
+    def reopen(self, registry: SqliteArtifactRegistry) -> SqliteArtifactRegistry:
+        """The same file on a new handle, the first one closed, as after a
+        restart."""
+        registry.close()
+        return self()
 
     def close_all(self) -> None:
         for reg in self._handles:
@@ -887,7 +900,9 @@ def assert_sweep_reclaim_records_its_cause(factory: RegistryFactory) -> None:
     reclamation slot in that SAME ``set_agent_state`` call. The sweep makes no
     second write, so a backend that leaves the slot out records no reclaim at
     all: ``/status`` reads every reclaim as an ordinary release, and the
-    reclaimed holder's commit error never says its grant was reclaimed.
+    reclaimed holder's commit error never says its grant was reclaimed. The
+    tick is the caller's, or the store's clock where the class declares
+    ``LivenessSource.BACKEND_SOURCED``.
 
     The voluntary release revokes a write claim the same way but is not a
     reclaim, so it must record nothing."""
@@ -897,11 +912,13 @@ def assert_sweep_reclaim_records_its_cause(factory: RegistryFactory) -> None:
     holder, releaser = uuid4(), uuid4()
 
     reg.set_agent_state(artifact_id, holder, MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
-    reg.set_agent_state(  # type: ignore[attr-defined]
-        artifact_id, holder, MESIState.INVALID, trigger=_RECLAIM_TRIGGER, tick=7
+    reclaim = partial(
+        reg.set_agent_state, artifact_id, holder, MESIState.INVALID, trigger=_RECLAIM_TRIGGER  # type: ignore[attr-defined]
     )
+    rule = _StampRule(reg, getattr(getattr(reg, "liveness_record", None), "source", None))
+    allowed = rule.allowed(7, lambda tick: reclaim(tick=tick))
     slot = reg.get_last_reclamation(holder, artifact_id)  # type: ignore[attr-defined]
-    assert slot == (_RECLAIM_TRIGGER, 7), (
+    assert slot is not None and slot[0] == _RECLAIM_TRIGGER and slot[1] in allowed, (
         f"a sweep reclaim left the pair INVALID with reclamation slot {slot!r}: "
         "set_agent_state must record (trigger, tick) in the same write as the "
         "reclaim, because the sweep never writes the slot separately"
@@ -2399,45 +2416,125 @@ def _assert_restart_lost(factory: RegistryFactory) -> None:
 # ===========================================================================
 
 
+class ReopenCheck(Enum):
+    """What :func:`assert_declared_liveness_source_matches_contract` found when
+    it opened the store again. A stamp that changed raises instead."""
+
+    STAMPS_KEPT = "stamps_kept"
+    NOT_APPLICABLE = "not_applicable"
+    """The factory has no ``reopen``, so nothing was checked."""
+
+
+LIVENESS_RECORD_MISSING = (
+    "declares no whole liveness_record: set the class attribute liveness_record to a "
+    "ccs.coordinator.backend_contract.LivenessSourceObligation that states its source, "
+    "LivenessSource.CALLER_TICKS when it stores the ticks its callers send (R18_LIVENESS_SOURCE is that record) or "
+    "LivenessSource.BACKEND_SOURCED when it stamps its own clock (BACKEND_SOURCED_LIVENESS), and "
+    "survives_authority_failover as a bool"
+)
+
+#: The longest the kit waits for a store's clock to reach its next second.
+_CLOCK_STEP_DEADLINE_SEC = 5.0
+
+_Pair = tuple[UUID, UUID]
+
+
+@dataclass(frozen=True)
+class _StampRule:
+    """What a stamp must read back as on ``registry``, by the source it
+    declares: the tick it was sent, or its store's own clock."""
+
+    registry: object
+    source: object
+
+    @property
+    def is_store_clock(self) -> bool:
+        return self.source is LivenessSource.BACKEND_SOURCED
+
+    def allowed(self, sent: int, write: Callable[[int], object]) -> range:
+        """Write with the tick ``sent``; the values its stamp may then hold."""
+        if not self.is_store_clock:
+            write(sent)
+            return range(sent, sent + 1)
+        before = self.registry.store_clock()  # type: ignore[attr-defined]
+        write(sent)
+        return range(before, self.registry.store_clock() + 1)  # type: ignore[attr-defined]
+
+    def let_the_clock_move_past(self, stamp: int) -> None:
+        """Until the store's clock is later than ``stamp``, so a stamp written
+        anew cannot equal it."""
+        deadline = time.monotonic() + _CLOCK_STEP_DEADLINE_SEC
+        while self.registry.store_clock() <= stamp:  # type: ignore[attr-defined]
+            assert time.monotonic() < deadline, "cannot tell: the store's clock did not move on"
+            time.sleep(0.05)
+
+
+_STAMP_WRITERS: dict[str, Callable[[object, _Pair, int], object]] = {
+    "grant": lambda reg, pair, tick: reg.set_agent_state(*pair, MESIState.EXCLUSIVE, tick=tick),  # type: ignore[attr-defined]
+    "transient": lambda reg, pair, tick: reg.set_agent_transient(  # type: ignore[attr-defined]
+        *pair, TransientState.EIA, entered_tick=tick
+    ),
+    "heartbeat": lambda reg, pair, tick: reg.record_heartbeat(pair[1], tick),  # type: ignore[attr-defined]
+}
+
+
+def _stamps(reg: object, pair: _Pair) -> dict[str, int]:
+    """Each stamp the registry holds for the pair, by the writer that made it."""
+    artifact_id, agent = pair
+    return {
+        "grant": reg.granted_at_tick(agent, artifact_id),  # type: ignore[attr-defined]
+        "transient": reg.get_transient_tick(artifact_id, agent),  # type: ignore[attr-defined]
+        "heartbeat": reg.last_heartbeat_tick(agent),  # type: ignore[attr-defined]
+    }
+
+
 def assert_declared_liveness_source_matches_contract(
-    factory: RegistryFactory,
-    *,
-    contract_record: LivenessSourceObligation = R18_LIVENESS_SOURCE,
-) -> None:
-    """R18 liveness-source check. Assert the backend's OBSERVED liveness behavior
-    matches the source DECLARED in the Unit-4 contract record. For BOTH shipped
-    registries the declared source is CALLER-SUPPLIED LOGICAL TICKS under a SINGLE
-    coordinator (the single-host declaration, NOT a cross-host / HA claim).
+    factory: RegistryFactory, *, contract_record: LivenessSourceObligation | None = None
+) -> ReopenCheck:
+    """R18 liveness-source check. Assert that the registry's stamps are on the
+    clock its class declares in ``liveness_record``, or in ``contract_record``
+    when one is given.
 
-    Observed behavior: ``record_heartbeat`` accepts a caller-supplied tick and
-    ``last_heartbeat_tick`` reflects it verbatim — i.e. the registry stores the
-    tick VALUE the caller supplies and does NOT synthesize an authoritative clock
-    of its own (which is precisely why the contract record says this does NOT
-    conform for the HA claim until a re-home supplies an authoritative source).
-    The assertion pins that the OBSERVED store-the-caller's-tick behavior matches
-    the DECLARED caller-supplied-tick source."""
-    # The contract's shipped-source declaration must name the caller-supplied,
-    # single-coordinator source (matched as declared text, the Unit-4 record).
-    declared = contract_record.shipped_source
-    assert "CALLER-SUPPLIED" in declared and "SINGLE coordinator" in declared, (
-        "the R18 contract record's shipped_source no longer declares the "
-        "caller-supplied single-coordinator source the kit checks against; the "
-        "contract and the kit have drifted"
-    )
+    Under ``LivenessSource.CALLER_TICKS`` a grant, a transient and a heartbeat
+    each read back as the tick they were sent. Under
+    ``LivenessSource.BACKEND_SOURCED`` each reads back as the store's clock
+    (``store_clock()``) at the time of the call, whatever tick was sent. A
+    sweep trusts the declaration, so a wrong one ends live holders or keeps
+    dead ones. A class that declares no whole record fails with
+    :data:`LIVENESS_RECORD_MISSING`.
 
+    A factory may offer ``reopen(registry)``: close the registry's handle and
+    return a new one on the same store. The stamps must then read back
+    unchanged, since a store that stamps anew when it is opened revives every
+    holder that fell silent before. Without ``reopen`` that part is
+    :attr:`ReopenCheck.NOT_APPLICABLE`, which is what this returns."""
     reg = factory()
-    artifact_id = uuid4()
-    _register(reg, artifact_id, version=1)
-    agent = uuid4()
-    reg.set_agent_state(artifact_id, agent, MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
+    record = getattr(reg, "liveness_record", None) if contract_record is None else contract_record
+    assert is_liveness_record(record), f"{type(reg).__name__} {LIVENESS_RECORD_MISSING}"
+    rule = _StampRule(reg, record.source)
+    pair = (uuid4(), uuid4())
+    _register(reg, pair[0], version=1)
+    for name, sent in (("grant", 1), ("transient", 3), ("heartbeat", 100), ("heartbeat", 250)):
+        allowed = rule.allowed(sent, partial(_STAMP_WRITERS[name], reg, pair))
+        stamp = _stamps(reg, pair)[name]
+        assert stamp in allowed, (
+            f"the {name} stamp reads {stamp!r}, not {allowed}, after the tick {sent} was sent to a registry "
+            f"that declares {record.source}"
+        )
+    return _reopened_with_its_stamps(factory, rule, pair)
 
-    # Observed: the registry stores the CALLER's tick verbatim (no authoritative
-    # clock of its own) — the single-host declaration made concrete.
-    reg.record_heartbeat(agent, 100)  # type: ignore[attr-defined]
-    assert reg.last_heartbeat_tick(agent) == 100, (  # type: ignore[attr-defined]
-        "observed liveness source diverged from the declared caller-supplied tick: "
-        "the registry did not store the caller's tick verbatim"
+
+def _reopened_with_its_stamps(factory: RegistryFactory, rule: _StampRule, pair: _Pair) -> ReopenCheck:
+    """Open the store again, where the factory can, and compare its stamps."""
+    reopen = getattr(factory, "reopen", None)
+    if reopen is None:
+        return ReopenCheck.NOT_APPLICABLE
+    kept = _stamps(rule.registry, pair)
+    if rule.is_store_clock:
+        rule.let_the_clock_move_past(max(kept.values()))
+    after = _stamps(reopen(rule.registry), pair)
+    assert after == kept, (
+        f"the stamps changed when the store was opened again, from {kept} to {after}: a holder that fell silent "
+        "before must not look alive after"
     )
-    # A later caller tick is honored verbatim (monotonic max, still caller-driven).
-    reg.record_heartbeat(agent, 250)  # type: ignore[attr-defined]
-    assert reg.last_heartbeat_tick(agent) == 250  # type: ignore[attr-defined]
+    return ReopenCheck.STAMPS_KEPT

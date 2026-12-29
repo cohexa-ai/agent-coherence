@@ -54,6 +54,7 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.test_registry_lock_coverage import (
     POSTGRES_STORELESS_MEMBERS,
@@ -1548,14 +1549,14 @@ def _owner_generation(cur, artifact: UUID) -> int:
 
 
 @pytest.mark.real_substrate
-def test_an_acquire_captures_the_owner_generation_and_records_the_tick(store) -> None:
+def test_an_acquire_captures_the_owner_generation_and_stamps_the_grant(store) -> None:
     artifact, agent = uuid4(), uuid4()
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact, version=3, owner_generation=2)
     reg = store.registry()
     reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=11)
     with store.owner() as conn, conn.cursor() as cur:
-        assert _agent(cur, artifact, agent) == ("EXCLUSIVE", 2, 11, None, None, 3, None, None)
+        assert _agent(cur, artifact, agent) == ("EXCLUSIVE", 2, stamped(reg, 11), None, None, 3, None, None)
         assert _owner_generation(cur, artifact) == 2
 
 
@@ -1586,10 +1587,10 @@ def test_a_sweep_reclaim_records_its_cause_and_the_next_acquire_clears_it(store)
     reg = store.registry()
     reg.set_agent_state(artifact, agent, MESIState.MODIFIED, trigger="write", tick=1)
     reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="reclaim_max_hold", tick=7)
-    assert reg.get_last_reclamation(agent, artifact) == ("reclaim_max_hold", 7)
+    assert reg.get_last_reclamation(agent, artifact) == ("reclaim_max_hold", stamped(reg, 7))
     reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=9)
     assert reg.get_last_reclamation(agent, artifact) is None
-    assert reg.granted_at_tick(agent, artifact) == 9
+    assert reg.granted_at_tick(agent, artifact) == stamped(reg, 9)
 
 
 @pytest.mark.real_substrate
@@ -1643,7 +1644,10 @@ def test_a_second_writer_is_refused_naming_the_holder(store) -> None:
         assert raised.value.holder_agent_id == holder
     with store.owner() as conn, conn.cursor() as cur:
         assert _rows(cur, artifact) == before
-    # The holder's own moves between MODIFIED and EXCLUSIVE are not refused.
+    # The holder's own moves between MODIFIED and EXCLUSIVE are not refused,
+    # and they leave the time it was granted, here moved back to tell them apart.
+    with store.owner() as conn, conn.cursor() as cur:
+        cur.execute(f"UPDATE {_SCHEMA}.agent_states SET granted_at_tick = 1 WHERE artifact_id = %s", (artifact.hex,))
     reg.set_agent_state(artifact, holder, MESIState.EXCLUSIVE, trigger="write", tick=3)
     reg.set_agent_state(artifact, holder, MESIState.MODIFIED, trigger="write", tick=4)
     assert reg.granted_at_tick(holder, artifact) == 1
@@ -1690,7 +1694,7 @@ def test_transients_mark_create_and_clear(store) -> None:
     reg.set_agent_transient(artifact, agent, TransientState.IED, entered_tick=4)
     assert reg.get_agent_state(artifact, agent) is MESIState.INVALID
     assert (reg.get_agent_transient(artifact, agent), reg.get_transient_tick(artifact, agent)) == (
-        TransientState.IED, 4,
+        TransientState.IED, stamped(reg, 4),
     )
     reg.clear_agent_transient(artifact, agent)
     assert reg.get_agent_transient(artifact, agent) is None
@@ -3838,23 +3842,24 @@ def test_principals_stay_inside_the_tenant(store) -> None:
 
 
 @pytest.mark.real_substrate
-def test_a_heartbeat_stores_the_callers_tick_not_the_server_clock(store) -> None:
-    """The tick kept is the one the caller sent, in the caller's clock: a tick
-    far behind the server's clock, then one far ahead of it, reads back
-    exactly, through the binding and in the table."""
-    reg = store.registry()
-    agent, far_ahead = uuid4(), 4_000_000_000_000
-
-    reg.record_heartbeat(agent, 1_000)
-    assert reg.last_heartbeat_tick(agent) == 1_000
-    reg.record_heartbeat(agent, far_ahead)
+def test_a_heartbeat_stores_the_stores_clock_whatever_tick_is_sent(store) -> None:
+    """A tick far behind the store's clock, then one far ahead of it, each
+    store the store's own time, read back alike through the binding and in the
+    table. A stamp left ahead of the clock is replaced too, so one written
+    from another clock never keeps an agent alive."""
+    reg, agent = store.registry(), uuid4()
 
     with store.owner() as conn:
-        rows = conn.execute(
-            f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
-        ).fetchall()
-    assert rows == [(agent.hex, far_ahead)]
-    assert reg.last_heartbeat_tick(agent) == far_ahead
+        for sent in (1_000, 4_000_000_000_000):
+            before = reg.store_clock()
+            reg.record_heartbeat(agent, sent)
+            after = reg.store_clock()
+            ((name, stamp),) = conn.execute(
+                f"SELECT agent, last_tick FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s", (_TENANT,)
+            ).fetchall()
+            assert name == agent.hex and before <= stamp <= after, sent
+            assert reg.last_heartbeat_tick(agent) == stamp
+            conn.execute(f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick + 3600")
 
 
 @pytest.mark.real_substrate
@@ -3880,7 +3885,7 @@ def test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses(stor
     assert len(results) == 1 and isinstance(results[0], ForgetRefused), results
     assert "write grant" in str(results[0])
     assert reg.get_agent_state(artifact, agent) is MESIState.EXCLUSIVE
-    assert reg.granted_at_tick(agent, artifact) == 2
+    assert reg.granted_at_tick(agent, artifact) == stamped(reg, 2)
 
 
 @pytest.mark.real_substrate
@@ -4569,9 +4574,9 @@ def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) 
 
 
 def _status_rows(reg: PostgresArtifactRegistry, name: str) -> dict[str, UUID]:
-    """Through ``reg``: an artifact a writer holds for writing, granted at
-    tick 5; a second one carrying a transfer record and a reader's row with a
-    reclaim slot; heartbeats for the writer and for an agent with no row."""
+    """Through ``reg``: an artifact a writer holds for writing; a second one
+    carrying a transfer record and a reader's row with a reclaim slot;
+    heartbeats for the writer and for an agent with no row."""
     from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
 
     held, handed = uuid4(), uuid4()
@@ -4634,7 +4639,7 @@ def test_a_status_snapshot_reads_only_its_own_tenant(store) -> None:
     artifacts, states, transfers, reclaims, (granted, heartbeats) = answer
     assert set(artifacts) == {shared} and artifacts[shared]["name"] == "theirs/held.md"
     assert states == {shared: {}}
-    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: 3})
+    assert (transfers, reclaims, granted, heartbeats) == ({}, {}, {}, {their_agent: stamped(theirs, 3)})
     text = repr(answer)
     for leaked in mine.values():
         assert str(leaked) not in text and leaked.hex not in text

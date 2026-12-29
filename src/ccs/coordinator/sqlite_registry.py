@@ -1472,11 +1472,11 @@ class SqliteArtifactRegistry:
     """
 
     # Declarations the coordinator's bind gate reads before it builds a
-    # registry; every backend must make both. Plain class constants, never
+    # registry; every backend must make all three. Plain class constants, never
     # properties: Python 3.11's protocol ``isinstance`` reads properties.
     complete = True
     is_principal_store_shared = False
-    # Its stamps are its callers' ticks. Every backend declares its own.
+    # Its stamps are its callers' ticks.
     liveness_record = R18_LIVENESS_SOURCE
 
     def __init__(

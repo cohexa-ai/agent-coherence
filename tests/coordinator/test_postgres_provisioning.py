@@ -1235,15 +1235,20 @@ def test_function_hardening_search_path_pinned_and_no_public_execute(pg_dsn) -> 
             pytest.skip("CCS_TEST_PG_DSN cannot create and SET ROLE; the role arm needs a DSN that can")
         cur.execute(f"SET ROLE {_IT_OWNER}")
         cur.execute(provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP))
-        cur.execute(
-            f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) VALUES ('t', 'a1', 'a1', 1)"
-        )
-        cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
+        _seed_role_artifact(cur)
         cur.execute("RESET ROLE")
 
         _assert_functions_hardened(cur, _IT_ROLE_SCHEMA)
         _assert_role_grants(cur, _IT_ROLE_SCHEMA)
         _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
+
+
+def _seed_role_artifact(cur) -> None:
+    """The artifact the role checks work on, written by the schema's owner."""
+    cur.execute(
+        f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) VALUES ('t', 'a1', 'a1', 1)"
+    )
+    cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
 
 
 def _assert_functions_hardened(cur, schema: str) -> None:
@@ -1356,6 +1361,12 @@ def _assert_role_grants(cur, schema: str) -> None:
     assert cur.fetchone() == (True, False)
 
 
+def _store_seconds(cur) -> int:
+    """The store's clock in the whole seconds its stamps are kept in."""
+    cur.execute("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+    return cur.fetchone()[0]
+
+
 def _assert_role_boundaries(cur, schema: str) -> None:
     """The named role calls the functions and reads the tables but cannot
     write a row; a role the script did not name cannot call them even with
@@ -1414,12 +1425,15 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     assert cur.fetchone() == ("p1",)
     # A heartbeat and a reclamation record are written by their functions and
     # read from their tables; a forget removes an agent's rows.
+    before = _store_seconds(cur)
     cur.execute(f"SELECT {schema}.record_heartbeat('t', 'w', 7)")
-    cur.execute(f"SELECT agent, last_tick FROM {schema}.heartbeats WHERE tenant_id = 't'")
-    assert cur.fetchall() == [("w", 7)]
     cur.execute(f"SELECT {schema}.record_last_reclamation('t', 'a1', 'w', 'reclaim_heartbeat', 8)")
+    after = _store_seconds(cur)
+    cur.execute(f"SELECT agent, last_tick FROM {schema}.heartbeats WHERE tenant_id = 't'")
+    ((agent, beat),) = cur.fetchall()
     cur.execute(f"SELECT last_reclaim_trigger, last_reclaim_tick FROM {schema}.agent_states WHERE agent = 'w'")
-    assert cur.fetchall() == [("reclaim_heartbeat", 8)]
+    ((trigger, reclaimed),) = cur.fetchall()
+    assert (agent, trigger) == ("w", "reclaim_heartbeat") and before <= beat <= reclaimed <= after
     cur.execute(f"SELECT {schema}.set_agent_state('t', 'a1', 'r', 'SHARED')")
     cur.execute(f"SELECT {schema}.forget_agent('t', 'r')")
     assert cur.fetchone() == (1,)
@@ -2430,8 +2444,9 @@ def test_the_upgrade_refuses_a_role_that_only_reaches_the_grant_another_way(pg_d
 def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn, start: int) -> None:
     """Under SET ROLE to the non-superuser owner, the new objects belong to
     that owner and every function grants EXECUTE as provisioning grants it,
-    with the new tables unreadable. A role that does not own the schema, a
-    superuser included, is refused before any change."""
+    with the new tables unreadable and every other refusal as on a store
+    provisioned fresh. A role that does not own the schema, a superuser
+    included, is refused before any change."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
@@ -2460,6 +2475,10 @@ def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn,
                 (_IT_APP, f"{_IT_ROLE_SCHEMA}.{table}"),
             )
             assert cur.fetchone() == (_IT_OWNER, None, False), table
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        _seed_role_artifact(cur)
+        cur.execute("RESET ROLE")
+        _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
 
 
 @pytest.mark.real_substrate

@@ -98,7 +98,6 @@ MUST_PASS = frozenset(
         (_REG, "test_indeterminate_raises_typed_never_returns"),
         (_REG, "test_a_commit_past_the_lock_timeout_is_retryable_and_lands_nothing"),
         (_REG, "test_commit_cas_grant_leg_outranks_the_fence"),
-        (_REG, "test_an_acquire_captures_the_owner_generation_and_records_the_tick"),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[invalidate-True]"),
         (_REG, "test_leaving_a_write_grant_moves_the_owner_generation_only_when_the_trigger_says[handoff-True]"),
         (
@@ -354,10 +353,8 @@ MUST_PASS = frozenset(
         (_PAR, "test_a_fault_in_the_committer_forget_fails_the_sweep[postgres-store-fault]"),
         (_PAR, "test_a_fault_in_the_committer_forget_fails_the_sweep[postgres-value-error-not-the-refusal]"),
         (_PAR, "test_forget_agent_forgets_only_an_ended_identity[postgres]"),
-        (_PAR, "test_a_heartbeat_keeps_the_highest_tick_sent[postgres]"),
         (_PAR, "test_a_reclamation_record_lands_on_a_present_row_and_a_missing_pair_is_a_no_op[postgres]"),
         (_PAR, "test_valid_holders_are_the_agents_not_invalid[postgres]"),
-        (_REG, "test_a_heartbeat_stores_the_callers_tick_not_the_server_clock"),
         (_REG, "test_forget_waits_out_a_write_grant_on_a_file_it_reads_and_then_refuses"),
         (_REG, "test_a_read_granted_on_a_new_file_while_forget_waits_survives_it"),
         (_REG, "test_a_null_liveness_argument_is_refused_before_any_write[forget-agent]"),
@@ -885,6 +882,17 @@ MUST_PASS = frozenset(
         (_LIVE, "test_no_deadline_vs_clock_denial[through-the-service]"),
         (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role[from-version-1]"),
         (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role[from-version-2]"),
+        (_LIVE, "test_every_stamp_on_a_row_is_the_stores_clock_whatever_tick_is_sent[far-behind]"),
+        (_LIVE, "test_every_stamp_on_a_row_is_the_stores_clock_whatever_tick_is_sent[far-ahead]"),
+        (_LIVE, "test_a_grant_is_stamped_when_it_is_taken_and_not_when_it_changes_form"),
+        (_LIVE, "test_a_stamp_is_read_once_the_wait_for_the_artifact_is_over[grant]"),
+        (_LIVE, "test_a_stamp_is_read_once_the_wait_for_the_artifact_is_over[reclamation]"),
+        (_LIVE, "test_a_stamp_is_read_once_the_wait_for_the_artifact_is_over[transient]"),
+        (_LIVE, "test_a_heartbeat_that_waited_never_stores_an_earlier_time_than_the_one_it_waited_for"),
+        (_LIVE, "test_a_stamp_from_a_clock_that_ran_ahead_lasts_only_until_the_next_heartbeat"),
+        (_REG, "test_an_acquire_captures_the_owner_generation_and_stamps_the_grant"),
+        (_REG, "test_a_heartbeat_stores_the_stores_clock_whatever_tick_is_sent"),
+        (_PAR, "test_a_late_heartbeat_never_moves_the_stamp_back[postgres]"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

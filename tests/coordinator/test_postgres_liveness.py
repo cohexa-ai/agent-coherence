@@ -33,7 +33,7 @@ import pytest
 
 from ccs.coordinator.postgres import _liveness, provisioning
 from ccs.coordinator.postgres._arbitration import _TransitionFlags
-from ccs.coordinator.postgres._vocab import _sweep_trigger_rows
+from ccs.coordinator.postgres._vocab import _STORE_CLOCK_SQL, _sweep_trigger_rows
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresBindingError, PostgresRegistryConfig
 from ccs.coordinator.registry_protocol import (
     FORGOTTEN_TRIGGER,
@@ -43,9 +43,11 @@ from ccs.coordinator.registry_protocol import (
 )
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable, CommitNotAllowed
+from ccs.core.states import MESIState, TransientState
 from ccs.core.types import CommitAllEntry, ConflictDetail
 from tests.conformance import pg_spike_sql
 from tests.coordinator._pg_app_role import app_role_store
+from tests.coordinator.test_postgres_provisioning import _kept_script
 from tests.coordinator.test_postgres_registry import _wait_or_return
 
 _SCHEMA = "ccs_live_it"
@@ -121,7 +123,50 @@ def test_the_scan_sees_a_deadline_in_a_commit_decision() -> None:
     assert _clock_uses(late) and {"heartbeats", "last_tick"} <= set(_clock_uses(stale))
 
 
+# The four functions that stamp a time, and how often each names the tick it is
+# sent: once as a parameter, and once more where a missing one is refused.
+_STAMPING_FUNCTIONS = {
+    "record_heartbeat": 2, "record_last_reclamation": 1, "set_agent_state": 1, "set_agent_transient": 1,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_STAMPING_FUNCTIONS))
+def test_a_stamp_is_the_stores_clock_and_never_the_tick_sent(name: str) -> None:
+    """The clock is read only once the anchor is held, so a call that waited
+    is stamped when it went on. A heartbeat takes no anchor: it stamps where
+    it replaces the agent's row, which it does once it holds that row."""
+    code = re.sub(r"--[^\n]*", "", _function(name))
+    assert code.count("p_tick") == _STAMPING_FUNCTIONS[name]
+    assert "greatest" not in code and "excluded.last_tick" not in code
+    lock = "ON CONFLICT (tenant_id, agent) DO UPDATE" if name == "record_heartbeat" else "UPDATE anchor "
+    assert code.rindex(lock) < code.rindex(_STORE_CLOCK_SQL)
+
+
 # --- the binding's own checks --------------------------------------------------------
+
+
+_STAMPING_WRITERS: dict[str, Callable[[PostgresArtifactRegistry, UUID, UUID, int], object]] = {
+    "grant": lambda reg, artifact, agent, tick: reg.set_agent_state(
+        artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=tick
+    ),
+    "transient": lambda reg, artifact, agent, tick: reg.set_agent_transient(
+        artifact, agent, TransientState.IED, entered_tick=tick
+    ),
+    "reclamation": lambda reg, artifact, agent, tick: reg.record_last_reclamation(
+        agent, artifact, "reclaim_heartbeat", tick
+    ),
+    "heartbeat": lambda reg, _artifact, agent, tick: reg.record_heartbeat(agent, tick),
+}
+
+
+@pytest.mark.parametrize("writer", sorted(_STAMPING_WRITERS))
+def test_the_binding_still_refuses_a_missing_tick(writer: str, monkeypatch) -> None:
+    """The store ignores the tick, so a caller that lost its clock would
+    otherwise pass here and fail only on the registries that keep it."""
+    registry = object.__new__(PostgresArtifactRegistry)
+    monkeypatch.setattr(registry, "_mutate", lambda *_call: pytest.fail("the call was sent"))
+    with pytest.raises(ValueError, match="tick"):
+        _STAMPING_WRITERS[writer](registry, uuid4(), uuid4(), None)
 
 
 @pytest.mark.parametrize("field", ["transient_timeout", "heartbeat_timeout", "max_hold"])
@@ -708,6 +753,118 @@ def test_a_session_past_its_lease_commits_until_it_is_reaped(store) -> None:
         conn.execute(f"UPDATE {_SCHEMA}.session_meta SET created_at_tick = 1")
         won, _signals = service.session_commit(session.session_token, artifact, "late", caller=owner)
         assert won.version == 2
+
+
+# --- live: whose clock the stamps are on ---------------------------------------------------
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("sent", [1_000, 4_000_000_000_000], ids=["far-behind", "far-ahead"])
+def test_every_stamp_on_a_row_is_the_stores_clock_whatever_tick_is_sent(store, sent: int) -> None:
+    """A grant, a transient mark, a reclamation record and the reclaim a sweep
+    trigger records, in that order."""
+    reg = store.registry()
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(state="SHARED"))
+        stamps = [_clock(conn)]
+        for writer in ("grant", "transient", "reclamation"):
+            _STAMPING_WRITERS[writer](reg, artifact, agent, sent)
+        stamps += [reg.granted_at_tick(agent, artifact), reg.get_transient_tick(artifact, agent)]
+        stamps.append(reg.get_last_reclamation(agent, artifact)[1])
+        reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="reclaim_max_hold", tick=sent)
+        trigger, reclaimed_at = reg.get_last_reclamation(agent, artifact)
+        stamps += [reclaimed_at, _clock(conn)]
+    assert trigger == "reclaim_max_hold" and stamps == sorted(stamps), stamps
+
+
+@pytest.mark.real_substrate
+def test_a_grant_is_stamped_when_it_is_taken_and_not_when_it_changes_form(store) -> None:
+    """A holder that moves between EXCLUSIVE and MODIFIED has held since it
+    was granted; leaving both clears the stamp and the next grant takes a new
+    one."""
+    reg = store.registry()
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(grant_age=_OLD))
+        granted_at = _pair(conn, artifact, agent).granted_at
+        for state in (MESIState.MODIFIED, MESIState.EXCLUSIVE):
+            reg.set_agent_state(artifact, agent, state, trigger="write", tick=7)
+            assert _pair(conn, artifact, agent).granted_at == granted_at, state
+        reg.set_agent_state(artifact, agent, MESIState.INVALID, trigger="write", tick=7)
+        assert _pair(conn, artifact, agent).granted_at is None
+        reg.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write", tick=7)
+        assert _pair(conn, artifact, agent).granted_at >= granted_at + _OLD
+
+
+_READ_STAMP: dict[str, Callable[[PostgresArtifactRegistry, UUID, UUID], int]] = {
+    "grant": lambda reg, artifact, agent: reg.granted_at_tick(agent, artifact),
+    "transient": lambda reg, artifact, agent: reg.get_transient_tick(artifact, agent),
+    "reclamation": lambda reg, artifact, agent: reg.get_last_reclamation(agent, artifact)[1],
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("writer", sorted(_READ_STAMP))
+def test_a_stamp_is_read_once_the_wait_for_the_artifact_is_over(store, writer: str) -> None:
+    """Otherwise a grant that waited out another holder would start its time
+    with the wait already spent."""
+    reg = _patient(store)
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(state="SHARED"))
+        with _holding(store, _LOCK_ANCHOR, (_TENANT, artifact.hex)) as blocker:
+            asked = _Asked(lambda: _STAMPING_WRITERS[writer](reg, artifact, agent, 7))
+            _require_wait(store, _pid(reg), asked)
+            waiting = _clock(conn)
+            time.sleep(1.1)
+            released = _clock(conn)
+            blocker.commit()
+        assert asked.answer() is None
+        assert released > waiting, "cannot tell: the wait ended in the second it began"
+        assert released <= _READ_STAMP[writer](reg, artifact, agent) <= _clock(conn)
+
+
+@pytest.mark.real_substrate
+def test_a_heartbeat_that_waited_never_stores_an_earlier_time_than_the_one_it_waited_for(store) -> None:
+    """The second heartbeat asks first and waits for the agent's row. The
+    first, which holds it, stamps a second later and commits. The one that
+    waited is stamped after it, not at the time it asked."""
+    reg = _patient(store)
+    with store.owner() as conn:
+        artifact, agent = _seed(conn, _Row(beat_age=_OLD))
+        row = f"SELECT 1 FROM {_SCHEMA}.heartbeats WHERE tenant_id = %s AND agent = %s FOR UPDATE"
+        with _holding(store, row, (_TENANT, agent.hex)) as first:
+            asked = _Asked(lambda: reg.record_heartbeat(agent, 7))
+            _require_wait(store, _pid(reg), asked)
+            waiting = _clock(conn)
+            time.sleep(1.1)
+            first.execute(f"SELECT {_SCHEMA}.record_heartbeat(%s, %s, 7)", (_TENANT, agent.hex))
+            (beat,) = first.execute(f"SELECT last_tick FROM {_SCHEMA}.heartbeats WHERE agent = %s", (agent.hex,)).fetchone()
+            first.commit()
+        assert asked.answer() is None
+        assert beat > waiting, "cannot tell: both heartbeats fell in one second"
+        assert beat <= reg.last_heartbeat_tick(agent) <= _clock(conn)
+
+
+@pytest.mark.real_substrate
+def test_a_stamp_from_a_clock_that_ran_ahead_lasts_only_until_the_next_heartbeat(store) -> None:
+    """A store of the released version whose holder's last heartbeat came from
+    a host an hour ahead. After the upgrade the holder is kept while that
+    stamp stands; its next heartbeat brings the stamp back to the store's
+    time, and from there a silence ends the grant as any other."""
+    with store.owner() as conn:
+        conn.execute(f"DROP SCHEMA {_SCHEMA} CASCADE")
+        conn.execute(_kept_script(2, _SCHEMA))
+        artifact, agent = _seed(conn, _Row(beat_age=-3_600))
+        conn.execute(provisioning.render_upgrade_sql(_SCHEMA, provisioning._PROVISIONING_ROLE))
+        reg = store.registry()
+        assert reg.last_heartbeat_tick(agent) > _clock(conn) + 3_000
+        assert reg.sweep_pair(artifact, agent, _THRESHOLDS) is None
+
+        before = _clock(conn)
+        reg.record_heartbeat(agent, 7)
+        assert before <= reg.last_heartbeat_tick(agent) <= _clock(conn)
+        assert reg.sweep_pair(artifact, agent, _THRESHOLDS) is None
+        conn.execute(f"UPDATE {_SCHEMA}.heartbeats SET last_tick = last_tick - 600")
+        assert reg.sweep_pair(artifact, agent, _THRESHOLDS) == "reclaim_heartbeat"
 
 
 # --- live: the coordinator's own loop -----------------------------------------------------

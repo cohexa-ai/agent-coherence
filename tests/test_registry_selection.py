@@ -60,7 +60,12 @@ from ccs.adapters.claude_code.lifecycle import SpawnOutcome, ensure_coordinator_
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.substrate import SubstrateCoordinatorSession
 from ccs.coordinator import backend_selection
-from ccs.coordinator.backend_contract import EFFECT_CLASSIFICATION, MEMBER_CLASSIFICATION
+from ccs.coordinator.backend_contract import (
+    EFFECT_CLASSIFICATION,
+    MEMBER_CLASSIFICATION,
+    R18_LIVENESS_SOURCE,
+    LivenessSource,
+)
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
     SQLITE_BACKEND,
@@ -629,6 +634,7 @@ _DECLARATIONS = {
     "fold_index_profile": None,
     "complete": True,
     "is_principal_store_shared": False,
+    "liveness_record": R18_LIVENESS_SOURCE,
 }
 
 
@@ -772,6 +778,12 @@ _INCOMPLETE: dict[str, tuple[str, object]] = {
     "complete_one": ("complete", 1),
     "is_principal_store_shared_absent": ("is_principal_store_shared", _LEFT_OUT),
     "is_principal_store_shared_one": ("is_principal_store_shared", 1),
+    "liveness_record_absent": ("liveness_record", _LEFT_OUT),
+    "liveness_record_none": ("liveness_record", None),
+    "liveness_record_bare_source": ("liveness_record", LivenessSource.CALLER_TICKS),
+    "liveness_record_half_stated": (
+        "liveness_record", replace(R18_LIVENESS_SOURCE, survives_authority_failover=None),
+    ),
 }
 
 

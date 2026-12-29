@@ -392,8 +392,9 @@ class _ArbitrationMixin(_CounterMixin):
         ``CommitUnconfirmed`` when a commit would promote an agent that no
         longer holds the artifact for writing, since the commit's persist ran
         first; neither changes anything.
-        ``content_hash`` is accepted and unused: this registry keeps no state
-        log."""
+        The store stamps a grant's and a reclaim's time with its own clock:
+        ``tick`` is checked and not stored. ``content_hash`` is accepted and
+        unused: this registry keeps no state log."""
         flags = _TransitionFlags.for_trigger(trigger)
         params = (
             _key(artifact_id),
@@ -415,8 +416,10 @@ class _ArbitrationMixin(_CounterMixin):
     def set_agent_transient(
         self, artifact_id: UUID, agent_id: UUID, transient_state: TransientState, *, entered_tick: int
     ) -> None:
-        """Mark the agent's in-flight transition; creates an INVALID row when
-        the agent has none. KeyError when the artifact does not exist."""
+        """Mark the agent's in-flight transition, stamped with the store's
+        clock: ``entered_tick`` is checked and not stored. Creates an INVALID
+        row when the agent has none. KeyError when the artifact does not
+        exist."""
         name = TransientState(transient_state).name
         params = (_key(artifact_id), _key(agent_id), name, _require_int("entered_tick", entered_tick))
         self._mutate(_CALL_SET_TRANSIENT, artifact_id, params)

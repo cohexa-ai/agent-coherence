@@ -116,7 +116,6 @@ SECURITY DEFINER
 SET search_path = {sch}, pg_temp
 AS $ccs$
 DECLARE
-    v_now bigint := {call_start};
     v_verdict text;
 BEGIN
     {check_thresholds}
@@ -130,8 +129,9 @@ BEGIN
         {judged_rows}
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
     -- What each trigger means, from the registry's own trigger sets. A verdict
-    -- that is no trigger matches no row, so it moves nothing.
-    PERFORM {transition_fn}(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, v_now,
+    -- that is no trigger matches no row, so it moves nothing. The transition
+    -- stamps the store's clock itself, so the tick it is sent is a bare 0.
+    PERFORM {transition_fn}(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, 0,
                             t.bumps_epoch, t.reclaims, t.captures_claim, false, true)
         FROM (VALUES
             {sweep_triggers}
@@ -155,7 +155,6 @@ def render_liveness_functions(sch: str) -> str:
     return _format_functions(
         _LIVENESS_FUNCTIONS_DDL,
         sch,
-        call_start=_CALL_START_SQL,
         check_thresholds=_indented(_CHECK_THRESHOLDS_SQL, 4),
         judged_rows=_indented(_JUDGED_ROWS_SQL, 8),
         judged_verdict=_indented(_VERDICT_SQL, 11),

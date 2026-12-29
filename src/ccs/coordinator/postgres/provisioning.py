@@ -185,11 +185,13 @@ the pair bound, so a bind that met a concurrent first claim waits for it and
 returns the winner's pair. A transfer counts a successor with a principal
 bound in the tenant as known, from the same read its apply checks again.
 
-Liveness and agent records. A heartbeat keeps the highest tick an agent's
-callers sent, and a reclamation record is written on one agent's row after
-the artifact's anchor, a no-op when the anchor or the row is missing. Both
-store the caller's tick as sent; no function stamps them with the server's
-clock. The heartbeat table is keyed by tenant and agent, with no foreign key,
+Liveness and agent records. A heartbeat stores the time it was taken, and a
+reclamation record is written on one agent's row after the artifact's anchor,
+a no-op when the anchor or the row is missing. Those two, a grant's stamp and
+a transient's are the server's clock, in whole seconds since the epoch, read
+after any wait for the anchor. Each function still takes the caller's tick
+and neither stores nor compares it. The heartbeat table is keyed by tenant
+and agent, with no foreign key,
 so a removal leaves it. ``forget_agent`` reads the artifacts the agent has
 rows on, takes their anchors in binary order, then refuses if any row of the
 agent is MODIFIED or EXCLUSIVE; otherwise it deletes the agent's rows on those

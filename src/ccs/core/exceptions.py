@@ -2001,8 +2001,8 @@ class SecretRotationUnconfirmed(CoherenceError):
 class BackendIncomplete(BackendBindRefused):
     """The selected backend was refused before any connection: it lacks a
     member or an attribute the coordinator reads, or a declaration the gate
-    requires. Every backend must declare ``complete = True`` and
-    ``is_principal_store_shared``.
+    requires. Every backend must declare ``complete = True``,
+    ``is_principal_store_shared`` and ``liveness_record``.
 
     ``missing`` names each name that is absent or misdeclared. Its cause is
     :data:`BIND_CAUSE_CONFIG`: the selected backend cannot be served, whatever

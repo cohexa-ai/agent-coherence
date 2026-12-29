@@ -66,6 +66,12 @@ transient state, miscounts the rows it removed, deletes a peer's row, or
 refuses on a peer's write grant. The scenario MUST FAIL each, naming the
 obligation dropped.
 
+Six stubs give the liveness-source scenario its teeth: one keeps its callers'
+ticks and declares the store's clock, one does the reverse, one declares
+nothing, one declares half a record, and two stamp every heartbeat anew when
+the store is opened. The scenario MUST FAIL each, and pass the stub that keeps
+its own clock and says so.
+
 The compare-outside-the-transaction stub (:class:`_CompareOutsideTxnRegistry`)
 gives the basis window scenario its teeth. It is a real SQLite registry whose
 commit under a basis runs the same named compare step and the same
@@ -79,12 +85,15 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from ccs.coordinator.backend_contract import BACKEND_SOURCED_LIVENESS, R18_LIVENESS_SOURCE, LivenessSource
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
@@ -371,6 +380,133 @@ def test_causeless_reclaim_stub_fails_reclaim_cause_scenario() -> None:
         "the teeth failure must name the obligation a backend author skipped; "
         f"got: {message}"
     )
+
+
+class _OwnClockRegistry(ArtifactRegistry):
+    """An in-memory registry that stamps its own clock and says so, as one
+    whose store keeps the time does."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+
+    def store_clock(self) -> int:
+        return int(time.time())
+
+    def record_heartbeat(self, agent_id: UUID, now_tick: int) -> None:
+        super().record_heartbeat(agent_id, self.store_clock())
+
+    def set_agent_state(self, *args: object, tick: int = 0, **kwargs: object) -> None:
+        super().set_agent_state(*args, tick=self.store_clock(), **kwargs)  # type: ignore[arg-type]
+
+    def set_agent_transient(self, *args: object, entered_tick: int, **kwargs: object) -> None:
+        super().set_agent_transient(*args, entered_tick=self.store_clock(), **kwargs)  # type: ignore[arg-type]
+
+
+class _ClaimsTheStoresClock(ArtifactRegistry):
+    """Keeps its callers' ticks and declares that its store keeps the time."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+    store_clock = _OwnClockRegistry.store_clock
+
+
+class _HidesItsOwnClock(_OwnClockRegistry):
+    """Stamps its own clock and declares its callers' ticks."""
+
+    liveness_record = R18_LIVENESS_SOURCE
+
+
+class _DeclaresNoClock(ArtifactRegistry):
+    """A registry class written before the record was asked for."""
+
+    liveness_record = None
+
+
+class _HalfDeclaredClock(ArtifactRegistry):
+    """Names its source and leaves out what the record must also state."""
+
+    liveness_record = SimpleNamespace(source=LivenessSource.CALLER_TICKS)
+
+
+@dataclass
+class _OneRegistryFactory:
+    """Mints ``registry_class``, once per call, with no way to reopen it."""
+
+    registry_class: type[ArtifactRegistry]
+
+    def __call__(self) -> ArtifactRegistry:
+        return self.registry_class()
+
+    def close_all(self) -> None:
+        return None
+
+    @property
+    def db_path(self) -> Path | None:
+        return None
+
+
+class _RestampingFactory(_OneRegistryFactory):
+    """Its store sets every heartbeat to the present as it is opened, so a
+    holder that fell silent before a restart is alive again after it."""
+
+    def reopen(self, registry: ArtifactRegistry) -> ArtifactRegistry:
+        beats = registry._heartbeat_by_agent  # noqa: SLF001 - test stub reaches in
+        beats.update(dict.fromkeys(beats, int(time.time())))
+        return registry
+
+
+def test_a_registry_that_keeps_its_own_clock_and_says_so_passes_the_liveness_scenario() -> None:
+    """The stub is not broken everywhere: only a wrong declaration fails it.
+    With no way to reopen it, the kit says that check does not apply."""
+    reopened = kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(_OwnClockRegistry))
+    assert reopened is kit.ReopenCheck.NOT_APPLICABLE
+    kit.assert_sweep_reclaim_records_its_cause(_OneRegistryFactory(_OwnClockRegistry))
+
+
+@pytest.mark.parametrize("stub", [_ClaimsTheStoresClock, _HidesItsOwnClock])
+def test_a_registry_that_declares_the_wrong_clock_fails_the_kit(stub: type[ArtifactRegistry]) -> None:
+    """THE TEETH for the liveness-source scenario: a sweep trusts the record,
+    so a wrong one ends live holders or keeps dead ones. The reclaim's own
+    stamp is held to it too."""
+    factory = _OneRegistryFactory(stub)
+    with pytest.raises(AssertionError, match="the grant stamp reads .* declares LivenessSource"):
+        kit.assert_declared_liveness_source_matches_contract(factory)
+    with pytest.raises(AssertionError, match="reclamation slot"):
+        kit.assert_sweep_reclaim_records_its_cause(factory)
+
+
+@pytest.mark.parametrize("stub", [_DeclaresNoClock, _HalfDeclaredClock])
+def test_a_registry_with_no_whole_liveness_record_is_told_what_to_declare(stub: type[ArtifactRegistry]) -> None:
+    """An outside backend that passed before the record was asked for fails
+    here, so the message must be enough to fix it. The explicit override is
+    held to the same shape."""
+    with pytest.raises(AssertionError) as undeclared:
+        kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(stub))
+    with pytest.raises(AssertionError) as overridden:
+        kit.assert_declared_liveness_source_matches_contract(
+            _OneRegistryFactory(ArtifactRegistry), contract_record=_HalfDeclaredClock.liveness_record
+        )
+    for message in (str(undeclared.value), str(overridden.value)):
+        for needed in (
+            "liveness_record", "LivenessSource.CALLER_TICKS", "LivenessSource.BACKEND_SOURCED",
+            "survives_authority_failover",
+        ):
+            assert needed in message, message
+
+
+def test_an_explicit_record_stands_in_for_the_classs_own() -> None:
+    for record in (R18_LIVENESS_SOURCE, None):
+        kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(ArtifactRegistry), contract_record=record)
+    with pytest.raises(AssertionError, match="the grant stamp reads"):
+        kit.assert_declared_liveness_source_matches_contract(
+            _OneRegistryFactory(_ClaimsTheStoresClock), contract_record=BACKEND_SOURCED_LIVENESS
+        )
+
+
+@pytest.mark.parametrize("stub", [ArtifactRegistry, _OwnClockRegistry])
+def test_a_store_that_stamps_anew_when_opened_fails_the_kit(stub: type[ArtifactRegistry]) -> None:
+    """Under either clock. For a store that keeps its own, the kit lets a
+    second pass first, or the new stamp would equal the one it replaced."""
+    with pytest.raises(AssertionError, match="changed when the store was opened again"):
+        kit.assert_declared_liveness_source_matches_contract(_RestampingFactory(stub))
 
 
 def test_torn_pair_stub_fails_pair_atomicity_scenario() -> None:

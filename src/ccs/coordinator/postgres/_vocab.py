@@ -290,6 +290,7 @@ _FUNCTION_FIELDS = {
     "holder_states": _HOLDER_STATES_SQL,
     "lock_agent_notices": _NOTICE_LOCK_SQL,
     "schema_version": SCHEMA_VERSION,
+    "store_clock": _STORE_CLOCK_SQL,
 }
 
 

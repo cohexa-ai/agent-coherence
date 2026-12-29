@@ -32,7 +32,9 @@ CREATE TABLE ccs_spike.artifacts (
 -- state holds one of the four stable state names, so a short code such as
 -- 'M' fails loudly instead of slipping past the index below; transient_state,
 -- when set, one of the six transient names. A grant into MODIFIED or
--- EXCLUSIVE records its tick; a sweep reclaim records its cause beside it.
+-- EXCLUSIVE records its time; a sweep reclaim records its cause and time
+-- beside it; a transient records when it was marked. Each of these is in whole
+-- seconds of the store's clock, never a caller's.
 CREATE TABLE ccs_spike.agent_states (
     tenant_id             text NOT NULL,
     artifact_id           text NOT NULL,
@@ -258,11 +260,11 @@ CREATE TABLE IF NOT EXISTS ccs_spike.effect_records (
     CHECK (state = 'unknown' OR num_nulls(settled_at, settled_by, evidence_digest) = 0)
 );
 
--- Heartbeats: the highest tick each agent's callers sent, in the callers'
--- clock (the host's wall clock), never the server's. No foreign key: an agent
--- is not an artifact, so a removal leaves its heartbeat; a forget of the
--- agent removes it. The calling role may read this table: it holds no
--- secret, and every read names its tenant.
+-- Heartbeats: when each agent last sent one, in whole seconds of the store's
+-- clock, never a caller's. No foreign key: an agent is not an artifact, so a
+-- removal leaves its heartbeat; a forget of the agent removes it. The calling
+-- role may read this table: it holds no secret, and every read names its
+-- tenant.
 CREATE TABLE ccs_spike.heartbeats (
     tenant_id text NOT NULL,
     agent     text NOT NULL,
@@ -763,9 +765,11 @@ $ccs$;
 --   * taking MODIFIED or EXCLUSIVE, or a read claim from outside them,
 --     captures the owner generation as the agent's claim; nothing else
 --     touches the claim;
---   * taking MODIFIED or EXCLUSIVE records the grant tick and clears the
---     reclaim cause; leaving them drops the tick;
+--   * taking MODIFIED or EXCLUSIVE records the grant's time and clears the
+--     reclaim cause; leaving them drops the time;
 --   * any state but INVALID, when observed, records the version seen.
+-- Both times are the store's clock, read once the anchor is held, so a call
+-- that waited is stamped when it went on. The caller's tick is ignored.
 -- Returns win, other_holder (another agent holds the artifact for writing;
 -- it is never demoted) or not_held (a commit's promotion of an agent that no
 -- longer holds the artifact for writing), with the claim and owner generation
@@ -800,6 +804,7 @@ DECLARE
     v_prior_trigger text;
     v_prior_tick bigint;
     v_prior_observed bigint;
+    v_now bigint;
     v_prev_me boolean;
     v_new_me boolean;
     v_granted bigint;
@@ -823,6 +828,7 @@ BEGIN
         LEFT JOIN agent_states s
           ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    v_now := floor(extract(epoch FROM clock_timestamp()))::bigint;
     v_prev_me := coalesce(v_prior IN ('MODIFIED', 'EXCLUSIVE'), false);
     v_new_me := p_state IN ('MODIFIED', 'EXCLUSIVE');
 
@@ -841,14 +847,14 @@ BEGIN
     IF (v_new_me AND NOT v_prev_me) OR (p_captures_claim AND p_state <> 'INVALID' AND NOT v_prev_me) THEN
         captured_generation := owner_gen;
     END IF;
-    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN p_tick
+    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN v_now
                       WHEN v_prev_me AND NOT v_new_me THEN NULL
                       ELSE v_prior_granted END;
     v_reclaim_trigger := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
                               WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_trigger
                               ELSE v_prior_trigger END;
     v_reclaim_tick := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
-                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_tick
+                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN v_now
                            ELSE v_prior_tick END;
     v_observed := CASE WHEN p_state <> 'INVALID' AND p_observed THEN v_version ELSE v_prior_observed END;
 
@@ -1093,8 +1099,10 @@ END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
--- Marking creates an INVALID row when the agent has none; a missing artifact
--- is a loud error. Clearing a missing artifact or row changes nothing.
+-- A mark is stamped with the store's clock once the anchor is held, whatever
+-- tick the caller sent. Marking creates an INVALID row when the agent has
+-- none; a missing artifact is a loud error. Clearing a missing artifact or row
+-- changes nothing.
 CREATE FUNCTION ccs_spike.set_agent_transient(
     p_tenant_id text,
     p_artifact_id text,
@@ -1116,7 +1124,7 @@ BEGIN
             USING ERRCODE = 'CC001';
     END IF;
     INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, transient_state, transient_tick)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, p_tick)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, floor(extract(epoch FROM clock_timestamp()))::bigint)
         ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET transient_state = excluded.transient_state, transient_tick = excluded.transient_tick;
 END;
@@ -1804,11 +1812,11 @@ BEGIN
 END;
 $ccs$;
 
--- Keep the highest heartbeat tick an agent's callers sent: a lower tick, sent
--- late or by a caller whose clock runs behind, leaves the higher one. The
--- tick stored is the caller's, never the server's clock, since a sweep
--- compares it with a tick of its own. A missing agent or tick is refused
--- before anything is written.
+-- Stamp an agent's heartbeat with the store's clock, which is what a sweep
+-- compares it with. The caller's tick is ignored. The clock is read once the
+-- agent's row is held, so a heartbeat that waited behind another is never
+-- stamped earlier than it, and a stamp left ahead of the clock is replaced. A
+-- missing agent or tick is refused before anything is written.
 CREATE FUNCTION ccs_spike.record_heartbeat(
     p_tenant_id text,
     p_agent text,
@@ -1825,14 +1833,15 @@ BEGIN
         RAISE EXCEPTION 'ccs: no agent or tick for a heartbeat'
             USING ERRCODE = 'CC002';
     END IF;
-    INSERT INTO heartbeats AS h (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, p_tick)
-        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = greatest(h.last_tick, excluded.last_tick);
+    INSERT INTO heartbeats (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, floor(extract(epoch FROM clock_timestamp()))::bigint)
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = floor(extract(epoch FROM clock_timestamp()))::bigint;
 END;
 $ccs$;
 
--- Record a reclamation's trigger and the caller's tick on one agent's row,
--- after the artifact's anchor. An artifact with no anchor, or an agent with
--- no row on it, changes nothing and raises nothing.
+-- Record a reclamation's trigger on one agent's row, stamped with the store's
+-- clock after the artifact's anchor. The caller's tick is ignored. An
+-- artifact with no anchor, or an agent with no row on it, changes nothing and
+-- raises nothing.
 CREATE FUNCTION ccs_spike.record_last_reclamation(
     p_tenant_id text,
     p_artifact_id text,
@@ -1856,7 +1865,7 @@ BEGIN
     IF NOT FOUND THEN
         RETURN;
     END IF;
-    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = p_tick
+    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = floor(extract(epoch FROM clock_timestamp()))::bigint
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
 END;
 $ccs$;
@@ -1991,7 +2000,6 @@ SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
 AS $ccs$
 DECLARE
-    v_now bigint := floor(extract(epoch FROM now()))::bigint;
     v_verdict text;
 BEGIN
     IF NOT coalesce(p_transient_sec >= 1 AND p_transient_sec < 'Infinity'
@@ -2018,8 +2026,9 @@ BEGIN
         LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
     -- What each trigger means, from the registry's own trigger sets. A verdict
-    -- that is no trigger matches no row, so it moves nothing.
-    PERFORM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, v_now,
+    -- that is no trigger matches no row, so it moves nothing. The transition
+    -- stamps the store's clock itself, so the tick it is sent is a bare 0.
+    PERFORM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, 0,
                             t.bumps_epoch, t.reclaims, t.captures_claim, false, true)
         FROM (VALUES
             ('forgotten', false, false, false),

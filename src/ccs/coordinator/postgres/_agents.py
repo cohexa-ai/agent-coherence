@@ -3,8 +3,9 @@
 
 """The binding's liveness and agent records: each agent's heartbeat, the
 reclamation record on one agent's row, the holders of an artifact, and the
-forget of an agent that has ended, each one call to the store. Ticks are the
-caller's, in the caller's clock; the store never stamps its own."""
+forget of an agent that has ended, each one call to the store. The store stamps
+a heartbeat and a reclamation with its own clock; the tick a caller sends is
+checked and otherwise unused."""
 
 from __future__ import annotations
 
@@ -32,26 +33,29 @@ class _AgentMixin(_ConnectionMixin):
     # -- heartbeats ---------------------------------------------------------------
 
     def record_heartbeat(self, agent_id: UUID, now_tick: int) -> None:
-        """Keep the higher of the agent's recorded tick and ``now_tick``, in
-        one call. The tick is stored as sent, in the caller's clock."""
+        """Stamp the agent's heartbeat with the store's clock, in one call.
+        ``now_tick`` is checked and not stored."""
         self._mutate(_CALL_RECORD_HEARTBEAT, agent_id, (_key(agent_id), _require_int("now_tick", now_tick)))
 
     def last_heartbeat_tick(self, agent_id: UUID) -> int | None:
-        """The highest tick the agent's callers sent, or None when none has."""
+        """When the agent last sent a heartbeat, in whole seconds of the
+        store's clock, or None when it never has."""
         rows = self._read(_SQL_HEARTBEAT, _key(agent_id))
         return rows[0][0] if rows else None
 
     # -- reclamation records ------------------------------------------------------
 
     def record_last_reclamation(self, agent_id: UUID, artifact_id: UUID, trigger: str, tick: int) -> None:
-        """Record ``trigger`` and ``tick`` on the agent's row, in one call that
-        takes the artifact's anchor first. A missing artifact or row changes
-        nothing and raises nothing."""
+        """Record ``trigger`` on the agent's row, stamped with the store's
+        clock, in one call that takes the artifact's anchor first. ``tick`` is
+        checked and not stored. A missing artifact or row changes nothing and
+        raises nothing."""
         params = (_key(artifact_id), _key(agent_id), trigger, _require_int("tick", tick))
         self._mutate(_CALL_RECORD_RECLAMATION, artifact_id, params)
 
     def get_last_reclamation(self, agent_id: UUID, artifact_id: UUID) -> ReclamationSlot | None:
-        """The trigger and tick last recorded on the agent's row, or None."""
+        """The trigger last recorded on the agent's row and when, by the
+        store's clock, or None."""
         row = self._agent_row(artifact_id, agent_id)
         if row is None or row.last_reclaim_trigger is None:
             return None

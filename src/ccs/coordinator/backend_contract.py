@@ -111,8 +111,8 @@ class MemberContract:
 # (+15 methods) and ForeignWriteDetection (+9 methods), classified against the CoordinatorService call sites. The
 # ATOMIC_CLASS members are the ones the service touches INSIDE its atomic
 # mutation paths (``write`` / ``commit`` / ``commit_cas`` under ``abort_guard``;
-# ``invalidate``; ``release_to_reader``; the same-lock
-# ``enforce_stable_grant_timeouts`` sweep; the
+# ``invalidate``; ``release_to_reader``; the sweep of stale write grants, the
+# same-lock ``enforce_stable_grant_timeouts`` or the backend's own; the
 # session capture). INDEPENDENT members are individually-durable mutations that
 # do not compose into the R9 RMW. READ_ONLY members never mutate.
 #
@@ -267,8 +267,8 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "base",
         "Writes a (trigger, tick) reclamation slot for one pair, in its OWN "
-        "transaction. NOT the sweep's write: enforce_stable_grant_timeouts does "
-        "not call it, because set_agent_state records a sweep reclaim's slot in "
+        "transaction. NOT the sweep's write: neither the coordinator's sweep nor "
+        "a backend's own calls it, because set_agent_state records a sweep reclaim's slot in "
         "the same write as the M/E->INVALID transition — a separate write that "
         "failed or was cut short after the reclaim would leave an INVALID pair "
         "/status reads as a plain release, and the next sweep skips an INVALID "
@@ -531,7 +531,8 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "get_transient_map",
         MemberClass.READ_ONLY,
         "base",
-        "Reads all transients for an artifact (enforce_transient_timeouts scan). "
+        "Reads all transients for an artifact (the scan of enforce_transient_timeouts, "
+        "the pass over a registry that keeps its callers' ticks). "
         "Non-mutating.",
     ),
     MemberContract(
@@ -927,7 +928,8 @@ The coordinator's bind gate
 (:func:`ccs.coordinator.backend_selection.open_selected_registry`) reads this
 map's names. Before it builds a backend, the backend's class hierarchy must
 declare every name here plus ``holds_writer_lock`` and ``fold_index_profile``,
-``complete = True``, and ``is_principal_store_shared`` as a bool. The two
+``complete = True``, ``is_principal_store_shared`` as a bool, and
+``liveness_record`` as a whole :class:`LivenessSourceObligation`. The three
 declarations must be plain class attributes: a property or a value set only on
 an instance is no declaration. The effect verbs are not required."""
 
@@ -1071,14 +1073,18 @@ R9_ATOMIC_BOUNDARY = AtomicBoundary(
         "compare."
     ),
     liveness_eviction_note=(
-        "Liveness EVICTION is a SEPARATE same-lock sweep "
-        "(enforce_stable_grant_timeouts), NOT read inside commit_cas's "
-        "transaction. It reclaims stale M/E grants (heartbeat / max-hold) and "
+        "Liveness EVICTION is a SEPARATE sweep, NOT read inside commit_cas's "
+        "transaction: a commit compares no stamp with a clock, so a holder past "
+        "every threshold commits until a sweep has moved its pair. The sweep "
+        "reclaims stale M/E grants (heartbeat / max-hold) and "
         "bumps owner_generation atomically with the M/E->INVALID transition — as "
         "does the voluntary invalidate release, to INVALID or to SHARED, so a "
         "release can never SUPPRESS "
-        "the epoch move by getting there before the sweep — both "
-        "serialized under the SAME registry lock as the atomic mutations. Per "
+        "the epoch move by getting there before the sweep. Where the stamps are "
+        "callers' ticks, the coordinator sweeps (enforce_stable_grant_timeouts) "
+        "under the SAME registry lock as the atomic mutations; where the backend "
+        "keeps the time, the backend judges and moves each pair in one atomic "
+        "step, serialized with the other writes of the pair's artifact. Per "
         "tier, a backend states whether liveness folds into the atomic RMW "
         "(Tier-1 may) or preserves the separate-sweep semantics WITH an equivalent "
         "serialization guarantee."
@@ -1380,8 +1386,9 @@ class LivenessSource(Enum):
 class LivenessSourceObligation:
     """R18 — a conforming backend (or the coordinator above it) MUST supply an
     authoritative time/lease source. Each registry class declares its own
-    record as the class attribute ``liveness_record``. Only ``source`` and
-    ``survives_authority_failover`` are read by code; the rest is prose.
+    record as the class attribute ``liveness_record``, which the bind gate
+    requires. Only ``source`` and ``survives_authority_failover`` are read by
+    code; the rest is prose.
 
     ``survives_authority_failover`` states whether the declared source stays
     authoritative when the node that keeps it is replaced by another. A backend
@@ -1398,26 +1405,33 @@ class LivenessSourceObligation:
 
 R18_LIVENESS_SOURCE = LivenessSourceObligation(
     requirement=(
-        "Heartbeat and lease timing must ride an AUTHORITATIVE time/lease source. "
-        "N stateless coordinators have no shared tick base, so this is a "
-        "backend-selection criterion alongside the atomic CAS."
+        "A registry states whose clock its heartbeat, grant, reclaim and "
+        "transient stamps are on, and each of them is judged by that clock and no "
+        "other. A stamp reads back after a close and a reopen as it was: liveness "
+        "is never recomputed from a clock when a store is opened. The wire rule, "
+        "for a backend that keeps the time: a caller sends durations, never "
+        "instants. An instant a caller does send is not stored and not compared "
+        "in the predicate that ends a grant."
     ),
     conforming_sources=(
-        "a backend-authoritative monotonic clock or sequence",
-        "a backend-native lease/TTL primitive (exactly what a Tier-2 lease "
-        "primitive provides; Tier-1 must state its source explicitly)",
+        "the ticks of the one coordinator that both stamps and sweeps, stored as "
+        "sent",
+        "the backend's own clock, read inside the atomic step that stamps or "
+        "judges",
+        "a lease or TTL of the backend's own, only where its record can state "
+        "survives_authority_failover = True and the end of a lease moves "
+        "owner_generation in the same atomic step",
     ),
     non_conforming=(
-        "Storing tick VALUES without an authoritative source does NOT conform — "
-        "that is the silent mis-evict / never-reclaim failure this requirement "
-        "names (the plan's second P0)."
+        "Stamps of one clock judged by another: ticks from callers whose clocks "
+        "differ, or a backend that keeps the time swept by a caller's tick, which "
+        "the coordinator refuses with LivenessSourceMismatch. Either ends a live "
+        "holder's grant early, or never ends a dead one's."
     ),
     shipped_source=(
-        "The shipped registries' source is CALLER-SUPPLIED LOGICAL TICKS under a "
-        "SINGLE coordinator. Fine single-host (one process is the authority); it "
-        "does NOT survive N coordinators — there is no shared tick base, so it "
-        "does not conform for the HA claim until a re-home supplies an "
-        "authoritative source."
+        "CALLER-SUPPLIED LOGICAL TICKS under a SINGLE coordinator: one process "
+        "stamps and sweeps, so its clock is the only one. More than one "
+        "coordinator on a store is not supported in this release."
     ),
     source=LivenessSource.CALLER_TICKS,
     survives_authority_failover=False,
@@ -1430,11 +1444,23 @@ BACKEND_SOURCED_LIVENESS = replace(
     shipped_source=(
         "The store's own clock, read inside the store's functions. The store also "
         "decides each reclaim, in the transaction that moves the owner generation. "
-        "One node keeps that clock."
+        "One node keeps that clock. One coordinator per tenant; more than one is "
+        "not supported in this release."
     ),
     source=LivenessSource.BACKEND_SOURCED,
 )
 """The record of a registry whose store keeps the time."""
+
+
+def is_liveness_record(value: object) -> bool:
+    """Whether ``value`` is a whole ``liveness_record``: the record type, with
+    the two fields code reads typed as declared. Anything less is no
+    declaration, whatever else it says."""
+    return (
+        isinstance(value, LivenessSourceObligation)
+        and isinstance(value.source, LivenessSource)
+        and isinstance(value.survives_authority_failover, bool)
+    )
 
 
 # ---------------------------------------------------------------------------
