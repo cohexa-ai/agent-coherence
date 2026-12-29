@@ -77,7 +77,8 @@ bash examples/cross_host/mint_certs.sh ~/coordinator-tls 10.0.0.1
 
 **Host 1 — the coordinator**, bound to that address, with a directory of its own as
 its root. Note the port it prints and the secret file,
-`~/coordinator/.coherence/hook.secret`:
+`~/coordinator/.coherence/hook.secret`. It stops after 15 idle minutes; start it
+again here, and give the client the new port:
 
 ```
 mkdir -p ~/coordinator
@@ -146,14 +147,16 @@ left as a Linux-host exercise.
 
 Before recording or sharing a remote run, the demo upholds these properties:
 the relaxed Host-allowlist still rejects (403) any non-bind host; `bind_host` is
-validated to RFC-1918/4193 (wildcard, loopback aliases, link-local, CGNAT, and
+validated to a private range (wildcard, loopback aliases, link-local, CGNAT, and
 public addresses are all rejected); the bearer secret is provisioned via a
 confidential channel (never an inline env var — it would leak in `ps` /
 `docker inspect`); and beyond loopback it travels only over verified https.
 
 **The coordinator** refuses to start on a non-loopback address without a certificate
 and key, and serves nothing but https there. It refuses a key that others can read,
-and a self-signed certificate.
+and a self-signed certificate. It can also stay on loopback behind
+[a TLS front on the same machine](../../docs/guide.md#a-tls-front-on-the-same-machine),
+which then holds the certificate.
 
 **The client** refuses to send its bearer to a non-loopback host over plain HTTP, and
 over https it sends it only once the certificate verifies. No setting turns either

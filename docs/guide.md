@@ -120,12 +120,14 @@ A store in Postgres is different: it moves to schema version 3, by hand, with
 every coordinator on it stopped. See
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres).
 
-A coordinator that clients reach over the network (`--bind-host`, or
-`CCS_REMOTE_HOST` on the client) now needs https, and no longer starts without a
-certificate. See
+A coordinator on a non-loopback address (`--bind-host`) no longer starts without
+a certificate, and its clients need https. See
 [Move a remote coordinator to https](#move-a-remote-coordinator-to-https), and
 start there if its store is in Postgres too. Nothing changes for a coordinator on
-the default loopback address.
+the default loopback address whose clients are on the same machine. If clients
+reach it through a TLS front, check their CA file, which may hold only a CA's
+certificate now; [the end of that section](#move-a-remote-coordinator-to-https)
+says more.
 
 What a 0.18.0 user can notice:
 
@@ -256,7 +258,10 @@ secret to it only over https. Moving one takes these steps, in this order:
    [A coordinator that serves https](#a-coordinator-that-serves-https). One that
    already sits behind a TLS front on its own machine can instead stay on
    loopback: drop `--bind-host`, and see
-   [A TLS front on the same machine](#a-tls-front-on-the-same-machine).
+   [A TLS front on the same machine](#a-tls-front-on-the-same-machine). A front on
+   another machine reached the coordinator over plain HTTP, which gets no answer
+   now: move it to the coordinator's machine, or point the clients at the
+   coordinator itself. A VPN does not replace the certificate either.
 
 6. **Give every client** the new port, the new secret if you replaced it, the CA
    file and `CCS_REMOTE_TLS=1`; see [What each client sets](#what-each-client-sets).
@@ -1192,7 +1197,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 ### What it does not do
 
 - **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts ([scope](#what-it-guarantees)). A coordinator that keeps its state in Postgres still serves one workspace on one machine, and the one Postgres primary is then a single point of failure too ([details](#keeping-coordinator-state-in-postgres)).
-- **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy.
+- **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy; one that [serves https](#a-coordinator-that-serves-https) closes the connection instead.
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
 - **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. Over MCP the check belongs to the server process: it knows what that process last read or wrote since it started, for every agent that calls it, and not what the agent's own file tools read ([details](#stale-write-guard-fs-mcp-server)). A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](#coherent-workspace-the-data-plane-for-shared-files)).
@@ -3778,7 +3783,8 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, or one beyond loopback
+[without `tls`](#a-coordinator-that-serves-https), `TlsConfigError` on a certificate or key it cannot serve with, `RuntimeError`
 when it cannot read the hook secret or start a thread, and
 `BackendBindRefused` when it cannot serve from the store its environment
 selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
@@ -4521,12 +4527,18 @@ agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
   --tls-cert ~/coordinator-tls/server.pem --tls-key ~/coordinator-tls/server.key
 ```
 
-- **The address** must be a private-range one (RFC 1918 or RFC 4193). The
-  coordinator listens on that address alone, serves nothing but https there, and
-  refuses to start on it without a certificate and key.
+- **The address** must be a private-range IPv4 one (RFC 1918). The coordinator
+  listens on that address alone, serves nothing but https there, and refuses to
+  start on it without a certificate and key.
 - **The two files** can also come from `CCS_SERVE_TLS_CERT_FILE` and
   `CCS_SERVE_TLS_KEY_FILE`; a flag wins over its variable. Give both or neither.
   On loopback the flags are refused and the variables are not read.
+- **From Python,** pass `tls=TlsServerConfig(cert_file, key_file)`, imported from
+  `ccs.adapters.claude_code.server_tls`, to
+  [`ensure_coordinator_handle`](#starting-a-coordinator-from-your-own-process) or
+  `ensure_coordinator`. The two variables are not read there, and a
+  `CoherentVolume` or a `SubstrateCoordinatorSession` cannot start such a
+  coordinator.
 - **File rules.** Each is a regular PEM file, not a symlink; where a certificate
   tool hands you links, name or copy the files they point to. Group and others may
   not write the certificate (mode `0644` is fine) and may not touch the key at all
@@ -4555,11 +4567,17 @@ export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
 agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-for-migration
 ```
 
-Every start takes a new port, also after an idle stop, so give each client the port
-the start printed.
+**It stops after 15 minutes without an authenticated request,** and no client can
+start it again over the network. Start it again on its own machine, and give each
+client the port that start printed, since every start takes a new one. A coordinator
+started from Python with `LifecycleConfig(idle_shutdown_sec=0)` has no idle stop.
+
+**While all its handler slots are busy** it closes a new connection without an
+answer, where a coordinator on loopback answers `503`. The client raises
+`CoordinatorUnavailable`; nothing was sent, so it can try again.
 
 Run a coordinator with `--bind-host` on a machine whose OS users you all trust, and
-give local clients the remote settings.
+give local clients [the remote settings](#what-each-client-sets).
 
 #### A TLS front on the same machine
 
@@ -4583,6 +4601,30 @@ process takes it next. Use this setup only on a machine whose other users you tr
 | `CCS_REMOTE_TLS` | `1`, for https |
 | `CCS_REMOTE_CA_FILE` | for a private CA: a PEM file with its root certificate, not an intermediate and not the server's own certificate; without it the system trust store decides |
 
+The settings alone connect nothing: a `CoherentVolume` built without
+`remote_endpoint` uses a coordinator of its own on loopback, and says nothing about
+it. Build the endpoint from them:
+
+```python
+from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.cli._coherence_client import RemoteCoordinatorConfig, resolve_remote_endpoint
+
+remote = RemoteCoordinatorConfig.from_env()
+endpoint = resolve_remote_endpoint(
+    remote.host, remote.port, remote.secret, scheme=remote.scheme, ca_file=remote.ca_file
+)
+volume = CoherentVolume(root, remote_endpoint=endpoint)
+```
+
+Such a volume takes no `managed` globs. List the shared files in
+`.coherence/tracked.yaml`, a YAML list of paths or globs, under the coordinator's own
+root before it starts: a file the coordinator does not track has no version there.
+Write with `write_cas_at()`, which refuses a stale write of a tracked file; a stale
+plain `write()` is not refused.
+
+A volume is the only client that takes an endpoint. The Claude Code hooks, the MCP
+server and the status and track commands use the coordinator of their own workspace.
+
 A symlink, FIFO or pipe, socket, device or directory in place of either file is
 refused at once. The CA file is read again on every request: to replace it, write the
 new one beside it and rename it over the old.
@@ -4592,9 +4634,10 @@ Without `CCS_REMOTE_TLS=1` a request to a non-loopback host raises
 `TlsVerificationFailed`, and a CA file that cannot be used raises `TlsConfigError`.
 In each case nothing was sent.
 
-`CCS_REMOTE_INSECURE`, `CCS_SERVE_INSECURE` and `CCS_TLS_TERMINATED`, which used to
-allow plain HTTP here, no longer do. A refusal names the ones still set; beside
-https, each is named in one warning per process.
+`CCS_REMOTE_INSECURE` on a client, and `CCS_SERVE_INSECURE` and `CCS_TLS_TERMINATED`
+on a coordinator, used to allow plain HTTP here and no longer do. Each side's refusal
+names its own when they are still set; beside https, each is named in one warning per
+process.
 
 A runnable setup, on two machines or in two Docker containers, is in
 [`examples/cross_host/README.md`](../examples/cross_host/README.md).

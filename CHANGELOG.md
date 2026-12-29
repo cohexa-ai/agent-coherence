@@ -22,14 +22,16 @@ the default SQLite store needs no migration.
 `CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE`, the
 settings that allow an unencrypted connection to a coordinator on a non-loopback
 address, stop working in this release. Coordinators on the default loopback
-address are not affected. With the coordinator stopped, in this order: stop it
-with the release you run now (`--bind-host <address> --prepare-for-migration`),
-since this one cannot drain a coordinator that speaks plain HTTP; upgrade that
-machine and every client, and unset the three settings; run `--rotate-secret` if
-the link was not encrypted, since the old secret stays valid until then; upgrade
-the store if it is in Postgres; start with `--tls-cert` and `--tls-key`; then give
-every client the new port, the secret, the CA file and `CCS_REMOTE_TLS=1`. A
-coordinator behind a TLS front on its own machine can stay on loopback instead.
+address are not affected. In this order: stop the coordinator with the release you
+run now (`--bind-host <address> --prepare-for-migration`), since this one cannot
+drain a coordinator that speaks plain HTTP; upgrade that machine and every client,
+and unset the three settings; run `--rotate-secret` if the link was not encrypted,
+since the old secret stays valid until then; upgrade the store if it is in Postgres;
+start with `--tls-cert` and `--tls-key`; then give every client the new port, the
+secret, the CA file and `CCS_REMOTE_TLS=1`. A coordinator behind a TLS front on its
+own machine can stay on loopback instead; a front on another machine has to move
+there, or go. A client that already used https needs a CA's certificate in
+`CCS_REMOTE_CA_FILE`, not the server's own.
 The guide's
 [Move a remote coordinator to https](docs/guide.md#move-a-remote-coordinator-to-https)
 gives each command.
@@ -43,8 +45,9 @@ gives each command.
   later. A file that cannot be used, such as a key others can read, a symlink or a
   self-signed certificate, is refused on one line with exit `2` before a store is
   opened; from Python, `ensure_coordinator` takes the pair as
-  `tls=TlsServerConfig(cert_file, key_file)` and raises `TlsConfigError`. The
-  files are read at a start only, so a renewed certificate needs a restart. The
+  `tls=TlsServerConfig(cert_file, key_file)`, from
+  `ccs.adapters.claude_code.server_tls`, and raises `TlsConfigError`. The files are
+  read at a start only, so a renewed certificate needs a restart. The
   guide's [A coordinator that serves https](docs/guide.md#a-coordinator-that-serves-https)
   has the setup, and `examples/cross_host/mint_certs.sh` mints a pair to try it.
 - **On Postgres, the store's clock decides which grants have gone stale.** The
@@ -88,7 +91,7 @@ gives each command.
   host over plain HTTP, whichever way its endpoint was built. `--tls-cert` and
   `--tls-key` replace `CCS_TLS_TERMINATED` and `CCS_SERVE_INSECURE`;
   `CCS_REMOTE_TLS=1`, with `CCS_REMOTE_CA_FILE` for a private CA, replaces
-  `CCS_REMOTE_INSECURE`. A refusal names those of the three that are still set;
+  `CCS_REMOTE_INSECURE`. Each side's refusal names its own when they are still set;
   beside https, each gives one warning per process.
 - **`CCS_REMOTE_CA_FILE` may hold only certificate-authority certificates**, and a
   server that presents one of them is refused before the bearer is sent. A client

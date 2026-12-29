@@ -27,7 +27,7 @@ a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT
 **user-configured, private-range coordinator endpoint** — never the internet, and
 no telemetry. This host-leaving traffic is opt-in, it carries the bearer over
 verified https only, and the coordinator binds beyond loopback only to an
-RFC-1918/4193 address and only with a TLS certificate and key (see the remote
+RFC-1918 address and only with a TLS certificate and key (see the remote
 coordinator demo, `examples/cross_host/`). With the flag unset the zero-outbound
 posture above is unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
 (a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
@@ -79,8 +79,9 @@ non-loopback host over plain HTTP is refused before anything is sent
 (`InsecureTransportRefused`), however the endpoint was built, and a coordinator
 refuses to start on a non-loopback address without a certificate and key. Neither
 check has an off switch. `CCS_REMOTE_INSECURE`, `CCS_SERVE_INSECURE` and
-`CCS_TLS_TERMINATED`, which used to allow plain HTTP there, admit nothing: a
-refusal names those still set, and beside https each gives one warning per process.
+`CCS_TLS_TERMINATED`, which used to allow plain HTTP there, admit nothing: each
+side's refusal names its own when they are still set, and beside https each gives
+one warning per process.
 A loopback endpoint speaks plain HTTP and needs no certificate.
 
 **What the client verifies.** `CCS_REMOTE_TLS=1` selects https. The client verifies
