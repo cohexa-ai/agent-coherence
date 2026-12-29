@@ -58,6 +58,8 @@ from ccs.core.exceptions import (
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     PIN_STATES,
     RESTORE_MEMBER_OUTCOMES,
+    RESTORE_OUTCOME_RESTORED,
+    RESTORE_OUTCOMES_PROVING_NO_WRITE,
     RESTORE_STATUSES,
     RETENTION_OFF_REASON,
     SESSION_ARTIFACT_NOT_IN_CUT_REASON,
@@ -88,7 +90,7 @@ from ccs.core.fence import coordinator_holds_content_claim
 from ccs.core.hashing import compute_content_hash
 from ccs.core.invariants import check_monotonic_version, check_single_writer
 from ccs.core.states import MESIState, TransientState
-from ccs.core.substrate import SHA256_HEX_RE, RestoreTier, sha256_hex
+from ccs.core.substrate import SHA256_HEX_RE, ArbitrationTier, RestoreTier, sha256_hex
 from ccs.core.types import (
     TRANSFER_STATUS_COMPLETED,
     TRANSFER_STATUS_DECLINED,
@@ -107,6 +109,7 @@ from ccs.core.types import (
     EffectRecord,
     EffectSettled,
     EffectSettleRefused,
+    EndedReads,
     FetchRequest,
     FetchResponse,
     InvalidationSignal,
@@ -3451,6 +3454,7 @@ class CoordinatorService:
         deleted_at_restore: float | None = None,
         abort: threading.Event | None = None,
         controller: UUID | None = None,
+        reads_ended: bool = False,
     ) -> None:
         """Record one member's durable restore progress (both columns written).
 
@@ -3462,6 +3466,13 @@ class CoordinatorService:
         non-terminal member look terminal. ``abort`` threads into
         :meth:`registry.abort_guard`. Raises ``KeyError`` for an unknown
         (checkpoint, member) pair.
+
+        An outcome that is new to the row, and does not prove that nothing was
+        written, first ends the reads of what the file held before
+        (:meth:`end_reads_of_restored_file`). The row is what makes that happen
+        once per restore: the same outcome again ends none, and the ``None``
+        reset arms it for the next restore. ``reads_ended`` says the caller has
+        ended them itself, as the restore engine does around its own write.
 
         ``controller`` (#191): as on
         :meth:`set_workspace_checkpoint_restore_status` — when given, a
@@ -3481,12 +3492,89 @@ class CoordinatorService:
             # and the write would admit a controller it has just excluded.
             if controller is not None:
                 self._require_restore_controller(checkpoint_id, controller)
+            wrote = restore_outcome is not None and restore_outcome not in RESTORE_OUTCOMES_PROVING_NO_WRITE
+            if wrote and not reads_ended:
+                self._end_reads_of_written_member(checkpoint_id, member_path, restore_outcome)
             self.registry.set_checkpoint_member_restore(
                 checkpoint_id,
                 member_path,
                 restore_outcome=restore_outcome,
                 deleted_at_restore=deleted_at_restore,
             )
+
+    def end_reads_of_restored_file(
+        self,
+        member_path: str,
+        fingerprint: str,
+        *,
+        if_version: int | None = None,
+        issued_at_tick: int = 0,
+        abort: threading.Event | None = None,
+    ) -> EndedReads:
+        """End the reads of a file whose content a restore replaces, where no
+        commit is sure to: the file is recorded at ``fingerprint`` already, so
+        its registration moves no version, or no content was ever recorded for
+        it, and a read can record the captured content before it registers.
+        Other recorded content is left to the registration's commit.
+
+        The restore engine calls this around its write. Before it, so that a run
+        that stops once the bytes are down has told everyone. And after it, with
+        ``if_version`` set to the version the first call answered, for a session
+        that read in between: a version that has moved since then was moved by a
+        commit, which ended those reads itself, and whoever reads now, the
+        committing source included, read the restored content.
+
+        A read ends as its own session's release would end it
+        (``RELEASE_TRIGGER``), at an unchanged version, so strict mode refuses
+        the session's next edit until it reads again. MODIFIED ends too: that
+        edit has committed, and what its session does next is a new one.
+        EXCLUSIVE stays, as a registration leaves it: that edit is admitted and
+        may be landing, and refusing its commit would leave its bytes on disk
+        unrecorded.
+
+        Resolves nothing it does not find and never mints."""
+        with self.registry.abort_guard(abort):
+            artifact = self._workspace_member_artifact(member_path)
+            if artifact is None:
+                return EndedReads()
+            moved = if_version is not None and artifact.version != if_version
+            if moved or artifact.content_hash not in ("", None, fingerprint):
+                return EndedReads(version=artifact.version)
+            ended = [
+                self._invalidate_impl(
+                    agent_id=holder,
+                    artifact_id=artifact.id,
+                    new_version=artifact.version,
+                    issuer_agent_id=holder,
+                    issued_at_tick=issued_at_tick,
+                )
+                for holder, state in self.registry.get_state_map(artifact.id).items()
+                if state in (MESIState.SHARED, MESIState.MODIFIED)
+            ]
+        return EndedReads(
+            version=artifact.version, signals=tuple(signal for signal in ended if signal is not None)
+        )
+
+    def _end_reads_of_written_member(
+        self, checkpoint_id: str, member_path: str, outcome: str
+    ) -> None:
+        """End the reads of a member's file, unless its row holds ``outcome``
+        already or the member is no file the restore wrote: a substrate object,
+        whose key may be spelled like a file's path, or a member captured
+        absent, which has no fingerprint. Caller holds the abort guard and
+        records ``outcome`` next, so a stop in between ends them twice and never
+        leaves a session untold."""
+        row = next(
+            (row for row in self.registry.get_checkpoint_members(checkpoint_id) if row.member_path == member_path),
+            None,
+        )
+        if (
+            row is not None
+            and row.restore_outcome != outcome
+            and row.fingerprint is not None
+            and row.arbitration_tier != ArbitrationTier.NATIVE_CAS.value
+        ):
+            self.end_reads_of_restored_file(member_path, row.fingerprint)
 
     def list_workspace_checkpoints(self) -> "list[CheckpointRecord]":
         """Every checkpoint header, ordered ``(created_at, checkpoint_id)``.
@@ -3602,7 +3690,11 @@ class CoordinatorService:
            whose prior run's ``commit_all`` landed re-answers without a second
            version bump (exactly-once), and a member whose leg rode a
            coordinator-connected volume (its ``write_cas_at`` already
-           committed) is never double-registered.
+           committed) is never double-registered. A skipped member has no
+           commit to invalidate its readers. The engine has ended their reads
+           around its write; for a caller that recorded no outcome for the
+           member, they end here, and the member is recorded ``restored`` so
+           that a retry ends none.
         3. The rest form ONE :meth:`commit_all` batch — ``expected_version``
            read here per member, ``content_hash`` = the fingerprint,
            ``content=None`` — under the D4 preconditions (the CONTROLLER must
@@ -3697,6 +3789,7 @@ class CoordinatorService:
                 retry_of_own_registration=retry_of_own,
             )
 
+        ended = self._record_unrecorded_writes(checkpoint_id, entries, issued_at_tick, abort)
         skipped: list[str] = []
         batch: dict[UUID, CommitAllEntry] = {}
         path_by_artifact: dict[UUID, str] = {}
@@ -3733,6 +3826,7 @@ class CoordinatorService:
                     "fingerprint — commit_all was never called"
                 ),
                 skipped=tuple(skipped),
+                signals=ended,
                 retry_of_own_registration=retry_of_own,
             )
 
@@ -3743,7 +3837,7 @@ class CoordinatorService:
             abort=abort,
         )
         if isinstance(out, MultiCommitConflict):
-            # All-or-nothing HELD: nothing mutated, no signals. Typed per-path
+            # All-or-nothing HELD: nothing committed. Typed per-path
             # reasons — stale_read_generation is the fence rejecting a
             # superseded controller's late apply.
             return WorkspaceRegistrationResult(
@@ -3758,6 +3852,7 @@ class CoordinatorService:
                     path_by_artifact[art_id]: conflict
                     for art_id, conflict in out.per_artifact.items()
                 },
+                signals=ended,
                 retry_of_own_registration=retry_of_own,
             )
         result, signals = out
@@ -3778,9 +3873,34 @@ class CoordinatorService:
             ),
             versions=versions,
             skipped=tuple(skipped),
-            signals=tuple(signals),
+            signals=(*ended, *signals),
             retry_of_own_registration=retry_of_own,
         )
+
+    def _record_unrecorded_writes(
+        self,
+        checkpoint_id: str,
+        entries: "Sequence[WorkspaceRestoreWrite]",
+        issued_at_tick: int,
+        abort: threading.Event | None,
+    ) -> tuple[InvalidationSignal, ...]:
+        """Record ``restored`` for each registered write whose member has no
+        outcome yet, ending the reads of what it replaced first. The engine
+        records every outcome before it registers, so this finds work only for
+        a caller that registers without recording."""
+        ended: list[InvalidationSignal] = []
+        with self.registry.abort_guard(abort):
+            rows = {row.member_path: row for row in self.registry.get_checkpoint_members(checkpoint_id)}
+            for write in entries:
+                if rows[write.member_path].restore_outcome is not None:
+                    continue
+                ended += self.end_reads_of_restored_file(
+                    write.member_path, write.fingerprint, issued_at_tick=issued_at_tick
+                ).signals
+                self.registry.set_checkpoint_member_restore(
+                    checkpoint_id, write.member_path, restore_outcome=RESTORE_OUTCOME_RESTORED
+                )
+        return tuple(ended)
 
     def _claim_workspace_registration(
         self,
@@ -3911,15 +4031,20 @@ class CoordinatorService:
         spellings into one row leaves the answer as it was. The in-memory
         registry scans names, matching that method's first-match scan.
         """
+        artifact = self._workspace_member_artifact(member_path)
+        return artifact is not None and artifact.content_hash == fingerprint
+
+    def _workspace_member_artifact(self, member_path: str) -> Artifact | None:
+        """The artifact recorded for ``member_path``, or ``None``: a pure read,
+        by the lookup :meth:`workspace_member_registered` describes."""
         if isinstance(self.registry, SqliteExtended):
             found = self.registry.lookup_artifact_id_by_name(member_path)
-            artifact = None if found is None else self.registry.get_artifact(found)
-            return artifact is not None and artifact.content_hash == fingerprint
+            return None if found is None else self.registry.get_artifact(found)
         for artifact_id in self.registry.artifact_ids():
             artifact = self.registry.get_artifact(artifact_id)
             if artifact is not None and artifact.name == member_path:
-                return artifact.content_hash == fingerprint
-        return False
+                return artifact
+        return None
 
     # ------------------------------------------------------------------
     # Targeted grant handoff (#185): transfer, accept, decline and

@@ -142,6 +142,16 @@ hash filter (an artifact already carrying the manifest fingerprint is skipped,
 so a crash between the ``commit_all`` landing and the marker write still
 re-answers without a second version bump).
 
+**Ending the reads of what a restore replaces.** A session that read a file
+before the restore wrote it holds content that is gone. The registration's
+commit ends that read when the file's version moves; a file already recorded at
+the manifest fingerprint, because it was changed outside the coordinator, is
+skipped and moves none. So the file leg ends the reads itself, just before it
+writes and again just after for a session that read in between
+(:meth:`CheckpointRestoreStore.end_reads_of_restored_file`). A leg that finds
+the file right writes nothing and ends nothing, which is why a resume, or
+another checkpoint's restore, takes no read from a session that has read again.
+
 **Pins (WV Unit 6 / R9)** — "``restorable`` means restorable, or says
 ``restorable-unpinned`` loudly". :meth:`WorkspaceVersioner.checkpoint` runs
 the pin legs by default (``pin=True``) right after the manifest persists —
@@ -262,7 +272,7 @@ from ccs.core.exceptions import (
 )
 from ccs.core.substrate import ArbitrationTier, RestoreTier, derive_restore_tier
 from ccs.core.substrate import sha256_hex as _sha256_hex
-from ccs.core.types import WorkspaceRegistrationResult, WorkspaceRestoreWrite
+from ccs.core.types import EndedReads, WorkspaceRegistrationResult, WorkspaceRestoreWrite
 
 logger = logging.getLogger(__name__)
 
@@ -470,6 +480,9 @@ class CheckpointRestoreStore(Protocol):
     registration answer from the coordinator's registered state (a
     refused-terminal registration must never re-read as ``None``-means-fine)
     — it never resolves, mints, or mutates anything.
+    :meth:`end_reads_of_restored_file` ends the reads of a file the engine is
+    about to write, or has just written, where no commit is sure to; the engine
+    says so when it records the member, with ``reads_ended``.
     :meth:`WorkspaceVersioner.restore` verifies its service speaks this surface
     BEFORE touching any state (fail-fast on a capture-only service).
     """
@@ -494,7 +507,18 @@ class CheckpointRestoreStore(Protocol):
         *,
         restore_outcome: str | None,
         deleted_at_restore: float | None = None,
+        reads_ended: bool = False,
     ) -> None:
+        ...
+
+    def end_reads_of_restored_file(
+        self,
+        member_path: str,
+        fingerprint: str,
+        *,
+        if_version: int | None = None,
+        issued_at_tick: int = 0,
+    ) -> EndedReads:
         ...
 
     def register_workspace_restore(
@@ -740,6 +764,9 @@ class MemberRestoreOutcome:
     (:meth:`WorkspaceVersioner._outcome_from_durable_row`), and an object write
     whose outcome was lost and then reconciled (see
     :meth:`WorkspaceVersioner._observation_of_overwritten`).
+
+    ``reads_ended`` counts the sessions whose read of the replaced content this
+    run's leg ended. Run-local, like the observation.
     """
 
     member_path: str
@@ -750,6 +777,7 @@ class MemberRestoreOutcome:
     deleted_at_restore: float | None = None
     resumed_from_prior_run: bool = False
     observation: RestoreObservation = OBSERVATION_NO_WRITE_ATTEMPTED
+    reads_ended: int = 0
 
 
 @dataclass(frozen=True)
@@ -780,9 +808,11 @@ class RestoreRegistration:
     forced); ``deleted_recorded`` names the delete-leg members whose
     registration is their durable ``deleted_at_restore`` record; ``skipped``
     names file members already registered at the manifest fingerprint (the
-    exactly-once filter). ``invalidated_peers`` counts the invalidation
-    signals the commit returned (broadcast-after-commit: registered peers
-    holding a member were atomically invalidated by the registry).
+    exactly-once filter). ``invalidated_peers`` counts the reads this run
+    ended: the invalidation signals the commit returned (broadcast-after-commit:
+    registered peers holding a member were atomically invalidated by the
+    registry) and the reads the legs ended around their own writes
+    (:attr:`MemberRestoreOutcome.reads_ended`).
 
     Run-local detail, durable REBUILD: durable rows retain outcomes and the
     ``registered`` status marker, not this detail — a report rebuilt from
@@ -869,12 +899,16 @@ class _LegBudget:
     design — the durable truth is the member's terminal ``restore_outcome``,
     so a crash-resumed run re-arms a fresh budget for a member that never
     reached one: each run is individually bounded, and no run can livelock.
+
+    ``reads_ended`` is the leg's other tally across its attempts: an attempt
+    whose write was refused has ended reads too.
     """
 
     def __init__(self, limit: int) -> None:
         self._lock = threading.RLock()
         self._limit = limit
         self._attempts = 0
+        self.reads_ended = 0
 
     def try_consume(self) -> int | None:
         """Admit one leg iteration: its 1-based number, or ``None`` when spent."""
@@ -1835,10 +1869,15 @@ class WorkspaceVersioner:
                 row.member_path,
                 restore_outcome=outcome.outcome,
                 deleted_at_restore=outcome.deleted_at_restore,
+                reads_ended=True,
             )
             outcomes.append(outcome)
         registration = self._registration_seam(
             store, checkpoint_id, rows, outcomes, prior_run=prior_registration
+        )
+        registration = replace(
+            registration,
+            invalidated_peers=registration.invalidated_peers + sum(o.reads_ended for o in outcomes),
         )
         if registration.status in (
             WORKSPACE_REGISTRATION_COMMITTED,
@@ -2606,6 +2645,12 @@ class WorkspaceVersioner:
         self, row: CheckpointMember, member: _FileMember
     ) -> MemberRestoreOutcome:
         budget = _LegBudget(MAX_RESTORE_LEG_REDRIVES)
+        outcome = self._redrive_file_leg(row, member, budget)
+        return replace(outcome, reads_ended=budget.reads_ended)
+
+    def _redrive_file_leg(
+        self, row: CheckpointMember, member: _FileMember, budget: _LegBudget
+    ) -> MemberRestoreOutcome:
         # Lazily resolved, after the converged check (token-identity first —
         # an already-matching live state concludes ``converged`` even when
         # retention has since expired; the resolver is consulted only when a
@@ -2744,6 +2789,7 @@ class WorkspaceVersioner:
         path = row.member_path
         source = member.source
         assert isinstance(source, FileRestoreTarget)  # pre-flight guaranteed
+        recorded = self._end_replaced_reads(row, budget)
         try:
             source.write_cas_at(path, live_version, pinned)
         except CasVersionConflict:
@@ -2787,6 +2833,10 @@ class WorkspaceVersioner:
                 ),
                 observation=OBSERVATION_NOT_RECORDED,
             )
+        # With no record of the file before the write, only a read of the restored
+        # content can be on record now.
+        if recorded is not None:
+            self._end_replaced_reads(row, budget, if_version=recorded)
         return MemberRestoreOutcome(
             member_path=path,
             outcome=RESTORE_OUTCOME_RESTORED,
@@ -2812,6 +2862,21 @@ class WorkspaceVersioner:
                 fingerprint=live_fingerprint,
             ),
         )
+
+    def _end_replaced_reads(
+        self, row: CheckpointMember, budget: _LegBudget, *, if_version: int | None = None
+    ) -> int | None:
+        """End the reads of the content this leg replaces in ``row``'s file.
+        Returns the file's recorded version."""
+        assert row.fingerprint is not None  # only a captured file is written
+        ended = self._require_restore_store().end_reads_of_restored_file(
+            row.member_path,
+            row.fingerprint,
+            if_version=if_version,
+            issued_at_tick=int(self._clock()),
+        )
+        budget.reads_ended += len(ended.signals)
+        return ended.version
 
     # --- restore report reconstruction (durable rows → report) ----------------
 

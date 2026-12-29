@@ -218,7 +218,9 @@ class WorkspaceRegistrationResult:
     (the artifact's current ``content_hash`` equals the write's fingerprint):
     the idempotency filter that makes crash-resumed registration exactly-once
     — a re-run of an already-landed registration re-answers without a second
-    version bump.
+    version bump. No commit invalidates the readers of such a member, so its
+    reads end here, once per restore, when the caller has not recorded the
+    member's outcome yet: ``signals`` carries those too, under every status.
 
     ``retry_of_own_registration`` (#191) is ``True`` when this controller had
     already claimed the checkpoint's registration before this call — the call
@@ -579,6 +581,19 @@ class InvalidationSignal:
     issuer_agent_id: UUID
     victim_agent_id: UUID | None = None
     victim_state: MESIState | None = None
+
+
+@dataclass(frozen=True)
+class EndedReads:
+    """What ending the reads of one restored file did.
+
+    ``version`` is the file's recorded version, ``None`` when the coordinator
+    has no record of the file; a caller about to write passes it back as
+    ``if_version`` afterwards. ``signals`` names each session whose read ended.
+    """
+
+    version: int | None = None
+    signals: tuple[InvalidationSignal, ...] = ()
 
 
 @dataclass(frozen=True)
