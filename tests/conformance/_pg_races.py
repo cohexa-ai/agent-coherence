@@ -349,10 +349,20 @@ def is_locked(store: RaceStore, hold: Hold) -> bool:
 
 def write_grant_to(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     """A write grant to ``agent``, with the flags the binding sends."""
+    return _moved_by_a_write(store.roles.schema, MESIState.EXCLUSIVE, (artifact, agent))
+
+
+def write_grant_taken_from(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
+    """What a write by someone else does to ``agent``, the artifact's holder,
+    before it takes the grant for itself."""
+    return _moved_by_a_write(store.roles.schema, MESIState.INVALID, (artifact, agent))
+
+
+def _moved_by_a_write(schema: str, state: MESIState, row: tuple[UUID, UUID]) -> Hold:
     flags = astuple(_TransitionFlags.for_trigger("write"))
     return Hold(
-        f"SELECT {store.roles.schema}.set_agent_state(%s, %s, %s, 'EXCLUSIVE', 'write', 0, %s, %s, %s, %s)",
-        (TENANT, artifact.hex, agent.hex, *flags),
+        f"SELECT {schema}.set_agent_state(%s, %s, %s, %s, 'write', 0, %s, %s, %s, %s)",
+        (TENANT, *(key.hex for key in row), state.name, *flags),
     )
 
 

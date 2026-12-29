@@ -674,6 +674,8 @@ MUST_PASS = frozenset(
         (_TIER1, "test_race_phantom_grant_insert_vs_committer[both-queued]"),
         (_TIER1, "test_a_commit_cancelled_while_it_waits_for_the_anchor_moves_nothing"),
         (_TIER1, "test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back"),
+        (_TIER1, "test_a_call_that_waited_for_a_preemption_is_judged_after_it[persist]"),
+        (_TIER1, "test_a_call_that_waited_for_a_preemption_is_judged_after_it[promotion]"),
         (_TIER1, "test_two_coordinators_can_both_be_told_a_file_is_free"),
         (_TIER1, "test_a_handoff_through_a_second_coordinator_can_meet_the_givers_write"),
         (_LEGS, "test_real_binding_passes_both_controls[version]"),
