@@ -53,6 +53,7 @@ from ccs.adapters.claude_code.lifecycle import (
 )
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import (
+    CoordinatorUnavailable,
     RemoteCoordinatorConfig,
     resolve_endpoint,
     resolve_remote_endpoint,
@@ -314,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _track(make_ep())
             ok = _run_slices(make_ep, baseline=baseline)
-        except (OSError, CoherenceError) as exc:
+        except (OSError, CoherenceError, CoordinatorUnavailable) as exc:
             # Coordinator unreachable / auth failure -> a clean FAIL verdict,
             # never a raw traceback that reads as a crash rather than a deny.
             _log(f"Cross-host coordinator unreachable or rejected the client: {exc}")
