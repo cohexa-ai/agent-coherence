@@ -10972,9 +10972,9 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "that placeholder itself. It is no content's hash, and only a commit replaces it",
     ),
     (
-        "no read records a claim on the Postgres store",
-        "on a coordinator that [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), "
-        "or one older than this release",
+        "no later read records a claim on an older coordinator",
+        "on a coordinator from before 0.18.0, or on one from 0.18.0 that "
+        "[keeps its state in Postgres](#keeping-coordinator-state-in-postgres)",
     ),
     (
         "the first touches that leave a file with no content claim",

@@ -145,6 +145,17 @@ gives each command.
   already asked who holds it, and now gives the same steps. The message of `CommitLanding` sends a caller whose reads are
   still refused after 60 seconds to that text. Refusal reasons, recover verbs,
   `retryable` values and what each call accepts are unchanged.
+- **On Postgres, the first read that sends a file's hash records the content of
+  a file that has none recorded,** as on SQLite since 0.18.0. A file first met
+  without a hash, such as one a Bash command read, held every gate with
+  `content_claim_absent` until someone wrote it through the coordinator, and that
+  write made every other reader read again. Now the next read that sends the hash
+  records it, and the version does not move. As on SQLite, a recorded hash is never
+  replaced by a read, and none is recorded once an edit of the file was admitted.
+  From that read on, a change made outside the coordinator is reported, and in
+  strict mode refused. `PostgresArtifactRegistry.record_first_content` returned
+  `False` in every case; it now answers whether it recorded the hash. The store
+  function behind it comes with schema version 3, so the upgrade above adds it.
 - **On Postgres, ending an identity no longer leaves a read behind.** A read
   granted to an identity while the coordinator was forgetting it could stay
   listed for good. The store now remembers an ended identity for at least 300

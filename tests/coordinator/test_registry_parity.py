@@ -679,23 +679,42 @@ def _record_first(registry: Any, artifact_id: UUID, reader: UUID, content_hash: 
     return answered, registry.get_artifact(artifact_id).content_hash or None
 
 
-def test_a_read_records_the_first_content_on_sqlite_and_never_on_postgres(
-    registry_factory: Any, registry: Any
-) -> None:
-    """The stated difference between the stores. SQLite records the hash once,
-    at the version, generation, writer and time the artifact has, and never
-    replaces it. Postgres records nothing, so a gate there holds on the file
-    until a commit."""
+def test_a_read_records_the_first_content_once(registry: Any) -> None:
+    """The first read that sends a hash records it, at the version,
+    generation, writer and time the artifact has, whatever is held on another
+    artifact. No later read replaces it."""
     artifact_id, reader = _with_no_content(registry)
+    registry.set_agent_state(_registered(registry, "other.md"), uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=1)
     before = registry.get_artifact_and_generation(artifact_id)
     written = (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id))
-    records = isinstance(registry_factory, _SqliteArm)
 
-    assert _record_first(registry, artifact_id, reader) == ((True, "h-read") if records else (False, None))
-    assert _record_first(registry, artifact_id, reader, "h-later") == (False, "h-read" if records else None)
+    assert _record_first(registry, artifact_id, reader) == (True, "h-read")
+    assert _record_first(registry, artifact_id, reader, "h-later") == (False, "h-read")
     after = registry.get_artifact_and_generation(artifact_id)
     assert (after[0].version, after[1]) == (before[0].version, before[1]) == (1, 0)
     assert (registry.last_writer_for(artifact_id), registry.get_artifact_updated_at(artifact_id)) == written
+
+
+def _end_a_claim(registry: Any, artifact_id: UUID) -> None:
+    """One write claim granted, then released without a commit."""
+    editor = uuid4()
+    registry.set_agent_state(artifact_id, editor, MESIState.EXCLUSIVE, trigger="write", tick=2)
+    registry.set_agent_state(artifact_id, editor, MESIState.INVALID, trigger="invalidate", tick=3)
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["not-edited-since", "edited-since"])
+def test_a_name_registered_again_takes_its_first_content_until_it_is_edited(registry: Any, edited: bool) -> None:
+    """A store may start a name it removed above owner generation 0. What
+    refuses the read's hash is a claim that ended since the registration, not
+    the number the name continues from."""
+    removed = registry.resolve_or_register("again.md", "h0")
+    _end_a_claim(registry, removed)
+    registry.remove_artifact(removed)
+    artifact_id, reader = _with_no_content(registry, "again.md")
+    if edited:
+        _end_a_claim(registry, artifact_id)
+
+    assert _record_first(registry, artifact_id, reader) == ((False, None) if edited else (True, "h-read"))
 
 
 @pytest.mark.parametrize("why", [
@@ -706,7 +725,7 @@ def test_a_read_records_no_first_content_when_the_bytes_may_not_be_the_first_ver
     artifact_id, reader = _with_no_content(registry)
     editor = reader if why == "the-readers-own-claim" else uuid4()
     if why == "no-read-grant":
-        reader = uuid4()
+        _, reader = _with_no_content(registry, "the-only-one-it-read.md")
     elif why == "a-revoked-grant":
         registry.set_agent_state(artifact_id, reader, MESIState.INVALID, trigger="write", tick=2)
     elif why == "a-later-version":

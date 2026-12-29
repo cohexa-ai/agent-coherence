@@ -781,8 +781,8 @@ def _no_content_recorded_message(rel: str) -> str:
     """What :meth:`CoherentVolume.read_for_basis` raises when the coordinator
     reports a ``null`` registration: it records no content for the file, and
     this read could not record it either (an edit was started and not committed,
-    or the store records content only at a commit). Retrying alone never clears
-    it, so the text names what does."""
+    or an older coordinator records content only at a commit). Retrying alone
+    never clears it, so the text names what does."""
     return (
         f"cannot record a basis member for {rel}: the coordinator holds no content for "
         "the file yet, so its version vouches for no bytes and it reports no "

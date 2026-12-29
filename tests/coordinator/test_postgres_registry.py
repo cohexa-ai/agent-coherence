@@ -554,18 +554,6 @@ def test_fold_bucket_peers_answers_none_without_the_lock_or_the_store() -> None:
     assert tracker.events == []
 
 
-def test_record_first_content_answers_false_without_the_lock_or_the_store() -> None:
-    """No function of the store can record a hash only where none is recorded,
-    so a read records nothing: the answer is given without taking the registry
-    lock or sending a statement."""
-    reg = _unbound()
-    tracker = _TrackingRLock()
-    reg._lock = tracker  # noqa: SLF001 - the probe watches the lock
-    reg._conn = _FailingConnection()  # noqa: SLF001 - a statement sent on it would raise
-    assert reg.record_first_content(uuid4(), reader=uuid4(), content_hash="h") is False
-    assert tracker.events == []
-
-
 def test_a_connection_lost_during_the_bind_check_is_retryable() -> None:
     reg = _unbound()
     reg._config = _config()  # noqa: SLF001 - the probe drives the bind check, not a store
@@ -852,6 +840,26 @@ def test_a_store_that_lost_a_function_binds_again_after_the_upgrade(store) -> No
 
     _apply_upgrade(store)
     assert store.registry().store_incarnation == incarnation
+
+
+@pytest.mark.real_substrate
+def test_the_upgrade_lets_a_store_already_at_this_version_record_a_first_content(store) -> None:
+    """A store a development build made at this version has no function that
+    records a first content. It is refused at bind; the upgrade run again adds
+    the function, and the next read records the content of a file the store
+    held before."""
+    before = store.registry()
+    artifact, reader = _read_without_content(before)
+    before.close()
+    with store.owner() as conn:
+        conn.execute(f"DROP FUNCTION {_signature_of(_SCHEMA, 'record_first_content')}")
+    with pytest.raises(pg_registry.PostgresBindingError, match=_CATALOG_RULE):
+        store.registry()
+
+    _apply_upgrade(store)
+    reg = store.registry()
+    assert reg.record_first_content(artifact, reader=reader, content_hash="h-read") is True
+    assert reg.get_artifact(artifact).content_hash == "h-read"
 
 
 @pytest.mark.real_substrate
@@ -3504,6 +3512,70 @@ def test_a_resolve_after_its_name_was_removed_mints_a_new_id_above_the_tombstone
     assert (got.version, got.content_hash, generation) == (1, "h2", 2)
 
 
+def _read_without_content(
+    reg: PostgresArtifactRegistry, name: str = "first.md", artifact: UUID | None = None
+) -> tuple[UUID, UUID]:
+    """An artifact registered with no content, and an agent that read it."""
+    from ccs.core.types import Artifact  # noqa: PLC0415
+
+    artifact, reader = artifact or uuid4(), uuid4()
+    reg.register_artifact(Artifact(id=artifact, name=name, version=1, content_hash=None), "")
+    reg.set_agent_state(artifact, reader, MESIState.SHARED, trigger="first_read", tick=1)
+    return artifact, reader
+
+
+# A peer's call that a first content must wait for, as the coordinator's role
+# sends it after the tenant and the artifact, and the content recorded once
+# both have ended.
+_PEERS_BEFORE_A_FIRST_CONTENT = {
+    "claim": ("set_agent_state(%s, %s, 'peer', 'EXCLUSIVE', 'write', 2, false, false, false, false, true)", None),
+    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k')", "h-peer"),
+    "remove": ("remove_artifact(%s, %s)", None),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("peer", sorted(_PEERS_BEFORE_A_FIRST_CONTENT))
+def test_a_first_content_waits_out_a_peer_in_flight_and_records_nothing_after_it(store, peer: str) -> None:
+    """A claim changes an agent's row and not the artifact's, so a first
+    content that did not wait for the artifact's anchor would not see one in
+    flight, and would record bytes an edit may already be replacing."""
+    call, recorded = _PEERS_BEFORE_A_FIRST_CONTENT[peer]
+    reg = store.registry(lock_timeout_ms=30000)
+    artifact, reader = _read_without_content(reg)
+    results: list[object] = []
+    with _open_transaction(store) as other:
+        other.execute(f"SELECT {_SCHEMA}.{call}", (_TENANT, artifact.hex))
+        thread = _in_thread(
+            results, lambda: reg.record_first_content(artifact, reader=reader, content_hash="h-read")
+        )
+        _require_wait(store, reg, thread, "the first content")
+        other.commit()
+    thread.join(10)
+    assert results == [False]
+    left = reg.get_artifact(artifact)
+    assert (left and left.content_hash) == recorded
+
+
+@pytest.mark.real_substrate
+def test_a_first_content_is_decided_and_written_inside_the_tenant(store) -> None:
+    """Another tenant's grants on the same id, and its removals of the same
+    name, change nothing here, and its row takes no content from here."""
+    mine, theirs = store.registry(), store.registry(_OTHER_TENANT)
+    removed = theirs.resolve_or_register("removed-there.md", "")
+    _bump_generation(theirs, removed, uuid4())
+    theirs.remove_artifact(removed)
+    artifact, reader = _read_without_content(mine, "removed-there.md")
+    assert mine.get_owner_generation(artifact) == 0
+    _, their_reader = _read_without_content(theirs, "theirs.md", artifact)
+
+    # Their row could take this hash from this reader: only the tenant refuses.
+    assert mine.record_first_content(artifact, reader=their_reader, content_hash="h-read") is False
+    theirs.set_agent_state(artifact, uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=2)
+    assert mine.record_first_content(artifact, reader=reader, content_hash="h-read") is True
+    assert (mine.get_artifact(artifact).content_hash, theirs.get_artifact(artifact).content_hash) == ("h-read", None)
+
+
 @pytest.mark.real_substrate
 def test_register_and_resolve_stamp_the_server_clock(store) -> None:
     """Registering and resolving set the artifact's last update from the
@@ -3533,6 +3605,9 @@ _NULL_ARMS: dict[str, tuple[str, Callable[[str], tuple]]] = {
     "remove-id": ("remove_artifact(%s, %s)", lambda fresh: (None,)),
     "resolve-id": ("resolve_or_register(%s, %s, %s, %s)", lambda fresh: (None, "n.md", "h")),
     "resolve-name": ("resolve_or_register(%s, %s, %s, %s)", lambda fresh: (fresh, None, "h")),
+    "first-content-id": ("record_first_content(%s, %s, %s, %s)", lambda fresh: (None, "r", "h")),
+    "first-content-reader": ("record_first_content(%s, %s, %s, %s)", lambda fresh: (fresh, None, "h")),
+    "first-content-hash": ("record_first_content(%s, %s, %s, %s)", lambda fresh: (fresh, "r", None)),
 }
 
 

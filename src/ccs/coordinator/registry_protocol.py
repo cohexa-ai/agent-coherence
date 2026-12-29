@@ -2012,11 +2012,13 @@ class SqliteExtended(RegistryBase, Protocol):
 
         - no content is recorded, so a recorded hash is never replaced;
         - the artifact is at version 1, the one it was registered at;
-        - its owner generation is 0: no write claim was reclaimed, released or
-          handed off without a commit. Two ways a claim ends do not move it: a
-          peer's in-process ``fetch``, which no route of the coordinator makes,
-          and a store kept from before 0.14.1, where an edit that failed or was
-          stopped left it as it was;
+        - its owner generation is the one it was registered at, which is 0
+          unless the store continues the generation of a name removed before: no
+          write claim was reclaimed, released or handed off without a commit
+          since. Two ways a claim ends do not move it: a peer's in-process
+          ``fetch``, which no route of the coordinator makes, and a store kept
+          from before 0.14.1, where an edit that failed or was stopped left it
+          as it was;
         - no agent holds a write claim, ``reader`` included;
         - ``reader`` holds a read grant.
 

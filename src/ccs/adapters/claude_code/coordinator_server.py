@@ -6128,7 +6128,10 @@ def _with_first_content(
     sends its hash records it, as it does for a file nobody registered. The
     registry decides, in one step with the write, whether the bytes can stand
     for version 1; a refusal leaves the reply saying that nothing is recorded.
-    The all-``f`` placeholder is no content, on either side."""
+    The all-``f`` placeholder is no content, on either side.
+
+    A store fault here fails the read. Answering as if nothing were recorded
+    would hide other bytes that another read may have recorded just now."""
     if artifact.content_hash or not coordinator_holds_content_claim(content_hash):
         return artifact, None
     assert content_hash is not None  # the check above
