@@ -25,10 +25,11 @@ opt-in paths, please [open a security advisory](https://github.com/Cohexa-ai/age
 a `CoherentVolume` at a remote coordinator (`CCS_REMOTE_HOST` / `CCS_REMOTE_PORT` /
 `CCS_REMOTE_SECRET_FILE`) makes the client open connections to that
 **user-configured, private-range coordinator endpoint** — never the internet, and
-no telemetry. This host-leaving traffic is opt-in, and the coordinator only binds
-beyond loopback to an RFC-1918/4193 address (see the remote coordinator demo,
-`examples/cross_host/`). With the flag unset the zero-outbound posture above is
-unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
+no telemetry. This host-leaving traffic is opt-in, it carries the bearer over
+verified https only, and the coordinator binds beyond loopback only to an
+RFC-1918 address and only with a TLS certificate and key (see the remote
+coordinator demo, `examples/cross_host/`). With the flag unset the zero-outbound
+posture above is unchanged. The bearer file `CCS_REMOTE_SECRET_FILE` names must be a regular file
 (a symlink, FIFO or pipe, socket, device or directory is refused at once) holding
 one line of printable ASCII text; otherwise no bearer is sent, and a warning
 gives the reason without the file's content. The same text rule holds for a
@@ -73,99 +74,88 @@ It is experimental: run one coordinator per workspace and per tenant, on a
 workspace disk that folds no file names; the one Postgres primary is a single
 point of failure that nothing here replicates or fails over.
 
-**Client TLS (verified https).** The client can speak `https://` to a
-TLS-terminating front with **enforced certificate verification**. Set
-`CCS_REMOTE_TLS=1` to select https; the client verifies the server certificate
-and, if verification fails, **fails closed — the bearer token is never sent** over
-an unverifiable connection. There is no way to turn certificate verification off:
-an insecure-https mode simply does not exist in the client's configuration. To
-trust a private certificate authority instead of the system trust store, point
-`CCS_REMOTE_CA_FILE` at a CA-bundle file; it is loaded fail-closed — it must be
-a regular file holding at least one certificate, so a symlink, FIFO or pipe
-(including process substitution), socket, device or directory is refused at
-once, as is an empty bundle, and a group- or world-writable bundle is refused (a
-trust anchor an attacker can rewrite is not a trust anchor). That bundle is re-read
-on every request, so replacing it takes effect on the next one. Without it, the
-client loads the system trust store once per process, on its first https
-request. Until the process restarts, a certificate removed from that store stays
-trusted, and if the store was missing at that moment, every https request fails
-verification. The client also **refuses
-to follow redirects**: it talks to the one coordinator endpoint you configured, so
-any redirect response is rejected rather than followed with the bearer attached.
-TLS changes nothing for the loopback path: a plain `http://` loopback endpoint
-needs no certificate and no acknowledgement.
+**The bearer crosses the network only over verified https.** A request to a
+non-loopback host over plain HTTP is refused before anything is sent
+(`InsecureTransportRefused`), however the endpoint was built, and a coordinator
+refuses to start on a non-loopback address without a certificate and key. Neither
+check has an off switch. `CCS_REMOTE_INSECURE`, `CCS_SERVE_INSECURE` and
+`CCS_TLS_TERMINATED`, which used to allow plain HTTP there, admit nothing: each
+side's refusal names its own when they are still set, and beside https each gives
+one warning per process.
+A loopback endpoint speaks plain HTTP and needs no certificate.
+
+**What the client verifies.** `CCS_REMOTE_TLS=1` selects https. The client verifies
+the server's certificate and its name, and if that fails, **the bearer is never
+sent**. An unverified https mode does not exist in its configuration. It also
+**refuses to follow redirects**: any redirect response is rejected rather than
+followed with the bearer attached. The certificate is checked against the system
+trust store, or against `CCS_REMOTE_CA_FILE` alone when that is set:
+
+- The CA file may hold only certificate-authority certificates, and the certificate
+  the server presents must not be one of them; otherwise the client refuses before
+  it sends the bearer. This rule covers the CA file, not the system trust store.
+- It must be a regular file holding at least one certificate: a symlink, FIFO or
+  pipe (including process substitution), socket, device or directory is refused at
+  once, as is an empty file. A group- or world-writable one is refused, since
+  whoever can rewrite it decides whom the client trusts.
+- It is read again on every request, so a replacement takes effect on the next one.
+  Write the new file beside it and rename it over the old, so that no request
+  reads half of one.
+- Without it, the client loads the system trust store once per process, on its
+  first https request. Until the process restarts, a certificate removed from that
+  store stays trusted, and if the store was missing at that moment, every https
+  request fails verification.
+
+**What the coordinator serves.** With `--tls-cert` and `--tls-key` a coordinator on
+a private-range `--bind-host` serves https only, TLS 1.2 or later. It asks clients
+for no certificate. The key file must be a regular file that group and others
+cannot touch, without a passphrase; the certificate file must be a regular file that
+group and others cannot write; a symlink is refused for either. An error names the
+file or the setting, never what it holds. The files are read at a start only, so a
+renewed certificate, or one you no longer trust, needs a restart.
+
+**What the certificate needs (read this before you provision one).** Coordinator
+endpoints are private-range addresses such as `10.0.0.5`, and that shapes the
+certificate that the coordinator, or a TLS front ahead of it, must present:
+
+- **It must carry an IP subject alternative name** matching the address clients
+  connect to, for example `subjectAltName = IP:10.0.0.5`. A DNS name does not match
+  an address, so verification **fails closed** against a DNS-only certificate. This
+  is the most common cause of a connection that refuses to establish.
+- **On Python 3.13 and newer the chain must be RFC 5280-strict**, or verification
+  rejects it. The server's certificate needs an authority key identifier; the CA's
+  needs a subject key identifier, `basicConstraints` marked critical, and a
+  `keyUsage` that includes `keyCertSign`. Older Python accepts certificates that
+  are refused there. On every version, a server's certificate that carries an
+  extended key usage must include `serverAuth` in it.
+- **It must be signed by a CA.** A self-signed certificate is refused by the
+  coordinator that would serve it. Use a private certificate authority, give
+  clients its root in `CCS_REMOTE_CA_FILE`, and let the server send its
+  intermediates.
+
+**A TLS front must run on the coordinator's own machine,** with the coordinator on
+loopback behind it: the hop between them is plain HTTP. The front must send a
+loopback `Host` header and follow the port in `.coherence/server.pid`, which changes
+at each start. It keeps forwarding to that port after the coordinator has stopped,
+so this setup suits only a machine whose other users you trust.
+
+**Who can do what.** The secret is the whole of a client's authority: everyone who
+holds it can act as any agent. One coordinator serves one team whose members trust
+each other; there is no isolation between tenants. Run a coordinator with
+`--bind-host` on a machine whose OS users you all trust, and give local clients the
+remote settings. If the secret ever crossed an unencrypted link, replace it with
+`agent-coherence-coordinator --rotate-secret`; until then the old one stays valid.
 
 **No coordinator request goes through an HTTP proxy.** The client ignores
 `http_proxy`, `https_proxy` and the system proxy settings for every coordinator
 endpoint, loopback or remote. On a machine with a proxy configured, honouring it
 would send loopback requests, bearer token included, to the proxy. A remote
-endpoint is the one host you configured and secured the link to, and a proxy is a
-hop that neither `CCS_REMOTE_INSECURE` nor https verification covers. A remote
 coordinator must therefore be reachable directly, for example over a tunnel or a
 VPN; one reachable only through a forward proxy fails with
-`CoordinatorUnavailable`. A TLS-terminating front is unaffected, because you point
-the client *at* it as the endpoint.
+`CoordinatorUnavailable`. A TLS front is unaffected, because you point the client
+*at* it as the endpoint.
 
-**CA-profile requirements for the terminating proxy (read this before you
-provision a certificate).** Coordinator endpoints are almost always IP literals
-(private-range addresses like `10.0.0.5`), and that shapes what certificate the
-TLS-terminating proxy must present:
-
-- **The certificate must carry an IP subject alternative name** matching the
-  endpoint address — for example `subjectAltName = IP:10.0.0.5`. A DNS-only
-  certificate has no name that matches an IP-literal endpoint, so verification
-  **fails closed** against it. This is the single most common cause of a
-  connection that refuses to establish.
-- **On Python 3.13 and newer the certificate must be RFC 5280-strict**, or
-  verification rejects it: it needs a subject key identifier and an authority key
-  identifier, `basicConstraints` marked critical, and an extended key usage of
-  `serverAuth`. Older certificates that older Python tolerated will be refused
-  here.
-- **Self-signed certificates are not a supported posture.** Use a private
-  certificate authority and supply its bundle via `CCS_REMOTE_CA_FILE`. A private
-  CA is what lets you mint an IP-SAN, RFC 5280-strict server certificate the
-  client will actually verify.
-
-**Plaintext-bearer guard (fail-closed, remote coordinator mode).** When the client is
-*not* using verified https, the remote transport is plaintext HTTP — the
-coordinator terminates no TLS itself, so encryption is the operator's out-of-band
-responsibility (a WireGuard tunnel or a TLS-terminating proxy). To stop a bearer
-from silently crossing an unencrypted routed link, the client **refuses to send it
-to a non-loopback host** over plaintext (a typed `InsecureTransportRefused` is
-raised). There are now two clean ways to satisfy the guard:
-
-- **Verified https (the clean path).** A verified-https connection satisfies the
-  guard automatically — the link is encrypted and the certificate is checked, so
-  no acknowledgement is needed. `CCS_REMOTE_INSECURE=1` is **not** required for a
-  properly TLS-fronted deployment.
-- **`CCS_REMOTE_INSECURE=1` (the narrow out-of-band case).** This remains only for
-  a *plaintext* link you have secured yourself out-of-band — a WireGuard tunnel or
-  equivalent — where you knowingly accept the bearer riding plaintext HTTP inside
-  that secured channel.
-
-Loopback is unaffected. The plaintext ack *reduces* the silent-plaintext footgun;
-it does **not** itself encrypt anything. Set the ack **narrowly** (per-invocation /
-per-compose-service), never in a persistent global shell profile — a forgotten
-global ack would blanket-acknowledge every future non-loopback host.
-
-**Coordinator-side bind guard (fail-closed).** Symmetrically, a coordinator that
-binds **beyond loopback** now refuses to serve unless the operator makes one of two
-explicit assertions:
-
-- `CCS_TLS_TERMINATED=1` — you assert a TLS-terminating front sits ahead of the
-  coordinator.
-- `CCS_SERVE_INSECURE=1` — you explicitly acknowledge an insecure (plaintext) link.
-
-With neither set, a routed bind fails at startup rather than silently serving
-bearer-authenticated requests in the clear. **These are operator assertions, not
-enforcement:** the coordinator cannot verify that a proxy is actually present or
-that the link is actually encrypted — it takes your word for it and records the
-posture in its log. They acknowledge; they do not themselves encrypt or verify.
-Loopback binds read neither variable and are unchanged. As with the client ack,
-set these **narrowly** (per-invocation / per-compose-service), never as a
-persistent global — a forgotten global assertion would blanket every future routed
-bind. Production TLS/mTLS termination is a separate hardening step; the remote
-coordinator mode as a whole remains experimental and default-off.
+The remote coordinator mode as a whole remains experimental and default-off.
 
 ### MCP server network posture
 
@@ -330,8 +320,9 @@ The check is not proof of the secret, and it cannot see everything:
   coordinator.
 
 A remote coordinator over verified TLS does not have this gap, because a
-listener without the certificate never receives the request. A plaintext remote
-link does, and this check does not apply to it.
+listener without the certificate never receives the request. A client in remote mode
+whose endpoint is a loopback address over plain HTTP, such as the near end of a
+tunnel, does, and this check does not apply to it.
 
 What the coordinator does not publish: `/status` shows session names — which
 embed the raw session id — and the policy's pattern lists (the tracked, user-added,

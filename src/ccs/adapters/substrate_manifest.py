@@ -21,7 +21,7 @@ Two guards are distinct from the coordinator's own remote-mode flags on purpose
   customer's internal RDS/Postgres is commonly RFC-1918). NOT
   ``CCS_REMOTE_COORDINATOR``.
 - ``CCS_SUBSTRATE_INSECURE`` — acknowledge a plaintext credential to a routable
-  host (an out-of-band-secured link). NOT ``CCS_REMOTE_INSECURE``.
+  host (an out-of-band-secured link).
 
 The DNS resolver is an INJECTABLE seam (:data:`HostResolver`): the SSRF deny
 runs on the RESOLVED address(es), and injecting the resolver keeps validation
@@ -58,8 +58,7 @@ logger = logging.getLogger(__name__)
 #: Opt-in for RFC-1918/4193 private substrate targets (distinct from the
 #: coordinator's ``CCS_REMOTE_COORDINATOR`` — see the module docstring).
 ALLOW_PRIVATE_ENV = "CCS_SUBSTRATE_ALLOW_PRIVATE"
-#: Acknowledge a plaintext credential to a routable host (distinct from
-#: ``CCS_REMOTE_INSECURE``).
+#: Acknowledge a plaintext credential to a routable host.
 INSECURE_ACK_ENV = "CCS_SUBSTRATE_INSECURE"
 
 #: Truthy env values (mirrors the shipped remote-flag parser).

@@ -59,7 +59,9 @@ import logging
 import os
 import re
 import secrets
+import socket
 import socketserver
+import ssl
 import stat
 import threading
 import time
@@ -136,6 +138,7 @@ from ccs.adapters.claude_code.regular_file import (
     open_regular,
     read_regular_file,
 )
+from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, lock_link_refusal, policy_link_refusal
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
@@ -334,7 +337,9 @@ HANDLER_READ_TIMEOUT_SEC = 2.0
 slots as soon as it is accepted, before it sends a byte, so without this a few
 silent connections hold every slot. A client sends a whole request at once, so
 2 s is ample, and it keeps the window those connections hold the slots under
-:data:`HANDLER_TIMEOUT_SEC`. It bounds each read, not the whole request, and
+:data:`HANDLER_TIMEOUT_SEC`. With TLS it bounds the whole handshake as well, so
+a connection that finishes one late and then sends nothing holds its slot for
+up to twice as long. It bounds each read, not the whole request, and
 not the slots a peer can take: one that sends a byte before every read times out
 (#393), or reconnects as each connection is dropped (#394), still keeps them."""
 
@@ -1338,6 +1343,7 @@ class CoordinatorHTTPServer:
         instance_id: str | None = None,
         on_migrated: Callable[[int], None] | None = None,
         holds_workspace_lock: bool = False,
+        tls: TlsServerConfig | None = None,
     ) -> None:
         self.coordinator_root = Path(coordinator_root).resolve()
         self._holds_workspace_lock = holds_workspace_lock
@@ -1347,18 +1353,16 @@ class CoordinatorHTTPServer:
         check_coherence_dir(self.coordinator_root)
         self.bind_host = bind_host
         # Host-header allowlist: loopback always, plus a validated non-loopback
-        # bind (cross-host demo). Validates bind_host here at construction — a
-        # disallowed bind (wildcard, loopback alias, link-local, CGNAT, public, or
-        # non-loopback without the CCS_REMOTE_COORDINATOR opt-in) raises.
+        # bind. Validates bind_host here at construction — a disallowed bind
+        # (wildcard, loopback alias, link-local, CGNAT, public, or non-loopback
+        # without the CCS_REMOTE_COORDINATOR opt-in) raises.
         self.host_allowlist = build_host_allowlist(bind_host)
-        # Unit 3 / R5: fail-closed transport symmetry with the client's #135
-        # plaintext-bearer guard. A routed (non-loopback) bind serves the bearer
-        # secret on the wire, so it must either assert a TLS-terminating front
-        # (CCS_TLS_TERMINATED) or explicitly acknowledge the insecure link
-        # (CCS_SERVE_INSECURE), else construction raises ValueError. Loopback binds
-        # read neither env and are byte-unchanged. Runs before the socket bind so a
-        # routed coordinator without an ack never opens a listening socket.
-        assert_serve_transport_acknowledged(bind_host)
+        # The bearer secret crosses a non-loopback bind's link, so such a bind is
+        # admitted only by the transport guard. Both this and the load of the
+        # certificate and key run before the store opens and the socket binds: a
+        # refused start leaves nothing behind.
+        assert_serve_transport_acknowledged(bind_host, has_tls=tls is not None)
+        self._tls_context = None if tls is None else load_server_context(tls)
         # Monotonic reference points (NOT wall-clock): idle/uptime deltas must
         # survive NTP steps and suspend/resume (finding L5). time.time() stays
         # reserved for operator-facing absolute timestamps elsewhere.
@@ -1765,12 +1769,14 @@ class CoordinatorHTTPServer:
         # ThreadingHTTPServer — handlers see this instance via .server.coordinator.
         # KTD-G item 2: concurrency_limit caps handler threads at
         # HANDLER_CONCURRENCY_LIMIT (= pool_size × 2); requests above the
-        # limit get a synchronous 503 without spawning a handler thread.
+        # limit get a synchronous 503, or with TLS a plain close, without
+        # spawning a handler thread.
         handler_cls = _make_handler_class(self)
         self._server = _ThreadingHTTPServer(
             (self.bind_host, port),
             handler_cls,
             concurrency_limit=HANDLER_CONCURRENCY_LIMIT,
+            tls_context=self._tls_context,
         )
         self.port = self._server.server_port
         self._serve_thread: threading.Thread | None = None
@@ -2657,7 +2663,7 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     the watchdog pool by acquiring a BoundedSemaphore (limit =
     HANDLER_CONCURRENCY_LIMIT = pool_size × 2) BEFORE spawning the
     handler thread. Excess requests receive HTTP 503 synchronously
-    without spawning a thread.
+    without spawning a thread; with TLS their connection is closed instead.
 
     The semaphore is bounded so over-release surfaces as ValueError —
     catches the bug where a handler exit path forgets the release
@@ -2673,8 +2679,10 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         RequestHandlerClass: type,
         *,
         concurrency_limit: int,
+        tls_context: ssl.SSLContext | None = None,
     ) -> None:
         super().__init__(server_address, RequestHandlerClass)
+        self._tls_context = tls_context
         self._concurrency_sem = threading.BoundedSemaphore(concurrency_limit)
         # KTD-G item 3: surfaced in /status. REL-03 (free-threading-safe):
         # increment under a lock so concurrent process_request calls
@@ -2703,11 +2711,14 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def process_request(self, request: Any, client_address: Any) -> None:
         """Override ThreadingMixIn.process_request to gate handler spawn
         on the concurrency semaphore. If at limit, send 503 directly
-        without spawning a thread."""
+        without spawning a thread. With TLS the connection is closed with no
+        answer: one would need a handshake here, in the accept thread, where
+        waiting on a silent peer stops every other client."""
         if not self._concurrency_sem.acquire(blocking=False):
             with self._overflow_counter_lock:
                 self.handler_concurrency_overflows_total += 1
-            self._send_concurrency_503(request)
+            if self._tls_context is None:
+                self._send_concurrency_503(request)
             self.shutdown_request(request)
             return
         try:
@@ -2721,11 +2732,31 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         """Override to release the concurrency semaphore in the handler
         thread's finally block, so the slot is freed when the handler
         completes (NOT when process_request returns — that happens
-        immediately after thread spawn)."""
+        immediately after thread spawn). With TLS the handshake runs here
+        first, so a slow peer delays nobody but itself."""
         try:
-            super().process_request_thread(request, client_address)
+            connection = request if self._tls_context is None else self._shake_hands(self._tls_context, request)
+            if connection is not None:
+                super().process_request_thread(connection, client_address)
         finally:
             self._concurrency_sem.release()
+
+    def _shake_hands(self, tls_context: ssl.SSLContext, request: socket.socket) -> ssl.SSLSocket | None:
+        """The connection once its TLS handshake is done, or None, closed, when
+        the peer does not finish one within :data:`HANDLER_READ_TIMEOUT_SEC`,
+        a bound on the whole handshake. The handshake is asked for outright: a
+        wrapped socket whose peer has already gone skips its own and then
+        reads plaintext."""
+        connection = request
+        try:
+            request.settimeout(HANDLER_READ_TIMEOUT_SEC)
+            connection = tls_context.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+            connection.do_handshake()
+        except OSError as exc:
+            logger.debug("a connection ended before its TLS handshake did: %s", exc)
+            self.shutdown_request(connection)
+            return None
+        return connection
 
     @staticmethod
     def _send_concurrency_503(request: Any) -> None:

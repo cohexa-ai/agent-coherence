@@ -120,6 +120,15 @@ A store in Postgres is different: it moves to schema version 3, by hand, with
 every coordinator on it stopped. See
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres).
 
+A coordinator on a non-loopback address (`--bind-host`) no longer starts without
+a certificate, and its clients need https. See
+[Move a remote coordinator to https](#move-a-remote-coordinator-to-https), and
+start there if its store is in Postgres too. Nothing changes for a coordinator on
+the default loopback address whose clients are on the same machine. If clients
+reach it through a TLS front, check their CA file, which may hold only a CA's
+certificate now; [the end of that section](#move-a-remote-coordinator-to-https)
+says more.
+
 What a 0.18.0 user can notice:
 
 - **With Postgres, the store's clock decides when a grant has gone stale.**
@@ -213,6 +222,53 @@ workspaces on the store through these steps together:
 After a stop without a drain, stamps written before the upgrade are off by the
 difference between the host's clock and the store's: a heartbeat until the
 agent's next one, a grant time until that hold ends.
+
+### Move a remote coordinator to https
+
+`CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE` allowed an
+unencrypted connection to a coordinator on a non-loopback address. They no longer
+do: such a coordinator starts only with a certificate, and a client sends the
+secret to it only over https. Moving one takes these steps, in this order:
+
+1. **Stop the coordinator with the release you run now,** before you install this
+   one on its machine:
+
+   ```bash
+   CCS_REMOTE_COORDINATOR=1 agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-for-migration
+   ```
+
+   This release cannot drain a coordinator that speaks plain HTTP. If you
+   installed it first, the same command says which process to end instead.
+
+2. **Install this release** on that machine and for every client, and remove the
+   three settings wherever they are set.
+
+3. **Replace the secret if the link was not encrypted.** Anyone who read it there
+   can use it until you do:
+
+   ```bash
+   agent-coherence-coordinator --root ~/coordinator --rotate-secret
+   ```
+
+4. **With a store in Postgres, upgrade it now;** see
+   [Upgrade the store in Postgres](#upgrade-the-store-in-postgres). This workspace
+   is already drained; any other on the same store still has to be.
+
+5. **Start the coordinator with a certificate and key,** as under
+   [A coordinator that serves https](#a-coordinator-that-serves-https). One that
+   already sits behind a TLS front on its own machine can instead stay on
+   loopback: drop `--bind-host`, and see
+   [A TLS front on the same machine](#a-tls-front-on-the-same-machine). A front on
+   another machine reached the coordinator over plain HTTP, which gets no answer
+   now: move it to the coordinator's machine, or point the clients at the
+   coordinator itself. A VPN does not replace the certificate either.
+
+6. **Give every client** the new port, the new secret if you replaced it, the CA
+   file and `CCS_REMOTE_TLS=1`; see [What each client sets](#what-each-client-sets).
+
+A client that already used https is refused now if its CA file holds the server's
+own certificate, or any certificate that is not a CA's. Put the CA's certificate
+there instead.
 
 ---
 
@@ -1141,7 +1197,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 ### What it does not do
 
 - **One host.** One coordinator runs on one machine, and it is a single point of failure. No guarantee is claimed across hosts ([scope](#what-it-guarantees)). A coordinator that keeps its state in Postgres still serves one workspace on one machine, and the one Postgres primary is then a single point of failure too ([details](#keeping-coordinator-state-in-postgres)).
-- **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy.
+- **Small fleets.** Built for 2 to 10 long-lived agents writing the same files, with people in the loop. Not for swarms of hundreds. The Python coordinator has eight handler slots and answers `503` while all of them are busy; one that [serves https](#a-coordinator-that-serves-https) closes the connection instead.
 - **Cooperating writers only.** A writer that bypasses the coordinator is not stopped, and nothing blocks its edit as it happens. By default, `CoherentVolume.write()` and the MCP `swg_write` refuse the next write from an agent that read the file before that edit ([foreign-edit guards](#foreign-edit-guards-writes-that-bypass-the-coordinator)). The Claude Code hooks do not deny an edit over such a change: they admit it with a notice, in strict mode too ([details](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Only managed or tracked files.** `CoherentVolume` refuses a stale write only on paths under its `managed` globs, and a stale write to any other path lands. The MCP server guards the whole workspace unless `SWG_MANAGED` narrows it. The Claude Code hooks check only tracked files. By default those are `CLAUDE.md` and `AGENTS.md` at the repository root, the Markdown under `docs/specs`, `docs/plans` and `docs/brainstorms`, and any file named `plan.md`, `task.md` or `spec.md`. The plugin's Node coordinator also tracks `DECISIONS.md` at the root. A read or an edit of any other file gets no check ([track and untrack](#status-track-and-untrack-commands)).
 - **Checks the read, not the payload.** At a write, the check is that the writer's last read of the file is current. A writer that never read the file has no read to check, and its write is admitted over whatever a peer committed. Over MCP the check belongs to the server process: it knows what that process last read or wrote since it started, for every agent that calls it, and not what the agent's own file tools read ([details](#stale-write-guard-fs-mcp-server)). A volume built with `on_held="refuse"` refuses that write only while the peer still holds the file ([details](#refusing-a-file-another-agent-holds)). Once an agent has read the file again, nothing can tell that the bytes it writes were built from an older copy ([scope](#coherent-workspace-the-data-plane-for-shared-files)).
@@ -1496,7 +1552,7 @@ A coordinator can also keep its state in a Postgres store you provision; that is
 
 0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading from 0.18.0.** A workspace on the default store needs no migration. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x.
+**Upgrading from 0.18.0.** A workspace on the default store needs no migration. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
 
 **Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of 0.17.0 or later migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
@@ -3727,7 +3783,8 @@ another process) still has `state.db` open after
 `LifecycleConfig.store_holder_wait_sec` (10 seconds by default, longer than a
 closing coordinator keeps its store open: its drain, then its wait for a
 handler still running, so a start right after a stop waits it out), `sqlite3.Error` on a file SQLite cannot open, `OSError` when the lock or
-the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, `RuntimeError`
+the bind fails or a new hook secret cannot be written, flushed to disk or closed, `ValueError` on a `bind_host` it refuses, or one beyond loopback
+[without `tls`](#a-coordinator-that-serves-https), `TlsConfigError` on a certificate or key it cannot serve with, `RuntimeError`
 when it cannot read the hook secret or start a thread, and
 `BackendBindRefused` when it cannot serve from the store its environment
 selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardInterrupt` or
@@ -4445,32 +4502,145 @@ and retries.
 
 ### Remote coordinator mode (experimental, demo-grade, default off)
 
-Everything above is single-host. An experimental, demo-grade remote mode — gated
-entirely by `CCS_REMOTE_COORDINATOR=1` (default off, loopback path byte-unchanged)
-— lets a volume reach one coordinator over the network: `CCS_REMOTE_HOST` /
-`CCS_REMOTE_PORT` name the endpoint, and the bearer secret arrives via
-`CCS_REMOTE_SECRET_FILE` (a mounted regular file holding one line of printable
-ASCII text — never an inline env var; a symlink, FIFO or pipe, socket, device or
-directory there is refused at once).
+Everything above runs on one machine. An experimental, demo-grade mode lets a
+volume reach one coordinator over the network. `CCS_REMOTE_COORDINATOR=1` turns
+it on, for the coordinator and for each client; without it nothing here applies.
 
-The client can speak **verified https** to a TLS-terminating front: set
-`CCS_REMOTE_TLS=1` to use https with enforced certificate verification (and
-`CCS_REMOTE_CA_FILE`, a regular file holding at least one certificate, to trust a
-private certificate authority). Verification is
-fail-closed — an unverifiable certificate means the bearer is never sent — and a
-verified-https connection needs no `CCS_REMOTE_INSECURE=1` acknowledgement. Without
-https the transport is plaintext HTTP, so encryption is your out-of-band
-responsibility (a WireGuard tunnel or a TLS-terminating proxy); to stop a silent
-leak, the client **refuses to send the bearer to a non-loopback host** over
-plaintext unless `CCS_REMOTE_INSECURE=1` acknowledges you secured the link
-yourself, raising a typed `InsecureTransportRefused` otherwise. Symmetrically, a
-coordinator that binds **beyond loopback** refuses to start unless the operator
-asserts `CCS_TLS_TERMINATED=1` (a TLS front is present) or `CCS_SERVE_INSECURE=1`
-(an acknowledged insecure link) — these are operator assertions, not enforcement.
-Setup, the Docker two-container runner, and the full security boundary and
-certificate requirements live in
-[`examples/cross_host/README.md`](../examples/cross_host/README.md) and
-[the security guide](security.md).
+A client sends the coordinator's secret with every request, so beyond loopback the
+secret travels only over https whose certificate the client has verified. No
+setting turns that off. Two setups give you that:
+
+| Setup | The coordinator | Who holds the certificate |
+|---|---|---|
+| [It serves https itself](#a-coordinator-that-serves-https) | binds a private-range address, `--bind-host` | the coordinator |
+| [A front on the same machine](#a-tls-front-on-the-same-machine) | stays on loopback | a TLS-terminating proxy ahead of it |
+
+Everyone who holds the secret can act as any agent, and no client shows a
+certificate of its own. So one coordinator serves one team whose members trust
+each other.
+
+#### A coordinator that serves https
+
+```bash
+export CCS_REMOTE_COORDINATOR=1
+agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
+  --tls-cert ~/coordinator-tls/server.pem --tls-key ~/coordinator-tls/server.key
+```
+
+- **The address** must be a private-range IPv4 one (RFC 1918). The coordinator
+  listens on that address alone, serves nothing but https there, and refuses to
+  start on it without a certificate and key.
+- **The two files** can also come from `CCS_SERVE_TLS_CERT_FILE` and
+  `CCS_SERVE_TLS_KEY_FILE`; a flag wins over its variable. Give both or neither.
+  On loopback the flags are refused and the variables are not read.
+- **From Python,** pass `tls=TlsServerConfig(cert_file, key_file)`, imported from
+  `ccs.adapters.claude_code.server_tls`, to
+  [`ensure_coordinator_handle`](#starting-a-coordinator-from-your-own-process) or
+  `ensure_coordinator`. The two variables are not read there, and a
+  `CoherentVolume` or a `SubstrateCoordinatorSession` cannot start such a
+  coordinator.
+- **File rules.** Each is a regular PEM file, not a symlink; where a certificate
+  tool hands you links, name or copy the files they point to. Group and others may
+  not write the certificate (mode `0644` is fine) and may not touch the key at all
+  (`0600`), which has no passphrase. The certificate may be followed by its
+  intermediates.
+- **The certificate** comes from a certificate authority (CA), your own or
+  another; a self-signed one is refused. It has to name the address clients
+  connect to as an IP subject alternative name, such as `IP:10.0.0.1`.
+  [The security guide](security.md#outbound-network-destinations) lists what
+  Python 3.13 also asks of it, and `examples/cross_host/mint_certs.sh` mints a
+  pair for trying this out.
+- **On Postgres** the start reads the coordinator's `/status` before it reports a
+  port, so the certificate must name the bind address, and
+  `CCS_REMOTE_CA_FILE` must be set on this machine too when the CA is private.
+
+A start that cannot use a file says so on one line and exits `2`. So does one that
+finds a coordinator already on the address that speaks plain HTTP or serves another
+certificate; the line says how to stop it.
+
+**To replace the certificate,** drain the coordinator, replace the files and start it
+again: the files are read only at a start. Draining is a request like any client's,
+so it needs the CA file when the CA is private:
+
+```bash
+export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
+agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-for-migration
+```
+
+**It stops after 15 minutes without an authenticated request,** and no client can
+start it again over the network. Start it again on its own machine, and give each
+client the port that start printed, since every start takes a new one. A coordinator
+started from Python with `LifecycleConfig(idle_shutdown_sec=0)` has no idle stop.
+
+**While all its handler slots are busy** it closes a new connection without an
+answer, where a coordinator on loopback answers `503`. The client raises
+`CoordinatorUnavailable`; nothing was sent, so it can try again.
+
+Run a coordinator with `--bind-host` on a machine whose OS users you all trust, and
+give local clients [the remote settings](#what-each-client-sets).
+
+#### A TLS front on the same machine
+
+Start the coordinator as usual, on loopback, and put a TLS-terminating proxy ahead
+of it on the same machine. The proxy must:
+
+- forward to the port in `.coherence/server.pid`, which changes at each start;
+- send a loopback `Host` header (`127.0.0.1`), since a coordinator on loopback
+  answers `403` to any other.
+
+After the coordinator stops, the proxy goes on forwarding to that port, whatever
+process takes it next. Use this setup only on a machine whose other users you trust.
+
+#### What each client sets
+
+| Setting | Value |
+|---|---|
+| `CCS_REMOTE_COORDINATOR` | `1` |
+| `CCS_REMOTE_HOST`, `CCS_REMOTE_PORT` | the coordinator's address and port, or the front's |
+| `CCS_REMOTE_SECRET_FILE` | a regular file with the coordinator's `.coherence/hook.secret`, one line of printable ASCII text; never an inline variable |
+| `CCS_REMOTE_TLS` | `1`, for https |
+| `CCS_REMOTE_CA_FILE` | for a private CA: a PEM file with its root certificate, not an intermediate and not the server's own certificate; without it the system trust store decides |
+
+The settings alone connect nothing: a `CoherentVolume` built without
+`remote_endpoint` uses a coordinator of its own on loopback, and says nothing about
+it. Build the endpoint from them:
+
+```python
+from ccs.adapters.coherent_volume import CoherentVolume
+from ccs.cli._coherence_client import RemoteCoordinatorConfig, resolve_remote_endpoint
+
+remote = RemoteCoordinatorConfig.from_env()
+endpoint = resolve_remote_endpoint(
+    remote.host, remote.port, remote.secret, scheme=remote.scheme, ca_file=remote.ca_file
+)
+volume = CoherentVolume(root, remote_endpoint=endpoint)
+```
+
+Such a volume takes no `managed` globs. List the shared files in
+`.coherence/tracked.yaml`, a YAML list of paths or globs, under the coordinator's own
+root before it starts: a file the coordinator does not track has no version there.
+Write with `write_cas_at()`, which refuses a stale write of a tracked file; a stale
+plain `write()` is not refused.
+
+A volume is the only client that takes an endpoint. The Claude Code hooks, the MCP
+server and the status and track commands use the coordinator of their own workspace.
+
+A symlink, FIFO or pipe, socket, device or directory in place of either file is
+refused at once. The CA file is read again on every request: to replace it, write the
+new one beside it and rename it over the old.
+
+Without `CCS_REMOTE_TLS=1` a request to a non-loopback host raises
+`InsecureTransportRefused`. A certificate that does not verify raises
+`TlsVerificationFailed`, and a CA file that cannot be used raises `TlsConfigError`.
+In each case nothing was sent.
+
+`CCS_REMOTE_INSECURE` on a client, and `CCS_SERVE_INSECURE` and `CCS_TLS_TERMINATED`
+on a coordinator, used to allow plain HTTP here and no longer do. Each side's refusal
+names its own when they are still set; beside https, each is named in one warning per
+process.
+
+A runnable setup, on two machines or in two Docker containers, is in
+[`examples/cross_host/README.md`](../examples/cross_host/README.md).
 
 > The coordinator can keep its state in a Postgres store instead of SQLite (see
 > [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)).
@@ -10673,7 +10843,7 @@ All bundled CLIs are installed as console scripts when you
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
 | `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). `--bind-host` serves clients on other machines over https (experimental), with `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and `CCS_SERVE_TLS_KEY_FILE`; see [Remote coordinator mode](#remote-coordinator-mode-experimental-demo-grade-default-off). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |

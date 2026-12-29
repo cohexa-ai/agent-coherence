@@ -36,9 +36,11 @@ from ccs.adapters.claude_code.auth import (
     CALLER_PRINCIPAL_HEADER,
     MintNonceUnavailable,
     ensure_mint_nonce,
+    is_setting_on,
     load_caller_principal,
     load_mint_nonce,
     store_caller_principal,
+    warn_retired_setting,
 )
 from ccs.adapters.claude_code.coordinator_pin import (
     NODE_BACKEND,
@@ -469,10 +471,12 @@ def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
     NO cert-verification off-switch — ``CERT_NONE`` / ``check_hostname=False`` is
     unrepresentable through any parameter (the footgun rule).
 
-    - ``create_default_context`` (secure defaults on 3.11+: ``CERT_REQUIRED`` +
-      ``check_hostname`` + ``VERIFY_X509_STRICT``); with ``cadata`` from an
-      exclusive private-CA bundle when ``ca_file`` is given, else the system
-      trust store.
+    - ``create_default_context`` (secure defaults: ``CERT_REQUIRED`` +
+      ``check_hostname``, and ``VERIFY_X509_STRICT`` from Python 3.13 on); with
+      ``cadata`` from an exclusive private-CA bundle when ``ca_file`` is given,
+      else the system trust store.
+    - ``ca_file`` may hold only certificate-authority certificates. Anything else
+      in it is a server's own certificate, trusted without an authority.
     - The TLS floor is pinned to 1.2 explicitly (do not rely on the default).
     - ``OP_NO_RENEGOTIATION`` is intentionally NOT set (mTLS forward-compat).
     - Hardening invariant asserted: if ``check_hostname`` or ``CERT_REQUIRED``
@@ -490,6 +494,15 @@ def build_tls_context(ca_file: str | None = None) -> ssl.SSLContext:
             f"({exc})",
             path=ca_file,
         ) from exc
+
+    stored = ctx.cert_store_stats()
+    if ca_file and stored["x509"] != stored["x509_ca"]:
+        raise TlsConfigError(
+            f"CCS_REMOTE_CA_FILE {ca_file!r} holds a certificate that is not a certificate "
+            "authority; it must hold only the CA that signed the coordinator's certificate, "
+            "never that certificate itself",
+            path=ca_file,
+        )
 
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     # IP-literal endpoints: OpenSSL matches IP SANs natively; disabling the
@@ -620,18 +633,17 @@ def _is_printable_ascii_line(text: str) -> bool:
     return text.isascii() and text.isprintable()
 
 
-#: Truthy env values that enable cross-host remote mode (mirrors the
-#: telemetry kill-switch parser). Everything else (incl. "" and "0") is OFF.
-_REMOTE_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+#: The setting that used to admit a bearer over plain HTTP beyond loopback.
+_RETIRED_CLIENT_SETTING = "CCS_REMOTE_INSECURE"
 
 
 def _is_loopback_transport_host(host: str) -> bool:
-    """True for hosts that may receive a bearer over plaintext HTTP WITHOUT an ack.
+    """True for hosts that may receive a bearer over plain HTTP.
 
     Broader than the Host-allowlist :func:`~ccs.adapters.claude_code.auth.is_loopback_host`:
     covers ``127.0.0.0/8`` and ``::1`` (via :mod:`ipaddress`) plus ``"localhost"``.
-    IPv4-mapped IPv6 forms (``::ffff:127.0.0.1``) are treated as NON-loopback and
-    require the ack: ``is_loopback`` for the mapped form varies across CPython patch
+    IPv4-mapped IPv6 forms (``::ffff:127.0.0.1``) are treated as NON-loopback:
+    ``is_loopback`` for the mapped form varies across CPython patch
     releases, so we classify it deterministically as non-loopback rather than depend
     on the stdlib version (fail-closed either way — genuine local dev uses
     ``127.0.0.1`` / ``::1``). A non-IP hostname (a name we cannot classify) is
@@ -650,40 +662,20 @@ def _is_loopback_transport_host(host: str) -> bool:
 
 
 def _guard_plaintext_bearer(host: str, env: Mapping[str, str], scheme: str = "http") -> None:
-    """Fail closed on a plaintext bearer to a non-loopback host (Phase-1.5 guard).
+    """Refuse to send a bearer beyond loopback over anything but https.
 
-    ``scheme == "https"`` is the verified-TLS positive signal (Unit 2): in THIS
-    client ``https`` ALWAYS means enforced certificate verification
-    (:func:`build_tls_context` has no insecure-https mode — the footgun rule), so
-    the bearer rides an in-band-trusted link. The guard passes at mint with NO ack
-    and NO warning, short-circuiting BEFORE the ack branch — the ack is irrelevant
-    when verification is enforced (an ``https`` endpoint with ``CCS_REMOTE_INSECURE``
-    also set emits no plaintext warning). This retires the permanent-
-    ``CCS_REMOTE_INSECURE=1`` wart for TLS-fronted deployments. If that "https ⇒
-    verified" invariant ever weakened, this positive signal would regress — it is
-    asserted in :func:`build_tls_context`.
-
-    The ``http`` path is byte-unchanged. The remote transport there is plaintext
-    (encryption is operator-provided out-of-band — WireGuard or a TLS-terminating
-    proxy), so there is no in-band TLS signal. For a non-loopback host the operator
-    must set ``CCS_REMOTE_INSECURE`` (truthy) to acknowledge the link is secured, or
-    the bearer is never sent (:class:`InsecureTransportRefused`). Reduces-not-
-    eliminates: it removes the SILENT plaintext-bearer footgun, not the operator's
-    duty to secure the link.
+    https here always means a verified certificate: :func:`build_tls_context`
+    has no other mode. Nothing else admits a non-loopback host, so
+    ``CCS_REMOTE_INSECURE``, which used to, is only named: in the refusal, and
+    beside https in one warning per process. Loopback reads no setting.
     """
-    if scheme == "https":
-        return
     if _is_loopback_transport_host(host):
         return
-    if env.get("CCS_REMOTE_INSECURE", "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES:
-        # Names host/posture only — never the bearer/secret value.
-        logger.warning(
-            "sending a bearer to non-loopback host %r over plaintext HTTP "
-            "(CCS_REMOTE_INSECURE acknowledged — ensure the link is encrypted)",
-            host,
-        )
-        return
-    raise InsecureTransportRefused(host)
+    is_retired_set = is_setting_on(env, _RETIRED_CLIENT_SETTING)
+    if scheme != "https":
+        raise InsecureTransportRefused(host, retired_setting=_RETIRED_CLIENT_SETTING if is_retired_set else None)
+    if is_retired_set:
+        warn_retired_setting(_RETIRED_CLIENT_SETTING)
 
 
 def resolve_remote_endpoint(
@@ -695,7 +687,7 @@ def resolve_remote_endpoint(
     ca_file: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> CoordinatorEndpoint:
-    """Build an endpoint for a REMOTE coordinator (cross-host demo).
+    """Build an endpoint for a REMOTE coordinator.
 
     Unlike :func:`resolve_endpoint`, this reads nothing from the local
     ``.coherence/`` directory — host, port, and the bearer secret are supplied
@@ -707,13 +699,10 @@ def resolve_remote_endpoint(
     changing any existing caller. ``scheme="https"`` selects the verified-TLS
     request path in :func:`_execute`.
 
-    Fail-closed transport guard: an ``https`` endpoint (verified TLS — there is no
-    insecure ``https`` mode) passes at mint with NO ack; for a plaintext ``http``
-    NON-loopback host the bearer is only sent when ``CCS_REMOTE_INSECURE`` (read
-    from ``env``, default ``os.environ``) is truthy — otherwise
-    :class:`InsecureTransportRefused` is raised (the ack acknowledges an
-    out-of-band-secured link). Loopback ``http`` is byte-unchanged. See
-    :func:`_guard_plaintext_bearer` for the verified-TLS positive signal (Unit 2).
+    A non-loopback host needs ``scheme="https"``; plain ``http`` to one raises
+    :class:`InsecureTransportRefused`, here and again at every request (see
+    :func:`_guard_plaintext_bearer`). ``env``, default ``os.environ``, is read
+    only to name a retired setting.
 
     ``secret`` must be printable ASCII text on one line; an empty one, or one
     with a line break, tab, other control character or non-ASCII character,
@@ -733,19 +722,23 @@ def resolve_remote_endpoint(
     )
 
 
+def ca_file_setting(env: Mapping[str, str]) -> str | None:
+    """The path ``CCS_REMOTE_CA_FILE`` gives in ``env``, or None. The coordinator's
+    command reads it here too, so it trusts what a client trusts."""
+    return env.get("CCS_REMOTE_CA_FILE", "").strip() or None
+
+
 @dataclass(frozen=True)
 class RemoteCoordinatorConfig:
-    """Default-OFF gate for cross-host remote-coordinator mode.
+    """Default-OFF gate for remote coordinator mode.
 
     Absent the ``CCS_REMOTE_COORDINATOR`` env flag, :meth:`from_env` returns a
-    disabled config and every existing loopback-only behavior is byte-unchanged
-    — the cross-host relaxation never reaches local users.
+    disabled config and every existing loopback-only behavior is byte-unchanged.
 
     Secret channel: the bearer is read from a FILE whose path is given by
     ``CCS_REMOTE_SECRET_FILE`` — never inline in an env var, which would leak in
-    ``ps`` / ``docker inspect`` (the R7 security pass owns this). The file
-    mirrors the local ``hook.secret`` (mode 0600, mounted into the remote
-    container).
+    ``ps`` / ``docker inspect``. The file mirrors the local ``hook.secret`` (mode
+    0600, mounted into the remote container).
     """
 
     enabled: bool
@@ -753,7 +746,7 @@ class RemoteCoordinatorConfig:
     port: int | None = None
     secret: str | None = None
     #: ``"https"`` when ``CCS_REMOTE_TLS`` is truthy, else ``"http"`` (default).
-    #: Selects verified TLS on the resolved endpoint (Unit 1).
+    #: Selects verified TLS on the resolved endpoint.
     scheme: str = "http"
     #: Optional private-CA bundle PATH from ``CCS_REMOTE_CA_FILE`` (file-not-inline,
     #: mirroring ``CCS_REMOTE_SECRET_FILE``). Validated/read at request time.
@@ -761,25 +754,23 @@ class RemoteCoordinatorConfig:
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> RemoteCoordinatorConfig:
-        """Parse the cross-host flag from the environment (default OFF)."""
+        """Parse remote coordinator mode from the environment (default OFF)."""
         env = os.environ if env is None else env
-        flag = env.get("CCS_REMOTE_COORDINATOR", "").strip().lower()
-        if flag not in _REMOTE_TRUTHY_ENV_VALUES:
+        if not is_setting_on(env, "CCS_REMOTE_COORDINATOR"):
             return cls(enabled=False)
         host = (env.get("CCS_REMOTE_HOST") or "").strip() or None
         port_raw = (env.get("CCS_REMOTE_PORT") or "").strip()
         port = int(port_raw) if port_raw.isdigit() else None
         if port is not None and not (1 <= port <= 65535):
             port = None  # out of TCP range -> treat as unset (fail closed downstream)
-        tls = env.get("CCS_REMOTE_TLS", "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES
-        ca_file = (env.get("CCS_REMOTE_CA_FILE") or "").strip() or None
+        tls = is_setting_on(env, "CCS_REMOTE_TLS")
         return cls(
             enabled=True,
             host=host,
             port=port,
             secret=cls._read_secret(env),
             scheme="https" if tls else "http",
-            ca_file=ca_file,
+            ca_file=ca_file_setting(env),
         )
 
     @staticmethod
@@ -852,8 +843,10 @@ def _read_remote_secret(secret_path: str) -> str:
 
 def _bearer_headers(endpoint: CoordinatorEndpoint) -> dict[str, str]:
     """The ``Authorization`` and ``Host`` headers of every request. A bearer
-    that is not printable ASCII text on one line is refused before anything is
-    sent, however the endpoint was built."""
+    that is not printable ASCII text on one line, or one for a non-loopback host
+    over plain HTTP, is refused before anything is sent, however the endpoint
+    was built."""
+    _guard_plaintext_bearer(endpoint.host, os.environ, endpoint.scheme)
     if not _is_printable_ascii_line(endpoint.bearer):
         raise CoordinatorUnavailable(
             "the coordinator bearer is not printable ASCII text on one line; nothing was sent",
@@ -1371,7 +1364,42 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self._refuse(req, fp, code, msg, headers)
 
 
-def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirector:
+def refuse_served_authority(host: str, served: bytes | None, context: ssl.SSLContext) -> None:
+    """Refuse a coordinator that presents a certificate the CA file holds:
+    ``served`` is its DER, ``context`` one that :func:`build_tls_context` built
+    from a CA file. That file names who vouches for the coordinator, and a
+    certificate in both places vouches for itself."""
+    if served in context.get_ca_certs(binary_form=True):
+        raise TlsVerificationFailed(
+            host, "the coordinator presented a certificate that the CA file itself holds, not one its CA signed"
+        )
+
+
+class _PrivateCaConnection(http.client.HTTPSConnection):
+    """An https connection that sends nothing to a coordinator presenting a
+    certificate from its own CA file (:func:`refuse_served_authority`)."""
+
+    def __init__(self, host: str, *, context: ssl.SSLContext, **kwargs: Any) -> None:
+        super().__init__(host, context=context, **kwargs)
+        self._ca_context = context
+
+    def connect(self) -> None:
+        super().connect()
+        refuse_served_authority(self.host, self.sock.getpeercert(binary_form=True), self._ca_context)
+
+
+class _PrivateCaHandler(urllib.request.HTTPSHandler):
+    """The https handler for an endpoint with a CA file."""
+
+    def __init__(self, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._ca_context = context
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_PrivateCaConnection, req, context=self._ca_context)
+
+
+def _build_opener(https_handler: urllib.request.HTTPSHandler | None) -> urllib.request.OpenerDirector:
     """A private opener that goes straight to the endpoint and refuses every 3xx.
 
     Assembled by hand, not with ``urllib.request.build_opener``: that adds a
@@ -1388,13 +1416,12 @@ def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirect
     through a proxy, loopback or remote. The default one reads ``http_proxy``
     and ``https_proxy`` (on macOS and Windows, the system settings when those are
     unset) and, with ``no_proxy`` unset, proxies loopback too, sending the bearer
-    to the proxy. A remote endpoint is the one host the operator configured and
-    secured the link to; a proxy is a hop that neither ``CCS_REMOTE_INSECURE``
-    nor https verification covers.
+    to the proxy. A remote endpoint is the one host the operator configured; a
+    proxy is a hop that https verification does not cover.
 
-    An ``HTTPSHandler`` is added only for ``context``, the verified-TLS context
-    from :func:`build_tls_context`. Without one there is no https handler at all,
-    so an https request cannot fall back to a default context: it fails as an
+    ``https_handler`` must carry a verified-TLS context from
+    :func:`build_tls_context`. Without one there is no https handler at all, so
+    an https request cannot fall back to a default context: it fails as an
     unknown URL type.
     """
     handlers: list[urllib.request.BaseHandler] = [
@@ -1404,8 +1431,8 @@ def _build_opener(context: ssl.SSLContext | None) -> urllib.request.OpenerDirect
         _NoRedirectHandler(),
         urllib.request.HTTPErrorProcessor(),
     ]
-    if context is not None:
-        handlers.append(urllib.request.HTTPSHandler(context=context))
+    if https_handler is not None:
+        handlers.append(https_handler)
     opener = urllib.request.OpenerDirector()
     for handler in handlers:
         opener.add_handler(handler)
@@ -1452,8 +1479,8 @@ def _get_shared_opener(*, system_tls: bool) -> urllib.request.OpenerDirector:
         with _SHARED_OPENERS_LOCK:
             opener = _shared_openers.get(system_tls)
             if opener is None:
-                context = build_tls_context() if system_tls else None
-                opener = _shared_openers[system_tls] = _build_opener(context)
+                handler = urllib.request.HTTPSHandler(context=build_tls_context()) if system_tls else None
+                opener = _shared_openers[system_tls] = _build_opener(handler)
     return opener
 
 
@@ -1466,7 +1493,7 @@ def _execute(req: urllib.request.Request) -> dict[str, Any]:
             # Built per request, never shared: build_tls_context re-validates
             # and re-reads the CA bundle each time, so a swapped, loosened or
             # rotated trust anchor is caught by the very next request.
-            opener = _build_opener(build_tls_context(ca_file))
+            opener = _build_opener(_PrivateCaHandler(build_tls_context(ca_file)))
         else:
             opener = _get_shared_opener(system_tls=True)
     else:

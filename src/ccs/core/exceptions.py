@@ -1712,27 +1712,24 @@ class RemoteAuthFailed(CoherenceError):
 
 
 class InsecureTransportRefused(CoherenceError):
-    """Refused to send a bearer token to a NON-loopback coordinator over plaintext
-    HTTP without an explicit operator acknowledgement (Phase-1.5 client-side guard).
+    """Refused to send a bearer token to a non-loopback coordinator over plain
+    HTTP.
 
-    The remote transport is always ``http://`` — encryption (WireGuard / a TLS
-    terminating proxy) is provided out-of-band by the operator, so there is no
-    in-band TLS signal. Rather than silently leak the bearer to a routed host, the
-    client fails LOUD and CLOSED: set ``CCS_REMOTE_INSECURE=1`` to acknowledge the
-    link is secured out-of-band, or point at a loopback host. This *reduces* the
-    silent-plaintext footgun; it does not *guarantee* the link is encrypted (the
-    ack is an operator assertion). The guard is evaluated once, when the endpoint is
-    minted (per process / instance) — not re-checked per request. Carries the
-    offending ``host``."""
+    Such a coordinator is reached over https with a verified certificate, and no
+    setting admits anything else. Raised where an endpoint is minted and again
+    at each request, before anything is sent. ``host`` is the refused host;
+    ``retired_setting`` names a setting that used to admit plaintext and is
+    still set, or is None."""
 
-    def __init__(self, host: str) -> None:
+    def __init__(self, host: str, *, retired_setting: str | None = None) -> None:
+        note = f"; {retired_setting} is set, but it is retired and no longer admits this" if retired_setting else ""
         super().__init__(
-            f"refusing to send a bearer token to non-loopback host {host!r} over "
-            "plaintext HTTP; set CCS_REMOTE_INSECURE=1 to acknowledge the link is "
-            "secured out-of-band (e.g. WireGuard / a TLS-terminating proxy), or use "
-            "a loopback coordinator"
+            f"refusing to send a bearer token to non-loopback host {host!r} over plain HTTP; set "
+            "CCS_REMOTE_TLS=1, and CCS_REMOTE_CA_FILE when the coordinator's certificate comes from a "
+            f"private CA, or use a coordinator on loopback{note}"
         )
         self.host = host
+        self.retired_setting = retired_setting
 
 
 class TlsVerificationFailed(CoherenceError):
@@ -1741,11 +1738,11 @@ class TlsVerificationFailed(CoherenceError):
 
     Raised when a verified-TLS request fails certificate validation — a wrong /
     untrusted signing CA, a hostname/IP-SAN mismatch (e.g. a DNS-only cert on an
-    IP-literal endpoint), an expired cert, or any other
-    :class:`ssl.SSLCertVerificationError`. The client *always* verifies (there is
-    no insecure ``https`` mode), so this fails LOUD and CLOSED: the bearer is NOT
-    retried over plaintext and no request body reaches the peer — the handshake
-    dies before the HTTP exchange. Distinct from :class:`CoordinatorUnavailable`
+    IP-literal endpoint), an expired cert, a cert that the client's CA file itself
+    holds, or any other :class:`ssl.SSLCertVerificationError`. The client *always*
+    verifies (there is no insecure ``https`` mode), so this fails LOUD and CLOSED:
+    the bearer is NOT retried over plaintext and no request reaches the peer — the
+    connection ends before the HTTP exchange. Distinct from :class:`CoordinatorUnavailable`
     (a network hiccup that a caller might treat as transient); a verification
     failure is a trust decision, never a degrade. Carries the offending
     ``host``."""
@@ -1762,22 +1759,27 @@ class TlsVerificationFailed(CoherenceError):
 
 
 class TlsConfigError(CoherenceError):
-    """The TLS client configuration is unusable (the SSL-context factory's guard).
+    """A TLS file or setting is unusable, on the client or on the coordinator.
 
-    Raised at SSL-context build time for an operator misconfiguration of the
-    CA-trust anchor: ``CCS_REMOTE_CA_FILE`` names a path that is missing,
-    unreadable, a symlink (refused without being followed — a swapped trust anchor
-    is the same attack class as a swapped bearer file), not a regular file (a FIFO,
-    socket, device or directory, refused without being read), group/world-*writable*,
-    empty of certificate text, or not ASCII PEM. Fails CLOSED with an actionable
-    message naming the path rather than surfacing a raw :class:`ssl.SSLError` /
-    :class:`OSError`. Also raised if
-    the built context ever fails its own hardening invariant
-    (``check_hostname`` + ``CERT_REQUIRED``) — that guards against a future edit
-    silently weakening verification. Carries the CA ``path`` (when applicable)
-    and ``reason``. Unlike the snake_case ``reason`` token other classes in
-    this module carry, this ``reason`` is the human message, the same text as
-    ``str(exc)``: match this error by its type, never by ``reason``."""
+    For a client, ``CCS_REMOTE_CA_FILE`` names a path that is missing, unreadable, a
+    symlink (refused without being followed — a swapped trust anchor is the same
+    attack class as a swapped bearer file), not a regular file (a FIFO, socket,
+    device or directory, refused without being read), group/world-*writable*, empty
+    of certificate text, not ASCII PEM, or holding a certificate that is not a
+    certificate authority.
+
+    For a coordinator, the certificate or key file fails the same checks, the key
+    can be read by group or others, belongs to another certificate or needs a
+    passphrase, or the certificate is self-signed.
+
+    Fails CLOSED with an actionable message naming the path rather than surfacing a
+    raw :class:`ssl.SSLError` / :class:`OSError`. Also raised if the client's built
+    context ever fails its own hardening invariant (``check_hostname`` +
+    ``CERT_REQUIRED``) — that guards against a future edit silently weakening
+    verification. Carries the file's ``path`` (when applicable) and ``reason``.
+    Unlike the snake_case ``reason`` token other classes in this module carry, this
+    ``reason`` is the human message, the same text as ``str(exc)``: match this error
+    by its type, never by ``reason``."""
 
     def __init__(self, reason: str, *, path: str | None = None) -> None:
         super().__init__(reason)
@@ -2456,9 +2458,9 @@ class SubstrateInsecureTransport(ManifestError):
     A Postgres DSN with ``sslmode=disable``/unset (libpq silently downgrades to
     plaintext) or a boto3 ``endpoint_url=http://`` to a non-loopback host ships
     the credential in cleartext. Refused unless the operator sets the DISTINCT
-    ack ``CCS_SUBSTRATE_INSECURE`` (deliberately NOT ``CCS_REMOTE_INSECURE`` /
-    ``CCS_REMOTE_COORDINATOR`` — relaxing coordinator transport must not relax
-    substrate egress). Carries ``host`` and ``posture``; never the credential."""
+    ack ``CCS_SUBSTRATE_INSECURE`` (deliberately NOT ``CCS_REMOTE_COORDINATOR`` —
+    a setting of the coordinator must not relax substrate egress). Carries
+    ``host`` and ``posture``; never the credential."""
 
     def __init__(self, host: str, posture: str) -> None:
         super().__init__(

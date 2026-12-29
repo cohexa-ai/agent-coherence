@@ -36,8 +36,9 @@ FOLDING_RUNNER_IMAGE = "macos-26"
 FOLDING_STEP = "Run the folding tests on the runner's disk"
 EXPECT_FOLD_PROFILE = "AGENT_COHERENCE_EXPECT_FOLD_PROFILE"
 # Every suite whose tests take another branch, or stop skipping, on a disk
-# that folds names. Frozen on purpose: a suite dropped from the macOS job
-# would be checked only on Ubuntu, where nothing folds, with every job green.
+# that folds names, and the one that loads a certificate through /dev/fd, whose
+# descriptors share one offset on macOS only. Frozen on purpose: a suite dropped
+# from the macOS job would be checked only on Ubuntu, with every job green.
 FOLDING_SUITES = frozenset(
     {
         "tests/test_path_fold.py",
@@ -55,9 +56,10 @@ FOLDING_SUITES = frozenset(
         "tests/adapters/test_coherent_volume_release.py",
         "tests/adapters/test_coherent_volume_state_rule.py",
         "tests/test_claude_code_workspace_files.py",
+        "tests/test_coordinator_server_tls.py",
     }
 )
-FOLDING_SUITE_COUNT = 15
+FOLDING_SUITE_COUNT = 16
 # Everything the folding step's command holds besides the suites. A list of
 # what is allowed, not of what is not: `-kfold`, `-vk fold` and
 # `--deselect=<id>` each narrow a run without a bare `-k` or `--deselect`.
