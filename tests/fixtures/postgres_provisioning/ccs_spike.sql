@@ -6,6 +6,10 @@
 -- on the database, and no default privileges or event triggers grant on the
 -- schema, tables or functions it creates.
 
+-- Until this transaction ends, a name written without a schema below is found
+-- in pg_catalog only, whatever else is on the path.
+SET LOCAL search_path = pg_catalog, pg_temp;
+
 CREATE SCHEMA ccs_spike;
 
 -- tenant_id leads every key and every function's parameters. It is the

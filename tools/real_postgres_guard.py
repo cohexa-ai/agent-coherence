@@ -596,6 +596,8 @@ MUST_PASS = frozenset(
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[select-on-tables]"),
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[select-to-the-role]"),
         (_PROV, "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects[execute-on-functions]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[provisioning]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-1]"),
         (_REG, "test_bind_refuses_a_version_1_store_naming_the_upgrade_then_binds_after_it"),
         (_PROV, "test_effect_begin_apply_admits_once_and_answers_recorded_or_moved"),
         (_PROV, "test_effect_functions_refuse_malformed_input_and_write_nothing"),

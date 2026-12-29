@@ -1765,6 +1765,7 @@ def test_effect_records_checks_refuse_rows_written_around_the_functions(pg_dsn) 
 # The version-1 script exactly as the previous release rendered it, for the
 # ``ccs_spike`` schema and the provisioning user.
 _V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
+_PINNED_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
 
 
 def _version_1_script(schema: str) -> str:
@@ -1787,15 +1788,20 @@ def _effect_family_lines(schema: str, role: str) -> list[str]:
 
 
 def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
-    """Version 2's script is version 1's with the effect family added and the
-    version moved, nothing else; the upgrade carries that family and version."""
+    """Version 2's script is version 1's with the effect family added, the
+    version moved and its search_path set, nothing else; the upgrade carries
+    all three."""
     from ccs.coordinator.postgres import _ddl_effects  # noqa: PLC0415
 
     role = provisioning._PROVISIONING_ROLE
     tables, functions = _ddl_effects.render_effect_tables("ccs_spike"), _ddl_effects.render_effect_functions("ccs_spike")
     lines = _effect_family_lines("ccs_spike", role)
     version_2 = provisioning.render_provisioning_sql("ccs_spike", role)
-    version_1 = version_2.replace(f"{tables}\n\n", "").replace(f"{functions}\n\n", "")
+    pinned = provisioning._SEARCH_PATH_DDL
+    version_1 = version_2
+    for part in (pinned, tables, functions):
+        assert version_1.count(f"{part}\n\n") == 1, part[:80]
+        version_1 = version_1.replace(f"{part}\n\n", "")
     for line in lines:
         assert version_1.count(f"{line}\n") == 1, line
         version_1 = version_1.replace(f"{line}\n", "")
@@ -1803,7 +1809,7 @@ def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
 
     assert f"{version_1}\n" == _V1_GOLDEN.read_text(encoding="utf-8")
     upgrade = _upgrade_script("ccs_spike", role)
-    for part in (tables, functions, *lines, "AS $ccs$ SELECT 2 $ccs$;"):
+    for part in (pinned, tables, functions, *lines, "AS $ccs$ SELECT 2 $ccs$;"):
         assert part in upgrade, part[:80]
 
 
@@ -1812,7 +1818,7 @@ def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_c
     statements = _top_level_statements(script)
 
     assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
-    assert statements[1] == "DO"
+    assert statements[1:3] == [_PINNED_PATH, "DO"]
     assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
     assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
     assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
@@ -1822,6 +1828,10 @@ def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_c
     # One lock per schema: the same key for the same schema, another for another.
     assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
     assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
+
+
+def test_provisioning_pins_where_names_resolve_before_it_creates_anything() -> None:
+    assert _top_level_statements(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP))[0] == _PINNED_PATH
 
 
 @pytest.mark.parametrize("name", [*_UNSAFE_NAMES, *_SPECIAL_ROLE_NAMES])
@@ -2110,6 +2120,56 @@ def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn)
             (_IT_APP, f"{_IT_ROLE_SCHEMA}.effect_records"),
         )
         assert cur.fetchone() == (_IT_OWNER, None, False)
+
+
+# The name a table's CHECK uses without a schema, also defined in the test
+# schema with the argument types the CHECK passes. It raises when it runs.
+_SAME_NAME = f"""
+CREATE SCHEMA {_IT_SCHEMA};
+GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO PUBLIC;
+CREATE FUNCTION {_IT_SCHEMA}.num_nulls(double precision, text, text) RETURNS integer LANGUAGE plpgsql IMMUTABLE
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: num_nulls ran'; END $$;
+"""
+
+
+def _references_to_the_test_schema(cur) -> list[tuple]:
+    """The constraints that were created calling a function of the test schema."""
+    cur.execute(
+        "SELECT d.classid::regclass::text, p.proname::text FROM pg_depend d JOIN pg_proc p "
+        "ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+        "WHERE p.pronamespace = %s::regnamespace AND d.classid = 'pg_constraint'::regclass",
+        (_IT_SCHEMA,),
+    )
+    return cur.fetchall()
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("start", [None, 1], ids=["provisioning", "from-version-1"])
+def test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path(pg_dsn, start: int | None) -> None:
+    """A name a script leaves without a schema is the built-in, also when the
+    session's path reaches another object of that name, and the session keeps
+    its path."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(_SAME_NAME)
+        assert _create_test_roles(cur), "cannot tell: the DSN may not create the test roles"
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        script = provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP)
+        if start is not None:
+            cur.execute(_version_1_script(_IT_ROLE_SCHEMA))
+            script = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+        cur.execute(f'SET search_path = "$user", {_IT_SCHEMA}, public')
+        with pytest.raises(psycopg.errors.RaiseException, match="test schema: num_nulls ran"):
+            cur.execute("SELECT num_nulls(1::double precision, 'a'::text, 'b'::text)")
+
+        cur.execute(script)
+
+        cur.execute(f"SELECT {_IT_ROLE_SCHEMA}.schema_version()")
+        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
+        assert _references_to_the_test_schema(cur) == []
+        cur.execute("SHOW search_path")
+        assert cur.fetchone() == (f'"$user", {_IT_SCHEMA}, public',)
 
 
 @pytest.mark.real_substrate
